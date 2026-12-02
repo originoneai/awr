@@ -42,6 +42,7 @@ mod source_changes;
 mod source_relocation;
 mod specification;
 mod takeover;
+mod takeover_analysis;
 mod team;
 mod usage;
 mod verify;
