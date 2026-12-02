@@ -699,7 +699,7 @@ async fn migration67_is_atomic_repeatable_and_enforces_project_row_security() {
             .await
             .unwrap()
             .get::<_, i32>(0),
-        67
+        awr_team_pg::EXPECTED_SCHEMA_VERSION
     );
     for table in ["lessons", "lesson_feedback"] {
         let r=admin.query_one("SELECT relrowsecurity,relforcerowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='awr_team' AND c.relname=$1",&[&table]).await.unwrap();
