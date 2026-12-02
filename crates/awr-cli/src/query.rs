@@ -252,7 +252,8 @@ pub fn status_with_scope(
     }
     let root = root.canonicalize()?;
     if let Some(binding) = crate::team::binding::load_project_binding(&root)? {
-        let next_action = "Project uses Team authority; run `awr team status` or `awr team work next` for live Team state.";
+        let companion = awr_store::LocalCompanionStore::summary_if_exists(&root)?;
+        let next_action = "Project uses Team authority; run `awr team status` or `awr team work next` for live Team state, and `awr personal list` for private local items.";
         if json_output {
             println!(
                 "{}",
@@ -260,13 +261,17 @@ pub fn status_with_scope(
                     "ok": true,
                     "authority_mode": "team_connected",
                     "team_binding": binding.summary_json(),
+                    "local_companion": companion,
                     "next_action": next_action,
                 }))?
             );
         } else {
             println!(
-                "Project uses Team authority ({}, {}).\nNext: {next_action}",
-                binding.project_key, binding.mcp_url
+                "Project uses Team authority ({}, {}).\nLocal companion: {} active binding(s), {} open personal item(s).\nNext: {next_action}",
+                binding.project_key,
+                binding.mcp_url,
+                companion.active_bindings,
+                companion.open_notes
             );
         }
         return Ok(());

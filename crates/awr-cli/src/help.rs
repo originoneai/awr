@@ -262,8 +262,18 @@ static TEAM_GROUPS: &[Group] = &[
     },
     Group {
         name: "submission",
-        title: "Legacy submission",
-        commands: &[("command", "Validate a legacy Team envelope locally")],
+        title: "Team submission",
+        commands: &[
+            (
+                "publish-checkpoint",
+                "Publish local companion progress to a Team checkpoint",
+            ),
+            (
+                "promote",
+                "Promote a private personal item into a Team suggestion",
+            ),
+            ("command", "Submit or validate a Team command envelope"),
+        ],
     },
 ];
 
@@ -289,6 +299,8 @@ static TEAM_COMMAND_PATHS: &[&str] = &[
     "execution inspect",
     "command",
     "command inspect",
+    "publish-checkpoint",
+    "promote",
 ];
 
 fn rows(group: &Group) -> String {
