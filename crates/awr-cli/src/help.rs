@@ -66,6 +66,10 @@ static COMMAND_GROUPS: &[Group] = &[
         title: "Planning",
         commands: &[
             ("init", "Set up source mappings for a project"),
+            (
+                "plan",
+                "Bootstrap charters, lint ledgers and check goal alignment",
+            ),
             ("intake", "Inspect project organization and readiness"),
             (
                 "takeover",
