@@ -561,6 +561,15 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
     Ok(())
 }
 
+pub(crate) fn send_binding_command(
+    project: &Path,
+    binding: &binding::TeamBinding,
+    payload: &Value,
+) -> CliResult<Value> {
+    let client = client::TeamClient::from_binding(project, binding)?;
+    client.command_raw(payload)
+}
+
 fn resolve_team_client(
     project: &Path,
     remote: Option<&str>,

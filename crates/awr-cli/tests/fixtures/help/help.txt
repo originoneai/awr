@@ -26,6 +26,7 @@ Commands:
   session       Start, inspect, checkpoint or end an explicitly identified agent session
   evidence      Add evidence records or inspect a specific record and its report reference
   verify        Verify completed work for a commit using local observations or fresh checks
+  finish        Record final summary, close active session, and complete or hand off work
   decision      Inspect a specific authoritative decision
   spec          Inspect explicit specification versions, supersessions and requirement coverage
   artifact      Import, inspect or explicitly read a registered artifact
