@@ -288,6 +288,63 @@ impl LocalCompanionStore {
             .ok_or_else(|| Error::NotFound("local companion binding".into()))
     }
 
+    pub fn mark_binding_finished(
+        &self,
+        client: &str,
+        external_session: &str,
+        remote_session_id: &str,
+        published_ref: &str,
+    ) -> Result<CompanionClientBinding> {
+        let now = now_millis()?;
+        self.conn
+            .execute(
+                "UPDATE companion_client_bindings SET remote_session_id = ?1, status = 'ended', last_published_at = ?2, last_published_ref = ?3, updated_at = ?2 WHERE client = ?4 AND external_session = ?5",
+                params![remote_session_id, now, published_ref, client, external_session],
+            )
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        self.get_binding(client, external_session)?
+            .ok_or_else(|| Error::NotFound("local companion binding".into()))
+    }
+
+    pub fn list_active_bindings(&self) -> Result<Vec<CompanionClientBinding>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT client, external_session, work_ref, remote_session_id, model, status, next_action, digest, open_loops_json, last_published_at, last_published_ref, created_at, updated_at
+                 FROM companion_client_bindings
+                 WHERE status = 'active'
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], Self::row_to_binding)
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| Error::Storage(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_hook_events(
+        &self,
+        client: &str,
+        external_session: &str,
+        event_kind: &str,
+        summary_contains: &str,
+    ) -> Result<usize> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM companion_hook_events
+                 WHERE client = ?1 AND external_session = ?2 AND event_kind = ?3 AND INSTR(summary, ?4) > 0",
+                params![client, external_session, event_kind, summary_contains],
+                |r| r.get(0),
+            )
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        Ok(count.max(0) as usize)
+    }
+
     pub fn record_hook_event(
         &self,
         client: &str,

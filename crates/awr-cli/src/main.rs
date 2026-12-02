@@ -22,6 +22,8 @@ mod document;
 mod drill;
 mod event_append;
 mod execution;
+mod finish;
+mod git_hooks;
 mod help;
 mod host_save;
 mod intake_plan;
@@ -195,6 +197,8 @@ enum Command {
     },
     /// Verify completed work for a commit using local observations or fresh checks.
     Verify(verify::VerifyArgs),
+    /// Record final summary, close active session, and complete or hand off work.
+    Finish(finish::FinishArgs),
     /// Inspect a specific authoritative decision.
     Decision {
         #[command(subcommand)]
@@ -275,6 +279,7 @@ fn run(cli: &Cli) -> cli_failure::CliResult<()> {
     let _secrets_scope = policy.enter();
     let result = match &cli.command {
         Some(Command::Verify(args)) => verify::run(&cli.project, args, cli.json),
+        Some(Command::Finish(args)) => return finish::run(&cli.project, args, cli.json),
         Some(Command::Overview(args)) => overview::run(&cli.project, args, cli.json),
         Some(Command::Host { command }) => host_save::run(&cli.project, command, cli.json),
         Some(Command::Runtime { command }) => {
