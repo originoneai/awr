@@ -352,7 +352,9 @@ fn run(cli: &Cli) -> cli_failure::CliResult<()> {
         Some(Command::Doctor(args)) => doctor::run(&cli.project, args, cli.json),
         Some(Command::Workspace(args)) => workspace::run(&cli.project, args, cli.json),
         Some(Command::Team { command }) => {
-            require_team(&cli.project)?;
+            if !matches!(command, team::TeamCommand::Status { .. }) {
+                require_team(&cli.project)?;
+            }
             return team::run(&cli.project, command, cli.json);
         }
         Some(Command::Remote { command }) => {

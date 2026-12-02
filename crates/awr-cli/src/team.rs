@@ -3,17 +3,35 @@ use awr_team::{AuthContext, authorize, execute, parse_envelope};
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::io::Read;
 use std::path::Path;
 
 use crate::cli_failure::CliResult;
 use crate::remote::{load_profile, remote_name, team_err};
 
+pub mod binding;
 mod client;
 mod output;
 
 #[derive(Debug, Subcommand)]
 pub enum TeamCommand {
-    /// Show local capabilities, or authenticated service capabilities with --remote.
+    /// Show project Team binding mode and optionally verify live service connectivity.
+    Status {
+        #[arg(long, value_parser = remote_name)]
+        remote: Option<String>,
+        /// Inspect local binding configuration without contacting the remote service.
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Send a raw JSON read query to the bound Team service (or --remote).
+    Query {
+        #[arg(long, value_parser = remote_name)]
+        remote: Option<String>,
+        /// JSON query body, or '-' to read from stdin.
+        #[arg(long)]
+        body: String,
+    },
+    /// Show local capabilities, or authenticated service capabilities with --remote or .awr/team-binding.json.
     Capabilities {
         #[arg(long, value_parser = remote_name)]
         remote: Option<String>,
@@ -140,8 +158,9 @@ pub enum CommandRead {
 
 #[derive(Debug, Args)]
 pub struct RemoteArgs {
+    /// Named remote profile; omit to use the project's .awr/team-binding.json.
     #[arg(long, value_name = "NAME", value_parser = remote_name)]
-    remote: String,
+    remote: Option<String>,
 }
 
 #[derive(Debug, Default, Args)]
@@ -318,7 +337,25 @@ impl QueryRequest {
 
 pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
     let (remote, query) = match command {
+        TeamCommand::Status { remote, offline } => {
+            return run_status(project, remote.as_deref(), *offline, json);
+        }
+        TeamCommand::Query { remote, body } => {
+            let payload = parse_json_body(body)?;
+            let (client, _) = resolve_team_client(project, remote.as_deref())?;
+            let value = client.query_raw(&payload)?;
+            print_value(&value, json);
+            return Ok(());
+        }
         TeamCommand::Capabilities { remote: None } => {
+            if let Some(binding) = binding::load_project_binding(project)? {
+                let client = client::TeamClient::from_binding(project, &binding)?;
+                let query = QueryRequest::new("capabilities");
+                let value = client.query(&query)?;
+                output::validate(query.op, &value)?;
+                output::print(query.op, &binding.project_key, &value, json);
+                return Ok(());
+            }
             let auth = auth_from_profile(None)?;
             let value = execute(
                 "cli",
@@ -335,47 +372,47 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
             return Ok(());
         }
         TeamCommand::Capabilities { remote: Some(name) } => {
-            (name.as_str(), QueryRequest::new("capabilities"))
+            (Some(name.as_str()), QueryRequest::new("capabilities"))
         }
         TeamCommand::Workstream {
             command: WorkstreamCommand::List(args),
         } => (
-            args.remote.remote.as_str(),
+            args.remote.remote.as_deref(),
             QueryRequest::new("workstreams.list").page(&args.page),
         ),
         TeamCommand::Work { command } => match command {
             WorkCommand::Next(args) => (
-                args.remote.remote.as_str(),
+                args.remote.remote.as_deref(),
                 QueryRequest::new("work.next").page(&args.page),
             ),
             WorkCommand::Inbox { navigation, budget } => {
                 let mut query = QueryRequest::new("work.inbox").page(&navigation.page);
                 query.max_context_bytes = budget.max_context_bytes;
-                (navigation.remote.remote.as_str(), query)
+                (navigation.remote.remote.as_deref(), query)
             }
             WorkCommand::List(args) => (
-                args.navigation.remote.remote.as_str(),
+                args.navigation.remote.remote.as_deref(),
                 QueryRequest::new("work.list").list(args),
             ),
             WorkCommand::Search { text, list } => {
                 let mut query = QueryRequest::new("work.search").list(list);
                 query.search = Some(text.clone());
-                (list.navigation.remote.remote.as_str(), query)
+                (list.navigation.remote.remote.as_deref(), query)
             }
             WorkCommand::Prepare(args) => (
-                args.remote.remote.as_str(),
+                args.remote.remote.as_deref(),
                 QueryRequest::new("work.prepare").detail(args),
             ),
             WorkCommand::Snapshot(args) => (
-                args.remote.remote.as_str(),
+                args.remote.remote.as_deref(),
                 QueryRequest::new("work.snapshot").detail(args),
             ),
             WorkCommand::Observe(args) => (
-                args.remote.remote.as_str(),
+                args.remote.remote.as_deref(),
                 QueryRequest::new("work.observe").detail(args),
             ),
             WorkCommand::Recovery(args) => (
-                args.remote.remote.as_str(),
+                args.remote.remote.as_deref(),
                 QueryRequest::new("work.recovery").scope(
                     args.selection.work.as_deref(),
                     args.selection.session.as_deref(),
@@ -392,7 +429,7 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
                     workstream,
                 },
         } => (
-            remote.remote.as_str(),
+            remote.remote.as_deref(),
             QueryRequest::new("session.inspect").scope(work.as_deref(), Some(session), *workstream),
         ),
         TeamCommand::Claim {
@@ -400,14 +437,14 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
         } => {
             let mut query = QueryRequest::new("claim.inspect").record(scope);
             query.claim_id = Some(claim.clone());
-            (scope.remote.remote.as_str(), query)
+            (scope.remote.remote.as_deref(), query)
         }
         TeamCommand::Execution {
             command: ExecutionCommand::Inspect { execution, scope },
         } => {
             let mut query = QueryRequest::new("execution.inspect").record(scope);
             query.execution_id = Some(execution.clone());
-            (scope.remote.remote.as_str(), query)
+            (scope.remote.remote.as_deref(), query)
         }
         TeamCommand::Command {
             read: Some(CommandRead::Inspect { request, scope }),
@@ -415,7 +452,7 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
         } => {
             let mut query = QueryRequest::new("command.inspect").record(scope);
             query.request_id = Some(request.clone());
-            (scope.remote.remote.as_str(), query)
+            (scope.remote.remote.as_deref(), query)
         }
         TeamCommand::Command {
             read: None,
@@ -423,9 +460,15 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
             body,
             offline,
         } => {
-            let parsed: Value =
-                serde_json::from_str(body.as_deref().expect("clap requires legacy body"))
-                    .map_err(|e| Error::InvalidInput(e.to_string()))?;
+            let parsed = parse_json_body(body.as_deref().expect("clap requires legacy body"))?;
+            if !offline && remote.is_none() {
+                if let Some(binding) = binding::load_project_binding(project)? {
+                    let client = client::TeamClient::from_binding(project, &binding)?;
+                    let value = client.command_raw(&parsed)?;
+                    print_value(&value, json);
+                    return Ok(());
+                }
+            }
             let profile = remote
                 .as_deref()
                 .map(|name| load_profile(project, name))
@@ -441,10 +484,101 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
             return Ok(());
         }
     };
-    let profile = load_profile(project, remote)?;
-    let value = client::TeamClient::new(&profile)?.query(&query)?;
+    let (client, label) = resolve_team_client(project, remote)?;
+    let value = client.query(&query)?;
     output::validate(query.op, &value)?;
-    output::print(query.op, remote, &value, json);
+    output::print(query.op, &label, &value, json);
+    Ok(())
+}
+
+fn resolve_team_client(
+    project: &Path,
+    remote: Option<&str>,
+) -> CliResult<(client::TeamClient, String)> {
+    if let Some(name) = remote {
+        let profile = load_profile(project, name)?;
+        return Ok((client::TeamClient::new(&profile)?, name.to_owned()));
+    }
+    if let Some(binding) = binding::load_project_binding(project)? {
+        let label = binding.project_key.clone();
+        return Ok((client::TeamClient::from_binding(project, &binding)?, label));
+    }
+    Err(Error::InvalidInput(
+        "no Team remote specified and no .awr/team-binding.json found; pass --remote <NAME> or bind this project to a Team service".into(),
+    )
+    .into())
+}
+
+fn parse_json_body(raw: &str) -> Result<Value> {
+    let text = if raw == "-" {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf).map_err(|e| {
+            Error::InvalidInput(format!("failed to read JSON body from stdin: {e}"))
+        })?;
+        buf
+    } else {
+        raw.to_owned()
+    };
+    serde_json::from_str(&text).map_err(|e| Error::InvalidInput(e.to_string()))
+}
+
+fn run_status(
+    project: &Path,
+    remote: Option<&str>,
+    offline: bool,
+    json_output: bool,
+) -> CliResult<()> {
+    let binding = binding::load_project_binding(project)?;
+    let mode = if binding.is_some() || remote.is_some() {
+        "team_connected"
+    } else {
+        "personal"
+    };
+    let live = if offline || mode == "personal" {
+        None
+    } else {
+        let (client, _) = resolve_team_client(project, remote)?;
+        let caps = client.query(&QueryRequest::new("capabilities"))?;
+        Some(json!({
+            "connected": true,
+            "identity": caps.get("identity").cloned().unwrap_or(Value::Null),
+            "protocol_version": caps.get("protocol_version").cloned().unwrap_or(Value::Null),
+            "query_count": caps.get("queries").and_then(Value::as_array).map(|a| a.len()),
+            "command_count": caps.get("commands").and_then(Value::as_array).map(|a| a.len()),
+        }))
+    };
+    let payload = json!({
+        "ok": true,
+        "authority_mode": mode,
+        "remote": remote,
+        "team_binding": binding.as_ref().map(|b| b.summary_json()),
+        "live": live,
+    });
+    if json_output {
+        println!("{payload}");
+    } else if mode == "personal" {
+        println!("Authority mode: personal (no .awr/team-binding.json found)");
+    } else {
+        println!("Authority mode: team_connected");
+        if let Some(b) = &binding {
+            println!("  Project: {} ({})", b.project_key, b.mcp_url);
+            if let Some(web) = &b.web_url {
+                println!("  Web:     {web}");
+            }
+            if let Some(actor) = &b.actor_id {
+                println!("  Actor:   {actor}");
+            }
+        }
+        if let Some(l) = &live {
+            println!(
+                "  Service: connected (queries={}, commands={})",
+                l["query_count"].as_u64().unwrap_or(0),
+                l["command_count"].as_u64().unwrap_or(0)
+            );
+        } else {
+            println!("  Service: offline check skipped (--offline)");
+        }
+    }
     Ok(())
 }
 
