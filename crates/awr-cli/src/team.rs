@@ -780,7 +780,7 @@ fn run_promote(
         .get_note(item_id)?
         .ok_or_else(|| Error::NotFound(format!("personal item {item_id}")))?;
     if !dry_run && item.status == "promoted" {
-        return Err(Error::SourceConflict(format!(
+        return Err(Error::RuleViolation(format!(
             "personal item {item_id} was already promoted ({})",
             item.promoted_ref.as_deref().unwrap_or("unknown")
         ))

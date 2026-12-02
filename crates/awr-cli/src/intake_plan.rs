@@ -8,6 +8,8 @@ use std::{collections::BTreeMap, path::Path};
 pub const IGNORE_ENTRIES: &[&str] = &[
     ".awr/state.db",
     ".awr/state.db-*",
+    ".awr/local-companion.db",
+    ".awr/local-companion.db-*",
     ".awr/artifacts/",
     ".awr/mutations/",
     ".awr/cache/",
