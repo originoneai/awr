@@ -321,3 +321,29 @@ fn personal_project_without_team_binding_reports_personal_mode() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+#[test]
+fn team_connected_ready_doctor_and_context_compile_do_not_hit_fenced_state_db() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write_team_binding(&root, "http://127.0.0.1:9", "tok_ready_doc_ctx");
+
+    for args in [
+        vec!["ready", "--json"],
+        vec!["doctor", "--json"],
+        vec!["context", "compile", "--json"],
+    ] {
+        let mut full = vec!["--project", root.to_str().unwrap()];
+        full.extend(args.iter().copied());
+        let out = Command::new(awr()).args(&full).output().unwrap();
+        assert!(
+            out.status.success(),
+            "cmd {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(val["ok"], true, "{args:?}: {val}");
+        assert_eq!(val["authority_mode"], "team_connected", "{args:?}: {val}");
+    }
+}
