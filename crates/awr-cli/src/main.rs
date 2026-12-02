@@ -32,6 +32,7 @@ mod mutation;
 mod nav;
 mod onboarding;
 mod personal;
+mod plan_check;
 mod query;
 mod records;
 mod recovery;
@@ -251,6 +252,11 @@ enum Command {
         #[command(subcommand)]
         command: policy::PolicyCommand,
     },
+    /// Lint plan quality, check goal alignment/drift, or bootstrap a new project charter.
+    Plan {
+        #[command(subcommand)]
+        command: plan_check::PlanCommand,
+    },
     /// Manage private local notes, scratchpads and personal sub-tasks.
     Personal {
         #[command(subcommand)]
@@ -363,6 +369,7 @@ fn run(cli: &Cli) -> cli_failure::CliResult<()> {
         Some(Command::Branch { command }) => branch::run(&cli.project, command, cli.json),
         Some(Command::Doctor(args)) => doctor::run(&cli.project, args, cli.json),
         Some(Command::Workspace(args)) => workspace::run(&cli.project, args, cli.json),
+        Some(Command::Plan { command }) => plan_check::run(&cli.project, command, cli.json),
         Some(Command::Personal { command }) => personal::run(&cli.project, command, cli.json),
         Some(Command::Team { command }) => {
             if !matches!(command, team::TeamCommand::Status { .. }) {
