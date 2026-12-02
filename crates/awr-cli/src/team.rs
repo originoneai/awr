@@ -31,6 +31,40 @@ pub enum TeamCommand {
         #[arg(long)]
         body: String,
     },
+    /// Publish local companion progress explicitly to a remote Team session checkpoint.
+    PublishCheckpoint {
+        #[arg(long)]
+        client: String,
+        #[arg(long)]
+        external_session: String,
+        /// Remote Team session ID to checkpoint (falls back to saved binding.remote_session_id).
+        #[arg(long)]
+        session: Option<String>,
+        /// Stable request ID for idempotent Team submission.
+        #[arg(long)]
+        request_id: Option<String>,
+        #[arg(long, value_parser = remote_name)]
+        remote: Option<String>,
+        /// Preview the remote checkpoint payload without contacting the Team service.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Promote a private local personal item into a remote Team planning suggestion.
+    Promote {
+        /// Local personal item ID from `awr personal list`.
+        id: String,
+        /// Optional target Team workstream ID.
+        #[arg(long)]
+        workstream: Option<String>,
+        /// Stable request ID for idempotent Team submission.
+        #[arg(long)]
+        request_id: Option<String>,
+        #[arg(long, value_parser = remote_name)]
+        remote: Option<String>,
+        /// Preview the remote planning suggestion without contacting the Team service.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Show local capabilities, or authenticated service capabilities with --remote or .awr/team-binding.json.
     Capabilities {
         #[arg(long, value_parser = remote_name)]
@@ -347,6 +381,42 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
             print_value(&value, json);
             return Ok(());
         }
+        TeamCommand::PublishCheckpoint {
+            client,
+            external_session,
+            session,
+            request_id,
+            remote,
+            dry_run,
+        } => {
+            return run_publish_checkpoint(
+                project,
+                client,
+                external_session,
+                session.as_deref(),
+                request_id.as_deref(),
+                remote.as_deref(),
+                *dry_run,
+                json,
+            );
+        }
+        TeamCommand::Promote {
+            id,
+            workstream,
+            request_id,
+            remote,
+            dry_run,
+        } => {
+            return run_promote(
+                project,
+                id,
+                workstream.as_deref(),
+                request_id.as_deref(),
+                remote.as_deref(),
+                *dry_run,
+                json,
+            );
+        }
         TeamCommand::Capabilities { remote: None } => {
             if let Some(binding) = binding::load_project_binding(project)? {
                 let client = client::TeamClient::from_binding(project, &binding)?;
@@ -614,6 +684,158 @@ fn auth_from_profile(profile: Option<&awr_team::RemoteProfile>) -> Result<AuthCo
         actor_id: "cli".into(),
         client_id: "awr-cli".into(),
     })
+}
+
+fn run_publish_checkpoint(
+    project: &Path,
+    client_name: &str,
+    external_session: &str,
+    remote_session: Option<&str>,
+    request_id: Option<&str>,
+    remote: Option<&str>,
+    dry_run: bool,
+    json_output: bool,
+) -> CliResult<()> {
+    let root = project
+        .canonicalize()
+        .map_err(|e| Error::Storage(e.to_string()))?;
+    let store = awr_store::LocalCompanionStore::open(&root)?;
+    let local = store
+        .get_binding(client_name, external_session)?
+        .ok_or_else(|| {
+            Error::NotFound(format!(
+                "local companion binding for ({client_name}, {external_session}); run `awr client bind` first"
+            ))
+        })?;
+    let target_session = remote_session
+        .or(local.remote_session_id.as_deref())
+        .ok_or_else(|| {
+            Error::InvalidInput(
+                "provide --session <REMOTE_SESSION_ID> (or bind with --session first)".into(),
+            )
+        })?;
+    let req_id = request_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("companion-ckpt-{}", Id::new()));
+    let summary = local
+        .digest
+        .clone()
+        .or_else(|| local.next_action.clone())
+        .unwrap_or_else(|| format!("Local companion checkpoint for {}", local.work_ref));
+    let payload = json!({
+        "protocol_version": 1,
+        "request_id": req_id,
+        "op": "session.checkpoint",
+        "session_id": target_session,
+        "work_id": local.work_ref,
+        "summary": summary,
+        "next_action": local.next_action,
+        "open_loops": local.open_loops,
+        "provenance": {
+            "source": "local_companion",
+            "client": client_name,
+            "external_session": external_session,
+        }
+    });
+    if dry_run {
+        let preview = json!({
+            "ok": true,
+            "dry_run": true,
+            "published": false,
+            "payload": payload,
+        });
+        print_value(&preview, json_output);
+        return Ok(());
+    }
+    let (client, _) = resolve_team_client(&root, remote)?;
+    let response = client.command_raw(&payload)?;
+    let updated =
+        store.mark_binding_published(client_name, external_session, target_session, &req_id)?;
+    let result = json!({
+        "ok": true,
+        "dry_run": false,
+        "published": true,
+        "request_id": req_id,
+        "binding": updated,
+        "remote_response": response,
+    });
+    print_value(&result, json_output);
+    Ok(())
+}
+
+fn run_promote(
+    project: &Path,
+    item_id: &str,
+    workstream: Option<&str>,
+    request_id: Option<&str>,
+    remote: Option<&str>,
+    dry_run: bool,
+    json_output: bool,
+) -> CliResult<()> {
+    let root = project
+        .canonicalize()
+        .map_err(|e| Error::Storage(e.to_string()))?;
+    let store = awr_store::LocalCompanionStore::open(&root)?;
+    let item = store
+        .get_note(item_id)?
+        .ok_or_else(|| Error::NotFound(format!("personal item {item_id}")))?;
+    if !dry_run && item.status == "promoted" {
+        return Err(Error::SourceConflict(format!(
+            "personal item {item_id} was already promoted ({})",
+            item.promoted_ref.as_deref().unwrap_or("unknown")
+        ))
+        .into());
+    }
+    let binding = binding::load_project_binding(&root)?;
+    let ws = workstream
+        .map(str::to_owned)
+        .or_else(|| binding.as_ref().and_then(|b| b.workstream_id.clone()));
+    let req_id = request_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("companion-promote-{}", Id::new()));
+    let payload = json!({
+        "protocol_version": 1,
+        "request_id": req_id,
+        "op": "planning.suggest",
+        "workstream_id": ws,
+        "title": item.title,
+        "summary": item.body,
+        "related_work_id": item.work_ref,
+        "provenance": {
+            "source": "personal_companion_note",
+            "local_item_id": item.id,
+            "local_kind": item.kind,
+        }
+    });
+    if dry_run {
+        let preview = json!({
+            "ok": true,
+            "dry_run": true,
+            "promoted": false,
+            "payload": payload,
+        });
+        print_value(&preview, json_output);
+        return Ok(());
+    }
+    let (client, _) = resolve_team_client(&root, remote)?;
+    let response = client.command_raw(&payload)?;
+    let promoted_ref = response
+        .get("suggestion_id")
+        .or_else(|| response.get("request_id"))
+        .and_then(Value::as_str)
+        .unwrap_or(&req_id)
+        .to_owned();
+    let updated = store.mark_note_promoted(item_id, &promoted_ref)?;
+    let result = json!({
+        "ok": true,
+        "dry_run": false,
+        "promoted": true,
+        "promoted_ref": promoted_ref,
+        "item": updated,
+        "remote_response": response,
+    });
+    print_value(&result, json_output);
+    Ok(())
 }
 
 fn print_value(value: &Value, json: bool) {
