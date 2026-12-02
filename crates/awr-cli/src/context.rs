@@ -73,6 +73,40 @@ pub enum ContextCommand {
 }
 
 pub fn run(root: &Path, command: &ContextCommand, json_output: bool) -> Result<()> {
+    let root_canon = root.canonicalize()?;
+    if let Some(binding) = crate::team::binding::load_project_binding(&root_canon)? {
+        let companion = awr_store::LocalCompanionStore::summary_if_exists(&root_canon)?;
+        let open_notes = if companion.db_exists {
+            awr_store::LocalCompanionStore::open(&root_canon)?
+                .list_notes(None, Some("open"))?
+                .into_iter()
+                .take(10)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let next_action = "Project uses Team authority; run `awr team work next` or `awr team work prepare <WORK>` for Team context, and `awr personal list` for local companion items.";
+        let payload = serde_json::json!({
+            "ok": true,
+            "authority_mode": "team_connected",
+            "team_binding": binding.summary_json(),
+            "local_companion": companion,
+            "personal_items": open_notes,
+            "next_action": next_action,
+        });
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            println!(
+                "AWR Team Context ({}, {})\nLocal companion: {} active binding(s), {} open personal item(s).\nNext: {next_action}",
+                binding.project_key,
+                binding.mcp_url,
+                companion.active_bindings,
+                companion.open_notes
+            );
+        }
+        return Ok(());
+    }
     let mut db = crate::session::RuntimeProject::open(root, false)?;
     match command {
         ContextCommand::Delta {
