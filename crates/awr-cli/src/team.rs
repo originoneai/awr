@@ -598,7 +598,11 @@ fn run_status(
     offline: bool,
     json_output: bool,
 ) -> CliResult<()> {
-    let binding = binding::load_project_binding(project)?;
+    let root = project
+        .canonicalize()
+        .unwrap_or_else(|_| project.to_path_buf());
+    let binding = binding::load_project_binding(&root)?;
+    let companion = awr_store::LocalCompanionStore::summary_if_exists(&root).ok();
     let mode = if binding.is_some() || remote.is_some() {
         "team_connected"
     } else {
@@ -607,27 +611,36 @@ fn run_status(
     let live = if offline || mode == "personal" {
         None
     } else {
-        let (client, _) = resolve_team_client(project, remote)?;
-        let caps = client.query(&QueryRequest::new("capabilities"))?;
-        Some(json!({
-            "connected": true,
-            "identity": caps.get("identity").cloned().unwrap_or(Value::Null),
-            "protocol_version": caps.get("protocol_version").cloned().unwrap_or(Value::Null),
-            "query_count": caps.get("queries").and_then(Value::as_array).map(|a| a.len()),
-            "command_count": caps.get("commands").and_then(Value::as_array).map(|a| a.len()),
-        }))
+        match resolve_team_client(&root, remote)
+            .and_then(|(client, _)| client.query(&QueryRequest::new("capabilities")))
+        {
+            Ok(caps) => Some(json!({
+                "connected": true,
+                "offline_fallback": false,
+                "identity": caps.get("identity").cloned().unwrap_or(Value::Null),
+                "protocol_version": caps.get("protocol_version").cloned().unwrap_or(Value::Null),
+                "query_count": caps.get("queries").and_then(Value::as_array).map(|a| a.len()),
+                "command_count": caps.get("commands").and_then(Value::as_array).map(|a| a.len()),
+            })),
+            Err(_) => Some(json!({
+                "connected": false,
+                "offline_fallback": true,
+                "note": "Remote Team service is currently unreachable; local companion (`awr personal`, `awr client`) remains fully usable.",
+            })),
+        }
     };
     let payload = json!({
         "ok": true,
         "authority_mode": mode,
         "remote": remote,
         "team_binding": binding.as_ref().map(|b| b.summary_json()),
+        "local_companion": companion,
         "live": live,
     });
     if json_output {
         println!("{payload}");
     } else if mode == "personal" {
-        println!("Authority mode: personal (no .awr/team-binding.json found)");
+        println!("Authority mode: personal (no active .awr/team-binding.json)");
     } else {
         println!("Authority mode: team_connected");
         if let Some(b) = &binding {
@@ -640,11 +653,15 @@ fn run_status(
             }
         }
         if let Some(l) = &live {
-            println!(
-                "  Service: connected (queries={}, commands={})",
-                l["query_count"].as_u64().unwrap_or(0),
-                l["command_count"].as_u64().unwrap_or(0)
-            );
+            if l["connected"] == true {
+                println!(
+                    "  Service: connected (queries={}, commands={})",
+                    l["query_count"].as_u64().unwrap_or(0),
+                    l["command_count"].as_u64().unwrap_or(0)
+                );
+            } else {
+                println!("  Service: offline (degraded cleanly to local companion)");
+            }
         } else {
             println!("  Service: offline check skipped (--offline)");
         }
