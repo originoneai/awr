@@ -9,6 +9,7 @@ mod checkpoint_save;
 mod claim_renewal;
 mod client;
 mod compaction;
+pub mod companion;
 mod containment;
 mod contract;
 mod definition;
@@ -58,6 +59,10 @@ use awr_core::{Error, Result, now_millis};
 pub use catalog::SourceRegistration;
 pub use checkpoint_save::{
     CheckpointAttempt, CheckpointAttempts, SessionDeltaSnapshot, SourceObservation,
+};
+pub use companion::{
+    COMPANION_DB_REL_PATH, CompanionClientBinding, CompanionNote, CompanionSummary,
+    LocalCompanionStore,
 };
 pub use contract::WorkContract;
 pub use delta::{

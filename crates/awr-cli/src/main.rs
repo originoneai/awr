@@ -29,6 +29,7 @@ mod management;
 mod mutation;
 mod nav;
 mod onboarding;
+mod personal;
 mod query;
 mod records;
 mod recovery;
@@ -245,6 +246,11 @@ enum Command {
         #[command(subcommand)]
         command: policy::PolicyCommand,
     },
+    /// Manage private local notes, scratchpads and personal sub-tasks.
+    Personal {
+        #[command(subcommand)]
+        command: personal::PersonalCommand,
+    },
     /// Inspect Team protocol capabilities or submit a remote Team envelope.
     Team {
         #[command(subcommand)]
@@ -351,6 +357,7 @@ fn run(cli: &Cli) -> cli_failure::CliResult<()> {
         Some(Command::Branch { command }) => branch::run(&cli.project, command, cli.json),
         Some(Command::Doctor(args)) => doctor::run(&cli.project, args, cli.json),
         Some(Command::Workspace(args)) => workspace::run(&cli.project, args, cli.json),
+        Some(Command::Personal { command }) => personal::run(&cli.project, command, cli.json),
         Some(Command::Team { command }) => {
             if !matches!(command, team::TeamCommand::Status { .. }) {
                 require_team(&cli.project)?;

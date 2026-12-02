@@ -361,7 +361,12 @@ fn native_hook(
             "client event belongs to a different project".into(),
         ));
     }
-    let (decision, metadata) = process_hook(root, client, work, &event, dialect.as_ref())?;
+    let (decision, metadata) =
+        if let Some(team_binding) = crate::team::binding::load_project_binding(root)? {
+            process_team_companion_hook(root, client, work, &event, &team_binding)?
+        } else {
+            process_hook(root, client, work, &event, dialect.as_ref())?
+        };
     if ["codex", "claude"].contains(&client) {
         if let Err(error) = awr_runtime::host_adapter::installation::record_hook_observation(
             root,
@@ -1106,6 +1111,16 @@ fn shell_quote(s: &str) -> String {
 
 pub fn run(root: &Path, command: &ClientCommand, json_output: bool) -> Result<()> {
     let root = root.canonicalize()?;
+    if let Some(team_binding) = crate::team::binding::load_project_binding(&root)? {
+        if let Some(value) = run_team_companion_client(&root, command, &team_binding)? {
+            if json_output {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            }
+            return Ok(());
+        }
+    }
     let mut value = match command {
         ClientCommand::Hook {
             client,
@@ -1240,6 +1255,144 @@ pub fn run(root: &Path, command: &ClientCommand, json_output: bool) -> Result<()
     }
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
+}
+
+fn process_team_companion_hook(
+    root: &Path,
+    client: &str,
+    work: Option<&str>,
+    event: &HookEvent,
+    team_binding: &crate::team::binding::TeamBinding,
+) -> Result<(HookDecision, Value)> {
+    let store = awr_store::LocalCompanionStore::open(root)?;
+    let external = event.native_session.as_str();
+    let existing = store.get_binding(client, external)?;
+    let bound = match (existing, work) {
+        (Some(b), Some(w)) if b.work_ref != w => {
+            return Err(Error::SourceConflict(format!(
+                "local companion conversation ({client}, {external}) is already bound to work {}",
+                b.work_ref
+            )));
+        }
+        (Some(b), _) => Some(b),
+        (None, Some(w)) => {
+            let model = event.model.as_deref().unwrap_or("not-reported");
+            Some(store.upsert_binding(client, external, w, None, model)?)
+        }
+        (None, None) => None,
+    };
+    let work_ref = bound.as_ref().map(|b| b.work_ref.as_str()).or(work);
+    let event_name = event.event.name();
+    let summary = match &bound {
+        Some(b) => format!(
+            "Recorded {event_name} in local companion for Team work {}",
+            b.work_ref
+        ),
+        None => format!("Recorded unbound {event_name} in local companion"),
+    };
+    let recorded = store.record_hook_event(client, external, event_name, work_ref, &summary)?;
+    let context_note = match &bound {
+        Some(b) => {
+            let next = b
+                .next_action
+                .as_deref()
+                .unwrap_or("Continue Team work and publish checkpoints when ready.");
+            format!(
+                "AWR Team Companion ({}) | work: {} | next: {}",
+                team_binding.project_key, b.work_ref, next
+            )
+        }
+        None => format!(
+            "AWR Team Companion ({}) | no work bound yet; run `awr client bind --client {client} --external-session {external} --work <WORK>`.",
+            team_binding.project_key
+        ),
+    };
+    let decision = match event.event {
+        LifecycleEvent::SessionStart | LifecycleEvent::PreCompact | LifecycleEvent::PostCompact => {
+            HookDecision::Continue {
+                context: Some(context_note),
+            }
+        }
+        _ => HookDecision::allow(),
+    };
+    let metadata = json!({
+        "authority_mode": "team_connected",
+        "companion_storage": awr_store::COMPANION_DB_REL_PATH,
+        "team_project": team_binding.project_key,
+        "binding": bound,
+        "hook_event": recorded,
+    });
+    Ok((decision, metadata))
+}
+
+fn run_team_companion_client(
+    root: &Path,
+    command: &ClientCommand,
+    team_binding: &crate::team::binding::TeamBinding,
+) -> Result<Option<Value>> {
+    let store = awr_store::LocalCompanionStore::open(root)?;
+    match command {
+        ClientCommand::Show { identity } => {
+            validate_identity(&identity.client, &identity.external_session)?;
+            let binding = store.get_binding(&identity.client, &identity.external_session)?;
+            Ok(Some(json!({
+                "ok": true,
+                "authority_mode": "team_connected",
+                "companion_storage": awr_store::COMPANION_DB_REL_PATH,
+                "team_project": team_binding.project_key,
+                "binding": binding,
+            })))
+        }
+        ClientCommand::Bind {
+            identity,
+            work,
+            session,
+            from_session: _,
+            model,
+        } => {
+            validate_identity(&identity.client, &identity.external_session)?;
+            let remote_sid = session.map(|id| id.to_string());
+            let binding = store.upsert_binding(
+                &identity.client,
+                &identity.external_session,
+                work,
+                remote_sid.as_deref(),
+                model,
+            )?;
+            Ok(Some(json!({
+                "ok": true,
+                "authority_mode": "team_connected",
+                "companion_storage": awr_store::COMPANION_DB_REL_PATH,
+                "team_project": team_binding.project_key,
+                "binding": binding,
+            })))
+        }
+        ClientCommand::Progress {
+            identity,
+            next_action,
+            digest,
+            open_loop,
+            clear_open_loops,
+        } => {
+            validate_identity(&identity.client, &identity.external_session)?;
+            let binding = store.update_progress(
+                &identity.client,
+                &identity.external_session,
+                next_action,
+                digest.as_deref(),
+                open_loop,
+                *clear_open_loops,
+            )?;
+            Ok(Some(json!({
+                "ok": true,
+                "authority_mode": "team_connected",
+                "companion_storage": awr_store::COMPANION_DB_REL_PATH,
+                "team_project": team_binding.project_key,
+                "binding": binding,
+            })))
+        }
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]
