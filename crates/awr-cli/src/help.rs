@@ -112,6 +112,10 @@ static COMMAND_GROUPS: &[Group] = &[
                 "client",
                 "Bind conversations and save lifecycle checkpoints",
             ),
+            (
+                "personal",
+                "Manage private local notes, scratchpads and personal tasks",
+            ),
             ("capabilities", "Inspect supported host capabilities"),
         ],
     },
