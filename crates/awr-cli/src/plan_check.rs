@@ -94,13 +94,86 @@ struct LedgerWorkItem {
     #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
-    goal: Option<String>,
+    goal: Value,
     #[serde(default)]
-    depends_on: Vec<String>,
+    depends_on: Value,
     #[serde(default)]
-    paths: Vec<String>,
+    paths: Value,
     #[serde(default)]
     acceptance: Value,
+}
+
+fn dep_ids(val: &Value) -> Vec<String> {
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                vec![]
+            } else {
+                vec![t.to_owned()]
+            }
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .or_else(|| v.get("id").and_then(Value::as_str))
+                    .or_else(|| v.get("work_id").and_then(Value::as_str))
+                    .or_else(|| v.get("key").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn scope_paths(val: &Value) -> Vec<String> {
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                vec![]
+            } else {
+                vec![t.to_owned()]
+            }
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .or_else(|| v.get("path").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn goal_refs(val: &Value) -> Vec<String> {
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                vec![]
+            } else {
+                vec![t.to_owned()]
+            }
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 const VAGUE_ACCEPTANCE_TERMS: &[&str] = &[
@@ -340,14 +413,13 @@ fn paths_overlap(a: &[String], b: &[String]) -> Vec<String> {
 }
 
 fn detect_cycles(items: &[LedgerWorkItem]) -> Vec<Vec<String>> {
-    let deps_map: BTreeMap<&str, Vec<&str>> = items
+    let deps_owned: BTreeMap<&str, Vec<String>> = items
         .iter()
-        .map(|w| {
-            (
-                w.id.as_str(),
-                w.depends_on.iter().map(String::as_str).collect(),
-            )
-        })
+        .map(|w| (w.id.as_str(), dep_ids(&w.depends_on)))
+        .collect();
+    let deps_map: BTreeMap<&str, Vec<&str>> = deps_owned
+        .iter()
+        .map(|(k, v)| (*k, v.iter().map(String::as_str).collect()))
         .collect();
     let mut state: BTreeMap<&str, u8> = BTreeMap::new();
     let mut stack: Vec<&str> = Vec::new();
@@ -417,29 +489,28 @@ fn run_lint(
     for item in &doc.work_items {
         let terminal = is_terminal(&item.status);
 
-        let goal_ref = item
-            .goal
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        match goal_ref {
-            None if !terminal => findings.push(LintFinding {
-                rule: "PLAN01_ORPHAN_WORK",
-                severity: "error",
-                work_id: Some(item.id.clone()),
-                goal_id: None,
-                message: format!("Work item {} has no goal binding", item.id),
-                suggestion:
-                    "Bind `goal` to an explicit goal ID from GOALS.md or drop out-of-scope work."
-                        .into(),
-            }),
-            Some(g) => {
-                if !known_goals.is_empty() && !known_goals.contains(g) && !terminal {
+        let item_goals = goal_refs(&item.goal);
+        if item_goals.is_empty() {
+            if !terminal {
+                findings.push(LintFinding {
+                    rule: "PLAN01_ORPHAN_WORK",
+                    severity: "error",
+                    work_id: Some(item.id.clone()),
+                    goal_id: None,
+                    message: format!("Work item {} has no goal binding", item.id),
+                    suggestion:
+                        "Bind `goal` to an explicit goal ID from GOALS.md or drop out-of-scope work."
+                            .into(),
+                });
+            }
+        } else {
+            for g in &item_goals {
+                if !known_goals.is_empty() && !known_goals.contains(g.as_str()) && !terminal {
                     findings.push(LintFinding {
                         rule: "PLAN01_ORPHAN_WORK",
                         severity: "warning",
                         work_id: Some(item.id.clone()),
-                        goal_id: Some(g.to_owned()),
+                        goal_id: Some(g.clone()),
                         message: format!(
                             "Work item {} references goal '{g}' which is not registered in goals/GOALS.md",
                             item.id
@@ -448,9 +519,8 @@ fn run_lint(
                             "Register the goal explicitly or re-bind to a declared goal.".into(),
                     });
                 }
-                *goal_coverage.entry(g.to_owned()).or_insert(0) += 1;
+                *goal_coverage.entry(g.clone()).or_insert(0) += 1;
             }
-            None => {}
         }
 
         if terminal {
@@ -487,9 +557,10 @@ fn run_lint(
             }
         }
 
+        let item_paths = scope_paths(&item.paths);
         if is_active_near_term(&item.status)
             && is_dev_kind(item.kind.as_deref())
-            && item.paths.is_empty()
+            && item_paths.is_empty()
         {
             findings.push(LintFinding {
                 rule: "PLAN04_MISSING_SCOPE_PATHS",
@@ -520,7 +591,7 @@ fn run_lint(
             }
         }
 
-        for dep_id in &item.depends_on {
+        for dep_id in &dep_ids(&item.depends_on) {
             match by_id.get(dep_id.as_str()) {
                 None => findings.push(LintFinding {
                     rule: "PLAN06_UNRESOLVED_DEP",
@@ -587,20 +658,26 @@ fn run_lint(
         });
     }
 
-    let active_devs: Vec<&LedgerWorkItem> = doc
+    let active_devs: Vec<(&LedgerWorkItem, Vec<String>, Vec<String>)> = doc
         .work_items
         .iter()
-        .filter(|w| {
-            is_active_near_term(&w.status) && is_dev_kind(w.kind.as_deref()) && !w.paths.is_empty()
+        .filter_map(|w| {
+            if is_active_near_term(&w.status) && is_dev_kind(w.kind.as_deref()) {
+                let p = scope_paths(&w.paths);
+                if !p.is_empty() {
+                    return Some((w, dep_ids(&w.depends_on), p));
+                }
+            }
+            None
         })
         .collect();
     for i in 0..active_devs.len() {
         for j in (i + 1)..active_devs.len() {
-            let a = active_devs[i];
-            let b = active_devs[j];
-            let ordered = a.depends_on.contains(&b.id) || b.depends_on.contains(&a.id);
+            let (a, a_deps, a_paths) = &active_devs[i];
+            let (b, b_deps, b_paths) = &active_devs[j];
+            let ordered = a_deps.contains(&b.id) || b_deps.contains(&a.id);
             if !ordered {
-                let shared = paths_overlap(&a.paths, &b.paths);
+                let shared = paths_overlap(a_paths, b_paths);
                 if !shared.is_empty() {
                     findings.push(LintFinding {
                         rule: "PLAN07_PARALLEL_WRITE_CONFLICT",
@@ -754,24 +831,23 @@ fn run_align(
 
     let mut orphan_count = 0usize;
     for item in &doc.work_items {
-        let g = item
-            .goal
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let item_goals = goal_refs(&item.goal);
         let done = is_terminal(&item.status);
-        match g {
-            Some(gid) if known_goals.is_empty() || known_goals.contains(gid) => {
-                let entry = per_goal.entry(gid.to_owned()).or_insert((0, 0, 0));
+        let matched: Vec<&String> = item_goals
+            .iter()
+            .filter(|gid| known_goals.is_empty() || known_goals.contains(gid.as_str()))
+            .collect();
+        if matched.is_empty() {
+            orphan_count += 1;
+        } else {
+            for gid in matched {
+                let entry = per_goal.entry(gid.clone()).or_insert((0, 0, 0));
                 entry.0 += 1;
                 if done {
                     entry.1 += 1;
                 } else {
                     entry.2 += 1;
                 }
-            }
-            _ => {
-                orphan_count += 1;
             }
         }
     }
@@ -786,14 +862,18 @@ fn run_align(
             .find(|w| w.status == "in_progress" || w.status == "claimed")
     };
 
-    let out_of_scope_edits: Vec<String> = match focus_item {
-        Some(item) if !item.paths.is_empty() => dirty_files
+    let focus_paths = focus_item
+        .map(|w| scope_paths(&w.paths))
+        .unwrap_or_default();
+    let out_of_scope_edits: Vec<String> = if !focus_paths.is_empty() {
+        dirty_files
             .iter()
             .filter(|f| !f.starts_with(".awr/") && !f.starts_with(".local/"))
-            .filter(|f| !path_within_scope(f, &item.paths))
+            .filter(|f| !path_within_scope(f, &focus_paths))
             .cloned()
-            .collect(),
-        _ => Vec::new(),
+            .collect()
+    } else {
+        Vec::new()
     };
 
     let goal_rows: Vec<Value> = per_goal
