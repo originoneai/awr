@@ -62,15 +62,31 @@ pub fn team_enabled_override() -> Result<Option<bool>> {
 }
 
 /// Resolves the Team switch for a project: the environment override first,
-/// then `[team] enabled` in `.awr/project.toml`, otherwise off.
+/// then `.awr/team-binding.json` (or `AWR_TEAM_BINDING_FILE`), then `[team] enabled`
+/// in `.awr/project.toml`, otherwise off.
 pub fn team_enabled(root: &Path) -> Result<bool> {
     if let Some(enabled) = team_enabled_override()? {
         return Ok(enabled);
+    }
+    if has_team_binding(root) {
+        return Ok(true);
     }
     if !root.join(".awr/project.toml").is_file() {
         return Ok(false);
     }
     Ok(Manifest::load(root)?.team.enabled)
+}
+
+fn has_team_binding(root: &Path) -> bool {
+    if let Ok(override_path) = std::env::var("AWR_TEAM_BINDING_FILE") {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let resolved = if p.is_absolute() { p } else { root.join(p) };
+            return resolved.is_file();
+        }
+    }
+    root.join(".awr/team-binding.json").is_file()
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

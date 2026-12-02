@@ -1,0 +1,220 @@
+use awr_core::{Error, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+use url::Url;
+
+pub const BINDING_ENV_VAR: &str = "AWR_TEAM_BINDING_FILE";
+pub const DEFAULT_BINDING_REL_PATH: &str = ".awr/team-binding.json";
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TeamBinding {
+    #[serde(default)]
+    pub version: Option<u32>,
+    pub authority_mode: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub project_key: String,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    pub mcp_url: String,
+    #[serde(default)]
+    pub web_url: Option<String>,
+    #[serde(default)]
+    pub actor_id: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    pub credential_file: String,
+    #[serde(default)]
+    pub workstream_id: Option<String>,
+    #[serde(default)]
+    pub personal_history_revision: Option<u64>,
+}
+
+impl TeamBinding {
+    pub fn validate(&self) -> Result<()> {
+        if self.authority_mode != "team_server" {
+            return Err(Error::InvalidInput(format!(
+                "unsupported team binding authority_mode: {}",
+                self.authority_mode
+            )));
+        }
+        if self.project_key.trim().is_empty()
+            || matches!(self.project_key.as_str(), "." | "..")
+            || self.project_key.chars().any(char::is_control)
+        {
+            return Err(Error::InvalidInput(
+                "team binding project_key must be a valid nonempty identifier".into(),
+            ));
+        }
+        let parsed = Url::parse(&self.mcp_url)
+            .map_err(|_| Error::InvalidInput("team binding mcp_url is not a valid URL".into()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(Error::InvalidInput(
+                "team binding mcp_url must use http or https".into(),
+            ));
+        }
+        if self.credential_file.trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "team binding credential_file must be nonempty".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn endpoint_url(&self, suffix: &str) -> Result<Url> {
+        self.validate()?;
+        let base = self.mcp_url.trim_end_matches('/');
+        let root = base.strip_suffix("/mcp").unwrap_or(base);
+        let full = format!("{root}/{suffix}");
+        Url::parse(&full).map_err(|_| {
+            Error::InvalidInput(format!(
+                "invalid Team {suffix} endpoint derived from mcp_url"
+            ))
+        })
+    }
+
+    pub fn query_url(&self) -> Result<Url> {
+        self.endpoint_url("query")
+    }
+
+    pub fn command_url(&self) -> Result<Url> {
+        self.endpoint_url("command")
+    }
+
+    pub fn read_bearer_token(&self, project_root: &Path) -> Result<String> {
+        let raw_path = PathBuf::from(&self.credential_file);
+        let path = if raw_path.is_absolute() {
+            raw_path
+        } else {
+            project_root.join(raw_path)
+        };
+        let raw = fs::read_to_string(&path).map_err(|_| {
+            Error::InvalidInput(format!(
+                "could not read Team credential file: {}",
+                path.display()
+            ))
+        })?;
+        let token = raw.trim_end_matches(&['\r', '\n'][..]).to_owned();
+        validate_bearer_token(&token)?;
+        Ok(token)
+    }
+
+    pub fn summary_json(&self) -> Value {
+        json!({
+            "authority_mode": self.authority_mode,
+            "project_id": self.project_id,
+            "project_key": self.project_key,
+            "tenant_id": self.tenant_id,
+            "mcp_url": self.mcp_url,
+            "web_url": self.web_url,
+            "actor_id": self.actor_id,
+            "client_id": self.client_id,
+            "workstream_id": self.workstream_id,
+            "personal_history_revision": self.personal_history_revision,
+        })
+    }
+}
+
+pub fn validate_bearer_token(token: &str) -> Result<()> {
+    let data = token.trim_end_matches('=');
+    if data.is_empty()
+        || !data
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+    {
+        return Err(Error::InvalidInput(
+            "Team Bearer credential must be a nonempty valid RFC 6750 token".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn binding_file_path(project: &Path) -> PathBuf {
+    if let Ok(override_path) = std::env::var(BINDING_ENV_VAR) {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return if p.is_absolute() { p } else { project.join(p) };
+        }
+    }
+    project.join(DEFAULT_BINDING_REL_PATH)
+}
+
+pub fn load_project_binding(project: &Path) -> Result<Option<TeamBinding>> {
+    let path = binding_file_path(project);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        Error::InvalidInput(format!(
+            "failed to read Team binding file {}: {e}",
+            path.display()
+        ))
+    })?;
+    let binding: TeamBinding = serde_json::from_str(&raw).map_err(|e| {
+        Error::InvalidInput(format!(
+            "invalid Team binding JSON in {}: {e}",
+            path.display()
+        ))
+    })?;
+    binding.validate()?;
+    Ok(Some(binding))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binding_derives_query_and_command_urls() {
+        let binding = TeamBinding {
+            version: Some(1),
+            authority_mode: "team_server".into(),
+            project_id: Some("01M1".into()),
+            project_key: "awr".into(),
+            tenant_id: Some("originone".into()),
+            mcp_url: "https://beta.awr.example/v1/projects/awr/mcp".into(),
+            web_url: Some("https://beta.awr.example/projects/awr".into()),
+            actor_id: Some("dev-1".into()),
+            client_id: Some("cli-1".into()),
+            credential_file: "/tmp/token".into(),
+            workstream_id: None,
+            personal_history_revision: None,
+        };
+        assert_eq!(
+            binding.query_url().unwrap().as_str(),
+            "https://beta.awr.example/v1/projects/awr/query"
+        );
+        assert_eq!(
+            binding.command_url().unwrap().as_str(),
+            "https://beta.awr.example/v1/projects/awr/command"
+        );
+    }
+
+    #[test]
+    fn binding_rejects_non_team_server_mode_and_bad_tokens() {
+        let mut binding = TeamBinding {
+            version: Some(1),
+            authority_mode: "source_first".into(),
+            project_id: None,
+            project_key: "awr".into(),
+            tenant_id: None,
+            mcp_url: "https://beta.awr.example/v1/projects/awr/mcp".into(),
+            web_url: None,
+            actor_id: None,
+            client_id: None,
+            credential_file: "/tmp/token".into(),
+            workstream_id: None,
+            personal_history_revision: None,
+        };
+        assert!(binding.validate().is_err());
+        binding.authority_mode = "team_server".into();
+        assert!(binding.validate().is_ok());
+
+        assert!(validate_bearer_token("valid_token-123.abc==").is_ok());
+        assert!(validate_bearer_token("").is_err());
+        assert!(validate_bearer_token("bad token with space").is_err());
+    }
+}

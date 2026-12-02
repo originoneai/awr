@@ -251,6 +251,26 @@ pub fn status_with_scope(
         ));
     }
     let root = root.canonicalize()?;
+    if let Some(binding) = crate::team::binding::load_project_binding(&root)? {
+        let next_action = "Project uses Team authority; run `awr team status` or `awr team work next` for live Team state.";
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "authority_mode": "team_connected",
+                    "team_binding": binding.summary_json(),
+                    "next_action": next_action,
+                }))?
+            );
+        } else {
+            println!(
+                "Project uses Team authority ({}, {}).\nNext: {next_action}",
+                binding.project_key, binding.mcp_url
+            );
+        }
+        return Ok(());
+    }
     let query = match QueryProject::open_read(&root, cached) {
         Ok(query) => query,
         Err(error) => {

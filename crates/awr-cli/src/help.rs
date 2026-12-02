@@ -233,6 +233,8 @@ static TEAM_GROUPS: &[Group] = &[
         name: "inspection",
         title: "Team inspection",
         commands: &[
+            ("status", "Show Team binding mode and service connectivity"),
+            ("query", "Send a raw JSON read query to the Team service"),
             ("capabilities", "Inspect local or service capabilities"),
             (
                 "session inspect",
@@ -266,6 +268,8 @@ static TEAM_GROUPS: &[Group] = &[
 // it is assigned to a Team help group.
 #[cfg(test)]
 static TEAM_COMMAND_PATHS: &[&str] = &[
+    "status",
+    "query",
     "capabilities",
     "workstream list",
     "work next",
