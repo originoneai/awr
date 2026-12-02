@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use url::Url;
 
 pub const BINDING_ENV_VAR: &str = "AWR_TEAM_BINDING_FILE";
+pub const MODE_ENV_VAR: &str = "AWR_MODE";
 pub const DEFAULT_BINDING_REL_PATH: &str = ".awr/team-binding.json";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -143,6 +144,11 @@ pub fn binding_file_path(project: &Path) -> PathBuf {
 }
 
 pub fn load_project_binding(project: &Path) -> Result<Option<TeamBinding>> {
+    if let Ok(mode) = std::env::var(MODE_ENV_VAR) {
+        if mode.trim().eq_ignore_ascii_case("personal") {
+            return Ok(None);
+        }
+    }
     let path = binding_file_path(project);
     if !path.is_file() {
         return Ok(None);

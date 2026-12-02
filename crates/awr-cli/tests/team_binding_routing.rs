@@ -346,4 +346,38 @@ fn team_connected_ready_doctor_and_context_compile_do_not_hit_fenced_state_db() 
         assert_eq!(val["ok"], true, "{args:?}: {val}");
         assert_eq!(val["authority_mode"], "team_connected", "{args:?}: {val}");
     }
+
+    // Offline graceful fallback when remote Team server is unreachable
+    let out = Command::new(awr())
+        .args([
+            "--project",
+            root.to_str().unwrap(),
+            "team",
+            "status",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["authority_mode"], "team_connected");
+    assert_eq!(val["live"]["connected"], false);
+    assert_eq!(val["live"]["offline_fallback"], true);
+
+    // Explicit AWR_MODE=personal switches to personal view without moving team-binding.json
+    let out = Command::new(awr())
+        .env("AWR_MODE", "personal")
+        .args([
+            "--project",
+            root.to_str().unwrap(),
+            "team",
+            "status",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["authority_mode"], "personal");
+    assert!(val["team_binding"].is_null());
 }
