@@ -75,7 +75,7 @@ The work-item table and graph detail panel support the graph views. Queue items 
 
 ### Change a task’s status in the bundled Hub
 
-Open a task in a local project. Expand **Change task status** and choose **Cancel task**
+Open a task in a local project. Select **Change task status** beside the current status, then **Cancel task**
 when the work is no longer needed. For eligible work covered by the project's
 ordinary-work policy, choose **Mark as completed** and review the acceptance
 criteria. Enter the cancellation reason or completion basis, then choose

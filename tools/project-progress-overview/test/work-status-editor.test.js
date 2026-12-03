@@ -7,20 +7,36 @@ const { tFor } = require('./fixtures/project-map/helpers.js');
 const editor = require('../public/project-map/status-editor.js');
 
 function open(overrides, save, snapshotRevision = 12) {
-  const { container } = createPage('<section class="pm-d-sec"></section>');
+  const { container } = createPage('<header><div class="pm-d-key"></div><h2>Notes</h2></header><section class="pm-d-sec"></section>');
   const work = { external_key: 'NOTES', status: 'planned', freshness: 'fresh', active_claims: [],
     source_ref: { source_fingerprint: 'source-fingerprint' }, ordinary_work_policy: { work_items: ['NOTES'] }, ...overrides };
   editor.mount(container, 'NOTES', { work, project_revision: 12, acceptance: ['Review <the notes>'] }, snapshotRevision, tFor('en'), save);
   return container;
 }
 
-test('each task starts with its status actions inside a closed disclosure', () => {
-  const details = open({}).querySelector('details.pm-status-editor');
-  assert.equal(details.hasAttribute('open'), false);
-  assert.equal(details.children[0].tagName.toLowerCase(), 'summary');
-  assert.equal(details.children[0].textContent, 'Change task status');
-  assert.ok(details.querySelector('button[data-action="cancelled"]'));
-  assert.ok(details.querySelector('button[data-action="completed"]'));
+test('the status button beside the badge opens the choices and Escape returns focus without discarding the draft', () => {
+  const host = open({}, () => assert.fail('Unexpected save'));
+  const trigger = host.querySelector('.pm-d-key button');
+  const panel = host.querySelector('.pm-status-editor');
+  assert.equal(trigger.textContent, 'Change task status');
+  assert.equal(trigger.getAttribute('aria-controls'), panel.id);
+  assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(panel.hidden, true);
+  trigger.click();
+  assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+  assert.equal(panel.hidden, false);
+  panel.querySelector('button[data-action="cancelled"]').click();
+  const reason = panel.querySelector('textarea');
+  reason.value = 'No longer needed';
+  assert.equal(fire(reason, 'keydown', { key: 'Escape' }), false);
+  assert.equal(panel.hidden, true);
+  assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(host.ownerDocument.activeElement, trigger);
+  trigger.click();
+  assert.equal(panel.querySelector('form').hidden, false);
+  assert.equal(reason.value, 'No longer needed');
+  trigger.click();
+  assert.equal(panel.hidden, true);
 });
 
 test('the form binds the displayed source revision, acceptance and reason to an explicit save', async () => {

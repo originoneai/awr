@@ -237,8 +237,9 @@ path and provides instructions for your Agent. **Delete** hides a card persisten
 Use **Refresh projects** when needed; the list does not poll every minute.
 
 Opening a project reads its latest recorded SQLite state. **Sync project sources**
-is the explicit action for importing source-file changes. On `main`, open a task’s **Change task status** section to cancel it or confirm
-completion for work covered by the project’s ordinary-work policy.
+is the explicit action for importing source-file changes. On `main`, select **Change task status**
+beside the current status to cancel a task or confirm completion for work covered
+by the project’s ordinary-work policy.
 
 ## Architecture
 

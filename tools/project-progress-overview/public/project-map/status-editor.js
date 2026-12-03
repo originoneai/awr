@@ -11,10 +11,32 @@
       || !['planned', 'ready', 'claimed', 'in_progress', 'blocked'].includes(work.status)
       || !Number.isSafeInteger(data.project_revision) || !work.source_ref?.source_fingerprint) return;
 
-    const panel = host.ownerDocument.createElement('details');
+    const panel = host.ownerDocument.createElement('section');
     panel.className = 'pm-d-sec pm-status-editor';
-    panel.innerHTML = `<summary>${esc(t('progress.status.change'))}</summary>`;
+    panel.setAttribute('id', 'pm-drawer-status-editor');
+    panel.hidden = true;
+    const trigger = host.ownerDocument.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'pm-status-trigger';
+    trigger.textContent = t('progress.status.change');
+    trigger.setAttribute('aria-controls', panel.id);
+    trigger.setAttribute('aria-expanded', 'false');
+    host.querySelector('.pm-d-key').appendChild(trigger);
     host.insertBefore(panel, host.querySelector('.pm-d-sec'));
+    function setOpen(open) {
+      panel.hidden = !open;
+      trigger.setAttribute('aria-expanded', String(open));
+    }
+    trigger.addEventListener('click', () => setOpen(panel.hidden));
+    function onEscape(event) {
+      if (event.key !== 'Escape' || panel.hidden) return;
+      event.stopPropagation();
+      event.preventDefault();
+      setOpen(false);
+      trigger.focus();
+    }
+    trigger.addEventListener('keydown', onEscape);
+    panel.addEventListener('keydown', onEscape);
     if (data.project_revision !== snapshotRevision || work.active_claims?.length) {
       const note = host.ownerDocument.createElement('p');
       note.textContent = t(data.project_revision !== snapshotRevision ? 'progress.status.stale' : 'progress.status.claimed');

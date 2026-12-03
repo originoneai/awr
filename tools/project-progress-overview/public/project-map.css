@@ -52,18 +52,18 @@
   color: var(--pm-ink, var(--ink));
   box-shadow: 0 4px 16px rgb(27 63 118 / 4%);
 }
-.table.pm-support-card > summary, .pm-note-card > summary, .pm-status-editor > summary {
+.table.pm-support-card > summary, .pm-note-card > summary {
   display: flex; align-items: center; gap: 12px;
   padding: 18px 20px; cursor: pointer; list-style: none;
   color: var(--pm-ink, var(--ink)); font-size: 14px; font-weight: 600;
 }
-:is(.pm-support-card, .pm-note-card, .pm-status-editor) > summary::-webkit-details-marker { display: none; }
-:is(.pm-support-card, .pm-note-card, .pm-status-editor) > summary::before {
+.pm-support-card > summary::-webkit-details-marker, .pm-note-card > summary::-webkit-details-marker { display: none; }
+.pm-support-card > summary::before, .pm-note-card > summary::before {
   content: ''; width: 7px; height: 7px; flex: none;
   border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
   transform: rotate(-45deg); color: var(--pm-muted, var(--muted));
 }
-:is(.pm-support-card, .pm-note-card, .pm-status-editor)[open] > summary::before { transform: rotate(45deg); }
+.pm-support-card[open] > summary::before, .pm-note-card[open] > summary::before { transform: rotate(45deg); }
 .pm-summary-hint { margin-left: auto; color: var(--pm-faint, var(--faint)); font-size: 12px; font-weight: 400; }
 .pm-summary-count { margin-left: auto; color: var(--pm-faint, var(--faint)); font: 12px ui-monospace, monospace; }
 .table.pm-support-card > .scroll {
@@ -126,12 +126,27 @@
 }
 
 /* Task status actions in the local project drawer. */
+.pm-status-trigger {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 32px; margin-inline-start: auto; padding: 5px 11px; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--pm-accent) 42%, var(--pm-line));
+  background: color-mix(in srgb, var(--pm-accent) 6%, var(--pm-surface)); color: var(--pm-accent);
+  font: 600 13px/1.4 var(--f-ui); cursor: pointer;
+}
+.pm-status-trigger:hover, .pm-status-trigger[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--pm-accent) 12%, var(--pm-surface)); border-color: var(--pm-accent);
+}
+.pm-status-trigger::after {
+  content: ''; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+.pm-status-trigger[aria-expanded="true"]::after { transform: translateY(2px) rotate(225deg); }
+@media (max-width: 768px), (pointer: coarse) {
+  .pm-status-trigger { min-height: 44px; }
+}
 .pm-status-editor {
   --pm-complete: #197459;
-  border: 1px solid var(--pm-line); border-radius: 12px; background: var(--pm-surface-2);
 }
-.pm-status-editor > summary { min-height: 44px; padding: 8px 16px; border-radius: inherit; }
-.pm-status-editor > :not(summary) { padding: 0 16px 16px; }
 @media (prefers-color-scheme: dark) {
   .pm-status-editor { --pm-complete: #78d8b4; }
 }
@@ -161,7 +176,10 @@
 [data-action="cancelled"] .pm-status-icon::before { width: 10px; height: 10px; border: 1.7px solid currentColor; border-radius: 2px; }
 .pm-status-editor .pm-status-note, .pm-status-editor > p { color: var(--pm-muted); font-size: 12px; }
 .pm-scope .pm-status-editor p.pm-status-note { margin: 10px 0 0; }
-.pm-status-editor form { display: grid; gap: 14px; }
+.pm-status-editor form {
+  display: grid; gap: 14px; padding: 16px;
+  border: 1px solid var(--pm-line); border-radius: 12px; background: var(--pm-surface-2);
+}
 .pm-status-heading, .pm-status-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .pm-scope .pm-status-editor .pm-status-heading h3 { display: flex; align-items: center; gap: 8px; margin: 0; }
 .pm-status-heading h3:focus { outline: none; }
