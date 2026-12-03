@@ -123,7 +123,7 @@ export function InboxHumanActions({ entry }: InboxHumanActionsProps) {
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: MOTION.duration.fast, ease: MOTION.ease.appleOut }}
       data-testid="inbox-tga004-actions"
-      className="mt-4 rounded-xl border border-[var(--lm-hairline)] bg-[var(--craft-color-surface-subtle,rgba(15,23,42,0.03))] p-3.5"
+      className="mt-4 rounded-xl border border-[var(--lm-hairline)] bg-[var(--craft-color-surface-subtle)] p-3.5"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-[12px] font-semibold text-[var(--craft-color-ink)]">
@@ -162,7 +162,7 @@ export function InboxHumanActions({ entry }: InboxHumanActionsProps) {
             onChange={(e) => setNote(e.target.value)}
             placeholder="可选：填写评审意见、批准说明或异常核查备注…"
             aria-label="处理意见或备注"
-            className="w-full rounded-lg border border-[var(--lm-hairline)] bg-[var(--craft-color-surface,#fff)] px-3 py-1.5 text-[13px] text-[var(--craft-color-ink)] focus:border-[var(--lm-accent)] focus:outline-none"
+            className="w-full rounded-lg border border-[var(--lm-hairline)] bg-[var(--craft-color-surface)] px-3 py-1.5 text-[13px] text-[var(--craft-color-ink)] focus:border-[var(--lm-accent)] focus:outline-none"
           />
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -186,7 +186,7 @@ export function InboxHumanActions({ entry }: InboxHumanActionsProps) {
               disabled={busy}
               data-testid="tga004-return"
               onClick={() => void submit('return')}
-              className="lm-press inline-flex items-center gap-1.5 rounded-lg border border-[var(--lm-hairline)] bg-[var(--craft-color-surface,#fff)] px-3 py-1.5 text-[12px] font-medium text-[var(--craft-color-ink)] disabled:opacity-50"
+              className="lm-press inline-flex items-center gap-1.5 rounded-lg border border-[var(--lm-hairline)] bg-[var(--craft-color-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--craft-color-ink)] disabled:opacity-50"
             >
               <IconX size={13} />
               <span>退回修改</span>

@@ -177,7 +177,7 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
             <select
               value={role}
               onChange={(e) => setRole(e.target.value as typeof role)}
-              className="w-full rounded-lg border border-[var(--lm-hairline)] bg-[var(--craft-color-surface,#fff)] px-3 py-2 text-[13px] focus:border-[var(--lm-accent)] focus:outline-none"
+              className="w-full rounded-lg border border-[var(--lm-hairline)] bg-[var(--craft-color-surface)] px-3 py-2 text-[13px] focus:border-[var(--lm-accent)] focus:outline-none"
             >
               <option value="developer">developer（认领、开发、提交评审与规划建议）</option>
               <option value="reviewer">reviewer（独立评审裁决）</option>

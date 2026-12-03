@@ -164,13 +164,13 @@ export function ProjectDocumentLibrary({ project, unsupportedFallback }: { proje
         {data ? <Typography.Text type="secondary">{t('knowledge.libraryCount', { count: data.total })}</Typography.Text> : null}
         <Button onClick={reset} aria-label={t('knowledge.refreshLibrary')} loading={library.isFetching}>{t('knowledge.refreshLibrary')}</Button>
       </Space>
-      {data ? <Typography.Paragraph type="secondary" style={{ marginBottom: 0, marginTop: 12 }}>
+      {data?.as_of?.at_unix_ms != null ? <Typography.Paragraph type="secondary" style={{ marginBottom: 0, marginTop: 12 }}>
         {t('knowledge.libraryUpdated', { time: formatUnixMs(data.as_of.at_unix_ms, i18n.language) })}
       </Typography.Paragraph> : null}
     </Card>
     {library.isError ? <Alert type="warning" showIcon title={t('knowledge.libraryFailed')} /> : null}
     {library.isPending || !library.isFetchedAfterMount && !library.isError ? <Typography.Text type="secondary">{t('common.loading')}</Typography.Text> : null}
-    {data && documents.length === 0 ? <ObservationEmpty readAtUnixMs={data.as_of.at_unix_ms} /> : null}
+    {data && documents.length === 0 ? <ObservationEmpty readAtUnixMs={data.as_of?.at_unix_ms} /> : null}
     {documents.length > 0 ? <Row gutter={[16, 16]} style={{ width: '100%' }}>
       <Col xs={24} lg={8}>
         <Card size="small" title={t('knowledge.sources')}>

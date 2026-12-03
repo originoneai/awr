@@ -76,7 +76,7 @@ function GoalValues({ values, project }: { values?: WorkContractValue[]; project
         if (text && /^[A-Za-z0-9][A-Za-z0-9_.-]{1,64}$/.test(text)) {
           return (
             <Link key={`${text}-${idx}`} to={`/projects/${encodeURIComponent(project)}?tab=knowledge`}>
-              <Tag color="blue">{text}</Tag>
+              <Tag>{text}</Tag>
             </Link>
           );
         }
