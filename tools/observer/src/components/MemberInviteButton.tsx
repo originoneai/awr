@@ -1,8 +1,49 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Check, Copy, Plus, UserPlus, X } from 'lucide-react';
 import { overviewQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
+
+function IconCheck({ size = 12 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polyline points="20 6 9 17 4 12" />
+    </svg>
+  );
+}
+function IconCopy({ size = 12 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </svg>
+  );
+}
+function IconPlus({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <line x1="12" y1="5" x2="12" y2="19" />
+      <line x1="5" y1="12" x2="19" y2="12" />
+    </svg>
+  );
+}
+function IconUserPlus({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+      <circle cx="8.5" cy="7" r="4" />
+      <line x1="20" y1="8" x2="20" y2="14" />
+      <line x1="23" y1="11" x2="17" y2="11" />
+    </svg>
+  );
+}
+function IconX({ size = 15 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <line x1="18" y1="6" x2="6" y2="18" />
+      <line x1="6" y1="6" x2="18" y2="18" />
+    </svg>
+  );
+}
 
 interface MemberInviteButtonProps {
   projectKey: string | null;
@@ -85,7 +126,7 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
         }}
         className="lm-press inline-flex h-[32px] items-center gap-1.5 rounded-lg bg-[var(--lm-accent)] px-3 text-[12.5px] font-semibold text-white"
       >
-        <UserPlus size={14} aria-hidden="true" />
+        <IconUserPlus size={14} />
         <span>邀请成员</span>
       </button>
 
@@ -110,7 +151,7 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
             aria-label="关闭弹窗"
             className="lm-press inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--craft-color-ink-muted)] hover:bg-black/5"
           >
-            <X size={15} aria-hidden="true" />
+            <IconX size={15} />
           </button>
         </div>
 
@@ -149,7 +190,7 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
             type="submit"
             className="lm-press inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--lm-accent)] px-4 py-2 text-[13px] font-semibold text-white"
           >
-            <Plus size={14} aria-hidden="true" />
+            <IconPlus size={14} />
             <span>生成一次性入组命令</span>
           </button>
 
@@ -162,7 +203,7 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
                   onClick={() => void handleCopy()}
                   className="lm-press inline-flex items-center gap-1 text-[var(--lm-accent)]"
                 >
-                  {copied ? <Check size={12} /> : <Copy size={12} />}
+                  {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
                   <span>{copied ? '已复制' : '复制'}</span>
                 </button>
               </div>

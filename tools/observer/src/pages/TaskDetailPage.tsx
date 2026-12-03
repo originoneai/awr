@@ -1,6 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
 import { Button, Spin } from 'antd';
-import { ArrowLeft } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { Notice } from '../components/display';
@@ -13,6 +12,15 @@ import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
 import type { TeamWork } from '../lib/types';
 
+function IconArrowLeft({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <line x1="19" y1="12" x2="5" y2="12" />
+      <polyline points="12 19 5 12 12 5" />
+    </svg>
+  );
+}
+
 export function TaskDetailPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
@@ -21,8 +29,8 @@ export function TaskDetailPage() {
   const { projectKey } = useScope();
   const { revoked } = useRevocation();
   const projects = useQuery(projectsQueryOptions(revoked));
-  const onlyProject = projects.data?.projects.length === 1 ? projects.data.projects[0].key : null;
-  const project = projectKey || searchParams.get('scope') || onlyProject || '';
+  const defaultProject = projects.data?.projects[0]?.key ?? null;
+  const project = projectKey || searchParams.get('scope') || defaultProject || '';
   const reviewRoundId = searchParams.get('round');
 
   const overview = useQuery({
@@ -57,7 +65,7 @@ export function TaskDetailPage() {
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
         <Button
           type="text"
-          icon={<ArrowLeft size={14} />}
+          icon={<IconArrowLeft size={14} />}
           style={{ paddingInline: 4 }}
           onClick={() => {
             if (window.history.length > 1) navigate(-1);
@@ -70,9 +78,9 @@ export function TaskDetailPage() {
           <Button type="link" size="small">{t('project.tabs.plan')}</Button>
         </Link>
       </div>
-      {!project || (overview.isPending && !matchedWork) ? (
+      {projects.isPending || (Boolean(project) && overview.isPending && !matchedWork) ? (
         <div style={{ padding: 32, textAlign: 'center' }}><Spin /></div>
-      ) : overview.isError && !fallbackWork ? (
+      ) : !project || (overview.isError && !fallbackWork) ? (
         <Notice tone="warning">{t('workPlan.partialDescription')}</Notice>
       ) : (
         <>

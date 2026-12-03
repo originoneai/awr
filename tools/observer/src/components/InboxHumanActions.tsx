@@ -1,9 +1,41 @@
 import { useState } from 'react';
-import { Check, ShieldAlert, Unlock, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import { MOTION } from '../design/motion';
 import { ApiError, apiPost } from '../lib/api';
 import type { InboxEntry } from '../lib/inbox-model';
+
+function IconCheck({ size = 13 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polyline points="20 6 9 17 4 12" />
+    </svg>
+  );
+}
+function IconX({ size = 13 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <line x1="18" y1="6" x2="6" y2="18" />
+      <line x1="6" y1="6" x2="18" y2="18" />
+    </svg>
+  );
+}
+function IconUnlock({ size = 13 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+      <path d="M7 11V7a5 5 0 0 1 9.9-1" />
+    </svg>
+  );
+}
+function IconShieldAlert({ size = 13 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+      <line x1="12" y1="8" x2="12" y2="12" />
+      <line x1="12" y1="16" x2="12.01" y2="16" />
+    </svg>
+  );
+}
 
 type HumanActionEntry = Pick<InboxEntry, 'key' | 'kind' | 'projectKey' | 'taskId'>;
 
@@ -136,7 +168,7 @@ export function InboxHumanActions({ entry }: InboxHumanActionsProps) {
               onClick={() => void submit('approve')}
               className="lm-press inline-flex items-center gap-1.5 rounded-lg bg-[var(--lm-accent)] px-3 py-1.5 text-[12px] font-semibold text-white disabled:opacity-50"
             >
-              <Check size={13} aria-hidden="true" />
+              <IconCheck size={13} />
               <span>
                 {entry.kind === 'plan-approval'
                   ? '批准规划'
@@ -152,7 +184,7 @@ export function InboxHumanActions({ entry }: InboxHumanActionsProps) {
               onClick={() => void submit('return')}
               className="lm-press inline-flex items-center gap-1.5 rounded-lg border border-[var(--lm-hairline)] bg-[var(--craft-color-surface,#fff)] px-3 py-1.5 text-[12px] font-medium text-[var(--craft-color-ink)] disabled:opacity-50"
             >
-              <X size={13} aria-hidden="true" />
+              <IconX size={13} />
               <span>退回修改</span>
             </button>
             <button
@@ -162,13 +194,13 @@ export function InboxHumanActions({ entry }: InboxHumanActionsProps) {
               onClick={() => void submit('reconcile')}
               className="lm-press inline-flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-[12px] font-medium text-red-600 dark:text-red-400 disabled:opacity-50"
             >
-              <Unlock size={13} aria-hidden="true" />
+              <IconUnlock size={13} />
               <span>解除异常锁定</span>
             </button>
           </div>
           {errorText && (
             <div role="alert" className="inline-flex items-center gap-1.5 text-[12px] text-red-600 dark:text-red-400">
-              <ShieldAlert size={13} aria-hidden="true" />
+              <IconShieldAlert size={13} />
               <span>{errorText}</span>
             </div>
           )}
