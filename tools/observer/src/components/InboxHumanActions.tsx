@@ -5,8 +5,10 @@ import { MOTION } from '../design/motion';
 import { ApiError, apiPost } from '../lib/api';
 import type { InboxEntry } from '../lib/inbox-model';
 
+type HumanActionEntry = Pick<InboxEntry, 'key' | 'kind' | 'projectKey' | 'taskId'>;
+
 interface InboxHumanActionsProps {
-  entry: InboxEntry;
+  entry: HumanActionEntry;
 }
 
 interface ActionResult {
@@ -17,7 +19,7 @@ interface ActionResult {
 }
 
 function mapActionToOp(
-  entry: InboxEntry,
+  entry: HumanActionEntry,
   decision: 'approve' | 'return' | 'reconcile',
 ): { op: string; label: string; wireDecision: string } {
   if (decision === 'reconcile') {

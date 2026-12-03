@@ -1,11 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { Check, Copy, Plus, UserPlus, X } from 'lucide-react';
+import { overviewQueryOptions } from '../lib/queries';
+import { useRevocation } from '../lib/revocation';
 
 interface MemberInviteButtonProps {
   projectKey: string | null;
 }
 
 export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
+  const { revoked } = useRevocation();
+  const overview = useQuery({
+    ...overviewQueryOptions(projectKey, revoked),
+    enabled: Boolean(projectKey) && !revoked,
+  });
   const [open, setOpen] = useState(false);
   const [actorName, setActorName] = useState('');
   const [role, setRole] = useState<'developer' | 'reviewer' | 'supervisor' | 'observer'>('developer');
@@ -44,9 +52,13 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
       .toLowerCase()
       .replace(/[^a-z0-9_-]/g, '-') || 'member';
     const key = projectKey || 'awr';
+    const remoteMcp = overview.data?.mcp_url;
     const origin = typeof window !== 'undefined' ? window.location.origin : 'https://team.awr.local';
+    const baseMcp = typeof remoteMcp === 'string' && remoteMcp.startsWith('http')
+      ? remoteMcp.replace(/\/$/, '')
+      : `${origin}/v1/projects/${key}/mcp`;
     setCommand(
-      `AWR_TEAM_TOKEN=<ONE_TIME_TOKEN> awr team join "${origin}/v1/projects/${key}/mcp?actor_id=${stem}&role=${role}"`,
+      `AWR_TEAM_TOKEN=<ONE_TIME_TOKEN> awr team join "${baseMcp}?actor_id=${stem}&role=${role}"`,
     );
     setCopied(false);
   };

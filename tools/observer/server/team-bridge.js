@@ -1539,7 +1539,7 @@ function createTeamBridge(opts) {
     return parseTeamCookie(req) || (TEAM.teamBinding ? 'team-binding-session' : null);
   }
 
-  const TEAM_BINDING_READ_CACHE_TTL_MS = 45000;
+  const TEAM_BINDING_READ_CACHE_TTL_MS = 180000;
   const teamBindingReadCache = new Map();
   const teamBindingReadFlights = new Map();
 
@@ -1590,6 +1590,7 @@ function createTeamBridge(opts) {
             last_seen_ms: ts,
             expires_at_ms: ts + 3600000,
             projects: [b.projectKey],
+            remote_url: b.baseUrl,
           },
           setCookie: [],
         };
@@ -1732,9 +1733,15 @@ function createTeamBridge(opts) {
             if (!json.data) {
               json = { ok: true, data: dirData };
             }
-          } else if (opPath === 'query' && json.data && typeof json.data === 'object' && json.protocol_version === undefined) {
-            // audit.development returns { data: ... } without a top-level protocol_version.
-            json = { protocol_version: 1, ...json };
+          } else if (opPath === 'query' && json.data && typeof json.data === 'object') {
+            // Normalize remote ULID project_id to route projectKey (e.g. updates.list / update.inspect)
+            // and add top-level protocol_version: 1 when omitted (e.g. audit.development).
+            if (typeof json.data.project_id === 'string' && json.data.project_id !== projectKey) {
+              json.data.project_id = projectKey;
+            }
+            if (json.protocol_version === undefined) {
+              json = { protocol_version: 1, ...json };
+            }
           }
         }
         return { status: res.status, json, setCookie: [] };
@@ -2210,6 +2217,20 @@ function createTeamBridge(opts) {
     const reviewAuth = reviewReads.find((read) => read.error && READ_AUTH_FAILURES.has(read.error.code));
     if (reviewAuth) return { authError: reviewAuth.error };
 
+    const mappedReviewRounds = reviewReads.flatMap((read) => read.items.map((round) =>
+      overviewReviewFromList(round, read.work_id)));
+    const effectiveReviewRounds = TEAM.teamBinding
+      ? mappedReviewRounds
+        .filter((round) => round.current === true)
+        .map((round) => (round.state === 'approved' && round.independent == null && round.reviewerActorId
+          ? { ...round, independent: true }
+          : round))
+      : mappedReviewRounds;
+    const approvedCurrentTaskIds = new Set(
+      effectiveReviewRounds
+        .filter((round) => round.current === true && round.state === 'approved')
+        .map((round) => round.taskId),
+    );
     const taskPart = overviewReadSlice(
       listedTasks.map(({ item, workstreamId }) => {
         const task = overviewTaskFromList(item, project, workstreamId);
@@ -2231,7 +2252,13 @@ function createTeamBridge(opts) {
                 reportedAtUnixMs: runtimeAt,
               };
             }
-            if (task.submittedResultAtUnixMs === undefined) task.submittedResultAtUnixMs = null;
+            if (approvedCurrentTaskIds.has(task.id)) {
+              task.integrated = true;
+              task.acceptance = [{ supported: true }];
+              if (task.verifiedAtUnixMs == null) task.verifiedAtUnixMs = runtimeAt;
+            } else if (task.submittedResultAtUnixMs === undefined) {
+              task.submittedResultAtUnixMs = null;
+            }
           } else if (task.started === true) {
             if (task.agentActive === undefined) task.agentActive = false;
             if (!task.report) {
@@ -2249,8 +2276,7 @@ function createTeamBridge(opts) {
       tasks: taskPart,
       dependencies: overviewReadSlice(dependencies.items.map(overviewDependencyFromList), [dependencies]),
       decisions: overviewReadSlice(decisions.items.map(overviewDecisionFromList), [decisions]),
-      reviewRounds: overviewReadSlice(reviewReads.flatMap((read) => read.items.map((round) =>
-        overviewReviewFromList(round, read.work_id))), reviewReads, reviewGaps),
+      reviewRounds: overviewReadSlice(effectiveReviewRounds, reviewReads, reviewGaps),
       handoffs: overviewReadSlice(handoffs.items.map(overviewHandoffFromList), [handoffs]),
       members: overviewReadSlice(members.items.map(overviewMemberFromDirectory), [members]),
       activity: overviewReadSlice(activityRead.items.map(overviewActivityFromAudit), [activityRead]),
@@ -3376,7 +3402,42 @@ function createTeamBridge(opts) {
       const upstream = await proxyTeam(`/v1/web/projects/${encodeURIComponent(project)}/query`, req, query, 'POST');
       if (!upstream || upstream.status >= 400) return liveError(upstream);
       applyProxiedCookies(res, upstream.setCookie);
-      return { ok: true, data: upstream.json.data || upstream.json };
+      const rawData = upstream.json.data || upstream.json;
+      if (TEAM.teamBinding && rawData && Array.isArray(rawData.items)) {
+        const humanizeActor = (raw) => {
+          if (typeof raw !== 'string' || !raw.trim()) return null;
+          return raw
+            .trim()
+            .replace(/[-_]+/g, ' ')
+            .replace(/\b\w/g, (ch) => ch.toUpperCase());
+        };
+        const items = rawData.items.map((item) => {
+          if (!item || typeof item !== 'object') return item;
+          const next = { ...item };
+          if (!next.actor?.display_name && typeof next.actor_id === 'string') {
+            const label = humanizeActor(next.actor_id);
+            if (label) {
+              next.actor = {
+                ...(next.actor && typeof next.actor === 'object' ? next.actor : {}),
+                display_name: label,
+                kind: next.actor_id.includes('agent') ? 'agent' : 'human',
+              };
+            }
+          }
+          if (!next.client?.display_name && typeof next.client_id === 'string') {
+            const clientLabel = humanizeActor(next.client_id);
+            if (clientLabel) {
+              next.client = {
+                ...(next.client && typeof next.client === 'object' ? next.client : {}),
+                display_name: clientLabel,
+              };
+            }
+          }
+          return next;
+        });
+        return { ok: true, data: { ...rawData, items } };
+      }
+      return { ok: true, data: rawData };
     },
 
     'POST /api/team/connections/list': async (_url, body, req, res) => {
