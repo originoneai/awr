@@ -783,8 +783,12 @@ pub fn run(args: &CapabilitiesArgs, json_output: bool) -> Result<()> {
             "schema_validation_required": true},
         "source_adapters": awr_source::SOURCE_ADAPTERS.iter().map(|id| json!({
             "id": id, "read": true,
-            "write_mode": match *id { "yaml-ledger-v1" => "lossless_supported_fields", "markdown-ledger-v1" => "stable_id_table_or_checklist", _ => "document_body_only" },
-            "lossless_field_write": matches!(*id, "yaml-ledger-v1" | "markdown-ledger-v1")
+            "write_mode": match *id {
+                "yaml-ledger-v1" | "yaml-directory-v1" => "lossless_supported_fields",
+                "markdown-ledger-v1" => "stable_id_table_or_checklist",
+                _ => "document_body_only",
+            },
+            "lossless_field_write": matches!(*id, "yaml-ledger-v1" | "yaml-directory-v1" | "markdown-ledger-v1")
         })).collect::<Vec<_>>(),
         "capabilities": capabilities,
         "source_write_performed": false,
