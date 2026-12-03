@@ -1,0 +1,99 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+
+  --lm-bg: light-dark(#f8fafc, #0a0c10);
+  --lm-sidebar: light-dark(#f1f5f9, #0e1117);
+  --lm-surface: light-dark(#ffffff, #12161f);
+  --lm-surface-2: light-dark(#f1f5f9, #181d29);
+  --lm-surface-hover: light-dark(#e2e8f0, #202736);
+  --lm-border: light-dark(rgba(15, 23, 42, 0.09), rgba(255, 255, 255, 0.08));
+  --lm-border-strong: light-dark(rgba(15, 23, 42, 0.16), rgba(255, 255, 255, 0.16));
+  --lm-text: light-dark(#0f172a, #f1f5f9);
+  --lm-text-2: light-dark(#475569, #94a3b8);
+  --lm-text-3: light-dark(#64748b, #64748b);
+  --lm-accent: light-dark(#2563eb, #60a5fa);
+  --lm-accent-soft: light-dark(rgba(37, 99, 235, 0.1), rgba(96, 165, 250, 0.15));
+  --lm-success: light-dark(#059669, #34d399);
+  --lm-success-soft: light-dark(rgba(5, 150, 105, 0.1), rgba(52, 211, 153, 0.14));
+  --lm-warning: light-dark(#d97706, #fbbf24);
+  --lm-warning-soft: light-dark(rgba(217, 119, 6, 0.11), rgba(251, 191, 36, 0.14));
+  --lm-danger: light-dark(#dc2626, #f87171);
+  --lm-danger-soft: light-dark(rgba(220, 38, 38, 0.1), rgba(248, 113, 113, 0.14));
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background: var(--lm-bg);
+  color: var(--lm-text);
+  font-family:
+    "Inter",
+    -apple-system,
+    BlinkMacSystemFont,
+    "SF Pro Text",
+    "PingFang SC",
+    "Noto Sans SC",
+    system-ui,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.lm-press {
+  transition:
+    transform 90ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 110ms ease,
+    border-color 110ms ease,
+    color 110ms ease;
+}
+
+.lm-press:active {
+  transform: scale(0.97);
+}
+
+dialog.lm-dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--lm-border-strong);
+  border-radius: 16px;
+  background: var(--lm-surface);
+  color: var(--lm-text);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.36);
+  max-width: min(560px, calc(100vw - 24px));
+  width: 100%;
+}
+
+dialog.lm-dialog::backdrop {
+  background: rgba(5, 8, 15, 0.56);
+  backdrop-filter: blur(4px);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .lm-pulse {
+    animation: lm-pulse-kf 2.2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  }
+}
+
+@keyframes lm-pulse-kf {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}

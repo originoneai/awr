@@ -1,0 +1,28 @@
+{
+  "name": "awr-observer-lumen",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AWR Team Observer (Linear minimal aesthetic, Apple spring motion, TGA-004 human write closure)",
+  "scripts": {
+    "dev": "vite --port 7391",
+    "build": "tsc -p tsconfig.json --noEmit && vite build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "preview": "vite preview --host 127.0.0.1 --port 7391"
+  },
+  "dependencies": {
+    "lucide-react": "^0.475.0",
+    "motion": "^12.6.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/react": "^19.0.8",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.1.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}
