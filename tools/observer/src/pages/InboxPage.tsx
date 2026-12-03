@@ -16,6 +16,7 @@ import {
   type LucideIcon,
 } from '../components/icons/prototype-icons';
 import { FreshnessBadge } from '../components/FreshnessBadge';
+import { InboxHumanActions } from '../components/InboxHumanActions';
 import { ObservationForbidden } from '../components/states';
 import { buildHandback, copyText } from '../lib/agent-handback';
 import { referenceNowUnixMs, useDisplayTimeZone } from '../lib/display-clock';
@@ -369,6 +370,7 @@ export function InboxPage() {
                   ) : null}
                 </div>
               </div>
+              {selected.mine ? <InboxHumanActions key={selected.key} entry={selected} /> : null}
               {selected.mine && handback ? (
                 <div className="inbox-where" data-testid="inbox-handback">
                   <div className="inbox-where-head">

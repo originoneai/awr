@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 
 import { FreshnessBadge } from '../components/FreshnessBadge';
+import { MemberInviteButton } from '../components/MemberInviteButton';
 import { DataTable, type DataTableRow } from '../components/display/DataTable';
 import { DetailPanel } from '../components/display/DetailPanel';
 import { Notice } from '../components/display/Notice';
@@ -452,6 +453,7 @@ function ProjectMembers({ project, projects }: { project: string | null; project
       <Button>{t('members.filterShort')}</Button>
     </Popover> : filterFields}
     <Button aria-label={t('members.refresh')} loading={directoryQuery.isFetching || overview.isFetching || connections.isFetching} onClick={refresh}>{t('members.refresh')}</Button>
+    <MemberInviteButton projectKey={project} />
   </div>;
 
   let body: ReactNode;

@@ -1,0 +1,107 @@
+@import "tailwindcss";
+
+/* Lumen Linear-minimal × Apple-motion visual upgrade layer for full AWR Observer.
+   Preserves 100% of existing routes, data layers, graphs, and accessibility contracts
+   while elevating surface depth, hairline borders, typography, and tactile feedback. */
+
+:root {
+  --lm-radius-sm: 8px;
+  --lm-radius-md: 12px;
+  --lm-radius-lg: 16px;
+  --lm-hairline: color-mix(in srgb, var(--craft-color-line, rgba(15, 23, 42, 0.1)) 85%, transparent);
+  --lm-accent: #2563eb;
+  --lm-accent-soft: rgba(37, 99, 235, 0.1);
+  --lm-shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px -12px rgba(15, 23, 42, 0.08);
+  --lm-shadow-float: 0 16px 40px -12px rgba(15, 23, 42, 0.18);
+}
+
+html[data-theme="dark"] {
+  --lm-accent: #60a5fa;
+  --lm-accent-soft: rgba(96, 165, 250, 0.14);
+  --lm-shadow-card: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 10px 28px -16px rgba(0, 0, 0, 0.65);
+  --lm-shadow-float: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+
+/* Crisp tabular numerals across KPIs, counters, timestamps, and tables */
+.wb-kpi-value,
+.inbox-count,
+.members-number,
+.ant-table-cell,
+time {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle Linear-style glass header & crisp sidebar separation */
+.shell-header {
+  backdrop-filter: blur(14px) saturate(135%);
+  -webkit-backdrop-filter: blur(14px) saturate(135%);
+}
+
+.shell-sider {
+  border-right: 1px solid var(--lm-hairline);
+}
+
+.shell-nav .ant-menu-item {
+  border-radius: 10px !important;
+  transition:
+    transform 90ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 120ms ease,
+    color 120ms ease !important;
+}
+
+.shell-nav .ant-menu-item:active {
+  transform: scale(0.98);
+}
+
+/* Elevated hairline cards across Workbench, Projects, Inbox, Activity, Members & Settings */
+.wb-card,
+.wb-panel,
+.inbox-focus,
+.inbox-list,
+.projects-card,
+.activity-card,
+.members-table,
+.settings-card,
+.display-section-card {
+  border-radius: var(--lm-radius-md);
+  box-shadow: var(--lm-shadow-card);
+  transition:
+    border-color 140ms ease,
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 140ms ease;
+}
+
+/* Tactile press response on interactive controls */
+.lm-press,
+.inbox-copy,
+.ant-btn {
+  transition:
+    transform 90ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.lm-press:active,
+.inbox-copy:active,
+.ant-btn:active {
+  transform: scale(0.975);
+}
+
+/* Native light-dismiss modal styling for TGA-004 dialogs */
+dialog.lm-observer-dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--lm-hairline);
+  border-radius: 16px;
+  background: var(--craft-color-surface, #ffffff);
+  color: var(--craft-color-ink, #0f172a);
+  box-shadow: var(--lm-shadow-float);
+  max-width: min(560px, calc(100vw - 24px));
+  width: 100%;
+}
+
+dialog.lm-observer-dialog::backdrop {
+  background: rgba(5, 8, 15, 0.54);
+  backdrop-filter: blur(4px);
+}
