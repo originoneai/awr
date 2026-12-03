@@ -11,10 +11,13 @@ use crate::remote::{load_profile, remote_name, team_err};
 
 pub mod binding;
 mod client;
+pub mod join;
 mod output;
 
 #[derive(Debug, Subcommand)]
 pub enum TeamCommand {
+    /// Join a remote Team project: verify access, write binding/credential, and init local companion.
+    Join(join::JoinArgs),
     /// Show project Team binding mode and optionally verify live service connectivity.
     Status {
         #[arg(long, value_parser = remote_name)]
@@ -371,6 +374,9 @@ impl QueryRequest {
 
 pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
     let (remote, query) = match command {
+        TeamCommand::Join(args) => {
+            return join::run(project, args, json);
+        }
         TeamCommand::Status { remote, offline } => {
             return run_status(project, remote.as_deref(), *offline, json);
         }

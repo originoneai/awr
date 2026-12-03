@@ -45,7 +45,11 @@ impl TeamClient {
         Self::with_urls_and_token(query_url, command_url, token)
     }
 
-    fn with_urls_and_token(query_url: Url, command_url: Url, token: String) -> CliResult<Self> {
+    pub(super) fn with_urls_and_token(
+        query_url: Url,
+        command_url: Url,
+        token: String,
+    ) -> CliResult<Self> {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| Error::InvalidInput("invalid Team Bearer credential".into()))?;
         authorization.set_sensitive(true);
