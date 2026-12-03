@@ -1,5 +1,7 @@
 use awr_core::*;
-use awr_source::{Manifest, SourceWriteMode, index_project, prepare_yaml_mutation, source_write_mode};
+use awr_source::{
+    Manifest, SourceWriteMode, index_project, prepare_yaml_mutation, source_write_mode,
+};
 use awr_store::Store;
 use serde_json::json;
 use std::{fs, path::PathBuf};
