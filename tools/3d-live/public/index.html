@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AWR REGION · 多项目实时研发城市</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://esm.sh/three@0.170.0",
+        "three/addons/": "https://esm.sh/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="scene-canvas" aria-label="AWR 多项目区域城市"></canvas>
+  <div id="label-layer" aria-hidden="true"></div>
+  <div id="hover-tip" class="floor-tooltip" aria-hidden="true"></div>
+
+  <div class="hud-layer" id="hud-layer">
+    <header class="glass top-bar">
+      <div class="brand-group">
+        <div class="brand-logo">AWR</div>
+        <div class="brand-text">
+          <h1>
+            AWR REGION
+            <span id="live-pill" class="live-pill"><span class="live-dot"></span><span id="live-pill-text">连接中</span></span>
+          </h1>
+          <div class="brand-sub" id="region-subtitle">正在读取各项目 AWR 数据…</div>
+        </div>
+      </div>
+
+      <div class="controls-group">
+        <div class="segmented" role="group" aria-label="数据图层">
+          <button type="button" class="btn active" data-layer="normal">常规</button>
+          <button type="button" class="btn" data-layer="zoning">区划</button>
+          <button type="button" class="btn" data-layer="freshness">新鲜度</button>
+          <button type="button" class="btn" data-layer="deps">依赖管网</button>
+          <button type="button" class="btn" data-layer="blocked">阻塞影响</button>
+          <button type="button" class="btn" data-layer="agents">Agent</button>
+        </div>
+        <div class="segmented" role="group" aria-label="老化时间基准">
+          <button type="button" class="btn active" data-basis="wall">真实时间</button>
+          <button type="button" class="btn" data-basis="project">项目相对</button>
+        </div>
+        <div class="segmented" role="group" aria-label="光照">
+          <button type="button" class="btn active" data-time="day">白昼</button>
+          <button type="button" class="btn" data-time="golden">黄昏</button>
+          <button type="button" class="btn" data-time="night">夜景</button>
+        </div>
+        <button type="button" class="btn btn-sim" id="btn-demo">建造演示</button>
+        <button type="button" class="btn" id="btn-tour">巡航</button>
+        <button type="button" class="btn" id="btn-clean">纯净大屏</button>
+        <button type="button" class="btn" id="btn-reset">全景</button>
+      </div>
+    </header>
+
+    <main class="hud-main">
+      <aside class="side-col">
+        <section class="glass panel-card">
+          <div class="panel-header">
+            <h2 class="panel-title">REGION</h2>
+            <span class="panel-meta" id="region-meta">—</span>
+          </div>
+          <div class="progress-hero">
+            <div class="ring-wrap">
+              <svg viewBox="0 0 100 100" aria-hidden="true">
+                <defs>
+                  <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                    <stop offset="0%" stop-color="#10b981" />
+                    <stop offset="100%" stop-color="#0ea5e9" />
+                  </linearGradient>
+                </defs>
+                <circle class="ring-bg" cx="50" cy="50" r="42" />
+                <circle class="ring-fg" id="ring-progress" cx="50" cy="50" r="42" stroke-dasharray="263.89" stroke-dashoffset="263.89" />
+              </svg>
+              <div class="ring-value" id="completion-pct">0%</div>
+            </div>
+            <div class="hero-stats">
+              <div class="hero-big" id="total-tasks">0 栋建筑</div>
+              <div class="hero-sub" id="total-sub">0 城区 · 0 依赖</div>
+              <div class="hero-sub" id="total-links">0 条城际交通</div>
+            </div>
+          </div>
+          <div class="status-grid">
+            <div class="stat-chip" style="--chip-color:#0284c7"><span class="stat-chip-label"><span class="stat-dot"></span>施工中</span><span class="stat-chip-num" id="cnt-construction">0</span></div>
+            <div class="stat-chip" style="--chip-color:#059669"><span class="stat-chip-label"><span class="stat-dot"></span>已竣工</span><span class="stat-chip-num" id="cnt-built">0</span></div>
+            <div class="stat-chip" style="--chip-color:#d97706"><span class="stat-chip-label"><span class="stat-dot"></span>待开工</span><span class="stat-chip-num" id="cnt-pending">0</span></div>
+            <div class="stat-chip" style="--chip-color:#e11d48"><span class="stat-chip-label"><span class="stat-dot"></span>停工</span><span class="stat-chip-num" id="cnt-halted">0</span></div>
+          </div>
+        </section>
+        <section class="glass panel-card grow">
+          <div class="panel-header">
+            <h2 class="panel-title">DISTRICTS</h2>
+            <div class="panel-header-actions">
+              <span class="panel-meta" id="district-meta">—</span>
+              <button type="button" class="btn btn-xs" id="btn-manage-projects" title="勾选/取消勾选要在地图上展示的项目">筛选项目</button>
+            </div>
+          </div>
+          <div class="scroll-list" id="district-list"></div>
+          <div class="hidden-strip" id="hidden-strip" hidden></div>
+        </section>
+      </aside>
+
+      <div class="center-stage">
+        <div class="spotlight-banner glass" id="spotlight-banner" hidden>
+          <span class="spotlight-tag" id="spotlight-tag">BUILD</span>
+          <span class="spotlight-text" id="spotlight-text"></span>
+          <div class="build-progress-wrap"><div class="build-progress-fill" id="build-progress"></div></div>
+        </div>
+      </div>
+
+      <aside class="side-col">
+        <section class="glass panel-card" id="inspector-card">
+          <div class="panel-header">
+            <h2 class="panel-title">INSPECTOR</h2>
+            <span class="panel-meta" id="inspector-meta">点击建筑或交通线</span>
+          </div>
+          <div id="inspector-body" class="scroll-list inspector-scroll">
+            <div class="inspector-empty">每栋建筑 = 一个 AWR 任务；每个城区 = 一个项目。点击建筑查看任务、上下游与老化；点击高速 / 航线 / 地铁查看项目间依赖的依据。</div>
+          </div>
+        </section>
+        <section class="glass panel-card grow">
+          <div class="panel-header">
+            <h2 class="panel-title">CITY TICKER</h2>
+            <span class="panel-meta" id="stream-meta">—</span>
+          </div>
+          <div class="scroll-list" id="event-feed"></div>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="glass bottom-bar">
+      <div class="search-box">
+        <input type="search" id="node-search" class="search-input" placeholder="搜索任务 Key / 标题 / 项目，回车飞到建筑…" autocomplete="off" />
+        <div class="search-results" id="search-results"></div>
+      </div>
+      <div class="legend" id="legend"></div>
+      <div class="telemetry-strip">
+        <span>FPS <strong id="fps-counter">—</strong></span>
+        <span id="fence-indicator"></span>
+      </div>
+    </footer>
+  </div>
+
+  <dialog id="project-modal" class="glass project-modal" aria-labelledby="project-modal-title">
+    <div class="modal-head">
+      <div>
+        <h3 id="project-modal-title">筛选展示的项目</h3>
+        <div class="modal-sub">取消勾选不想看到的项目，3D 地图、统计与城际交通会即时重建并自动记住</div>
+      </div>
+      <button type="button" class="btn btn-xs" id="btn-close-modal" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-quick-bar">
+      <button type="button" class="btn btn-xs" id="btn-filter-all">全部显示</button>
+      <button type="button" class="btn btn-xs" id="btn-filter-online">仅在线项目</button>
+      <button type="button" class="btn btn-xs" id="btn-filter-major">仅重点项目 (&gt;50任务)</button>
+      <span class="modal-count" id="modal-project-count">—</span>
+    </div>
+    <div class="modal-project-list" id="modal-project-list"></div>
+    <div class="modal-foot">
+      <button type="button" class="btn btn-sim" id="btn-done-modal">完成</button>
+    </div>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
