@@ -11,11 +11,14 @@ use crate::remote::{load_profile, remote_name, team_err};
 
 pub mod binding;
 mod client;
+pub mod join;
 mod output;
 pub mod workflow;
 
 #[derive(Debug, Subcommand)]
 pub enum TeamCommand {
+    /// Join a remote Team project: verify access, write binding/credential, and init local companion.
+    Join(join::JoinArgs),
     /// Pick up ready Team work: prepare, start session, acquire claim, and optionally bind local companion.
     Pickup(workflow::PickupArgs),
     /// Inspect latest session version and publish a Team checkpoint in one step.
@@ -384,6 +387,7 @@ impl QueryRequest {
 
 pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
     let (remote, query) = match command {
+        TeamCommand::Join(args) => return join::run(project, args, json),
         TeamCommand::Pickup(args) => return workflow::run_pickup(project, args, json),
         TeamCommand::SyncCheckpoint(args) => {
             return workflow::run_sync_checkpoint(project, args, json);
