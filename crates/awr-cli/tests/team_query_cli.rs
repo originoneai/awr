@@ -818,7 +818,7 @@ fn invalid_usage_never_connects_and_help_stays_successful() {
         (vec!["team", "help", "navigation"], "Team navigation"),
         (vec!["team", "help", "inspection"], "session inspect"),
         (vec!["team", "help", "recovery"], "work recovery"),
-        (vec!["team", "help", "submission"], "Legacy submission"),
+        (vec!["team", "help", "submission"], "Team submission"),
         (vec!["team", "help", "all"], team_usage.as_str()),
         (vec!["help", "team", "inspection"], "command inspect"),
         (vec!["help", "team", "all"], team_usage.as_str()),
