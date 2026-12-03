@@ -1,0 +1,28 @@
+# Multi-stage single-topology image for AWR Team (awr-server + built Observer static bundle).
+# No Node.js runtime is required in the final production container.
+
+FROM node:24-alpine AS observer-builder
+WORKDIR /src/tools/observer
+COPY tools/observer/package.json tools/observer/package-lock.json ./
+RUN npm ci
+COPY tools/observer/ ./
+RUN npm run build
+
+FROM rust:1.93-slim-bookworm AS server-builder
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
+COPY vendor ./vendor
+RUN cargo build --release --locked -p awr-server --features tls
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --home /srv/awr awr
+WORKDIR /srv/awr
+COPY --from=server-builder /src/target/release/awr-server /usr/local/bin/awr-server
+COPY --from=observer-builder /src/tools/observer/dist /srv/awr/web-dist
+USER awr
+EXPOSE 9908
+ENTRYPOINT ["/usr/local/bin/awr-server"]
+CMD ["serve", "--config", "/etc/awr/service.toml", "--web-dist", "/srv/awr/web-dist"]
