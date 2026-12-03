@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Button, Pagination, Tag } from 'antd';
+import { Button, Input, Pagination, Tag } from 'antd';
 import type { TFunction } from 'i18next';
 import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -105,6 +105,8 @@ export function WorkPlanPage({ project }: { project: string }) {
   const { revoked } = useRevocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const [groupPages, setGroupPages] = useState<Record<string, number>>({});
+  const [searchText, setSearchText] = useState('');
+  const [focusMode, setFocusMode] = useState<'attention' | 'planned' | 'all'>('attention');
   const displayTimeZone = useDisplayTimeZone();
 
   const streamParam = searchParams.get('stream');
@@ -263,11 +265,41 @@ export function WorkPlanPage({ project }: { project: string }) {
           fallback: humanText('workstreamUnnamed', language),
         }).text;
 
-      const PLAN_PAGE_SIZE = 50;
-      const currentPage = groupPages[group.id] ?? 1;
-      const pageTasks = group.visibleTasks.length > PLAN_PAGE_SIZE
-        ? group.visibleTasks.slice((currentPage - 1) * PLAN_PAGE_SIZE, currentPage * PLAN_PAGE_SIZE)
-        : group.visibleTasks;
+      const PLAN_PAGE_SIZE = 15;
+      const isLargeGroup = group.visibleTasks.length > 30;
+      const STATUS_PRIORITY: Record<string, number> = {
+        returned: 0, review: 1, waiting: 2, stalled: 3, running: 4, ready: 5, planned: 6, claimed: 7, verified: 8, unknown: 9,
+      };
+      const ATTENTION_STATUSES = new Set(['returned', 'review', 'waiting', 'stalled', 'running']);
+      const PLANNED_STATUSES = new Set(['ready', 'planned']);
+      const attentionCount = group.visibleTasks.filter((task) => ATTENTION_STATUSES.has(task.status)).length;
+      const plannedCount = group.visibleTasks.filter((task) => PLANNED_STATUSES.has(task.status)).length;
+      const effectiveFocus = !isLargeGroup || activeFilter !== 'all' || searchText.trim() !== ''
+        ? 'all'
+        : (focusMode === 'attention' && attentionCount === 0 ? 'all' : focusMode);
+      const queryLower = searchText.trim().toLocaleLowerCase();
+      const filteredTasks = group.visibleTasks
+        .filter((task) => {
+          if (effectiveFocus === 'attention' && !ATTENTION_STATUSES.has(task.status)) return false;
+          if (effectiveFocus === 'planned' && !PLANNED_STATUSES.has(task.status)) return false;
+          if (queryLower) {
+            const title = (task.title ?? '').toLocaleLowerCase();
+            return title.includes(queryLower) || task.id.toLocaleLowerCase().includes(queryLower);
+          }
+          return true;
+        });
+      const orderedTasks = isLargeGroup
+        ? [...filteredTasks].sort((a, b) => (STATUS_PRIORITY[a.status] ?? 9) - (STATUS_PRIORITY[b.status] ?? 9))
+        : filteredTasks;
+      const currentPage = Math.min(
+        groupPages[group.id] ?? 1,
+        Math.max(1, Math.ceil(orderedTasks.length / PLAN_PAGE_SIZE)),
+      );
+      const pageTasks = isLargeGroup && orderedTasks.length > PLAN_PAGE_SIZE
+        ? orderedTasks.slice((currentPage - 1) * PLAN_PAGE_SIZE, currentPage * PLAN_PAGE_SIZE)
+        : orderedTasks;
+      const showOwnerCol = !isLargeGroup || pageTasks.some((task) => Boolean(task.ownerName));
+      const showNextCol = !isLargeGroup || pageTasks.some((task) => Boolean(task.nextStep));
       const rows: DataTableRow[] = pageTasks.map((task) => {
         const titleText = task.title
           ? workLabel(task.title, { language, recordedTitle: true }).text
@@ -276,16 +308,14 @@ export function WorkPlanPage({ project }: { project: string }) {
           ? readableNarrative(task.nextStep, language) ?? t('workPlan.nextStepUnavailable')
           : null;
 
-        return {
-          key: task.id,
-          testId: `work-plan-row-${task.id}`,
-          highlighted: task.highlighted,
-          onOpen: () => navigate(taskPath(project, task.id)),
-          cells: [
-            <span className="work-plan-task-title">{titleText}</span>,
-            <span data-testid={`plan-status-${task.id}`}>
-              <TaskStatusTag status={task.status} live={task.agentActive === true} />
-            </span>,
+        const cells = [
+          <span className="work-plan-task-title">{titleText}</span>,
+          <span data-testid={`plan-status-${task.id}`}>
+            <TaskStatusTag status={task.status} live={task.agentActive === true} />
+          </span>,
+        ];
+        if (showOwnerCol) {
+          cells.push(
             task.ownerName ? (
               <div className="work-plan-owner" data-testid={`plan-owner-${task.id}`}>
                 <span className="work-plan-avatar" aria-hidden="true">{task.ownerName.slice(0, 1)}</span>
@@ -296,14 +326,32 @@ export function WorkPlanPage({ project }: { project: string }) {
                 {t('common.notProvided')}
               </span>
             ),
+          );
+        }
+        if (showNextCol) {
+          cells.push(
             nextText ? (
               <span className="work-plan-next" data-testid={`plan-next-${task.id}`}>{nextText}</span>
             ) : (
               <span className="work-plan-dim" data-testid={`plan-next-${task.id}`}>—</span>
             ),
-          ],
+          );
+        }
+        return {
+          key: task.id,
+          testId: `work-plan-row-${task.id}`,
+          highlighted: task.highlighted,
+          onOpen: () => navigate(taskPath(project, task.id)),
+          cells,
         };
       });
+      const isZh = language.startsWith('zh');
+      const tableColumns = [
+        { key: 'task', width: showOwnerCol || showNextCol ? '42%' : undefined },
+        { key: 'status', width: 164 },
+        ...(showOwnerCol ? [{ key: 'owner', width: 128, hideOnSmall: true }] : []),
+        ...(showNextCol ? [{ key: 'next', hideOnSmall: true }] : []),
+      ];
 
       return (
         <div
@@ -343,23 +391,61 @@ export function WorkPlanPage({ project }: { project: string }) {
             )}
           </div>
           <div className="work-plan-table">
+            {isLargeGroup ? (
+              <div
+                className="work-plan-focus-bar"
+                data-testid="work-plan-focus-bar"
+                style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between', padding: '10px 16px', borderBottom: '1px solid var(--craft-color-hairline)' }}
+              >
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                  {activeFilter === 'all' && attentionCount > 0 ? (
+                    <>
+                      <Button
+                        size="small"
+                        type={effectiveFocus === 'attention' ? 'primary' : 'default'}
+                        onClick={() => { setFocusMode('attention'); setGroupPages((p) => ({ ...p, [group.id]: 1 })); }}
+                      >
+                        {isZh ? `当前需关注 ${attentionCount}` : `Needs attention ${attentionCount}`}
+                      </Button>
+                      <Button
+                        size="small"
+                        type={effectiveFocus === 'planned' ? 'primary' : 'default'}
+                        onClick={() => { setFocusMode('planned'); setGroupPages((p) => ({ ...p, [group.id]: 1 })); }}
+                      >
+                        {isZh ? `待开始 ${plannedCount}` : `Planned ${plannedCount}`}
+                      </Button>
+                      <Button
+                        size="small"
+                        type={effectiveFocus === 'all' ? 'primary' : 'default'}
+                        onClick={() => { setFocusMode('all'); setGroupPages((p) => ({ ...p, [group.id]: 1 })); }}
+                      >
+                        {isZh ? `含历史已完成 (${group.visibleTasks.length})` : `All incl. completed (${group.visibleTasks.length})`}
+                      </Button>
+                    </>
+                  ) : null}
+                </div>
+                <Input
+                  size="small"
+                  allowClear
+                  value={searchText}
+                  onChange={(e) => { setSearchText(e.target.value); setGroupPages((p) => ({ ...p, [group.id]: 1 })); }}
+                  placeholder={isZh ? '搜索任务名称或编号…' : 'Search tasks…'}
+                  style={{ width: 220 }}
+                />
+              </div>
+            ) : null}
             <DataTable
-              columns={[
-                { key: 'task', width: '34%' },
-                { key: 'status', width: 156 },
-                { key: 'owner', width: 128, hideOnSmall: true },
-                { key: 'next', hideOnSmall: true },
-              ]}
+              columns={tableColumns}
               rows={rows}
               navigationWidth={36}
               stickyNavigation={false}
             />
-            {group.visibleTasks.length > PLAN_PAGE_SIZE ? (
+            {isLargeGroup && orderedTasks.length > PLAN_PAGE_SIZE ? (
               <div className="work-plan-pagination" style={{ display: 'flex', justifyContent: 'flex-end', padding: '12px 16px' }}>
                 <Pagination
                   size="small"
                   current={currentPage}
-                  total={group.visibleTasks.length}
+                  total={orderedTasks.length}
                   pageSize={PLAN_PAGE_SIZE}
                   showSizeChanger={false}
                   showTotal={(total, range) => `${range[0]}-${range[1]} / ${total}`}
