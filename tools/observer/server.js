@@ -35,6 +35,7 @@ function parseArgs(argv) {
     demo: null, // resolved after parsing: on unless --team-url
     teamUrl: null,
     teamPublicUrl: null,
+    teamBinding: null,
     teamFixtureDir: null,
     demoVariant: process.env.AWR_OBSERVER_DEMO_VARIANT || 'full',
   };
@@ -48,6 +49,7 @@ function parseArgs(argv) {
     else if (a === '--demo-variant') out.demoVariant = argv[++i] || 'full';
     else if (a === '--team-url') out.teamUrl = argv[++i] || null;
     else if (a === '--team-public-url') out.teamPublicUrl = argv[++i] || null;
+    else if (a === '--team-binding') out.teamBinding = path.resolve(argv[++i] || '.awr/team-binding.json');
     else if (a === '--team-fixture-dir') out.teamFixtureDir = path.resolve(argv[++i] || '.');
     else if (a === '--help' || a === '-h') {
       console.log([
@@ -63,7 +65,7 @@ function parseArgs(argv) {
       process.exit(0);
     }
   }
-  if (out.demo == null) out.demo = !out.teamUrl;
+  if (out.demo == null) out.demo = !out.teamUrl && !out.teamBinding;
   return out;
 }
 
@@ -74,6 +76,7 @@ const { createTeamBridge } = require('./server/team-bridge');
 const teamBridge = createTeamBridge({
   teamUrl: ARGS.teamUrl,
   teamPublicUrl: ARGS.teamPublicUrl,
+  teamBinding: ARGS.teamBinding,
   teamFixtureDir: ARGS.teamFixtureDir,
   demo: ARGS.demo,
   demoVariant: ARGS.demoVariant,

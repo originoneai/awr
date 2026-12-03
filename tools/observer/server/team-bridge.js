@@ -1441,21 +1441,47 @@ function applyProxiedCookies(res, setCookie) {
   res.setHeader('set-cookie', rewritten.length === 1 ? rewritten[0] : rewritten);
 }
 
+function loadTeamBindingConfig(bindingPath) {
+  if (!bindingPath) return null;
+  const raw = JSON.parse(fs.readFileSync(bindingPath, 'utf8'));
+  if (!raw || raw.authority_mode !== 'team_server' || !raw.mcp_url || !raw.project_key || !raw.credential_file) {
+    throw new Error(`Invalid team-binding.json at ${bindingPath}`);
+  }
+  const projectRoot = raw.project_root || path.resolve(path.dirname(bindingPath), '..');
+  const credPath = path.isAbsolute(raw.credential_file)
+    ? raw.credential_file
+    : path.resolve(projectRoot, raw.credential_file);
+  const token = fs.readFileSync(credPath, 'utf8').replace(/[\r\n]+$/, '');
+  if (!token) {
+    throw new Error(`Empty credential file at ${credPath}`);
+  }
+  const baseUrl = new URL(raw.mcp_url).origin;
+  return {
+    projectKey: String(raw.project_key),
+    projectId: raw.project_id ? String(raw.project_id) : null,
+    actorId: raw.actor_id ? String(raw.actor_id) : null,
+    baseUrl,
+    token,
+  };
+}
+
 function createTeamBridge(opts) {
-  const live = Boolean(opts.teamUrl);
+  const teamBinding = loadTeamBindingConfig(opts.teamBinding);
+  const effectiveTeamUrl = opts.teamUrl || (teamBinding ? teamBinding.baseUrl : null);
+  const live = Boolean(effectiveTeamUrl);
   const observeGithub = createGithubObserver(opts.githubFetch);
   // One page may wait readTimeoutMs; the whole overview composition answers
   // within overviewDeadlineMs, declaring whatever is left unread as failed.
   const readTimeoutMs = Number.isInteger(opts.readTimeoutMs) && opts.readTimeoutMs > 0
-    ? opts.readTimeoutMs : READ_TIMEOUT_MS;
+    ? opts.readTimeoutMs : (teamBinding ? Math.max(READ_TIMEOUT_MS, 15000) : READ_TIMEOUT_MS);
   const overviewDeadlineMs = Number.isInteger(opts.overviewDeadlineMs) && opts.overviewDeadlineMs > 0
-    ? opts.overviewDeadlineMs : OVERVIEW_DEADLINE_MS;
+    ? opts.overviewDeadlineMs : (teamBinding ? Math.max(OVERVIEW_DEADLINE_MS, 45000) : OVERVIEW_DEADLINE_MS);
   // Internal clock for deadline arithmetic only (tests inject a fake one so a
   // timer that fires a millisecond early cannot race the deadline check).
   const now = typeof opts.now === 'function' ? opts.now : Date.now;
   let publicUrl = null;
   if (live) {
-    const url = new URL(opts.teamPublicUrl || opts.teamUrl);
+    const url = new URL(opts.teamPublicUrl || effectiveTeamUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
         url.search || url.hash || !/^[/a-zA-Z0-9._-]*$/.test(url.pathname)) {
       throw new Error('Team public URL must be an HTTP(S) base URL without credentials, query or fragment');
@@ -1463,7 +1489,7 @@ function createTeamBridge(opts) {
     publicUrl = url.href.replace(/\/$/, '');
   }
 
-  // Fixtures are demo-only: never when --team-url is set. An explicitly supplied
+  // Fixtures are demo-only: never when --team-url or --team-binding is set. An explicitly supplied
   // legacy fixture directory keeps the original WS-044 fixture path; the default
   // demo serves the public synthetic organization through the live read path.
   const demoMode = !live && opts.demo !== false;
@@ -1474,7 +1500,8 @@ function createTeamBridge(opts) {
     })
     : null;
   const TEAM = {
-    url: opts.teamUrl || null,
+    url: effectiveTeamUrl,
+    teamBinding,
     live,
     demoMode,
     demoOrganization,
@@ -1536,6 +1563,102 @@ function createTeamBridge(opts) {
         }
         return { status: 400, json: { code: 'InvalidInput', message: 'invalid demo read' }, setCookie: [] };
       }
+    }
+    if (TEAM.teamBinding) {
+      const b = TEAM.teamBinding;
+      if (reqPath === '/v1/web/session') {
+        const ts = now();
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            session_id: 'team-binding-session',
+            created_at_ms: ts - 60_000,
+            last_seen_ms: ts,
+            expires_at_ms: ts + 3600000,
+            projects: [b.projectKey],
+          },
+          setCookie: [],
+        };
+      }
+      if (reqPath === '/v1/web/projects') {
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            projects: [
+              {
+                key: b.projectKey,
+                title: b.projectKey === 'awr' ? 'Agent Work Runtime' : b.projectKey,
+                role: 'supervisor',
+              },
+            ],
+          },
+          setCookie: [],
+        };
+      }
+      if (reqPath === '/v1/web/portfolio/overview') {
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            data: {
+              projects: [
+                {
+                  key: b.projectKey,
+                  title: b.projectKey === 'awr' ? 'Agent Work Runtime' : b.projectKey,
+                },
+              ],
+              total_projects: 1,
+              next_cursor: null,
+            },
+          },
+          setCookie: [],
+        };
+      }
+      const match = /^\/v1\/web\/projects\/([^/]+)\/(query|command|directory\/read|access\/[a-z]+|connections\/list|connections\/revoke)$/.exec(reqPath);
+      if (!match) {
+        return { status: 404, json: { code: 'NotFound', message: 'not found' }, setCookie: [] };
+      }
+      const [, projectSeg, opPath] = match;
+      if (opPath === 'connections/list') {
+        return { status: 200, json: { data: { items: [], next_cursor: null } }, setCookie: [] };
+      }
+      if (opPath === 'connections/revoke') {
+        return { status: 200, json: { ok: true, revoked: [] }, setCookie: [] };
+      }
+      const targetPath = `/v1/projects/${projectSeg}/${opPath}`;
+      const payload =
+        body == null
+          ? '{}'
+          : typeof body === 'string'
+            ? body
+            : JSON.stringify(body);
+      const res = await fetch(b.baseUrl.replace(/\/$/, '') + targetPath, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${b.token}`,
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
+        body: payload,
+        signal,
+      });
+      const text = await res.text();
+      if (opPath === 'directory/read' && (res.status === 403 || res.status === 404)) {
+        return {
+          status: 200,
+          json: { configured: false, organization: null, departments: [], updated_at_ms: null, members: [] },
+          setCookie: [],
+        };
+      }
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = { ok: false, error: { code: 'BadGateway', message: text.slice(0, 200) } };
+      }
+      return { status: res.status, json, setCookie: [] };
     }
     const method = methodOverride || req.method || 'GET';
     const headers = {
