@@ -802,13 +802,13 @@ fn lifecycle_enforcement_gate(
     let head_sha = crate::git_hooks::git_head_sha(root);
     let is_dirty = crate::git_hooks::git_has_uncommitted_changes(root);
     let head_changed = match &head_sha {
-        Some(sha) => {
+        Some(sha) if env_enforce_lifecycle() => {
             let latest = store.latest_checkpoint(project.id, session.id)?;
             !latest
                 .as_ref()
                 .is_some_and(|c| c.digest.contains(sha.as_str()))
         }
-        None => false,
+        _ => false,
     };
     if !is_dirty && !head_changed {
         return Ok(None);
