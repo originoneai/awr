@@ -9,10 +9,12 @@ import {
   Space,
   Spin,
   Tabs,
+  Tag,
   Typography,
 } from 'antd';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router';
 import { LastReportText } from './LastReportText';
 import { WorkProgress } from './WorkProgress';
 import { ProgressReport } from './ProgressReport';
@@ -61,7 +63,30 @@ function ContractValues({ values }: { values?: WorkContractValue[] }) {
   );
 }
 
-function Requirements({ query }: { query: SnapshotQuery }) {
+function GoalValues({ values, project }: { values?: WorkContractValue[]; project: string }) {
+  const { t } = useTranslation();
+  if (!values) return <Measured value={null} />;
+  if (values.length === 0) {
+    return <Typography.Text type="secondary">{t('workbench.detail.none')}</Typography.Text>;
+  }
+  return (
+    <Space wrap size={[6, 6]} style={{ marginTop: 6, marginBottom: 12, display: 'flex' }}>
+      {values.map((value, idx) => {
+        const text = typeof value === 'string' ? value.trim() : null;
+        if (text && /^[A-Za-z0-9][A-Za-z0-9_.-]{1,64}$/.test(text)) {
+          return (
+            <Link key={`${text}-${idx}`} to={`/projects/${encodeURIComponent(project)}?tab=knowledge`}>
+              <Tag color="blue">{text}</Tag>
+            </Link>
+          );
+        }
+        return <ObservationValue key={idx} value={value} />;
+      })}
+    </Space>
+  );
+}
+
+function Requirements({ query, project }: { query: SnapshotQuery; project: string }) {
   const { t, i18n } = useTranslation();
   const data = query.data?.result.data;
   if (query.isPending) return <Spin />;
@@ -98,10 +123,14 @@ function Requirements({ query }: { query: SnapshotQuery }) {
 
       <section>
         <Typography.Title level={5}>{t('workbench.detail.goalsAcceptance')}</Typography.Title>
-        <Typography.Text strong>{t('workbench.detail.goals')}</Typography.Text>
-        <ContractValues values={contract?.goals} />
-        <Typography.Text strong>{t('workbench.detail.acceptance')}</Typography.Text>
-        <ContractValues values={contract?.acceptance} />
+        <div style={{ marginBottom: 12 }}>
+          <div style={{ marginBottom: 4 }}><Typography.Text strong>{t('workbench.detail.goals')}</Typography.Text></div>
+          <GoalValues values={contract?.goals} project={project} />
+        </div>
+        <div>
+          <div style={{ marginBottom: 4 }}><Typography.Text strong>{t('workbench.detail.acceptance')}</Typography.Text></div>
+          <ContractValues values={contract?.acceptance} />
+        </div>
       </section>
       <section>
         <Typography.Title level={5}>{t('plan.detail.requiredSpecs')}</Typography.Title>
@@ -112,9 +141,11 @@ function Requirements({ query }: { query: SnapshotQuery }) {
             renderItem={(spec, index) => (
               <List.Item>
                 <Flex vertical style={{ minWidth: 0 }}>
-                  <Typography.Text strong data-testid="required-spec-name">
-                    {documentLabel(spec.path, { language: i18n.language, position: index + 1 }).text}
-                  </Typography.Text>
+                  <Link to={`/projects/${encodeURIComponent(project)}?tab=knowledge`}>
+                    <Typography.Text strong data-testid="required-spec-name" style={{ color: 'var(--craft-color-accent)' }}>
+                      {documentLabel(spec.path, { language: i18n.language, position: index + 1 }).text}
+                    </Typography.Text>
+                  </Link>
                   <Typography.Text type="secondary" data-testid="required-spec-text">
                     {t('plan.detail.materialReference')}
                   </Typography.Text>
@@ -281,7 +312,7 @@ export function WorkDetailPanel({
               {
                 key: 'requirements',
                 label: t('plan.detail.requirements'),
-                children: <Requirements query={snapshot} />,
+                children: <Requirements query={snapshot} project={project} />,
               },
               {
                 key: 'responsibility',

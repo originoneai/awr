@@ -91,10 +91,10 @@ export function InboxHumanActions({ entry }: InboxHumanActionsProps) {
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-[12px] font-semibold text-[var(--craft-color-ink)]">
-          直接处理（AWR-TGA-004 人类写闭环）
+          处理此事项
         </span>
         <span className="text-[11px] text-[var(--craft-color-ink-muted)]">
-          通过权限校验并写入 Team 审计记录
+          提交后立即生效并同步到项目记录
         </span>
       </div>
 

@@ -2,8 +2,8 @@ import { useQuery } from '@tanstack/react-query';
 import { Button, Spin } from 'antd';
 import { ArrowLeft } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { Link, useParams, useSearchParams } from 'react-router';
-import { Notice, PageHeader } from '../components/display';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
+import { Notice } from '../components/display';
 import { InboxHumanActions } from '../components/InboxHumanActions';
 import { ObservationForbidden } from '../components/states';
 import { WorkDetailPanel } from '../components/WorkDetailPanel';
@@ -14,7 +14,8 @@ import { useScope } from '../lib/scope';
 import type { TeamWork } from '../lib/types';
 
 export function TaskDetailPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const navigate = useNavigate();
   const { task } = useParams();
   const [searchParams] = useSearchParams();
   const { projectKey } = useScope();
@@ -53,17 +54,22 @@ export function TaskDetailPage() {
 
   return (
     <div className="task-detail-page" data-testid="page-task-detail" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      <div>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+        <Button
+          type="text"
+          icon={<ArrowLeft size={14} />}
+          style={{ paddingInline: 4 }}
+          onClick={() => {
+            if (window.history.length > 1) navigate(-1);
+            else navigate(backHref);
+          }}
+        >
+          {i18n.language.startsWith('zh') ? '返回' : 'Back'}
+        </Button>
         <Link to={backHref}>
-          <Button type="text" icon={<ArrowLeft size={14} />} style={{ paddingInline: 4 }}>
-            {t('project.tabs.plan')}
-          </Button>
+          <Button type="link" size="small">{t('project.tabs.plan')}</Button>
         </Link>
       </div>
-      <PageHeader
-        title={matchedWork?.title || workId || t('nav.task')}
-        subtitle={project ? `${project} · ${workId}` : workId}
-      />
       {!project || (overview.isPending && !matchedWork) ? (
         <div style={{ padding: 32, textAlign: 'center' }}><Spin /></div>
       ) : overview.isError && !fallbackWork ? (
