@@ -71,7 +71,7 @@ describe('dependency observation', () => {
     expect(detail.textContent).toContain(language === 'zh-CN' ? '团队独立复核' : 'Independent team review');
     expect(detail.textContent).toContain(language === 'zh-CN' ? '其余执行条件' : 'remaining execution conditions');
     const upstream = within(detail).getByRole('link', { name: 'Deliver the customer API' });
-    expect(upstream.getAttribute('href')).toBe('/projects/portal?tab=plan&work=customer-api');
+    expect(upstream.getAttribute('href')).toBe('/tasks/customer-api?scope=portal');
     expect(calls.every((query) => query.op === 'dependencies.list')).toBe(true);
     expectProductOnly(container);
   });

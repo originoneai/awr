@@ -82,7 +82,11 @@ export function InboxHumanActions({ entry }: InboxHumanActionsProps) {
     setBusy(true);
     setErrorText(null);
     const { op, label, wireDecision } = mapActionToOp(entry, decision);
-    const requestId = `tga004-${entry.key}-${Date.now()}`;
+    const nonce =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : Math.random().toString(36).slice(2, 10);
+    const requestId = `tga004-${entry.key}-${nonce}`;
     const trimmed = note.trim();
     try {
       await apiPost('/api/team/action', {
