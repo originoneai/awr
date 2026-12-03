@@ -1,0 +1,43 @@
+# Single-topology AWR Team deployment (PostgreSQL 17 + awr-server hosting Observer static assets).
+# Provide secrets via environment variables or a private .env file; never commit credentials.
+#
+# Quick start:
+#   export AWR_PG_PASSWORD="replace-with-strong-password"
+#   export AWR_TEAM_SERVICE_CONFIG="./service.toml"
+#   docker compose -f docker/team-single-topology.yml up -d --build
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${AWR_PG_USER:-awr}
+      POSTGRES_PASSWORD: ${AWR_PG_PASSWORD:?Set AWR_PG_PASSWORD}
+      POSTGRES_DB: ${AWR_PG_DB:-awr_team}
+    volumes:
+      - awr_team_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AWR_PG_USER:-awr} -d ${AWR_PG_DB:-awr_team}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  awr-server:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.team
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      AWR_TEAM_DATABASE_URL: ${AWR_TEAM_DATABASE_URL:-postgres://${AWR_PG_USER:-awr}:${AWR_PG_PASSWORD:?Set AWR_PG_PASSWORD}@postgres:5432/${AWR_PG_DB:-awr_team}}
+      AWR_WEB_DIST: /srv/awr/web-dist
+    volumes:
+      - ${AWR_TEAM_SERVICE_CONFIG:?Set AWR_TEAM_SERVICE_CONFIG to your service.toml}:/etc/awr/service.toml:ro
+    ports:
+      # Bind loopback by default; terminate TLS via Caddy or Nginx in front of this port.
+      - "127.0.0.1:${AWR_TEAM_PORT:-9908}:9908"
+
+volumes:
+  awr_team_pgdata:

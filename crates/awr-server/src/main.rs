@@ -31,6 +31,9 @@ enum Command {
     Serve {
         #[arg(long)]
         config: std::path::PathBuf,
+        /// Optional built Observer Web directory to serve same-origin static assets (or AWR_WEB_DIST).
+        #[arg(long)]
+        web_dist: Option<std::path::PathBuf>,
     },
     /// Apply owner migrations, then refuse to start if schema is incompatible.
     Migrate {
@@ -121,10 +124,19 @@ async fn run(args: Args) -> ExitCode {
             }
             Err((code, message)) => fail(code, message),
         },
-        Command::Serve { config } => match Box::pin(awr_server::service::serve(&config)).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => fail("ServiceFailed", error),
-        },
+        Command::Serve { config, web_dist } => {
+            let web_dist =
+                web_dist.or_else(|| std::env::var_os("AWR_WEB_DIST").map(std::path::PathBuf::from));
+            match Box::pin(awr_server::service::serve_with_web_dist(
+                &config,
+                web_dist.as_deref(),
+            ))
+            .await
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => fail("ServiceFailed", error),
+            }
+        }
         Command::Query { op, body } => run_query(&op, body.as_deref()).await,
         Command::Command { op, body } => run_command(&op, body.as_deref(), None).await,
         Command::ValidateCommand {
