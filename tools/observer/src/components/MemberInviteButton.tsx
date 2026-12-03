@@ -77,13 +77,14 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
         <span>邀请成员</span>
       </button>
 
-      <dialog
-        ref={dialogRef}
-        {...({ closedby: 'any' } as Record<string, string>)}
-        aria-label="邀请成员并生成入组命令"
-        onClose={() => setOpen(false)}
-        className="lm-observer-dialog"
-      >
+      {open ? (
+        <dialog
+          ref={dialogRef}
+          {...({ closedby: 'any' } as Record<string, string>)}
+          aria-label="邀请成员并生成入组命令"
+          onClose={() => setOpen(false)}
+          className="lm-observer-dialog"
+        >
         <div className="flex items-start justify-between gap-4 border-b border-[var(--lm-hairline)] px-5 py-4">
           <div>
             <h2 className="m-0 text-[15px] font-semibold">邀请成员（awr team join）</h2>
@@ -162,7 +163,8 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
             </div>
           )}
         </form>
-      </dialog>
+        </dialog>
+      ) : null}
     </>
   );
 }

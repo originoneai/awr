@@ -480,7 +480,7 @@ function ProjectMembers({ project, projects }: { project: string | null; project
   if (orgUnsupported) return <ProjectChooser projects={projects} />;
 
   return <>
-    <PageHeader title={t('members.title')} subtitle={directory ? t('members.subtitle', { organization, count: rows.length }) : t(accessDenied ? 'members.subtitleUnavailable' : 'members.subtitleLoading')} />
+    <PageHeader title={t('members.title')} subtitle={directory ? t('members.subtitle', { organization, count: rows.length }) : t(accessDenied || initialFailure ? 'members.subtitleUnavailable' : 'members.subtitleLoading')} />
     <p className="members-lead" data-testid="members-summary">
       {directory ? <>
         <button type="button" data-testid="members-summary-members" onClick={() => openDetail('members')}>{t('members.summaryMembers', { count: rows.length })}</button>
@@ -518,6 +518,16 @@ function ProjectMembers({ project, projects }: { project: string | null; project
 function ProjectChooser({ projects }: { projects: ProjectsRead }) {
   const { t } = useTranslation();
   const { setProjectKey } = useScope();
+  const onlyProject = projects.data?.projects.length === 1 ? projects.data.projects[0] : null;
+  useEffect(() => {
+    if (onlyProject) setProjectKey(onlyProject.key);
+  }, [onlyProject, setProjectKey]);
+  if (onlyProject) {
+    return <>
+      <PageHeader title={t('members.title')} subtitle={t('members.subtitleLoading')} />
+      <div className="members-state" data-testid="members-loading">{t('members.readLoading')}</div>
+    </>;
+  }
   return <>
     <PageHeader title={t('members.title')} subtitle={t('members.chooseProject')} />
     <Section title={t('members.chooseProject')} className="members-project-chooser" padded>

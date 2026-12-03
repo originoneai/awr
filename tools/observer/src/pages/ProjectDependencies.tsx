@@ -975,11 +975,11 @@ export function ProjectDependencies({ project }: { project: string }) {
     versionsBody = (
       <DataTable
         columns={[
-          { key: 'consumer', title: t('projectDependencies.table.columns.consumer'), width: '24%' },
-          { key: 'provider', title: t('projectDependencies.table.columns.provider') },
+          { key: 'consumer', title: t('projectDependencies.table.columns.consumer'), width: '28%' },
+          { key: 'provider', title: t('projectDependencies.table.columns.provider'), width: '28%' },
           { key: 'adopted', title: t('projectDependencies.table.columns.adopted'), width: 96 },
-          { key: 'available', title: t('projectDependencies.table.columns.available'), width: 132, hideOnSmall: true },
-          { key: 'status', title: t('projectDependencies.table.columns.status'), width: 136 },
+          { key: 'available', title: t('projectDependencies.table.columns.available'), width: 120, hideOnSmall: true },
+          { key: 'status', title: t('projectDependencies.table.columns.status'), width: 120 },
         ]}
         rows={dependencyRows}
         navigationWidth={36}

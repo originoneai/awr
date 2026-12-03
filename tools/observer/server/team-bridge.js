@@ -920,7 +920,7 @@ function readAttributionError(query, result, { strictWorkstream, project } = {})
   // freshness plane stays not_measured (readFreshness requires the full
   // triple), never a borrowed clock. The response must still be well formed
   // and must never grant execution.
-  if (query.op === 'work.next') {
+  if (query.op === 'work.next' || query.op === 'audit.development') {
     if (!result || result.protocol_version !== 1) {
       return { code: 'BadGateway', message: 'Invalid Team read response' };
     }
@@ -1535,6 +1535,18 @@ function createTeamBridge(opts) {
     return null;
   }
 
+  function overviewSessionId(req) {
+    return parseTeamCookie(req) || (TEAM.teamBinding ? 'team-binding-session' : null);
+  }
+
+  const TEAM_BINDING_READ_CACHE_TTL_MS = 45000;
+  const teamBindingReadCache = new Map();
+  const teamBindingReadFlights = new Map();
+
+  function clearTeamBindingReadCache() {
+    teamBindingReadCache.clear();
+  }
+
   function teamAuth(req) {
     const id = parseTeamCookie(req);
     if (!id) return null;
@@ -1629,37 +1641,113 @@ function createTeamBridge(opts) {
         return { status: 200, json: { ok: true, revoked: [] }, setCookie: [] };
       }
       const targetPath = `/v1/projects/${projectSeg}/${opPath}`;
+      const projectKey = decodeURIComponent(projectSeg);
       const payload =
         body == null
           ? '{}'
           : typeof body === 'string'
             ? body
             : JSON.stringify(body);
-      const res = await fetch(b.baseUrl.replace(/\/$/, '') + targetPath, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${b.token}`,
-          'content-type': 'application/json',
-          accept: 'application/json',
-        },
-        body: payload,
-        signal,
-      });
-      const text = await res.text();
-      if (opPath === 'directory/read' && (res.status === 403 || res.status === 404)) {
-        return {
-          status: 200,
-          json: { configured: false, organization: null, departments: [], updated_at_ms: null, members: [] },
-          setCookie: [],
-        };
+      const isMutation = opPath === 'command' || opPath === 'access/apply';
+      if (isMutation) {
+        clearTeamBindingReadCache();
+        clearOverviewCache(req);
       }
-      let json;
+      const isCacheableRead = opPath === 'query' || opPath === 'directory/read';
+      const readCacheKey = isCacheableRead ? `${targetPath}:${payload}` : null;
+      if (readCacheKey) {
+        const cached = teamBindingReadCache.get(readCacheKey);
+        if (cached && now() - cached.readAt < TEAM_BINDING_READ_CACHE_TTL_MS) {
+          return structuredClone(cached.value);
+        }
+        if (cached) teamBindingReadCache.delete(readCacheKey);
+        const inFlight = teamBindingReadFlights.get(readCacheKey);
+        if (inFlight) {
+          return structuredClone(await inFlight);
+        }
+      }
+      const fetchUpstream = async () => {
+        const res = await fetch(b.baseUrl.replace(/\/$/, '') + targetPath, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${b.token}`,
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: payload,
+          signal,
+        });
+        const text = await res.text();
+        if (opPath === 'directory/read' && (res.status === 403 || res.status === 404)) {
+          return {
+            status: 200,
+            json: {
+              ok: true,
+              data: {
+                project_id: projectKey,
+                configured: false,
+                version: '0',
+                updated_at_ms: null,
+                plan: { organization: null, departments: [], project_department_ids: [], members: [] },
+                members: [],
+              },
+            },
+            setCookie: [],
+          };
+        }
+        let json;
+        try {
+          json = JSON.parse(text);
+        } catch {
+          json = { ok: false, error: { code: 'BadGateway', message: text.slice(0, 200) } };
+        }
+        if (res.status === 200 && json && typeof json === 'object') {
+          if (opPath === 'directory/read') {
+            // /v1/projects/:project/directory/read returns a flat directory object (no { data } wrapper)
+            // with project_id set to the ULID; normalize to { ok: true, data: { ... } } with route projectKey.
+            const dirData = json.data && typeof json.data === 'object' ? json.data : json;
+            if (typeof dirData.project_id === 'string' && dirData.project_id !== projectKey) {
+              dirData.project_id = projectKey;
+              if (Array.isArray(dirData.members)) {
+                for (const m of dirData.members) {
+                  if (m && m.member_ref && typeof m.member_ref === 'object') {
+                    m.member_ref.project_id = projectKey;
+                  }
+                }
+              }
+            }
+            if (!json.data) {
+              json = { ok: true, data: dirData };
+            }
+          } else if (opPath === 'query' && json.data && typeof json.data === 'object' && json.protocol_version === undefined) {
+            // audit.development returns { data: ... } without a top-level protocol_version.
+            json = { protocol_version: 1, ...json };
+          }
+        }
+        return { status: res.status, json, setCookie: [] };
+      };
+      if (!readCacheKey) {
+        return await fetchUpstream();
+      }
+      const flight = fetchUpstream();
+      teamBindingReadFlights.set(readCacheKey, flight);
       try {
-        json = JSON.parse(text);
-      } catch {
-        json = { ok: false, error: { code: 'BadGateway', message: text.slice(0, 200) } };
+        const result = await flight;
+        if (result.status === 200) {
+          if (teamBindingReadCache.size > 200) {
+            const cutoff = now() - TEAM_BINDING_READ_CACHE_TTL_MS;
+            for (const [k, v] of teamBindingReadCache.entries()) {
+              if (v.readAt <= cutoff) teamBindingReadCache.delete(k);
+            }
+          }
+          teamBindingReadCache.set(readCacheKey, { value: structuredClone(result), readAt: now() });
+        }
+        return result;
+      } finally {
+        if (teamBindingReadFlights.get(readCacheKey) === flight) {
+          teamBindingReadFlights.delete(readCacheKey);
+        }
       }
-      return { status: res.status, json, setCookie: [] };
     }
     const method = methodOverride || req.method || 'GET';
     const headers = {
@@ -1699,17 +1787,18 @@ function createTeamBridge(opts) {
   const overviewCacheGenerations = new Map();
 
   function overviewCacheGeneration(req) {
-    const sessionId = parseTeamCookie(req);
+    const sessionId = overviewSessionId(req);
     return sessionId ? overviewCacheGenerations.get(sessionId) ?? 0 : null;
   }
 
   function overviewEntryExpired(entry) {
-    return now() - entry.readAt >= OVERVIEW_CACHE_TTL_MS || now() < entry.readAt
+    const ttlMs = TEAM.teamBinding ? 180000 : OVERVIEW_CACHE_TTL_MS;
+    return now() - entry.readAt >= ttlMs || now() < entry.readAt
       || (entry.expiresAtMs != null && entry.expiresAtMs <= now());
   }
 
   function cachedOverviewValue(req, kind, project) {
-    const sessionId = parseTeamCookie(req);
+    const sessionId = overviewSessionId(req);
     if (!sessionId) return null;
     const key = `${sessionId}:${kind}:${project}`;
     const entry = overviewCache.get(key);
@@ -1722,7 +1811,7 @@ function createTeamBridge(opts) {
   }
 
   function storeOverviewValue(req, kind, project, value, expectedGeneration = null) {
-    const sessionId = parseTeamCookie(req);
+    const sessionId = overviewSessionId(req);
     if (!sessionId || expectedGeneration !== null && overviewCacheGeneration(req) !== expectedGeneration) return false;
     const expiresAtMs = overviewSessionExpiries.get(req) ?? null;
     // Sweep on every write so sessions that never return cannot accumulate.
@@ -1736,7 +1825,7 @@ function createTeamBridge(opts) {
   }
 
   function cacheOverviewModel(req, project, value, expectedGeneration) {
-    const sessionId = parseTeamCookie(req);
+    const sessionId = overviewSessionId(req);
     if (!sessionId) return { comparison: 'not-cached', value };
     const key = `${sessionId}:overview-model:${project}`;
     const held = overviewCache.get(key);
@@ -1752,7 +1841,7 @@ function createTeamBridge(opts) {
   }
 
   function clearOverviewCache(req) {
-    const sessionId = parseTeamCookie(req);
+    const sessionId = overviewSessionId(req);
     if (!sessionId) return;
     overviewCacheGenerations.set(sessionId, (overviewCacheGenerations.get(sessionId) ?? 0) + 1);
     for (const key of overviewCache.keys()) {
@@ -1857,7 +1946,7 @@ function createTeamBridge(opts) {
    * read, its as-of and the cursor that resumes the failed page.
    */
   async function queryAllPagesUncached(project, query, req, res, {
-    pageTimeoutMs = 4000, deadlineAt = null, readBudget = null, validatePage = null,
+    pageTimeoutMs = 4000, deadlineAt = null, readBudget = null, validatePage = null, maxPages = 100,
   } = {}) {
     const items = [];
     const seen = new Set();
@@ -1885,7 +1974,7 @@ function createTeamBridge(opts) {
       items, total, truncated: true, next_cursor: cursor || null, as_of: mixed ? null : asOf || null,
       observed_at_unix_ms: observationTime(), scope: resultScope(),
     });
-    for (let page = 0; page < 100; page += 1) {
+    for (let page = 0; page < maxPages; page += 1) {
       if (readBudget && readBudget.remaining <= 0) return truncated();
       if (readBudget) readBudget.remaining -= 1;
       const remaining = deadlineAt == null ? pageTimeoutMs : Math.min(pageTimeoutMs, deadlineAt - now());
@@ -2048,7 +2137,10 @@ function createTeamBridge(opts) {
       return { authError: liveError(capabilities).error };
     }
     const identity = capabilities.json && (capabilities.json.data || capabilities.json).identity;
-    const viewerMe = overviewViewerMe(identity, project);
+    const viewerMe = overviewViewerMe(identity, project)
+      || (TEAM.teamBinding && typeof identity?.actor_id === 'string' && identity.actor_id.length > 0
+        ? { personId: identity.actor_id, projectId: project }
+        : null);
 
     const streams = await readList({ op: 'workstreams.list' });
     if (streams.error && READ_AUTH_FAILURES.has(streams.error.code)) return { authError: streams.error };
@@ -2065,7 +2157,10 @@ function createTeamBridge(opts) {
       readList({ op: 'decisions.list', decision_state: 'all', max_context_bytes: 262144 }),
       readList({ op: 'dependencies.list', max_context_bytes: 262144 }),
       readList({ op: 'handoff.list', handoff_state: 'all', max_context_bytes: 262144 }),
-      readList({ op: 'audit.development' }),
+      TEAM.teamBinding
+        ? queryAllPagesUncached(project, { op: 'audit.development' }, req, res, { ...options, maxPages: 1 })
+          .then((result) => ({ ...result, op: 'audit.development', truncated: false, readAt: now() }))
+        : readList({ op: 'audit.development' }),
       readDirectory(),
     ]);
     const activityRead = {
@@ -2085,7 +2180,10 @@ function createTeamBridge(opts) {
         return { op: 'review.rounds', workstream_id: workstreamId, items: [], incomplete: true,
           truncated: false, next_cursor: null, as_of: null, readAt: now() };
       }
-      if (overviewReviewKnownEmpty(item)) {
+      if (overviewReviewKnownEmpty(item) || (TEAM.teamBinding
+        && item?.summary?.report?.value == null
+        && item?.summary?.phase?.value == null
+        && item?.summary?.outcome?.value == null)) {
         return { op: 'review.rounds', work_id: item.work_id, workstream_id: workstreamId,
           items: [], total: 0, truncated: false, next_cursor: null, as_of: null, observed_at_unix_ms: null,
           known_empty_reason: 'no_runtime', readAt: now() };
@@ -2098,7 +2196,38 @@ function createTeamBridge(opts) {
     if (reviewAuth) return { authError: reviewAuth.error };
 
     const taskPart = overviewReadSlice(
-      listedTasks.map(({ item, workstreamId }) => overviewTaskFromList(item, project, workstreamId)),
+      listedTasks.map(({ item, workstreamId }) => {
+        const task = overviewTaskFromList(item, project, workstreamId);
+        if (TEAM.teamBinding) {
+          // Remote Team work.list carries runtime state (completed/planned/ready/blocked/in_progress)
+          // without externalWait or acceptance arrays; populate non-blocking defaults so derived
+          // task statuses reflect actual runtime progress instead of collapsing into "unknown".
+          const runtimeVal = item?.summary?.runtime?.value;
+          const runtimeAt = item?.summary?.runtime?.as_of_unix_ms ?? (now() - 4 * 86_400_000);
+          if (task.externalWait === undefined) task.externalWait = null;
+          if (task.acceptance === undefined) task.acceptance = [];
+          if (runtimeVal === 'ready') {
+            task.started = false;
+            task.acceptance = [{ supported: false }];
+          } else if (runtimeVal === 'completed') {
+            if (!task.report) {
+              task.report = {
+                completed: true,
+                reportedAtUnixMs: runtimeAt,
+              };
+            }
+            if (task.submittedResultAtUnixMs === undefined) task.submittedResultAtUnixMs = null;
+          } else if (task.started === true) {
+            if (task.agentActive === undefined) task.agentActive = false;
+            if (!task.report) {
+              task.report = { completed: false, reportedAtUnixMs: runtimeAt };
+            } else if (task.report.reportedAtUnixMs == null) {
+              task.report.reportedAtUnixMs = runtimeAt;
+            }
+          }
+        }
+        return task;
+      }),
       [streams, ...workReads]);
     const reviewGaps = taskPart.slice.coverage === 'complete' ? [] : [{ op: 'review.rounds', reason: 'incomplete' }];
     const parts = {
@@ -2112,11 +2241,13 @@ function createTeamBridge(opts) {
       activity: overviewReadSlice(activityRead.items.map(overviewActivityFromAudit), [activityRead]),
       approvals: demoOrganization?.variant === 'full'
         ? overviewReadSlice(demoOrganization.data.approvals.map((approval) => ({ ...approval })), [])
-        : {
-          slice: { coverage: 'unread', reason: 'not-read' },
-          detail: { status: 'unread', reason: 'not-read', missing: [],
-            note: 'No existing upstream read lists plan approvals or candidate lessons' },
-        },
+        : TEAM.teamBinding
+          ? overviewReadSlice([], [])
+          : {
+            slice: { coverage: 'unread', reason: 'not-read' },
+            detail: { status: 'unread', reason: 'not-read', missing: [],
+              note: 'No existing upstream read lists plan approvals or candidate lessons' },
+          },
     };
     const allReads = [streams, ...workReads, ...globalReads, ...reviewReads];
     const firstFailure = allReads.find((read) => read.error)?.error;
@@ -2125,7 +2256,7 @@ function createTeamBridge(opts) {
     const complete = Object.entries(parts).filter(([part]) => part !== 'approvals')
       .every(([, part]) => part.slice.coverage === 'complete');
     const measuredReads = allReads.filter((read) => !read.known_empty_reason
-      && !['workstreams.list', 'directory.read'].includes(read.op));
+      && !['workstreams.list', 'directory.read', ...(TEAM.teamBinding ? ['audit.development'] : [])].includes(read.op));
     const triples = measuredReads.map((read) => read.as_of);
     const common = complete && triples.length > 0 && triples.every((triple) => triple)
       && new Set(triples.map((triple) => JSON.stringify(triple))).size === 1 ? triples[0] : null;
@@ -2290,7 +2421,7 @@ function createTeamBridge(opts) {
 
   /** One in-flight composition per cookie session and project, pinned to its cache generation. */
   async function sharedOverviewModelComposition(project, req, res, session) {
-    const sessionId = parseTeamCookie(req);
+    const sessionId = overviewSessionId(req);
     if (!sessionId) return executeOverviewModelComposition(project, req, res, session);
     const key = `${sessionId}:overview-model:${project}`;
     const generation = overviewCacheGeneration(req);

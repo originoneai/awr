@@ -55,6 +55,7 @@ function proposalTone(status: ProposalStatusKey): 'ok' | 'risk' | 'off' | 'info'
 
 function ChangeDetails({ fields }: { fields: NonNullable<PlanningCandidatesData['items'][number]['current_diff']['items'][number]['fields']> }) {
   const { t, i18n } = useTranslation();
+  const [expanded, setExpanded] = useState<Record<number, boolean>>({});
   const labels = {
     title: 'name',
     acceptance: 'acceptance',
@@ -128,12 +129,37 @@ function ChangeDetails({ fields }: { fields: NonNullable<PlanningCandidatesData[
         return (
           <div key={index} className="work-plan-obs-diff-field">
             <span className="work-plan-obs-meta">{t(`plan.changes.fields.${label}`)}</span>
-            {describe ? (
-              <>
-                <span className="work-plan-obs-meta">{t('plan.changes.before', { text: content(field.before, field.field, prose) })}</span>
-                <span>{t('plan.changes.after', { text: content(field.after, field.field, prose) })}</span>
-              </>
-            ) : null}
+            {describe ? (() => {
+              const beforeText = content(field.before, field.field, prose);
+              const afterText = content(field.after, field.field, prose);
+              const isLong = beforeText.length + afterText.length > 260;
+              if (!isLong || expanded[index]) {
+                return (
+                  <>
+                    <span className="work-plan-obs-meta">{t('plan.changes.before', { text: beforeText })}</span>
+                    <span>{t('plan.changes.after', { text: afterText })}</span>
+                    {isLong ? (
+                      <button
+                        type="button"
+                        onClick={() => setExpanded((prev) => ({ ...prev, [index]: false }))}
+                        style={{ alignSelf: 'flex-start', background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: 'var(--craft-color-secondary)', fontSize: 12 }}
+                      >
+                        {i18n.language.startsWith('zh') ? '收起' : 'Collapse'}
+                      </button>
+                    ) : null}
+                  </>
+                );
+              }
+              return (
+                <button
+                  type="button"
+                  onClick={() => setExpanded((prev) => ({ ...prev, [index]: true }))}
+                  style={{ textAlign: 'left', background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: 'var(--craft-color-secondary)' }}
+                >
+                  {afterText.slice(0, 140)}…
+                </button>
+              );
+            })() : null}
             {workspaceChanged ? <span>{t('plan.changes.policy.workspaceChanged')}</span> : null}
           </div>
         );

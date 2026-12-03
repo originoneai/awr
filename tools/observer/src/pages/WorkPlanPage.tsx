@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
-import { Button, Tag } from 'antd';
+import { Button, Pagination, Tag } from 'antd';
 import type { TFunction } from 'i18next';
-import { useMemo, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useSearchParams } from 'react-router';
 import { FreshnessBadge } from '../components/FreshnessBadge';
@@ -104,6 +104,7 @@ export function WorkPlanPage({ project }: { project: string }) {
   const navigate = useNavigate();
   const { revoked } = useRevocation();
   const [searchParams, setSearchParams] = useSearchParams();
+  const [groupPages, setGroupPages] = useState<Record<string, number>>({});
   const displayTimeZone = useDisplayTimeZone();
 
   const streamParam = searchParams.get('stream');
@@ -262,7 +263,12 @@ export function WorkPlanPage({ project }: { project: string }) {
           fallback: humanText('workstreamUnnamed', language),
         }).text;
 
-      const rows: DataTableRow[] = group.visibleTasks.map((task) => {
+      const PLAN_PAGE_SIZE = 50;
+      const currentPage = groupPages[group.id] ?? 1;
+      const pageTasks = group.visibleTasks.length > PLAN_PAGE_SIZE
+        ? group.visibleTasks.slice((currentPage - 1) * PLAN_PAGE_SIZE, currentPage * PLAN_PAGE_SIZE)
+        : group.visibleTasks;
+      const rows: DataTableRow[] = pageTasks.map((task) => {
         const titleText = task.title
           ? workLabel(task.title, { language, recordedTitle: true }).text
           : t('workPlan.taskUnnamed');
@@ -348,6 +354,19 @@ export function WorkPlanPage({ project }: { project: string }) {
               navigationWidth={36}
               stickyNavigation={false}
             />
+            {group.visibleTasks.length > PLAN_PAGE_SIZE ? (
+              <div className="work-plan-pagination" style={{ display: 'flex', justifyContent: 'flex-end', padding: '12px 16px' }}>
+                <Pagination
+                  size="small"
+                  current={currentPage}
+                  total={group.visibleTasks.length}
+                  pageSize={PLAN_PAGE_SIZE}
+                  showSizeChanger={false}
+                  showTotal={(total, range) => `${range[0]}-${range[1]} / ${total}`}
+                  onChange={(nextPage) => setGroupPages((prev) => ({ ...prev, [group.id]: nextPage }))}
+                />
+              </div>
+            ) : null}
           </div>
         </div>
       );
