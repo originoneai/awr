@@ -70,6 +70,10 @@ static COMMAND_GROUPS: &[Group] = &[
                 "plan",
                 "Bootstrap charters, lint ledgers and check goal alignment",
             ),
+            (
+                "ledger",
+                "Inspect scale, archive history and shard large YAML ledgers",
+            ),
             ("intake", "Inspect project organization and readiness"),
             (
                 "takeover",

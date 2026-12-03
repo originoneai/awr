@@ -27,6 +27,7 @@ mod git_hooks;
 mod help;
 mod host_save;
 mod intake_plan;
+mod ledger_ops;
 mod management;
 mod mutation;
 mod nav;
@@ -257,6 +258,11 @@ enum Command {
         #[command(subcommand)]
         command: plan_check::PlanCommand,
     },
+    /// Inspect ledger scale, archive terminal history, or shard monolithic YAML into a directory.
+    Ledger {
+        #[command(subcommand)]
+        command: ledger_ops::LedgerCommand,
+    },
     /// Manage private local notes, scratchpads and personal sub-tasks.
     Personal {
         #[command(subcommand)]
@@ -370,6 +376,7 @@ fn run(cli: &Cli) -> cli_failure::CliResult<()> {
         Some(Command::Doctor(args)) => doctor::run(&cli.project, args, cli.json),
         Some(Command::Workspace(args)) => workspace::run(&cli.project, args, cli.json),
         Some(Command::Plan { command }) => plan_check::run(&cli.project, command, cli.json),
+        Some(Command::Ledger { command }) => ledger_ops::run(&cli.project, command, cli.json),
         Some(Command::Personal { command }) => personal::run(&cli.project, command, cli.json),
         Some(Command::Team { command }) => {
             if !matches!(command, team::TeamCommand::Status { .. }) {
