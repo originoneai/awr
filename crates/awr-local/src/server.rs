@@ -24,6 +24,7 @@ use tokio::{
 mod assets {
     include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 }
+mod work_status;
 
 struct Server {
     dir: PathBuf,
@@ -424,7 +425,8 @@ async fn project_api(
     };
     if route == "map/config" {
         return axum::Json(
-            json!({"ok":true,"data":{"config":null,"source":null,"bulk_snapshot":true}}),
+            json!({"ok":true,"data":{"config":null,"source":null,"bulk_snapshot":true,
+                "work_status_edits": !awr_source::has_team_binding(&entry.root)}}),
         )
         .into_response();
     }
@@ -524,6 +526,10 @@ pub fn serve(dir: &Path, executable: &Path) -> Result<()> {
             .route(
                 "/api/projects/intake",
                 post(request_intake).layer(DefaultBodyLimit::max(8192)),
+            )
+            .route(
+                "/api/projects/{key}/map/work-status",
+                post(work_status::save).layer(DefaultBodyLimit::max(16 * 1024)),
             )
             .route(
                 "/api/projects/{key}/{*route}",

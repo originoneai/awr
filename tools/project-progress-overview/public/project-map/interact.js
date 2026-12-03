@@ -158,7 +158,7 @@
    */
   function mount({
     container, snapshot, config, t, model: given, restore, offsetTop, copy, win = root, timers = { set: (fn, ms) => setTimeout(fn, ms), clear: (id) => clearTimeout(id) },
-    prepare, assess, workShow, status, commandFor = detailLib.commandFor, productOnly = false,
+    prepare, assess, workShow, status, statusEditor, commandFor = detailLib.commandFor, productOnly = false,
   }) {
     const model = given || modelLib.loadModel(snapshot, config);
     const views = viewsLib.createViews(t, { productOnly });
@@ -760,6 +760,18 @@
       }
       if (seq !== showSeq || state.drawer !== key) return;
       slot.innerHTML = detailLib.renderPriority(envelope, t);
+      if (statusEditor) {
+        if (envelope?.ok) {
+          statusEditor(host, key, envelope.data);
+        } else {
+          const retry = host.ownerDocument.createElement('button');
+          retry.type = 'button';
+          retry.className = 'btn ghost';
+          retry.textContent = t('progress.status.retry');
+          retry.addEventListener('click', () => openDetails(key));
+          host.insertBefore(retry, host.querySelector('.pm-d-sec'));
+        }
+      }
     }
 
     async function loadStatus() {

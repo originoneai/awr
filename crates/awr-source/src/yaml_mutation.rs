@@ -247,16 +247,14 @@ pub fn prepare_yaml_mutation(
 }
 
 pub(crate) fn mutation_field_writable(patch: &MutationPatch, field: &str) -> bool {
-    !(patch.work_action.is_none()
-        && !yaml_field_writable(patch.target.kind, field)
-        && !(patch
-            .host_edit
-            .as_ref()
-            .is_some_and(|h| h.action == HostEditAction::ActivateDraft)
-            && field == "status")
-        && !(patch
-            .host_edit
-            .as_ref()
-            .is_some_and(|h| h.action == HostEditAction::ConfirmOrdinary)
-            && matches!(field, "status" | "ordinary_completion")))
+    patch.work_action.is_some()
+        || yaml_field_writable(patch.target.kind, field)
+        || match patch.host_edit.as_ref().map(|host| host.action) {
+            Some(HostEditAction::ActivateDraft) => field == "status",
+            Some(HostEditAction::ConfirmOrdinary) => {
+                matches!(field, "status" | "ordinary_completion")
+            }
+            Some(HostEditAction::CancelWork) => matches!(field, "status" | "blocker"),
+            _ => false,
+        }
 }

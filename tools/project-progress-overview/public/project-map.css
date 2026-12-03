@@ -124,3 +124,13 @@
   #view-map .tabs > label { display: inline-flex; align-items: center; justify-content: center; vertical-align: top; width: calc((100% - 16px) / 2); min-height: 48px; margin: 0 8px 12px 0; padding: 8px 4px; border-radius: 12px; font-size: 12px; text-align: center; }
   #view-map .view > .scroll { max-height: 65svh; overflow: auto; overscroll-behavior: contain; touch-action: pan-x pan-y pinch-zoom; }
 }
+
+.pm-status-editor > summary { cursor: pointer; font-weight: 600; }
+.pm-status-editor form, .pm-status-editor label { display: grid; gap: 6px; }
+.pm-status-editor form { margin-top: 10px; gap: 10px; }
+.pm-status-editor select, .pm-status-editor textarea {
+  min-width: 0; padding: 6px 8px; font: inherit; color: var(--pm-ink);
+  background: var(--pm-surface); border: 1px solid var(--pm-line); border-radius: 6px;
+}
+.pm-status-editor textarea { resize: vertical; }
+.pm-status-editor button { justify-self: start; }
