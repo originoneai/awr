@@ -1667,16 +1667,29 @@ function createTeamBridge(opts) {
         }
       }
       const fetchUpstream = async () => {
-        const res = await fetch(b.baseUrl.replace(/\/$/, '') + targetPath, {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${b.token}`,
-            'content-type': 'application/json',
-            accept: 'application/json',
-          },
-          body: payload,
-          signal,
-        });
+        let res;
+        let lastErr;
+        const maxAttempts = isCacheableRead ? 2 : 1;
+        for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+          try {
+            res = await fetch(b.baseUrl.replace(/\/$/, '') + targetPath, {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${b.token}`,
+                'content-type': 'application/json',
+                accept: 'application/json',
+              },
+              body: payload,
+              signal,
+            });
+            if (res.status < 502 || attempt + 1 >= maxAttempts) break;
+          } catch (err) {
+            lastErr = err;
+            if (signal?.aborted || attempt + 1 >= maxAttempts) throw err;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        if (!res) throw lastErr || new Error('upstream fetch failed');
         const text = await res.text();
         if (opPath === 'directory/read' && (res.status === 403 || res.status === 404)) {
           return {
@@ -1792,7 +1805,8 @@ function createTeamBridge(opts) {
   }
 
   function overviewEntryExpired(entry) {
-    const ttlMs = TEAM.teamBinding ? 180000 : OVERVIEW_CACHE_TTL_MS;
+    const isFailedTeamBinding = TEAM.teamBinding && entry.value?.freshness?.authoritative?.status === 'failed';
+    const ttlMs = isFailedTeamBinding ? 5000 : (TEAM.teamBinding ? 180000 : OVERVIEW_CACHE_TTL_MS);
     return now() - entry.readAt >= ttlMs || now() < entry.readAt
       || (entry.expiresAtMs != null && entry.expiresAtMs <= now());
   }
@@ -2175,7 +2189,8 @@ function createTeamBridge(opts) {
     const reviewQueue = listedTasks.map((entry, index) => ({ ...entry, index }))
       .sort((left, right) => overviewReviewReadPriority(left.item) - overviewReviewReadPriority(right.item)
         || left.index - right.index);
-    const reviewReads = await mapOverviewReads(reviewQueue, OVERVIEW_MODEL_READ_CONCURRENCY, async ({ item, workstreamId }) => {
+    const reviewConcurrency = TEAM.teamBinding ? 4 : OVERVIEW_MODEL_READ_CONCURRENCY;
+    const reviewReads = await mapOverviewReads(reviewQueue, reviewConcurrency, async ({ item, workstreamId }) => {
       if (!isBoundedId(item?.work_id)) {
         return { op: 'review.rounds', workstream_id: workstreamId, items: [], incomplete: true,
           truncated: false, next_cursor: null, as_of: null, readAt: now() };
