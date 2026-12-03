@@ -36,6 +36,7 @@ function parseArgs(argv) {
     teamUrl: null,
     teamPublicUrl: null,
     teamBinding: null,
+    teamTokenFile: null,
     teamFixtureDir: null,
     demoVariant: process.env.AWR_OBSERVER_DEMO_VARIANT || 'full',
   };
@@ -50,6 +51,7 @@ function parseArgs(argv) {
     else if (a === '--team-url') out.teamUrl = argv[++i] || null;
     else if (a === '--team-public-url') out.teamPublicUrl = argv[++i] || null;
     else if (a === '--team-binding') out.teamBinding = path.resolve(argv[++i] || '.awr/team-binding.json');
+    else if (a === '--team-token-file') out.teamTokenFile = path.resolve(argv[++i] || '');
     else if (a === '--team-fixture-dir') out.teamFixtureDir = path.resolve(argv[++i] || '.');
     else if (a === '--help' || a === '-h') {
       console.log([
@@ -77,6 +79,7 @@ const teamBridge = createTeamBridge({
   teamUrl: ARGS.teamUrl,
   teamPublicUrl: ARGS.teamPublicUrl,
   teamBinding: ARGS.teamBinding,
+  teamTokenFile: ARGS.teamTokenFile,
   teamFixtureDir: ARGS.teamFixtureDir,
   demo: ARGS.demo,
   demoVariant: ARGS.demoVariant,

@@ -1441,16 +1441,17 @@ function applyProxiedCookies(res, setCookie) {
   res.setHeader('set-cookie', rewritten.length === 1 ? rewritten[0] : rewritten);
 }
 
-function loadTeamBindingConfig(bindingPath) {
+function loadTeamBindingConfig(bindingPath, tokenFileOverride) {
   if (!bindingPath) return null;
   const raw = JSON.parse(fs.readFileSync(bindingPath, 'utf8'));
   if (!raw || raw.authority_mode !== 'team_server' || !raw.mcp_url || !raw.project_key || !raw.credential_file) {
     throw new Error(`Invalid team-binding.json at ${bindingPath}`);
   }
   const projectRoot = raw.project_root || path.resolve(path.dirname(bindingPath), '..');
-  const credPath = path.isAbsolute(raw.credential_file)
-    ? raw.credential_file
-    : path.resolve(projectRoot, raw.credential_file);
+  const credSource = tokenFileOverride || raw.credential_file;
+  const credPath = path.isAbsolute(credSource)
+    ? credSource
+    : path.resolve(projectRoot, credSource);
   const token = fs.readFileSync(credPath, 'utf8').replace(/[\r\n]+$/, '');
   if (!token) {
     throw new Error(`Empty credential file at ${credPath}`);
@@ -1466,7 +1467,7 @@ function loadTeamBindingConfig(bindingPath) {
 }
 
 function createTeamBridge(opts) {
-  const teamBinding = loadTeamBindingConfig(opts.teamBinding);
+  const teamBinding = loadTeamBindingConfig(opts.teamBinding, opts.teamTokenFile);
   const effectiveTeamUrl = opts.teamUrl || (teamBinding ? teamBinding.baseUrl : null);
   const live = Boolean(effectiveTeamUrl);
   const observeGithub = createGithubObserver(opts.githubFetch);
