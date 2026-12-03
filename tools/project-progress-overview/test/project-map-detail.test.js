@@ -16,6 +16,7 @@ const modelLib = require('../public/project-map/model.js');
 const viewsLib = require('../public/project-map/views.js');
 const detail = require('../public/project-map/detail.js');
 const page = require('../public/project-map/page.js');
+const demo = require('../public/project-map/demo.js');
 
 const source = h.readJson('states.json');
 const config = h.readJson('config.json');
@@ -128,6 +129,23 @@ test('the fields the official commands do not provide are listed, with the reaso
   assert.match(zh, /官方接口未提供/);
   assert.notEqual(en.match(/<code>node\.priority<\/code>: ([^<]*)/)[1], zh.match(/<code>node\.priority<\/code>: ([^<]*)/)[1], 'the reason is translated');
   assert.doesNotMatch(zh, /project\.scenarios|release_funnel/, 'only fields that belong to work items are listed there');
+});
+
+test('a snapshot that records goals names them and drops the goal gap', () => {
+  const t = h.tFor('en');
+  const { snapshot, config: demoConfig } = demo.buildDemo(t);
+  const live = modelLib.loadModel(snapshot, demoConfig);
+  const named = detail.detailData(live, 'DEMO-A-004', t);
+  assert.deepEqual(named.goalTitles, ['Demo goal one: build solid foundations']);
+  assert.equal(named.goalKnown, true);
+  assert.ok(!named.gaps.some((g) => g.field === 'node.goal'));
+  assert.match(detail.renderDetail(named, t, (g) => g.reason), /<dt>Goal<\/dt><dd>Demo goal one: build solid foundations<\/dd>/);
+  const bare = detail.detailData(live, 'DEMO-A-010', t);
+  assert.deepEqual(bare.goalTitles, []);
+  assert.match(detail.renderDetail(bare, t, (g) => g.reason), /<dt>Goal<\/dt><dd><span class="pm-d-none">not set<\/span><\/dd>/);
+  const legacy = detail.detailData(model, 'DEMO-A-004', t);
+  assert.equal(legacy.goalKnown, false);
+  assert.doesNotMatch(detail.renderDetail(legacy, t, (g) => g.reason), /<dt>Goal<\/dt>/);
 });
 
 test('Team details use product language and retain dependency navigation', () => {

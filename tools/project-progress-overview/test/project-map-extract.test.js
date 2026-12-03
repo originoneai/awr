@@ -326,3 +326,19 @@ test('the snapshot is deterministic and sorted whatever order the answers come i
   assert.equal(a.fingerprint, b.fingerprint);
   assert.equal(JSON.stringify(a), JSON.stringify(b));
 });
+
+test('recorded goal keys are copied, and the gap stays unless every node reports an array', async () => {
+  const withGoals = source();
+  for (const n of withGoals.nodes) n.goals = n.milestone === 'M2' ? ['G2', 'G1'] : n.milestone === 'M1' ? ['G1'] : [];
+  const got = await extract(createFakeCli(withGoals));
+  assert.deepEqual(got.nodes.find((n) => n.key === 'DEMO-A-004').goals, ['G1']);
+  assert.deepEqual(got.nodes.find((n) => n.key === 'DEMO-A-008').goals, ['G1', 'G2']);
+  assert.deepEqual(got.nodes.find((n) => n.key === 'DEMO-A-010').goals, []);
+  assert.ok(!got.unavailable.some((u) => u.field === 'node.goal'));
+
+  const partial = source();
+  partial.nodes[0].goals = ['G1'];
+  const mixed = await extract(createFakeCli(partial));
+  assert.ok(mixed.nodes.every((n) => !Object.prototype.hasOwnProperty.call(n, 'goals')));
+  assert.ok(mixed.unavailable.some((u) => u.field === 'node.goal'));
+});

@@ -258,12 +258,17 @@ test('fields the official CLI does not provide are declared on the page, localiz
   for (const lang of ['en', 'zh-CN']) {
     const out = h.renderDemo(lang).document;
     for (const entry of snapshotLib.UNAVAILABLE) {
+      if (entry.field === 'node.goal') {
+        assert.ok(!out.includes('<code>node.goal</code>'), `${lang} records goals, so the gap is closed`);
+        continue;
+      }
       assert.ok(out.includes(`<code>${entry.field}</code>`), `${lang} ${entry.field}`);
       assert.ok(out.includes(page.gapReason(h.tFor(lang), entry)), `${lang} reason of ${entry.field}`);
     }
   }
-  // The overview also lists them under the legend, never silently filled in.
-  assert.match(h.renderDemo('en').views[0].svg, /Not provided by the official interfaces: node\.goal, node\.scope/);
+  // The overview also lists the remaining gaps under the legend, and names the recorded goal on each card.
+  assert.match(h.renderDemo('en').views[0].svg, /Not provided by the official interfaces: node\.scope/);
+  assert.match(h.renderDemo('en').document, /Goal: Demo goal one/);
   assert.equal(h.tFor('en')('map.gap.node_goal') !== 'map.gap.node_goal', true);
 });
 
