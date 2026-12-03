@@ -53,8 +53,8 @@ export function DependencyDetails({ item, project }: { item: DependencyObservati
     <Flex vertical gap={16}>
       <Descriptions size="small" column={1} items={[
         { key: 'provider', label: t('collaboration.provider'), children: item.provider_title
-          ? <Link to={`/projects/${encodeURIComponent(project)}?tab=plan&work=${encodeURIComponent(item.provider_work_id)}`}>{provider}</Link> : provider },
-        { key: 'consumer', label: t('collaboration.consumer'), children: <Link to={`/projects/${encodeURIComponent(project)}?tab=plan&work=${encodeURIComponent(item.work_id)}`}>{workLabel(item.work_title, { language: i18n.language, recordedTitle: true }).text}</Link> },
+          ? <Link to={`/tasks/${encodeURIComponent(item.provider_work_id)}?scope=${encodeURIComponent(project)}`}>{provider}</Link> : provider },
+        { key: 'consumer', label: t('collaboration.consumer'), children: <Link to={`/tasks/${encodeURIComponent(item.work_id)}?scope=${encodeURIComponent(project)}`}>{workLabel(item.work_title, { language: i18n.language, recordedTitle: true }).text}</Link> },
         { key: 'policy', label: t('collaboration.policy'), children: t(item.version_policy === 'fixed_delivery' ? 'collaboration.fixedPolicy' : 'collaboration.currentPolicy') },
         { key: 'review', label: t('collaboration.review'), children: t(`collaboration.${review}`) },
         { key: 'required', label: t('collaboration.required'), children: versionLabel('required_version') },

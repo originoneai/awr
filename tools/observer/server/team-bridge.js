@@ -2265,12 +2265,10 @@ function createTeamBridge(opts) {
             } else if (task.submittedResultAtUnixMs === undefined) {
               task.submittedResultAtUnixMs = null;
             }
-          } else if (runtimeVal === 'blocked') {
-            task.externalWait = { party: 'Blocked', reason: 'runtime_blocked' };
-          } else if (task.started === true) {
+          } else if (runtimeVal === 'blocked' || task.started === true) {
             if (task.agentActive === undefined) task.agentActive = false;
             const stalledFallbackAt = now() - 4 * 86_400_000;
-            const effectiveAt = task.agentActive === false
+            const effectiveAt = task.agentActive === false || runtimeVal === 'blocked'
               ? Math.min(runtimeAt, stalledFallbackAt)
               : runtimeAt;
             if (!task.report) {

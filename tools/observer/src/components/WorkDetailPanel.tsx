@@ -166,9 +166,14 @@ function Requirements({ query, project }: { query: SnapshotQuery; project: strin
 }
 
 function ReviewOutcomes({ query, roundId, currentRoundId }: { query: ReviewQuery; roundId: string | null; currentRoundId: string | null }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   if (!roundId) {
-    return <Empty data-testid="review-round-unavailable" description={t('plan.detail.reviewRoundUnavailable')} />;
+    return (
+      <Empty
+        data-testid="review-round-unavailable"
+        description={i18n.language.startsWith('zh') ? '该任务尚未提交复核记录。' : 'No review round has been submitted for this task yet.'}
+      />
+    );
   }
   if (query.isPending) return <Spin />;
   if (query.isError) {

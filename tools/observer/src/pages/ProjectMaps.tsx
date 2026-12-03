@@ -65,7 +65,7 @@ function MapDrawing({ snapshot }: { snapshot: ReturnType<typeof teamProjectSnaps
     '--accent': token.colorPrimary, '--btn-ink': token.colorTextLightSolid,
     '--warn': token.colorWarning, '--crit': token.colorError, '--shadow-1': 'none', '--shadow-2': token.boxShadowSecondary,
   } as CSSProperties;
-  return <div id="view-map" style={variables}><div ref={host} className="pm-scope" data-testid="project-map-drawing" /></div>;
+  return <div id="view-map" style={{ ...variables, position: 'relative', overflow: 'hidden' }}><div ref={host} className="pm-scope" data-testid="project-map-drawing" /></div>;
 }
 
 /** The Team and personal surfaces share rendering, layout and interactions. */
