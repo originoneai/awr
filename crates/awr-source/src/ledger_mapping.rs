@@ -50,13 +50,11 @@ impl LedgerMapping {
                 ));
             }
         }
-        let mut mapping: Self = toml::Value::Table(options)
-            .try_into()
-            .map_err(|_| {
-                Error::InvalidInput(
-                    "ledger options require field_map and/or status_map string tables".into(),
-                )
-            })?;
+        let mut mapping: Self = toml::Value::Table(options).try_into().map_err(|_| {
+            Error::InvalidInput(
+                "ledger options require field_map and/or status_map string tables".into(),
+            )
+        })?;
         let mut names = BTreeSet::new();
         if let Some(policy) = &mapping.ordinary_work_policy {
             policy.validate()?;
