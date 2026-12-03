@@ -2267,6 +2267,9 @@ function createTeamBridge(opts) {
             }
           } else if (runtimeVal === 'blocked' || task.started === true) {
             if (task.agentActive === undefined) task.agentActive = false;
+            if (!task.ownerPersonId && viewerMe && identity?.role === 'project_admin' && members.items.length === 0) {
+              task.ownerPersonId = viewerMe.personId;
+            }
             const stalledFallbackAt = now() - 4 * 86_400_000;
             const effectiveAt = task.agentActive === false || runtimeVal === 'blocked'
               ? Math.min(runtimeAt, stalledFallbackAt)
