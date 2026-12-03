@@ -1,0 +1,498 @@
+use super::binding::{TeamBinding, binding_file_path, validate_bearer_token};
+use super::client::TeamClient;
+use crate::cli_failure::CliResult;
+use awr_core::Error;
+use clap::Args;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use url::Url;
+
+const DEFAULT_TOKEN_ENV: &str = "AWR_TEAM_TOKEN";
+const TEAM_GITIGNORE_ENTRIES: &[&str] = &[
+    ".awr/team/",
+    ".awr/team-binding.json",
+    ".awr/local-companion.db*",
+];
+
+#[derive(Debug, Args)]
+pub struct JoinArgs {
+    /// Team invite or endpoint URL (e.g. https://host/v1/projects/<key>/mcp or https://host/projects/<key>).
+    pub url: String,
+    /// Project key (inferred from URL when present).
+    #[arg(long)]
+    pub project_key: Option<String>,
+    /// Optional Team project ULID (or `project_id` query parameter in the URL).
+    #[arg(long)]
+    pub project_id: Option<String>,
+    /// Optional Team tenant identifier (or `tenant_id` query parameter in the URL).
+    #[arg(long)]
+    pub tenant_id: Option<String>,
+    /// Optional actor identifier for this member (or `actor_id` query parameter).
+    #[arg(long)]
+    pub actor: Option<String>,
+    /// Optional client identifier for this workstation (or `client_id` query parameter).
+    #[arg(long)]
+    pub client: Option<String>,
+    /// Optional default workstream ULID (or `workstream_id` query parameter).
+    #[arg(long)]
+    pub workstream: Option<String>,
+    /// Read the Bearer credential from a local file instead of the environment.
+    #[arg(long, conflicts_with_all = ["token_stdin", "token_env"])]
+    pub token_file: Option<PathBuf>,
+    /// Read the Bearer credential from stdin (avoids command-line exposure).
+    #[arg(long, conflicts_with_all = ["token_file", "token_env"])]
+    pub token_stdin: bool,
+    /// Environment variable containing the Bearer credential (default: AWR_TEAM_TOKEN).
+    #[arg(long, conflicts_with_all = ["token_file", "token_stdin"])]
+    pub token_env: Option<String>,
+    /// Write binding without contacting the remote Team service to verify capabilities.
+    #[arg(long)]
+    pub skip_verify: bool,
+    /// Overwrite an existing .awr/team-binding.json if present.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedInvite {
+    mcp_url: String,
+    web_url: Option<String>,
+    project_key: String,
+    project_id: Option<String>,
+    tenant_id: Option<String>,
+    actor_id: Option<String>,
+    client_id: Option<String>,
+    workstream_id: Option<String>,
+    query_token: Option<String>,
+}
+
+pub fn run(project: &Path, args: &JoinArgs, json_output: bool) -> CliResult<()> {
+    let root = project
+        .canonicalize()
+        .unwrap_or_else(|_| project.to_path_buf());
+    let binding_path = binding_file_path(&root);
+    if binding_path.is_file() && !args.force {
+        return Err(Error::InvalidInput(format!(
+            "Team binding already exists at {}; pass --force to replace it",
+            binding_path.display()
+        ))
+        .into());
+    }
+
+    let parsed = parse_invite_url(&args.url, args.project_key.as_deref())?;
+    let token = resolve_token(args, parsed.query_token.as_deref())?;
+    validate_bearer_token(&token)?;
+
+    let actor_id = args.actor.clone().or(parsed.actor_id);
+    let client_id = args.client.clone().or(parsed.client_id);
+    let project_id = args.project_id.clone().or(parsed.project_id);
+    let tenant_id = args.tenant_id.clone().or(parsed.tenant_id);
+    let workstream_id = args.workstream.clone().or(parsed.workstream_id);
+
+    let credential_rel = format!(
+        ".awr/team/{}.token",
+        safe_token_stem(actor_id.as_deref().unwrap_or("member"))
+    );
+    let credential_path = root.join(&credential_rel);
+
+    let binding = TeamBinding {
+        version: Some(1),
+        authority_mode: "team_server".into(),
+        project_id,
+        project_key: parsed.project_key,
+        tenant_id,
+        mcp_url: parsed.mcp_url,
+        web_url: parsed.web_url,
+        actor_id,
+        client_id,
+        credential_file: credential_rel.clone(),
+        workstream_id,
+        personal_history_revision: None,
+    };
+    binding.validate()?;
+
+    let verified_capabilities = if args.skip_verify {
+        None
+    } else {
+        let query_url = binding.query_url()?;
+        let command_url = binding.command_url()?;
+        let client = TeamClient::with_urls_and_token(query_url, command_url, token.clone())?;
+        let caps = client.query_raw(&json!({"protocol_version": 1, "op": "capabilities"}))?;
+        Some(caps)
+    };
+
+    write_credential_file(&credential_path, &token)?;
+    write_binding_file(&binding_path, &binding)?;
+    let companion = awr_store::LocalCompanionStore::open(&root)?;
+    let companion_summary = companion.summary()?;
+    let gitignore_updated = ensure_gitignore_entries(&root)?;
+
+    let value = json!({
+        "ok": true,
+        "mode": "team_connected",
+        "verified": verified_capabilities.is_some(),
+        "binding_path": binding_path.display().to_string(),
+        "credential_file": credential_rel,
+        "gitignore_updated": gitignore_updated,
+        "binding": binding.summary_json(),
+        "companion": {
+            "path": awr_store::LocalCompanionStore::db_path(&root).display().to_string(),
+            "open_notes": companion_summary.open_notes,
+            "active_bindings": companion_summary.active_bindings,
+        },
+        "remote_protocol_version": verified_capabilities
+            .as_ref()
+            .and_then(|v| v.get("protocol_version").cloned())
+            .unwrap_or(Value::Null),
+    });
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).expect("join JSON serializes")
+        );
+    } else {
+        println!(
+            "Joined Team project '{}' ({})\nBinding: {}\nCredential: {} (0600)\nCompanion: {}\nVerified: {}\nNext: run `awr team status` or `awr team work next`",
+            binding.project_key,
+            binding.mcp_url,
+            binding_path.display(),
+            credential_rel,
+            awr_store::LocalCompanionStore::db_path(&root).display(),
+            if verified_capabilities.is_some() {
+                "yes (capabilities checked)"
+            } else {
+                "skipped (--skip-verify)"
+            }
+        );
+    }
+    Ok(())
+}
+
+fn parse_invite_url(
+    raw_url: &str,
+    explicit_project_key: Option<&str>,
+) -> Result<ParsedInvite, Error> {
+    let mut url = Url::parse(raw_url.trim())
+        .map_err(|_| Error::InvalidInput("invite URL must be a valid http(s) URL".into()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(Error::InvalidInput(
+            "invite URL must use http or https".into(),
+        ));
+    }
+
+    let params: BTreeMap<String, String> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    url.set_query(None);
+    url.set_fragment(None);
+
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+        .unwrap_or_default();
+
+    let (derived_key, base_origin) = extract_origin_and_key(&url, &segments)?;
+    let project_key = explicit_project_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| non_empty(&params, "project_key"))
+        .or(derived_key)
+        .ok_or_else(|| {
+            Error::InvalidInput(
+                "could not infer project_key from URL; pass --project-key <KEY>".into(),
+            )
+        })?;
+
+    let mcp_url = format!("{base_origin}/v1/projects/{project_key}/mcp");
+    let web_url = non_empty(&params, "web_url")
+        .or_else(|| Some(format!("{base_origin}/projects/{project_key}")));
+
+    Ok(ParsedInvite {
+        mcp_url,
+        web_url,
+        project_key,
+        project_id: non_empty(&params, "project_id"),
+        tenant_id: non_empty(&params, "tenant_id"),
+        actor_id: non_empty(&params, "actor_id").or_else(|| non_empty(&params, "actor")),
+        client_id: non_empty(&params, "client_id").or_else(|| non_empty(&params, "client")),
+        workstream_id: non_empty(&params, "workstream_id")
+            .or_else(|| non_empty(&params, "workstream")),
+        query_token: non_empty(&params, "token"),
+    })
+}
+
+fn extract_origin_and_key(url: &Url, segments: &[&str]) -> Result<(Option<String>, String), Error> {
+    let origin = url.origin().ascii_serialization();
+    if origin == "null" {
+        return Err(Error::InvalidInput(
+            "invite URL must include a valid host authority".into(),
+        ));
+    }
+    let derived_key = match segments {
+        ["v1", "projects", key, ..] => Some((*key).to_owned()),
+        ["projects", key, ..] => Some((*key).to_owned()),
+        _ => None,
+    };
+    Ok((derived_key, origin))
+}
+
+fn non_empty(params: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn resolve_token(args: &JoinArgs, query_token: Option<&str>) -> Result<String, Error> {
+    if let Some(path) = &args.token_file {
+        let raw = fs::read_to_string(path).map_err(|_| {
+            Error::InvalidInput(format!("could not read --token-file {}", path.display()))
+        })?;
+        return Ok(raw.trim_end_matches(&['\r', '\n'][..]).to_owned());
+    }
+    if args.token_stdin {
+        let mut raw = String::new();
+        std::io::stdin()
+            .take(8192)
+            .read_to_string(&mut raw)
+            .map_err(|_| Error::InvalidInput("could not read token from stdin".into()))?;
+        return Ok(raw.trim_end_matches(&['\r', '\n'][..]).to_owned());
+    }
+    if let Some(env_name) = &args.token_env {
+        return std::env::var(env_name).map_err(|_| {
+            Error::InvalidInput(format!(
+                "environment variable {env_name} is not set for Team credential"
+            ))
+        });
+    }
+    if let Some(token) = query_token {
+        return Ok(token.to_owned());
+    }
+    std::env::var(DEFAULT_TOKEN_ENV).map_err(|_| {
+        Error::InvalidInput(format!(
+            "missing Team credential: set {DEFAULT_TOKEN_ENV}, or pass --token-file / --token-stdin"
+        ))
+    })
+}
+
+fn safe_token_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "member".into()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+fn write_credential_file(path: &Path, token: &str) -> Result<(), Error> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            Error::InvalidInput(format!(
+                "failed to create credential directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    fs::write(path, format!("{token}\n")).map_err(|e| {
+        Error::InvalidInput(format!(
+            "failed to write Team credential file {}: {e}",
+            path.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            Error::InvalidInput(format!(
+                "failed to restrict permissions on {}: {e}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn write_binding_file(path: &Path, binding: &TeamBinding) -> Result<(), Error> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            Error::InvalidInput(format!(
+                "failed to create binding directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let body = serde_json::to_string_pretty(binding)
+        .map_err(|e| Error::InvalidInput(format!("failed to serialize Team binding: {e}")))?;
+    fs::write(path, format!("{body}\n")).map_err(|e| {
+        Error::InvalidInput(format!(
+            "failed to write Team binding {}: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn ensure_gitignore_entries(root: &Path) -> Result<bool, Error> {
+    let gitignore_path = root.join(".gitignore");
+    let existing = if gitignore_path.is_file() {
+        fs::read_to_string(&gitignore_path).map_err(|e| {
+            Error::InvalidInput(format!("failed to read {}: {e}", gitignore_path.display()))
+        })?
+    } else {
+        String::new()
+    };
+
+    let present: std::collections::BTreeSet<&str> = existing.lines().map(str::trim).collect();
+    let missing: Vec<&str> = TEAM_GITIGNORE_ENTRIES
+        .iter()
+        .copied()
+        .filter(|entry| !present.contains(entry))
+        .collect();
+    if missing.is_empty() {
+        return Ok(false);
+    }
+
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    for entry in missing {
+        updated.push_str(entry);
+        updated.push('\n');
+    }
+    fs::write(&gitignore_path, updated).map_err(|e| {
+        Error::InvalidInput(format!(
+            "failed to update {}: {e}",
+            gitignore_path.display()
+        ))
+    })?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn parse_invite_url_normalizes_mcp_and_strips_sensitive_query() {
+        let parsed = parse_invite_url(
+            "https://beta.awr.originoneai.com/projects/awr?actor_id=alice&workstream_id=WS1&token=secret123#frag",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.mcp_url,
+            "https://beta.awr.originoneai.com/v1/projects/awr/mcp"
+        );
+        assert_eq!(
+            parsed.web_url.as_deref(),
+            Some("https://beta.awr.originoneai.com/projects/awr")
+        );
+        assert_eq!(parsed.project_key, "awr");
+        assert_eq!(parsed.actor_id.as_deref(), Some("alice"));
+        assert_eq!(parsed.workstream_id.as_deref(), Some("WS1"));
+        assert_eq!(parsed.query_token.as_deref(), Some("secret123"));
+        assert!(!parsed.mcp_url.contains("secret123"));
+    }
+
+    #[test]
+    fn join_verifies_capabilities_writes_binding_companion_and_gitignore() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut auth_seen = false;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line
+                    .to_ascii_lowercase()
+                    .starts_with("authorization: bearer tok-test-123")
+                {
+                    auth_seen = true;
+                }
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            assert!(auth_seen, "expected bearer authorization header");
+            let body = r#"{"protocol_version":1,"queries":["capabilities"]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let dir = std::env::temp_dir().join(format!("awr-team-join-{}", awr_core::Id::new()));
+        fs::create_dir_all(&dir).unwrap();
+        let token_src = dir.join("incoming.token");
+        fs::write(&token_src, "tok-test-123\n").unwrap();
+
+        let args = JoinArgs {
+            url: format!("http://{addr}/v1/projects/demo/mcp?actor_id=alice&workstream_id=WS01"),
+            project_key: None,
+            project_id: Some("PRJ01".into()),
+            tenant_id: Some("tenant-a".into()),
+            actor: None,
+            client: Some("codex-alice".into()),
+            workstream: None,
+            token_file: Some(token_src),
+            token_stdin: false,
+            token_env: None,
+            skip_verify: false,
+            force: false,
+        };
+        run(&dir, &args, true).unwrap();
+        server.join().unwrap();
+
+        let binding = super::super::binding::load_project_binding(&dir)
+            .unwrap()
+            .expect("binding saved");
+        assert_eq!(binding.project_key, "demo");
+        assert_eq!(binding.actor_id.as_deref(), Some("alice"));
+        assert_eq!(binding.read_bearer_token(&dir).unwrap(), "tok-test-123");
+        assert!(awr_store::LocalCompanionStore::db_path(&dir).is_file());
+
+        let gitignore = fs::read_to_string(dir.join(".gitignore")).unwrap();
+        for entry in TEAM_GITIGNORE_ENTRIES {
+            assert!(gitignore.lines().any(|l| l.trim() == *entry));
+        }
+        // Idempotent second check does not duplicate entries.
+        assert!(!ensure_gitignore_entries(&dir).unwrap());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(".awr/team/alice.token"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
