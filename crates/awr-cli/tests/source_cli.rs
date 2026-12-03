@@ -113,6 +113,8 @@ fn explicit_mapping_init_list_scan_and_reindex() {
     for entry in [
         ".awr/state.db",
         ".awr/state.db-*",
+        ".awr/local-companion.db",
+        ".awr/local-companion.db-*",
         ".awr/artifacts/",
         ".awr/cache/",
     ] {

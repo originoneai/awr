@@ -96,6 +96,11 @@ pub enum ClientCommand {
         #[arg(long)]
         client: Option<String>,
     },
+    /// Install, remove or execute AWR-managed git hooks (`post-commit`, `pre-push`).
+    GitHooks {
+        #[command(subcommand)]
+        command: crate::git_hooks::GitHooksCommand,
+    },
 }
 
 fn validate_identity(client: &str, external: &str) -> Result<()> {
@@ -361,7 +366,12 @@ fn native_hook(
             "client event belongs to a different project".into(),
         ));
     }
-    let (decision, metadata) = process_hook(root, client, work, &event, dialect.as_ref())?;
+    let (decision, metadata) =
+        if let Some(team_binding) = crate::team::binding::load_project_binding(root)? {
+            process_team_companion_hook(root, client, work, &event, &team_binding)?
+        } else {
+            process_hook(root, client, work, &event, dialect.as_ref())?
+        };
     if ["codex", "claude"].contains(&client) {
         if let Err(error) = awr_runtime::host_adapter::installation::record_hook_observation(
             root,
@@ -434,6 +444,11 @@ fn process_hook(
                 Ok(gate.is_some_and(|gate| gate.applies && !gate.would_refuse))
             },
         ) {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => (),
+            Err(error) => return Ok(gate_failure(error)),
+        }
+        match lifecycle_enforcement_gate(root, client, event, dialect) {
             Ok(Some(result)) => return Ok(result),
             Ok(None) => (),
             Err(error) => return Ok(gate_failure(error)),
@@ -732,8 +747,172 @@ fn unbound_context(root: &Path, client: &str, event: &HookEvent) -> Result<Strin
     ))
 }
 
+const MAX_ENFORCEMENT_BLOCKS: usize = 2;
+
 fn gates_enabled() -> bool {
     std::env::var("AWR_HOOK_GATES").as_deref() != Ok("off")
+}
+
+fn env_enforce_lifecycle() -> bool {
+    std::env::var("AWR_ENFORCE_LIFECYCLE").as_deref() == Ok("1")
+}
+
+fn lifecycle_enforcement_enabled(root: &Path) -> bool {
+    if !gates_enabled() {
+        return false;
+    }
+    if env_enforce_lifecycle() {
+        return true;
+    }
+    awr_source::GatePolicy::load(root)
+        .map(|p| p.hooks.completion_reminder)
+        .unwrap_or(false)
+}
+
+fn lifecycle_enforcement_gate(
+    root: &Path,
+    client: &str,
+    event: &HookEvent,
+    dialect: &dyn HookDialect,
+) -> Result<Option<(HookDecision, Value)>> {
+    if event.stop_hook_active || !lifecycle_enforcement_enabled(root) {
+        return Ok(None);
+    }
+    let db_path = crate::source::runtime_dir(root, false)?.join("state.db");
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let store = Store::open_readonly(&db_path)?;
+    let project = store.project_by_root(root)?;
+    let Some(binding) = store.client_binding(project.id, client, &event.native_session)? else {
+        return Ok(None);
+    };
+    let session = store.session(project.id, binding.session_id)?;
+    if session.status != "active" || session.branch_id != project.current_branch_id {
+        return Ok(None);
+    }
+    let Some(work_id) = session.work_item_id else {
+        return Ok(None);
+    };
+    let work = store.work_item_by_id(project.id, work_id)?.item;
+    if matches!(work.status, WorkStatus::Completed | WorkStatus::Cancelled) {
+        return Ok(None);
+    }
+
+    let head_sha = crate::git_hooks::git_head_sha(root);
+    let is_dirty = crate::git_hooks::git_has_uncommitted_changes(root);
+    let head_changed = match &head_sha {
+        Some(sha) => {
+            let latest = store.latest_checkpoint(project.id, session.id)?;
+            !latest
+                .as_ref()
+                .is_some_and(|c| c.digest.contains(sha.as_str()))
+        }
+        None => false,
+    };
+    if !is_dirty && !head_changed {
+        return Ok(None);
+    }
+
+    let head_key = head_sha.as_deref().unwrap_or("no-git");
+    let gate_events = store.query_events(
+        project.id,
+        &awr_store::EventQuery {
+            event_type: Some("client.gate".into()),
+            session_id: Some(session.id),
+            limit: 200,
+            ..Default::default()
+        },
+    )?;
+
+    // Preserve existing completion_gate once-per-commit behavior when AWR_ENFORCE_LIFECYCLE is not explicitly forced.
+    if !env_enforce_lifecycle()
+        && head_sha.is_some()
+        && gate_events.events.iter().any(|e| {
+            e.payload["gate"] == "completion"
+                && e.payload["source_sha"].as_str() == head_sha.as_deref()
+        })
+    {
+        return Ok(None);
+    }
+
+    let prior_blocks = gate_events
+        .events
+        .iter()
+        .filter(|e| {
+            e.payload["gate"] == "lifecycle_enforcement"
+                && e.payload["source_sha"].as_str() == head_sha.as_deref()
+        })
+        .count();
+
+    if prior_blocks >= MAX_ENFORCEMENT_BLOCKS {
+        drop(store);
+        if let Ok(companion) = awr_store::LocalCompanionStore::open(root) {
+            let _ = companion.add_note(
+                &format!("Auto-safety note: {} left unclosed on Stop", work.meta.external_key),
+                &format!(
+                    "Loop breaker triggered after {prior_blocks} Stop blocks at {head_key}. Run: awr finish --work {} --summary \"<brief summary>\"",
+                    work.meta.external_key
+                ),
+                Some(&work.meta.external_key),
+                "scratch",
+            );
+        }
+        return Ok(Some((
+            HookDecision::allow(),
+            json!({
+                "enforcement_loop_breaker": true,
+                "prior_blocks": prior_blocks,
+                "safety_note_recorded": true,
+                "work": work.meta.external_key,
+            }),
+        )));
+    }
+
+    let state_desc = if is_dirty && head_changed {
+        "uncommitted changes and uncheckpointed commits"
+    } else if is_dirty {
+        "uncommitted changes"
+    } else {
+        "uncheckpointed commits since last checkpoint"
+    };
+    let reason = format!(
+        "Active work {} has {} (block {}/{}). Close or checkpoint before stopping:\n  awr finish --work {} --summary \"<brief summary>\"",
+        work.meta.external_key,
+        state_desc,
+        prior_blocks + 1,
+        MAX_ENFORCEMENT_BLOCKS,
+        work.meta.external_key,
+    );
+    let delivery_key = hash_key(&json!([
+        client,
+        event.native_session,
+        "lifecycle_enforcement",
+        session.id,
+        work.meta.id,
+        head_key,
+        prior_blocks
+    ]))?;
+    drop(store);
+    let result = record_gate(
+        root,
+        client,
+        event,
+        dialect,
+        GateCandidate {
+            decision: HookDecision::BlockStop { reason },
+            gate: "lifecycle_enforcement",
+            delivery_key,
+            turn_key: None,
+            path: None,
+            source_sha: head_sha,
+            session: Some(session.id),
+        },
+    )?;
+    if matches!(result.0, HookDecision::Continue { .. }) {
+        return Ok(None);
+    }
+    Ok(Some(result))
 }
 
 fn claimed_work(
@@ -1106,6 +1285,16 @@ fn shell_quote(s: &str) -> String {
 
 pub fn run(root: &Path, command: &ClientCommand, json_output: bool) -> Result<()> {
     let root = root.canonicalize()?;
+    if let Some(team_binding) = crate::team::binding::load_project_binding(&root)? {
+        if let Some(value) = run_team_companion_client(&root, command, &team_binding)? {
+            if json_output {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            }
+            return Ok(());
+        }
+    }
     let mut value = match command {
         ClientCommand::Hook {
             client,
@@ -1142,6 +1331,9 @@ pub fn run(root: &Path, command: &ClientCommand, json_output: bool) -> Result<()
         )?,
         ClientCommand::Status { client } => {
             return crate::client_install::status(&root, client.as_deref(), json_output);
+        }
+        ClientCommand::GitHooks { command } => {
+            return crate::git_hooks::run(&root, command, json_output);
         }
         ClientCommand::Show { identity } => {
             let db = crate::session::RuntimeProject::open(&root, false)?;
@@ -1240,6 +1432,254 @@ pub fn run(root: &Path, command: &ClientCommand, json_output: bool) -> Result<()
     }
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
+}
+
+fn process_team_companion_hook(
+    root: &Path,
+    client: &str,
+    work: Option<&str>,
+    event: &HookEvent,
+    team_binding: &crate::team::binding::TeamBinding,
+) -> Result<(HookDecision, Value)> {
+    let store = awr_store::LocalCompanionStore::open(root)?;
+    let external = event.native_session.as_str();
+    let existing = store.get_binding(client, external)?;
+    let bound = match (existing, work) {
+        (Some(b), Some(w)) if b.work_ref != w => {
+            return Err(Error::SourceConflict(format!(
+                "local companion conversation ({client}, {external}) is already bound to work {}",
+                b.work_ref
+            )));
+        }
+        (Some(b), _) => Some(b),
+        (None, Some(w)) => {
+            let model = event.model.as_deref().unwrap_or("not-reported");
+            Some(store.upsert_binding(client, external, w, None, model)?)
+        }
+        (None, None) => None,
+    };
+    let work_ref = bound.as_ref().map(|b| b.work_ref.as_str()).or(work);
+    let event_name = event.event.name();
+    let short_sha = crate::git_hooks::git_head_short(root);
+    let summary = if event.event == LifecycleEvent::SessionEnd {
+        match (&bound, &short_sha) {
+            (Some(b), Some(sha)) => format!(
+                "SessionEnd safety summary for Team work {} at commit {sha} (next: {})",
+                b.work_ref,
+                b.next_action.as_deref().unwrap_or("none")
+            ),
+            (Some(b), None) => format!(
+                "SessionEnd safety summary for Team work {} (next: {})",
+                b.work_ref,
+                b.next_action.as_deref().unwrap_or("none")
+            ),
+            (None, Some(sha)) => format!("SessionEnd safety summary (unbound) at commit {sha}"),
+            (None, None) => "SessionEnd safety summary (unbound)".to_owned(),
+        }
+    } else {
+        match &bound {
+            Some(b) => format!(
+                "Recorded {event_name} in local companion for Team work {}",
+                b.work_ref
+            ),
+            None => format!("Recorded unbound {event_name} in local companion"),
+        }
+    };
+    let recorded = store.record_hook_event(client, external, event_name, work_ref, &summary)?;
+    let mut safety_note_id: Option<String> = None;
+    let mut loop_breaker_triggered = false;
+
+    if event.event == LifecycleEvent::SessionEnd {
+        if let Some(b) = &bound {
+            let note = store.add_note(
+                &format!("SessionEnd safety summary: {}", b.work_ref),
+                &summary,
+                Some(&b.work_ref),
+                "scratch",
+            )?;
+            safety_note_id = Some(note.id);
+        }
+    }
+
+    let context_note = match &bound {
+        Some(b) => {
+            let next = b
+                .next_action
+                .as_deref()
+                .unwrap_or("Continue Team work and publish checkpoints when ready.");
+            format!(
+                "AWR Team Companion ({}) | work: {} | next: {}",
+                team_binding.project_key, b.work_ref, next
+            )
+        }
+        None => format!(
+            "AWR Team Companion ({}) | no work bound yet; run `awr client bind --client {client} --external-session {external} --work <WORK>`.",
+            team_binding.project_key
+        ),
+    };
+
+    let decision = match event.event {
+        LifecycleEvent::SessionStart | LifecycleEvent::PreCompact | LifecycleEvent::PostCompact => {
+            HookDecision::Continue {
+                context: Some(context_note),
+            }
+        }
+        LifecycleEvent::Stop if !event.stop_hook_active && lifecycle_enforcement_enabled(root) => {
+            if let Some(b) = bound.as_ref().filter(|b| b.status == "active") {
+                let head_sha = crate::git_hooks::git_head_sha(root);
+                let is_dirty = crate::git_hooks::git_has_uncommitted_changes(root);
+                let head_changed = match &head_sha {
+                    Some(sha) => b
+                        .last_published_ref
+                        .as_deref()
+                        .map(|r| !r.contains(sha.as_str()))
+                        .unwrap_or(true),
+                    None => b.last_published_at.is_none(),
+                };
+                if is_dirty || head_changed {
+                    let head_key = head_sha.as_deref().unwrap_or("no-git");
+                    let prior_blocks =
+                        store.count_hook_events(client, external, "StopBlock", head_key)?;
+                    if prior_blocks >= MAX_ENFORCEMENT_BLOCKS {
+                        loop_breaker_triggered = true;
+                        let note = store.add_note(
+                            &format!("Auto-safety note: {} left unclosed on Stop", b.work_ref),
+                            &format!(
+                                "Loop breaker triggered after {prior_blocks} Stop blocks at {head_key}. Run: awr finish --work {} --summary \"<brief summary>\"",
+                                b.work_ref
+                            ),
+                            Some(&b.work_ref),
+                            "scratch",
+                        )?;
+                        safety_note_id = Some(note.id);
+                        let _ = store.record_hook_event(
+                            client,
+                            external,
+                            "StopLoopBreaker",
+                            Some(&b.work_ref),
+                            &format!("Allowed Stop after {prior_blocks} blocks at {head_key}"),
+                        );
+                        HookDecision::allow()
+                    } else {
+                        let _ = store.record_hook_event(
+                            client,
+                            external,
+                            "StopBlock",
+                            Some(&b.work_ref),
+                            &format!(
+                                "Blocked Stop at {head_key} ({}/{})",
+                                prior_blocks + 1,
+                                MAX_ENFORCEMENT_BLOCKS
+                            ),
+                        );
+                        let state_desc = if is_dirty && head_changed {
+                            "uncommitted changes and unpublished commits"
+                        } else if is_dirty {
+                            "uncommitted changes"
+                        } else {
+                            "unpublished progress"
+                        };
+                        HookDecision::BlockStop {
+                            reason: format!(
+                                "Active Team work {} has {} (block {}/{}). Publish/close before stopping:\n  awr finish --work {} --summary \"<brief summary>\"\n  or: awr team publish-checkpoint --client {client} --external-session {external}",
+                                b.work_ref,
+                                state_desc,
+                                prior_blocks + 1,
+                                MAX_ENFORCEMENT_BLOCKS,
+                                b.work_ref,
+                            ),
+                        }
+                    }
+                } else {
+                    HookDecision::allow()
+                }
+            } else {
+                HookDecision::allow()
+            }
+        }
+        _ => HookDecision::allow(),
+    };
+    let metadata = json!({
+        "authority_mode": "team_connected",
+        "companion_storage": awr_store::COMPANION_DB_REL_PATH,
+        "team_project": team_binding.project_key,
+        "binding": bound,
+        "hook_event": recorded,
+        "commit_short": short_sha,
+        "safety_note_id": safety_note_id,
+        "enforcement_loop_breaker": loop_breaker_triggered,
+    });
+    Ok((decision, metadata))
+}
+
+fn run_team_companion_client(
+    root: &Path,
+    command: &ClientCommand,
+    team_binding: &crate::team::binding::TeamBinding,
+) -> Result<Option<Value>> {
+    let store = awr_store::LocalCompanionStore::open(root)?;
+    match command {
+        ClientCommand::Show { identity } => {
+            validate_identity(&identity.client, &identity.external_session)?;
+            let binding = store.get_binding(&identity.client, &identity.external_session)?;
+            Ok(Some(json!({
+                "ok": true,
+                "authority_mode": "team_connected",
+                "companion_storage": awr_store::COMPANION_DB_REL_PATH,
+                "team_project": team_binding.project_key,
+                "binding": binding,
+            })))
+        }
+        ClientCommand::Bind {
+            identity,
+            work,
+            session,
+            from_session: _,
+            model,
+        } => {
+            validate_identity(&identity.client, &identity.external_session)?;
+            let remote_sid = session.map(|id| id.to_string());
+            let binding = store.upsert_binding(
+                &identity.client,
+                &identity.external_session,
+                work,
+                remote_sid.as_deref(),
+                model,
+            )?;
+            Ok(Some(json!({
+                "ok": true,
+                "authority_mode": "team_connected",
+                "companion_storage": awr_store::COMPANION_DB_REL_PATH,
+                "team_project": team_binding.project_key,
+                "binding": binding,
+            })))
+        }
+        ClientCommand::Progress {
+            identity,
+            next_action,
+            digest,
+            open_loop,
+            clear_open_loops,
+        } => {
+            validate_identity(&identity.client, &identity.external_session)?;
+            let binding = store.update_progress(
+                &identity.client,
+                &identity.external_session,
+                next_action,
+                digest.as_deref(),
+                open_loop,
+                *clear_open_loops,
+            )?;
+            Ok(Some(json!({
+                "ok": true,
+                "authority_mode": "team_connected",
+                "companion_storage": awr_store::COMPANION_DB_REL_PATH,
+                "team_project": team_binding.project_key,
+                "binding": binding,
+            })))
+        }
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]

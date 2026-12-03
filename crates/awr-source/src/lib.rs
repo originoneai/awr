@@ -28,6 +28,7 @@ pub use query_snapshot::{
     verify_read_snapshot,
 };
 mod yaml_create;
+mod yaml_directory;
 mod yaml_edit;
 mod yaml_ledger;
 mod yaml_mutation;
@@ -100,6 +101,7 @@ pub use source_concurrency::{
 pub use yaml_create::{
     PreparedWorkCreation, prepare_work_creation, prepare_work_creation_with_fields,
 };
+pub use yaml_directory::YamlDirectoryAdapter;
 pub use yaml_ledger::{YamlLedgerAdapter, YamlWorkstreamLedgerAdapter};
 pub use yaml_mutation::{
     PreparedYamlMutation, parse_mutation_projection, prepare_yaml_mutation,

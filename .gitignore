@@ -61,3 +61,7 @@ remote_workspace.toml
 # Superseded local preview promotion records
 /docs/release/preview-*.json
 /scripts/release/select_candidate.py
+
+# Local 3D-Live region configuration & validation reports (machine-specific paths)
+/tools/3d-live/region.json
+/tools/3d-live/reports/

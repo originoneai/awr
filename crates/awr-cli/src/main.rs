@@ -22,13 +22,18 @@ mod document;
 mod drill;
 mod event_append;
 mod execution;
+mod finish;
+mod git_hooks;
 mod help;
 mod host_save;
 mod intake_plan;
+mod ledger_ops;
 mod management;
 mod mutation;
 mod nav;
 mod onboarding;
+mod personal;
+mod plan_check;
 mod query;
 mod records;
 mod recovery;
@@ -41,6 +46,7 @@ mod source_changes;
 mod source_relocation;
 mod specification;
 mod takeover;
+mod takeover_analysis;
 mod team;
 mod usage;
 mod verify;
@@ -194,6 +200,8 @@ enum Command {
     },
     /// Verify completed work for a commit using local observations or fresh checks.
     Verify(verify::VerifyArgs),
+    /// Record final summary, close active session, and complete or hand off work.
+    Finish(finish::FinishArgs),
     /// Inspect a specific authoritative decision.
     Decision {
         #[command(subcommand)]
@@ -245,6 +253,21 @@ enum Command {
         #[command(subcommand)]
         command: policy::PolicyCommand,
     },
+    /// Lint plan quality, check goal alignment/drift, or bootstrap a new project charter.
+    Plan {
+        #[command(subcommand)]
+        command: plan_check::PlanCommand,
+    },
+    /// Inspect ledger scale, archive terminal history, or shard monolithic YAML into a directory.
+    Ledger {
+        #[command(subcommand)]
+        command: ledger_ops::LedgerCommand,
+    },
+    /// Manage private local notes, scratchpads and personal sub-tasks.
+    Personal {
+        #[command(subcommand)]
+        command: personal::PersonalCommand,
+    },
     /// Inspect Team protocol capabilities or submit a remote Team envelope.
     Team {
         #[command(subcommand)]
@@ -269,6 +292,7 @@ fn run(cli: &Cli) -> cli_failure::CliResult<()> {
     let _secrets_scope = policy.enter();
     let result = match &cli.command {
         Some(Command::Verify(args)) => verify::run(&cli.project, args, cli.json),
+        Some(Command::Finish(args)) => return finish::run(&cli.project, args, cli.json),
         Some(Command::Overview(args)) => overview::run(&cli.project, args, cli.json),
         Some(Command::Host { command }) => host_save::run(&cli.project, command, cli.json),
         Some(Command::Runtime { command }) => {
@@ -351,8 +375,13 @@ fn run(cli: &Cli) -> cli_failure::CliResult<()> {
         Some(Command::Branch { command }) => branch::run(&cli.project, command, cli.json),
         Some(Command::Doctor(args)) => doctor::run(&cli.project, args, cli.json),
         Some(Command::Workspace(args)) => workspace::run(&cli.project, args, cli.json),
+        Some(Command::Plan { command }) => plan_check::run(&cli.project, command, cli.json),
+        Some(Command::Ledger { command }) => ledger_ops::run(&cli.project, command, cli.json),
+        Some(Command::Personal { command }) => personal::run(&cli.project, command, cli.json),
         Some(Command::Team { command }) => {
-            require_team(&cli.project)?;
+            if !matches!(command, team::TeamCommand::Status { .. }) {
+                require_team(&cli.project)?;
+            }
             return team::run(&cli.project, command, cli.json);
         }
         Some(Command::Remote { command }) => {

@@ -81,6 +81,7 @@ pub fn source_adapter(name: &str) -> Result<Box<dyn SourceAdapter>> {
     match name {
         "yaml-ledger-v1" => Ok(Box::new(YamlLedgerAdapter)),
         "yaml-workstream-ledger-v1" => Ok(Box::new(crate::YamlWorkstreamLedgerAdapter)),
+        "yaml-directory-v1" => Ok(Box::new(crate::YamlDirectoryAdapter)),
         "markdown-ledger-v1" => Ok(Box::new(crate::MarkdownLedgerAdapter)),
         "markdown-heading-v1" => Ok(Box::new(MarkdownHeadingAdapter)),
         "markdown-rules-v1" => Ok(Box::new(MarkdownRulesAdapter)),
@@ -103,7 +104,7 @@ fn mapping_key(spec: &SourceSpec) -> String {
 pub fn source_configuration(spec: &SourceSpec, minimal_context: bool) -> serde_json::Value {
     let mut config = json!({"mapping_key":mapping_key(spec),"adapter_options":spec.options,"adapter_version":match spec.adapter.as_str() {
         "markdown-ledger-v1" => 5, // Reject unsupported task spec_refs in shared decoding/writes.
-        "yaml-ledger-v1" => 5, // Project explicit task specification references.
+        "yaml-ledger-v1" | "yaml-directory-v1" => 5, // Project explicit task specification references.
         "markdown-directory-v1" => 4, // Project explicit specification items.
         "yaml-workstream-ledger-v1" => 3, // The scoped decoder also projects spec_refs.
         _ => 2,
@@ -248,6 +249,9 @@ fn process_project(
                 .map(|locator| {
                     let identity = if spec.adapter == "markdown-directory-v1" {
                         MarkdownDirectoryAdapter.source_identity(root, manifest, spec, &locator)?
+                    } else if spec.adapter == "yaml-directory-v1" {
+                        crate::YamlDirectoryAdapter
+                            .source_identity(root, manifest, spec, &locator)?
                     } else {
                         locator.identity()?
                     };
@@ -428,7 +432,7 @@ fn index_one(
             locator: identity,
             format: if matches!(
                 spec.adapter.as_str(),
-                "yaml-ledger-v1" | "yaml-workstream-ledger-v1"
+                "yaml-ledger-v1" | "yaml-workstream-ledger-v1" | "yaml-directory-v1"
             ) {
                 "yaml"
             } else {

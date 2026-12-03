@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "note": "Copy to region.json (gitignored) to pin focus projects and declare inter-project links. If region.json is absent, 3D-Live auto-discovers registered local AWR projects on first start.",
+  "projects": [
+    {
+      "root": "/path/to/your/core-project",
+      "name": "Core Platform"
+    },
+    {
+      "root": "/path/to/your/web-app",
+      "name": "Web Frontend"
+    }
+  ],
+  "links": [
+    {
+      "from": "/path/to/your/web-app",
+      "to": "/path/to/your/core-project",
+      "mode": "rail",
+      "weight": 10,
+      "reason": "Web Frontend consumes the Core Platform API"
+    }
+  ],
+  "inference": {
+    "enabled": true,
+    "highwayMinMentions": 8
+  }
+}

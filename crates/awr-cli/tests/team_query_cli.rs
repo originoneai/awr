@@ -441,7 +441,7 @@ fn runtime_reads_reject_missing_scope_invalid_ids_and_unsupported_options_withou
         vec!["team", "command", "inspect", "r", "--work", "w"],
         vec!["team", "work", "recovery", "w"],
     ] {
-        assert_eq!(error(&project.run(&base, true), 2)["code"], "InvalidInput");
+        assert_eq!(error(&project.run(&base, true), 1)["code"], "InvalidInput");
         for flag in ["--limit", "--cursor", "--max-context-bytes"] {
             let mut args = base.clone();
             args.extend(["--remote", "test", flag, "1"]);
@@ -737,9 +737,12 @@ fn invalid_usage_never_connects_and_help_stays_successful() {
     let long_id = "x".repeat(129);
     let long_search = "雪".repeat(171);
     let long_cursor = "x".repeat(4097);
+    assert_eq!(
+        error(&project.run(&["team", "work", "next"], true), 1)["code"],
+        "InvalidInput"
+    );
     for args in [
         vec!["capabilities", "--remote", ""],
-        vec!["work", "next"],
         vec!["work", "prepare", "--remote", "test"],
         vec![
             "work",

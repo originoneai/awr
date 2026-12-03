@@ -55,6 +55,7 @@ static COMMAND_GROUPS: &[Group] = &[
             ("context", "Compile the context for one work item"),
             ("evidence", "Record or read evidence"),
             ("verify", "Verify completed work for a commit"),
+            ("finish", "Close session, checkpoint and complete work"),
             ("search", "Search work, decisions and evidence"),
             ("doctor", "Find and repair inconsistent runtime state"),
             ("overview", "Open the local project hub"),
@@ -65,6 +66,14 @@ static COMMAND_GROUPS: &[Group] = &[
         title: "Planning",
         commands: &[
             ("init", "Set up source mappings for a project"),
+            (
+                "plan",
+                "Bootstrap charters, lint ledgers and check goal alignment",
+            ),
+            (
+                "ledger",
+                "Inspect scale, archive history and shard large YAML ledgers",
+            ),
             ("intake", "Inspect project organization and readiness"),
             (
                 "takeover",
@@ -111,6 +120,10 @@ static COMMAND_GROUPS: &[Group] = &[
             (
                 "client",
                 "Bind conversations and save lifecycle checkpoints",
+            ),
+            (
+                "personal",
+                "Manage private local notes, scratchpads and personal tasks",
             ),
             ("capabilities", "Inspect supported host capabilities"),
         ],
@@ -233,6 +246,8 @@ static TEAM_GROUPS: &[Group] = &[
         name: "inspection",
         title: "Team inspection",
         commands: &[
+            ("status", "Show Team binding mode and service connectivity"),
+            ("query", "Send a raw JSON read query to the Team service"),
             ("capabilities", "Inspect local or service capabilities"),
             (
                 "session inspect",
@@ -256,8 +271,18 @@ static TEAM_GROUPS: &[Group] = &[
     },
     Group {
         name: "submission",
-        title: "Legacy submission",
-        commands: &[("command", "Validate a legacy Team envelope locally")],
+        title: "Team submission",
+        commands: &[
+            (
+                "publish-checkpoint",
+                "Publish local companion progress to a Team checkpoint",
+            ),
+            (
+                "promote",
+                "Promote a private personal item into a Team suggestion",
+            ),
+            ("command", "Submit or validate a Team command envelope"),
+        ],
     },
 ];
 
@@ -266,6 +291,8 @@ static TEAM_GROUPS: &[Group] = &[
 // it is assigned to a Team help group.
 #[cfg(test)]
 static TEAM_COMMAND_PATHS: &[&str] = &[
+    "status",
+    "query",
     "capabilities",
     "workstream list",
     "work next",
@@ -281,6 +308,8 @@ static TEAM_COMMAND_PATHS: &[&str] = &[
     "execution inspect",
     "command",
     "command inspect",
+    "publish-checkpoint",
+    "promote",
 ];
 
 fn rows(group: &Group) -> String {

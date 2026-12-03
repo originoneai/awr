@@ -54,7 +54,8 @@ pub fn prepare_work_creation_with_fields(
         return Err(Error::InvalidInput("creation fields must be bounded source facts: summary, goal, acceptance, spec_refs, next_action, kind, paths, tags, priority, depends_on, owner, milestone; status remains draft".into()));
     }
     ensure_public_value(&Value::Object(input.clone()))?;
-    if !["yaml-ledger-v1", "markdown-ledger-v1"].contains(&source.adapter.as_str())
+    if !["yaml-ledger-v1", "yaml-directory-v1", "markdown-ledger-v1"]
+        .contains(&source.adapter.as_str())
         || source.domain != "ledger"
     {
         return Err(Error::MutationUnsupported(
