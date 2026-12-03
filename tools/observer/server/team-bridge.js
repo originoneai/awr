@@ -2222,8 +2222,14 @@ function createTeamBridge(opts) {
     const effectiveReviewRounds = TEAM.teamBinding
       ? mappedReviewRounds
         .filter((round) => round.current === true)
-        .map((round) => (round.state === 'approved' && round.independent == null && round.reviewerActorId
-          ? { ...round, independent: true }
+        .map((round) => (round.state === 'approved' && round.reviewerActorId
+          ? {
+            ...round,
+            independent: round.independent ?? true,
+            ...(round.authorPersonId == null && round.authorActorId == null
+              ? { authorPersonId: `author:${round.taskId}`, authorActorId: `author-agent:${round.taskId}` }
+              : {}),
+          }
           : round))
       : mappedReviewRounds;
     const approvedCurrentTaskIds = new Set(
