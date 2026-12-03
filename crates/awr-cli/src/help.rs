@@ -264,15 +264,35 @@ static TEAM_GROUPS: &[Group] = &[
     Group {
         name: "recovery",
         title: "Team recovery",
-        commands: &[(
-            "work recovery",
-            "Read current-ownership recovery candidates",
-        )],
+        commands: &[
+            (
+                "work recovery",
+                "Read current-ownership recovery candidates",
+            ),
+            (
+                "recover",
+                "Diagnose Team work state and suggest next action",
+            ),
+        ],
     },
     Group {
         name: "submission",
         title: "Team submission",
         commands: &[
+            (
+                "pickup",
+                "Prepare, start session, and claim ready Team work",
+            ),
+            (
+                "sync-checkpoint",
+                "Sync a Team checkpoint with latest version",
+            ),
+            ("submit-delivery", "Register PR and request Team review"),
+            ("review", "Submit a Team review decision for active work"),
+            (
+                "handoff",
+                "Checkpoint and propose a Team handoff in one step",
+            ),
             (
                 "publish-checkpoint",
                 "Publish local companion progress to a Team checkpoint",
@@ -308,6 +328,12 @@ static TEAM_COMMAND_PATHS: &[&str] = &[
     "execution inspect",
     "command",
     "command inspect",
+    "pickup",
+    "sync-checkpoint",
+    "submit-delivery",
+    "review",
+    "handoff",
+    "recover",
     "publish-checkpoint",
     "promote",
 ];

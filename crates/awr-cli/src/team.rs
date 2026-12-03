@@ -12,9 +12,22 @@ use crate::remote::{load_profile, remote_name, team_err};
 pub mod binding;
 mod client;
 mod output;
+pub mod workflow;
 
 #[derive(Debug, Subcommand)]
 pub enum TeamCommand {
+    /// Pick up ready Team work: prepare, start session, acquire claim, and optionally bind local companion.
+    Pickup(workflow::PickupArgs),
+    /// Inspect latest session version and publish a Team checkpoint in one step.
+    SyncCheckpoint(workflow::SyncCheckpointArgs),
+    /// Register a PR and submit Team work for independent review in one step.
+    SubmitDelivery(workflow::SubmitDeliveryArgs),
+    /// Inspect the active review round and submit a Team review decision.
+    Review(workflow::ReviewArgs),
+    /// Save a checkpoint and propose a Team handoff in one step.
+    Handoff(workflow::HandoffArgs),
+    /// Diagnose Team work recovery/observation state and suggest the exact next action.
+    Recover(workflow::RecoverArgs),
     /// Show project Team binding mode and optionally verify live service connectivity.
     Status {
         #[arg(long, value_parser = remote_name)]
@@ -371,6 +384,16 @@ impl QueryRequest {
 
 pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
     let (remote, query) = match command {
+        TeamCommand::Pickup(args) => return workflow::run_pickup(project, args, json),
+        TeamCommand::SyncCheckpoint(args) => {
+            return workflow::run_sync_checkpoint(project, args, json);
+        }
+        TeamCommand::SubmitDelivery(args) => {
+            return workflow::run_submit_delivery(project, args, json);
+        }
+        TeamCommand::Review(args) => return workflow::run_review(project, args, json),
+        TeamCommand::Handoff(args) => return workflow::run_handoff(project, args, json),
+        TeamCommand::Recover(args) => return workflow::run_recover(project, args, json),
         TeamCommand::Status { remote, offline } => {
             return run_status(project, remote.as_deref(), *offline, json);
         }
