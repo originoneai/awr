@@ -34,7 +34,11 @@ fn run_awr(project: &Path, args: &[&str]) -> (bool, Value, String) {
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
-    (out.status.success(), parsed, format!("STDOUT:\n{stdout}\nSTDERR:\n{stderr}"))
+    (
+        out.status.success(),
+        parsed,
+        format!("STDOUT:\n{stdout}\nSTDERR:\n{stderr}"),
+    )
 }
 
 #[test]
@@ -172,7 +176,10 @@ work_items:
     assert_eq!(applied["archived_count"], 2);
     assert_eq!(applied["remaining_active_count"], 3);
     assert_eq!(applied["manifest_updated"], true);
-    assert_eq!(applied["reindexed"], true, "archive reindex failed:\n{applied:#}");
+    assert_eq!(
+        applied["reindexed"], true,
+        "archive reindex failed:\n{applied:#}"
+    );
     assert!(root.join("ledger/archive/2026-q4.yaml").is_file());
 
     // Stats now show 3 primary items + 2 supporting archived items
@@ -193,7 +200,10 @@ work_items:
     let (ok, shard_applied, log) = run_awr(root, &["ledger", "shard", "--by", "goal"]);
     assert!(ok, "shard apply failed:\n{log}");
     assert_eq!(shard_applied["manifest_updated"], true);
-    assert_eq!(shard_applied["reindexed"], true, "shard reindex failed:\n{shard_applied:#}");
+    assert_eq!(
+        shard_applied["reindexed"], true,
+        "shard reindex failed:\n{shard_applied:#}"
+    );
     assert!(root.join("ledger/shards/_meta.yaml").is_file());
     assert!(root.join("ledger/shards/g-auth.yaml").is_file());
     assert!(root.join("ledger/shards/g-bill.yaml").is_file());
@@ -215,5 +225,8 @@ work_items:
 
     let (ok, lint, log) = run_awr(root, &["plan", "lint"]);
     assert!(ok, "plan lint on sharded ledger failed:\n{log}");
-    assert_eq!(lint["counts"]["errors"], 0, "unexpected lint errors:\n{log}");
+    assert_eq!(
+        lint["counts"]["errors"], 0,
+        "unexpected lint errors:\n{log}"
+    );
 }

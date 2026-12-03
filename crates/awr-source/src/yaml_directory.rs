@@ -52,8 +52,7 @@ fn is_single_item_document(doc: &Value, mapping: &LedgerMapping) -> bool {
     }
     let id_key = mapping.source_field("id");
     let title_key = mapping.source_field("title");
-    let has_id =
-        obj.contains_key(id_key) || obj.contains_key("id") || obj.contains_key("work_id");
+    let has_id = obj.contains_key(id_key) || obj.contains_key("id") || obj.contains_key("work_id");
     let has_title = obj.contains_key(title_key) || obj.contains_key("title");
     has_id && has_title
 }
@@ -252,8 +251,7 @@ fn git_yaml_files(
         .split(|byte| *byte == 0)
         .filter(|record| !record.is_empty())
     {
-        let record =
-            std::str::from_utf8(record).map_err(|e| Error::InvalidInput(e.to_string()))?;
+        let record = std::str::from_utf8(record).map_err(|e| Error::InvalidInput(e.to_string()))?;
         let (entry, name) = record
             .split_once('\t')
             .ok_or_else(|| Error::SourceUnavailable("invalid Git tree entry".into()))?;

@@ -236,9 +236,9 @@ fn collect_yaml_files(path: &Path) -> Result<Vec<PathBuf>> {
             if ft.is_dir() {
                 stack.push(p);
             } else if ft.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"))
+                && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml")
+                })
             {
                 out.push(p);
             }
@@ -576,7 +576,8 @@ fn run_archive(
             let status = item_status(&item);
             let id = item_id(&item);
             let matches_status = target_statuses.contains(&status);
-            let matches_goal = goal_filter.is_none_or(|g| item_goals(&item).iter().any(|ig| ig == g));
+            let matches_goal =
+                goal_filter.is_none_or(|g| item_goals(&item).iter().any(|ig| ig == g));
             let matches_milestone = milestone_filter.is_none_or(|m| {
                 item.get("milestone")
                     .and_then(Value::as_str)
@@ -745,7 +746,9 @@ fn register_archive_source(root: &Path, archive_file: &Path) -> Result<bool> {
             return true;
         }
         s.adapter == "yaml-directory-v1"
-            && archive_dir_rel.as_ref().is_some_and(|dir| p == dir || archive_rel.starts_with(p))
+            && archive_dir_rel
+                .as_ref()
+                .is_some_and(|dir| p == dir || archive_rel.starts_with(p))
     });
 
     if already_covered {
@@ -816,10 +819,7 @@ fn run_shard(
                 sanitize_slug(&first_goal, "unassigned")
             }
             ShardBy::Milestone => {
-                let ms = item
-                    .get("milestone")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let ms = item.get("milestone").and_then(Value::as_str).unwrap_or("");
                 sanitize_slug(ms, "unassigned")
             }
             ShardBy::Workstream => {
@@ -966,7 +966,10 @@ fn run_shard(
             by.as_str()
         );
         if !meta_map.is_empty() {
-            println!("  Metadata preserved in {}/_meta.yaml", rel_display(root, &output_dir));
+            println!(
+                "  Metadata preserved in {}/_meta.yaml",
+                rel_display(root, &output_dir)
+            );
         }
         for (file, list) in shards.iter().take(12) {
             println!("  - {file}: {} item(s)", list.len());
