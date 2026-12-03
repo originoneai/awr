@@ -432,13 +432,10 @@ fn index_one(
             domain: &spec.domain,
             role: &spec.role,
             locator: identity,
-            format: if matches!(
-                spec.adapter.as_str(),
-                "yaml-ledger-v1" | "yaml-workstream-ledger-v1" | "yaml-directory-v1"
-            ) {
-                "yaml"
-            } else {
-                "markdown"
+            format: match spec.adapter.as_str() {
+                "yaml-ledger-v1" | "yaml-workstream-ledger-v1" | "yaml-directory-v1" => "yaml",
+                "github-pr-snapshot-v1" => "json",
+                _ => "markdown",
             },
             adapter: &spec.adapter,
         },

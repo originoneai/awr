@@ -60,6 +60,7 @@ fn snapshot_projects_mapped_work() {
     assert!(report.ok, "{:?}", report.issues);
     assert_eq!(report.indexed, 1);
     let source = source(&store, report.project_id);
+    assert_eq!(source.format, "json");
     let work = work(&store, &source);
     assert_eq!(work.len(), 8);
 
@@ -236,6 +237,80 @@ fn options_are_rejected_at_manifest() {
     )
     .unwrap_err();
     assert!(error.to_string().contains("no adapter options"), "{error}");
+}
+
+#[test]
+fn section_fingerprint_ignores_updated_at_and_empty_review_decision() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    let manifest = manifest();
+    let first = index_project(&mut store, &fixture.0, &manifest, false).unwrap();
+    assert!(first.ok, "{:?}", first.issues);
+    let source = source(&store, first.project_id);
+    let before = work(&store, &source);
+
+    let path = fixture.0.join("pulls.json");
+    let mut document: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    document[0]["updatedAt"] = "2026-12-01T00:00:00Z".into();
+    fixture.write(&serde_json::to_string_pretty(&document).unwrap());
+    let moved = index_project(&mut store, &fixture.0, &manifest, false).unwrap();
+    assert!(moved.ok, "{:?}", moved.issues);
+    let after = work(&store, &source);
+    let key = "example-org/widgets#517";
+    assert_eq!(after[key]["id"], before[key]["id"]);
+    assert_eq!(after[key]["revision"], before[key]["revision"]);
+    assert_eq!(
+        after[key]["source_ref"]["section_fingerprint"],
+        before[key]["source_ref"]["section_fingerprint"]
+    );
+
+    document[7]["reviewDecision"] = Value::Null;
+    fixture.write(&serde_json::to_string_pretty(&document).unwrap());
+    let normalized = index_project(&mut store, &fixture.0, &manifest, false).unwrap();
+    assert!(normalized.ok, "{:?}", normalized.issues);
+    let later = work(&store, &source);
+    let mirror = "other-org/gadgets#502";
+    assert_eq!(later[mirror]["status"], "blocked");
+    assert_eq!(later[mirror]["id"], after[mirror]["id"]);
+    assert_eq!(later[mirror]["revision"], after[mirror]["revision"]);
+    assert_eq!(
+        later[mirror]["source_ref"]["section_fingerprint"],
+        after[mirror]["source_ref"]["section_fingerprint"]
+    );
+}
+
+#[test]
+fn wrong_author_and_milestone_types_are_rejected() {
+    let (code, message) = rejected(
+        r#"[{"number": 1, "title": "t", "state": "OPEN",
+"url": "https://github.com/o/r/pull/1", "author": "octocat"}]"#,
+    );
+    assert_eq!(code, "InvalidInput");
+    assert!(message.contains("author must be an object"), "{message}");
+
+    let (code, message) = rejected(
+        r#"[{"number": 1, "title": "t", "state": "OPEN",
+"url": "https://github.com/o/r/pull/1", "milestone": 7}]"#,
+    );
+    assert_eq!(code, "InvalidInput");
+    assert!(
+        message.contains("milestone must be a string or an object"),
+        "{message}"
+    );
+}
+
+#[test]
+fn string_milestone_is_kept() {
+    let fixture = Fixture::new();
+    fixture.write(
+        r#"[{"number": 1, "title": "t", "state": "OPEN",
+"url": "https://github.com/o/r/pull/1", "milestone": "v0.8"}]"#,
+    );
+    let mut store = fixture.store();
+    let report = index_project(&mut store, &fixture.0, &manifest(), false).unwrap();
+    assert!(report.ok, "{:?}", report.issues);
+    let source = source(&store, report.project_id);
+    assert_eq!(work(&store, &source)["o/r#1"]["milestone"], "v0.8");
 }
 
 #[test]

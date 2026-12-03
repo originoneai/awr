@@ -323,7 +323,18 @@ impl SourceAdapter for GithubPrSnapshotAdapter {
                 kind: Some("github-pr".into()),
                 owner: match &entry["author"] {
                     Value::Null => None,
-                    author => string(&author["login"], &format!("{pointer}/author/login"))?,
+                    Value::Object(_) => string(
+                        &entry["author"]["login"],
+                        &format!("{pointer}/author/login"),
+                    )?,
+                    _ => {
+                        return Err(invalid(
+                            &format!("{pointer}/author"),
+                            "github.object",
+                            "author must be an object",
+                            "Use an object with login, or null to omit the owner.",
+                        ));
+                    }
                 },
                 required: false,
                 raw_status: raw_state,
@@ -334,8 +345,17 @@ impl SourceAdapter for GithubPrSnapshotAdapter {
                     Value::String(_) => {
                         string(&entry["milestone"], &format!("{pointer}/milestone"))?
                     }
-                    milestone => {
-                        string(&milestone["title"], &format!("{pointer}/milestone/title"))?
+                    Value::Object(_) => string(
+                        &entry["milestone"]["title"],
+                        &format!("{pointer}/milestone/title"),
+                    )?,
+                    _ => {
+                        return Err(invalid(
+                            &format!("{pointer}/milestone"),
+                            "github.object",
+                            "milestone must be a string or an object",
+                            "Use a title string, an object with title, or null.",
+                        ));
                     }
                 },
                 score: None,
