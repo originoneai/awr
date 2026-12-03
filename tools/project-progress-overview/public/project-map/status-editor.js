@@ -11,9 +11,9 @@
       || !['planned', 'ready', 'claimed', 'in_progress', 'blocked'].includes(work.status)
       || !Number.isSafeInteger(data.project_revision) || !work.source_ref?.source_fingerprint) return;
 
-    const panel = host.ownerDocument.createElement('details');
+    const panel = host.ownerDocument.createElement('section');
     panel.className = 'pm-d-sec pm-status-editor';
-    panel.innerHTML = `<summary>${esc(t('progress.status.change'))}</summary>`;
+    panel.innerHTML = `<h3>${esc(t('progress.status.change'))}</h3>`;
     host.insertBefore(panel, host.querySelector('.pm-d-sec'));
     if (data.project_revision !== snapshotRevision || work.active_claims?.length) {
       const note = host.ownerDocument.createElement('p');
@@ -24,47 +24,81 @@
 
     const ordinary = work.ordinary_work_policy?.work_items?.includes(key);
     const canComplete = ordinary && ['planned', 'ready', 'in_progress'].includes(work.status);
+    const actions = host.ownerDocument.createElement('div');
+    const actionButton = (status, label) => `<button type="button" class="pm-status-choice" data-action="${status}">
+      <span class="pm-status-icon" aria-hidden="true"></span>${esc(t(label))}</button>`;
+    actions.innerHTML = `<div class="pm-status-choices">
+      ${canComplete ? actionButton('completed', 'progress.status.complete') : ''}
+      ${actionButton('cancelled', 'progress.status.cancel')}</div>
+      ${ordinary ? '' : `<p class="pm-status-note">${esc(t('progress.status.evidence'))}</p>`}`;
+    panel.appendChild(actions);
+
     const form = host.ownerDocument.createElement('form');
-    form.innerHTML = `<label>${esc(t('progress.status.target'))}<select required>
-      <option value="">${esc(t('progress.status.choose'))}</option>
-      <option value="cancelled">${esc(t('progress.status.cancel'))}</option>
-      ${canComplete ? `<option value="completed">${esc(t('progress.status.complete'))}</option>` : ''}
-      </select></label>
-      ${ordinary ? '' : `<p class="pm-d-note">${esc(t('progress.status.evidence'))}</p>`}
+    form.hidden = true;
+    form.innerHTML = `<div class="pm-status-heading">
+        <h3 tabindex="-1"><span class="pm-status-icon" aria-hidden="true"></span><span data-title></span></h3>
+        <button type="button" class="pm-status-back">${esc(t('progress.status.back'))}</button>
+      </div>
       <div data-criteria hidden><b>${esc(t('progress.status.criteria'))}</b><ul>${(data.acceptance || []).map(c => `<li>${esc(c)}</li>`).join('')}</ul></div>
-      <label>${esc(t('progress.status.reason'))}<textarea required maxlength="4096" rows="2"></textarea></label>
-      <button type="submit" class="btn">${esc(t('progress.status.apply'))}</button>
+      <label><span data-label></span><textarea required maxlength="4096" rows="2"></textarea></label>
+      <div class="pm-status-footer"><span>${esc(t('progress.status.destination'))}</span>
+        <button type="submit" class="pm-status-confirm"></button></div>
       <span role="status"></span>`;
     panel.appendChild(form);
-    const status = form.querySelector('select');
+
+    const heading = panel.querySelector('h3');
     const reason = form.querySelector('textarea');
-    const submit = form.querySelector('button');
+    const submit = form.querySelector('[type="submit"]');
+    const back = form.querySelector('.pm-status-back');
     const feedback = form.querySelector('[role="status"]');
-    status.addEventListener('change', () => {
-      form.querySelector('[data-criteria]').hidden = status.value !== 'completed';
-    });
+    let selected;
     let request;
+    for (const button of actions.querySelectorAll('[data-action]')) {
+      button.addEventListener('click', () => {
+        selected = button;
+        const status = button.getAttribute('data-action');
+        const complete = status === 'completed';
+        form.setAttribute('data-action', status);
+        form.querySelector('[data-title]').textContent = t(complete ? 'progress.status.complete' : 'progress.status.cancel');
+        form.querySelector('[data-label]').textContent = t(complete ? 'progress.status.basis' : 'progress.status.reason');
+        form.querySelector('[data-criteria]').hidden = !complete || !data.acceptance?.length;
+        submit.textContent = t(complete ? 'progress.status.confirmComplete' : 'progress.status.confirmCancel');
+        heading.hidden = actions.hidden = true;
+        form.hidden = false;
+        form.querySelector('h3').focus();
+      });
+    }
+    back.addEventListener('click', () => {
+      form.hidden = true;
+      heading.hidden = actions.hidden = false;
+      reason.value = '';
+      feedback.textContent = '';
+      request = undefined;
+      selected.focus();
+      selected = undefined;
+    });
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
-      if (submit.disabled || !status.value) return;
+      if (submit.disabled || !selected) return;
+      const status = selected.getAttribute('data-action');
       const basis = reason.value.trim();
       if (!basis) {
-        feedback.textContent = t('progress.status.reason');
+        feedback.textContent = form.querySelector('[data-label]').textContent;
         reason.focus();
         return;
       }
-      if (!request || request.status !== status.value || request.reason !== basis) {
-        request = { work: key, status: status.value, reason: basis, expected_revision: data.project_revision,
+      if (!request || request.status !== status || request.reason !== basis) {
+        request = { work: key, status, reason: basis, expected_revision: data.project_revision,
           source_fingerprint: work.source_ref.source_fingerprint, request_key: `hub-${root.crypto.randomUUID()}`, confirmed_at: Date.now() };
       }
-      submit.disabled = status.disabled = reason.disabled = true;
+      submit.disabled = back.disabled = reason.disabled = true;
       feedback.textContent = t('progress.status.saving');
       try {
         await save(request);
         feedback.textContent = t('progress.status.saved', { key });
       } catch (error) {
         feedback.textContent = t('progress.status.failed', { message: error.message });
-        submit.disabled = status.disabled = reason.disabled = false;
+        submit.disabled = back.disabled = reason.disabled = false;
       }
     });
   }

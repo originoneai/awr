@@ -125,12 +125,62 @@
   #view-map .view > .scroll { max-height: 65svh; overflow: auto; overscroll-behavior: contain; touch-action: pan-x pan-y pinch-zoom; }
 }
 
-.pm-status-editor > summary { cursor: pointer; font-weight: 600; }
-.pm-status-editor form, .pm-status-editor label { display: grid; gap: 6px; }
-.pm-status-editor form { margin-top: 10px; gap: 10px; }
-.pm-status-editor select, .pm-status-editor textarea {
-  min-width: 0; padding: 6px 8px; font: inherit; color: var(--pm-ink);
-  background: var(--pm-surface); border: 1px solid var(--pm-line); border-radius: 6px;
+/* Task status actions in the local project drawer. */
+.pm-status-editor {
+  --pm-complete: #197459;
+  padding: 16px; border: 1px solid var(--pm-line); border-radius: 14px; background: var(--pm-surface-2);
 }
-.pm-status-editor textarea { resize: vertical; }
-.pm-status-editor button { justify-self: start; }
+@media (prefers-color-scheme: dark) {
+  .pm-status-editor { --pm-complete: #78d8b4; }
+}
+.pm-scope .pm-d-sec.pm-status-editor h3 {
+  margin: 0 0 12px; color: var(--pm-ink); font: 650 14px/1.4 var(--f-ui); letter-spacing: normal; text-transform: none;
+}
+.pm-status-editor [data-action="completed"] { --pm-action: var(--pm-complete); }
+.pm-status-editor [data-action="cancelled"] { --pm-action: var(--pm-crit); }
+.pm-status-editor button { font: inherit; cursor: pointer; }
+.pm-status-editor button:focus-visible, .pm-status-editor textarea:focus-visible {
+  outline: 2px solid var(--pm-accent); outline-offset: 2px;
+}
+.pm-status-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr)); gap: 8px; }
+.pm-status-choice {
+  display: flex; gap: 9px; align-items: center; min-height: 48px; padding: 8px 10px;
+  text-align: start; border: 1px solid var(--pm-line); border-radius: 9px; background: var(--pm-surface); color: var(--pm-ink);
+}
+.pm-status-choice:hover { border-color: var(--pm-action); }
+.pm-status-icon {
+  display: inline-grid; flex: 0 0 auto; place-items: center; width: 28px; height: 28px; border-radius: 50%;
+  color: var(--pm-action); background: color-mix(in srgb, var(--pm-action) 12%, var(--pm-surface));
+}
+.pm-status-icon::before { content: ''; box-sizing: border-box; }
+[data-action="completed"] .pm-status-icon::before {
+  width: 12px; height: 7px; margin-top: -3px; border: solid currentColor; border-width: 0 0 2px 2px; transform: rotate(-45deg);
+}
+[data-action="cancelled"] .pm-status-icon::before { width: 10px; height: 10px; border: 1.7px solid currentColor; border-radius: 2px; }
+.pm-status-editor .pm-status-note, .pm-status-editor > p { color: var(--pm-muted); font-size: 12px; }
+.pm-scope .pm-status-editor p.pm-status-note { margin: 10px 0 0; }
+.pm-status-editor form { display: grid; gap: 14px; }
+.pm-status-heading, .pm-status-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.pm-scope .pm-status-editor .pm-status-heading h3 { display: flex; align-items: center; gap: 8px; margin: 0; }
+.pm-status-heading h3:focus { outline: none; }
+.pm-status-back { display: inline-flex; align-items: center; gap: 7px; min-height: 44px; padding: 0 4px; border: 0; background: transparent; color: var(--pm-muted); }
+.pm-status-back::before { content: ''; width: 6px; height: 6px; border: solid currentColor; border-width: 0 0 1.5px 1.5px; transform: rotate(45deg); }
+.pm-status-back:hover { color: var(--pm-ink); }
+.pm-status-editor [data-criteria] { border-inline-start: 2px solid var(--pm-action); padding-inline-start: 10px; }
+.pm-status-editor [data-criteria] b, .pm-status-editor [data-label] { font-size: 12.5px; font-weight: 600; }
+.pm-status-editor [data-criteria] ul { margin: 4px 0 0; padding-inline-start: 16px; color: var(--pm-muted); overflow-wrap: anywhere; }
+.pm-status-editor label { display: grid; gap: 6px; }
+.pm-status-editor textarea {
+  width: 100%; min-height: 68px; resize: vertical; padding: 9px 11px;
+  border: 1px solid var(--pm-line); border-radius: 8px; background: var(--pm-surface); color: var(--pm-ink); font: inherit;
+}
+.pm-status-footer { flex-wrap: wrap; border-top: 1px solid var(--pm-line); padding-top: 12px; }
+.pm-status-footer > span { color: var(--pm-muted); font-size: 12px; }
+.pm-status-confirm {
+  margin-inline-start: auto; min-height: 44px; padding: 8px 15px; border: 0; border-radius: 8px;
+  background: var(--pm-action); color: var(--btn-ink); font-weight: 600;
+}
+.pm-status-confirm:hover { background: color-mix(in srgb, var(--pm-action) 90%, var(--pm-ink)); }
+.pm-status-editor :disabled { cursor: default; opacity: .65; }
+.pm-status-editor [role="status"] { color: var(--pm-muted); overflow-wrap: anywhere; }
+.pm-status-editor [role="status"]:empty { display: none; }
