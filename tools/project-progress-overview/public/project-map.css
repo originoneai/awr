@@ -52,18 +52,18 @@
   color: var(--pm-ink, var(--ink));
   box-shadow: 0 4px 16px rgb(27 63 118 / 4%);
 }
-.table.pm-support-card > summary, .pm-note-card > summary {
+.table.pm-support-card > summary, .pm-note-card > summary, .pm-status-editor > summary {
   display: flex; align-items: center; gap: 12px;
   padding: 18px 20px; cursor: pointer; list-style: none;
   color: var(--pm-ink, var(--ink)); font-size: 14px; font-weight: 600;
 }
-.pm-support-card > summary::-webkit-details-marker, .pm-note-card > summary::-webkit-details-marker { display: none; }
-.pm-support-card > summary::before, .pm-note-card > summary::before {
+:is(.pm-support-card, .pm-note-card, .pm-status-editor) > summary::-webkit-details-marker { display: none; }
+:is(.pm-support-card, .pm-note-card, .pm-status-editor) > summary::before {
   content: ''; width: 7px; height: 7px; flex: none;
   border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
   transform: rotate(-45deg); color: var(--pm-muted, var(--muted));
 }
-.pm-support-card[open] > summary::before, .pm-note-card[open] > summary::before { transform: rotate(45deg); }
+:is(.pm-support-card, .pm-note-card, .pm-status-editor)[open] > summary::before { transform: rotate(45deg); }
 .pm-summary-hint { margin-left: auto; color: var(--pm-faint, var(--faint)); font-size: 12px; font-weight: 400; }
 .pm-summary-count { margin-left: auto; color: var(--pm-faint, var(--faint)); font: 12px ui-monospace, monospace; }
 .table.pm-support-card > .scroll {
@@ -128,8 +128,10 @@
 /* Task status actions in the local project drawer. */
 .pm-status-editor {
   --pm-complete: #197459;
-  padding: 16px; border: 1px solid var(--pm-line); border-radius: 14px; background: var(--pm-surface-2);
+  border: 1px solid var(--pm-line); border-radius: 12px; background: var(--pm-surface-2);
 }
+.pm-status-editor > summary { min-height: 44px; padding: 8px 16px; border-radius: inherit; }
+.pm-status-editor > :not(summary) { padding: 0 16px 16px; }
 @media (prefers-color-scheme: dark) {
   .pm-status-editor { --pm-complete: #78d8b4; }
 }

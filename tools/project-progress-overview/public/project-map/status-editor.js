@@ -11,9 +11,9 @@
       || !['planned', 'ready', 'claimed', 'in_progress', 'blocked'].includes(work.status)
       || !Number.isSafeInteger(data.project_revision) || !work.source_ref?.source_fingerprint) return;
 
-    const panel = host.ownerDocument.createElement('section');
+    const panel = host.ownerDocument.createElement('details');
     panel.className = 'pm-d-sec pm-status-editor';
-    panel.innerHTML = `<h3>${esc(t('progress.status.change'))}</h3>`;
+    panel.innerHTML = `<summary>${esc(t('progress.status.change'))}</summary>`;
     host.insertBefore(panel, host.querySelector('.pm-d-sec'));
     if (data.project_revision !== snapshotRevision || work.active_claims?.length) {
       const note = host.ownerDocument.createElement('p');
@@ -46,7 +46,6 @@
       <span role="status"></span>`;
     panel.appendChild(form);
 
-    const heading = panel.querySelector('h3');
     const reason = form.querySelector('textarea');
     const submit = form.querySelector('[type="submit"]');
     const back = form.querySelector('.pm-status-back');
@@ -63,14 +62,14 @@
         form.querySelector('[data-label]').textContent = t(complete ? 'progress.status.basis' : 'progress.status.reason');
         form.querySelector('[data-criteria]').hidden = !complete || !data.acceptance?.length;
         submit.textContent = t(complete ? 'progress.status.confirmComplete' : 'progress.status.confirmCancel');
-        heading.hidden = actions.hidden = true;
+        actions.hidden = true;
         form.hidden = false;
         form.querySelector('h3').focus();
       });
     }
     back.addEventListener('click', () => {
       form.hidden = true;
-      heading.hidden = actions.hidden = false;
+      actions.hidden = false;
       reason.value = '';
       feedback.textContent = '';
       request = undefined;

@@ -14,6 +14,15 @@ function open(overrides, save, snapshotRevision = 12) {
   return container;
 }
 
+test('each task starts with its status actions inside a closed disclosure', () => {
+  const details = open({}).querySelector('details.pm-status-editor');
+  assert.equal(details.hasAttribute('open'), false);
+  assert.equal(details.children[0].tagName.toLowerCase(), 'summary');
+  assert.equal(details.children[0].textContent, 'Change task status');
+  assert.ok(details.querySelector('button[data-action="cancelled"]'));
+  assert.ok(details.querySelector('button[data-action="completed"]'));
+});
+
 test('the form binds the displayed source revision, acceptance and reason to an explicit save', async () => {
   const saved = [];
   const panel = open({}, async (request) => { saved.push(request); });
