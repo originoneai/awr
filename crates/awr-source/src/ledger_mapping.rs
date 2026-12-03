@@ -40,7 +40,17 @@ pub struct LedgerMapping {
 }
 impl LedgerMapping {
     pub fn from_spec(spec: &SourceSpec) -> Result<Self> {
-        let mut mapping: Self = toml::Value::Table(spec.options.clone())
+        let mut options = spec.options.clone();
+        if spec.adapter == "yaml-directory-v1" {
+            if let Some(val) = options.remove("recursive")
+                && !val.is_bool()
+            {
+                return Err(Error::InvalidInput(
+                    "yaml-directory-v1 option 'recursive' must be a boolean".into(),
+                ));
+            }
+        }
+        let mut mapping: Self = toml::Value::Table(options)
             .try_into()
             .map_err(|_| {
                 Error::InvalidInput(

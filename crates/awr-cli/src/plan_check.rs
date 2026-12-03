@@ -261,11 +261,11 @@ fn resolve_ledger_path(root: &Path, explicit: Option<&Path>) -> Result<PathBuf> 
         } else {
             root.join(p)
         };
-        if resolved.is_file() {
+        if resolved.is_file() || resolved.is_dir() {
             return Ok(resolved);
         }
         return Err(Error::NotFound(format!(
-            "ledger file {}",
+            "ledger path {}",
             resolved.display()
         )));
     }
@@ -274,16 +274,20 @@ fn resolve_ledger_path(root: &Path, explicit: Option<&Path>) -> Result<PathBuf> 
             if let Some(src) = manifest.sources.iter().find(|s| s.domain == "ledger") {
                 if let Some(rel) = src.path.as_ref() {
                     let p = root.join(rel);
-                    if p.is_file() {
+                    if p.is_file() || p.is_dir() {
                         return Ok(p);
                     }
                 }
             }
         }
     }
-    for rel in ["work-ledger.yaml", "ledger/work-ledger.yaml"] {
+    for rel in [
+        "work-ledger.yaml",
+        "ledger/work-ledger.yaml",
+        "ledger/shards",
+    ] {
         let p = root.join(rel);
-        if p.is_file() {
+        if p.is_file() || p.is_dir() {
             return Ok(p);
         }
     }
@@ -293,8 +297,71 @@ fn resolve_ledger_path(root: &Path, explicit: Option<&Path>) -> Result<PathBuf> 
 }
 
 fn load_ledger(path: &Path) -> Result<LedgerDoc> {
+    if path.is_dir() {
+        let mut combined = LedgerDoc::default();
+        let mut files = Vec::new();
+        collect_yaml_files(path, &mut files)?;
+        files.sort();
+        for file in files {
+            let doc = load_single_ledger_file(&file)?;
+            combined.goals.extend(doc.goals);
+            combined.work_items.extend(doc.work_items);
+        }
+        return Ok(combined);
+    }
+    load_single_ledger_file(path)
+}
+
+fn collect_yaml_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        let p = entry.path();
+        if ft.is_dir() {
+            collect_yaml_files(&p, out)?;
+        } else if ft.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"))
+        {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+fn load_single_ledger_file(path: &Path) -> Result<LedgerDoc> {
     let raw = fs::read_to_string(path)?;
-    serde_yaml_ng::from_str::<LedgerDoc>(&raw)
+    if raw.trim().is_empty() {
+        return Ok(LedgerDoc::default());
+    }
+    let val: Value = serde_yaml_ng::from_str(&raw)
+        .map_err(|e| Error::InvalidInput(format!("invalid ledger YAML {}: {e}", path.display())))?;
+    if val.is_null() {
+        return Ok(LedgerDoc::default());
+    }
+    if let Some(obj) = val.as_object()
+        && !obj.contains_key("work_items")
+        && !obj.contains_key("goals")
+        && (obj.contains_key("id") || obj.contains_key("work_id"))
+        && obj.contains_key("title")
+    {
+        let item: LedgerWorkItem = serde_json::from_value(val).map_err(|e| {
+            Error::InvalidInput(format!(
+                "invalid single-item ledger YAML {}: {e}",
+                path.display()
+            ))
+        })?;
+        return Ok(LedgerDoc {
+            goals: Vec::new(),
+            work_items: vec![item],
+        });
+    }
+    serde_json::from_value::<LedgerDoc>(val)
         .map_err(|e| Error::InvalidInput(format!("invalid ledger YAML {}: {e}", path.display())))
 }
 

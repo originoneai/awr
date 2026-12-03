@@ -36,7 +36,7 @@ pub fn read_yaml_mutation_record(
         return crate::read_markdown_mutation_record(root, source, patch);
     }
     crate::verify_mutation_source(root, source, patch)?;
-    if source.adapter != "yaml-ledger-v1" {
+    if !matches!(source.adapter.as_str(), "yaml-ledger-v1" | "yaml-directory-v1") {
         return Err(unsupported(
             "completion requires a writable YAML ledger source",
         ));
@@ -139,7 +139,7 @@ pub fn prepare_yaml_mutation(
         return crate::prepare_markdown_mutation(root, source, proposal, existing_ids);
     }
     let patch = proposal.bound_patch()?;
-    if source.adapter != "yaml-ledger-v1" {
+    if !matches!(source.adapter.as_str(), "yaml-ledger-v1" | "yaml-directory-v1") {
         return Err(unsupported("this source adapter has no automatic writer"));
     }
     let (locator, spec, before) = inspect_mutation_source(root, source, &patch)?;

@@ -9,6 +9,7 @@ use std::{
 pub const SOURCE_ADAPTERS: &[&str] = &[
     "yaml-ledger-v1",
     "yaml-workstream-ledger-v1",
+    "yaml-directory-v1",
     "markdown-ledger-v1",
     "markdown-heading-v1",
     "markdown-rules-v1",
@@ -288,9 +289,22 @@ impl Manifest {
             }
             if matches!(
                 source.adapter.as_str(),
-                "yaml-ledger-v1" | "yaml-workstream-ledger-v1" | "markdown-ledger-v1"
+                "yaml-ledger-v1"
+                    | "yaml-workstream-ledger-v1"
+                    | "yaml-directory-v1"
+                    | "markdown-ledger-v1"
             ) {
-                let mapping = crate::LedgerMapping::from_spec(source)?;
+                let mut check_spec = source.clone();
+                if source.adapter == "yaml-directory-v1" {
+                    if let Some(val) = check_spec.options.remove("recursive")
+                        && !val.is_bool()
+                    {
+                        return Err(Error::InvalidInput(
+                            "yaml-directory-v1 option 'recursive' must be a boolean".into(),
+                        ));
+                    }
+                }
+                let mapping = crate::LedgerMapping::from_spec(&check_spec)?;
                 if mapping.ordinary_work_policy.is_some()
                     && (source.domain != "ledger"
                         || self.project.context_profile != ContextProfile::Minimal)
