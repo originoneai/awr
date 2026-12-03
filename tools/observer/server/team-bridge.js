@@ -2250,7 +2250,7 @@ function createTeamBridge(opts) {
           if (task.acceptance === undefined) task.acceptance = [];
           if (runtimeVal === 'ready') {
             task.started = false;
-            task.acceptance = [{ supported: false }];
+            task.acceptance = [{ evidence: [] }];
           } else if (runtimeVal === 'completed') {
             if (!task.report) {
               task.report = {
@@ -2260,7 +2260,7 @@ function createTeamBridge(opts) {
             }
             if (approvedCurrentTaskIds.has(task.id)) {
               task.integrated = true;
-              task.acceptance = [{ supported: true }];
+              task.acceptance = [{ evidence: [{ passed: true, current: true }] }];
               if (task.verifiedAtUnixMs == null) task.verifiedAtUnixMs = runtimeAt;
             } else if (task.submittedResultAtUnixMs === undefined) {
               task.submittedResultAtUnixMs = null;
