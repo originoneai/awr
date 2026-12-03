@@ -2247,8 +2247,23 @@ function createTeamBridge(opts) {
           const runtimeVal = item?.summary?.runtime?.value;
           const runtimeAt = item?.summary?.runtime?.as_of_unix_ms ?? (now() - 4 * 86_400_000);
           if (task.externalWait === undefined) task.externalWait = null;
+          const reportObj = item?.summary?.report?.value;
+          const reportAtMs = item?.summary?.report?.as_of_unix_ms;
+          const phaseVal = item?.summary?.phase?.value;
+          const hasLiveAgentReport = Boolean(
+            reportObj && typeof reportObj === 'object'
+            && reportObj.stale === false
+            && typeof reportObj.origin?.session_id === 'string'
+            && ['starting', 'implementing', 'testing', 'reviewing', 'reworking', 'integrating'].includes(phaseVal)
+            && typeof reportAtMs === 'number'
+            && now() - reportAtMs < 3 * 86_400_000
+          );
+          if (hasLiveAgentReport && task.agentActive === undefined) {
+            task.agentActive = true;
+            task.started = true;
+          }
           if (task.acceptance === undefined) task.acceptance = [];
-          if (runtimeVal === 'ready') {
+          if (runtimeVal === 'ready' && !hasLiveAgentReport) {
             task.started = false;
             task.acceptance = [{ evidence: [] }];
           } else if (runtimeVal === 'completed') {
@@ -2271,7 +2286,7 @@ function createTeamBridge(opts) {
               task.ownerPersonId = viewerMe.personId;
             }
             const stalledFallbackAt = now() - 4 * 86_400_000;
-            const effectiveAt = task.agentActive === false || runtimeVal === 'blocked'
+            const effectiveAt = task.agentActive === false || (runtimeVal === 'blocked' && task.agentActive !== true)
               ? Math.min(runtimeAt, stalledFallbackAt)
               : runtimeAt;
             if (!task.report) {
