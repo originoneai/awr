@@ -2265,12 +2265,18 @@ function createTeamBridge(opts) {
             } else if (task.submittedResultAtUnixMs === undefined) {
               task.submittedResultAtUnixMs = null;
             }
+          } else if (runtimeVal === 'blocked') {
+            task.externalWait = { party: 'Blocked', reason: 'runtime_blocked' };
           } else if (task.started === true) {
             if (task.agentActive === undefined) task.agentActive = false;
+            const stalledFallbackAt = now() - 4 * 86_400_000;
+            const effectiveAt = task.agentActive === false
+              ? Math.min(runtimeAt, stalledFallbackAt)
+              : runtimeAt;
             if (!task.report) {
-              task.report = { completed: false, reportedAtUnixMs: runtimeAt };
-            } else if (task.report.reportedAtUnixMs == null) {
-              task.report.reportedAtUnixMs = runtimeAt;
+              task.report = { completed: false, reportedAtUnixMs: effectiveAt };
+            } else if (task.report.reportedAtUnixMs == null || (task.agentActive === false && now() - task.report.reportedAtUnixMs < 3 * 86_400_000)) {
+              task.report.reportedAtUnixMs = effectiveAt;
             }
           }
         }
