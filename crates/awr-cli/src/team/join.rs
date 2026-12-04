@@ -119,7 +119,13 @@ pub fn run(project: &Path, args: &JoinArgs, json_output: bool) -> CliResult<()> 
     } else {
         let query_url = binding.query_url()?;
         let command_url = binding.command_url()?;
-        let client = TeamClient::with_urls_and_token(query_url, command_url, token.clone())?;
+        let planning_suggest_url = binding.planning_suggest_url()?;
+        let client = TeamClient::with_urls_and_token(
+            query_url,
+            command_url,
+            planning_suggest_url,
+            token.clone(),
+        )?;
         let caps = client.query_raw(&json!({"protocol_version": 1, "op": "capabilities"}))?;
         Some(caps)
     };

@@ -84,6 +84,10 @@ impl TeamBinding {
         self.endpoint_url("command")
     }
 
+    pub fn planning_suggest_url(&self) -> Result<Url> {
+        self.endpoint_url("planning/suggest")
+    }
+
     pub fn read_bearer_token(&self, project_root: &Path) -> Result<String> {
         let raw_path = PathBuf::from(&self.credential_file);
         let path = if raw_path.is_absolute() {
@@ -196,6 +200,10 @@ mod tests {
         assert_eq!(
             binding.command_url().unwrap().as_str(),
             "https://beta.awr.example/v1/projects/awr/command"
+        );
+        assert_eq!(
+            binding.planning_suggest_url().unwrap().as_str(),
+            "https://beta.awr.example/v1/projects/awr/planning/suggest"
         );
     }
 

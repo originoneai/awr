@@ -15,6 +15,7 @@ const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 pub(super) struct TeamClient {
     query_url: Url,
     command_url: Url,
+    planning_suggest_url: Url,
     token: String,
     authorization: HeaderValue,
     agent: ureq::Agent,
@@ -24,6 +25,7 @@ impl TeamClient {
     pub(super) fn new(profile: &RemoteProfile) -> CliResult<Self> {
         let query_url = query_url(profile)?;
         let command_url = command_url(profile)?;
+        let planning_suggest_url = planning_suggest_url(profile)?;
         let invalid_credential = || {
             Error::InvalidInput(format!(
                 "set {} to a nonempty valid Bearer credential",
@@ -35,19 +37,21 @@ impl TeamClient {
         if validate_bearer_token(&token).is_err() {
             return Err(invalid_credential().into());
         }
-        Self::with_urls_and_token(query_url, command_url, token)
+        Self::with_urls_and_token(query_url, command_url, planning_suggest_url, token)
     }
 
     pub(super) fn from_binding(project: &Path, binding: &TeamBinding) -> CliResult<Self> {
         let query_url = binding.query_url()?;
         let command_url = binding.command_url()?;
+        let planning_suggest_url = binding.planning_suggest_url()?;
         let token = binding.read_bearer_token(project)?;
-        Self::with_urls_and_token(query_url, command_url, token)
+        Self::with_urls_and_token(query_url, command_url, planning_suggest_url, token)
     }
 
     pub(super) fn with_urls_and_token(
         query_url: Url,
         command_url: Url,
+        planning_suggest_url: Url,
         token: String,
     ) -> CliResult<Self> {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
@@ -56,6 +60,7 @@ impl TeamClient {
         Ok(Self {
             query_url,
             command_url,
+            planning_suggest_url,
             token,
             authorization,
             agent: agent(TIMEOUT),
@@ -77,6 +82,12 @@ impl TeamClient {
         let body = serde_json::to_vec(payload)
             .map_err(|e| Error::InvalidInput(format!("invalid command JSON: {e}")))?;
         self.post_json(&self.command_url, &body)
+    }
+
+    pub(super) fn planning_suggest(&self, payload: &Value) -> CliResult<Value> {
+        let body = serde_json::to_vec(payload)
+            .map_err(|e| Error::InvalidInput(format!("invalid planning suggest JSON: {e}")))?;
+        self.post_json(&self.planning_suggest_url, &body)
     }
 
     fn post_json(&self, url: &Url, body: &[u8]) -> CliResult<Value> {
@@ -163,6 +174,10 @@ fn command_url(profile: &RemoteProfile) -> awr_core::Result<Url> {
     service_url(profile, "command")
 }
 
+fn planning_suggest_url(profile: &RemoteProfile) -> awr_core::Result<Url> {
+    service_url(profile, "planning/suggest")
+}
+
 fn service_url(profile: &RemoteProfile, endpoint: &str) -> awr_core::Result<Url> {
     profile.validate().map_err(crate::remote::team_err)?;
     if matches!(profile.project_key.as_str(), "." | "..") {
@@ -174,10 +189,16 @@ fn service_url(profile: &RemoteProfile, endpoint: &str) -> awr_core::Result<Url>
         .map_err(|_| Error::InvalidInput("invalid Team service base address".into()))?;
     let prefix = url.path().trim_end_matches('/').to_owned();
     url.set_path(&prefix);
-    url.path_segments_mut()
-        .map_err(|_| Error::InvalidInput("invalid Team service base path".into()))?
+    let mut segments = url
+        .path_segments_mut()
+        .map_err(|_| Error::InvalidInput("invalid Team service base path".into()))?;
+    segments
         .pop_if_empty()
-        .extend(["v1", "projects", &profile.project_key, endpoint]);
+        .extend(["v1", "projects", &profile.project_key]);
+    for segment in endpoint.split('/').filter(|s| !s.is_empty()) {
+        segments.push(segment);
+    }
+    drop(segments);
     Ok(url)
 }
 
@@ -265,6 +286,10 @@ mod tests {
         assert_eq!(
             query_url(&profile).unwrap().path(),
             "/awr/v1/projects/a%2Fb%20c%252f%E4%B8%AD%E6%96%87/query"
+        );
+        assert_eq!(
+            planning_suggest_url(&profile).unwrap().path(),
+            "/awr/v1/projects/a%2Fb%20c%252f%E4%B8%AD%E6%96%87/planning/suggest"
         );
         for alias in [".", ".."] {
             profile.project_key = alias.into();

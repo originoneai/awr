@@ -588,13 +588,13 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
     Ok(())
 }
 
-pub(crate) fn send_binding_command(
+pub(crate) fn submit_binding_checkpoint(
     project: &Path,
     binding: &binding::TeamBinding,
-    payload: &Value,
-) -> CliResult<Value> {
+    req: &workflow::TeamCheckpointInput<'_>,
+) -> CliResult<(String, Value)> {
     let client = client::TeamClient::from_binding(project, binding)?;
-    client.command_raw(payload)
+    workflow::submit_team_checkpoint(&client, binding.workstream_id.as_deref(), req)
 }
 
 fn resolve_team_client(
@@ -775,22 +775,25 @@ fn run_publish_checkpoint(
         .clone()
         .or_else(|| local.next_action.clone())
         .unwrap_or_else(|| format!("Local companion checkpoint for {}", local.work_ref));
-    let payload = json!({
-        "protocol_version": 1,
-        "request_id": req_id,
-        "op": "session.checkpoint",
-        "session_id": target_session,
-        "work_id": local.work_ref,
-        "summary": summary,
-        "next_action": local.next_action,
-        "open_loops": local.open_loops,
-        "provenance": {
-            "source": "local_companion",
-            "client": client_name,
-            "external_session": external_session,
-        }
-    });
+    let next_action = local
+        .next_action
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| summary.clone());
+    let binding = binding::load_project_binding(&root)?;
+    let workstream = binding.as_ref().and_then(|b| b.workstream_id.as_deref());
+    let ckpt_input = workflow::TeamCheckpointInput {
+        request_id: &req_id,
+        work_id: &local.work_ref,
+        session_id: Some(target_session),
+        next_action: &next_action,
+        open_loops: &local.open_loops,
+        phase: "implementing",
+        summary: &summary,
+        artifacts: &[],
+    };
     if dry_run {
+        let payload = workflow::build_dry_run_checkpoint_command(workstream, &ckpt_input);
         let preview = json!({
             "ok": true,
             "dry_run": true,
@@ -801,9 +804,10 @@ fn run_publish_checkpoint(
         return Ok(());
     }
     let (client, _) = resolve_team_client(&root, remote)?;
-    let response = client.command_raw(&payload)?;
+    let (resolved_session, response) =
+        workflow::submit_team_checkpoint(&client, workstream, &ckpt_input)?;
     let updated =
-        store.mark_binding_published(client_name, external_session, target_session, &req_id)?;
+        store.mark_binding_published(client_name, external_session, &resolved_session, &req_id)?;
     let result = json!({
         "ok": true,
         "dry_run": false,
@@ -846,34 +850,54 @@ fn run_promote(
     let req_id = request_id
         .map(str::to_owned)
         .unwrap_or_else(|| format!("companion-promote-{}", Id::new()));
-    let payload = json!({
-        "protocol_version": 1,
-        "request_id": req_id,
-        "op": "planning.suggest",
-        "workstream_id": ws,
+    let rationale = if item.body.trim().is_empty() {
+        item.title.trim().to_owned()
+    } else {
+        format!("{}: {}", item.title.trim(), item.body.trim())
+    };
+    let affected_work_keys: Vec<String> = item
+        .work_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    let mut proposed_notes = json!({
         "title": item.title,
         "summary": item.body,
-        "related_work_id": item.work_ref,
         "provenance": {
             "source": "personal_companion_note",
             "local_item_id": item.id,
             "local_kind": item.kind,
         }
     });
+    if let Some(ws_id) = &ws {
+        proposed_notes["workstream_id"] = json!(ws_id);
+    }
+    let payload = json!({
+        "protocol_version": 1,
+        "request_id": req_id,
+        "rationale": rationale,
+        "affected_work_keys": affected_work_keys,
+        "proposed_notes": proposed_notes,
+    });
     if dry_run {
         let preview = json!({
             "ok": true,
             "dry_run": true,
             "promoted": false,
+            "endpoint": "planning/suggest",
             "payload": payload,
         });
         print_value(&preview, json_output);
         return Ok(());
     }
     let (client, _) = resolve_team_client(&root, remote)?;
-    let response = client.command_raw(&payload)?;
+    let response = client.planning_suggest(&payload)?;
     let promoted_ref = response
-        .get("suggestion_id")
+        .pointer("/result/suggestion_id")
+        .or_else(|| response.get("suggestion_id"))
         .or_else(|| response.get("request_id"))
         .and_then(Value::as_str)
         .unwrap_or(&req_id)
