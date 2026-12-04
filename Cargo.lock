@@ -219,6 +219,7 @@ version = "0.8.1"
 dependencies = [
  "awr-core",
  "awr-runtime",
+ "awr-source",
  "awr-store",
  "axum",
  "globset",

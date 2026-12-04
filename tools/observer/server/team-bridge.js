@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const { mapObservation, createGithubObserver } = require('./team-progress');
+const { mapObservation, mapStructuredWaits, validStructuredWaits, createGithubObserver } = require('./team-progress');
 const { projectDirectory } = require('./directory');
 const { createDemoOrganization, DEMO_FUTURE_READ_OPS, canonicalOverviewInput, demoOverviewAsOf,
   canonicalProjectList, canonicalPeriodUpdates, canonicalOrganizationDirectory,
@@ -33,7 +33,7 @@ const INBOX_READ_OPS = new Set(['work.prepare', 'work.observe', 'work.recovery',
  */
 // Full ops audit is deferred (W13). Route setup belongs to the Agent workflow,
 // not this observation surface. The drift guard pins this explicit boundary.
-const READ_DEFERRED_OPS = new Set(['audit.history', 'audit.export', 'audit.count', 'delivery.routes']);
+const READ_DEFERRED_OPS = new Set(['audit.history', 'audit.export', 'audit.count', 'delivery.routes', 'lessons.list']);
 const READ_PROJECT_WIDE = new Set(['capabilities', 'workstreams.list', 'work.inbox', 'updates.list', 'update.inspect']);
 const READ_WORK_LIST = new Set(['work.list', 'work.graph', 'work.search', 'planning.outcome', 'planning.candidates']);
 const READ_AUDIT = new Set(['audit.requests', 'audit.development']);
@@ -45,10 +45,10 @@ const READ_WORK_SELECTION = new Set(['work.prepare', 'work.admission', 'work.sna
   'handoff.inspect', 'evidence.inspect', 'review.inspect', 'review.rounds', 'completion.inspect',
   'delivery.inspect', 'artifact.content', 'artifact.segment', 'delivery.exports']);
 const READ_PAGED = new Set(['workstreams.list', 'work.list', 'work.graph', 'work.search', 'events.list',
-  'work.next', 'work.inbox', 'task.assignees', 'delivery.exports', 'planning.candidates', 'sources.inspect', 'documents.list', 'decisions.list', 'updates.list', 'review.rounds', 'handoff.list', 'dependencies.list', 'goals.list', 'goal.inspect']);
+  'work.next', 'work.inbox', 'task.assignees', 'delivery.exports', 'planning.candidates', 'sources.inspect', 'documents.list', 'decisions.list', 'updates.list', 'review.rounds', 'review.queue', 'team.reviewers', 'handoff.list', 'dependencies.list', 'goals.list', 'goal.inspect']);
 const READ_CONTEXT_BUDGET = new Set(['work.prepare', 'work.snapshot', 'work.observe', 'work.inbox',
   'source.content', 'artifact.content', 'artifact.segment', 'review.inspect',
-  'delivery.neutral.inspect', 'delivery.submission.describe', 'planning.candidates', 'sources.inspect', 'documents.list', 'document.history', 'decisions.list', 'updates.list', 'review.rounds', 'handoff.list', 'dependencies.list', 'goals.list', 'goal.inspect']);
+  'delivery.neutral.inspect', 'delivery.submission.describe', 'planning.candidates', 'sources.inspect', 'documents.list', 'document.history', 'decisions.list', 'updates.list', 'review.rounds', 'review.queue', 'team.reviewers', 'handoff.list', 'dependencies.list', 'usage.summary', 'goals.list', 'goal.inspect']);
 const READ_REQUIRED_SELECTOR = {
   'command.inspect': 'request_id',
   'planning.outcome': 'request_id',
@@ -170,13 +170,17 @@ function validateReadQuery(query, additionalOps = null) {
     allowIds('workstream_id');
   } else if (op === 'goals.list' || op === 'goal.inspect') {
     allowIds('workstream_id');
-  } else if (op === 'sources.inspect' || op === 'documents.list' || op === 'dependencies.list') {
+  } else if (op === 'sources.inspect' || op === 'documents.list' || op === 'dependencies.list' || op === 'team.reviewers') {
     allowIds('work_id', 'workstream_id');
+  } else if (op === 'usage.summary') {
+    allowIds('work_id', 'workstream_id', 'member_actor_id');
   } else if (op === 'document.history') {
     allowIds('work_id');
   } else if (op === 'decisions.list') {
     allowIds('work_id', 'workstream_id', 'decision_id');
     allowed.add('decision_state');
+  } else if (op === 'review.queue') {
+    allowIds('work_id', 'workstream_id', 'recipient_person_id');
   } else if (op === 'handoff.list') {
     allowIds('work_id', 'workstream_id', 'recipient_person_id');
     allowed.add('handoff_state');
@@ -341,6 +345,19 @@ function validReadResponse(reply, op, demoFuture = false) {
   if (data.next_cursor != null
     && (typeof data.next_cursor !== 'string' || data.next_cursor.length === 0
       || data.next_cursor.length > 4096)) return false;
+  if (op === 'work.graph') {
+    return Array.isArray(data.items) && data.items.every((item) =>
+      asObject(item) && (item.structured_waits === undefined || validStructuredWaits(item.structured_waits)));
+  }
+  if (op === 'work.snapshot') {
+    const waits = data.observation?.structured_waits;
+    if (waits !== undefined && !validStructuredWaits(waits)) return false;
+    if (data.acceptance_evidence !== undefined && mapAcceptanceEvidence(data.acceptance_evidence) === null) return false;
+    return true;
+  }
+  if (op === 'work.observe') {
+    return data.structured_waits === undefined || validStructuredWaits(data.structured_waits);
+  }
   if (op === 'sources.inspect') return validRequiredSources(reply);
   if (op === 'documents.list') return validDocuments(reply);
   if (op === 'document.history') return validDocumentHistory(reply);
@@ -349,16 +366,132 @@ function validReadResponse(reply, op, demoFuture = false) {
   if (op === 'updates.list') return validUpdatesList(reply);
   if (op === 'update.inspect') return validUpdateInspect(reply);
   if (op === 'review.rounds') return validReviewRounds(reply);
+  if (op === 'review.queue' || op === 'team.reviewers') return validReviewQueue(reply, op);
   if (op === 'handoff.list') return validHandoffs(reply);
   if (op === 'dependencies.list') return validDependencies(reply);
+  if (op === 'usage.summary') return validUsageSummary(reply);
   if (op === 'delivery.inspect' && data.delivery?.dependencies !== undefined) {
     return Array.isArray(data.delivery.dependencies) && data.delivery.dependencies.every((item) =>
       validDependency(item, data.delivery.work_id) && !('work_title' in item) && !('dependency_position' in item));
   }
-  if (op === 'work.snapshot' && data.acceptance_evidence !== undefined) {
-    return mapAcceptanceEvidence(data.acceptance_evidence) !== null;
+  return true;
+}
+
+function validUsageSummary(reply) {
+  const data = reply.data;
+  const nonNegInt = (v) => Number.isSafeInteger(v) && v >= 0;
+  const validGroup = (g) => asObject(g) && isBoundedId(g.id)
+    && typeof g.name === 'string' && g.name.trim().length > 0 && Array.from(g.name).length <= 128;
+  const validMemberCov = (m) => asObject(m) && isBoundedId(m.member_id)
+    && ['person', 'actor'].includes(m.member_kind)
+    && (m.person_id === null || isBoundedId(m.person_id))
+    && (m.display_name === null || typeof m.display_name === 'string' && Array.from(m.display_name).length <= 128)
+    && Array.isArray(m.group_ids) && m.group_ids.every(isBoundedId);
+  const validRollup = (r) => {
+    if (!asObject(r) || !nonNegInt(r.session_count) || !nonNegInt(r.active_session_count)
+      || r.active_session_count > r.session_count) return false;
+    const dur = r.duration;
+    if (!asObject(dur) || !['collected', 'partial', 'not_collected'].includes(dur.status)
+      || !nonNegInt(dur.sessions_with_duration) || !nonNegInt(dur.sessions_without_duration)) return false;
+    if (dur.status === 'not_collected') {
+      if (dur.summed_ms !== null || dur.wall_clock_ms !== null || dur.sessions_with_duration !== 0) return false;
+    } else if (!nonNegInt(dur.summed_ms) || !nonNegInt(dur.wall_clock_ms)
+      || dur.wall_clock_ms > dur.summed_ms || dur.sessions_with_duration < 1) return false;
+    const tok = r.tokens;
+    if (!asObject(tok) || !['collected', 'partial', 'not_collected'].includes(tok.status)
+      || !nonNegInt(tok.sessions_with_usage) || !nonNegInt(tok.sessions_without_usage)) return false;
+    if (tok.status === 'not_collected') {
+      if (tok.input_tokens !== null || tok.output_tokens !== null || tok.cached_input_tokens !== null
+        || tok.sessions_with_usage !== 0) return false;
+    } else {
+      const optTok = (v) => v === null || nonNegInt(v);
+      if (!optTok(tok.input_tokens) || !optTok(tok.output_tokens) || !optTok(tok.cached_input_tokens)
+        || tok.sessions_with_usage < 1) return false;
+    }
+    const cost = r.cost;
+    if (!asObject(cost) || !['collected', 'not_collected'].includes(cost.status)) return false;
+    if (cost.status === 'not_collected') {
+      if (cost.amount_micros !== null || cost.currency !== null) return false;
+    } else if (!nonNegInt(cost.amount_micros) || typeof cost.currency !== 'string' || !cost.currency.trim()) {
+      return false;
+    }
+    return true;
+  };
+  if (!isBoundedId(data.project_id)
+    || !['project', 'workstream', 'work'].includes(data.scope)
+    || !(data.work_id === null || isBoundedId(data.work_id))
+    || !(data.workstream_id === null || isBoundedId(data.workstream_id))
+    || !asObject(data.collection)
+    || data.collection.personal_ledger_collected !== false
+    || data.collection.billing_collected !== false
+    || data.collection.cost_status !== 'not_collected'
+    || data.collection.is_historical_observation !== true
+    || data.collection.is_not_estimated_remaining_time !== true
+    || data.execution_authorized !== false
+    || data.personal_comparison_ranking !== false
+    || data.member_ordering !== 'identifier_asc'
+    || !['self', 'project'].includes(data.member_scope)
+    || !validRollup(data.project)
+    || !Array.isArray(data.by_task)
+    || !data.by_task.every((t) => asObject(t) && isBoundedId(t.work_id) && isBoundedId(t.workstream_id) && validRollup(t))
+    || !Array.isArray(data.by_member)
+    || !asObject(data.coverage)
+    || !['complete', 'partial', 'not_collected'].includes(data.coverage.status)
+    || !['collected', 'not_collected'].includes(data.coverage.cost_status)
+    || !['complete', 'partial', 'not_collected'].includes(data.coverage.usage_status)
+    || !['complete', 'partial', 'not_collected'].includes(data.coverage.duration_status)
+    || !nonNegInt(data.coverage.hidden_work_count)
+    || !asObject(data.coverage.groups) || typeof data.coverage.groups.registered !== 'boolean'
+    || !Array.isArray(data.coverage.groups.collected) || !data.coverage.groups.collected.every(validGroup)
+    || !Array.isArray(data.coverage.groups.missing) || !data.coverage.groups.missing.every(validGroup)
+    || !asObject(data.coverage.members) || data.coverage.members.scope !== data.member_scope
+    || !Array.isArray(data.coverage.members.collected) || !data.coverage.members.collected.every(validMemberCov)
+    || !Array.isArray(data.coverage.members.missing) || !data.coverage.members.missing.every(validMemberCov)
+    || !nonNegInt(data.coverage.members.hidden_member_count)
+    || !nonNegInt(data.as_of?.at_unix_ms)
+    || data.as_of.source_snapshot_id !== reply.source_snapshot_id
+    || data.as_of.project_revision !== reply.project_revision) return false;
+  let prevMemberId = null;
+  for (const member of data.by_member) {
+    if (!validMemberCov(member) || !Array.isArray(member.actor_ids) || !member.actor_ids.every(isBoundedId)
+      || 'rank' in member || 'percentile' in member || !validRollup(member)) return false;
+    if (prevMemberId !== null && member.member_id <= prevMemberId) return false;
+    prevMemberId = member.member_id;
   }
   return true;
+}
+
+function validRequestedReviewer(value) {
+  return value != null && typeof value === 'object' && !Array.isArray(value) && (value.kind === 'member'
+    ? Object.keys(value).length === 2 && isBoundedId(value.person_id)
+    : value.kind === 'role' && value.role === 'reviewer' && Object.keys(value).length === 2);
+}
+
+function validReviewQueue(reply, op) {
+  const data = reply.data;
+  const record = (value) => value != null && typeof value === 'object' && !Array.isArray(value);
+  const count = (value) => Number.isSafeInteger(value) && value >= 0;
+  if (!Array.isArray(data.items) || !count(data.total) || data.total < data.items.length
+    || data.truncated !== (data.next_cursor !== null) || data.execution_authorized !== false
+    || data.count_scope !== 'authorized_matches' || !count(data.as_of?.at_unix_ms)
+    || data.as_of.source_snapshot_id !== reply.source_snapshot_id
+    || data.as_of.project_revision !== reply.project_revision) return false;
+  if (op === 'team.reviewers' && Object.keys(data).some((key) => ![
+    'items', 'total', 'next_cursor', 'truncated', 'count_scope', 'execution_authorized', 'as_of',
+    'work_id', 'workstream_id', 'recipient_person_id'].includes(key))) return false;
+  if (op === 'team.reviewers') return data.items.every((item) => record(item)
+    && Object.keys(item).sort().join(',') === 'name,queue_count,review_duty'
+    && typeof item.name === 'string' && item.name.length > 0 && item.review_duty === 'reviewer'
+    && count(item.queue_count));
+  return Array.isArray(data.groups) && data.groups.every((group) => record(group)
+      && validRequestedReviewer(group.requested_reviewer) && count(group.queue_count)
+      && count(group.oldest_wait_ms))
+    && data.items.every((item) => record(item) && isBoundedId(item.round_id)
+      && isBoundedId(item.work_id) && typeof item.work_title === 'string'
+      && Number.isSafeInteger(item.round_index) && item.round_index > 0
+      && typeof item.contract_matches_current === 'boolean'
+      && validRequestedReviewer(item.requested_reviewer)
+      && count(item.opened_at_unix_ms) && count(item.wait_ms));
 }
 
 function validDecisions(reply) {
@@ -1063,6 +1196,19 @@ function readAttributionError(query, result, { strictWorkstream, project, demoFu
       || data.decision_state !== 'all' && item.state !== data.decision_state
       || index > 0 && data.items[index - 1].decision_id <= item.decision_id))) {
     return { code: 'BadGateway', message: 'Questions are not attributable to the requested scope' };
+  }
+  if (['review.queue', 'team.reviewers'].includes(query.op) && (
+    data.items.length > (query.limit ?? 20)
+    || data.next_cursor !== null && data.items.length !== (query.limit ?? 20)
+    || data.work_id !== (query.work_id ?? null)
+    || (query.workstream_id ? data.workstream_id !== query.workstream_id
+      : query.work_id ? !isBoundedId(data.workstream_id) : data.workstream_id !== null)
+    || data.recipient_person_id !== (query.recipient_person_id ?? null)
+    || query.op === 'review.queue' && data.items.some((item) =>
+      query.work_id && item.work_id !== query.work_id
+      || query.recipient_person_id && item.requested_reviewer.kind === 'member'
+        && item.requested_reviewer.person_id !== query.recipient_person_id))) {
+    return { code: 'BadGateway', message: 'Review queue is not attributable to the requested scope' };
   }
   if (query.op === 'review.rounds' && (!validPageCoverage(data, query, 'round_position')
     || !isBoundedId(result.workstream_id) || typeof result.authority_version !== 'string'
@@ -2366,7 +2512,7 @@ function createTeamBridge(opts) {
       listedTasks.push(...page.items.map((item) => ({ item, workstreamId: stream.id })));
     }
 
-    const [decisions, dependencies, handoffs, activity, members] = await Promise.all([
+    const [decisions, dependencies, handoffs, activity, members, pendingReviews, reviewers] = await Promise.all([
       readList({ op: 'decisions.list', decision_state: 'all', max_context_bytes: 262144 }),
       readList({ op: 'dependencies.list', max_context_bytes: 262144 }),
       readList({ op: 'handoff.list', handoff_state: 'all', max_context_bytes: 262144 }),
@@ -2375,13 +2521,16 @@ function createTeamBridge(opts) {
           .then((result) => ({ ...result, op: 'audit.development', truncated: false, readAt: now() }))
         : readList({ op: 'audit.development' }),
       readDirectory(),
+      demoOrganization ? null : readList({ op: 'review.queue', max_context_bytes: 262144 }),
+      demoOrganization ? null : readList({ op: 'team.reviewers', max_context_bytes: 262144 }),
     ]);
     const activityRead = {
       ...activity,
       restricted: activity.scope === 'self',
       incomplete: activity.scope !== 'project' && activity.scope !== 'self',
     };
-    const globalReads = [decisions, dependencies, handoffs, activityRead, members];
+    const globalReads = [decisions, dependencies, handoffs, activityRead, members,
+      ...(pendingReviews ? [pendingReviews, reviewers] : [])];
     const globalAuth = globalReads.find((read) => read.error && READ_AUTH_FAILURES.has(read.error.code));
     if (globalAuth) return { authError: globalAuth.error };
 
@@ -2492,13 +2641,39 @@ function createTeamBridge(opts) {
       }),
       [streams, ...workReads]);
     const reviewGaps = taskPart.slice.coverage === 'complete' ? [] : [{ op: 'review.rounds', reason: 'incomplete' }];
+    const pendingById = new Map((pendingReviews?.items ?? []).map((item) => [item.round_id, item]));
+    const rosterNames = new Set((reviewers?.items ?? []).map((item) => item.name));
+    const eligibleMembers = members.items.map(overviewMemberFromDirectory).filter((member) =>
+      rosterNames.has(member.displayName) && reviewers.items.filter((r) => r.name === member.displayName).length === 1
+      && members.items.filter((r) => r.display_name === member.displayName).length === 1);
+    const soleReviewer = reviewers?.items.length === 1 && !reviewers.truncated && !reviewers.error
+      && eligibleMembers.length === 1 ? eligibleMembers[0].personId : null;
+    const reviewFacts = reviewReads.flatMap((read) => read.items.map((item) => {
+      const round = overviewReviewFromList(item, read.work_id);
+      if (demoOrganization) return round;
+      const pending = pendingById.get(item.round_id);
+      if (round.state === 'open' && pending) {
+        round.openedAtUnixMs = pending.opened_at_unix_ms;
+        const target = pending.requested_reviewer;
+        // A duty resolves only when both reads identify exactly one eligible member.
+        round.reviewerPersonId = target.kind === 'member' ? target.person_id : soleReviewer;
+      } else if (round.state === 'open') {
+        delete round.reviewerPersonId;
+      }
+      return round;
+    }));
+
     const parts = {
       tasks: taskPart,
       dependencies: overviewReadSlice(dependencies.items.map(overviewDependencyFromList), [dependencies]),
       decisions: overviewReadSlice(decisions.items.map(overviewDecisionFromList), [decisions]),
-      reviewRounds: overviewReadSlice(effectiveReviewRounds, reviewReads, reviewGaps),
+      reviewRounds: overviewReadSlice(
+        TEAM.teamBinding ? effectiveReviewRounds : reviewFacts,
+        [...reviewReads, ...(pendingReviews ? [pendingReviews] : [])],
+        reviewGaps,
+      ),
       handoffs: overviewReadSlice(handoffs.items.map(overviewHandoffFromList), [handoffs]),
-      members: overviewReadSlice(members.items.map(overviewMemberFromDirectory), [members]),
+      members: overviewReadSlice(members.items.map(overviewMemberFromDirectory), [members, ...(reviewers ? [reviewers] : [])]),
       activity: overviewReadSlice(activityRead.items.map(overviewActivityFromAudit), [activityRead]),
       approvals: demoOrganization?.variant === 'full'
         ? overviewReadSlice(demoOrganization.data.approvals.map((approval) => ({ ...approval })), [])
@@ -3223,7 +3398,16 @@ function createTeamBridge(opts) {
           return { ok: false, error: { code: 'SourceChanged', message: 'Project changed while reading the graph; refresh' } };
         }
         asOf = page.as_of;
-        items.push(...page.items.map((item) => ({ ...item, workstream_id: stream.id })));
+        for (const item of page.items) {
+          if (item.structured_waits !== undefined && !validStructuredWaits(item.structured_waits)) {
+            return { ok: false, error: { code: 'BadGateway', message: 'Invalid structured wait observation in graph' } };
+          }
+        }
+        items.push(...page.items.map((item) => ({
+          ...item,
+          workstream_id: stream.id,
+          structured_waits: mapStructuredWaits(item.structured_waits),
+        })));
       }
       // Scope discovery has a bare list contract. Recheck its complete identity
       // after composing revision-bound work pages to catch grants or scope changes.
@@ -3339,6 +3523,34 @@ function createTeamBridge(opts) {
       return routes['POST /api/team/read'](url, { project: url.searchParams.get('project'), query }, req, res);
     },
 
+    'GET /api/team/review-queue': async (url, _body, req, res) => {
+      const allowed = new Set(['project', 'work_id', 'workstream_id', 'recipient_person_id', 'cursor', 'limit', 'max_context_bytes']);
+      if ([...url.searchParams.keys()].some((key) => !allowed.has(key) || url.searchParams.getAll(key).length !== 1)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'One bounded review queue read required' } };
+      }
+      const query = { protocol_version: 1, op: 'review.queue' };
+      for (const key of ['work_id', 'workstream_id', 'recipient_person_id', 'cursor']) {
+        if (url.searchParams.has(key)) query[key] = url.searchParams.get(key);
+      }
+      for (const key of ['limit', 'max_context_bytes']) {
+        if (url.searchParams.has(key)) query[key] = /^[1-9]\d*$/.test(url.searchParams.get(key)) ? Number(url.searchParams.get(key)) : null;
+      }
+      return routes['POST /api/team/read'](url, { project: url.searchParams.get('project'), query }, req, res);
+    },
+
+    'GET /api/team/reviewers': async (url, _body, req, res) => {
+      const allowed = new Set(['project', 'cursor', 'limit', 'max_context_bytes']);
+      if ([...url.searchParams.keys()].some((key) => !allowed.has(key) || url.searchParams.getAll(key).length !== 1)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'One bounded reviewer read required' } };
+      }
+      const query = { protocol_version: 1, op: 'team.reviewers' };
+      if (url.searchParams.has('cursor')) query.cursor = url.searchParams.get('cursor');
+      for (const key of ['limit', 'max_context_bytes']) {
+        if (url.searchParams.has(key)) query[key] = /^[1-9]\d*$/.test(url.searchParams.get(key)) ? Number(url.searchParams.get(key)) : null;
+      }
+      return routes['POST /api/team/read'](url, { project: url.searchParams.get('project'), query }, req, res);
+    },
+
     'GET /api/team/reviews': async (url, _body, req, res) => {
       const allowed = new Set(['project', 'work_id', 'session_id', 'workstream_id', 'cursor', 'limit', 'max_context_bytes']);
       if ([...url.searchParams.keys()].some((key) => !allowed.has(key) || url.searchParams.getAll(key).length !== 1)) {
@@ -3375,6 +3587,37 @@ function createTeamBridge(opts) {
         }
       }
       return routes['POST /api/team/read'](url, { project: url.searchParams.get('project'), query }, req, res);
+    },
+
+    'GET /api/team/usage': async (url, _body, req, res) => {
+      if (!TEAM.live && !TEAM.demoOrganization) {
+        return { ok: false, error: { code: 'Unsupported', message: 'Live Team coordination required' },
+          freshness: unmeasuredFreshness(now()) };
+      }
+      const allowedParams = new Set(['project', 'workstream_id', 'work_id', 'member_actor_id', 'max_context_bytes']);
+      const keys = [...url.searchParams.keys()];
+      if (keys.some((key) => !allowedParams.has(key) || url.searchParams.getAll(key).length !== 1)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Invalid usage summary selector' },
+          freshness: unmeasuredFreshness(now()) };
+      }
+      const project = url.searchParams.get('project');
+      if (!isBoundedId(project)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'One bounded project required' },
+          freshness: unmeasuredFreshness(now()) };
+      }
+      const query = { protocol_version: 1, op: 'usage.summary' };
+      for (const field of ['workstream_id', 'work_id', 'member_actor_id']) {
+        if (url.searchParams.has(field)) query[field] = url.searchParams.get(field);
+      }
+      if (url.searchParams.has('max_context_bytes')) {
+        const raw = url.searchParams.get('max_context_bytes');
+        if (!/^[1-9]\d*$/.test(raw)) {
+          return { ok: false, error: { code: 'InvalidInput', message: 'Selector max_context_bytes is out of bounds' },
+            freshness: unmeasuredFreshness(now()) };
+        }
+        query.max_context_bytes = Number(raw);
+      }
+      return routes['POST /api/team/read'](url, { project, query }, req, res);
     },
 
     'GET /api/team/handoffs': async (url, _body, req, res) => {
@@ -3563,6 +3806,9 @@ function createTeamBridge(opts) {
           return { ok: false, error: { code: 'BadGateway', message: 'Invalid atomic Team snapshot' } };
         }
         snapshot = meta;
+      }
+      if (observation.structured_waits !== undefined && !validStructuredWaits(observation.structured_waits)) {
+        return { ok: false, error: { code: 'BadGateway', message: 'Invalid structured wait observation' } };
       }
       progress = mapObservation(observation);
       progress.github = observeGithub.background(progress.pr_reference);

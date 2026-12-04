@@ -637,7 +637,10 @@ pub(crate) async fn resolve_agent_read_delegation(
                     | "goal.inspect"
                     | "updates.list"
                     | "update.inspect"
+                    | "usage.summary"
                     | "handoff.list"
+                    | "review.queue"
+                    | "team.reviewers"
                     | "dependencies.list"
                     | "events.list"
             ));
@@ -686,9 +689,12 @@ pub(crate) async fn resolve_agent_read_delegation(
             "work.next"
                 | "work.inbox"
                 | "handoff.list"
+                | "review.queue"
+                | "team.reviewers"
                 | "dependencies.list"
                 | "decisions.list"
                 | "documents.list"
+                | "usage.summary"
                 | "goals.list"
                 | "goal.inspect"
         )
