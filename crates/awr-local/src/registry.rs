@@ -247,8 +247,9 @@ fn catalog(dir: &Path) -> Result<Catalog> {
 }
 
 /// Inspect only project identity metadata. A discovered directory receives no invented AWR identity.
+/// Linked Git worktrees resolve to their parent repository checkout so each repository stays one project.
 pub fn inspect(root: &Path) -> Result<LocalProject> {
-    let root = root.canonicalize()?;
+    let root = awr_source::resolve_project_root(root).canonicalize()?;
     if !root.is_dir() {
         return Err(Error::InvalidInput(
             "project root must be a directory".into(),
@@ -469,6 +470,11 @@ pub(crate) fn validate(entry: &LocalProject) -> Result<()> {
             "Temporary agent session directories are excluded from Project Hub.".into(),
         ));
     }
+    if awr_source::is_redundant_linked_worktree(&entry.root) {
+        return Err(Error::SourceConflict(
+            "Linked Git worktrees share their parent repository AWR project.".into(),
+        ));
+    }
     if entry.root.canonicalize()? != entry.root {
         return Err(Error::SourceConflict(
             "registered project directory changed".into(),
@@ -496,6 +502,7 @@ fn servable(entry: &LocalProject, hidden: &BTreeSet<String>, allow_roots: &[Path
         && entry.state == ProjectState::Connected
         && !hidden.contains(&entry.key)
         && !is_temporary_session_directory(&entry.root)
+        && !awr_source::is_redundant_linked_worktree(&entry.root)
         && (allow_roots.is_empty() || allow_roots.iter().any(|root| entry.root.starts_with(root)))
 }
 
@@ -535,9 +542,8 @@ pub fn resolve(dir: &Path, selector: &str, allow_roots: &[PathBuf]) -> Result<Lo
     }
     let entries = served(dir, allow_roots)?;
     let matches: Vec<&LocalProject> = if Path::new(selector).is_absolute() {
-        let wanted = Path::new(selector)
-            .canonicalize()
-            .unwrap_or_else(|_| PathBuf::from(selector));
+        let wanted = awr_source::resolve_project_root(Path::new(selector));
+        let wanted = wanted.canonicalize().unwrap_or(wanted);
         entries
             .iter()
             .filter(|entry| entry.root == wanted)
@@ -585,7 +591,9 @@ pub fn list(dir: &Path) -> Result<Vec<LocalProject>> {
         (catalog(dir)?.projects, hidden_projects(dir)?)
     };
     entries.retain(|entry| {
-        !hidden.keys.contains(&entry.key) && !is_temporary_session_directory(&entry.root)
+        !hidden.keys.contains(&entry.key)
+            && !is_temporary_session_directory(&entry.root)
+            && !awr_source::is_redundant_linked_worktree(&entry.root)
     });
     entries.retain(|entry| {
         entry.project_id.is_some()
@@ -1042,5 +1050,79 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn linked_git_worktree_resolves_to_main_project_and_never_duplicates_catalog() {
+        let fixture = Fixture::new();
+        let main = fixture.project("main-repo");
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git must be installed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("README.md"), "# main\n").unwrap();
+        run_git(&main, &["add", "README.md"]);
+        run_git(
+            &main,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        let wt = fixture.0.join("wt-branch");
+        run_git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat-1",
+                wt.to_str().unwrap(),
+            ],
+        );
+
+        let main_entry = register(&fixture.dir(), &main).unwrap();
+        let wt_entry = register(&fixture.dir(), &wt).unwrap();
+        assert_eq!(main_entry.key, wt_entry.key);
+        assert_eq!(main_entry.root, wt_entry.root);
+        assert_eq!(list(&fixture.dir()).unwrap().len(), 1);
+
+        // Resolving by linked worktree absolute path returns the main project.
+        let resolved = resolve(&fixture.dir(), wt.to_str().unwrap(), &[]).unwrap();
+        assert_eq!(resolved.key, main_entry.key);
+
+        // Discovery over the parent directory discovers only the main checkout, even if the
+        // worktree had a stale legacy .awr directory.
+        std::fs::create_dir_all(wt.join(".awr")).unwrap();
+        Store::open(&wt.join(".awr/state.db"))
+            .unwrap()
+            .register_project(&wt, "dup-wt", "dup-wt")
+            .unwrap();
+        let scan_dir = fixture.0.join("scan-state");
+        let mut cfg = crate::discovery::DiscoveryConfig::default();
+        cfg.roots = vec![fixture.0.canonicalize().unwrap()];
+        crate::discovery::configure(&scan_dir, cfg).unwrap();
+        let report = crate::discovery::discover(&scan_dir).unwrap();
+        assert_eq!(report.projects_found, 1);
+        let listed = list(&scan_dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].root, main.canonicalize().unwrap());
     }
 }

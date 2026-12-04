@@ -274,6 +274,11 @@ pub(crate) fn scan(dir: &Path, cancelled: &AtomicBool) -> Result<DiscoveryReport
             excluded_paths.push(root);
             continue;
         }
+        if awr_source::is_redundant_linked_worktree(&root) {
+            report.excluded_directories += 1;
+            excluded_paths.push(root);
+            continue;
+        }
         if root.starts_with(&state_root) || !visited.insert(root.clone()) {
             continue;
         }

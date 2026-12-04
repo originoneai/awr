@@ -29,14 +29,20 @@ pub struct FinishArgs {
     pub dry_run: bool,
 }
 
-pub fn run(project: &Path, args: &FinishArgs, json_output: bool) -> CliResult<()> {
+pub fn run_with_git_root(
+    project: &Path,
+    git_root: &Path,
+    args: &FinishArgs,
+    json_output: bool,
+) -> CliResult<()> {
     let root = project
         .canonicalize()
         .map_err(|e| Error::Storage(e.to_string()))?;
+    let git_dir = git_root.canonicalize().unwrap_or_else(|_| root.clone());
     if args.summary.trim().is_empty() {
         return Err(Error::InvalidInput("--summary must be nonempty".into()).into());
     }
-    let head_sha = git_head_sha(&root);
+    let head_sha = git_head_sha(&git_dir);
     if let Some(team_binding) = crate::team::binding::load_project_binding(&root)? {
         return run_team_finish(&root, args, &team_binding, head_sha, json_output);
     }

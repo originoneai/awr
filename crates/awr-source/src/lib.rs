@@ -10,6 +10,11 @@ mod gates;
 pub use gates::{
     CheckGates, GATES_FILE, GatePolicy, HookGates, VerifyGates, WriteGate, hook_work_path_matches,
 };
+mod git_worktree;
+pub use git_worktree::{
+    GitWorktreeResolution, WORKTREE_ISOLATED_ENV, has_awr_runtime, is_redundant_linked_worktree,
+    resolve_git_main_worktree, resolve_project_root, worktree_isolated_override,
+};
 mod indexer;
 mod ledger_mapping;
 mod limits;
