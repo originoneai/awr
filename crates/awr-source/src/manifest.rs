@@ -78,7 +78,8 @@ pub fn team_enabled(root: &Path) -> Result<bool> {
     Ok(Manifest::load(root)?.team.enabled)
 }
 
-fn has_team_binding(root: &Path) -> bool {
+/// Whether the project has a binding file for a Team authority.
+pub fn has_team_binding(root: &Path) -> bool {
     if let Ok(override_path) = std::env::var("AWR_TEAM_BINDING_FILE") {
         let trimmed = override_path.trim();
         if !trimmed.is_empty() {

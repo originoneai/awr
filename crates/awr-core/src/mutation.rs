@@ -57,6 +57,7 @@ pub enum HostEditAction {
     Fields,
     ActivateDraft,
     ConfirmOrdinary,
+    CancelWork,
 }
 impl HostActor {
     pub fn validate(&self) -> Result<()> {
@@ -170,6 +171,15 @@ impl MutationPatch {
                 {
                     return Err(Error::RuleViolation("ordinary confirmation cannot change its actor, policy, scope or engineering metadata".into()));
                 }
+            }
+            if binding.action == HostEditAction::CancelWork
+                && (self.target.kind != EntityKind::WorkItem
+                    || binding.actor.origin != HostEditOrigin::Human
+                    || self.changes != serde_json::json!({"status":"cancelled","blocker":null}))
+            {
+                return Err(Error::RuleViolation(
+                    "human cancellation may only cancel one work item and clear its blocker".into(),
+                ));
             }
         }
         let meta = &self.target.meta;

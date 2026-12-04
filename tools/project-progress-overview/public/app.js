@@ -88,7 +88,8 @@
     try {
       const route = projectKey ? `/api/projects/${encodeURIComponent(projectKey)}${url.slice(4)}` : url;
       const response = await fetch(route, { credentials: 'same-origin', cache: 'no-store', ...options,
-        headers: options.method === 'POST' ? { 'x-awr-project-progress-overview': '1' } : undefined });
+        headers: options.method === 'POST' ? { 'x-awr-project-progress-overview': '1',
+          ...(options.body ? { 'content-type': 'application/json' } : {}) } : undefined });
       const result = await response.json();
       if (!result || typeof result.ok !== 'boolean') throw new Error(i18n.t('progress.invalid_response'));
       if (url === '/api/map/config') {
