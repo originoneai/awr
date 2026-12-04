@@ -24,11 +24,18 @@
 }
 
 /* Prototype .back */
+.update-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ant-padding-sm);
+  margin-top: var(--ant-padding-md);
+}
+
 .update-back {
   display: inline-flex;
   align-items: center;
   gap: var(--craft-gap-tag);
-  margin-top: var(--ant-padding-md);
   padding: 0;
   border: 0;
   background: transparent;
@@ -38,6 +45,157 @@
   line-height: var(--craft-leading-body);
   cursor: pointer;
   transition: color var(--craft-motion-feedback) var(--craft-motion-easing);
+}
+
+.update-compose-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--craft-gap-tag);
+  padding: var(--ant-padding-xxs) var(--ant-padding-sm);
+  border: var(--ant-line-width) solid var(--craft-color-hairline);
+  border-radius: var(--craft-radius-control);
+  background: var(--craft-color-surface);
+  color: var(--craft-color-ink);
+  font: inherit;
+  font-size: var(--craft-text-small);
+  font-weight: var(--ant-font-weight-strong);
+  cursor: pointer;
+  transition: border-color var(--craft-motion-feedback) var(--craft-motion-easing),
+    background-color var(--craft-motion-feedback) var(--craft-motion-easing);
+}
+
+.update-compose-trigger:hover {
+  border-color: var(--craft-color-accent);
+  color: var(--craft-color-accent);
+}
+
+.update-composer {
+  margin-top: var(--ant-padding-md);
+  padding: var(--ant-padding-md);
+  border: var(--ant-line-width) solid var(--craft-color-hairline);
+  border-radius: var(--craft-radius-panel);
+  background: var(--craft-color-surface);
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-sm);
+}
+
+.update-composer-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-xxs);
+}
+
+.update-composer-title {
+  font-size: var(--ant-font-size);
+  font-weight: var(--ant-font-weight-strong);
+  color: var(--craft-color-ink);
+}
+
+.update-composer-sub {
+  font-size: var(--craft-text-small);
+  color: var(--craft-color-muted);
+}
+
+.update-composer-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ant-padding-sm);
+  align-items: flex-end;
+}
+
+.update-composer-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-xxs);
+  min-width: 140px;
+}
+
+.update-composer-field-full {
+  flex: 1 1 100%;
+}
+
+.update-composer-label {
+  font-size: var(--ant-font-size-sm);
+  color: var(--craft-color-secondary);
+  font-weight: var(--ant-font-weight-strong);
+}
+
+.update-composer-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--craft-gap-tag);
+}
+
+.update-composer-pill {
+  padding: var(--ant-padding-xxs) var(--ant-padding-sm);
+  border: var(--ant-line-width) solid var(--craft-color-hairline);
+  border-radius: var(--craft-radius-control);
+  background: var(--craft-color-raised);
+  color: var(--craft-color-secondary);
+  font: inherit;
+  font-size: var(--craft-text-small);
+  cursor: pointer;
+}
+
+.update-composer-pill[aria-pressed='true'] {
+  border-color: var(--craft-color-accent);
+  background: var(--craft-color-surface);
+  color: var(--craft-color-accent);
+  font-weight: var(--ant-font-weight-strong);
+}
+
+.update-composer-input,
+.update-composer-textarea {
+  padding: var(--ant-padding-xs) var(--ant-padding-sm);
+  border: var(--ant-line-width) solid var(--craft-color-hairline);
+  border-radius: var(--craft-radius-control);
+  background: var(--craft-color-surface);
+  color: var(--craft-color-ink);
+  font: inherit;
+  font-size: var(--craft-text-small);
+}
+
+.update-composer-textarea {
+  width: 100%;
+  min-height: 72px;
+  resize: vertical;
+}
+
+.update-composer-dates {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--craft-gap-tag);
+}
+
+.update-composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ant-padding-sm);
+  flex-wrap: wrap;
+}
+
+.update-composer-counter {
+  font-size: var(--ant-font-size-sm);
+  color: var(--craft-color-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.update-composer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ant-padding-xs);
+}
+
+.update-composer-feedback {
+  font-size: var(--craft-text-small);
+  color: var(--craft-color-secondary);
+}
+
+.update-composer-error {
+  font-size: var(--craft-text-small);
+  color: var(--ant-color-error);
 }
 
 .update-back:hover {

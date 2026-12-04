@@ -44,6 +44,8 @@ export interface InboxEntry {
   projectKey: string;
   taskName: string | null;
   taskId: string | null;
+  /** Authoritative source record ID (decision_id, handoff_id, candidate_id, lesson_id) when known. */
+  sourceId?: string | null;
   executionAgentName: string | null;
   /** The decision question, for the answer and decision kinds. */
   question: string | null;
@@ -247,6 +249,7 @@ function projectEntries(model: TeamOverviewModelResponse, projectName: string | 
         projectKey,
         taskName: task.title,
         taskId,
+        sourceId: wait.sourceId ?? null,
         executionAgentName: agentName,
         question: wait.what,
         impactText: decisionImpact(record),
@@ -291,6 +294,7 @@ function projectEntries(model: TeamOverviewModelResponse, projectName: string | 
         projectKey,
         taskName: task?.title ?? null,
         taskId,
+        sourceId: validId(handoff.id),
         executionAgentName: task?.agentName ?? null,
         question: null,
         impactText: null,
@@ -331,6 +335,7 @@ function projectEntries(model: TeamOverviewModelResponse, projectName: string | 
         projectKey: validId(approval.projectId) ?? projectKey,
         taskName: title,
         taskId: null,
+        sourceId: validId(approval.id),
         executionAgentName: null,
         question: null,
         impactText: null,

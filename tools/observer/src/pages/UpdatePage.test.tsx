@@ -783,4 +783,43 @@ describe('UpdatePage — acceptance criterion 4 & 6 (all 7 states in zh-CN and e
     expect(detail.querySelectorAll('.obs-row-item')).toHaveLength(1);
     expect(findHumanLanguageViolations(screen.getByTestId('page-update'))).toEqual([]);
   });
+
+  it('lets a project lead compose and submit a periodic update via /api/team/updates/record and stays human-language clean', async () => {
+    const updates = sampleUpdates();
+    const postedBodies: Array<Record<string, unknown>> = [];
+    installMock((url, init) => {
+      if (url.includes('/api/team/updates/record')) {
+        postedBodies.push(JSON.parse(String(init?.body ?? '{}')));
+        return json({ ok: true, replayed: false, update_id: 'U-NEW', receipt: { update_id: 'U-NEW' } });
+      }
+      if (url.includes('/api/team/projects')) return json(sampleProjects());
+      if (url.includes('/api/team/updates?')) return json(updatesListReply('P-001', updates));
+      if (url.includes('/api/team/update?')) return json(updateInspectReply('P-001', updates[0], sampleSnapshot()));
+      if (url.includes('/api/team/overview')) return json(sampleOverview('P-001'));
+      return json({ ok: false, error: { code: 'NoRoute', message: url } });
+    });
+
+    renderApp('/updates/U-001?scope=P-001');
+    await screen.findByTestId('update-title');
+    fireEvent.click(screen.getByTestId('update-compose-toggle'));
+    expect(await screen.findByTestId('update-composer')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('update-composer-status-risk'));
+    fireEvent.change(screen.getByTestId('update-composer-summary'), {
+      target: { value: '本周联调等待接口复核，其余任务按计划推进。' },
+    });
+    expect(findHumanLanguageViolations(screen.getByTestId('page-update'))).toEqual([]);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('update-composer-submit'));
+    });
+
+    await waitFor(() => {
+      expect(postedBodies).toHaveLength(1);
+    });
+    expect(postedBodies[0].project).toBe('P-001');
+    expect(postedBodies[0].status).toBe('risk');
+    expect(postedBodies[0].period_kind).toBe('week');
+    expect(postedBodies[0].summary).toBe('本周联调等待接口复核，其余任务按计划推进。');
+  });
 });

@@ -783,7 +783,7 @@ async fn planning_outcome(
     planning_dispatch(state, key, headers, body, PlanningOp::Outcome).await
 }
 
-enum PlanningOp {
+pub(super) enum PlanningOp {
     Suggest,
     Draft,
     Preview,
@@ -806,6 +806,16 @@ async fn planning_dispatch(
     let Some(token) = bearer(&headers) else {
         return denied();
     };
+    planning_dispatch_authorized(state, key, token, body, op).await
+}
+
+pub(super) async fn planning_dispatch_authorized(
+    state: Arc<StateData>,
+    key: String,
+    token: &str,
+    body: Bytes,
+    op: PlanningOp,
+) -> Response {
     let Some(project) = state.projects.get(&key) else {
         return denied();
     };

@@ -199,6 +199,18 @@ pub fn router(state: Arc<StateData>) -> Router {
         .route("/v1/web/projects/{project}/query", post(web_query))
         .route("/v1/web/projects/{project}/command", post(web_command))
         .route(
+            "/v1/web/projects/{project}/updates/record",
+            post(web_update_record),
+        )
+        .route(
+            "/v1/web/projects/{project}/planning/approve",
+            post(web_planning_approve),
+        )
+        .route(
+            "/v1/web/projects/{project}/planning/reject",
+            post(web_planning_reject),
+        )
+        .route(
             "/v1/web/projects/{project}/access/inspect",
             post(web_access_inspect),
         )
@@ -914,6 +926,104 @@ async fn web_command(
         Err(r) => return r,
     };
     let result = dispatch_authorized(state, key, &session.bearer, body, true).await;
+    with_cors(result, &origin)
+}
+
+async fn web_update_record(
+    State(state): State<Arc<StateData>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(project) = state.projects.get(&key) else {
+        return with_cors(denied(), &origin);
+    };
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+        }
+    };
+    if super::reject_forged_authority_fields(&raw).is_err() {
+        return with_cors(denied(), &origin);
+    }
+    let req: awr_team_pg::UpdateRecordRequest = match serde_json::from_value(raw) {
+        Ok(v) => v,
+        Err(_) => {
+            return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+        }
+    };
+    let Ok(_permit) = state.permits.try_acquire() else {
+        return with_cors(super::unavailable(), &origin);
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        super::audited(
+            &state,
+            project,
+            &session.bearer,
+            "update.record",
+            Some(&req.request_id),
+            state.commands.record_update(
+                &project.tenant_id,
+                &project.project_id,
+                &session.bearer,
+                &req,
+            ),
+        ),
+    )
+    .await;
+    let out = match result {
+        Ok(Ok(value)) => response(StatusCode::OK, value),
+        Ok(Err(error)) => error_response(error),
+        Err(_) => super::unavailable(),
+    };
+    with_cors(out, &origin)
+}
+
+async fn web_planning_approve(
+    State(state): State<Arc<StateData>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let result = super::planning_dispatch_authorized(
+        state,
+        key,
+        &session.bearer,
+        body,
+        super::PlanningOp::Approve,
+    )
+    .await;
+    with_cors(result, &origin)
+}
+
+async fn web_planning_reject(
+    State(state): State<Arc<StateData>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let result = super::planning_dispatch_authorized(
+        state,
+        key,
+        &session.bearer,
+        body,
+        super::PlanningOp::Reject,
+    )
+    .await;
     with_cors(result, &origin)
 }
 

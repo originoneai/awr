@@ -29,7 +29,7 @@ import {
   type UpdateFactKey,
   type UpdateFactRow,
 } from '../components/updates/update-page-model';
-import { isAuthError } from '../lib/api';
+import { ApiError, apiPost, isAuthError } from '../lib/api';
 import { referenceNowUnixMs, useDisplayTimeZone } from '../lib/display-clock';
 import { workLabel } from '../core/observation';
 import { findForbiddenVisibleText } from '../lib/human-language-guard';
@@ -70,6 +70,52 @@ function errorCodeOf(error: unknown): string | null {
   return typeof code === 'string' ? code : null;
 }
 
+function isoDateStr(d: Date): string {
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function defaultPeriodForKind(nowUnixMs: number, kind: 'week' | 'month'): {
+  periodKey: string;
+  startsOn: string;
+  endsOn: string;
+} {
+  const now = new Date(Number.isFinite(nowUnixMs) ? nowUnixMs : 0);
+  const utcDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  if (kind === 'month') {
+    const y = utcDay.getUTCFullYear();
+    const m = utcDay.getUTCMonth();
+    const start = new Date(Date.UTC(y, m, 1));
+    const end = new Date(Date.UTC(y, m + 1, 0));
+    return {
+      periodKey: `${y}-${String(m + 1).padStart(2, '0')}`,
+      startsOn: isoDateStr(start),
+      endsOn: isoDateStr(end),
+    };
+  }
+  const dayOfWeek = utcDay.getUTCDay() || 7; // 1 = Mon .. 7 = Sun
+  const monday = new Date(utcDay);
+  monday.setUTCDate(utcDay.getUTCDate() - (dayOfWeek - 1));
+  const sunday = new Date(monday);
+  sunday.setUTCDate(monday.getUTCDate() + 6);
+  // ISO-8601 week number: Thursday of the same week determines week-year.
+  const thursday = new Date(monday);
+  thursday.setUTCDate(monday.getUTCDate() + 3);
+  const isoYear = thursday.getUTCFullYear();
+  const jan4 = new Date(Date.UTC(isoYear, 0, 4));
+  const jan4Dow = jan4.getUTCDay() || 7;
+  const week1Mon = new Date(jan4);
+  week1Mon.setUTCDate(jan4.getUTCDate() - (jan4Dow - 1));
+  const weekNum = Math.floor((monday.getTime() - week1Mon.getTime()) / 604_800_000) + 1;
+  return {
+    periodKey: `${isoYear}-W${String(weekNum).padStart(2, '0')}`,
+    startsOn: isoDateStr(monday),
+    endsOn: isoDateStr(sunday),
+  };
+}
+
 function safeProjectTitle(
   project: { key: string; title?: string | null } | undefined,
   language: string,
@@ -106,12 +152,25 @@ export function UpdatePage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreFailed, setLoadMoreFailed] = useState(false);
   const [activeDetail, setActiveDetail] = useState<ActiveFactDetail | null>(null);
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [composerKind, setComposerKind] = useState<'week' | 'month'>('week');
+  const [composerPeriodKey, setComposerPeriodKey] = useState('');
+  const [composerStartsOn, setComposerStartsOn] = useState('');
+  const [composerEndsOn, setComposerEndsOn] = useState('');
+  const [composerStatus, setComposerStatus] = useState<'ok' | 'risk' | 'off'>('ok');
+  const [composerSummary, setComposerSummary] = useState('');
+  const [composerBusy, setComposerBusy] = useState(false);
+  const [composerError, setComposerError] = useState<string | null>(null);
+  const [composerSuccess, setComposerSuccess] = useState<string | null>(null);
 
   useEffect(() => {
     setExtraPages([]);
     setLoadingMore(false);
     setLoadMoreFailed(false);
     setActiveDetail(null);
+    setComposerOpen(false);
+    setComposerError(null);
+    setComposerSuccess(null);
   }, [project, revoked]);
 
   useEffect(() => {
@@ -311,12 +370,215 @@ export function UpdatePage() {
     }
   };
 
+  const openComposer = () => {
+    const defaults = defaultPeriodForKind(nowUnixMs, composerKind);
+    if (!composerPeriodKey) setComposerPeriodKey(defaults.periodKey);
+    if (!composerStartsOn) setComposerStartsOn(defaults.startsOn);
+    if (!composerEndsOn) setComposerEndsOn(defaults.endsOn);
+    setComposerError(null);
+    setComposerSuccess(null);
+    setComposerOpen(true);
+  };
+
+  const switchComposerKind = (nextKind: 'week' | 'month') => {
+    setComposerKind(nextKind);
+    const defaults = defaultPeriodForKind(nowUnixMs, nextKind);
+    setComposerPeriodKey(defaults.periodKey);
+    setComposerStartsOn(defaults.startsOn);
+    setComposerEndsOn(defaults.endsOn);
+  };
+
+  const submitComposer = async () => {
+    if (!project) return;
+    const summary = composerSummary.trim();
+    if (!summary) {
+      setComposerError(t('updatePage.composerFailed'));
+      return;
+    }
+    setComposerBusy(true);
+    setComposerError(null);
+    setComposerSuccess(null);
+    const nonce =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : Math.random().toString(36).slice(2, 10);
+    const requestId = `web-upd-${nonce}`.slice(0, 128);
+    try {
+      const reply = await apiPost<{ ok: boolean; update_id?: string | null }>('/api/team/updates/record', {
+        project,
+        request_id: requestId,
+        period_kind: composerKind,
+        period_key: composerPeriodKey.trim(),
+        starts_on: composerStartsOn.trim(),
+        ends_on: composerEndsOn.trim(),
+        status: composerStatus,
+        summary,
+      });
+      setComposerSummary('');
+      setComposerOpen(false);
+      setComposerSuccess(t('updatePage.composerSuccess'));
+      await queryClient.invalidateQueries({ queryKey: ['team', 'updates', project] });
+      await queryClient.invalidateQueries({ queryKey: ['team', 'update', project] });
+      if (reply?.update_id) {
+        openUpdate(reply.update_id);
+      }
+    } catch (err) {
+      if (err instanceof ApiError && (err.code === 'Unsupported' || err.code === 'DemoDisabled')) {
+        setComposerError(t('updatePage.composerDemoReadOnly'));
+      } else if (err instanceof ApiError && err.code === 'Forbidden') {
+        setComposerError(t('updatePage.composerForbidden'));
+      } else {
+        setComposerError(t('updatePage.composerFailed'));
+      }
+    } finally {
+      setComposerBusy(false);
+    }
+  };
+
   const backButton = (
-    <button type="button" className="update-back" data-testid="update-back" onClick={goBack}>
-      <ArrowLeftIcon size={14} aria-hidden />
-      {t('updatePage.back')}
-    </button>
+    <div className="update-topbar">
+      <button type="button" className="update-back" data-testid="update-back" onClick={goBack}>
+        <ArrowLeftIcon size={14} aria-hidden />
+        {t('updatePage.back')}
+      </button>
+      {!primaryLoading ? (
+        <button
+          type="button"
+          className="update-compose-trigger"
+          data-testid="update-compose-toggle"
+          onClick={() => (composerOpen ? setComposerOpen(false) : openComposer())}
+        >
+          {composerOpen ? t('updatePage.composerClose') : t('updatePage.composerOpen')}
+        </button>
+      ) : null}
+    </div>
   );
+
+  const composerPanel = composerOpen ? (
+    <section className="update-composer" data-testid="update-composer" aria-label={t('updatePage.composerTitle')}>
+      <div className="update-composer-head">
+        <div className="update-composer-title">{t('updatePage.composerTitle')}</div>
+        <div className="update-composer-sub">{t('updatePage.composerSubtitle')}</div>
+      </div>
+      <div className="update-composer-grid">
+        <div className="update-composer-field">
+          <span className="update-composer-label">{t('updatePage.composerPeriodKind')}</span>
+          <div className="update-composer-pills">
+            {(['week', 'month'] as const).map((kind) => (
+              <button
+                key={kind}
+                type="button"
+                className="update-composer-pill"
+                aria-pressed={composerKind === kind}
+                disabled={composerBusy}
+                data-testid={`update-composer-kind-${kind}`}
+                onClick={() => switchComposerKind(kind)}
+              >
+                {kind === 'week' ? t('updatePage.composerPeriodWeek') : t('updatePage.composerPeriodMonth')}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="update-composer-field">
+          <label className="update-composer-label" htmlFor="update-composer-period">
+            {t('updatePage.composerPeriodKey')}
+          </label>
+          <input
+            id="update-composer-period"
+            type="text"
+            className="update-composer-input"
+            data-testid="update-composer-period"
+            value={composerPeriodKey}
+            disabled={composerBusy}
+            onChange={(e) => setComposerPeriodKey(e.target.value)}
+          />
+        </div>
+        <div className="update-composer-field">
+          <span className="update-composer-label">{t('updatePage.composerDateRange')}</span>
+          <div className="update-composer-dates">
+            <input
+              type="date"
+              className="update-composer-input"
+              data-testid="update-composer-starts"
+              aria-label={t('updatePage.composerDateRange')}
+              value={composerStartsOn}
+              disabled={composerBusy}
+              onChange={(e) => setComposerStartsOn(e.target.value)}
+            />
+            <span aria-hidden="true">–</span>
+            <input
+              type="date"
+              className="update-composer-input"
+              data-testid="update-composer-ends"
+              aria-label={t('updatePage.composerDateRange')}
+              value={composerEndsOn}
+              disabled={composerBusy}
+              onChange={(e) => setComposerEndsOn(e.target.value)}
+            />
+          </div>
+        </div>
+        <div className="update-composer-field">
+          <span className="update-composer-label">{t('updatePage.composerStatus')}</span>
+          <div className="update-composer-pills">
+            {(['ok', 'risk', 'off'] as const).map((status) => (
+              <button
+                key={status}
+                type="button"
+                className="update-composer-pill"
+                aria-pressed={composerStatus === status}
+                disabled={composerBusy}
+                data-testid={`update-composer-status-${status}`}
+                onClick={() => setComposerStatus(status)}
+              >
+                {t(`display.healthStatus.${status}.label`)}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="update-composer-field update-composer-field-full">
+          <label className="update-composer-label" htmlFor="update-composer-summary">
+            {t('updatePage.composerSummaryLabel')}
+          </label>
+          <textarea
+            id="update-composer-summary"
+            className="update-composer-textarea"
+            data-testid="update-composer-summary"
+            maxLength={200}
+            value={composerSummary}
+            disabled={composerBusy}
+            placeholder={t('updatePage.composerSummaryPlaceholder')}
+            onChange={(e) => setComposerSummary(e.target.value)}
+          />
+        </div>
+      </div>
+      {composerError ? (
+        <div role="alert" className="update-composer-error" data-testid="update-composer-error">
+          {composerError}
+        </div>
+      ) : null}
+      <div className="update-composer-footer">
+        <span className="update-composer-counter">{Array.from(composerSummary).length} / 200</span>
+        <div className="update-composer-actions">
+          <Button size="small" disabled={composerBusy} onClick={() => setComposerOpen(false)}>
+            {t('updatePage.composerCancel')}
+          </Button>
+          <Button
+            size="small"
+            type="primary"
+            disabled={composerBusy || !composerSummary.trim()}
+            data-testid="update-composer-submit"
+            onClick={() => void submitComposer()}
+          >
+            {composerBusy ? t('updatePage.composerSubmitting') : t('updatePage.composerSubmit')}
+          </Button>
+        </div>
+      </div>
+    </section>
+  ) : composerSuccess ? (
+    <div role="status" className="update-state-box update-composer-feedback" data-testid="update-composer-success">
+      {composerSuccess}
+    </div>
+  ) : null;
 
   // State: Loading
   if (primaryLoading) {
@@ -335,6 +597,7 @@ export function UpdatePage() {
     return (
       <div className="update-page" data-testid="page-update">
         {backButton}
+        {composerPanel}
         <header className="update-hero" data-testid="update-hero">
           <div className="update-hero-main">
             <Typography.Title level={1} className="update-hero-title" data-testid="update-title">
@@ -723,6 +986,7 @@ export function UpdatePage() {
   return (
     <div className="update-page" data-testid="page-update">
       {backButton}
+      {composerPanel}
 
       {partialFailure ? (
         <Notice

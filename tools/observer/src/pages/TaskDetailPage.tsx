@@ -90,8 +90,10 @@ export function TaskDetailPage() {
               entry={{
                 key: fallbackWork.key,
                 kind: 'decision',
+                actionKind: reviewRoundId ? 'review' : 'decision',
                 projectKey: project,
                 taskId: fallbackWork.key,
+                sourceId: reviewRoundId ?? null,
               }}
             />
           ) : null}

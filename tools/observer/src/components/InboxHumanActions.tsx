@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { motion } from 'motion/react';
 import { MOTION } from '../design/motion';
 import { ApiError, apiPost } from '../lib/api';
@@ -37,7 +38,10 @@ function IconShieldAlert({ size = 13 }: { size?: number }) {
   );
 }
 
-type HumanActionEntry = Pick<InboxEntry, 'key' | 'kind' | 'projectKey' | 'taskId'>;
+type HumanActionEntry = Pick<InboxEntry, 'key' | 'kind' | 'projectKey' | 'taskId' | 'sourceId'> & {
+  /** Override intent kind (e.g. 'review' when acting on a task's open review round). */
+  actionKind?: 'plan-approval' | 'decision' | 'answer' | 'assignment' | 'lesson' | 'review';
+};
 
 interface InboxHumanActionsProps {
   entry: HumanActionEntry;
@@ -53,26 +57,38 @@ interface ActionResult {
 function mapActionToOp(
   entry: HumanActionEntry,
   decision: 'approve' | 'return' | 'reconcile',
-): { op: string; label: string; wireDecision: string } {
+): { op: string; label: string; intentKind: string } {
+  const intentKind = entry.actionKind ?? entry.kind;
   if (decision === 'reconcile') {
-    return { op: 'execution.reconcile', label: '已解除异常锁定并释放 Claim', wireDecision: 'reconcile' };
+    return { op: 'execution.reconcile', label: '已解除异常锁定并释放 Claim', intentKind };
   }
-  if (entry.kind === 'plan-approval') {
+  if (intentKind === 'plan-approval') {
     return decision === 'approve'
-      ? { op: 'planning.approve', label: '已批准规划建议', wireDecision: 'accept' }
-      : { op: 'planning.reject', label: '已退回规划建议', wireDecision: 'return' };
+      ? { op: 'planning.approve', label: '已批准规划建议', intentKind }
+      : { op: 'planning.reject', label: '已退回规划建议', intentKind };
   }
-  if (entry.kind === 'decision') {
+  if (intentKind === 'review') {
     return decision === 'approve'
-      ? { op: 'review.decide', label: '已通过评审 / 拍板确认', wireDecision: 'accept' }
-      : { op: 'review.decide', label: '已退回修改', wireDecision: 'return' };
+      ? { op: 'review.decide', label: '已通过评审', intentKind }
+      : { op: 'review.decide', label: '已退回修改', intentKind };
+  }
+  if (intentKind === 'lesson') {
+    return decision === 'approve'
+      ? { op: 'lesson.confirm', label: '已确认经验条目', intentKind }
+      : { op: 'lesson.revoke', label: '已撤销经验条目', intentKind };
+  }
+  if (intentKind === 'decision') {
+    return decision === 'approve'
+      ? { op: 'decision.respond', label: '已通过评审 / 拍板确认', intentKind }
+      : { op: 'decision.respond', label: '已退回修改', intentKind };
   }
   return decision === 'approve'
-    ? { op: 'decision.respond', label: '已确认答复并推进', wireDecision: 'accept' }
-    : { op: 'decision.respond', label: '已打回补充信息', wireDecision: 'return' };
+    ? { op: 'decision.respond', label: '已确认答复并推进', intentKind }
+    : { op: 'decision.respond', label: '已打回补充信息', intentKind };
 }
 
 export function InboxHumanActions({ entry }: InboxHumanActionsProps) {
+  const queryClient = useQueryClient();
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<ActionResult | null>(null);
@@ -81,30 +97,30 @@ export function InboxHumanActions({ entry }: InboxHumanActionsProps) {
   const submit = async (decision: 'approve' | 'return' | 'reconcile') => {
     setBusy(true);
     setErrorText(null);
-    const { op, label, wireDecision } = mapActionToOp(entry, decision);
+    const { op, label, intentKind } = mapActionToOp(entry, decision);
     const nonce =
       typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID()
         : Math.random().toString(36).slice(2, 10);
-    const requestId = `tga004-${entry.key}-${nonce}`;
+    const requestId = `tga004-${entry.key}-${nonce}`.slice(0, 128);
     const trimmed = note.trim();
     try {
-      await apiPost('/api/team/action', {
+      const response = await apiPost<{ server_op?: string }>('/api/team/action', {
         project: entry.projectKey,
         action: decision,
         request_id: requestId,
         work_key: entry.taskId ?? entry.key,
-        command: {
-          protocol_version: 1,
-          request_id: requestId,
-          op,
-          work_id: entry.taskId ?? entry.key,
-          decision: wireDecision,
+        intent: {
+          kind: intentKind,
+          decision,
+          work_id: entry.taskId ?? null,
+          source_id: entry.sourceId ?? null,
           note: trimmed || label,
         },
       });
-      setResult({ mode: 'live', label, op, note: trimmed });
+      setResult({ mode: 'live', label, op: response?.server_op || op, note: trimmed });
       setNote('');
+      void queryClient.invalidateQueries({ queryKey: ['team'] });
     } catch (err) {
       if (err instanceof ApiError && (err.code === 'Unsupported' || err.code === 'DemoDisabled')) {
         setResult({ mode: 'demo_simulated', label, op, note: trimmed });
