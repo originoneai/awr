@@ -347,7 +347,9 @@ function validReadResponse(reply, op, demoFuture = false) {
   }
   if (op === 'work.snapshot') {
     const waits = data.observation?.structured_waits;
-    return waits === undefined || validStructuredWaits(waits);
+    if (waits !== undefined && !validStructuredWaits(waits)) return false;
+    if (data.acceptance_evidence !== undefined && mapAcceptanceEvidence(data.acceptance_evidence) === null) return false;
+    return true;
   }
   if (op === 'work.observe') {
     return data.structured_waits === undefined || validStructuredWaits(data.structured_waits);
@@ -365,9 +367,6 @@ function validReadResponse(reply, op, demoFuture = false) {
   if (op === 'delivery.inspect' && data.delivery?.dependencies !== undefined) {
     return Array.isArray(data.delivery.dependencies) && data.delivery.dependencies.every((item) =>
       validDependency(item, data.delivery.work_id) && !('work_title' in item) && !('dependency_position' in item));
-  }
-  if (op === 'work.snapshot' && data.acceptance_evidence !== undefined) {
-    return mapAcceptanceEvidence(data.acceptance_evidence) !== null;
   }
   return true;
 }
