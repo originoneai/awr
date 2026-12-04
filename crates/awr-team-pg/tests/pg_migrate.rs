@@ -92,7 +92,7 @@ async fn schema68_adds_only_a_nullable_client_name_and_keeps_old_credentials_nul
     migrate(&admin).await.unwrap();
     migrate(&admin).await.unwrap();
     check_schema(&admin).await.unwrap();
-    assert_eq!(EXPECTED_SCHEMA_VERSION, 68);
+    assert!(EXPECTED_SCHEMA_VERSION >= 68);
     let mut expected_columns = columns_before.clone();
     expected_columns.push("client_name".to_owned());
     let (columns_after, constraints_after) = credentials_shape(&admin).await;
