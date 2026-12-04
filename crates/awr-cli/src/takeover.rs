@@ -19,6 +19,8 @@
 //! `.gitignore` entries AWR's own init lists in its preview; a preview that lists any other path outside
 //! `.awr/` stops the run before accept. Nothing is committed or pushed. A run that cannot go on stops with a
 //! recorded reason and is resumed by running the command again; a step that finished is not repeated.
+pub use crate::takeover_analysis::TakeoverMode;
+use crate::takeover_analysis::{self, AnalysisOptions, AnalysisReport};
 use awr_core::{Error, Result};
 use clap::{Args, Subcommand};
 use serde_json::{Map, Value, json};
@@ -105,6 +107,15 @@ pub struct TakeoverArgs {
     /// Start a new run although the last one completed.
     #[arg(long)]
     pub rerun: bool,
+    /// Takeover analysis mode: replay (full history + code + docs) or fresh (current working-tree code + key docs only).
+    #[arg(long, value_enum, default_value_t = TakeoverMode::Replay)]
+    pub mode: TakeoverMode,
+    /// Opt-in harvesting of historical agent session transcripts (only applies in replay mode).
+    #[arg(long, default_value_t = false)]
+    pub include_sessions: bool,
+    /// Explicit directory to scan for historical session transcripts when --include-sessions is enabled.
+    #[arg(long)]
+    pub session_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1442,14 +1453,20 @@ fn tag_facts(root: &Path) -> Result<Vec<Value>> {
     Ok(facts)
 }
 
-fn collect_facts(root: &Path, commit_limit: u64) -> Result<Value> {
+fn collect_facts(root: &Path, commit_limit: u64, mode: TakeoverMode) -> Result<Value> {
     let is_git =
         fact_git_text(root, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true");
+    let replay_history = is_git && mode == TakeoverMode::Replay;
     let mut notes = Vec::new();
     if !is_git {
         notes.push(fact_note(
             "NO_GIT_HISTORY",
             "The directory has no Git repository; Git history coverage is zero and discovered rule files remain available.",
+        ));
+    } else if mode == TakeoverMode::Fresh {
+        notes.push(fact_note(
+            "FRESH_MODE_HISTORY_SKIPPED",
+            "Fresh takeover mode skips Git commit, branch, and tag history replay.",
         ));
     }
     let head = if is_git {
@@ -1462,10 +1479,10 @@ fn collect_facts(root: &Path, commit_limit: u64) -> Result<Value> {
     } else {
         None
     };
-    let shallow = is_git
+    let shallow = replay_history
         && fact_git_text(root, &["rev-parse", "--is-shallow-repository"]).as_deref()
             == Some("true");
-    let commits_available = if is_git {
+    let commits_available = if replay_history {
         fact_git_text(root, &["rev-list", "--all", "--count"])
             .and_then(|count| count.parse::<u64>().ok())
             .ok_or_else(|| Error::InvalidInput("Git fact collection failed: commit count".into()))?
@@ -1479,17 +1496,21 @@ fn collect_facts(root: &Path, commit_limit: u64) -> Result<Value> {
         (BTreeSet::new(), Vec::new())
     };
     let current_files = tracked.len() as u64;
-    let commit_scan = if is_git && commits_read > 0 {
+    let commit_scan = if replay_history && commits_read > 0 {
         scan_commits(root, commits_read, current_files)?
     } else {
         CommitScan::default()
     };
-    let (branches, unmerged_branch_count) = if is_git {
+    let (branches, unmerged_branch_count) = if replay_history {
         branch_facts(root, head.as_deref())?
     } else {
         (Vec::new(), 0)
     };
-    let tags = if is_git { tag_facts(root)? } else { Vec::new() };
+    let tags = if replay_history {
+        tag_facts(root)?
+    } else {
+        Vec::new()
+    };
     let rule_paths = if is_git {
         tracked.clone()
     } else {
@@ -1510,7 +1531,7 @@ fn collect_facts(root: &Path, commit_limit: u64) -> Result<Value> {
         })
         .collect::<Vec<_>>();
 
-    if commits_available == 0 && is_git {
+    if commits_available == 0 && replay_history {
         notes.push(fact_note(
             "EMPTY_REPOSITORY",
             "The Git repository has an unborn or empty history and zero reachable commits.",
@@ -1576,7 +1597,7 @@ fn collect_facts(root: &Path, commit_limit: u64) -> Result<Value> {
         "detached"
     };
     let actual_commits_read = commit_scan.facts.len() as u64;
-    let history_complete = is_git && !shallow && actual_commits_read == commits_available;
+    let history_complete = replay_history && !shallow && actual_commits_read == commits_available;
     let unmerged_branch_basis = if !is_git {
         "no_repository"
     } else if head.is_some() {
@@ -1653,6 +1674,39 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    fn analysis_options(&self) -> AnalysisOptions {
+        AnalysisOptions {
+            mode: self.args.mode,
+            include_sessions: self.args.include_sessions,
+            session_dir: self.args.session_dir.clone(),
+        }
+    }
+
+    fn write_analysis_report(
+        &self,
+        facts: Option<&Value>,
+    ) -> std::io::Result<(PathBuf, AnalysisReport)> {
+        let report =
+            takeover_analysis::collect_analysis(&self.root, facts, &self.analysis_options());
+        let analysis_path = self.run_dir.join("analysis-report.json");
+        let serialized = serde_json::to_value(&report)?;
+        write_json(&analysis_path, &serialized)?;
+        Ok((analysis_path, report))
+    }
+
+    fn load_or_build_analysis(
+        &self,
+        facts: Option<&Value>,
+    ) -> std::io::Result<(PathBuf, AnalysisReport)> {
+        let analysis_path = self.run_dir.join("analysis-report.json");
+        if let Some(value) = read_json(&analysis_path)
+            && let Ok(report) = serde_json::from_value::<AnalysisReport>(value)
+        {
+            return Ok((analysis_path, report));
+        }
+        self.write_analysis_report(facts)
+    }
+
     fn step(&self, name: &str) -> &Value {
         &self.record["steps"][name]
     }
@@ -1823,23 +1877,35 @@ impl Run<'_> {
             )
             .into());
         }
-        let facts = collect_facts(&self.root, self.args.fact_commit_limit).map_err(|error| {
-            StepEnd::Stop(
-                Stop::new(
-                    "facts_unreadable",
-                    format!("The deterministic fact baseline could not be read: {error}"),
+        let facts = collect_facts(&self.root, self.args.fact_commit_limit, self.args.mode)
+            .map_err(|error| {
+                StepEnd::Stop(
+                    Stop::new(
+                        "facts_unreadable",
+                        format!("The deterministic fact baseline could not be read: {error}"),
+                    )
+                    .with(json!({"code":error.code()})),
                 )
-                .with(json!({"code":error.code()})),
-            )
-        })?;
+            })?;
         let facts_path = self.run_dir.join("facts.json");
         write_fact_json(&facts_path, &facts)?;
+        let (analysis_path, analysis_report) = self.write_analysis_report(Some(&facts))?;
+        let session_dir = self
+            .args
+            .session_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
         let mut result = json!({
             "draft_path": draft_path,
             "manifest": manifest,
+            "mode": self.args.mode.as_str(),
+            "include_sessions": self.args.include_sessions,
+            "session_dir": session_dir,
             "fact_commit_limit": self.args.fact_commit_limit,
             "facts_path": facts_path,
             "fact_coverage": facts["coverage"].clone(),
+            "analysis_report_path": analysis_path,
+            "analysis_evidence_counts": analysis_report.evidence_counts,
             "inventory_fingerprint": draft["inventory_fingerprint"],
             "inventory": draft["inventory"].as_array().map_or(0, Vec::len),
             "sources": summarize_sources(&draft["authority_mapping"]),
@@ -1859,13 +1925,17 @@ impl Run<'_> {
         let draft = read_json(&draft_path)
             .ok_or_else(|| StepEnd::Failed("the draft of this run is missing".into()))?;
         let round = self.record["rounds"].as_u64().unwrap_or(1);
+        let facts = read_json(&self.run_dir.join("facts.json"));
+        let (analysis_path, analysis_report) = self.load_or_build_analysis(facts.as_ref())?;
         let request = json!({
             "project_root": self.root,
+            "mode": analysis_report.mode.as_str(),
             "draft": draft,
             "draft_path": draft_path,
             "round": round,
             "sources": summarize_sources(&draft["authority_mapping"]),
             "ambiguous_domains": draft["ambiguous_domains"].clone(),
+            "analysis": analysis_report.summary_for_request(&analysis_path),
         });
         // Where the answer comes from: a reviewer command, the host's answer file, or nobody (the draft as generated).
         // A run that paused for the host keeps waiting until it gets an answer: it never applies an unreviewed draft
@@ -2086,27 +2156,42 @@ impl Run<'_> {
         let accepted = self.step("accept")["result"].clone();
         let preview = self.step("preview")["result"].clone();
         let review = self.step("review")["result"].clone();
-        let (facts_path, fact_coverage) =
+        let (facts_path, fact_coverage, loaded_facts) =
             match (preview["facts_path"].as_str(), preview.get("fact_coverage")) {
-                (Some(path), Some(coverage)) => (PathBuf::from(path), coverage.clone()),
+                (Some(path), Some(coverage)) => {
+                    let path_buf = PathBuf::from(path);
+                    let facts_val = read_json(&path_buf);
+                    (path_buf, coverage.clone(), facts_val)
+                }
                 _ => {
                     let facts =
-                        collect_facts(&self.root, self.args.fact_commit_limit).map_err(
-                            |error| {
+                        collect_facts(&self.root, self.args.fact_commit_limit, self.args.mode)
+                            .map_err(|error| {
                                 StepEnd::Stop(
-                        Stop::new(
-                            "facts_unreadable",
-                            format!("The deterministic fact baseline could not be read: {error}"),
+                            Stop::new(
+                                "facts_unreadable",
+                                format!(
+                                    "The deterministic fact baseline could not be read: {error}"
+                                ),
+                            )
+                            .with(json!({"code":error.code()})),
                         )
-                        .with(json!({"code":error.code()})),
-                    )
-                            },
-                        )?;
+                            })?;
                     let path = self.run_dir.join("facts.json");
                     write_fact_json(&path, &facts)?;
-                    (path, facts["coverage"].clone())
+                    let coverage = facts["coverage"].clone();
+                    (path, coverage, Some(facts))
                 }
             };
+        let (analysis_path, analysis_report) =
+            self.load_or_build_analysis(loaded_facts.as_ref())?;
+        let generated_files = read_json(&self.run_dir.join("reviewed.json"))
+            .or_else(|| read_json(&self.run_dir.join("draft.json")))
+            .and_then(|v| v["generated_files"].as_object().cloned())
+            .unwrap_or_default();
+        let valid_evidence_ids = analysis_report.valid_evidence_ids();
+        let provenance =
+            takeover_analysis::verify_provenance_refs(&generated_files, &valid_evidence_ids);
         let head_before = self.step("preflight")["result"]["git_head"].clone();
         let awaiting: Vec<Value> = organized["goals"]
             .as_array()
@@ -2137,6 +2222,7 @@ impl Run<'_> {
             "version": RECORD_VERSION,
             "run": self.record["id"],
             "project": self.root,
+            "mode": analysis_report.mode.as_str(),
             "started_at": self.record["started_at"],
             "finished_at": now_ms(),
             "result": state,
@@ -2148,6 +2234,9 @@ impl Run<'_> {
             },
             "reviewed": reviewed,
             "facts": {"path":facts_path,"coverage":fact_coverage},
+            "evidence_counts": analysis_report.evidence_counts,
+            "analysis": analysis_report.summary_for_receipt(&analysis_path),
+            "provenance": provenance,
             "organization": {
                 "state": organized["state"], "gap_total": organized["gap_total"], "goal_total": organized["goal_total"],
                 "executable_work_total": organized["executable_work_total"], "actions": organized["actions"], "gaps": organized["gaps"],
@@ -2453,15 +2542,35 @@ fn run_takeover(root: &Path, args: &TakeoverArgs, json_output: bool) -> Result<V
         record,
         args,
     };
-    // A saved preview belongs to its manifest and fact limit; a change starts again before accept.
+    // A saved preview belongs to its manifest, mode, session options, and fact limit; a change starts again before accept.
     let preview = &run.step("preview")["result"];
+    let preview_done = run.step("preview")["status"] == "done";
     let manifest_changed = args.manifest.as_ref().is_some_and(|wanted| {
-        run.step("preview")["status"] == "done"
-            && preview["manifest"] != json!(wanted.to_string_lossy())
+        preview_done && preview["manifest"] != json!(wanted.to_string_lossy())
     });
-    let fact_limit_changed = run.step("preview")["status"] == "done"
-        && preview["fact_commit_limit"] != json!(args.fact_commit_limit);
-    if (manifest_changed || fact_limit_changed)
+    let fact_limit_changed =
+        preview_done && preview["fact_commit_limit"] != json!(args.fact_commit_limit);
+    let mode_changed = preview_done
+        && preview
+            .get("mode")
+            .and_then(Value::as_str)
+            .is_some_and(|saved| saved != args.mode.as_str());
+    let sessions_changed = preview_done
+        && preview
+            .get("include_sessions")
+            .and_then(Value::as_bool)
+            .is_some_and(|saved| saved != args.include_sessions);
+    let wanted_session_dir = args
+        .session_dir
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let session_dir_changed =
+        preview_done && preview.get("session_dir") != Some(&json!(wanted_session_dir));
+    if (manifest_changed
+        || fact_limit_changed
+        || mode_changed
+        || sessions_changed
+        || session_dir_changed)
         && run.step("accept")["attempted"] != true
         && let Some(steps) = run.record["steps"].as_object_mut()
     {

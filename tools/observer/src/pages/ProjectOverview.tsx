@@ -373,9 +373,16 @@ export function ProjectOverview({ project }: { project: string }) {
     ? t('projectOverview.countUnknown')
     : claimed.count === 0
       ? t('projectOverview.none')
-      : claimed.items
-        .map((task) => shortTaskTitle(overviewWorkTitleById.get(task.id ?? '') ?? task.title, language, t('projectOverview.taskUnnamed')))
-        .join(listSep);
+      : (() => {
+        const preview = claimed.items
+          .slice(0, 2)
+          .map((task) => shortTaskTitle(overviewWorkTitleById.get(task.id ?? '') ?? task.title, language, t('projectOverview.taskUnnamed')))
+          .join(listSep);
+        if (claimed.items.length <= 2) return preview;
+        return language.startsWith('zh')
+          ? `${preview} 等 ${claimed.items.length} 件`
+          : `${preview} (+${claimed.items.length - 2} more)`;
+      })();
 
   let reviewCaption: string;
   if (review.count === null) {

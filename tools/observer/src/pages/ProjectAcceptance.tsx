@@ -933,7 +933,7 @@ export function ProjectAcceptance({ project }: { project: string }) {
           </div>
         )}
 
-        {works.length > PAGE_SIZE ? (
+        {tableRows.length > 0 && works.length > PAGE_SIZE ? (
           <div className="acceptance-pagination" data-testid="acceptance-pagination">
             <Pagination
               current={page}

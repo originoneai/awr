@@ -643,6 +643,8 @@ pub fn query_business_action(op: &str) -> Option<awr_team::Action> {
         "document.history",
         "decisions.list",
         "lessons.list",
+        "goals.list",
+        "goal.inspect",
         "updates.list",
         "update.inspect",
         "audit.history",

@@ -1036,6 +1036,7 @@ mod tests {
             web_origins: vec!["https://observer.test".into()],
             web_sessions,
             oauth: None,
+            event_outbox: crate::service::event_outbox::EventOutbox::disabled(),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }

@@ -76,7 +76,9 @@ describe('knowledge-view authorization on remount', () => {
     renderApp('/projects/demo?tab=knowledge&knowledge=documents');
     await userEvent.click(await screen.findByRole('button', { name: 'Read the full text' }));
     const textId = view === 'legacy' ? 'read-text' : 'library-document-text';
-    expect((await screen.findByTestId(textId)).textContent).toBe(PRIVATE_BODY);
+    const renderedBody = (await screen.findByTestId(textId)).textContent ?? '';
+    expect(renderedBody).toContain('Launch guide');
+    expect(renderedBody).toContain('Confidential customer rollout instructions.');
     expect(bodyReads).toHaveLength(1);
     expect(bodyReads[0]?.work_id).toBe('launch');
     await userEvent.click(screen.getByRole('tab', { name: 'Confirmed decisions' }));

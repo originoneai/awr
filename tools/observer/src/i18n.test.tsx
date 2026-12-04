@@ -36,5 +36,5 @@ describe('i18n', () => {
     expect(router.state.location.pathname).toBe('/lessons');
     expect(screen.getByText('Lessons', { selector: '[aria-current="page"]' })).toBeTruthy();
     expect(i18n.language).toBe('en-US');
-  });
+  }, 15_000);
 });

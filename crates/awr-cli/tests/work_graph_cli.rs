@@ -484,6 +484,11 @@ fn nodes_say_whether_a_claim_would_be_admitted_as_ready_does() {
         "finished work is nothing to claim"
     );
     assert_eq!(node("DONE")["held_by"], serde_json::json!([]));
+    // Goal membership is the recorded supports edges. It is empty when none exist and stays out of the fingerprint.
+    assert_eq!(node("OK")["goals"], serde_json::json!(["G"]));
+    assert_eq!(node("WAIT")["goals"], serde_json::json!(["G"]));
+    assert_eq!(node("BARE")["goals"], serde_json::json!([]));
+    assert_eq!(node("DONE")["goals"], serde_json::json!([]));
     // `ready` names the same work.
     let ready = f.ok(&["ready"]);
     assert_eq!(

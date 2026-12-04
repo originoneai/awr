@@ -251,6 +251,31 @@ pub fn status_with_scope(
         ));
     }
     let root = root.canonicalize()?;
+    if let Some(binding) = crate::team::binding::load_project_binding(&root)? {
+        let companion = awr_store::LocalCompanionStore::summary_if_exists(&root)?;
+        let next_action = "Project uses Team authority; run `awr team status` or `awr team work next` for live Team state, and `awr personal list` for private local items.";
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "authority_mode": "team_connected",
+                    "team_binding": binding.summary_json(),
+                    "local_companion": companion,
+                    "next_action": next_action,
+                }))?
+            );
+        } else {
+            println!(
+                "Project uses Team authority ({}, {}).\nLocal companion: {} active binding(s), {} open personal item(s).\nNext: {next_action}",
+                binding.project_key,
+                binding.mcp_url,
+                companion.active_bindings,
+                companion.open_notes
+            );
+        }
+        return Ok(());
+    }
     let query = match QueryProject::open_read(&root, cached) {
         Ok(query) => query,
         Err(error) => {
@@ -620,6 +645,29 @@ pub fn ready(
 ) -> Result<()> {
     if limit == 0 || limit > 100 {
         return Err(Error::InvalidInput("ready limit must be 1..100".into()));
+    }
+    let root_canon = root.canonicalize()?;
+    if let Some(binding) = crate::team::binding::load_project_binding(&root_canon)? {
+        let companion = awr_store::LocalCompanionStore::summary_if_exists(&root_canon)?;
+        let next_action = "Project uses Team authority; run `awr team work next` to list ready Team work, or `awr personal list` for local companion tasks.";
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "authority_mode": "team_connected",
+                    "team_binding": binding.summary_json(),
+                    "local_companion": companion,
+                    "next_action": next_action,
+                }))?
+            );
+        } else {
+            println!(
+                "Project uses Team authority ({}, {}).\nNext: {next_action}",
+                binding.project_key, binding.mcp_url
+            );
+        }
+        return Ok(());
     }
     let query = QueryProject::open_read(root, cached)?;
     let branch_id = branch(&query.store, &query.project, reference)?;

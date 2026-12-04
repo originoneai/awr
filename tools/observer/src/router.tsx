@@ -3,11 +3,13 @@ import { AccountPage } from './pages/AccountPage';
 import { ActivityPage } from './pages/ActivityPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { InboxPage } from './pages/InboxPage';
+import { LessonsPage } from './pages/LessonsPage';
 import { MembersPage, PERSON_ROUTE_BASE } from './pages/MembersPage';
 import { PlaceholderPage, type PlaceholderPageKey } from './pages/PlaceholderPage';
 import { AgentConnectPage } from './pages/AgentConnectPage';
 import { ProjectsPage } from './pages/ProjectsPage';
 import { ProjectShell } from './pages/ProjectShell';
+import { TaskDetailPage } from './pages/TaskDetailPage';
 import { UpdatePage } from './pages/UpdatePage';
 import { WorkbenchPage } from './pages/WorkbenchPage';
 import { RootLayout } from './RootLayout';
@@ -34,7 +36,7 @@ export const routes: RouteObject[] = [
       { path: 'projects', element: <ProjectsPage /> },
       // ProjectShell routes all five project pages: overview, plan, dependencies, acceptance and knowledge.
       { path: 'projects/:project', element: <ProjectShell /> },
-      { path: 'tasks/:task', element: placeholder('task') },
+      { path: 'tasks/:task', element: <TaskDetailPage /> },
       { path: `${PERSON_ROUTE_BASE}/:id`, element: placeholder('person') },
       // Keep previously shared member links working while new rows use the designed person route.
       { path: 'members/:member', element: placeholder('person') },
@@ -43,7 +45,7 @@ export const routes: RouteObject[] = [
       { path: 'updates', element: <UpdatePage /> },
       { path: 'updates/:update', element: <UpdatePage /> },
       { path: 'inbox', element: <InboxPage /> },
-      { path: 'lessons', element: placeholder('lessons') },
+      { path: 'lessons', element: <LessonsPage /> },
       { path: 'members', element: <MembersPage /> },
       { path: 'activity', element: <ActivityPage /> },
       { path: 'settings', element: <SettingsPage /> },

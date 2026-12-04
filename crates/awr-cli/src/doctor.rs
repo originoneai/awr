@@ -62,6 +62,12 @@ struct FinishedWorkArgs {
 }
 
 pub fn run(root: &Path, args: &DoctorArgs, json: bool) -> Result<()> {
+    if args.command.is_none() && args.database.is_none() && !args.database_only {
+        let root_canon = root.canonicalize()?;
+        if let Some(binding) = crate::team::binding::load_project_binding(&root_canon)? {
+            return run_team_doctor(&root_canon, &binding, json);
+        }
+    }
     let path = args
         .database
         .clone()
@@ -204,6 +210,62 @@ pub fn run(root: &Path, args: &DoctorArgs, json: bool) -> Result<()> {
 
 /// The explicit clean-up of the backlog: what completed or cancelled work left behind, shown first and
 /// applied only on the plan that was read.
+fn run_team_doctor(
+    root: &Path,
+    binding: &crate::team::binding::TeamBinding,
+    json_output: bool,
+) -> Result<()> {
+    let mut findings = Vec::new();
+    let credential_ok = match binding.read_bearer_token(root) {
+        Ok(_) => true,
+        Err(err) => {
+            findings.push(serde_json::json!({
+                "code": "team_credential_unreadable",
+                "severity": "error",
+                "message": err.to_string(),
+            }));
+            false
+        }
+    };
+    let companion = match awr_store::LocalCompanionStore::summary_if_exists(root) {
+        Ok(summary) => Some(summary),
+        Err(err) => {
+            findings.push(serde_json::json!({
+                "code": "local_companion_unreadable",
+                "severity": "error",
+                "message": err.to_string(),
+            }));
+            None
+        }
+    };
+    let ok = findings.is_empty();
+    let payload = serde_json::json!({
+        "ok": ok,
+        "authority_mode": "team_connected",
+        "team_binding": binding.summary_json(),
+        "credential_readable": credential_ok,
+        "local_companion": companion,
+        "findings": findings,
+    });
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "AWR doctor (team_connected): {} (project={}, credential={})",
+            if ok { "ok" } else { "issues found" },
+            binding.project_key,
+            if credential_ok { "readable" } else { "error" }
+        );
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Storage(
+            "Team doctor reported binding or local companion issues".into(),
+        ))
+    }
+}
+
 fn finished_work(root: &Path, path: &Path, args: &FinishedWorkArgs, json: bool) -> Result<()> {
     if !Store::inspect(path)?.ok {
         return Err(Error::Storage(

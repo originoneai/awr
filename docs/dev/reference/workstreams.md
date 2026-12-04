@@ -205,6 +205,12 @@ the diagnostics of readiness), and is empty when `executable` is true or the wor
 A client that offers to start work reads `executable`; one that draws dependencies reads `ready`.
 Both fields describe the recorded state and, like `last_event_at`, stay out of the graph fingerprint.
 
+Each node also carries `goals`: the goal keys that work supports, from active
+`supports` edges, sorted and unique, or an empty list when none are recorded.
+The list is observation metadata and stays out of the graph fingerprint. A
+client that still receives nodes without `goals` must keep treating membership
+as unavailable rather than filling an empty list.
+
 ## Verification boundary
 
 ### Team source projection in the development branch
