@@ -99,7 +99,7 @@
     };
   }
 
-  const utc = (ms) => Number.isFinite(ms) ? `${viewsLib.utc(ms)} UTC` : '—';
+  const utc = (ms) => Number.isFinite(ms) ? viewsLib.formatTime(ms) : '—';
 
   /** The popup body as HTML (all text escaped). `t` is the language function. */
   function renderDetail(d, t, gapReason, { productOnly = false } = {}) {

@@ -247,7 +247,7 @@ td.k{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-spac
       + ['key', 'title', 'status', 'lane', 'milestone', 'owner', 'idle'].filter((column) => !productOnly || column !== 'key').map((c) => `<th scope="col">${esc(t(`map.table.${c}`))}</th>`).join('')
       + `</tr></thead><tbody>${rows.join('')}</tbody></table></div></details>`;
 
-    const time = viewsLib.utc(meta.generated_at);
+    const time = viewsLib.formatTime(meta.generated_at);
     const gaps = meta.unavailable.map((u) => `<li><code>${esc(u.field)}</code><span>${esc(gapReason(t, u))}</span></li>`).join('');
     const observation = snapshot.basis.observation;
     const freshness = observation ? `<p class="pm-fingerprint">${esc(t(observation.source_currentness_verified ? 'map.status.synced' : 'map.status.recorded'))} ${esc(t('map.status.runtime_checks'))}</p>` : '';

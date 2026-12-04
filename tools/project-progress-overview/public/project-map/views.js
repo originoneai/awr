@@ -30,11 +30,26 @@
     return c;
   };
   const pad2 = (n) => String(n).padStart(2, '0');
-  /** `YYYY-MM-DD HH:MM` in UTC. */
-  function utc(ms) {
+  /**
+   * Compact viewer-local timestamp for SVG/HTML labels: `YYYY-MM-DD HH:MM` plus a short
+   * zone name (e.g. `GMT+8`, `UTC`). Stored values remain epoch milliseconds.
+   */
+  function formatTime(ms) {
     const d = new Date(ms);
-    return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
+    const stamp = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    let zone = '';
+    try {
+      const part = new Intl.DateTimeFormat(undefined, { timeZoneName: 'short' })
+        .formatToParts(d)
+        .find((p) => p.type === 'timeZoneName');
+      zone = part && part.value ? part.value : '';
+    } catch (_) {
+      zone = '';
+    }
+    return zone ? `${stamp} ${zone}` : stamp;
   }
+  /** @deprecated Prefer `formatTime`; kept as an alias for existing call sites. */
+  const utc = formatTime;
 
   function createViews(t, { productOnly = false } = {}) {
     const kit = createKit(t, { productOnly });
@@ -552,7 +567,7 @@
       const reduced = built.reduce((s, { G }) => s + G.E.length - G.R.length, 0);
       const sv = new Svg(W, 0);
       kit.header(sv, W / 2, 74, 'AWR · DEPENDENCY GRAPH', title,
-        `${built.map(({ p, G }) => t('map.mainline.lane_count', { name: modelLib.laneName(laneMeta.get(p.lane), t), count: G.ids.length })).join(' · ')} · ${t(productOnly ? 'map.mainline.product_dependencies' : 'map.mainline.reduction', { declared, kept: declared - reduced })} · ${utc(now)} UTC`,
+        `${built.map(({ p, G }) => t('map.mainline.lane_count', { name: modelLib.laneName(laneMeta.get(p.lane), t), count: G.ids.length })).join(' · ')} · ${t(productOnly ? 'map.mainline.product_dependencies' : 'map.mainline.reduction', { declared, kept: declared - reduced })} · ${formatTime(now)}`,
         t('map.mainline.note'));
       let y = 196;
       for (const { p, G, P, end, folded, doneToggle } of built) {
@@ -709,10 +724,10 @@
       return frame(sv, W, Math.floor(lg + 40));
     }
 
-    return { renderOverview, renderMainline, renderExplore, placeholder, compress, utc, prepare, critical, autoEnd };
+    return { renderOverview, renderMainline, renderExplore, placeholder, compress, formatTime, utc, prepare, critical, autoEnd };
   }
 
-  const api = { createViews, utc, GROUP_ORDER };
+  const api = { createViews, formatTime, utc, GROUP_ORDER };
   if (commonJS) module.exports = api;
   else {
     root.AWR_PROJECT_MAP = root.AWR_PROJECT_MAP || {};

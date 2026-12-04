@@ -452,3 +452,17 @@ test('the renderer sources read nothing from the project: no files, no database,
     }
   }
 });
+
+test('formatTime uses the viewer timezone and includes a short zone label', () => {
+  const ms = Date.UTC(2026, 0, 15, 0, 0);
+  const stamp = viewsLib.formatTime(ms);
+  assert.match(stamp, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} \S/);
+  assert.equal(viewsLib.utc(ms), stamp);
+  // Under TZ=UTC (CI / local regression default) the label stays compact and explicit.
+  if (process.env.TZ === 'UTC' || !process.env.TZ) {
+    // Host may already be UTC even when TZ is unset; only assert the UTC form when
+    // the formatted local clock matches the UTC instant.
+    const d = new Date(ms);
+    if (d.getTimezoneOffset() === 0) assert.equal(stamp, '2026-01-15 00:00 UTC');
+  }
+});
