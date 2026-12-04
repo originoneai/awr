@@ -152,21 +152,27 @@ fn ledger_only_delta(root: &Path, bound: &str, sha: &str) -> Result<Option<Vec<S
     Ok(Some(paths.into_iter().collect()))
 }
 
-pub fn run(root: &Path, args: &VerifyArgs, json_output: bool) -> Result<()> {
+pub fn run_with_git_root(
+    root: &Path,
+    git_root: &Path,
+    args: &VerifyArgs,
+    json_output: bool,
+) -> Result<()> {
     let root = root.canonicalize()?;
+    let git_dir = git_root.canonicalize().unwrap_or_else(|_| root.clone());
     if let Some(VerifyCommand::InstallHook { accept }) = args.command {
-        return install_hook(&root, accept, json_output);
+        return install_hook(&git_dir, accept, json_output);
     }
     let policy = GatePolicy::load(&root)?;
-    let sha = commit(&root, args.commit.as_deref().unwrap_or("HEAD"))?;
+    let sha = commit(&git_dir, args.commit.as_deref().unwrap_or("HEAD"))?;
     let require_work = args.require_work || policy.verify.require_work;
     let mut report = if args.rerun {
-        if sha != commit(&root, "HEAD")? {
+        if sha != commit(&git_dir, "HEAD")? {
             return Err(Error::InvalidInput(
                 "rerun requires --commit to resolve to the checked-out HEAD".into(),
             ));
         }
-        rerun(&root, args, &sha)?
+        rerun(&root, &git_dir, args, &sha)?
     } else {
         local(&root, args, &sha, require_work)?
     };
@@ -522,17 +528,17 @@ fn observation(argv: &[String], cwd: &Path, timeout: Duration) -> Result<Value> 
     )
 }
 
-fn rerun(root: &Path, args: &VerifyArgs, sha: &str) -> Result<Value> {
-    let manifest = Manifest::load(root)?;
-    let works = ledger_work(root, &manifest, None)?;
+fn rerun(project_root: &Path, git_root: &Path, args: &VerifyArgs, sha: &str) -> Result<Value> {
+    let manifest = Manifest::load(project_root)?;
+    let works = ledger_work(project_root, &manifest, None)?;
     let base = args
         .baseline
         .as_deref()
-        .map(|b| commit(root, b))
+        .map(|b| commit(git_root, b))
         .transpose()?;
     let old = base
         .as_deref()
-        .map(|b| ledger_work(root, &manifest, Some(b)))
+        .map(|b| ledger_work(git_root, &manifest, Some(b)))
         .transpose()?
         .unwrap_or_default();
     let keys: BTreeSet<_> = if args.work.is_empty() {
@@ -556,10 +562,10 @@ fn rerun(root: &Path, args: &VerifyArgs, sha: &str) -> Result<Value> {
         None
     } else {
         base.as_deref()
-            .map(|b| BaselineWorktree::new(root, b))
+            .map(|b| BaselineWorktree::new(git_root, b))
             .transpose()?
     };
-    let prefix = git_text(root, &["rev-parse", "--show-prefix"])?;
+    let prefix = git_text(git_root, &["rev-parse", "--show-prefix"])?;
     let mut results = Vec::new();
     for key in keys {
         let work = &works[&key];
@@ -604,7 +610,7 @@ fn rerun(root: &Path, args: &VerifyArgs, sha: &str) -> Result<Value> {
                         ));
                     }
                     for file in &check.files {
-                        copy_oracle(root, &cwd, file)?;
+                        copy_oracle(git_root, &cwd, file)?;
                     }
                     let run = observation(&check.run, &cwd, timeout)?;
                     if run["outcome"] != json!(CheckOutcome::Failed) {
@@ -616,7 +622,7 @@ fn rerun(root: &Path, args: &VerifyArgs, sha: &str) -> Result<Value> {
                 };
                 // Read each declared oracle even when no baseline is requested.
                 for file in &check.files {
-                    if awr_source::read_under_root(root, file)?.len() as u64
+                    if awr_source::read_under_root(git_root, file)?.len() as u64
                         > awr_core::CHECK_FILE_CAP
                     {
                         return Err(Error::InvalidInput(
@@ -624,7 +630,7 @@ fn rerun(root: &Path, args: &VerifyArgs, sha: &str) -> Result<Value> {
                         ));
                     }
                 }
-                let acceptance = observation(&check.run, root, timeout)?;
+                let acceptance = observation(&check.run, git_root, timeout)?;
                 if acceptance["outcome"] != json!(CheckOutcome::Passed) {
                     unmet.push(json!({"example":id,"reason":"acceptance_failed"}));
                 }

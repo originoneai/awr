@@ -221,15 +221,25 @@ const VALID_KINDS: &[&str] = &[
     "refactor",
 ];
 
-pub fn run(root: &Path, command: &PlanCommand, json_output: bool) -> Result<()> {
+pub fn run_with_git_root(
+    root: &Path,
+    git_root: &Path,
+    command: &PlanCommand,
+    json_output: bool,
+) -> Result<()> {
     let root = root.canonicalize()?;
+    let git_dir = git_root.canonicalize().unwrap_or_else(|_| root.clone());
     match command {
         PlanCommand::Lint { ledger, fail_on } => {
             run_lint(&root, ledger.as_deref(), fail_on.as_deref(), json_output)
         }
-        PlanCommand::Align { ledger, work } => {
-            run_align(&root, ledger.as_deref(), work.as_deref(), json_output)
-        }
+        PlanCommand::Align { ledger, work } => run_align(
+            &root,
+            &git_dir,
+            ledger.as_deref(),
+            work.as_deref(),
+            json_output,
+        ),
         PlanCommand::Charter {
             name,
             problem,
@@ -852,13 +862,14 @@ fn path_within_scope(file: &str, scope_paths: &[String]) -> bool {
 
 fn run_align(
     root: &Path,
+    git_root: &Path,
     ledger_arg: Option<&Path>,
     work_arg: Option<&str>,
     json_output: bool,
 ) -> Result<()> {
     let team_binding = crate::team::binding::load_project_binding(root)?;
     let companion = awr_store::LocalCompanionStore::summary_if_exists(root)?;
-    let dirty_files = git_dirty_paths(root);
+    let dirty_files = git_dirty_paths(git_root);
 
     let ledger_opt = resolve_ledger_path(root, ledger_arg).ok();
     let Some(ledger_path) = ledger_opt else {
