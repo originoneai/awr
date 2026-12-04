@@ -22,6 +22,15 @@ export interface TeamProject {
   key: string;
   title?: string | null;
   role?: string | null;
+  leadPersonId?: string | null;
+  groupName?: string | null;
+  takeover?: {
+    resultId: string;
+    recordedAtUnixMs?: number | null;
+    verifiedTasks?: number | null;
+    workstreams?: number | null;
+    questions?: number | null;
+  } | null;
 }
 
 export interface TeamProjectsResponse {
@@ -749,6 +758,101 @@ export interface ProjectDocumentsData {
   as_of: { at_unix_ms: number; source_snapshot_id: string; project_revision: string };
 }
 
+export interface StructuredWaitItem {
+  waiting_on: {
+    kind: 'person' | 'group' | 'external_party';
+    name: string;
+  };
+  what: string;
+  since_unix_ms: number;
+  release_condition: string;
+}
+
+export interface StructuredWaits {
+  status: 'provided' | 'not_provided' | 'unknown';
+  items: StructuredWaitItem[] | null;
+  provenance?: 'caller_declared';
+  grants_authority?: false;
+  checkpoint_id?: string | null;
+  reported_at_unix_ms?: number | null;
+  contract_matches_current?: boolean | null;
+}
+
+export interface AcceptanceEvidenceCheck {
+  check: string;
+  outcome: 'passed' | 'failed' | 'running' | 'unknown' | 'not_recorded' | string;
+  run_id: string | null;
+}
+
+export interface AcceptanceEvidenceItem {
+  criterion: string;
+  status: 'supported' | 'failed' | 'waiting' | 'no_bound_check' | 'not_started' | string;
+  reason: string;
+  bound_checks: string[];
+  checks: AcceptanceEvidenceCheck[];
+  examples_count: number;
+  positive_examples: number;
+  negative_examples: number;
+}
+
+export interface AcceptanceEvidence {
+  status: 'provided' | 'not_provided';
+  basis: string;
+  candidate_digest: string | null;
+  candidate_current: boolean;
+  review_state: string | null;
+  review_current_candidate: boolean;
+  facts_truncated?: boolean;
+  items: AcceptanceEvidenceItem[] | null;
+}
+
+export interface LessonContent {
+  title: string;
+  original_words: string;
+  when_to_use: string;
+  not_applicable: string;
+  observed_result: string;
+}
+
+export interface LessonItem {
+  lesson_id: string;
+  work_id?: string | null;
+  project_id?: string | null;
+  stage: 'candidate' | 'project' | 'team_rule' | 'group' | string;
+  status?: 'active' | 'revoked' | string;
+  state?: 'active' | 'revoked' | string;
+  lesson_version?: string;
+  content?: LessonContent | null;
+  title?: string;
+  quote?: string;
+  applicable_when?: string;
+  not_applicable_when?: string;
+  result?: string;
+  source_title?: string | null;
+  source_task_id?: string | null;
+  author?: { person_id?: string; display_name?: string | null } | null;
+  author_person_id?: string;
+  disposition?: string | null;
+  recheck_required?: boolean;
+  recheck_reason?: string | null;
+  not_applicable_count?: number;
+  usage_count?: number;
+  passed_count?: number;
+  created_at_unix_ms?: number;
+  updated_at_unix_ms?: number;
+  use_for_personnel_evaluation?: false;
+}
+
+export interface LessonsListData {
+  work_id?: string | null;
+  items: LessonItem[];
+  total?: number;
+  next_cursor: string | null;
+  truncated: boolean;
+  use_for_personnel_evaluation?: false;
+  execution_authorized?: false;
+}
+
 export interface WorkSnapshotData {
   context_complete?: boolean;
   work_id?: string;
@@ -759,6 +863,7 @@ export interface WorkSnapshotData {
     last_activity_at_unix_ms?: number | null;
     observed_at_unix_ms?: number | null;
     progress?: Record<string, unknown> | null;
+    structured_waits?: StructuredWaits | null;
     reporting?: { client_reported_at_unix_ms?: number | null } & Record<string, unknown>;
     client?: { actor_id?: string; actor_name?: string; client_id?: string; capabilities?: Record<string, unknown> };
     runtime?: { state?: string; work_version?: string; selected_completion_id?: string | null };
@@ -768,6 +873,7 @@ export interface WorkSnapshotData {
     execution?: { claim_id?: string; execution_id?: string };
     collaboration?: WorkCollaboration | null;
   };
+  acceptance_evidence?: AcceptanceEvidence | null;
   visible_contract?: WorkContract | null;
   published_contract?: WorkContract | null;
   required_specs?: Array<{

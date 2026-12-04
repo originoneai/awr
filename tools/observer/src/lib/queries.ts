@@ -23,6 +23,7 @@ import type {
   ProjectDocumentsData,
   OrdinaryDecision,
   OrdinaryDecisionsData,
+  LessonsListData,
 } from './types';
 
 // AWR-前后端能力审查完整清单.md:212 and reviewer-web.md:22 require a 5 s
@@ -69,6 +70,8 @@ export const queryKeys = {
     ['team', 'updates.list', project, cursor] as const,
   periodUpdate: (project: string | null, updateId: string | null) =>
     ['team', 'update.inspect', project, updateId] as const,
+  lessonsList: (project: string | null, workId: string | null = null, cursor: string | null = null) =>
+    ['team', 'lessons.list', project, workId, cursor] as const,
 };
 
 /**
@@ -227,7 +230,7 @@ export function activityQueryOptions(project: string | null, revoked = false, wo
 
 interface TeamReadQuery {
   protocol_version: 1;
-  op: 'work.next' | 'work.inbox' | 'work.snapshot' | 'review.inspect' | 'source.content' | 'planning.candidates' | 'sources.inspect' | 'documents.list' | 'decisions.list';
+  op: 'work.next' | 'work.inbox' | 'work.snapshot' | 'review.inspect' | 'source.content' | 'planning.candidates' | 'sources.inspect' | 'documents.list' | 'decisions.list' | 'lessons.list';
   work_id?: string;
   workstream_id?: string;
   review_round_id?: string;
@@ -268,6 +271,30 @@ export function projectDocumentsQueryOptions(project: string, search: string, cu
     retry: (count, error) => !(error instanceof ApiError && error.code === 'Unsupported') && retryRead(count, error),
     refetchInterval: SNAPSHOT_POLL_INTERVAL_MS,
   } satisfies UseQueryOptions<TeamReadResponse<ProjectDocumentsData>>;
+}
+
+export function lessonsListQueryOptions(
+  project: string | null,
+  workId: string | null,
+  revoked = false,
+  enabled = true,
+) {
+  return {
+    queryKey: queryKeys.lessonsList(project, workId),
+    meta: { failureScope: 'object' },
+    queryFn: ({ signal }: { signal: AbortSignal }) => teamRead<LessonsListData>(project ?? '', {
+      protocol_version: 1,
+      op: 'lessons.list',
+      limit: 20,
+      max_context_bytes: 262144,
+      ...(workId ? { work_id: workId } : {}),
+    }, signal),
+    enabled: Boolean(project) && enabled && !revoked,
+    ...readQueryDefaults,
+    retry: (count, error) => !(error instanceof ApiError && ['Unsupported', 'InvalidInput', 'Forbidden'].includes(error.code))
+      && retryRead(count, error),
+    refetchInterval: SNAPSHOT_POLL_INTERVAL_MS,
+  } satisfies UseQueryOptions<TeamReadResponse<LessonsListData>>;
 }
 
 function teamRead<T>(project: string, query: TeamReadQuery, signal?: AbortSignal) {

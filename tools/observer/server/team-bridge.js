@@ -33,7 +33,7 @@ const INBOX_READ_OPS = new Set(['work.prepare', 'work.observe', 'work.recovery',
  */
 // Full ops audit is deferred (W13). Route setup belongs to the Agent workflow,
 // not this observation surface. The drift guard pins this explicit boundary.
-const READ_DEFERRED_OPS = new Set(['audit.history', 'audit.export', 'audit.count', 'delivery.routes', 'lessons.list']);
+const READ_DEFERRED_OPS = new Set(['audit.history', 'audit.export', 'audit.count', 'delivery.routes']);
 const READ_PROJECT_WIDE = new Set(['capabilities', 'workstreams.list', 'work.inbox', 'updates.list', 'update.inspect']);
 const READ_WORK_LIST = new Set(['work.list', 'work.graph', 'work.search', 'planning.outcome', 'planning.candidates']);
 const READ_AUDIT = new Set(['audit.requests', 'audit.development']);
@@ -45,10 +45,10 @@ const READ_WORK_SELECTION = new Set(['work.prepare', 'work.admission', 'work.sna
   'handoff.inspect', 'evidence.inspect', 'review.inspect', 'review.rounds', 'completion.inspect',
   'delivery.inspect', 'artifact.content', 'artifact.segment', 'delivery.exports']);
 const READ_PAGED = new Set(['workstreams.list', 'work.list', 'work.graph', 'work.search', 'events.list',
-  'work.next', 'work.inbox', 'task.assignees', 'delivery.exports', 'planning.candidates', 'sources.inspect', 'documents.list', 'decisions.list', 'updates.list', 'review.rounds', 'review.queue', 'team.reviewers', 'handoff.list', 'dependencies.list', 'goals.list', 'goal.inspect']);
+  'work.next', 'work.inbox', 'task.assignees', 'delivery.exports', 'planning.candidates', 'sources.inspect', 'documents.list', 'decisions.list', 'updates.list', 'review.rounds', 'review.queue', 'team.reviewers', 'handoff.list', 'dependencies.list', 'goals.list', 'goal.inspect', 'lessons.list']);
 const READ_CONTEXT_BUDGET = new Set(['work.prepare', 'work.snapshot', 'work.observe', 'work.inbox',
   'source.content', 'artifact.content', 'artifact.segment', 'review.inspect',
-  'delivery.neutral.inspect', 'delivery.submission.describe', 'planning.candidates', 'sources.inspect', 'documents.list', 'document.history', 'decisions.list', 'updates.list', 'review.rounds', 'review.queue', 'team.reviewers', 'handoff.list', 'dependencies.list', 'usage.summary', 'goals.list', 'goal.inspect']);
+  'delivery.neutral.inspect', 'delivery.submission.describe', 'planning.candidates', 'sources.inspect', 'documents.list', 'document.history', 'decisions.list', 'updates.list', 'review.rounds', 'review.queue', 'team.reviewers', 'handoff.list', 'dependencies.list', 'usage.summary', 'goals.list', 'goal.inspect', 'lessons.list']);
 const READ_REQUIRED_SELECTOR = {
   'command.inspect': 'request_id',
   'planning.outcome': 'request_id',
@@ -132,6 +132,7 @@ const READ_ECHOES = {
   'delivery.integration.inspect': [{ path: ['integration_id'], selector: 'request_id' }],
   'update.inspect': [{ path: ['update', 'update_id'], selector: 'update_id' }],
   'goal.inspect': [{ path: ['goal', 'goal_id'], selector: 'goal_id' }],
+  'lessons.list': [{ path: ['work_id'], selector: 'work_id' }],
   'lesson.inspect': [{ path: ['lesson', 'lesson_id'], selector: 'lesson_id' }],
 };
 
@@ -164,12 +165,15 @@ function validateReadQuery(query, additionalOps = null) {
   const allowIds = (...keys) => keys.forEach((key) => allowed.add(key));
   if (demoFuture) {
     // Future read shapes stay selector-minimal until their service contracts land.
+    if (op === 'lessons.list') allowIds('work_id', 'workstream_id');
   } else if (READ_PROJECT_WIDE.has(op)) {
     // Navigation reads are selector-free.
   } else if (READ_WORK_LIST.has(op)) {
     allowIds('workstream_id');
   } else if (op === 'goals.list' || op === 'goal.inspect') {
     allowIds('workstream_id');
+  } else if (op === 'lessons.list') {
+    allowIds('work_id', 'workstream_id');
   } else if (op === 'sources.inspect' || op === 'documents.list' || op === 'dependencies.list' || op === 'team.reviewers') {
     allowIds('work_id', 'workstream_id');
   } else if (op === 'usage.summary') {
@@ -218,6 +222,9 @@ function validateReadQuery(query, additionalOps = null) {
     return invalidRead(`${op} requires a work or session selector`);
   }
   if (READ_EXACT_WORK.has(op) && !query.work_id) return invalidRead(`${op} requires a work selector`);
+  if (!demoFuture && op === 'lessons.list' && !query.work_id) {
+    return invalidRead('lessons.list requires a work selector');
+  }
   if ('handoff_state' in query && !['pending', 'history', 'all'].includes(query.handoff_state)) {
     return invalidRead('Handoff view is invalid');
   }
@@ -334,6 +341,43 @@ function validGoals(reply, op) {
       && v.goal_id === d.goal.goal_id && d.goal.tasks.some((t) => ['work_id', 'key', 'title', 'status'].every((key) => t[key] === v.task[key])));
 }
 
+function validLessons(reply) {
+  const d = reply.data;
+  if (!isPlainObject(d) || !isBoundedId(d.work_id) || !Array.isArray(d.items)
+    || typeof d.truncated !== 'boolean'
+    || d.use_for_personnel_evaluation !== false
+    || d.execution_authorized !== false
+    || !(d.next_cursor === null || (typeof d.next_cursor === 'string' && d.next_cursor.length > 0 && d.next_cursor.length <= 4096))
+    || d.truncated !== (d.next_cursor !== null)) {
+    return false;
+  }
+  return d.items.every((item) => {
+    if (!isPlainObject(item)
+      || !isBoundedId(item.lesson_id)
+      || item.work_id !== d.work_id
+      || !isBoundedId(item.author_person_id)
+      || !isBoundedId(item.source_session_id)
+      || !['candidate', 'project', 'team_rule'].includes(item.stage)
+      || !['active', 'revoked'].includes(item.status)
+      || typeof item.lesson_version !== 'string' || !/^[1-9]\d*$/.test(item.lesson_version)
+      || !Number.isSafeInteger(item.created_at_unix_ms) || item.created_at_unix_ms < 0
+      || !Number.isSafeInteger(item.updated_at_unix_ms) || item.updated_at_unix_ms < 0
+      || !Number.isSafeInteger(item.not_applicable_count) || item.not_applicable_count < 0
+      || item.use_for_personnel_evaluation !== false
+      || item.original_words_provenance !== 'recorded_by_authors_agent') {
+      return false;
+    }
+    if (item.status === 'revoked') return item.content === null;
+    const c = item.content;
+    return isPlainObject(c)
+      && typeof c.title === 'string' && c.title.length > 0
+      && typeof c.original_words === 'string'
+      && typeof c.when_to_use === 'string'
+      && typeof c.not_applicable === 'string'
+      && typeof c.observed_result === 'string';
+  });
+}
+
 function validReadResponse(reply, op, demoFuture = false) {
   // workstreams.list is a flat catalog page without a protocol/data envelope.
   if (op === 'workstreams.list') return validWorkstreamList(reply);
@@ -362,6 +406,7 @@ function validReadResponse(reply, op, demoFuture = false) {
   if (op === 'documents.list') return validDocuments(reply);
   if (op === 'document.history') return validDocumentHistory(reply);
   if (!demoFuture && (op === 'goals.list' || op === 'goal.inspect')) return validGoals(reply, op);
+  if (!demoFuture && op === 'lessons.list') return validLessons(reply);
   if (op === 'decisions.list') return validDecisions(reply);
   if (op === 'updates.list') return validUpdatesList(reply);
   if (op === 'update.inspect') return validUpdateInspect(reply);
@@ -1230,6 +1275,17 @@ function readAttributionError(query, result, { strictWorkstream, project, demoFu
       || typeof result.authority_version !== 'string' || !/^[1-9]\d*$/.test(result.authority_version))
     || query.work_id && data.items.some((item) => item.work_id !== query.work_id))) {
     return { code: 'BadGateway', message: 'Dependency observations are not attributable to the requested scope' };
+  }
+  if (!demoFuture && query.op === 'lessons.list' && (
+    result.selection_basis !== 'work'
+    || !isBoundedId(result.workstream_id)
+    || typeof result.authority_version !== 'string' || !/^[1-9]\d*$/.test(result.authority_version)
+    || data.work_id !== query.work_id
+    || data.use_for_personnel_evaluation !== false
+    || data.items.length > (query.limit ?? 20)
+    || data.next_cursor !== null && (data.items.length !== (query.limit ?? 20) || data.next_cursor === query.cursor)
+    || data.items.some((item) => item.work_id !== query.work_id))) {
+    return { code: 'BadGateway', message: 'Lessons are not attributable to the requested work' };
   }
   if (query.op === 'updates.list' && (
     (project != null && data.project_id !== project)

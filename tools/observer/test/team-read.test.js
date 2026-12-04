@@ -589,7 +589,7 @@ test('read adapter registry stays in sync with the service query list (drift gua
   const serviceOps = [...match[1].matchAll(/"([a-z_.]+)"/g)].map((m) => m[1]);
   assert.ok(serviceOps.length > 30, `expected the full service query list, got ${serviceOps.length}`);
   assert.deepEqual([...READ_DEFERRED_OPS].sort(),
-    ['audit.count', 'audit.export', 'audit.history', 'delivery.routes', 'lessons.list']);
+    ['audit.count', 'audit.export', 'audit.history', 'delivery.routes']);
   for (const op of serviceOps) {
     assert.ok(READ_OPS.has(op) || READ_DEFERRED_OPS.has(op),
       `service query ${op} is neither exposed by the read adapter nor explicitly deferred`);
@@ -632,6 +632,80 @@ test('read adapter rejects path escapes and separators in source_path', async ()
       assert.equal(read.json.error.code, 'InvalidInput', JSON.stringify(source_path));
     }
     assert.equal(calls, 0);
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
+});
+
+test('read adapter exposes live lessons.list with strict work attribution and non-evaluation guard', async () => {
+  let payload = null;
+  const upstream = await startMockUpstream((_request, response) => {
+    response.end(JSON.stringify(payload));
+  });
+  const bridge = await startLiveBridge(upstream.base);
+  const validReply = () => ({
+    ...ENVELOPE,
+    selection_basis: 'work',
+    workstream_id: 'WS-1',
+    authority_version: '3',
+    data: {
+      work_id: 'WORK',
+      items: [{
+        lesson_id: 'lesson-1',
+        work_id: 'WORK',
+        author_person_id: 'person-1',
+        source_session_id: 'session-1',
+        stage: 'project',
+        status: 'active',
+        lesson_version: '2',
+        content: {
+          title: 'Bounded retries',
+          original_words: 'Check the first receipt before retrying.',
+          when_to_use: 'After an ambiguous write timeout.',
+          not_applicable: 'Idempotent read requests.',
+          observed_result: 'Avoided duplicate submissions.',
+          scope: { path_prefixes: ['src/service'], task_tags: ['writes'] },
+          dependencies: { documents: [], decision_ids: [] },
+        },
+        created_at_unix_ms: 1700000000000,
+        updated_at_unix_ms: 1700000001000,
+        not_applicable_count: 0,
+        use_for_personnel_evaluation: false,
+        original_words_provenance: 'recorded_by_authors_agent',
+      }],
+      next_cursor: null,
+      truncated: false,
+      use_for_personnel_evaluation: false,
+      execution_authorized: false,
+    },
+  });
+  try {
+    const missingWork = await req(bridge.base, 'POST', '/api/team/read',
+      { body: { project: 'demo', query: { protocol_version: 1, op: 'lessons.list' } } });
+    assert.equal(missingWork.json.ok, false);
+    assert.equal(missingWork.json.error.code, 'InvalidInput');
+
+    payload = validReply();
+    const ok = await req(bridge.base, 'POST', '/api/team/read',
+      { body: { project: 'demo', query: { protocol_version: 1, op: 'lessons.list', work_id: 'WORK' } } });
+    assert.equal(ok.json.ok, true);
+    assert.equal(ok.json.result.data.items.length, 1);
+    assert.equal(ok.json.result.data.items[0].content.title, 'Bounded retries');
+
+    payload = validReply();
+    payload.data.use_for_personnel_evaluation = true;
+    const evalFlag = await req(bridge.base, 'POST', '/api/team/read',
+      { body: { project: 'demo', query: { protocol_version: 1, op: 'lessons.list', work_id: 'WORK' } } });
+    assert.equal(evalFlag.json.ok, false);
+    assert.equal(evalFlag.json.error.code, 'BadGateway');
+
+    payload = validReply();
+    payload.data.work_id = 'OTHER';
+    const wrongWork = await req(bridge.base, 'POST', '/api/team/read',
+      { body: { project: 'demo', query: { protocol_version: 1, op: 'lessons.list', work_id: 'WORK' } } });
+    assert.equal(wrongWork.json.ok, false);
+    assert.equal(wrongWork.json.error.code, 'BadGateway');
   } finally {
     await bridge.close();
     await upstream.close();

@@ -9,12 +9,13 @@ import { PlaceholderPage, type PlaceholderPageKey } from './pages/PlaceholderPag
 import { AgentConnectPage } from './pages/AgentConnectPage';
 import { ProjectsPage } from './pages/ProjectsPage';
 import { ProjectShell } from './pages/ProjectShell';
+import { TakeoverPage } from './pages/TakeoverPage';
 import { TaskDetailPage } from './pages/TaskDetailPage';
 import { UpdatePage } from './pages/UpdatePage';
 import { WorkbenchPage } from './pages/WorkbenchPage';
 import { RootLayout } from './RootLayout';
 
-type NewPlaceholderKey = 'lessons' | 'task' | 'person' | 'goal' | 'document' | 'takeover';
+type NewPlaceholderKey = 'lessons' | 'task' | 'person' | 'goal' | 'document';
 
 /** The shared placeholder resolves nav labels at runtime; this adapter adds only keys declared above. */
 function placeholder(pageKey: NewPlaceholderKey) {
@@ -49,8 +50,8 @@ export const routes: RouteObject[] = [
       { path: 'members', element: <MembersPage /> },
       { path: 'activity', element: <ActivityPage /> },
       { path: 'settings', element: <SettingsPage /> },
-      { path: 'takeover', element: placeholder('takeover') },
-      { path: 'takeover/:result', element: placeholder('takeover') },
+      { path: 'takeover', element: <TakeoverPage /> },
+      { path: 'takeover/:result', element: <TakeoverPage /> },
       // Account and Agent connection flows remain available outside the read-only business pages.
       { path: 'account', element: <AccountPage /> },
       { path: 'agent-connect', element: <AgentConnectPage /> },

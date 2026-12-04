@@ -50,7 +50,7 @@ export const fullRoutes = [
   { name: 'document-pending', path: '/documents/DOC-001', pending: true },
   { name: 'update', path: '/updates/U-001?scope=P-001' },
   { name: 'person-pending', path: '/members/M-002', pending: true },
-  { name: 'takeover-pending', path: '/takeover', pending: true },
+  { name: 'takeover', path: '/takeover' },
 ];
 
 export const variantRoutes = {

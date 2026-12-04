@@ -10,7 +10,8 @@ afterEach(async () => {
 
 describe('pages whose feature is not open yet', () => {
   it.each([
-    ['/takeover', '接管结果', '/takeover'],
+    ['/goals/demo', '目标', '/goals/demo'],
+    ['/documents/demo', '资料', '/documents/demo'],
   ])('%s says once that it is not open, and does not read as an empty read', async (path, title, destination) => {
     stubFetch({ '/api/team/projects': DEMO_PROJECTS });
     const { router } = renderApp(path);
@@ -25,7 +26,7 @@ describe('pages whose feature is not open yet', () => {
   it('says the same in English', async () => {
     await act(async () => { await i18n.changeLanguage('en-US'); });
     stubFetch({ '/api/team/projects': DEMO_PROJECTS });
-    renderApp('/takeover');
+    renderApp('/goals/demo');
     const notOpen = await screen.findByTestId('state-not-open');
     expect(defaultVisibleText(notOpen.parentElement as HTMLElement)).toContain('This feature is not available yet');
   });
