@@ -687,21 +687,30 @@ fn draft(
             .map(String::from),
     );
     let unmapped = refuse_mapped(findings, &mapped)?;
-    // Goals can live in a primary YAML ledger; do not introduce a second authority just for layout.
+    // Goals can live in a primary YAML ledger (single-file or sharded directory);
+    // do not introduce a second authority just for layout.
     let mut embedded_goals = false;
-    for spec in mapping
-        .sources
-        .iter()
-        .filter(|s| s.domain == "ledger" && s.role == "primary" && s.adapter == "yaml-ledger-v1")
-    {
-        let snapshot = awr_source::Locator::from_spec(root, &mapping, spec)?
-            .read(root, awr_source::YAML_READ_CAP)?;
-        let document: serde_yaml_ng::Value = serde_yaml_ng::from_str(snapshot.text()?)
-            .map_err(|_| Error::InvalidInput("invalid YAML ledger document".into()))?;
-        embedded_goals |= document.get("goals").is_some_and(|g| {
-            g.as_sequence().is_some_and(|v| !v.is_empty())
-                || g.as_mapping().is_some_and(|v| !v.is_empty())
-        });
+    for spec in mapping.sources.iter().filter(|s| {
+        s.domain == "ledger"
+            && s.role == "primary"
+            && matches!(s.adapter.as_str(), "yaml-ledger-v1" | "yaml-directory-v1")
+    }) {
+        if spec.adapter == "yaml-ledger-v1" {
+            let snapshot = awr_source::Locator::from_spec(root, &mapping, spec)?
+                .read(root, awr_source::YAML_READ_CAP)?;
+            embedded_goals |= yaml_has_goals(snapshot.text()?)?;
+        } else if let Some(rel) = &spec.path {
+            let mut shard_files = Vec::new();
+            collect_yaml_shard_files(&root.join(rel), 4, &mut shard_files)?;
+            shard_files.sort();
+            for shard in shard_files {
+                let bytes = awr_source::read_capped(&shard, awr_source::YAML_READ_CAP)?;
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    Error::InvalidInput("invalid UTF-8 in YAML ledger shard".into())
+                })?;
+                embedded_goals |= yaml_has_goals(text)?;
+            }
+        }
     }
     let goal_missing = !embedded_goals
         && !mapping.sources.iter().any(|s| s.domain == "goal")
@@ -1045,6 +1054,48 @@ pub fn run(root: &Path, args: &InitArgs, json_output: bool) -> Result<()> {
         },
         other => other,
     })
+}
+
+fn yaml_has_goals(text: &str) -> Result<bool> {
+    if text.trim().is_empty() {
+        return Ok(false);
+    }
+    let document: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)
+        .map_err(|_| Error::InvalidInput("invalid YAML ledger document".into()))?;
+    Ok(document.get("goals").is_some_and(|g| {
+        g.as_sequence().is_some_and(|v| !v.is_empty())
+            || g.as_mapping().is_some_and(|v| !v.is_empty())
+    }))
+}
+
+fn collect_yaml_shard_files(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_file() {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"))
+            {
+                out.push(path);
+            }
+        } else if ft.is_dir() && max_depth > 0 {
+            collect_yaml_shard_files(&path, max_depth - 1, out)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

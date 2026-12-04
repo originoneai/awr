@@ -49,7 +49,10 @@ pub enum PlanCommand {
         /// Write GOALS.md and work-ledger.yaml (omit to preview only).
         #[arg(long)]
         accept: bool,
-        /// Allow overwriting existing GOALS.md or work-ledger.yaml when --accept is passed.
+        /// Immediately initialize AWR runtime (.awr/project.toml + .awr/state.db) after writing charter files (implies --accept).
+        #[arg(long)]
+        init: bool,
+        /// Allow overwriting existing GOALS.md or work-ledger.yaml when --accept or --init is passed.
         #[arg(long)]
         force: bool,
     },
@@ -248,6 +251,7 @@ pub fn run_with_git_root(
             non_goals,
             milestone,
             accept,
+            init,
             force,
         } => run_charter(
             &root,
@@ -258,6 +262,7 @@ pub fn run_with_git_root(
             non_goals,
             milestone,
             *accept,
+            *init,
             *force,
             json_output,
         ),
@@ -295,9 +300,11 @@ fn resolve_ledger_path(root: &Path, explicit: Option<&Path>) -> Result<PathBuf> 
         "work-ledger.yaml",
         "ledger/work-ledger.yaml",
         "ledger/shards",
+        "work-ledger",
+        "ledger",
     ] {
         let p = root.join(rel);
-        if p.is_file() || p.is_dir() {
+        if p.is_file() || (p.is_dir() && dir_contains_yaml(&p)) {
             return Ok(p);
         }
     }
@@ -375,11 +382,22 @@ fn load_single_ledger_file(path: &Path) -> Result<LedgerDoc> {
         .map_err(|e| Error::InvalidInput(format!("invalid ledger YAML {}: {e}", path.display())))
 }
 
-fn collect_goal_ids(root: &Path, doc: &LedgerDoc) -> BTreeSet<String> {
-    let mut ids = BTreeSet::new();
+fn dir_contains_yaml(dir: &Path) -> bool {
+    let mut files = Vec::new();
+    collect_yaml_files(dir, &mut files).is_ok() && !files.is_empty()
+}
+
+fn collect_goals(root: &Path, doc: &LedgerDoc) -> Vec<LedgerGoal> {
+    let mut seen = BTreeSet::new();
+    let mut goals = Vec::new();
     for g in &doc.goals {
-        if !g.id.trim().is_empty() {
-            ids.insert(g.id.trim().to_owned());
+        let id = g.id.trim();
+        if !id.is_empty() && seen.insert(id.to_owned()) {
+            goals.push(LedgerGoal {
+                id: id.to_owned(),
+                title: g.title.clone(),
+                status: g.status.clone(),
+            });
         }
     }
     for rel in ["GOALS.md", "docs/GOALS.md"] {
@@ -389,22 +407,46 @@ fn collect_goal_ids(root: &Path, doc: &LedgerDoc) -> BTreeSet<String> {
                 let trimmed = line.trim();
                 if let Some(rest) = trimmed.strip_prefix('#') {
                     let heading = rest.trim_start_matches('#').trim();
-                    if let Some((token, _)) = heading.split_once(':') {
+                    if let Some((token, raw_title)) = heading.split_once(':') {
                         let tok = token.trim().trim_matches('`');
                         if !tok.is_empty()
                             && tok.len() <= 40
                             && tok
                                 .chars()
                                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                            && seen.insert(tok.to_owned())
                         {
-                            ids.insert(tok.to_owned());
+                            let (title_part, status) = parse_md_goal_heading(raw_title);
+                            goals.push(LedgerGoal {
+                                id: tok.to_owned(),
+                                title: title_part,
+                                status,
+                            });
                         }
                     }
                 }
             }
         }
     }
-    ids
+    goals
+}
+
+fn parse_md_goal_heading(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if let Some((before, attrs)) = trimmed.rsplit_once('{')
+        && let Some(attrs) = attrs.strip_suffix('}')
+    {
+        let status = attrs
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("status="))
+            .map(str::to_owned);
+        return (before.trim().to_owned(), status);
+    }
+    (trimmed.to_owned(), None)
+}
+
+fn collect_goal_ids(root: &Path, doc: &LedgerDoc) -> BTreeSet<String> {
+    collect_goals(root, doc).into_iter().map(|g| g.id).collect()
 }
 
 fn acceptance_entries(val: &Value) -> Vec<String> {
@@ -708,7 +750,7 @@ fn run_lint(
         }
     }
 
-    for g in &doc.goals {
+    for g in &collect_goals(root, &doc) {
         let active = !g.status.as_deref().is_some_and(is_terminal);
         if active && goal_coverage.get(&g.id).copied().unwrap_or(0) == 0 {
             findings.push(LintFinding {
@@ -1037,19 +1079,18 @@ fn run_charter(
     non_goals: &[String],
     milestone: &str,
     accept: bool,
+    init: bool,
     force: bool,
     json_output: bool,
 ) -> Result<()> {
+    let should_write = accept || init;
     let mut goals_md =
         format!("# {name} — Project Charter & Goals\n\n## Problem\n\n{problem}\n\n## Goals\n\n");
-    let mut yaml_goals = String::new();
+    let mut goal_ids = Vec::with_capacity(goals.len());
     for (idx, g) in goals.iter().enumerate() {
         let gid = format!("G-{:03}", idx + 1);
-        goals_md.push_str(&format!("### {gid}: {g}\n\n"));
-        yaml_goals.push_str(&format!(
-            "- id: {gid}\n  title: {}\n  status: active\n",
-            serde_json::to_string(g).unwrap_or_else(|_| format!("\"{g}\""))
-        ));
+        goals_md.push_str(&format!("### {gid}: {g} {{#{gid} status=active}}\n\n"));
+        goal_ids.push(gid);
     }
     goals_md.push_str("## Measurable Success Criteria\n\n");
     for (idx, s) in success_criteria.iter().enumerate() {
@@ -1060,16 +1101,24 @@ fn run_charter(
         goals_md.push_str(&format!("- {ng}\n"));
     }
 
-    let first_goal = "G-001";
+    let first_goal = goal_ids.first().map(String::as_str).unwrap_or("G-001");
+    let t1_goal_yaml = if goal_ids.len() > 1 {
+        let items: Vec<String> = goal_ids.iter().map(|id| format!("  - {id}")).collect();
+        format!("\n{}", items.join("\n"))
+    } else {
+        format!(" {first_goal}")
+    };
+    // GOALS.md is the single authoritative goal source; work-ledger.yaml links
+    // work items to goal IDs without duplicating a second `goals:` section.
     let ledger_yaml = format!(
-        "schema_version: 1\nproject:\n  name: {}\n  authority_mode: source_first\ngoals:\n{yaml_goals}work_items:\n- id: T-001\n  title: 'Research constraints and verify architecture assumptions'\n  kind: research\n  status: ready\n  milestone: {milestone}\n  goal: {first_goal}\n  depends_on: []\n  paths:\n  - docs/\n  acceptance:\n  - Document verified technical constraints and open decisions with concrete references\n  next_action: Inspect existing constraints and record findings before starting development\n- id: T-002\n  title: 'Confirm core scope, Non-Goals, and first deliverable slice'\n  kind: decision\n  status: blocked\n  milestone: {milestone}\n  goal: {first_goal}\n  depends_on:\n  - T-001\n  paths:\n  - GOALS.md\n  acceptance:\n  - Project owner explicitly confirms GOALS.md success criteria and Non-Goals\n  next_action: Present trade-offs from T-001 and wait for explicit owner confirmation\n- id: T-003\n  title: 'Implement first vertical slice for {milestone}'\n  kind: development\n  status: blocked\n  milestone: {milestone}\n  goal: {first_goal}\n  depends_on:\n  - T-002\n  paths:\n  - src/\n  acceptance:\n  - Automated test verifies the primary {milestone} behavior end-to-end\n  next_action: Implement the confirmed {milestone} slice and run automated verification\n",
+        "schema_version: 1\nproject:\n  name: {}\n  authority_mode: source_first\nwork_items:\n- id: T-001\n  title: 'Research constraints and verify architecture assumptions'\n  kind: research\n  status: ready\n  milestone: {milestone}\n  goal:{t1_goal_yaml}\n  depends_on: []\n  paths:\n  - docs/\n  acceptance:\n  - Document verified technical constraints and open decisions with concrete references\n  next_action: Inspect existing constraints and record findings before starting development\n- id: T-002\n  title: 'Confirm core scope, Non-Goals, and first deliverable slice'\n  kind: decision\n  status: blocked\n  milestone: {milestone}\n  goal: {first_goal}\n  depends_on:\n  - T-001\n  paths:\n  - GOALS.md\n  acceptance:\n  - Project owner explicitly confirms GOALS.md success criteria and Non-Goals\n  next_action: Present trade-offs from T-001 and wait for explicit owner confirmation\n- id: T-003\n  title: 'Implement first vertical slice for {milestone}'\n  kind: development\n  status: blocked\n  milestone: {milestone}\n  goal: {first_goal}\n  depends_on:\n  - T-002\n  paths:\n  - src/\n  acceptance:\n  - Automated test verifies the primary {milestone} behavior end-to-end\n  next_action: Implement the confirmed {milestone} slice and run automated verification\n",
         serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\""))
     );
 
     let goals_path = root.join("GOALS.md");
     let ledger_path = root.join("work-ledger.yaml");
 
-    if accept {
+    if should_write {
         if !force {
             for p in [&goals_path, &ledger_path] {
                 if p.exists() {
@@ -1084,28 +1133,41 @@ fn run_charter(
         fs::write(&ledger_path, &ledger_yaml)?;
     }
 
+    let initialization = if init {
+        Some(crate::source::initialize_accept_value(root, None, None)?)
+    } else {
+        None
+    };
+
     let payload = json!({
         "ok": true,
-        "written": accept,
+        "written": should_write,
+        "initialized": initialization.is_some(),
         "files": [
             {"path": "GOALS.md", "bytes": goals_md.len()},
             {"path": "work-ledger.yaml", "bytes": ledger_yaml.len()},
         ],
-        "next_action": if accept {
-            "Run `awr init --accept` and `awr plan lint` to index and verify the new charter."
+        "initialization": initialization,
+        "next_action": if init {
+            "Charter written and AWR initialized. Run `awr status` or `awr plan lint` to start working."
+        } else if accept {
+            "Run `awr init --accept` (or re-run charter with `--init`) and `awr plan lint` to index and verify the new charter."
         } else {
-            "Review the charter preview and re-run with `--accept` to write GOALS.md and work-ledger.yaml."
+            "Review the charter preview and re-run with `--accept --init` to write and initialize GOALS.md and work-ledger.yaml."
         },
     });
     if json_output {
         println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else if init {
+        println!("Created GOALS.md and work-ledger.yaml and initialized AWR for '{name}'.");
+        println!("Next: run `awr status` and `awr plan lint`.");
     } else if accept {
         println!("Created GOALS.md and work-ledger.yaml for '{name}'.");
         println!("Next: run `awr init --accept` and `awr plan lint`.");
     } else {
         println!("=== Preview: GOALS.md ===\n{goals_md}");
         println!("=== Preview: work-ledger.yaml ===\n{ledger_yaml}");
-        println!("Re-run with `--accept` to write these files.");
+        println!("Re-run with `--accept --init` to write and initialize these files.");
     }
     Ok(())
 }

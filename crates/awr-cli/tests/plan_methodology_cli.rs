@@ -115,6 +115,202 @@ fn plan_charter_bootstraps_clean_lint_and_align_project() {
     let lint: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(lint["counts"]["errors"], 0);
     assert_eq!(lint["counts"]["warnings"], 0);
+
+    // Verify GOALS.md is the single goal authority (no duplicated `goals:` block in work-ledger.yaml)
+    let goals_md = fs::read_to_string(root.join("GOALS.md")).unwrap();
+    let ledger_yaml = fs::read_to_string(root.join("work-ledger.yaml")).unwrap();
+    assert!(goals_md.contains("{#G-001 status=active}"));
+    assert!(
+        !ledger_yaml.contains("\ngoals:\n") && !ledger_yaml.starts_with("goals:\n"),
+        "work-ledger.yaml should not duplicate goals from GOALS.md:\n{ledger_yaml}"
+    );
+}
+
+#[test]
+fn plan_charter_with_init_writes_charter_initializes_runtime_and_indexes_immediately() {
+    let dir = TempDir::new();
+    let root = dir.path().canonicalize().unwrap();
+
+    let out = Command::new(awr())
+        .env("AWR_LOCAL_WEB", "0")
+        .args([
+            "--project",
+            root.to_str().unwrap(),
+            "plan",
+            "charter",
+            "--name",
+            "OneShotApp",
+            "--problem",
+            "Bootstrap a clean project in one step",
+            "--goal",
+            "Ship v1 core API",
+            "--goal",
+            "Verify CLI workflow end-to-end",
+            "--success",
+            "All integration tests pass",
+            "--non-goal",
+            "No desktop GUI in v1",
+            "--init",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "charter --init failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let res: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(res["written"], true);
+    assert_eq!(res["initialized"], true);
+    assert_eq!(res["initialization"]["initialized"], true);
+    assert!(root.join(".awr/project.toml").is_file());
+    assert!(root.join(".awr/state.db").is_file());
+
+    // `awr status` works immediately without a separate `awr init --accept`
+    let status = Command::new(awr())
+        .env("AWR_LOCAL_WEB", "0")
+        .args(["--project", root.to_str().unwrap(), "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    // Multi-goal charter passes `awr plan lint --fail-on warning` with 0 errors and 0 warnings
+    let lint = Command::new(awr())
+        .env("AWR_LOCAL_WEB", "0")
+        .args([
+            "--project",
+            root.to_str().unwrap(),
+            "plan",
+            "lint",
+            "--fail-on",
+            "warning",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        lint.status.success(),
+        "lint failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&lint.stdout),
+        String::from_utf8_lossy(&lint.stderr)
+    );
+}
+
+#[test]
+fn init_auto_discovers_yaml_directory_v1_shards_and_embedded_goals() {
+    let dir = TempDir::new();
+    let root = dir.path().canonicalize().unwrap();
+
+    fs::create_dir_all(root.join("ledger/shards")).unwrap();
+    fs::write(
+        root.join("ledger/shards/01-core.yaml"),
+        r#"goals:
+  - id: G-DIR-1
+    title: Support sharded YAML directories
+    status: active
+work_items:
+  - id: DIR-001
+    title: Implement sharded auto-discovery
+    kind: development
+    status: ready
+    goal: G-DIR-1
+    depends_on: []
+    paths:
+      - src/
+    acceptance:
+      - Auto-discovery registers ledger/shards as yaml-directory-v1
+    next_action: Verify awr init --accept indexes shard items
+"#,
+    )
+    .unwrap();
+
+    // Preview detects yaml-directory-v1 and does NOT synthesize dummy intake GOALS.md or work-ledger.yaml
+    let preview = Command::new(awr())
+        .env("AWR_LOCAL_WEB", "0")
+        .args(["--project", root.to_str().unwrap(), "init", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "init preview failed: {}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let prev: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let sources = prev["authority_mapping"]["sources"].as_array().unwrap();
+    let ledger_src = sources
+        .iter()
+        .find(|s| s["domain"] == "ledger")
+        .expect("expected auto-discovered ledger source");
+    assert_eq!(ledger_src["adapter"], "yaml-directory-v1");
+    assert_eq!(ledger_src["path"], "ledger/shards");
+    let generated = prev["draft"]["generated_files"].as_object().unwrap();
+    assert!(
+        !generated.contains_key(".awr/intake/GOALS.md"),
+        "embedded goals in yaml-directory-v1 should suppress synthetic GOALS.md: {generated:?}"
+    );
+    assert!(
+        !generated.contains_key(".awr/intake/work-ledger.yaml"),
+        "discovered yaml-directory-v1 should suppress synthetic work-ledger.yaml: {generated:?}"
+    );
+
+    // Accept initializes and indexes DIR-001 cleanly
+    let accept = Command::new(awr())
+        .env("AWR_LOCAL_WEB", "0")
+        .args([
+            "--project",
+            root.to_str().unwrap(),
+            "init",
+            "--accept",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        accept.status.success(),
+        "init --accept failed: {}",
+        String::from_utf8_lossy(&accept.stderr)
+    );
+    let ready = Command::new(awr())
+        .env("AWR_LOCAL_WEB", "0")
+        .args(["--project", root.to_str().unwrap(), "ready", "--json"])
+        .output()
+        .unwrap();
+    assert!(ready.status.success());
+    let ready_val: Value = serde_json::from_slice(&ready.stdout).unwrap();
+    let items = ready_val["ready"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|i| i["key"] == "DIR-001" || i["external_key"] == "DIR-001"),
+        "expected DIR-001 in ready items: {ready_val}"
+    );
+
+    // `awr plan lint` also auto-discovers ledger/shards and validates cleanly
+    let lint = Command::new(awr())
+        .env("AWR_LOCAL_WEB", "0")
+        .args([
+            "--project",
+            root.to_str().unwrap(),
+            "plan",
+            "lint",
+            "--fail-on",
+            "warning",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        lint.status.success(),
+        "plan lint failed on yaml-directory-v1: stdout={} stderr={}",
+        String::from_utf8_lossy(&lint.stdout),
+        String::from_utf8_lossy(&lint.stderr)
+    );
 }
 
 #[test]
