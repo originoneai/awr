@@ -62,13 +62,14 @@ test('verbatim fixtures match PPD-010/011 service samples byte for byte', () => 
   }
 });
 
-test('updates bridge adds only read-only GET routes and refuses update.record writes', async () => {
+test('updates bridge keeps read routes GET-only, exposes explicit POST /api/team/updates/record, and refuses update.record via /read', async () => {
   const { bridge, call } = createBridgeHarness({ teamUrl: 'http://127.0.0.1:1', demo: false });
   assert.equal(typeof bridge.routes['GET /api/team/updates'], 'function');
   assert.equal(typeof bridge.routes['GET /api/team/update'], 'function');
+  assert.equal(typeof bridge.routes['POST /api/team/updates/record'], 'function');
   for (const route of Object.keys(bridge.routes)) {
-    if (route.includes('/updates') || route.endsWith('/update')) {
-      assert.ok(route.startsWith('GET '), `update route must be read-only GET: ${route}`);
+    if ((route.includes('/updates') || route.endsWith('/update')) && route !== 'POST /api/team/updates/record') {
+      assert.ok(route.startsWith('GET '), `unexpected non-GET update route: ${route}`);
     }
   }
   for (const forbidden of [
@@ -76,7 +77,6 @@ test('updates bridge adds only read-only GET routes and refuses update.record wr
     'PUT /api/team/updates',
     'DELETE /api/team/updates',
     'POST /api/team/update',
-    'POST /api/team/updates/record',
   ]) {
     assert.equal(bridge.routes[forbidden], undefined, forbidden);
   }
@@ -89,6 +89,12 @@ test('updates bridge adds only read-only GET routes and refuses update.record wr
   });
   assert.equal(writeAttempt.ok, false);
   assert.equal(writeAttempt.error.code, 'Unsupported');
+
+  const invalidRecord = await call('POST', '/api/team/updates/record', {
+    body: { project: SAMPLE_PROJECT, status: 'invalid', summary: '' },
+  });
+  assert.equal(invalidRecord.ok, false);
+  assert.equal(invalidRecord.error.code, 'InvalidInput');
 });
 
 test('GET /api/team/updates and /api/team/update preserve verbatim PPD-010/011 replies and observation freshness', async (t) => {

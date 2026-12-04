@@ -4074,6 +4074,359 @@ function createTeamBridge(opts) {
       );
       return { ok: true, revoked: [{ scope: 'all_mine' }] };
     },
+  });
+
+  function isFullWorkstreamCommand(cmd) {
+    return Boolean(
+      cmd
+      && typeof cmd === 'object'
+      && !Array.isArray(cmd)
+      && cmd.protocol_version === 1
+      && typeof cmd.request_id === 'string' && cmd.request_id.length > 0
+      && typeof cmd.op === 'string' && cmd.op.length > 0
+      && typeof cmd.workstream_id === 'string' && cmd.workstream_id.length > 0
+      && typeof cmd.work_id === 'string' && cmd.work_id.length > 0
+      && typeof cmd.coordinator_epoch === 'string' && cmd.coordinator_epoch.length > 0
+      && typeof cmd.expected_project_revision === 'string'
+      && typeof cmd.expected_authority_version === 'string'
+      && typeof cmd.expected_ownership_version === 'string'
+      && typeof cmd.expected_contract_hash === 'string'
+      && cmd.args && typeof cmd.args === 'object' && !Array.isArray(cmd.args)
+    );
+  }
+
+  function buildPreparedEnvelope(prepared, op, requestId, args) {
+    return {
+      protocol_version: 1,
+      request_id: requestId,
+      op,
+      workstream_id: prepared.workstream_id,
+      work_id: prepared.work_id,
+      coordinator_epoch: prepared.coordinator_epoch,
+      expected_project_revision: String(prepared.project_revision),
+      expected_authority_version: String(prepared.authority_version),
+      expected_ownership_version: String(prepared.ownership_version),
+      expected_contract_hash: prepared.contract_hash,
+      args,
+    };
+  }
+
+  async function liveTeamQuery(project, queryBody, req, res) {
+    const proxied = await proxyTeam(
+      `/v1/web/projects/${encodeURIComponent(project)}/query`,
+      req,
+      queryBody,
+      'POST'
+    );
+    if (!proxied) {
+      return { ok: false, error: { code: 'BadGateway', message: 'live proxy unavailable' } };
+    }
+    applyProxiedCookies(res, proxied.setCookie);
+    if (proxied.status >= 400) return liveError(proxied);
+    return { ok: true, json: proxied.json || {} };
+  }
+
+  async function liveTeamPost(project, suffix, payload, req, res) {
+    const proxied = await proxyTeam(
+      `/v1/web/projects/${encodeURIComponent(project)}/${suffix}`,
+      req,
+      payload,
+      'POST'
+    );
+    if (!proxied) {
+      return { ok: false, error: { code: 'BadGateway', message: 'live proxy unavailable' } };
+    }
+    applyProxiedCookies(res, proxied.setCookie);
+    if (proxied.status >= 400) return liveError(proxied);
+    return { ok: true, json: proxied.json || {} };
+  }
+
+  async function prepareWorkAndSession(project, workId, requestId, req, res) {
+    const prep = await liveTeamQuery(project, {
+      protocol_version: 1,
+      op: 'work.prepare',
+      work_id: workId,
+    }, req, res);
+    if (!prep.ok) return prep;
+    const p = prep.json || {};
+    const d = p.data || {};
+    if (!p.workstream_id || !p.coordinator_epoch || !p.authority_version || !d.ownership_version || !d.contract_hash) {
+      return { ok: false, error: { code: 'BadGateway', message: 'work.prepare response missing command preconditions' } };
+    }
+    const prepared = {
+      workstream_id: String(p.workstream_id),
+      work_id: String(d.work_id || workId),
+      coordinator_epoch: String(p.coordinator_epoch),
+      project_revision: String(p.project_revision ?? '0'),
+      authority_version: String(p.authority_version),
+      ownership_version: String(d.ownership_version),
+      contract_hash: String(d.contract_hash),
+      work_version: String(d.runtime?.work_version ?? '0'),
+    };
+    const rec = await liveTeamQuery(project, {
+      protocol_version: 1,
+      op: 'work.recovery',
+      workstream_id: prepared.workstream_id,
+      work_id: prepared.work_id,
+    }, req, res);
+    if (rec.ok) {
+      const items = Array.isArray(rec.json?.data?.items) ? rec.json.data.items : [];
+      const active = items.find((item) => item && item.state === 'active' && item.session_id && item.session_version);
+      if (active) {
+        return {
+          ok: true,
+          prepared,
+          sessionId: String(active.session_id),
+          sessionVersion: String(active.session_version),
+        };
+      }
+    }
+    const startCmd = buildPreparedEnvelope(
+      prepared,
+      'session.start',
+      `${requestId}-sess`.slice(0, 128),
+      { conversation_id: `observer-web-${requestId}`.slice(0, 128) }
+    );
+    const started = await liveTeamPost(project, 'command', startCmd, req, res);
+    if (!started.ok) return started;
+    const receipt = started.json?.receipt || started.json || {};
+    const sessionId = receipt?.data?.session_id || started.json?.data?.session_id;
+    const sessionVersion = receipt?.data?.session_version || started.json?.data?.session_version || '1';
+    if (!sessionId) {
+      return { ok: false, error: { code: 'BadGateway', message: 'session.start response missing session_id' } };
+    }
+    if (receipt?.committed_project_revision) {
+      prepared.project_revision = String(receipt.committed_project_revision);
+    }
+    return {
+      ok: true,
+      prepared,
+      sessionId: String(sessionId),
+      sessionVersion: String(sessionVersion),
+    };
+  }
+
+  async function dispatchLiveIntent(project, intent, requestId, req, res) {
+    const kind = typeof intent.kind === 'string' ? intent.kind : '';
+    const decision = typeof intent.decision === 'string' ? intent.decision : '';
+    const workId = typeof intent.work_id === 'string' && intent.work_id.trim() ? intent.work_id.trim() : null;
+    const sourceId = typeof intent.source_id === 'string' && intent.source_id.trim() ? intent.source_id.trim() : null;
+    const note = typeof intent.note === 'string' && intent.note.trim() ? intent.note.trim() : (decision === 'approve' ? 'Approved' : 'Returned for revision');
+
+    if (kind === 'plan-approval') {
+      if (decision !== 'approve' && decision !== 'return') {
+        return { ok: false, error: { code: 'InvalidInput', message: 'plan-approval only supports approve or return' } };
+      }
+      const list = await liveTeamQuery(project, {
+        protocol_version: 1,
+        op: 'planning.candidates',
+        limit: 50,
+      }, req, res);
+      if (!list.ok) return list;
+      const candidates = Array.isArray(list.json?.data?.items)
+        ? list.json.data.items
+        : Array.isArray(list.json?.data?.candidates)
+          ? list.json.data.candidates
+          : [];
+      const matched = (sourceId && candidates.find((c) => c && (c.candidate_id === sourceId || c.id === sourceId)))
+        || candidates.find((c) => c && c.state === 'draft');
+      const candidateId = matched?.candidate_id || matched?.id || sourceId;
+      const candidateDigest = matched?.candidate_digest || matched?.digest;
+      if (!candidateId || !candidateDigest) {
+        return { ok: false, error: { code: 'NotFound', message: 'No matching planning draft candidate found to decide' } };
+      }
+      const suffix = decision === 'approve' ? 'planning/approve' : 'planning/reject';
+      const body = decision === 'approve'
+        ? { protocol_version: 1, request_id: requestId, candidate_id: candidateId, candidate_digest: candidateDigest }
+        : { protocol_version: 1, request_id: requestId, candidate_id: candidateId, candidate_digest: candidateDigest, reason: note };
+      const resPost = await liveTeamPost(project, suffix, body, req, res);
+      if (!resPost.ok) return resPost;
+      overviewCache.clear();
+      return {
+        ok: true,
+        replayed: Boolean(resPost.json?.already_recorded),
+        receipt: resPost.json,
+        server_op: resPost.json?.op || (decision === 'approve' ? 'planning.approve' : 'planning.reject'),
+        upstream: resPost.json,
+      };
+    }
+
+    if (!workId) {
+      return { ok: false, error: { code: 'InvalidInput', message: 'work_id is required for this live action' } };
+    }
+
+    const ctx = await prepareWorkAndSession(project, workId, requestId, req, res);
+    if (!ctx.ok) return ctx;
+    const { prepared, sessionId, sessionVersion } = ctx;
+
+    let cmd = null;
+    if (decision === 'reconcile') {
+      const obs = await liveTeamQuery(project, {
+        protocol_version: 1,
+        op: 'work.observe',
+        workstream_id: prepared.workstream_id,
+        work_id: prepared.work_id,
+      }, req, res);
+      if (!obs.ok) return obs;
+      const execs = Array.isArray(obs.json?.data?.executions) ? obs.json.data.executions : [];
+      const target = execs.find((e) => e && (e.state === 'unknown_outcome' || e.outcome === 'unknown' || e.recovery_required));
+      if (!target || !target.execution_id || !target.execution_version || !target.input_digest || !target.environment_digest) {
+        return { ok: false, error: { code: 'NotFound', message: 'No unknown-outcome execution found on this task to reconcile' } };
+      }
+      cmd = buildPreparedEnvelope(prepared, 'execution.reconcile', requestId, {
+        session_id: sessionId,
+        expected_session_version: sessionVersion,
+        execution_id: String(target.execution_id),
+        expected_execution_version: String(target.execution_version),
+        expected_work_version: prepared.work_version,
+        clear_recovery_block: true,
+        facts: {
+          outcome: 'cancelled',
+          input_digest: String(target.input_digest),
+          environment_digest: String(target.environment_digest),
+          observed_paths: [],
+          note,
+        },
+      });
+    } else if (kind === 'decision' || kind === 'answer' || kind === 'review') {
+      if (kind !== 'review') {
+        const decs = await liveTeamQuery(project, {
+          protocol_version: 1,
+          op: 'decisions.list',
+          workstream_id: prepared.workstream_id,
+          work_id: prepared.work_id,
+          decision_state: 'open',
+          limit: 20,
+        }, req, res);
+        if (decs.ok) {
+          const items = Array.isArray(decs.json?.data?.items) ? decs.json.data.items : [];
+          const match = (sourceId && items.find((d) => d && (d.decision_id === sourceId || d.id === sourceId)))
+            || items[0];
+          if (match && (match.decision_id || match.id)) {
+            cmd = buildPreparedEnvelope(prepared, 'decision.respond', requestId, {
+              session_id: sessionId,
+              expected_session_version: sessionVersion,
+              decision_id: String(match.decision_id || match.id),
+              expected_decision_version: String(match.version ?? match.decision_version ?? '1'),
+              reply: note,
+            });
+          }
+        }
+      }
+      if (!cmd) {
+        const rounds = await liveTeamQuery(project, {
+          protocol_version: 1,
+          op: 'review.rounds',
+          workstream_id: prepared.workstream_id,
+          work_id: prepared.work_id,
+          limit: 20,
+        }, req, res);
+        if (!rounds.ok) return rounds;
+        const items = Array.isArray(rounds.json?.data?.items) ? rounds.json.data.items : [];
+        const openRound = (sourceId && items.find((r) => r && r.round_id === sourceId && r.state === 'open'))
+          || [...items].reverse().find((r) => r && r.state === 'open');
+        if (!openRound || !openRound.round_id) {
+          return { ok: false, error: { code: 'NotFound', message: 'No open decision or review round found on this task' } };
+        }
+        cmd = buildPreparedEnvelope(prepared, 'review.decide', requestId, {
+          session_id: sessionId,
+          expected_session_version: sessionVersion,
+          round_id: String(openRound.round_id),
+          decision: decision === 'approve' ? 'approve' : 'reject',
+          reason: note,
+        });
+      }
+    } else if (kind === 'lesson') {
+      if (!sourceId) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'lesson_id is required for lesson actions' } };
+      }
+      const op = decision === 'approve' ? 'lesson.confirm' : 'lesson.revoke';
+      cmd = buildPreparedEnvelope(prepared, op, requestId, {
+        session_id: sessionId,
+        expected_session_version: sessionVersion,
+        lesson_id: sourceId,
+        expected_lesson_version: String(intent.lesson_version || '1'),
+        reason: note,
+      });
+    } else {
+      return { ok: false, error: { code: 'Unsupported', message: `Live action kind '${kind}' is not supported from the web bridge` } };
+    }
+
+    const posted = await liveTeamPost(project, 'command', cmd, req, res);
+    if (!posted.ok) return posted;
+    overviewCache.clear();
+    const upstream = posted.json || {};
+    return {
+      ok: true,
+      replayed: Boolean(upstream.replayed),
+      receipt: upstream.receipt || null,
+      server_op: (upstream.receipt && upstream.receipt.op) || cmd.op,
+      execution_authorized: upstream.execution_authorized,
+      upstream,
+    };
+  }
+
+  Object.assign(routes, {
+    'POST /api/team/updates/record': async (_url, body, req, res) => {
+      const parsed = asObject(body);
+      if (!parsed) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'invalid update record request' } };
+      }
+      const project = typeof parsed.project === 'string' && parsed.project.trim() ? parsed.project.trim() : null;
+      const requestId = typeof parsed.request_id === 'string' && parsed.request_id.trim() ? parsed.request_id.trim() : null;
+      const periodKind = parsed.period_kind;
+      const periodKey = typeof parsed.period_key === 'string' ? parsed.period_key.trim() : '';
+      const startsOn = typeof parsed.starts_on === 'string' ? parsed.starts_on.trim() : '';
+      const endsOn = typeof parsed.ends_on === 'string' ? parsed.ends_on.trim() : '';
+      const status = parsed.status;
+      const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
+      if (
+        !project
+        || !requestId
+        || (periodKind !== 'week' && periodKind !== 'month')
+        || !periodKey
+        || !/^\d{4}-\d{2}-\d{2}$/.test(startsOn)
+        || !/^\d{4}-\d{2}-\d{2}$/.test(endsOn)
+        || endsOn < startsOn
+        || !['ok', 'risk', 'off'].includes(status)
+        || !summary
+        || [...summary].length > 200
+      ) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'invalid periodic update fields' } };
+      }
+      if (TEAM.live) {
+        const session = await readOverviewSession(req);
+        if (!session) {
+          return { ok: false, error: { code: 'BadGateway', message: 'live proxy unavailable' } };
+        }
+        applyProxiedCookies(res, session.setCookie);
+        if (session.status >= 400) return liveError(session);
+        const posted = await liveTeamPost(project, 'updates/record', {
+          protocol_version: 1,
+          request_id: requestId,
+          period_kind: periodKind,
+          period_key: periodKey,
+          starts_on: startsOn,
+          ends_on: endsOn,
+          status,
+          summary,
+        }, req, res);
+        if (!posted.ok) return posted;
+        overviewCache.clear();
+        const upstream = posted.json || {};
+        return {
+          ok: true,
+          replayed: Boolean(upstream.replayed),
+          receipt: upstream.receipt || null,
+          update_id: upstream.receipt?.update_id || null,
+          upstream,
+        };
+      }
+      if (!TEAM.demoMode) {
+        return { ok: false, error: { code: 'DemoDisabled', message: 'fixtures require demo mode' } };
+      }
+      return { ok: false, error: { code: 'Unsupported', message: 'The observation demo is read-only' } };
+    },
 
     'POST /api/team/action': async (_url, body, req, res) => {
       const parsed = asObject(body);
@@ -4093,6 +4446,22 @@ function createTeamBridge(opts) {
         applyProxiedCookies(res, session.setCookie);
         if (session.status >= 400) return liveError(session);
 
+        if (parsed.expired === true) {
+          return { ok: false, error: { code: 'ExpiredOperation', message: 'operation expired' } };
+        }
+
+        // High-level human intent path (InboxHumanActions / TaskDetailPage):
+        // fetches fresh server preconditions and builds strict WorkstreamCommand / Planning payloads.
+        if (parsed.intent && typeof parsed.intent === 'object' && !Array.isArray(parsed.intent)) {
+          const reqId = typeof parsed.request_id === 'string' && parsed.request_id.trim()
+            ? parsed.request_id.trim()
+            : (typeof parsed.intent.request_id === 'string' && parsed.intent.request_id.trim() ? parsed.intent.request_id.trim() : null);
+          if (!reqId) {
+            return { ok: false, error: { code: 'InvalidInput', message: 'request_id required for live intent' } };
+          }
+          return dispatchLiveIntent(parsed.project, parsed.intent, reqId, req, res);
+        }
+
         let commandPayload = parsed.command;
         if (!commandPayload || typeof commandPayload !== 'object') {
           // Allow callers to supply a full command under top-level fields.
@@ -4108,13 +4477,19 @@ function createTeamBridge(opts) {
               error: {
                 code: 'InvalidInput',
                 message:
-                  'live action requires a command payload for the authorized command store',
+                  'live action requires a command payload or structured intent for the authorized command store',
               },
             };
           }
         }
-        if (parsed.expired === true) {
-          return { ok: false, error: { code: 'ExpiredOperation', message: 'operation expired' } };
+        if (!isFullWorkstreamCommand(commandPayload)) {
+          return {
+            ok: false,
+            error: {
+              code: 'InvalidInput',
+              message: 'live command payload must include workstream_id, coordinator_epoch, expected versions, contract hash, and args',
+            },
+          };
         }
 
         const proxied = await proxyTeam(

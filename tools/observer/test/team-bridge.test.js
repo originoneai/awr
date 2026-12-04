@@ -964,3 +964,151 @@ test('the relocated bridge finds explicitly selected legacy demonstration fixtur
     await bridge.close();
   }
 });
+
+test('live /api/team/action compiles human intents into strict WorkstreamCommand and Planning requests', async () => {
+  const calls = [];
+  const upstream = await startMockUpstream(async (request, response) => {
+    const chunks = [];
+    for await (const c of request) chunks.push(c);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const body = raw ? JSON.parse(raw) : {};
+    calls.push({ url: request.url, body });
+    response.setHeader('content-type', 'application/json');
+    if (request.url === '/v1/web/session') {
+      return response.end(JSON.stringify({ authenticated: true, actor_id: 'lead', projects: ['demo'] }));
+    }
+    if (request.url === '/v1/web/projects/demo/query') {
+      if (body.op === 'planning.candidates') {
+        return response.end(JSON.stringify({
+          protocol_version: 1,
+          data: { items: [{ candidate_id: 'CAND-1', candidate_digest: 'd'.repeat(64), state: 'draft' }] },
+        }));
+      }
+      if (body.op === 'work.prepare') {
+        return response.end(JSON.stringify({
+          protocol_version: 1,
+          workstream_id: '01J00000000000000000000001',
+          coordinator_epoch: 'ep-1',
+          project_revision: '12',
+          authority_version: '2',
+          data: {
+            work_id: body.work_id,
+            ownership_version: '1',
+            contract_hash: 'c'.repeat(64),
+            context_hash: 'e'.repeat(64),
+            runtime: { work_version: '3' },
+          },
+        }));
+      }
+      if (body.op === 'work.recovery') {
+        return response.end(JSON.stringify({
+          protocol_version: 1,
+          data: { items: [{ session_id: 'SES-WEB-1', state: 'active', session_version: '4' }] },
+        }));
+      }
+      if (body.op === 'decisions.list') {
+        return response.end(JSON.stringify({
+          protocol_version: 1,
+          data: { items: [{ decision_id: 'DEC-1', version: '2', state: 'open' }] },
+        }));
+      }
+      if (body.op === 'review.rounds') {
+        return response.end(JSON.stringify({
+          protocol_version: 1,
+          data: { items: [{ round_id: 'RND-9', state: 'open' }] },
+        }));
+      }
+    }
+    if (request.url === '/v1/web/projects/demo/planning/approve') {
+      return response.end(JSON.stringify({ op: 'planning.approve', result: { state: 'approved' } }));
+    }
+    if (request.url === '/v1/web/projects/demo/command') {
+      return response.end(JSON.stringify({
+        replayed: false,
+        receipt: { op: body.op, request_id: body.request_id, data: { ok: true } },
+      }));
+    }
+    if (request.url === '/v1/web/projects/demo/updates/record') {
+      return response.end(JSON.stringify({
+        replayed: false,
+        receipt: { op: 'update.record', update_id: 'UPD-99', status: body.status, summary: body.summary },
+      }));
+    }
+    response.statusCode = 404;
+    response.end(JSON.stringify({ code: 'NotFound', message: request.url }));
+  });
+  const bridge = await startLiveBridge(upstream.base);
+  try {
+    // 1. Plan approval -> /v1/web/projects/demo/planning/approve
+    const planRes = await req(bridge.base, 'POST', '/api/team/action', {
+      body: {
+        project: 'demo',
+        request_id: 'req-plan-1',
+        intent: { kind: 'plan-approval', decision: 'approve', source_id: 'CAND-1', note: 'Approved' },
+      },
+    });
+    assert.equal(planRes.json.ok, true);
+    assert.equal(planRes.json.server_op, 'planning.approve');
+    const approveCall = calls.find((c) => c.url === '/v1/web/projects/demo/planning/approve');
+    assert.ok(approveCall);
+    assert.equal(approveCall.body.candidate_id, 'CAND-1');
+    assert.equal(approveCall.body.candidate_digest, 'd'.repeat(64));
+
+    // 2. Decision respond -> strict WorkstreamCommand
+    const decRes = await req(bridge.base, 'POST', '/api/team/action', {
+      body: {
+        project: 'demo',
+        request_id: 'req-dec-1',
+        intent: { kind: 'decision', decision: 'approve', work_id: 'W-1', source_id: 'DEC-1', note: 'Proceed with option A' },
+      },
+    });
+    assert.equal(decRes.json.ok, true);
+    assert.equal(decRes.json.server_op, 'decision.respond');
+    const decCall = calls.find((c) => c.url === '/v1/web/projects/demo/command' && c.body.op === 'decision.respond');
+    assert.ok(decCall);
+    assert.equal(decCall.body.args.decision_id, 'DEC-1');
+    assert.equal(decCall.body.args.expected_decision_version, '2');
+    assert.equal(decCall.body.args.session_id, 'SES-WEB-1');
+    assert.equal(decCall.body.args.expected_session_version, '4');
+    assert.equal(decCall.body.args.reply, 'Proceed with option A');
+
+    // 3. Review return -> strict review.decide with wire decision "reject"
+    const revRes = await req(bridge.base, 'POST', '/api/team/action', {
+      body: {
+        project: 'demo',
+        request_id: 'req-rev-1',
+        intent: { kind: 'review', decision: 'return', work_id: 'W-1', note: 'Needs edge-case test' },
+      },
+    });
+    assert.equal(revRes.json.ok, true);
+    assert.equal(revRes.json.server_op, 'review.decide');
+    const revCall = calls.find((c) => c.url === '/v1/web/projects/demo/command' && c.body.op === 'review.decide');
+    assert.ok(revCall);
+    assert.equal(revCall.body.args.round_id, 'RND-9');
+    assert.equal(revCall.body.args.decision, 'reject');
+    assert.equal(revCall.body.args.reason, 'Needs edge-case test');
+
+    // 4. Periodic update record -> /v1/web/projects/demo/updates/record
+    const updRes = await req(bridge.base, 'POST', '/api/team/updates/record', {
+      body: {
+        project: 'demo',
+        request_id: 'req-upd-1',
+        period_kind: 'week',
+        period_key: '2026-W47',
+        starts_on: '2026-11-16',
+        ends_on: '2026-11-22',
+        status: 'risk',
+        summary: 'Waiting on independent review before release.',
+      },
+    });
+    assert.equal(updRes.json.ok, true);
+    assert.equal(updRes.json.update_id, 'UPD-99');
+    const updCall = calls.find((c) => c.url === '/v1/web/projects/demo/updates/record');
+    assert.ok(updCall);
+    assert.equal(updCall.body.status, 'risk');
+    assert.equal(updCall.body.protocol_version, 1);
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
+});
