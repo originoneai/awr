@@ -76,15 +76,15 @@
       "automatic_resume": false,
       "checkpoint": {
         "contract_matches_current": false,
-        "created_at_unix_ms": 1795422565580,
+        "created_at_unix_ms": 1796364845977,
         "id": "cp-session-a",
         "next_action": "continue alpha",
         "open_loops": []
       },
       "claim": {
         "epoch_matches_current": true,
-        "expires_at_unix_ms": 1795426166012,
-        "id": "01M83RCDKV07G2TRDR0690S01M",
+        "expires_at_unix_ms": 1796368446407,
+        "id": "01M8ZV0HA7DYFBA6HN8SYSEKQF",
         "lease_live": true,
         "state": "active"
       },
@@ -124,7 +124,7 @@
           "bundle_hash": "208299e6c85dc174479f3f8673079db2b0c2d01aff357a4ef7b919cf33d3437b",
           "candidate_digest": "7601305af357a3be96933c2d11fbf53f751a4ee0ed3fc49f6bf8da7c8987512e",
           "current_candidate": false,
-          "id": "01M83RCDWS6PMESDWXW80CWQRJ",
+          "id": "01M8ZV0HHPH09NZRXZDB9AZD9C",
           "state": "approved"
         },
         "source_state": {
@@ -140,7 +140,7 @@
             "protocol_version": 1,
             "work_id": "a"
           },
-          "query_started_at_unix_ms": 1795422566477,
+          "query_started_at_unix_ms": 1796364846799,
           "source_fingerprint": "sha256:e4bcebbd90b839421d44ae6185b6eac9e74793d4eb5fab0b33dbef6ab1795cd9",
           "source_synchronized": false
         },
@@ -164,15 +164,15 @@
         "recheck_on": "specification or dependency changes",
         "when": "required context is incomplete"
       },
-      "last_activity_at_unix_ms": 1795422566469,
+      "last_activity_at_unix_ms": 1796364846791,
       "last_participation": {
         "actor_id": "reviewer",
         "actor_name": "Reviewer",
-        "at_unix_ms": 1795422566362,
+        "at_unix_ms": 1796364846700,
         "basis": "latest_recorded_session_activity",
         "client_id": "cli-reviewer",
         "recorded_project_revision": "14",
-        "session_id": "01M83RCDYSCXW7Y8124R6H0YHA",
+        "session_id": "01M8ZV0HKB9PA6TZGSMXC61TSE",
         "state": "active"
       },
       "missing": {
@@ -182,7 +182,7 @@
       },
       "model": null,
       "observation_scope": "current_work_ownership",
-      "observed_at_unix_ms": 1795422566477,
+      "observed_at_unix_ms": 1796364846799,
       "pr_deliveries": [],
       "progress": null,
       "reporting": {
@@ -244,6 +244,15 @@
         "state": "active"
       },
       "session_execution": null,
+      "structured_waits": {
+        "checkpoint_id": null,
+        "contract_matches_current": null,
+        "grants_authority": false,
+        "items": null,
+        "provenance": "caller_declared",
+        "reported_at_unix_ms": null,
+        "status": "not_provided"
+      },
       "usage": null,
       "waiting_user": false,
       "work_id": "a",
@@ -337,8 +346,8 @@
       "consistency": "repeatable_read",
       "coordinator_epoch": "epoch-a",
       "project_revision": "16",
-      "queried_at_unix_ms": 1795422566477,
-      "source_snapshot_id": "01M83RCDESBQ7G5KKQ6739FG0G",
+      "queried_at_unix_ms": 1796364846799,
+      "source_snapshot_id": "01M8ZV0H5MG89S5JG2ABACWH8X",
       "version": 1
     },
     "title": "a",
@@ -399,6 +408,6 @@
   "protocol_version": 1,
   "scope_id": "main",
   "selection_basis": "work",
-  "source_snapshot_id": "01M83RCDESBQ7G5KKQ6739FG0G",
+  "source_snapshot_id": "01M8ZV0H5MG89S5JG2ABACWH8X",
   "workstream_id": "00000000000000000000000001"
 }

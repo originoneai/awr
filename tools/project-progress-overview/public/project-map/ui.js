@@ -13,6 +13,7 @@
   const L = commonJS
     ? {
       snapshot: require('./snapshot.js'), model: require('./model.js'), page: require('./page.js'), extract: require('./extract.js'), demo: require('./demo.js'), interact: require('./interact.js'),
+      statusEditor: require('./status-editor.js'),
     }
     : root.AWR_PROJECT_MAP;
   const LOCALES = commonJS ? { en: require('../locales/en.js'), 'zh-CN': require('../locales/zh-CN.js') } : root.AWR_LOCALES;
@@ -120,13 +121,14 @@
 
     async function loadConfig() {
       const envelope = await callApi('/api/map/config');
-      if (envelope && envelope.ok) return { demo: false, config: envelope.data.config || undefined, source: envelope.data.source, bulk: Boolean(envelope.data.bulk_snapshot) };
+      if (envelope && envelope.ok) return { demo: false, config: envelope.data.config || undefined, source: envelope.data.source,
+        bulk: Boolean(envelope.data.bulk_snapshot), statusEdits: envelope.data.work_status_edits === true };
       if (envelope && envelope.error && envelope.error.code === 'DemoMode') return { demo: true };
       const e = (envelope && envelope.error) || { code: 'BridgeError', message: 'no response from the bridge' };
       throw new AwrCallError(e.code || 'BridgeError', e.message || '');
     }
 
-    function render(snapshot, config, notes) {
+    function render(snapshot, config, notes, statusEdits) {
       setStatus(t('map.progress.render'), 'info');
       const result = L.page.renderProjectMap(snapshot, config, { t, lang: i18n.locale, interactive: Boolean(interact) });
       state.last = { snapshot, config, result };
@@ -142,6 +144,15 @@
         if (interact) {
           mounted = interact.mount({
             container: stage, snapshot, config, t, model: result.model, restore: previous, offsetTop,
+            statusEditor: statusEdits ? (host, key, data) => {
+              L.statusEditor.mount(host, key, data, snapshot.project.revision, t, async (edit) => {
+                const reply = await callApi('/api/map/work-status', { method: 'POST', body: JSON.stringify(edit) });
+                if (!reply.ok) throw new Error(reply.error?.message || t('progress.invalid_response'));
+                if (state.running) await state.running;
+                await refresh();
+                if (!state.error) setStatus(t('progress.status.saved', { key }), 'info');
+              });
+            } : undefined,
             prepare: state.demo
               ? (key) => L.demo.workPrepare(key, t)
               : (key) => callApi(`/api/map/prepare?key=${encodeURIComponent(key)}`),
@@ -211,7 +222,7 @@
             if (cached && !loaded.bulk) notes.push(t('map.status.recorded'));
             notes.push(loaded.source ? t('map.config.source', { name: loaded.source }) : t('map.config.derived'));
           }
-          render(snapshot, config, notes);
+          render(snapshot, config, notes, loaded.statusEdits);
         } catch (e) {
           showError(e);
         } finally {

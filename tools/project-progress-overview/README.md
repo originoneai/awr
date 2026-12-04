@@ -73,6 +73,17 @@ For Team project observation and browser login, use the [Observer workspace](../
 
 The work-item table and graph detail panel support the graph views. Queue items open the same detail panel. All interactions support keyboard use.
 
+### Change a task’s status in the bundled Hub
+
+Open a task in a local project. Select **Change task status** beside the current status, then **Cancel task**
+when the work is no longer needed. For eligible work covered by the project's
+ordinary-work policy, choose **Mark as completed** and review the acceptance
+criteria. Enter the cancellation reason or completion basis, then choose
+**Confirm cancellation** or **Confirm completion** to write to the project
+source. **Back** discards the draft. The Hub refreshes the map and queues after
+the write. Release any active claim first. Engineering tasks use the
+existing evidence-backed completion workflow through CLI or MCP.
+
 ## Data and display configuration
 
 Native progress views read one bounded, coherent snapshot of the local SQLite
