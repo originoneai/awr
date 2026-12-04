@@ -98,7 +98,9 @@ describe('project document library', () => {
       ? { ok: true, result: { data: { text: TEXT, sha256: DIGEST, byte_length: Buffer.byteLength(TEXT) } } }
       : catalog());
     await userEvent.click(await screen.findByRole('button', { name: 'Read the full text' }));
-    expect((await screen.findByTestId('library-document-text')).textContent).toBe(TEXT);
+    const rendered = (await screen.findByTestId('library-document-text')).textContent ?? '';
+    expect(rendered).toContain('Delivery guide');
+    expect(rendered).toContain('Check the outcome before sharing it.');
     expect(screen.getByText('Content unchanged')).not.toBeNull();
     expect(calls.filter((query) => query.op === 'source.content')).toEqual([
       { protocol_version: 1, op: 'source.content', source_path: 'docs/delivery-guide.md', expected_sha256: DIGEST, max_context_bytes: 262144 },

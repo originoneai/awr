@@ -5,6 +5,7 @@ mod connections;
 pub mod delivery_sync;
 pub mod delivery_workers;
 mod directory;
+pub mod event_outbox;
 pub mod github_webhook;
 pub mod github_worker;
 pub mod local_git_worker;
@@ -12,6 +13,7 @@ mod mcp;
 mod oauth;
 mod portfolio;
 mod web;
+mod web_static;
 
 pub use crate::named_agent_host::{
     named_agent_host_capabilities, negotiate_named_adapter, usable_named_clients,
@@ -145,6 +147,7 @@ pub(crate) struct StateData {
     web_origins: Vec<String>,
     web_sessions: Arc<web::WebSessionStore>,
     oauth: Option<oauth::OAuthRuntime>,
+    event_outbox: event_outbox::EventOutbox,
     permits: Arc<tokio::sync::Semaphore>,
 }
 
@@ -153,12 +156,25 @@ pub fn router(
     actual: SocketAddr,
     store: WorkstreamReadStore,
 ) -> Result<Router, String> {
+    router_with_web_dist(config, actual, store, None)
+}
+
+pub fn router_with_web_dist(
+    config: ServiceConfig,
+    actual: SocketAddr,
+    store: WorkstreamReadStore,
+    web_dist: Option<&FilePath>,
+) -> Result<Router, String> {
+    let static_root = web_dist.map(web_static::WebStaticRoot::open).transpose()?;
     config.validate()?;
     let oauth = config
         .oauth
         .as_ref()
         .map(|c| oauth::OAuthRuntime::new(c, &config.projects))
         .transpose()?;
+    let event_webhooks = event_outbox::EventWebhooksConfig::from_environment(&config)?;
+    let event_outbox =
+        event_outbox::EventOutbox::start_with_env(event_webhooks, |name| std::env::var(name).ok())?;
     let mut hosts = config.allowed_hosts;
     if actual.ip().is_loopback() {
         hosts.push(actual.to_string());
@@ -179,6 +195,7 @@ pub fn router(
             oauth.as_ref().map(|runtime| runtime.store.clone()),
         )),
         oauth,
+        event_outbox,
         permits: Arc::new(tokio::sync::Semaphore::new(64)),
     });
     let mut router = Router::new()
@@ -237,6 +254,9 @@ pub fn router(
     router = router.merge(web::router(state.clone()));
     if state.oauth.is_some() {
         router = router.merge(oauth::router(state));
+    }
+    if let Some(static_root) = static_root {
+        router = router.merge(static_root.fallback_router());
     }
     Ok(router)
 }
@@ -396,7 +416,14 @@ pub(crate) async fn dispatch_authorized(
     )
     .await;
     match result {
-        Ok(Ok(value)) => response(StatusCode::OK, value),
+        Ok(Ok(value)) => {
+            if write {
+                state
+                    .event_outbox
+                    .emit_for_command(project, &action, work.as_deref(), &value);
+            }
+            response(StatusCode::OK, value)
+        }
         Ok(Err(error)) => {
             let (status, mut value) = command_failure(&action, error);
             if let Some(raw) = &raw {
@@ -1459,6 +1486,14 @@ pub(crate) fn session_end_rejection(action: &str, error: &PgError) -> Option<Val
 }
 
 pub async fn serve(path: &FilePath) -> Result<(), String> {
+    let web_dist = std::env::var_os("AWR_WEB_DIST").map(std::path::PathBuf::from);
+    serve_with_web_dist(path, web_dist.as_deref()).await
+}
+
+pub async fn serve_with_web_dist(
+    path: &FilePath,
+    web_dist: Option<&FilePath>,
+) -> Result<(), String> {
     let config = ServiceConfig::read(path)?;
     let workers = crate::config::DeliveryWorkerConfig::from_environment(&config)?;
     let git_workers = crate::config::LocalGitWorkerConfig::from_environment(&config)?;
@@ -1489,7 +1524,8 @@ pub async fn serve(path: &FilePath) -> Result<(), String> {
         github_workers.as_ref(),
         |name| std::env::var(name).ok(),
     )?;
-    let router = router(config.clone(), actual, store)?.merge(hooks.router());
+    let router =
+        router_with_web_dist(config.clone(), actual, store, web_dist)?.merge(hooks.router());
     let workers = delivery_workers::DeliveryWorkers::start_with_github(
         &config,
         workers,
@@ -1502,7 +1538,12 @@ pub async fn serve(path: &FilePath) -> Result<(), String> {
     hooks.connect(&workers.github_monitor());
     println!(
         "{}",
-        json!({"service":"awr-team-workstream","listen":actual.to_string(),"protocol_version":1})
+        json!({
+            "service": "awr-team-workstream",
+            "listen": actual.to_string(),
+            "protocol_version": 1,
+            "web_dist_enabled": web_dist.is_some()
+        })
     );
     serve_router_with_delivery_workers(listener, router, workers, shutdown_signal()).await
 }

@@ -168,11 +168,17 @@ describe('prototype inbox page', () => {
     expect(within(page).getByTestId('inbox-handback')).toBeTruthy();
     expect(within(page).getByTestId('freshness-badge')).toBeTruthy();
     expect(within(page).getByTestId('inbox-coverage')).toBeTruthy();
-    // Read-only page: the only buttons are queue selection and the copy button.
+    // Allowed buttons: queue selection, TGA-004 human action controls, and the copy button.
     const buttons = within(page).getAllByRole('button');
-    expect(buttons.map((button) => button.getAttribute('data-testid'))).toEqual(
-      Array.from({ length: buttons.length }, (_, index) => (index === buttons.length - 1 ? 'inbox-copy' : 'inbox-queue-row')),
-    );
+    const allowedIds = new Set([
+      'inbox-queue-row',
+      'tga004-approve',
+      'tga004-return',
+      'tga004-rescue',
+      'inbox-copy',
+    ]);
+    expect(buttons.map((button) => button.getAttribute('data-testid')).every((id) => id && allowedIds.has(id))).toBe(true);
+    expect(buttons.at(-1)?.getAttribute('data-testid')).toBe('inbox-copy');
     expect(findHumanLanguageViolations(page)).toEqual([]);
     expect(defaultVisibleText(page)).not.toMatch(/undefined|null|NaN/);
   });

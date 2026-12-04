@@ -1,3 +1,17 @@
+.settings-preferences-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ant-margin);
+  align-items: center;
+  justify-content: space-between;
+}
+
+.settings-preferences-group {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-margin-xs);
+}
+
 .settings-page {
   --settings-rail-width: 368px;
   --settings-duty-column: 72px;
