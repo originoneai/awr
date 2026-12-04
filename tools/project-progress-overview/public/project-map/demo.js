@@ -19,6 +19,7 @@
   function buildDemo(t) {
     const node = (key, name, status, deps = [], o = {}) => ({
       key, id: `demo-id-${key}`, title: t(`map.demo.${name}`), status, ready: false, archived: false, milestone: o.milestone || null,
+      goals: key.startsWith('DEMO-C-') || !o.milestone ? [] : (o.milestone === 'M2' ? ['DEMO-G-TWO'] : ['DEMO-G-ONE']),
       owner: o.owner || null, blocker: o.blocker ? t(`map.demo.${o.blocker}`) : null, next_action: null, waits: [],
       claims: o.claim ? [{ id: `claim-${key}`, agent_id: o.claim, session_id: `sess-${o.claim}`, acquired_at: GENERATED_MS - DAY, expires_at: GENERATED_MS + 3 * HOUR }] : [],
       diagnostics: (o.cancelled || []).map((k) => ({ code: 'dependency_not_completed', detail: 'required dependency has source status cancelled', work_item_key: k })),
@@ -71,7 +72,7 @@
       nodes, edges,
       goals: [{ id: 'DEMO-G-ONE', title: t('map.demo.goal_one'), status: 'active' }, { id: 'DEMO-G-TWO', title: t('map.demo.goal_two'), status: 'active' }],
       sessions, doctor: { ok: false, findings },
-      unavailable: snapshotLib.UNAVAILABLE.map((u) => ({ field: u.field, reason: u.reason })),
+      unavailable: snapshotLib.UNAVAILABLE.filter((u) => u.field !== 'node.goal').map((u) => ({ field: u.field, reason: u.reason })),
     };
     const config = {
       version: 1, stale_days: 7, project_goal: t('map.demo.project_goal'),

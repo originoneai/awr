@@ -54,6 +54,7 @@ function createFakeCli(snapshot, options = {}) {
         freshness_basis: flag(args, '--cached') ? 'last_recorded_source_state' : 'source_refresh', read_only: flag(args, '--cached'),
         nodes: snapshot.nodes.map((n) => {
           const node = { key: n.key, id: n.id, title: n.title, status: n.status, archived: n.archived, ready: n.ready, paths: [], diagnostics: n.diagnostics, active_claims: n.claims, source_ref };
+          if (Array.isArray(n.goals)) node.goals = n.goals;
           if (opts.nodeActivity) node.last_event_at = n.last_event_at;
           return node;
         }),
