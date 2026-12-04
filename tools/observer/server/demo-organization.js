@@ -2211,10 +2211,21 @@ function createDemoOrganization({ variant = 'full',
         return reply(projectId, query, { goal: goalRecord(goal), execution_authorized: false, as_of: asOf(projectId) });
       }
       case 'lessons.list': {
-        const lessons = data.lessons.filter((lesson) => lesson.project_id === projectId);
+        if (query.work_id) task(query.work_id, projectId);
+        const lessons = data.lessons.filter((lesson) => lesson.project_id === projectId
+          && (!query.work_id || lesson.source_task_id === query.work_id
+            || (lesson.usage_records || []).some((record) => record.task_id === query.work_id)));
         const result = page(lessons, query);
-        return reply(projectId, query, { items: result.items.map(lessonRecord), total: result.total,
-          next_cursor: result.next_cursor, truncated: result.truncated, execution_authorized: false, as_of: asOf(projectId) });
+        return reply(projectId, query, {
+          ...(query.work_id ? { work_id: query.work_id } : {}),
+          items: result.items.map(lessonRecord),
+          total: result.total,
+          next_cursor: result.next_cursor,
+          truncated: result.truncated,
+          use_for_personnel_evaluation: false,
+          execution_authorized: false,
+          as_of: asOf(projectId),
+        });
       }
       case 'lesson.inspect': {
         const lesson = lessonById.get(query.lesson_id);

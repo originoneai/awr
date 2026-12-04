@@ -12,23 +12,27 @@ import {
   Tag,
   Typography,
 } from 'antd';
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { LastReportText } from './LastReportText';
+import { LessonCardList } from './LessonCardList';
 import { WorkProgress } from './WorkProgress';
 import { ProgressReport } from './ProgressReport';
 import { NotReportedYet, ObservationEmpty, ObservationForbidden, PartialFailure } from './states';
 import { FieldLabel, ObservationValue } from './ObservationValue';
-import { deriveWorkState, describeProgressReport, documentLabel, workLabel } from '../core/observation';
+import { absoluteTimeText, deriveWorkState, describeProgressReport, documentLabel, workLabel } from '../core/observation';
 import { RecentChanges } from './RecentChanges';
 import { WorkResponsibility } from './WorkResponsibility';
 import { DependencyObservations } from './DependencyObservations';
 import { isAuthError } from '../lib/api';
-import { activityQueryOptions, reviewQueryOptions, workSnapshotQueryOptions } from '../lib/queries';
+import { activityQueryOptions, lessonsListQueryOptions, reviewQueryOptions, workSnapshotQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import type {
+  AcceptanceEvidence,
+  LessonsListData,
   ReviewData,
+  StructuredWaits,
   TeamActivityResponse,
   TeamReadResponse,
   TeamWork,
@@ -39,6 +43,47 @@ import type {
 type SnapshotQuery = UseQueryResult<TeamReadResponse<WorkSnapshotData>, unknown>;
 type ReviewQuery = UseQueryResult<TeamReadResponse<ReviewData>, unknown>;
 type ActivityQuery = UseQueryResult<TeamActivityResponse, unknown>;
+type LessonsQuery = UseQueryResult<TeamReadResponse<LessonsListData>, unknown>;
+
+type AcceptanceStatusKey = 'supported' | 'failed' | 'waiting' | 'no_bound_check' | 'not_started' | 'unknown';
+type AcceptanceReasonKey =
+  | 'bound_checks_passed_and_review_approved'
+  | 'bound_check_failed'
+  | 'review_returned'
+  | 'awaiting_current_candidate'
+  | 'facts_truncated'
+  | 'awaiting_review_approval'
+  | 'awaiting_bound_checks'
+  | 'no_bound_check'
+  | 'work_not_started'
+  | 'work_inactive';
+type CheckOutcomeKey = 'passed' | 'failed' | 'running' | 'unknown' | 'not_recorded';
+type WaitKindKey = 'person' | 'group' | 'external_party';
+
+const ACCEPTANCE_STATUS_COLORS: Record<AcceptanceStatusKey, string | undefined> = {
+  supported: 'success',
+  failed: 'error',
+  waiting: 'warning',
+  no_bound_check: undefined,
+  not_started: undefined,
+  unknown: undefined,
+};
+
+const ACCEPTANCE_REASONS = new Set<AcceptanceReasonKey>([
+  'bound_checks_passed_and_review_approved',
+  'bound_check_failed',
+  'review_returned',
+  'awaiting_current_candidate',
+  'facts_truncated',
+  'awaiting_review_approval',
+  'awaiting_bound_checks',
+  'no_bound_check',
+  'work_not_started',
+  'work_inactive',
+]);
+
+const CHECK_OUTCOMES = new Set<CheckOutcomeKey>(['passed', 'failed', 'running', 'unknown', 'not_recorded']);
+const WAIT_KINDS = new Set<WaitKindKey>(['person', 'group', 'external_party']);
 
 function Measured({ value, testId, field }: { value: unknown; testId?: string; field?: string }) {
   return <ObservationValue value={value} testId={testId} field={field} />;
@@ -86,6 +131,117 @@ function GoalValues({ values, project }: { values?: WorkContractValue[]; project
   );
 }
 
+function StructuredWaitsSection({ waits }: { waits?: StructuredWaits | null }) {
+  const { t, i18n } = useTranslation();
+  if (!waits || waits.status !== 'provided' || !waits.items || waits.items.length === 0) return null;
+  return (
+    <section data-testid="work-structured-waits">
+      <Flex justify="space-between" align="baseline" wrap gap={8}>
+        <Typography.Title level={5} style={{ marginBottom: 4 }}>{t('plan.detail.waitsTitle')}</Typography.Title>
+        <Typography.Text type="secondary">{t('plan.detail.waitsDeclaredNote')}</Typography.Text>
+      </Flex>
+      <List
+        size="small"
+        dataSource={waits.items}
+        renderItem={(item, idx) => {
+          const kindKey: WaitKindKey = WAIT_KINDS.has(item.waiting_on.kind)
+            ? item.waiting_on.kind
+            : 'external_party';
+          const sinceLabel = absoluteTimeText(item.since_unix_ms, { language: i18n.language }).text;
+          return (
+            <List.Item key={`${item.waiting_on.name}-${idx}`}>
+              <Flex vertical gap={4} style={{ width: '100%' }}>
+                <Space size={6} wrap>
+                  <Tag color="warning">{t(`plan.detail.waitsKind.${kindKey}`)}</Tag>
+                  <Typography.Text strong>{item.waiting_on.name}</Typography.Text>
+                  <Typography.Text type="secondary">
+                    {t('plan.detail.waitsSince', { time: sinceLabel })}
+                  </Typography.Text>
+                </Space>
+                <Typography.Text>{item.what}</Typography.Text>
+                <Typography.Text type="secondary">
+                  {t('plan.detail.waitsReleaseCondition', { condition: item.release_condition })}
+                </Typography.Text>
+              </Flex>
+            </List.Item>
+          );
+        }}
+      />
+    </section>
+  );
+}
+
+function AcceptanceEvidenceSection({ evidence }: { evidence?: AcceptanceEvidence | null }) {
+  const { t } = useTranslation();
+  if (!evidence || evidence.status !== 'provided' || !evidence.items || evidence.items.length === 0) return null;
+  return (
+    <div data-testid="work-acceptance-evidence" style={{ marginTop: 12 }}>
+      <div style={{ marginBottom: 6 }}>
+        <Typography.Text strong>{t('plan.detail.acceptanceEvidenceTitle')}</Typography.Text>
+      </div>
+      {evidence.facts_truncated ? (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 8 }}
+          message={t('plan.detail.acceptanceEvidenceTruncated')}
+        />
+      ) : null}
+      <List
+        size="small"
+        dataSource={evidence.items}
+        renderItem={(item, idx) => {
+          const statusKey: AcceptanceStatusKey = item.status in ACCEPTANCE_STATUS_COLORS
+            ? (item.status as AcceptanceStatusKey)
+            : 'unknown';
+          const reasonText = ACCEPTANCE_REASONS.has(item.reason as AcceptanceReasonKey)
+            ? t(`plan.detail.acceptanceEvidenceReason.${item.reason as AcceptanceReasonKey}`)
+            : null;
+          const outcomeCounts = new Map<CheckOutcomeKey, number>();
+          for (const check of item.checks) {
+            const key: CheckOutcomeKey = CHECK_OUTCOMES.has(check.outcome as CheckOutcomeKey)
+              ? (check.outcome as CheckOutcomeKey)
+              : 'unknown';
+            outcomeCounts.set(key, (outcomeCounts.get(key) ?? 0) + 1);
+          }
+          return (
+            <List.Item key={`${item.criterion}-${idx}`}>
+              <Flex vertical gap={4} style={{ width: '100%' }}>
+                <Flex justify="space-between" align="center" wrap gap={8}>
+                  <Typography.Text strong>{item.criterion}</Typography.Text>
+                  <Tag color={ACCEPTANCE_STATUS_COLORS[statusKey]}>
+                    {t(`plan.detail.acceptanceEvidenceStatus.${statusKey}`)}
+                  </Tag>
+                </Flex>
+                {reasonText ? <Typography.Text type="secondary">{reasonText}</Typography.Text> : null}
+                <Space size={6} wrap>
+                  {item.examples_count > 0 ? (
+                    <Typography.Text type="secondary">
+                      {t('plan.detail.acceptanceEvidenceExamples', {
+                        count: item.examples_count,
+                        positive: item.positive_examples,
+                        negative: item.negative_examples,
+                      })}
+                    </Typography.Text>
+                  ) : null}
+                  {[...outcomeCounts.entries()].map(([outcome, count]) => (
+                    <Tag
+                      key={outcome}
+                      color={outcome === 'passed' ? 'success' : outcome === 'failed' ? 'error' : undefined}
+                    >
+                      {t(`plan.detail.acceptanceCheckOutcome.${outcome}`)} × {count}
+                    </Tag>
+                  ))}
+                </Space>
+              </Flex>
+            </List.Item>
+          );
+        }}
+      />
+    </div>
+  );
+}
+
 function Requirements({ query, project }: { query: SnapshotQuery; project: string }) {
   const { t, i18n } = useTranslation();
   const data = query.data?.result.data;
@@ -130,8 +286,10 @@ function Requirements({ query, project }: { query: SnapshotQuery; project: strin
         <div>
           <div style={{ marginBottom: 4 }}><Typography.Text strong>{t('workbench.detail.acceptance')}</Typography.Text></div>
           <ContractValues values={contract?.acceptance} />
+          <AcceptanceEvidenceSection evidence={data?.acceptance_evidence} />
         </div>
       </section>
+      <StructuredWaitsSection waits={data?.observation?.structured_waits} />
       <section>
         <Typography.Title level={5}>{t('plan.detail.requiredSpecs')}</Typography.Title>
         {data?.required_specs ? (
@@ -240,6 +398,27 @@ function History({ query, project, workId }: { query: ActivityQuery; project: st
   );
 }
 
+function WorkLessons({ query }: { query: LessonsQuery }) {
+  const { t } = useTranslation();
+  const errorCode = (query.error as { code?: string } | null)?.code;
+  if (query.isPending) return <Spin />;
+  if (errorCode === 'Unsupported') {
+    return <Empty data-testid="work-lessons-unavailable" description={t('plan.detail.lessonsUnavailable')} />;
+  }
+  if (query.isError) {
+    return <PartialFailure errorCode={errorCode}><div /></PartialFailure>;
+  }
+  const items = query.data?.result.data.items ?? [];
+  if (items.length === 0) {
+    return <Empty data-testid="work-lessons-empty" description={t('plan.detail.lessonsEmpty')} />;
+  }
+  return (
+    <div data-testid="work-lessons">
+      <LessonCardList items={items} testId="work-lessons-list" />
+    </div>
+  );
+}
+
 /** The required project material and its current availability. */
 function SourceState({ query }: { query: SnapshotQuery }) {
   const { t, i18n } = useTranslation();
@@ -273,6 +452,7 @@ export function WorkDetailPanel({
 }) {
   const { t, i18n } = useTranslation();
   const { revoked } = useRevocation();
+  const [activeTab, setActiveTab] = useState('requirements');
   const workId = work?.key ?? null;
   const snapshot = useQuery(workSnapshotQueryOptions(
     work ? project : null,
@@ -286,6 +466,12 @@ export function WorkDetailPanel({
   const selectedRoundId = reviewRoundId ?? currentRoundId;
   const review = useQuery(reviewQueryOptions(work ? project : null, workId, selectedRoundId, revoked));
   const activity = useQuery(activityQueryOptions(work ? project : null, revoked, workId ?? undefined));
+  const lessons = useQuery(lessonsListQueryOptions(
+    work ? project : null,
+    workId,
+    revoked,
+    Boolean(work) && activeTab === 'lessons',
+  ));
 
   // Only the work-level read decides the whole panel's access: a Forbidden
   // from a review round of another work (stale/mistyped deep link) or from
@@ -312,7 +498,8 @@ export function WorkDetailPanel({
             </Space>
           </div>
           <Tabs
-            defaultActiveKey="requirements"
+            activeKey={activeTab}
+            onChange={setActiveTab}
             items={[
               {
                 key: 'requirements',
@@ -335,6 +522,11 @@ export function WorkDetailPanel({
                 key: 'outcomes',
                 label: t('plan.detail.outcomes'),
                 children: <ReviewOutcomes query={review} roundId={selectedRoundId} currentRoundId={currentRoundId} />,
+              },
+              {
+                key: 'lessons',
+                label: t('plan.detail.lessons'),
+                children: <WorkLessons query={lessons} />,
               },
               {
                 key: 'history',
