@@ -38,7 +38,7 @@
       "automatic_resume": false,
       "checkpoint": {
         "contract_matches_current": false,
-        "created_at_unix_ms": 1795422565580,
+        "created_at_unix_ms": 1796364845977,
         "id": "cp-session-a",
         "next_action": "continue alpha",
         "open_loops": []
@@ -92,11 +92,11 @@
         "recheck_on": "client, model or capability changes",
         "when": "client capabilities have not been declared"
       },
-      "last_activity_at_unix_ms": 1795422565580,
+      "last_activity_at_unix_ms": 1796364845977,
       "last_participation": {
         "actor_id": "agent",
         "actor_name": "Worker",
-        "at_unix_ms": 1795422565580,
+        "at_unix_ms": 1796364845977,
         "basis": "latest_recorded_session_activity",
         "client_id": "cli-a",
         "recorded_project_revision": "1",
@@ -110,7 +110,7 @@
       },
       "model": null,
       "observation_scope": "current_work_ownership",
-      "observed_at_unix_ms": 1795422565649,
+      "observed_at_unix_ms": 1796364846053,
       "pr_deliveries": [],
       "progress": null,
       "reporting": {
@@ -161,6 +161,15 @@
         "state": "active"
       },
       "session_execution": null,
+      "structured_waits": {
+        "checkpoint_id": null,
+        "contract_matches_current": null,
+        "grants_authority": false,
+        "items": null,
+        "provenance": "caller_declared",
+        "reported_at_unix_ms": null,
+        "status": "not_provided"
+      },
       "usage": null,
       "waiting_user": false,
       "work_id": "a",
@@ -215,8 +224,8 @@
       "consistency": "repeatable_read",
       "coordinator_epoch": "epoch-a",
       "project_revision": "3",
-      "queried_at_unix_ms": 1795422565649,
-      "source_snapshot_id": "01M83RCD5HKPAF2THMH3MDRM3B",
+      "queried_at_unix_ms": 1796364846053,
+      "source_snapshot_id": "01M8ZV0GW06V23AE0FKMWQVR2D",
       "version": 1
     },
     "title": "a",
@@ -249,6 +258,6 @@
   "protocol_version": 1,
   "scope_id": "main",
   "selection_basis": "work",
-  "source_snapshot_id": "01M83RCD5HKPAF2THMH3MDRM3B",
+  "source_snapshot_id": "01M8ZV0GW06V23AE0FKMWQVR2D",
   "workstream_id": "00000000000000000000000001"
 }
