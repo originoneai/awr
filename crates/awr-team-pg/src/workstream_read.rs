@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::{future::Future, pin::Pin};
 use tokio_postgres::{IsolationLevel, Transaction};
 
+mod acceptance_evidence;
 mod activity;
 mod artifact_segments;
 mod assignees;
@@ -19,6 +20,7 @@ mod decisions;
 mod delivery;
 mod dependencies;
 mod documents;
+mod goals;
 mod graph;
 mod guidance;
 mod handoffs;
@@ -79,6 +81,8 @@ pub(crate) const QUERIES: &[&str] = &[
     "documents.list",
     "document.history",
     "decisions.list",
+    "goals.list",
+    "goal.inspect",
     "updates.list",
     "update.inspect",
     "usage.summary",
@@ -115,6 +119,8 @@ pub struct WorkstreamQuery {
     pub decision_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
     pub evidence_id: Option<String>,
     pub review_round_id: Option<String>,
     /// Controlled source path relative to the active snapshot (TMCP-023).
@@ -149,6 +155,8 @@ impl WorkstreamQuery {
         "documents.list",
         "document.history",
         "decisions.list",
+        "goals.list",
+        "goal.inspect",
         "updates.list",
         "usage.summary",
         "work.prepare",
@@ -220,6 +228,7 @@ impl WorkstreamQuery {
             ("execution_id", &self.execution_id),
             ("handoff_id", &self.handoff_id),
             ("update_id", &self.update_id),
+            ("goal_id", &self.goal_id),
             ("recipient_person_id", &self.recipient_person_id),
             ("evidence_id", &self.evidence_id),
             ("review_round_id", &self.review_round_id),
@@ -284,6 +293,8 @@ impl WorkstreamQuery {
                 | "sources.inspect"
                 | "documents.list"
                 | "decisions.list"
+                | "goals.list"
+                | "goal.inspect"
                 | "updates.list"
                 | "review.rounds"
                 | "handoff.list"
@@ -420,6 +431,12 @@ impl WorkstreamQuery {
                 false,
             ),
             (
+                "goal_id",
+                self.goal_id.is_some(),
+                self.op == "goal.inspect",
+                false,
+            ),
+            (
                 "update_id",
                 self.update_id.is_some(),
                 self.op == "update.inspect",
@@ -498,6 +515,18 @@ impl WorkstreamQuery {
             self.op.as_str(),
             "capabilities" | "workstreams.list" | "work.inbox" | "updates.list" | "update.inspect"
         );
+        if matches!(self.op.as_str(), "goals.list" | "goal.inspect")
+            && (self.work_id.is_some() || self.session_id.is_some())
+        {
+            return Err(PgError::query_field(
+                if self.session_id.is_some() {
+                    "session_id"
+                } else {
+                    "work_id"
+                },
+                "unsupported",
+            ));
+        }
         let work_list = matches!(
             self.op.as_str(),
             "work.list" | "work.graph" | "work.search" | "planning.outcome" | "planning.candidates"
@@ -1128,6 +1157,7 @@ mod input_guidance_tests {
                 "claim.inspect" => input["claim_id"] = json!("claim"),
                 "execution.inspect" => input["execution_id"] = json!("execution"),
                 "handoff.inspect" => input["handoff_id"] = json!("handoff"),
+                "goal.inspect" => input["goal_id"] = json!("goal"),
                 "update.inspect" => input["update_id"] = json!("update"),
                 "evidence.inspect" => input["evidence_id"] = json!("evidence"),
                 "review.inspect" => input["review_round_id"] = json!("round"),
@@ -1516,6 +1546,8 @@ fn is_unscoped_read_op(op: &str) -> bool {
             | "updates.list"
             | "update.inspect"
             | "usage.summary"
+            | "goals.list"
+            | "goal.inspect"
             | "dependencies.list"
             | "handoff.list"
             | "audit.requests"
@@ -1625,6 +1657,9 @@ fn read_unscoped_op<'a>(
         if q.op == "usage.summary" {
             return Box::pin(usage::read(tx, tenant, project, auth, directory_auth, q)).await;
         }
+        if matches!(q.op.as_str(), "goals.list" | "goal.inspect") {
+            return Box::pin(goals::read(tx, tenant, project, auth, q)).await;
+        }
         if q.op == "dependencies.list" {
             return dependencies::read(tx, tenant, project, auth, q).await;
         }
@@ -1635,7 +1670,8 @@ fn read_unscoped_op<'a>(
             return activity::read(tx, tenant, project, auth, directory_auth, q).await;
         }
         if q.op == "capabilities" {
-            return Ok(capabilities_response(auth));
+            let identity = navigation::identity_with_person(tx, tenant, project, auth).await?;
+            return Ok(capabilities_response(identity));
         }
         if q.op == "workstreams.list" {
             let visible: Vec<_> = auth
@@ -1698,7 +1734,7 @@ fn read_unscoped_op<'a>(
 }
 
 #[inline(never)]
-fn capabilities_response(auth: &ReaderAuthority) -> Value {
+fn capabilities_response(identity: Value) -> Value {
     let mut caps = json!({
         "protocol":"awr-team-workstream","protocol_version":1,"queries":QUERIES,
         "commands":crate::workstream_command::COMMANDS,
@@ -1859,7 +1895,7 @@ fn capabilities_response(auth: &ReaderAuthority) -> Value {
             "default_raw_bytes":2048,"max_raw_bytes":WorkstreamQuery::MAX_ARTIFACT_SEGMENT_BYTES,
             "max_mcp_result_bytes":WorkstreamQuery::MAX_ARTIFACT_SEGMENT_WIRE_BYTES,
             "encoding":"base64","complete_read":"Follow next_query until end_of_artifact; concatenate contiguous ranges from 0 and verify the full length and sha256."});
-    caps["identity"] = navigation::identity(auth);
+    caps["identity"] = identity;
     caps["ordinary_decisions"] = json!({"version":1,"query":"decisions.list",
             "commands":["decision.request","decision.respond","decision.cancel"],
             "request_authority":"current_owned_live_claim","response_authority":"selected_current_member_and_owned_session",
@@ -2510,6 +2546,8 @@ fn read_prepare_or_snapshot<'a>(
                 "queried_at_unix_ms":observed["observed_at_unix_ms"]
             });
             data["observation"] = observed;
+            data["acceptance_evidence"] =
+                acceptance_evidence::evaluate(&contract, &data["observation"]);
             if serde_json::to_vec(&data)
                 .map_err(|_| PgError::SourceDivergence)?
                 .len()

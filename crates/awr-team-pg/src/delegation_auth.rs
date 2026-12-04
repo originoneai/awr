@@ -633,6 +633,8 @@ pub(crate) async fn resolve_agent_read_delegation(
                     | "sources.inspect"
                     | "documents.list"
                     | "decisions.list"
+                    | "goals.list"
+                    | "goal.inspect"
                     | "updates.list"
                     | "update.inspect"
                     | "usage.summary"
@@ -689,6 +691,8 @@ pub(crate) async fn resolve_agent_read_delegation(
                 | "decisions.list"
                 | "documents.list"
                 | "usage.summary"
+                | "goals.list"
+                | "goal.inspect"
         )
     {
         let mut scope = NavigationReadScope::default();

@@ -3,17 +3,85 @@ use awr_team::{AuthContext, authorize, execute, parse_envelope};
 use clap::{Args, Subcommand};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::io::Read;
 use std::path::Path;
 
 use crate::cli_failure::CliResult;
 use crate::remote::{load_profile, remote_name, team_err};
 
+pub mod binding;
 mod client;
+pub mod join;
 mod output;
+pub mod workflow;
 
 #[derive(Debug, Subcommand)]
 pub enum TeamCommand {
-    /// Show local capabilities, or authenticated service capabilities with --remote.
+    /// Join a remote Team project: verify access, write binding/credential, and init local companion.
+    Join(join::JoinArgs),
+    /// Pick up ready Team work: prepare, start session, acquire claim, and optionally bind local companion.
+    Pickup(workflow::PickupArgs),
+    /// Inspect latest session version and publish a Team checkpoint in one step.
+    SyncCheckpoint(workflow::SyncCheckpointArgs),
+    /// Register a PR and submit Team work for independent review in one step.
+    SubmitDelivery(workflow::SubmitDeliveryArgs),
+    /// Inspect the active review round and submit a Team review decision.
+    Review(workflow::ReviewArgs),
+    /// Save a checkpoint and propose a Team handoff in one step.
+    Handoff(workflow::HandoffArgs),
+    /// Diagnose Team work recovery/observation state and suggest the exact next action.
+    Recover(workflow::RecoverArgs),
+    /// Show project Team binding mode and optionally verify live service connectivity.
+    Status {
+        #[arg(long, value_parser = remote_name)]
+        remote: Option<String>,
+        /// Inspect local binding configuration without contacting the remote service.
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Send a raw JSON read query to the bound Team service (or --remote).
+    Query {
+        #[arg(long, value_parser = remote_name)]
+        remote: Option<String>,
+        /// JSON query body, or '-' to read from stdin.
+        #[arg(long)]
+        body: String,
+    },
+    /// Publish local companion progress explicitly to a remote Team session checkpoint.
+    PublishCheckpoint {
+        #[arg(long)]
+        client: String,
+        #[arg(long)]
+        external_session: String,
+        /// Remote Team session ID to checkpoint (falls back to saved binding.remote_session_id).
+        #[arg(long)]
+        session: Option<String>,
+        /// Stable request ID for idempotent Team submission.
+        #[arg(long)]
+        request_id: Option<String>,
+        #[arg(long, value_parser = remote_name)]
+        remote: Option<String>,
+        /// Preview the remote checkpoint payload without contacting the Team service.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Promote a private local personal item into a remote Team planning suggestion.
+    Promote {
+        /// Local personal item ID from `awr personal list`.
+        id: String,
+        /// Optional target Team workstream ID.
+        #[arg(long)]
+        workstream: Option<String>,
+        /// Stable request ID for idempotent Team submission.
+        #[arg(long)]
+        request_id: Option<String>,
+        #[arg(long, value_parser = remote_name)]
+        remote: Option<String>,
+        /// Preview the remote planning suggestion without contacting the Team service.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show local capabilities, or authenticated service capabilities with --remote or .awr/team-binding.json.
     Capabilities {
         #[arg(long, value_parser = remote_name)]
         remote: Option<String>,
@@ -140,8 +208,9 @@ pub enum CommandRead {
 
 #[derive(Debug, Args)]
 pub struct RemoteArgs {
+    /// Named remote profile; omit to use the project's .awr/team-binding.json.
     #[arg(long, value_name = "NAME", value_parser = remote_name)]
-    remote: String,
+    remote: Option<String>,
 }
 
 #[derive(Debug, Default, Args)]
@@ -318,7 +387,72 @@ impl QueryRequest {
 
 pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
     let (remote, query) = match command {
+        TeamCommand::Join(args) => return join::run(project, args, json),
+        TeamCommand::Pickup(args) => return workflow::run_pickup(project, args, json),
+        TeamCommand::SyncCheckpoint(args) => {
+            return workflow::run_sync_checkpoint(project, args, json);
+        }
+        TeamCommand::SubmitDelivery(args) => {
+            return workflow::run_submit_delivery(project, args, json);
+        }
+        TeamCommand::Review(args) => return workflow::run_review(project, args, json),
+        TeamCommand::Handoff(args) => return workflow::run_handoff(project, args, json),
+        TeamCommand::Recover(args) => return workflow::run_recover(project, args, json),
+        TeamCommand::Status { remote, offline } => {
+            return run_status(project, remote.as_deref(), *offline, json);
+        }
+        TeamCommand::Query { remote, body } => {
+            let payload = parse_json_body(body)?;
+            let (client, _) = resolve_team_client(project, remote.as_deref())?;
+            let value = client.query_raw(&payload)?;
+            print_value(&value, json);
+            return Ok(());
+        }
+        TeamCommand::PublishCheckpoint {
+            client,
+            external_session,
+            session,
+            request_id,
+            remote,
+            dry_run,
+        } => {
+            return run_publish_checkpoint(
+                project,
+                client,
+                external_session,
+                session.as_deref(),
+                request_id.as_deref(),
+                remote.as_deref(),
+                *dry_run,
+                json,
+            );
+        }
+        TeamCommand::Promote {
+            id,
+            workstream,
+            request_id,
+            remote,
+            dry_run,
+        } => {
+            return run_promote(
+                project,
+                id,
+                workstream.as_deref(),
+                request_id.as_deref(),
+                remote.as_deref(),
+                *dry_run,
+                json,
+            );
+        }
         TeamCommand::Capabilities { remote: None } => {
+            if let Some(binding) = binding::load_project_binding(project)? {
+                let client = client::TeamClient::from_binding(project, &binding)?;
+                let query = QueryRequest::new("capabilities");
+                let value = client.query(&query)?;
+                output::validate(query.op, &value)?;
+                output::print(query.op, &binding.project_key, &value, json);
+                return Ok(());
+            }
             let auth = auth_from_profile(None)?;
             let value = execute(
                 "cli",
@@ -335,47 +469,47 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
             return Ok(());
         }
         TeamCommand::Capabilities { remote: Some(name) } => {
-            (name.as_str(), QueryRequest::new("capabilities"))
+            (Some(name.as_str()), QueryRequest::new("capabilities"))
         }
         TeamCommand::Workstream {
             command: WorkstreamCommand::List(args),
         } => (
-            args.remote.remote.as_str(),
+            args.remote.remote.as_deref(),
             QueryRequest::new("workstreams.list").page(&args.page),
         ),
         TeamCommand::Work { command } => match command {
             WorkCommand::Next(args) => (
-                args.remote.remote.as_str(),
+                args.remote.remote.as_deref(),
                 QueryRequest::new("work.next").page(&args.page),
             ),
             WorkCommand::Inbox { navigation, budget } => {
                 let mut query = QueryRequest::new("work.inbox").page(&navigation.page);
                 query.max_context_bytes = budget.max_context_bytes;
-                (navigation.remote.remote.as_str(), query)
+                (navigation.remote.remote.as_deref(), query)
             }
             WorkCommand::List(args) => (
-                args.navigation.remote.remote.as_str(),
+                args.navigation.remote.remote.as_deref(),
                 QueryRequest::new("work.list").list(args),
             ),
             WorkCommand::Search { text, list } => {
                 let mut query = QueryRequest::new("work.search").list(list);
                 query.search = Some(text.clone());
-                (list.navigation.remote.remote.as_str(), query)
+                (list.navigation.remote.remote.as_deref(), query)
             }
             WorkCommand::Prepare(args) => (
-                args.remote.remote.as_str(),
+                args.remote.remote.as_deref(),
                 QueryRequest::new("work.prepare").detail(args),
             ),
             WorkCommand::Snapshot(args) => (
-                args.remote.remote.as_str(),
+                args.remote.remote.as_deref(),
                 QueryRequest::new("work.snapshot").detail(args),
             ),
             WorkCommand::Observe(args) => (
-                args.remote.remote.as_str(),
+                args.remote.remote.as_deref(),
                 QueryRequest::new("work.observe").detail(args),
             ),
             WorkCommand::Recovery(args) => (
-                args.remote.remote.as_str(),
+                args.remote.remote.as_deref(),
                 QueryRequest::new("work.recovery").scope(
                     args.selection.work.as_deref(),
                     args.selection.session.as_deref(),
@@ -392,7 +526,7 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
                     workstream,
                 },
         } => (
-            remote.remote.as_str(),
+            remote.remote.as_deref(),
             QueryRequest::new("session.inspect").scope(work.as_deref(), Some(session), *workstream),
         ),
         TeamCommand::Claim {
@@ -400,14 +534,14 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
         } => {
             let mut query = QueryRequest::new("claim.inspect").record(scope);
             query.claim_id = Some(claim.clone());
-            (scope.remote.remote.as_str(), query)
+            (scope.remote.remote.as_deref(), query)
         }
         TeamCommand::Execution {
             command: ExecutionCommand::Inspect { execution, scope },
         } => {
             let mut query = QueryRequest::new("execution.inspect").record(scope);
             query.execution_id = Some(execution.clone());
-            (scope.remote.remote.as_str(), query)
+            (scope.remote.remote.as_deref(), query)
         }
         TeamCommand::Command {
             read: Some(CommandRead::Inspect { request, scope }),
@@ -415,7 +549,7 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
         } => {
             let mut query = QueryRequest::new("command.inspect").record(scope);
             query.request_id = Some(request.clone());
-            (scope.remote.remote.as_str(), query)
+            (scope.remote.remote.as_deref(), query)
         }
         TeamCommand::Command {
             read: None,
@@ -423,9 +557,15 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
             body,
             offline,
         } => {
-            let parsed: Value =
-                serde_json::from_str(body.as_deref().expect("clap requires legacy body"))
-                    .map_err(|e| Error::InvalidInput(e.to_string()))?;
+            let parsed = parse_json_body(body.as_deref().expect("clap requires legacy body"))?;
+            if !offline && remote.is_none() {
+                if let Some(binding) = binding::load_project_binding(project)? {
+                    let client = client::TeamClient::from_binding(project, &binding)?;
+                    let value = client.command_raw(&parsed)?;
+                    print_value(&value, json);
+                    return Ok(());
+                }
+            }
             let profile = remote
                 .as_deref()
                 .map(|name| load_profile(project, name))
@@ -441,10 +581,127 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
             return Ok(());
         }
     };
-    let profile = load_profile(project, remote)?;
-    let value = client::TeamClient::new(&profile)?.query(&query)?;
+    let (client, label) = resolve_team_client(project, remote)?;
+    let value = client.query(&query)?;
     output::validate(query.op, &value)?;
-    output::print(query.op, remote, &value, json);
+    output::print(query.op, &label, &value, json);
+    Ok(())
+}
+
+pub(crate) fn send_binding_command(
+    project: &Path,
+    binding: &binding::TeamBinding,
+    payload: &Value,
+) -> CliResult<Value> {
+    let client = client::TeamClient::from_binding(project, binding)?;
+    client.command_raw(payload)
+}
+
+fn resolve_team_client(
+    project: &Path,
+    remote: Option<&str>,
+) -> CliResult<(client::TeamClient, String)> {
+    if let Some(name) = remote {
+        let profile = load_profile(project, name)?;
+        return Ok((client::TeamClient::new(&profile)?, name.to_owned()));
+    }
+    if let Some(binding) = binding::load_project_binding(project)? {
+        let label = binding.project_key.clone();
+        return Ok((client::TeamClient::from_binding(project, &binding)?, label));
+    }
+    Err(Error::InvalidInput(
+        "no Team remote specified and no .awr/team-binding.json found; pass --remote <NAME> or bind this project to a Team service".into(),
+    )
+    .into())
+}
+
+fn parse_json_body(raw: &str) -> Result<Value> {
+    let text = if raw == "-" {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf).map_err(|e| {
+            Error::InvalidInput(format!("failed to read JSON body from stdin: {e}"))
+        })?;
+        buf
+    } else {
+        raw.to_owned()
+    };
+    serde_json::from_str(&text).map_err(|e| Error::InvalidInput(e.to_string()))
+}
+
+fn run_status(
+    project: &Path,
+    remote: Option<&str>,
+    offline: bool,
+    json_output: bool,
+) -> CliResult<()> {
+    let root = project
+        .canonicalize()
+        .unwrap_or_else(|_| project.to_path_buf());
+    let binding = binding::load_project_binding(&root)?;
+    let companion = awr_store::LocalCompanionStore::summary_if_exists(&root).ok();
+    let mode = if binding.is_some() || remote.is_some() {
+        "team_connected"
+    } else {
+        "personal"
+    };
+    let live = if offline || mode == "personal" {
+        None
+    } else {
+        match resolve_team_client(&root, remote)
+            .and_then(|(client, _)| client.query(&QueryRequest::new("capabilities")))
+        {
+            Ok(caps) => Some(json!({
+                "connected": true,
+                "offline_fallback": false,
+                "identity": caps.get("identity").cloned().unwrap_or(Value::Null),
+                "protocol_version": caps.get("protocol_version").cloned().unwrap_or(Value::Null),
+                "query_count": caps.get("queries").and_then(Value::as_array).map(|a| a.len()),
+                "command_count": caps.get("commands").and_then(Value::as_array).map(|a| a.len()),
+            })),
+            Err(_) => Some(json!({
+                "connected": false,
+                "offline_fallback": true,
+                "note": "Remote Team service is currently unreachable; local companion (`awr personal`, `awr client`) remains fully usable.",
+            })),
+        }
+    };
+    let payload = json!({
+        "ok": true,
+        "authority_mode": mode,
+        "remote": remote,
+        "team_binding": binding.as_ref().map(|b| b.summary_json()),
+        "local_companion": companion,
+        "live": live,
+    });
+    if json_output {
+        println!("{payload}");
+    } else if mode == "personal" {
+        println!("Authority mode: personal (no active .awr/team-binding.json)");
+    } else {
+        println!("Authority mode: team_connected");
+        if let Some(b) = &binding {
+            println!("  Project: {} ({})", b.project_key, b.mcp_url);
+            if let Some(web) = &b.web_url {
+                println!("  Web:     {web}");
+            }
+            if let Some(actor) = &b.actor_id {
+                println!("  Actor:   {actor}");
+            }
+        }
+        if let Some(l) = &live {
+            if l["connected"] == true {
+                println!(
+                    "  Service: connected (queries={}, commands={})",
+                    l["query_count"].as_u64().unwrap_or(0),
+                    l["command_count"].as_u64().unwrap_or(0)
+                );
+            } else {
+                println!("  Service: offline (degraded cleanly to local companion)");
+            }
+        } else {
+            println!("  Service: offline check skipped (--offline)");
+        }
+    }
     Ok(())
 }
 
@@ -480,6 +737,158 @@ fn auth_from_profile(profile: Option<&awr_team::RemoteProfile>) -> Result<AuthCo
         actor_id: "cli".into(),
         client_id: "awr-cli".into(),
     })
+}
+
+fn run_publish_checkpoint(
+    project: &Path,
+    client_name: &str,
+    external_session: &str,
+    remote_session: Option<&str>,
+    request_id: Option<&str>,
+    remote: Option<&str>,
+    dry_run: bool,
+    json_output: bool,
+) -> CliResult<()> {
+    let root = project
+        .canonicalize()
+        .map_err(|e| Error::Storage(e.to_string()))?;
+    let store = awr_store::LocalCompanionStore::open(&root)?;
+    let local = store
+        .get_binding(client_name, external_session)?
+        .ok_or_else(|| {
+            Error::NotFound(format!(
+                "local companion binding for ({client_name}, {external_session}); run `awr client bind` first"
+            ))
+        })?;
+    let target_session = remote_session
+        .or(local.remote_session_id.as_deref())
+        .ok_or_else(|| {
+            Error::InvalidInput(
+                "provide --session <REMOTE_SESSION_ID> (or bind with --session first)".into(),
+            )
+        })?;
+    let req_id = request_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("companion-ckpt-{}", Id::new()));
+    let summary = local
+        .digest
+        .clone()
+        .or_else(|| local.next_action.clone())
+        .unwrap_or_else(|| format!("Local companion checkpoint for {}", local.work_ref));
+    let payload = json!({
+        "protocol_version": 1,
+        "request_id": req_id,
+        "op": "session.checkpoint",
+        "session_id": target_session,
+        "work_id": local.work_ref,
+        "summary": summary,
+        "next_action": local.next_action,
+        "open_loops": local.open_loops,
+        "provenance": {
+            "source": "local_companion",
+            "client": client_name,
+            "external_session": external_session,
+        }
+    });
+    if dry_run {
+        let preview = json!({
+            "ok": true,
+            "dry_run": true,
+            "published": false,
+            "payload": payload,
+        });
+        print_value(&preview, json_output);
+        return Ok(());
+    }
+    let (client, _) = resolve_team_client(&root, remote)?;
+    let response = client.command_raw(&payload)?;
+    let updated =
+        store.mark_binding_published(client_name, external_session, target_session, &req_id)?;
+    let result = json!({
+        "ok": true,
+        "dry_run": false,
+        "published": true,
+        "request_id": req_id,
+        "binding": updated,
+        "remote_response": response,
+    });
+    print_value(&result, json_output);
+    Ok(())
+}
+
+fn run_promote(
+    project: &Path,
+    item_id: &str,
+    workstream: Option<&str>,
+    request_id: Option<&str>,
+    remote: Option<&str>,
+    dry_run: bool,
+    json_output: bool,
+) -> CliResult<()> {
+    let root = project
+        .canonicalize()
+        .map_err(|e| Error::Storage(e.to_string()))?;
+    let store = awr_store::LocalCompanionStore::open(&root)?;
+    let item = store
+        .get_note(item_id)?
+        .ok_or_else(|| Error::NotFound(format!("personal item {item_id}")))?;
+    if !dry_run && item.status == "promoted" {
+        return Err(Error::RuleViolation(format!(
+            "personal item {item_id} was already promoted ({})",
+            item.promoted_ref.as_deref().unwrap_or("unknown")
+        ))
+        .into());
+    }
+    let binding = binding::load_project_binding(&root)?;
+    let ws = workstream
+        .map(str::to_owned)
+        .or_else(|| binding.as_ref().and_then(|b| b.workstream_id.clone()));
+    let req_id = request_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("companion-promote-{}", Id::new()));
+    let payload = json!({
+        "protocol_version": 1,
+        "request_id": req_id,
+        "op": "planning.suggest",
+        "workstream_id": ws,
+        "title": item.title,
+        "summary": item.body,
+        "related_work_id": item.work_ref,
+        "provenance": {
+            "source": "personal_companion_note",
+            "local_item_id": item.id,
+            "local_kind": item.kind,
+        }
+    });
+    if dry_run {
+        let preview = json!({
+            "ok": true,
+            "dry_run": true,
+            "promoted": false,
+            "payload": payload,
+        });
+        print_value(&preview, json_output);
+        return Ok(());
+    }
+    let (client, _) = resolve_team_client(&root, remote)?;
+    let response = client.command_raw(&payload)?;
+    let promoted_ref = response
+        .get("suggestion_id")
+        .or_else(|| response.get("request_id"))
+        .and_then(Value::as_str)
+        .unwrap_or(&req_id)
+        .to_owned();
+    let updated = store.mark_note_promoted(item_id, &promoted_ref)?;
+    let result = json!({
+        "ok": true,
+        "dry_run": false,
+        "promoted": true,
+        "promoted_ref": promoted_ref,
+        "item": updated,
+        "remote_response": response,
+    });
+    print_value(&result, json_output);
+    Ok(())
 }
 
 fn print_value(value: &Value, json: bool) {

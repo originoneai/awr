@@ -267,6 +267,7 @@
       nodes.set(n.key, {
         id: n.key, short: n.display_key === undefined ? shortKey(n.key, cfg) : n.display_key, title: n.title, status: n.status, vis, lane: laneOfKey(n.key), deps,
         owner: cancelled ? null : n.owner,
+        goals: Array.isArray(n.goals) ? [...n.goals] : [],
         live: n.claims.length > 0 && !cancelled, idle: cancelled ? null : idle, blocker: cancelled ? null : n.blocker, milestone: n.milestone,
       });
     }

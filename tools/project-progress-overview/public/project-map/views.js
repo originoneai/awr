@@ -38,6 +38,14 @@
 
   function createViews(t, { productOnly = false } = {}) {
     const kit = createKit(t, { productOnly });
+
+    /** One faint line naming the recorded goals, or null when this work supports none. */
+    function goalLine(meta, node) {
+      const ids = node.goals || [];
+      if (!ids.length) return null;
+      const titles = ids.map((id) => (meta.goals[id] && meta.goals[id].title) || id);
+      return [t('map.card.goal', { goals: titles.join(t('map.join.list')) }), FAINT];
+    }
     const { ST } = kit;
 
     /** ['OPS-001','OPS-002'] -> 'OPS-001/002' (works on the shortened keys). */
@@ -138,6 +146,8 @@
 
       const cardOf = (n, { owner = false, tag = null, lines = [], prereq = false } = {}) => (x, y, w) => {
         const ls = [...lines];
+        const goal = goalLine(meta, n);
+        if (goal) ls.unshift(goal);
         if (prereq) {
           const unmet = n.deps.filter((d) => nodes.get(d).status !== 'completed');
           if (unmet.length) ls.push([t(productOnly ? 'map.card.prereq_count' : 'map.card.prereq', { count: unmet.length, keys: compress(unmet.map(shortOf)) }), FAINT]);
@@ -191,7 +201,7 @@
           col.put((x, y, w) => kit.card(x, y, w, {
             vis: 'blocked', nid: `${shortOf(c)} → ${shortOf(depsOf[0])}`, full: `${c} <- ${depsOf[0]}`, key: c,
             title: t(productOnly ? 'map.defect.product_title' : 'map.defect.title', { count: depsOf.length, key: shortOf(c) }), tag: t('map.defect.tag'), compact: true, titleSize: 11.5,
-            lines: [[t('map.defect.line', { count: down.size }), RED]],
+            lines: [goalLine(meta, nodes.get(c)), [t('map.defect.line', { count: down.size }), RED]].filter(Boolean),
           }));
         }
         for (const vis of GROUP_ORDER) {
@@ -399,8 +409,10 @@
       const { nodes, meta } = model;
       const nd = nodes.get(n);
       const tag = nd.vis === 'stalled' ? (nd.idle !== null ? t('map.card.stalled_idle', { days: f0(nd.idle) }) : ST.stalled.label) : null;
+      const goal = goalLine(meta, nd);
       return (x, y) => kit.card(x, y, w, {
         vis: nd.vis, nid: nd.short, full: nd.id, key: nd.id, title: nd.title, owner: nd.vis === 'developing' || nd.vis === 'stalled' ? nd.owner : null,
+        lines: goal ? [goal] : [],
         tag, compact: true, titleSize: size, tmax, stuck: meta.stuck.has(n), opaque: true,
       });
     }

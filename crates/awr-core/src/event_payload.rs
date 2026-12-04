@@ -377,7 +377,10 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty() && s.len() <= 512),
             "gate" if kind == "client.gate" => {
-                matches!(value.as_str(), Some("write" | "completion"))
+                matches!(
+                    value.as_str(),
+                    Some("write" | "completion" | "lifecycle_enforcement")
+                )
             }
             "decision" if kind == "client.gate" => {
                 matches!(value.as_str(), Some("ask" | "deny" | "block_stop"))

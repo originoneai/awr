@@ -210,9 +210,11 @@ fn capability_modes_advertise_the_finite_writers() {
         assert_eq!(adapter["read"], true);
         assert_eq!(
             adapter["lossless_field_write"],
-            adapter["id"] == "yaml-ledger-v1" || adapter["id"] == "markdown-ledger-v1"
+            adapter["id"] == "yaml-ledger-v1"
+                || adapter["id"] == "yaml-directory-v1"
+                || adapter["id"] == "markdown-ledger-v1"
         );
-        if adapter["id"] == "yaml-ledger-v1" {
+        if adapter["id"] == "yaml-ledger-v1" || adapter["id"] == "yaml-directory-v1" {
             assert_eq!(adapter["write_mode"], "lossless_supported_fields");
         } else if adapter["id"] == "markdown-ledger-v1" {
             assert_eq!(adapter["write_mode"], "stable_id_table_or_checklist");
