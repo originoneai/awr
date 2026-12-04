@@ -237,8 +237,9 @@ path and provides instructions for your Agent. **Delete** hides a card persisten
 Use **Refresh projects** when needed; the list does not poll every minute.
 
 Opening a project reads its latest recorded SQLite state. **Sync project sources**
-is the explicit action for importing source-file changes. The local workspace is
-an observation surface; your Agent continues to manage work through CLI/MCP.
+is the explicit action for importing source-file changes. On `main`, select **Change task status**
+beside the current status to cancel a task or confirm completion for work covered
+by the project’s ordinary-work policy.
 
 ## Architecture
 

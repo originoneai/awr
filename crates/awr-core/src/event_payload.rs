@@ -525,6 +525,8 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
             "host_edit" => serde_json::from_value::<crate::HostEditBinding>(value.clone())
                 .is_ok_and(|h| {
                     h.validate().is_ok()
+                        && (kind != "work.cancelled"
+                            || h.action == crate::HostEditAction::CancelWork)
                         && (kind != "work.draft_activated"
                             || h.action == crate::HostEditAction::ActivateDraft)
                         && (kind != "work.ordinary_confirmed"
