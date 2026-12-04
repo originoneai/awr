@@ -89,8 +89,7 @@ fn run_team_finish(
                 .as_ref()
                 .and_then(|b| b.remote_session_id.clone())
         })
-        .or_else(|| matched_binding.as_ref().map(|b| b.external_session.clone()))
-        .unwrap_or_else(|| "cli-finish".to_owned());
+        .or_else(|| matched_binding.as_ref().map(|b| b.external_session.clone()));
 
     let reason = args.reason.clone().unwrap_or_else(|| args.summary.clone());
     let req_id = format!("awr-finish-{}", Id::new());
@@ -98,33 +97,40 @@ fn run_team_finish(
         Some(sha) => format!("{} (commit: {sha})", args.summary),
         None => args.summary.clone(),
     };
-    let payload = json!({
-        "protocol_version": 1,
-        "request_id": req_id,
-        "op": "session.checkpoint",
-        "session_id": target_session,
-        "work_id": work_ref,
-        "summary": digest_summary,
-        "reason": reason,
-        "commit_sha": head_sha,
-        "next_action": "Finished and closed via awr finish",
-        "open_loops": [],
-        "provenance": {
-            "source": "awr_finish",
-            "client": matched_binding.as_ref().map(|b| b.client.as_str()),
-            "external_session": matched_binding.as_ref().map(|b| b.external_session.as_str()),
-            "commit_sha": head_sha,
-        }
-    });
+    let next_action = args
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Finished and closed via awr finish");
+    let artifacts: Vec<(&str, &str)> = head_sha
+        .as_deref()
+        .map(|sha| vec![("git_commit", sha)])
+        .unwrap_or_default();
+    let ckpt_input = crate::team::workflow::TeamCheckpointInput {
+        request_id: &req_id,
+        work_id: &work_ref,
+        session_id: target_session.as_deref(),
+        next_action,
+        open_loops: &[],
+        phase: "ready_for_review",
+        summary: &digest_summary,
+        artifacts: &artifacts,
+    };
 
     if args.dry_run {
+        let payload = crate::team::workflow::build_dry_run_checkpoint_command(
+            team_binding.workstream_id.as_deref(),
+            &ckpt_input,
+        );
+        let session_label = target_session.as_deref().unwrap_or("<from work.recovery>");
         let preview = json!({
             "ok": true,
             "authority_mode": "team_connected",
             "dry_run": true,
             "published": false,
             "work": work_ref,
-            "session_id": target_session,
+            "session_id": session_label,
             "commit_sha": head_sha,
             "summary": args.summary,
             "reason": reason,
@@ -137,7 +143,7 @@ fn run_team_finish(
                 "Dry run (team_connected: {})\nWork: {}\nSession: {}\nCommit: {}\nSummary: {}",
                 team_binding.project_key,
                 work_ref,
-                target_session,
+                session_label,
                 head_sha.as_deref().unwrap_or("none"),
                 args.summary
             ),
@@ -146,7 +152,8 @@ fn run_team_finish(
         return Ok(());
     }
 
-    let remote_response = crate::team::send_binding_command(root, team_binding, &payload)?;
+    let (resolved_session, remote_response) =
+        crate::team::submit_binding_checkpoint(root, team_binding, &ckpt_input)?;
     let published_ref = match &head_sha {
         Some(sha) => format!("{req_id}@{sha}"),
         None => req_id.clone(),
@@ -155,7 +162,7 @@ fn run_team_finish(
         let updated = store.mark_binding_finished(
             &binding.client,
             &binding.external_session,
-            &target_session,
+            &resolved_session,
             &published_ref,
         )?;
         let _ = store.record_hook_event(
@@ -180,7 +187,7 @@ fn run_team_finish(
         "published": true,
         "closure_status": "published",
         "work": work_ref,
-        "session_id": target_session,
+        "session_id": resolved_session,
         "commit_sha": head_sha,
         "summary": args.summary,
         "request_id": req_id,
@@ -193,7 +200,7 @@ fn run_team_finish(
             "Finished (team_connected: {})\nWork: {}\nSession: {}\nCommit: {}\nRequest: {}\nSummary: {}",
             team_binding.project_key,
             work_ref,
-            target_session,
+            resolved_session,
             head_sha.as_deref().unwrap_or("none"),
             req_id,
             args.summary

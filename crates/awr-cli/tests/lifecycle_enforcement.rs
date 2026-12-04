@@ -215,14 +215,47 @@ fn spawn_command_server(
                 .map(|l| l.split_once(':').unwrap().1.trim().to_string())
                 .unwrap_or_default();
             let body: Value = serde_json::from_slice(&buf[end..end + content_len]).unwrap();
-            tx.send((path, auth, body.clone())).unwrap();
+            tx.send((path.clone(), auth, body.clone())).unwrap();
 
-            let resp = json!({
-                "ok": true,
-                "op": body["op"],
-                "request_id": body["request_id"],
-                "project_revision": 42
-            });
+            let resp = if path.ends_with("/query") && body["op"] == "work.prepare" {
+                json!({
+                    "protocol_version": 1,
+                    "workstream_id": "01J00000000000000000000001",
+                    "authority_version": "2",
+                    "coordinator_epoch": "epoch-finish-1",
+                    "project_revision": "41",
+                    "data": {
+                        "work_id": body["work_id"],
+                        "contract_hash": "a".repeat(64),
+                        "ownership_version": "1",
+                        "context_hash": "b".repeat(64),
+                        "runtime": { "state": "open", "work_version": "1" }
+                    }
+                })
+            } else if path.ends_with("/query") && body["op"] == "session.inspect" {
+                json!({
+                    "protocol_version": 1,
+                    "project_revision": "41",
+                    "data": {
+                        "items": [{
+                            "session_id": body["session_id"],
+                            "state": "active",
+                            "session_version": "3"
+                        }]
+                    }
+                })
+            } else {
+                json!({
+                    "ok": true,
+                    "op": body["op"],
+                    "request_id": body["request_id"],
+                    "project_revision": "42",
+                    "data": {
+                        "session_id": body["args"]["session_id"],
+                        "session_version": "4"
+                    }
+                })
+            };
             let bytes = serde_json::to_vec(&resp).unwrap();
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -461,7 +494,7 @@ fn awr_finish_dry_run_and_live_in_team_connected_mode() {
     let dir = TempDir::new("team-finish");
     let root = dir.path();
     let head_sha = init_git_repo(root);
-    let (base_url, rx, server) = spawn_command_server(1);
+    let (base_url, rx, server) = spawn_command_server(3);
 
     let awr_dir = root.join(".awr");
     fs::create_dir_all(awr_dir.join("team")).unwrap();
@@ -556,14 +589,37 @@ fn awr_finish_dry_run_and_live_in_team_connected_mode() {
             .contains(&head_sha)
     );
 
+    let (q1_path, q1_auth, q1_body) = rx.recv().unwrap();
+    assert_eq!(q1_path, "/v1/projects/demo/query");
+    assert_eq!(q1_auth, "Bearer tok_finish_team_123");
+    assert_eq!(q1_body["op"], "work.prepare");
+
+    let (q2_path, q2_auth, q2_body) = rx.recv().unwrap();
+    assert_eq!(q2_path, "/v1/projects/demo/query");
+    assert_eq!(q2_auth, "Bearer tok_finish_team_123");
+    assert_eq!(q2_body["op"], "session.inspect");
+
     let (path, auth, body) = rx.recv().unwrap();
     assert_eq!(path, "/v1/projects/demo/command");
     assert_eq!(auth, "Bearer tok_finish_team_123");
     assert_eq!(body["op"], "session.checkpoint");
     assert_eq!(body["work_id"], "AWR-LC-001");
-    assert_eq!(body["commit_sha"], head_sha);
+    assert_eq!(body["workstream_id"], "01J00000000000000000000001");
+    assert_eq!(body["coordinator_epoch"], "epoch-finish-1");
+    assert_eq!(body["expected_project_revision"], "41");
+    assert_eq!(body["expected_authority_version"], "2");
+    assert_eq!(body["expected_ownership_version"], "1");
+    assert_eq!(body["expected_contract_hash"], "a".repeat(64));
+    assert_eq!(body["args"]["session_id"], "01J123456789ABCDEFGHJKMNPQ");
+    assert_eq!(body["args"]["expected_session_version"], "3");
+    assert_eq!(body["args"]["context_hash"], "b".repeat(64));
+    assert_eq!(body["args"]["progress"]["phase"], "ready_for_review");
+    assert_eq!(
+        body["args"]["progress"]["artifacts"],
+        json!([{"label": "git_commit", "reference": head_sha}])
+    );
     assert!(
-        body["summary"]
+        body["args"]["progress"]["summary"]
             .as_str()
             .unwrap()
             .contains("Shipped lifecycle enforcement")

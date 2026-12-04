@@ -92,21 +92,54 @@ fn spawn_command_server(
                 .map(|l| l.split_once(':').unwrap().1.trim().to_string())
                 .unwrap_or_default();
             let body: Value = serde_json::from_slice(&buf[end..end + content_len]).unwrap();
-            tx.send((path, auth, body.clone())).unwrap();
+            tx.send((path.clone(), auth, body.clone())).unwrap();
 
-            let resp = if body["op"] == "planning.suggest" {
+            let resp = if path.ends_with("/planning/suggest") {
                 json!({
-                    "ok": true,
-                    "op": "planning.suggest",
+                    "protocol": "awr-team-planning-command-v1",
+                    "op": "planning.propose",
                     "request_id": body["request_id"],
-                    "suggestion_id": "SUG-1001"
+                    "result": {
+                        "suggestion_id": "SUG-1001"
+                    }
+                })
+            } else if path.ends_with("/query") && body["op"] == "work.prepare" {
+                json!({
+                    "protocol_version": 1,
+                    "workstream_id": "01J00000000000000000000001",
+                    "authority_version": "2",
+                    "coordinator_epoch": "epoch-bridge-1",
+                    "project_revision": "99",
+                    "data": {
+                        "work_id": body["work_id"],
+                        "contract_hash": "a".repeat(64),
+                        "ownership_version": "1",
+                        "context_hash": "b".repeat(64),
+                        "runtime": { "state": "open", "work_version": "3" }
+                    }
+                })
+            } else if path.ends_with("/query") && body["op"] == "session.inspect" {
+                json!({
+                    "protocol_version": 1,
+                    "project_revision": "99",
+                    "data": {
+                        "items": [{
+                            "session_id": body["session_id"],
+                            "state": "active",
+                            "session_version": "4"
+                        }]
+                    }
                 })
             } else {
                 json!({
                     "ok": true,
                     "op": body["op"],
                     "request_id": body["request_id"],
-                    "project_revision": 100
+                    "project_revision": "100",
+                    "data": {
+                        "session_id": body["args"]["session_id"],
+                        "session_version": "5"
+                    }
                 })
             };
             let bytes = serde_json::to_vec(&resp).unwrap();
@@ -125,7 +158,7 @@ fn spawn_command_server(
 fn publish_checkpoint_and_promote_bridge_local_companion_to_team_server() {
     let dir = TempDir::new();
     let root = dir.path().canonicalize().unwrap();
-    let (base_url, rx, server) = spawn_command_server(2);
+    let (base_url, rx, server) = spawn_command_server(4);
 
     let awr_dir = root.join(".awr");
     fs::create_dir_all(awr_dir.join("team")).unwrap();
@@ -140,7 +173,7 @@ fn publish_checkpoint_and_promote_bridge_local_companion_to_team_server() {
             "project_key": "demo",
             "mcp_url": format!("{base_url}/v1/projects/demo/mcp"),
             "credential_file": cred.to_string_lossy(),
-            "workstream_id": "01M1WS00000000000000000000"
+            "workstream_id": "01J00000000000000000000001"
         }))
         .unwrap(),
     )
@@ -215,7 +248,7 @@ fn publish_checkpoint_and_promote_bridge_local_companion_to_team_server() {
     assert_eq!(dry["dry_run"], true);
     assert_eq!(dry["payload"]["op"], "session.checkpoint");
     assert_eq!(
-        dry["payload"]["summary"],
+        dry["payload"]["args"]["progress"]["summary"],
         "Implemented periodic update queries"
     );
 
@@ -284,7 +317,17 @@ fn publish_checkpoint_and_promote_bridge_local_companion_to_team_server() {
     assert!(out.status.success());
     let dry_p: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(dry_p["dry_run"], true);
-    assert_eq!(dry_p["payload"]["op"], "planning.suggest");
+    assert_eq!(dry_p["endpoint"], "planning/suggest");
+    assert_eq!(
+        dry_p["payload"]["affected_work_keys"],
+        json!(["AWR-PPD-010"])
+    );
+    assert!(
+        dry_p["payload"]["rationale"]
+            .as_str()
+            .unwrap()
+            .contains("Add index on periodic_updates")
+    );
 
     // Live promote
     let out = Command::new(awr())
@@ -337,9 +380,27 @@ fn publish_checkpoint_and_promote_bridge_local_companion_to_team_server() {
 
     server.join().unwrap();
     let reqs: Vec<_> = rx.try_iter().collect();
-    assert_eq!(reqs.len(), 2);
-    assert_eq!(reqs[0].2["op"], "session.checkpoint");
-    assert_eq!(reqs[1].2["op"], "planning.suggest");
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(reqs[0].0, "/v1/projects/demo/query");
+    assert_eq!(reqs[0].2["op"], "work.prepare");
+    assert_eq!(reqs[1].0, "/v1/projects/demo/query");
+    assert_eq!(reqs[1].2["op"], "session.inspect");
+    assert_eq!(reqs[2].0, "/v1/projects/demo/command");
+    assert_eq!(reqs[2].2["op"], "session.checkpoint");
+    assert_eq!(reqs[2].2["expected_project_revision"], "99");
+    assert_eq!(reqs[2].2["expected_authority_version"], "2");
+    assert_eq!(reqs[2].2["expected_ownership_version"], "1");
+    assert_eq!(reqs[2].2["args"]["session_id"], "01M1REMOTESESS");
+    assert_eq!(reqs[2].2["args"]["expected_session_version"], "4");
+    assert_eq!(reqs[2].2["args"]["context_hash"], "b".repeat(64));
+    assert_eq!(
+        reqs[2].2["args"]["progress"]["summary"],
+        "Implemented periodic update queries"
+    );
+    assert_eq!(reqs[3].0, "/v1/projects/demo/planning/suggest");
+    assert_eq!(reqs[3].2["protocol_version"], 1);
+    assert_eq!(reqs[3].2["request_id"], "req-prom-1");
+    assert_eq!(reqs[3].2["affected_work_keys"], json!(["AWR-PPD-010"]));
     assert!(
         reqs.iter()
             .all(|(_, auth, _)| auth == "Bearer tok_bridge_456")
