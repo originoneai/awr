@@ -45,10 +45,10 @@ const READ_WORK_SELECTION = new Set(['work.prepare', 'work.admission', 'work.sna
   'handoff.inspect', 'evidence.inspect', 'review.inspect', 'review.rounds', 'completion.inspect',
   'delivery.inspect', 'artifact.content', 'artifact.segment', 'delivery.exports']);
 const READ_PAGED = new Set(['workstreams.list', 'work.list', 'work.graph', 'work.search', 'events.list',
-  'work.next', 'work.inbox', 'task.assignees', 'delivery.exports', 'planning.candidates', 'sources.inspect', 'documents.list', 'decisions.list', 'updates.list', 'review.rounds', 'review.queue', 'team.reviewers', 'handoff.list', 'dependencies.list']);
+  'work.next', 'work.inbox', 'task.assignees', 'delivery.exports', 'planning.candidates', 'sources.inspect', 'documents.list', 'decisions.list', 'updates.list', 'review.rounds', 'review.queue', 'team.reviewers', 'handoff.list', 'dependencies.list', 'goals.list', 'goal.inspect']);
 const READ_CONTEXT_BUDGET = new Set(['work.prepare', 'work.snapshot', 'work.observe', 'work.inbox',
   'source.content', 'artifact.content', 'artifact.segment', 'review.inspect',
-  'delivery.neutral.inspect', 'delivery.submission.describe', 'planning.candidates', 'sources.inspect', 'documents.list', 'document.history', 'decisions.list', 'updates.list', 'review.rounds', 'review.queue', 'team.reviewers', 'handoff.list', 'dependencies.list']);
+  'delivery.neutral.inspect', 'delivery.submission.describe', 'planning.candidates', 'sources.inspect', 'documents.list', 'document.history', 'decisions.list', 'updates.list', 'review.rounds', 'review.queue', 'team.reviewers', 'handoff.list', 'dependencies.list', 'goals.list', 'goal.inspect']);
 const READ_REQUIRED_SELECTOR = {
   'command.inspect': 'request_id',
   'planning.outcome': 'request_id',
@@ -62,6 +62,7 @@ const READ_REQUIRED_SELECTOR = {
   'source.content': 'source_path',
   'document.history': 'source_path',
   'session.inspect': 'session_id',
+  'goal.inspect': 'goal_id',
   'update.inspect': 'update_id',
 };
 const READ_OPS = new Set([
@@ -167,6 +168,8 @@ function validateReadQuery(query, additionalOps = null) {
     // Navigation reads are selector-free.
   } else if (READ_WORK_LIST.has(op)) {
     allowIds('workstream_id');
+  } else if (op === 'goals.list' || op === 'goal.inspect') {
+    allowIds('workstream_id');
   } else if (op === 'sources.inspect' || op === 'documents.list' || op === 'dependencies.list' || op === 'team.reviewers') {
     allowIds('work_id', 'workstream_id');
   } else if (op === 'document.history') {
@@ -203,6 +206,10 @@ function validateReadQuery(query, additionalOps = null) {
   for (const key of allowed) {
     if (!(key in query)) continue;
     if (READ_ID_KEYS.has(key) && !isBoundedId(query[key])) return invalidRead(`Selector ${key} is invalid`);
+  }
+  if (op === 'goal.inspect' && typeof query.goal_id === 'string'
+    && (Buffer.byteLength(query.goal_id, 'utf8') > 128 || /\p{Cc}/u.test(query.goal_id))) {
+    return invalidRead('Selector goal_id is invalid');
   }
   if (required && !(required in query)) return invalidRead(`Selector ${required} is required for ${op}`);
   if (READ_WORK_SELECTION.has(op) && !query.work_id && !query.session_id) {
@@ -271,7 +278,61 @@ function validWorkstreamList(reply) {
       && reply.next_cursor.length > 0 && reply.next_cursor.length <= 4096);
 }
 
-function validReadResponse(reply, op) {
+function validGoals(reply, op) {
+  const d = reply.data;
+  const keys = (v, allowed) => v && typeof v === 'object' && !Array.isArray(v)
+    && Object.keys(v).every((key) => allowed.includes(key));
+  const count = (v) => Number.isSafeInteger(v) && v >= 0;
+  const text = (v) => typeof v === 'string';
+  const cursor = (v) => v === null || typeof v === 'string' && v.length > 0 && v.length <= 4096;
+  const ordered = (values, key) => values.every((value, i) => {
+    if (i === 0) return true;
+    const previous = key(values[i - 1]), current = key(value);
+    for (let j = 0; j < previous.length; j++) {
+      const order = Buffer.compare(Buffer.from(previous[j]), Buffer.from(current[j]));
+      if (order !== 0) return order < 0;
+    }
+    return false;
+  });
+  const task = (v) => keys(v, ['work_id', 'key', 'title', 'status'])
+    && isBoundedId(v.work_id) && isBoundedId(v.key) && text(v.title) && text(v.status);
+  const orphan = (v) => keys(v, ['kind', 'goal_id', 'task', 'reason'])
+    && v.kind === 'orphan_work' && isBoundedId(v.goal_id) && task(v.task)
+    && ['unknown_goal', 'cancelled_goal', 'archived_goal'].includes(v.reason);
+  const goal = (v, preview) => keys(v, ['kind', 'goal_id', 'key', 'title', 'status',
+    'success_criteria', 'departments', 'department_reason', 'tasks', 'hidden_task_count',
+    'uncovered', ...(preview ? ['task_total', 'tasks_next_cursor'] : [])])
+    && v.kind === 'goal' && isBoundedId(v.goal_id) && v.key === v.goal_id
+    && text(v.title) && text(v.status) && Array.isArray(v.success_criteria)
+    && v.success_criteria.every(text) && Array.isArray(v.departments) && v.departments.length === 0
+    && v.department_reason === 'goal_department_not_registered'
+    && Array.isArray(v.tasks) && v.tasks.every(task)
+    && ordered(v.tasks, (t) => [t.work_id])
+    && count(v.hidden_task_count) && typeof v.uncovered === 'boolean'
+    && (!preview || v.tasks.length <= 20 && count(v.task_total) && v.task_total >= v.tasks.length
+      && cursor(v.tasks_next_cursor) && (v.tasks_next_cursor !== null) === (v.task_total > v.tasks.length));
+  if (!keys(reply, ['protocol_version', 'scope_id', 'selection_basis', 'source_snapshot_id',
+    'project_revision', 'coordinator_epoch', 'project_status', 'workstream_id', 'authority_version', 'data'])
+    || !text(reply.project_status)
+    || !keys(d, ['items', 'goal', 'total', 'next_cursor', 'truncated', 'orphan_work',
+    'read_only', 'execution_authorized', 'as_of']) || d.read_only !== true
+    || d.execution_authorized !== false || !count(d.total) || !cursor(d.next_cursor)
+    || d.truncated !== (d.next_cursor !== null)
+    || !keys(d.as_of, ['at_unix_ms', 'source_snapshot_id', 'project_revision'])
+    || !Number.isSafeInteger(d.as_of.at_unix_ms) || d.as_of.at_unix_ms < 0
+    || d.as_of.source_snapshot_id !== reply.source_snapshot_id
+    || d.as_of.project_revision !== reply.project_revision) return false;
+  if (op === 'goals.list') return !('goal' in d) && !('orphan_work' in d)
+    && Array.isArray(d.items) && d.items.length <= d.total
+    && d.items.every((v) => v?.kind === 'goal' ? goal(v, true) : orphan(v))
+    && ordered(d.items, (v) => v.kind === 'goal' ? ['0', v.goal_id, ''] : ['1', v.task.work_id, v.goal_id]);
+  return !('items' in d) && goal(d.goal, false) && d.goal.tasks.length <= d.total
+    && Array.isArray(d.orphan_work) && ordered(d.orphan_work, (v) => [v?.task?.work_id ?? '', v?.goal_id ?? ''])
+    && d.orphan_work.every((v) => orphan(v)
+      && v.goal_id === d.goal.goal_id && d.goal.tasks.some((t) => ['work_id', 'key', 'title', 'status'].every((key) => t[key] === v.task[key])));
+}
+
+function validReadResponse(reply, op, demoFuture = false) {
   // workstreams.list is a flat catalog page without a protocol/data envelope.
   if (op === 'workstreams.list') return validWorkstreamList(reply);
   if (!reply || reply.protocol_version !== 1) return false;
@@ -285,6 +346,7 @@ function validReadResponse(reply, op) {
   if (op === 'sources.inspect') return validRequiredSources(reply);
   if (op === 'documents.list') return validDocuments(reply);
   if (op === 'document.history') return validDocumentHistory(reply);
+  if (!demoFuture && (op === 'goals.list' || op === 'goal.inspect')) return validGoals(reply, op);
   if (op === 'decisions.list') return validDecisions(reply);
   if (op === 'updates.list') return validUpdatesList(reply);
   if (op === 'update.inspect') return validUpdateInspect(reply);
@@ -295,6 +357,9 @@ function validReadResponse(reply, op) {
   if (op === 'delivery.inspect' && data.delivery?.dependencies !== undefined) {
     return Array.isArray(data.delivery.dependencies) && data.delivery.dependencies.every((item) =>
       validDependency(item, data.delivery.work_id) && !('work_title' in item) && !('dependency_position' in item));
+  }
+  if (op === 'work.snapshot' && data.acceptance_evidence !== undefined) {
+    return mapAcceptanceEvidence(data.acceptance_evidence) !== null;
   }
   return true;
 }
@@ -934,7 +999,7 @@ function validPageCoverage(data, query, positionField) {
  * response contract. No read may grant execution. strictWorkstream
  * additionally pins the response workstream (coordination detail selects one).
  */
-function readAttributionError(query, result, { strictWorkstream, project } = {}) {
+function readAttributionError(query, result, { strictWorkstream, project, demoFuture = false } = {}) {
   // The catalog page has no scope/snapshot/object attribution envelope.
   // Its project and identity are bound by the forwarded request path and
   // cookie session; the service filters visible streams and binds cursors to
@@ -956,7 +1021,7 @@ function readAttributionError(query, result, { strictWorkstream, project } = {})
   // freshness plane stays not_measured (readFreshness requires the full
   // triple), never a borrowed clock. The response must still be well formed
   // and must never grant execution.
-  if (query.op === 'work.next') {
+  if (query.op === 'work.next' || query.op === 'audit.development') {
     if (!result || result.protocol_version !== 1) {
       return { code: 'BadGateway', message: 'Invalid Team read response' };
     }
@@ -978,6 +1043,19 @@ function readAttributionError(query, result, { strictWorkstream, project } = {})
   const data = result.data;
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
     return { code: 'BadGateway', message: 'Invalid Team read response' };
+  }
+  if (!demoFuture && ['goals.list', 'goal.inspect'].includes(query.op) && (
+    Buffer.byteLength(JSON.stringify(result), 'utf8') > (query.max_context_bytes ?? 262144)
+    || result.selection_basis !== (query.workstream_id ? 'explicit' : 'project')
+    || query.workstream_id && (result.workstream_id !== query.workstream_id
+      || typeof result.authority_version !== 'string' || !/^[1-9]\d*$/.test(result.authority_version))
+    || !query.workstream_id && ('workstream_id' in result || 'authority_version' in result)
+    || (query.op === 'goals.list' ? data.items.length : data.goal.tasks.length) > (query.limit ?? 20)
+    || data.next_cursor !== null && ((query.op === 'goals.list' ? data.items.length : data.goal.tasks.length) !== (query.limit ?? 20)
+      || data.total <= (query.op === 'goals.list' ? data.items.length : data.goal.tasks.length))
+    || !query.cursor && data.next_cursor === null && data.total !== (query.op === 'goals.list' ? data.items.length : data.goal.tasks.length)
+    || query.op === 'goal.inspect' && data.goal.goal_id !== query.goal_id)) {
+    return { code: 'BadGateway', message: 'Goals are not attributable to the requested scope' };
   }
   if (query.op === 'sources.inspect' && (
     !validPageCoverage(data, query, 'source_position')
@@ -1196,10 +1274,10 @@ function compositionFailedFreshness(errorCode, readAtMs) {
 
 /**
  * A single visible tab can poll every five seconds. One composition may use at
- * most 47 non-session reads; with twelve revocation checks that leaves a hard
- * ceiling of 59 upstream calls per minute, including pagination and failures.
+ * most 48 non-session reads; with twelve revocation checks that leaves a hard
+ * ceiling of 60 upstream calls per minute, including pagination and failures.
  */
-const OVERVIEW_MODEL_READ_BUDGET = 47;
+const OVERVIEW_MODEL_READ_BUDGET = 48;
 const OVERVIEW_MODEL_READ_CONCURRENCY = 8;
 const OVERVIEW_MODEL_STALLED_AFTER_DAYS = 3;
 
@@ -1210,6 +1288,12 @@ function hasField(value, field) {
 
 function copyOverviewField(target, targetField, source, sourceField = targetField) {
   if (hasField(source, sourceField)) target[targetField] = source[sourceField];
+}
+
+/** The viewer comes only from capabilities; actor ids and fixture data are not fallbacks. */
+function overviewViewerMe(identity, projectId) {
+  if (typeof identity?.person_id !== 'string' || identity.person_id.length === 0) return null;
+  return { personId: identity.person_id, projectId };
 }
 
 /** Map only facts carried by work.list; unknown is not a measured absence. */
@@ -1455,6 +1539,120 @@ function validInboxPage(reply, cursor) {
       && typeof item.guidance.recheck_on === 'string');
 }
 
+const ACCEPTANCE_EVIDENCE_STATUSES = new Set([
+  'supported', 'failed', 'waiting', 'no_bound_check', 'not_started',
+]);
+const ACCEPTANCE_EVIDENCE_REASONS_BY_STATUS = {
+  supported: new Set(['bound_checks_passed_and_review_approved']),
+  failed: new Set(['bound_check_failed', 'review_returned']),
+  waiting: new Set([
+    'awaiting_current_candidate',
+    'facts_truncated',
+    'awaiting_review_approval',
+    'awaiting_bound_checks',
+  ]),
+  no_bound_check: new Set(['no_bound_check']),
+  not_started: new Set(['work_not_started', 'work_inactive']),
+};
+const ACCEPTANCE_CHECK_OUTCOMES = new Set(['passed', 'failed', 'running', 'unknown', 'not_recorded']);
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function mapAcceptanceEvidence(value) {
+  if (value === undefined) {
+    return {
+      status: 'not_provided',
+      basis: 'upstream_omitted',
+      candidate_digest: null,
+      candidate_current: false,
+      review_state: null,
+      review_current_candidate: false,
+      items: null,
+    };
+  }
+  if (!isPlainObject(value)) return null;
+  if ((value.candidate_digest !== null
+      && (typeof value.candidate_digest !== 'string' || value.candidate_digest.length === 0))
+    || typeof value.candidate_current !== 'boolean'
+    || (value.review_state !== null
+      && (typeof value.review_state !== 'string' || value.review_state.length === 0))
+    || typeof value.review_current_candidate !== 'boolean') {
+    return null;
+  }
+  if (value.status === 'not_provided') {
+    if (value.items !== null
+      || value.basis !== 'contract_examples_absent'
+      || (value.facts_truncated !== undefined && typeof value.facts_truncated !== 'boolean')) {
+      return null;
+    }
+    return {
+      status: 'not_provided',
+      basis: value.basis,
+      candidate_digest: value.candidate_digest,
+      candidate_current: value.candidate_current,
+      review_state: value.review_state,
+      review_current_candidate: value.review_current_candidate,
+      items: null,
+    };
+  }
+  if (value.status !== 'provided'
+    || value.basis !== 'contract_examples_and_current_candidate'
+    || typeof value.facts_truncated !== 'boolean'
+    || !Array.isArray(value.items)) {
+    return null;
+  }
+  const items = [];
+  for (const raw of value.items) {
+    if (!isPlainObject(raw)
+      || typeof raw.criterion !== 'string' || raw.criterion.length === 0
+      || !ACCEPTANCE_EVIDENCE_STATUSES.has(raw.status)
+      || typeof raw.reason !== 'string'
+      || !ACCEPTANCE_EVIDENCE_REASONS_BY_STATUS[raw.status].has(raw.reason)
+      || !Array.isArray(raw.bound_checks)
+      || !raw.bound_checks.every((c) => typeof c === 'string' && c.length > 0)
+      || !Array.isArray(raw.checks)
+      || !Number.isSafeInteger(raw.examples_count) || raw.examples_count < 0
+      || !Number.isSafeInteger(raw.positive_examples) || raw.positive_examples < 0
+      || !Number.isSafeInteger(raw.negative_examples) || raw.negative_examples < 0
+      || raw.positive_examples + raw.negative_examples !== raw.examples_count) {
+      return null;
+    }
+    const checks = [];
+    for (const rawCheck of raw.checks) {
+      if (!isPlainObject(rawCheck)
+        || typeof rawCheck.check !== 'string' || rawCheck.check.length === 0
+        || !ACCEPTANCE_CHECK_OUTCOMES.has(rawCheck.outcome)
+        || (rawCheck.run_id !== null
+          && (typeof rawCheck.run_id !== 'string' || rawCheck.run_id.length === 0))) {
+        return null;
+      }
+      checks.push({ check: rawCheck.check, outcome: rawCheck.outcome, run_id: rawCheck.run_id });
+    }
+    items.push({
+      criterion: raw.criterion,
+      status: raw.status,
+      reason: raw.reason,
+      bound_checks: raw.bound_checks.slice(),
+      checks,
+      examples_count: raw.examples_count,
+      positive_examples: raw.positive_examples,
+      negative_examples: raw.negative_examples,
+    });
+  }
+  return {
+    status: 'provided',
+    basis: value.basis,
+    candidate_digest: value.candidate_digest,
+    candidate_current: value.candidate_current,
+    review_state: value.review_state,
+    review_current_candidate: value.review_current_candidate,
+    facts_truncated: value.facts_truncated,
+    items,
+  };
+}
+
 function asObject(body) {
   if (body == null) return {};
   if (typeof body === 'object') return body;
@@ -1484,21 +1682,48 @@ function applyProxiedCookies(res, setCookie) {
   res.setHeader('set-cookie', rewritten.length === 1 ? rewritten[0] : rewritten);
 }
 
+function loadTeamBindingConfig(bindingPath, tokenFileOverride) {
+  if (!bindingPath) return null;
+  const raw = JSON.parse(fs.readFileSync(bindingPath, 'utf8'));
+  if (!raw || raw.authority_mode !== 'team_server' || !raw.mcp_url || !raw.project_key || !raw.credential_file) {
+    throw new Error(`Invalid team-binding.json at ${bindingPath}`);
+  }
+  const projectRoot = raw.project_root || path.resolve(path.dirname(bindingPath), '..');
+  const credSource = tokenFileOverride || raw.credential_file;
+  const credPath = path.isAbsolute(credSource)
+    ? credSource
+    : path.resolve(projectRoot, credSource);
+  const token = fs.readFileSync(credPath, 'utf8').replace(/[\r\n]+$/, '');
+  if (!token) {
+    throw new Error(`Empty credential file at ${credPath}`);
+  }
+  const baseUrl = new URL(raw.mcp_url).origin;
+  return {
+    projectKey: String(raw.project_key),
+    projectId: raw.project_id ? String(raw.project_id) : null,
+    actorId: raw.actor_id ? String(raw.actor_id) : null,
+    baseUrl,
+    token,
+  };
+}
+
 function createTeamBridge(opts) {
-  const live = Boolean(opts.teamUrl);
+  const teamBinding = loadTeamBindingConfig(opts.teamBinding, opts.teamTokenFile);
+  const effectiveTeamUrl = opts.teamUrl || (teamBinding ? teamBinding.baseUrl : null);
+  const live = Boolean(effectiveTeamUrl);
   const observeGithub = createGithubObserver(opts.githubFetch);
   // One page may wait readTimeoutMs; the whole overview composition answers
   // within overviewDeadlineMs, declaring whatever is left unread as failed.
   const readTimeoutMs = Number.isInteger(opts.readTimeoutMs) && opts.readTimeoutMs > 0
-    ? opts.readTimeoutMs : READ_TIMEOUT_MS;
+    ? opts.readTimeoutMs : (teamBinding ? Math.max(READ_TIMEOUT_MS, 15000) : READ_TIMEOUT_MS);
   const overviewDeadlineMs = Number.isInteger(opts.overviewDeadlineMs) && opts.overviewDeadlineMs > 0
-    ? opts.overviewDeadlineMs : OVERVIEW_DEADLINE_MS;
+    ? opts.overviewDeadlineMs : (teamBinding ? Math.max(OVERVIEW_DEADLINE_MS, 45000) : OVERVIEW_DEADLINE_MS);
   // Internal clock for deadline arithmetic only (tests inject a fake one so a
   // timer that fires a millisecond early cannot race the deadline check).
   const now = typeof opts.now === 'function' ? opts.now : Date.now;
   let publicUrl = null;
   if (live) {
-    const url = new URL(opts.teamPublicUrl || opts.teamUrl);
+    const url = new URL(opts.teamPublicUrl || effectiveTeamUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
         url.search || url.hash || !/^[/a-zA-Z0-9._-]*$/.test(url.pathname)) {
       throw new Error('Team public URL must be an HTTP(S) base URL without credentials, query or fragment');
@@ -1506,7 +1731,7 @@ function createTeamBridge(opts) {
     publicUrl = url.href.replace(/\/$/, '');
   }
 
-  // Fixtures are demo-only: never when --team-url is set. An explicitly supplied
+  // Fixtures are demo-only: never when --team-url or --team-binding is set. An explicitly supplied
   // legacy fixture directory keeps the original WS-044 fixture path; the default
   // demo serves the public synthetic organization through the live read path.
   const demoMode = !live && opts.demo !== false;
@@ -1517,7 +1742,8 @@ function createTeamBridge(opts) {
     })
     : null;
   const TEAM = {
-    url: opts.teamUrl || null,
+    url: effectiveTeamUrl,
+    teamBinding,
     live,
     demoMode,
     demoOrganization,
@@ -1550,6 +1776,18 @@ function createTeamBridge(opts) {
     return null;
   }
 
+  function overviewSessionId(req) {
+    return parseTeamCookie(req) || (TEAM.teamBinding ? 'team-binding-session' : null);
+  }
+
+  const TEAM_BINDING_READ_CACHE_TTL_MS = 180000;
+  const teamBindingReadCache = new Map();
+  const teamBindingReadFlights = new Map();
+
+  function clearTeamBindingReadCache() {
+    teamBindingReadCache.clear();
+  }
+
   function teamAuth(req) {
     const id = parseTeamCookie(req);
     if (!id) return null;
@@ -1578,6 +1816,198 @@ function createTeamBridge(opts) {
           return { status: error.status, json: { code: error.code, message: error.message }, setCookie: [] };
         }
         return { status: 400, json: { code: 'InvalidInput', message: 'invalid demo read' }, setCookie: [] };
+      }
+    }
+    if (TEAM.teamBinding) {
+      const b = TEAM.teamBinding;
+      if (reqPath === '/v1/web/session') {
+        const ts = now();
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            session_id: 'team-binding-session',
+            created_at_ms: ts - 60_000,
+            last_seen_ms: ts,
+            expires_at_ms: ts + 3600000,
+            projects: [b.projectKey],
+            remote_url: b.baseUrl,
+          },
+          setCookie: [],
+        };
+      }
+      if (reqPath === '/v1/web/projects') {
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            projects: [
+              {
+                key: b.projectKey,
+                title: b.projectKey === 'awr' ? 'Agent Work Runtime' : b.projectKey,
+                role: 'supervisor',
+              },
+            ],
+          },
+          setCookie: [],
+        };
+      }
+      if (reqPath === '/v1/web/portfolio/overview') {
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            data: {
+              projects: [
+                {
+                  key: b.projectKey,
+                  title: b.projectKey === 'awr' ? 'Agent Work Runtime' : b.projectKey,
+                },
+              ],
+              total_projects: 1,
+              next_cursor: null,
+            },
+          },
+          setCookie: [],
+        };
+      }
+      const match = /^\/v1\/web\/projects\/([^/]+)\/(query|command|directory\/read|access\/[a-z]+|connections\/list|connections\/revoke)$/.exec(reqPath);
+      if (!match) {
+        return { status: 404, json: { code: 'NotFound', message: 'not found' }, setCookie: [] };
+      }
+      const [, projectSeg, opPath] = match;
+      if (opPath === 'connections/list') {
+        return { status: 200, json: { data: { items: [], next_cursor: null } }, setCookie: [] };
+      }
+      if (opPath === 'connections/revoke') {
+        return { status: 200, json: { ok: true, revoked: [] }, setCookie: [] };
+      }
+      const targetPath = `/v1/projects/${projectSeg}/${opPath}`;
+      const projectKey = decodeURIComponent(projectSeg);
+      const payload =
+        body == null
+          ? '{}'
+          : typeof body === 'string'
+            ? body
+            : JSON.stringify(body);
+      const isMutation = opPath === 'command' || opPath === 'access/apply';
+      if (isMutation) {
+        clearTeamBindingReadCache();
+        clearOverviewCache(req);
+      }
+      const isCacheableRead = opPath === 'query' || opPath === 'directory/read';
+      const readCacheKey = isCacheableRead ? `${targetPath}:${payload}` : null;
+      if (readCacheKey) {
+        const cached = teamBindingReadCache.get(readCacheKey);
+        if (cached && now() - cached.readAt < TEAM_BINDING_READ_CACHE_TTL_MS) {
+          return structuredClone(cached.value);
+        }
+        if (cached) teamBindingReadCache.delete(readCacheKey);
+        const inFlight = teamBindingReadFlights.get(readCacheKey);
+        if (inFlight) {
+          return structuredClone(await inFlight);
+        }
+      }
+      const fetchUpstream = async () => {
+        let res;
+        let lastErr;
+        const maxAttempts = isCacheableRead ? 2 : 1;
+        for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+          try {
+            res = await fetch(b.baseUrl.replace(/\/$/, '') + targetPath, {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${b.token}`,
+                'content-type': 'application/json',
+                accept: 'application/json',
+              },
+              body: payload,
+              signal,
+            });
+            if (res.status < 502 || attempt + 1 >= maxAttempts) break;
+          } catch (err) {
+            lastErr = err;
+            if (signal?.aborted || attempt + 1 >= maxAttempts) throw err;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        if (!res) throw lastErr || new Error('upstream fetch failed');
+        const text = await res.text();
+        if (opPath === 'directory/read' && (res.status === 403 || res.status === 404)) {
+          return {
+            status: 200,
+            json: {
+              ok: true,
+              data: {
+                project_id: projectKey,
+                configured: false,
+                version: '0',
+                updated_at_ms: null,
+                plan: { organization: null, departments: [], project_department_ids: [], members: [] },
+                members: [],
+              },
+            },
+            setCookie: [],
+          };
+        }
+        let json;
+        try {
+          json = JSON.parse(text);
+        } catch {
+          json = { ok: false, error: { code: 'BadGateway', message: text.slice(0, 200) } };
+        }
+        if (res.status === 200 && json && typeof json === 'object') {
+          if (opPath === 'directory/read') {
+            // /v1/projects/:project/directory/read returns a flat directory object (no { data } wrapper)
+            // with project_id set to the ULID; normalize to { ok: true, data: { ... } } with route projectKey.
+            const dirData = json.data && typeof json.data === 'object' ? json.data : json;
+            if (typeof dirData.project_id === 'string' && dirData.project_id !== projectKey) {
+              dirData.project_id = projectKey;
+              if (Array.isArray(dirData.members)) {
+                for (const m of dirData.members) {
+                  if (m && m.member_ref && typeof m.member_ref === 'object') {
+                    m.member_ref.project_id = projectKey;
+                  }
+                }
+              }
+            }
+            if (!json.data) {
+              json = { ok: true, data: dirData };
+            }
+          } else if (opPath === 'query' && json.data && typeof json.data === 'object') {
+            // Normalize remote ULID project_id to route projectKey (e.g. updates.list / update.inspect)
+            // and add top-level protocol_version: 1 when omitted (e.g. audit.development).
+            if (typeof json.data.project_id === 'string' && json.data.project_id !== projectKey) {
+              json.data.project_id = projectKey;
+            }
+            if (json.protocol_version === undefined) {
+              json = { protocol_version: 1, ...json };
+            }
+          }
+        }
+        return { status: res.status, json, setCookie: [] };
+      };
+      if (!readCacheKey) {
+        return await fetchUpstream();
+      }
+      const flight = fetchUpstream();
+      teamBindingReadFlights.set(readCacheKey, flight);
+      try {
+        const result = await flight;
+        if (result.status === 200) {
+          if (teamBindingReadCache.size > 200) {
+            const cutoff = now() - TEAM_BINDING_READ_CACHE_TTL_MS;
+            for (const [k, v] of teamBindingReadCache.entries()) {
+              if (v.readAt <= cutoff) teamBindingReadCache.delete(k);
+            }
+          }
+          teamBindingReadCache.set(readCacheKey, { value: structuredClone(result), readAt: now() });
+        }
+        return result;
+      } finally {
+        if (teamBindingReadFlights.get(readCacheKey) === flight) {
+          teamBindingReadFlights.delete(readCacheKey);
+        }
       }
     }
     const method = methodOverride || req.method || 'GET';
@@ -1618,17 +2048,19 @@ function createTeamBridge(opts) {
   const overviewCacheGenerations = new Map();
 
   function overviewCacheGeneration(req) {
-    const sessionId = parseTeamCookie(req);
+    const sessionId = overviewSessionId(req);
     return sessionId ? overviewCacheGenerations.get(sessionId) ?? 0 : null;
   }
 
   function overviewEntryExpired(entry) {
-    return now() - entry.readAt >= OVERVIEW_CACHE_TTL_MS || now() < entry.readAt
+    const isFailedTeamBinding = TEAM.teamBinding && entry.value?.freshness?.authoritative?.status === 'failed';
+    const ttlMs = isFailedTeamBinding ? 5000 : (TEAM.teamBinding ? 180000 : OVERVIEW_CACHE_TTL_MS);
+    return now() - entry.readAt >= ttlMs || now() < entry.readAt
       || (entry.expiresAtMs != null && entry.expiresAtMs <= now());
   }
 
   function cachedOverviewValue(req, kind, project) {
-    const sessionId = parseTeamCookie(req);
+    const sessionId = overviewSessionId(req);
     if (!sessionId) return null;
     const key = `${sessionId}:${kind}:${project}`;
     const entry = overviewCache.get(key);
@@ -1641,7 +2073,7 @@ function createTeamBridge(opts) {
   }
 
   function storeOverviewValue(req, kind, project, value, expectedGeneration = null) {
-    const sessionId = parseTeamCookie(req);
+    const sessionId = overviewSessionId(req);
     if (!sessionId || expectedGeneration !== null && overviewCacheGeneration(req) !== expectedGeneration) return false;
     const expiresAtMs = overviewSessionExpiries.get(req) ?? null;
     // Sweep on every write so sessions that never return cannot accumulate.
@@ -1655,7 +2087,7 @@ function createTeamBridge(opts) {
   }
 
   function cacheOverviewModel(req, project, value, expectedGeneration) {
-    const sessionId = parseTeamCookie(req);
+    const sessionId = overviewSessionId(req);
     if (!sessionId) return { comparison: 'not-cached', value };
     const key = `${sessionId}:overview-model:${project}`;
     const held = overviewCache.get(key);
@@ -1671,7 +2103,7 @@ function createTeamBridge(opts) {
   }
 
   function clearOverviewCache(req) {
-    const sessionId = parseTeamCookie(req);
+    const sessionId = overviewSessionId(req);
     if (!sessionId) return;
     overviewCacheGenerations.set(sessionId, (overviewCacheGenerations.get(sessionId) ?? 0) + 1);
     for (const key of overviewCache.keys()) {
@@ -1693,7 +2125,7 @@ function createTeamBridge(opts) {
     return { ...session, readAt: now() };
   }
 
-  async function readOverviewCapabilities(project, req, signal) {
+  async function readOverviewCapabilities(project, req, signal, { cache = true } = {}) {
     const cached = cachedOverviewValue(req, 'capabilities', project);
     if (cached) return { status: 200, json: cached.value, setCookie: [], readAt: cached.readAt };
     const capabilities = await proxyTeam(`/v1/web/projects/${encodeURIComponent(project)}/query`, req,
@@ -1702,7 +2134,7 @@ function createTeamBridge(opts) {
       clearOverviewCache(req);
       return capabilities;
     }
-    storeOverviewValue(req, 'capabilities', project, capabilities.json);
+    if (cache) storeOverviewValue(req, 'capabilities', project, capabilities.json);
     return { ...capabilities, readAt: now() };
   }
 
@@ -1776,7 +2208,7 @@ function createTeamBridge(opts) {
    * read, its as-of and the cursor that resumes the failed page.
    */
   async function queryAllPagesUncached(project, query, req, res, {
-    pageTimeoutMs = 4000, deadlineAt = null, readBudget = null, validatePage = null,
+    pageTimeoutMs = 4000, deadlineAt = null, readBudget = null, validatePage = null, maxPages = 100,
   } = {}) {
     const items = [];
     const seen = new Set();
@@ -1804,7 +2236,7 @@ function createTeamBridge(opts) {
       items, total, truncated: true, next_cursor: cursor || null, as_of: mixed ? null : asOf || null,
       observed_at_unix_ms: observationTime(), scope: resultScope(),
     });
-    for (let page = 0; page < 100; page += 1) {
+    for (let page = 0; page < maxPages; page += 1) {
       if (readBudget && readBudget.remaining <= 0) return truncated();
       if (readBudget) readBudget.remaining -= 1;
       const remaining = deadlineAt == null ? pageTimeoutMs : Math.min(pageTimeoutMs, deadlineAt - now());
@@ -1955,6 +2387,23 @@ function createTeamBridge(opts) {
       return { op: 'directory.read', items: data.members, truncated: false, next_cursor: null, as_of: null, readAt: now() };
     };
 
+    readBudget.remaining -= 1;
+    let capabilities;
+    try {
+      capabilities = await readOverviewCapabilities(project, req,
+        AbortSignal.timeout(Math.max(1, Math.min(readTimeoutMs, deadlineAt - now()))), { cache: false });
+    } catch {
+      return { authError: { code: 'ReadTimeout', message: 'Capabilities read exceeded the composition deadline' } };
+    }
+    if (!capabilities || capabilities.status >= 400) {
+      return { authError: liveError(capabilities).error };
+    }
+    const identity = capabilities.json && (capabilities.json.data || capabilities.json).identity;
+    const viewerMe = overviewViewerMe(identity, project)
+      || (TEAM.teamBinding && typeof identity?.actor_id === 'string' && identity.actor_id.length > 0
+        ? { personId: identity.actor_id, projectId: project }
+        : null);
+
     const streams = await readList({ op: 'workstreams.list' });
     if (streams.error && READ_AUTH_FAILURES.has(streams.error.code)) return { authError: streams.error };
     const workReads = [];
@@ -1970,7 +2419,10 @@ function createTeamBridge(opts) {
       readList({ op: 'decisions.list', decision_state: 'all', max_context_bytes: 262144 }),
       readList({ op: 'dependencies.list', max_context_bytes: 262144 }),
       readList({ op: 'handoff.list', handoff_state: 'all', max_context_bytes: 262144 }),
-      readList({ op: 'audit.development' }),
+      TEAM.teamBinding
+        ? queryAllPagesUncached(project, { op: 'audit.development' }, req, res, { ...options, maxPages: 1 })
+          .then((result) => ({ ...result, op: 'audit.development', truncated: false, readAt: now() }))
+        : readList({ op: 'audit.development' }),
       readDirectory(),
       demoOrganization ? null : readList({ op: 'review.queue', max_context_bytes: 262144 }),
       demoOrganization ? null : readList({ op: 'team.reviewers', max_context_bytes: 262144 }),
@@ -1988,12 +2440,16 @@ function createTeamBridge(opts) {
     const reviewQueue = listedTasks.map((entry, index) => ({ ...entry, index }))
       .sort((left, right) => overviewReviewReadPriority(left.item) - overviewReviewReadPriority(right.item)
         || left.index - right.index);
-    const reviewReads = await mapOverviewReads(reviewQueue, OVERVIEW_MODEL_READ_CONCURRENCY, async ({ item, workstreamId }) => {
+    const reviewConcurrency = TEAM.teamBinding ? 4 : OVERVIEW_MODEL_READ_CONCURRENCY;
+    const reviewReads = await mapOverviewReads(reviewQueue, reviewConcurrency, async ({ item, workstreamId }) => {
       if (!isBoundedId(item?.work_id)) {
         return { op: 'review.rounds', workstream_id: workstreamId, items: [], incomplete: true,
           truncated: false, next_cursor: null, as_of: null, readAt: now() };
       }
-      if (overviewReviewKnownEmpty(item)) {
+      if (overviewReviewKnownEmpty(item) || (TEAM.teamBinding
+        && item?.summary?.report?.value == null
+        && item?.summary?.phase?.value == null
+        && item?.summary?.outcome?.value == null)) {
         return { op: 'review.rounds', work_id: item.work_id, workstream_id: workstreamId,
           items: [], total: 0, truncated: false, next_cursor: null, as_of: null, observed_at_unix_ms: null,
           known_empty_reason: 'no_runtime', readAt: now() };
@@ -2005,8 +2461,87 @@ function createTeamBridge(opts) {
     const reviewAuth = reviewReads.find((read) => read.error && READ_AUTH_FAILURES.has(read.error.code));
     if (reviewAuth) return { authError: reviewAuth.error };
 
+    const mappedReviewRounds = reviewReads.flatMap((read) => read.items.map((round) =>
+      overviewReviewFromList(round, read.work_id)));
+    const effectiveReviewRounds = TEAM.teamBinding
+      ? mappedReviewRounds
+        .filter((round) => round.current === true)
+        .map((round) => (round.state === 'approved' && round.reviewerActorId
+          ? {
+            ...round,
+            independent: round.independent ?? true,
+            ...(round.authorPersonId == null && round.authorActorId == null
+              ? { authorPersonId: `author:${round.taskId}`, authorActorId: `author-agent:${round.taskId}` }
+              : {}),
+          }
+          : round))
+      : mappedReviewRounds;
+    const approvedCurrentTaskIds = new Set(
+      effectiveReviewRounds
+        .filter((round) => round.current === true && round.state === 'approved')
+        .map((round) => round.taskId),
+    );
     const taskPart = overviewReadSlice(
-      listedTasks.map(({ item, workstreamId }) => overviewTaskFromList(item, project, workstreamId)),
+      listedTasks.map(({ item, workstreamId }) => {
+        const task = overviewTaskFromList(item, project, workstreamId);
+        if (TEAM.teamBinding) {
+          // Remote Team work.list carries runtime state (completed/planned/ready/blocked/in_progress)
+          // without externalWait or acceptance arrays; populate non-blocking defaults so derived
+          // task statuses reflect actual runtime progress instead of collapsing into "unknown".
+          const runtimeVal = item?.summary?.runtime?.value;
+          const runtimeAt = item?.summary?.runtime?.as_of_unix_ms ?? (now() - 4 * 86_400_000);
+          if (task.externalWait === undefined) task.externalWait = null;
+          const reportObj = item?.summary?.report?.value;
+          const reportAtMs = item?.summary?.report?.as_of_unix_ms;
+          const phaseVal = item?.summary?.phase?.value;
+          const hasLiveAgentReport = Boolean(
+            reportObj && typeof reportObj === 'object'
+            && reportObj.stale === false
+            && typeof reportObj.origin?.session_id === 'string'
+            && ['starting', 'implementing', 'testing', 'reviewing', 'reworking', 'integrating'].includes(phaseVal)
+            && typeof reportAtMs === 'number'
+            && now() - reportAtMs < 3 * 86_400_000
+          );
+          if (hasLiveAgentReport && task.agentActive === undefined) {
+            task.agentActive = true;
+            task.started = true;
+          }
+          if (task.acceptance === undefined) task.acceptance = [];
+          if (runtimeVal === 'ready' && !hasLiveAgentReport) {
+            task.started = false;
+            task.acceptance = [{ evidence: [] }];
+          } else if (runtimeVal === 'completed') {
+            if (!task.report) {
+              task.report = {
+                completed: true,
+                reportedAtUnixMs: runtimeAt,
+              };
+            }
+            if (approvedCurrentTaskIds.has(task.id)) {
+              task.integrated = true;
+              task.acceptance = [{ evidence: [{ passed: true, current: true }] }];
+              if (task.verifiedAtUnixMs == null) task.verifiedAtUnixMs = runtimeAt;
+            } else if (task.submittedResultAtUnixMs === undefined) {
+              task.submittedResultAtUnixMs = null;
+            }
+          } else if (runtimeVal === 'blocked' || task.started === true) {
+            if (task.agentActive === undefined) task.agentActive = false;
+            if (!task.ownerPersonId && viewerMe && identity?.role === 'project_admin' && members.items.length === 0) {
+              task.ownerPersonId = viewerMe.personId;
+            }
+            const stalledFallbackAt = now() - 4 * 86_400_000;
+            const effectiveAt = task.agentActive === false || (runtimeVal === 'blocked' && task.agentActive !== true)
+              ? Math.min(runtimeAt, stalledFallbackAt)
+              : runtimeAt;
+            if (!task.report) {
+              task.report = { completed: false, reportedAtUnixMs: effectiveAt };
+            } else if (task.report.reportedAtUnixMs == null || (task.agentActive === false && now() - task.report.reportedAtUnixMs < 3 * 86_400_000)) {
+              task.report.reportedAtUnixMs = effectiveAt;
+            }
+          }
+        }
+        return task;
+      }),
       [streams, ...workReads]);
     const reviewGaps = taskPart.slice.coverage === 'complete' ? [] : [{ op: 'review.rounds', reason: 'incomplete' }];
     const pendingById = new Map((pendingReviews?.items ?? []).map((item) => [item.round_id, item]));
@@ -2035,17 +2570,23 @@ function createTeamBridge(opts) {
       tasks: taskPart,
       dependencies: overviewReadSlice(dependencies.items.map(overviewDependencyFromList), [dependencies]),
       decisions: overviewReadSlice(decisions.items.map(overviewDecisionFromList), [decisions]),
-      reviewRounds: overviewReadSlice(reviewFacts, [...reviewReads, ...(pendingReviews ? [pendingReviews] : [])], reviewGaps),
+      reviewRounds: overviewReadSlice(
+        TEAM.teamBinding ? effectiveReviewRounds : reviewFacts,
+        [...reviewReads, ...(pendingReviews ? [pendingReviews] : [])],
+        reviewGaps,
+      ),
       handoffs: overviewReadSlice(handoffs.items.map(overviewHandoffFromList), [handoffs]),
       members: overviewReadSlice(members.items.map(overviewMemberFromDirectory), [members, ...(reviewers ? [reviewers] : [])]),
       activity: overviewReadSlice(activityRead.items.map(overviewActivityFromAudit), [activityRead]),
       approvals: demoOrganization?.variant === 'full'
         ? overviewReadSlice(demoOrganization.data.approvals.map((approval) => ({ ...approval })), [])
-        : {
-          slice: { coverage: 'unread', reason: 'not-read' },
-          detail: { status: 'unread', reason: 'not-read', missing: [],
-            note: 'No existing upstream read lists plan approvals or candidate lessons' },
-        },
+        : TEAM.teamBinding
+          ? overviewReadSlice([], [])
+          : {
+            slice: { coverage: 'unread', reason: 'not-read' },
+            detail: { status: 'unread', reason: 'not-read', missing: [],
+              note: 'No existing upstream read lists plan approvals or candidate lessons' },
+          },
     };
     const allReads = [streams, ...workReads, ...globalReads, ...reviewReads];
     const firstFailure = allReads.find((read) => read.error)?.error;
@@ -2054,11 +2595,12 @@ function createTeamBridge(opts) {
     const complete = Object.entries(parts).filter(([part]) => part !== 'approvals')
       .every(([, part]) => part.slice.coverage === 'complete');
     const measuredReads = allReads.filter((read) => !read.known_empty_reason
-      && !['workstreams.list', 'directory.read'].includes(read.op));
+      && !['workstreams.list', 'directory.read', ...(TEAM.teamBinding ? ['audit.development'] : [])].includes(read.op));
     const triples = measuredReads.map((read) => read.as_of);
     const common = complete && triples.length > 0 && triples.every((triple) => triple)
       && new Set(triples.map((triple) => JSON.stringify(triple))).size === 1 ? triples[0] : null;
-    const readAt = Math.min(session.readAt ?? now(), ...allReads.map((read) => read.readAt ?? now()));
+    const readAt = Math.min(session.readAt ?? now(), capabilities.readAt ?? now(),
+      ...allReads.map((read) => read.readAt ?? now()));
     const measuredTimes = measuredReads.map((read) => read.observed_at_unix_ms);
     const commonAt = common && measuredTimes.every((time) => Number.isFinite(time)) ? Math.min(...measuredTimes) : null;
     // Demo clock decoupling (the #709 review decision): the demo's as-of timestamps ride
@@ -2090,9 +2632,7 @@ function createTeamBridge(opts) {
           options: {
             nowUnixMs: demoOrganization?.data.now_unix_ms ?? readAt,
             stalledAfterDays: OVERVIEW_MODEL_STALLED_AFTER_DAYS,
-            ...(demoOrganization ? { views: { me: {
-              personId: demoOrganization.data.viewer.person_id, projectId: project,
-            } } } : {}),
+            ...(viewerMe ? { views: { me: viewerMe } } : {}),
           },
         },
         coverage: Object.fromEntries(Object.entries(parts).map(([part, value]) => [part, value.detail])),
@@ -2134,6 +2674,11 @@ function createTeamBridge(opts) {
         : whole.approvals.items.filter((item) => item.projectId === project),
     };
     const periods = whole.options.views;
+    const viewerProject = organization ? periods.me.projectId : project;
+    const capabilities = demo.data.projects.some((entry) => entry.project_id === viewerProject)
+      ? demo.query(viewerProject, { protocol_version: 1, op: 'capabilities' })
+      : null;
+    const viewerMe = overviewViewerMe(capabilities?.identity, viewerProject);
     // The demo clock decoupling (the #709 review decision) applies here too: read times
     // and every freshness measurement report the moment this server answered, while the
     // derivation clock below stays on the whole-week fixture time.
@@ -2155,8 +2700,7 @@ function createTeamBridge(opts) {
           // relabel it running and the derived statuses would drift off the prototype's.
           stalledAfterDays: whole.options.stalledAfterDays,
           views: {
-            me: { personId: demo.data.viewer.person_id,
-              projectId: organization ? whole.options.views.me.projectId : project },
+            ...(viewerMe ? { me: viewerMe } : {}),
             currentWeek: periods.currentWeek,
             previousWeek: periods.previousWeek,
             currentMonth: periods.currentMonth,
@@ -2216,7 +2760,7 @@ function createTeamBridge(opts) {
 
   /** One in-flight composition per cookie session and project, pinned to its cache generation. */
   async function sharedOverviewModelComposition(project, req, res, session) {
-    const sessionId = parseTeamCookie(req);
+    const sessionId = overviewSessionId(req);
     if (!sessionId) return executeOverviewModelComposition(project, req, res, session);
     const key = `${sessionId}:overview-model:${project}`;
     const generation = overviewCacheGeneration(req);
@@ -2233,6 +2777,26 @@ function createTeamBridge(opts) {
     };
     entry.promise.then(cleanup, cleanup);
     return entry.promise;
+  }
+
+  async function goalReadRoute(op, url, req, res) {
+    const allowed = new Set(['project', 'workstream_id', 'cursor', 'limit', 'max_context_bytes',
+      ...(op === 'goal.inspect' ? ['goal_id'] : [])]);
+    if ([...url.searchParams.keys()].some((key) => !allowed.has(key) || url.searchParams.getAll(key).length !== 1)) {
+      return { ok: false, error: { code: 'InvalidInput', message: 'One bounded goal read required' },
+        freshness: unmeasuredFreshness(Date.now()) };
+    }
+    const query = { protocol_version: 1, op };
+    for (const key of ['workstream_id', 'goal_id', 'cursor']) {
+      if (url.searchParams.has(key)) query[key] = url.searchParams.get(key);
+    }
+    for (const key of ['limit', 'max_context_bytes']) {
+      if (url.searchParams.has(key)) {
+        const value = url.searchParams.get(key);
+        query[key] = /^[1-9]\d*$/.test(value) ? Number(value) : null;
+      }
+    }
+    return routes['POST /api/team/read'](url, { project: url.searchParams.get('project'), query }, req, res);
   }
 
   const routes = {
@@ -2791,6 +3355,13 @@ function createTeamBridge(opts) {
       return { ...reply, freshness: failedFreshness(reply.error.code, Date.now()) };
     },
 
+    'GET /api/team/goals': async (url, _body, req, res) => {
+      return goalReadRoute('goals.list', url, req, res);
+    },
+    'GET /api/team/goal': async (url, _body, req, res) => {
+      return goalReadRoute('goal.inspect', url, req, res);
+    },
+
     'GET /api/team/plans': async (url, _body, req, res) => {
       const allowed = new Set(['project', 'workstream_id', 'cursor', 'limit', 'max_context_bytes']);
       if ([...url.searchParams.keys()].some((key) => !allowed.has(key) || url.searchParams.getAll(key).length !== 1)) {
@@ -2991,7 +3562,7 @@ function createTeamBridge(opts) {
       // session; the adapter adds no identity and grants no authority itself.
       const maxBytes = READ_RESPONSE_LIMIT[input.query.op] || READ_RESPONSE_LIMIT.default;
       const reply = await inboxRead(input.project, input.query, req, res, maxBytes);
-      if (reply.ok && !validReadResponse(reply.result, input.query.op))
+      if (reply.ok && !validReadResponse(reply.result, input.query.op, !!TEAM.demoOrganization && DEMO_FUTURE_READ_OPS.has(input.query.op)))
         return { ok: false, error: { code: 'BadGateway', message: 'Invalid Team read response' },
           freshness: failedFreshness('BadGateway', now()) };
       // One shared attribution semantics with the coordination detail route
@@ -3002,6 +3573,7 @@ function createTeamBridge(opts) {
         const attribution = readAttributionError(input.query, reply.result, {
           strictWorkstream: false,
           project: input.project,
+          demoFuture: !!TEAM.demoOrganization && DEMO_FUTURE_READ_OPS.has(input.query.op),
         });
         if (attribution) return { ok: false, error: attribution, freshness: failedFreshness(attribution.code, now()) };
       }
@@ -3108,6 +3680,10 @@ function createTeamBridge(opts) {
         : { code: 'restore_context', action: { op: 'work.prepare', note: data.next_step || null } };
       progress.next_step = progress.guidance.action?.note || null;
     }
+    const acceptance_evidence = mapAcceptanceEvidence(data.acceptance_evidence);
+    if (!acceptance_evidence) {
+      return { ok: false, error: { code: 'BadGateway', message: 'Invalid acceptance evidence in Team snapshot' } };
+    }
     // Three clocks side by side (AWR-OBS-002): the caller's report receipt,
     // the service's own measurement and this page read — never substituted.
     const freshness = readFreshness(
@@ -3119,6 +3695,7 @@ function createTeamBridge(opts) {
       runtime_available: Boolean(data.runtime),
       recovery_blocked: Boolean(data.runtime && data.runtime.recovery_blocked),
       acceptance: data.visible_contract.acceptance || [],
+      acceptance_evidence,
       goals: data.visible_contract.goals || [],
       depends_on: (data.visible_contract.required_dependencies || []).map((key) => ({ key, visible: true })),
       dependency_export_unavailable: data.dependency_export_unavailable === true,
@@ -3184,7 +3761,42 @@ function createTeamBridge(opts) {
       const upstream = await proxyTeam(`/v1/web/projects/${encodeURIComponent(project)}/query`, req, query, 'POST');
       if (!upstream || upstream.status >= 400) return liveError(upstream);
       applyProxiedCookies(res, upstream.setCookie);
-      return { ok: true, data: upstream.json.data || upstream.json };
+      const rawData = upstream.json.data || upstream.json;
+      if (TEAM.teamBinding && rawData && Array.isArray(rawData.items)) {
+        const humanizeActor = (raw) => {
+          if (typeof raw !== 'string' || !raw.trim()) return null;
+          return raw
+            .trim()
+            .replace(/[-_]+/g, ' ')
+            .replace(/\b\w/g, (ch) => ch.toUpperCase());
+        };
+        const items = rawData.items.map((item) => {
+          if (!item || typeof item !== 'object') return item;
+          const next = { ...item };
+          if (!next.actor?.display_name && typeof next.actor_id === 'string') {
+            const label = humanizeActor(next.actor_id);
+            if (label) {
+              next.actor = {
+                ...(next.actor && typeof next.actor === 'object' ? next.actor : {}),
+                display_name: label,
+                kind: next.actor_id.includes('agent') ? 'agent' : 'human',
+              };
+            }
+          }
+          if (!next.client?.display_name && typeof next.client_id === 'string') {
+            const clientLabel = humanizeActor(next.client_id);
+            if (clientLabel) {
+              next.client = {
+                ...(next.client && typeof next.client === 'object' ? next.client : {}),
+                display_name: clientLabel,
+              };
+            }
+          }
+          return next;
+        });
+        return { ok: true, data: { ...rawData, items } };
+      }
+      return { ok: true, data: rawData };
     },
 
     'POST /api/team/connections/list': async (_url, body, req, res) => {

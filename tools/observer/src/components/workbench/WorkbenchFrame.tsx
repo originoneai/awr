@@ -557,7 +557,15 @@ export function WorkbenchFrame({ model, projectKey, projectName, projectTitles, 
           unit: metric.unit || undefined,
           change: metric.note === null ? undefined : { text: metric.note.text, tone: metric.note.tone, trend: metric.note.trend },
           emphasized: metric.emphasized,
-          onOpen: metric.count === null ? undefined : () => updateParams({ detail: metric.id, tab: null }),
+          onOpen: metric.count === null
+            ? undefined
+            : () => {
+              if (metric.id === 'agents' && metric.count === 0 && model.agentTasks.length > 0) {
+                updateParams({ tab: 'agents', detail: null });
+              } else {
+                updateParams({ detail: metric.id, tab: null });
+              }
+            },
         }))} />
         <div className="obs-workbench-body">
           <Chain

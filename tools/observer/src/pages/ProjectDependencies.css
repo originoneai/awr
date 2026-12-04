@@ -7,6 +7,17 @@
   color: var(--craft-color-ink);
 }
 
+.project-deps .obs-table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.project-deps .obs-table-scroll .ant-table-cell {
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  padding-inline: 8px;
+}
+
 .project-deps-notice {
   margin-bottom: var(--ant-padding-md);
 }

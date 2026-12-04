@@ -94,6 +94,8 @@ pub fn inspect_registered_source(
         for locator in adapter.discover(&root, &manifest, spec)? {
             let identity = if spec.adapter == "markdown-directory-v1" {
                 MarkdownDirectoryAdapter.source_identity(&root, &manifest, spec, &locator)?
+            } else if spec.adapter == "yaml-directory-v1" {
+                crate::YamlDirectoryAdapter.source_identity(&root, &manifest, spec, &locator)?
             } else {
                 locator.identity()?
             };

@@ -13,6 +13,77 @@ import { useTextDigest } from '../lib/text-digest';
 import type { ProjectDocument } from '../lib/types';
 import { craftSelectionStyle } from '../theme';
 
+function StructuredDocumentBody({ content }: { content: string }) {
+  const lines = content.split(/\r?\n/);
+  const blocks: Array<{ kind: 'h1' | 'h2' | 'h3' | 'ul' | 'code' | 'p'; text: string; items?: string[] }> = [];
+  let inCode = false;
+  let codeLines: string[] = [];
+  let listItems: string[] = [];
+  const flushList = () => {
+    if (listItems.length > 0) {
+      blocks.push({ kind: 'ul', text: '', items: listItems });
+      listItems = [];
+    }
+  };
+  for (const raw of lines) {
+    if (raw.trim().startsWith('```')) {
+      flushList();
+      if (inCode) {
+        blocks.push({ kind: 'code', text: codeLines.join('\n') });
+        codeLines = [];
+        inCode = false;
+      } else {
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) {
+      codeLines.push(raw);
+      continue;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      flushList();
+      continue;
+    }
+    if (trimmed.startsWith('### ')) {
+      flushList();
+      blocks.push({ kind: 'h3', text: trimmed.slice(4) });
+    } else if (trimmed.startsWith('## ')) {
+      flushList();
+      blocks.push({ kind: 'h2', text: trimmed.slice(3) });
+    } else if (trimmed.startsWith('# ')) {
+      flushList();
+      blocks.push({ kind: 'h1', text: trimmed.slice(2) });
+    } else if (/^[-*+]\s+/.test(trimmed)) {
+      listItems.push(trimmed.replace(/^[-*+]\s+/, ''));
+    } else {
+      flushList();
+      blocks.push({ kind: 'p', text: trimmed });
+    }
+  }
+  flushList();
+  if (codeLines.length > 0) blocks.push({ kind: 'code', text: codeLines.join('\n') });
+  return (
+    <div data-testid="library-document-text" style={{ display: 'flex', flexDirection: 'column', gap: 8, lineHeight: 1.65 }}>
+      {blocks.map((block, idx) => {
+        if (block.kind === 'h1') return <Typography.Title key={idx} level={4} style={{ margin: '8px 0 4px' }}>{block.text}</Typography.Title>;
+        if (block.kind === 'h2') return <Typography.Title key={idx} level={5} style={{ margin: '8px 0 2px' }}>{block.text}</Typography.Title>;
+        if (block.kind === 'h3') return <Typography.Text key={idx} strong style={{ marginTop: 4 }}>{block.text}</Typography.Text>;
+        if (block.kind === 'code') return <pre key={idx} style={{ margin: 0, padding: '10px 12px', borderRadius: 8, background: 'var(--craft-color-raised)', overflowX: 'auto', fontSize: 12 }}>{block.text}</pre>;
+        if (block.kind === 'ul') {
+          return (
+            <ul key={idx} style={{ margin: '2px 0', paddingLeft: 20 }}>
+              {(block.items ?? []).map((item, i) => <li key={i}>{item}</li>)}
+            </ul>
+          );
+        }
+        return <Typography.Paragraph key={idx} style={{ marginBottom: 4 }}>{block.text}</Typography.Paragraph>;
+      })}
+    </div>
+  );
+}
+
 /** Document bodies remain opt-in and reuse the existing authorized content read. */
 function DocumentText({ project, document }: { project: string; document: ProjectDocument }) {
   const { t } = useTranslation();
@@ -43,9 +114,7 @@ function DocumentText({ project, document }: { project: string; document: Projec
     <Tag color={status === 'complete' ? 'success' : 'default'}>
       {t(verdict === 'verified' ? 'knowledge.digestVerified' : 'knowledge.digestUnverified')}
     </Tag>
-    <Typography.Paragraph data-testid="library-document-text" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-      {text}
-    </Typography.Paragraph>
+    <StructuredDocumentBody content={text} />
   </Space>;
 }
 
@@ -95,13 +164,13 @@ export function ProjectDocumentLibrary({ project, unsupportedFallback }: { proje
         {data ? <Typography.Text type="secondary">{t('knowledge.libraryCount', { count: data.total })}</Typography.Text> : null}
         <Button onClick={reset} aria-label={t('knowledge.refreshLibrary')} loading={library.isFetching}>{t('knowledge.refreshLibrary')}</Button>
       </Space>
-      {data ? <Typography.Paragraph type="secondary" style={{ marginBottom: 0, marginTop: 12 }}>
+      {data?.as_of?.at_unix_ms != null ? <Typography.Paragraph type="secondary" style={{ marginBottom: 0, marginTop: 12 }}>
         {t('knowledge.libraryUpdated', { time: formatUnixMs(data.as_of.at_unix_ms, i18n.language) })}
       </Typography.Paragraph> : null}
     </Card>
     {library.isError ? <Alert type="warning" showIcon title={t('knowledge.libraryFailed')} /> : null}
     {library.isPending || !library.isFetchedAfterMount && !library.isError ? <Typography.Text type="secondary">{t('common.loading')}</Typography.Text> : null}
-    {data && documents.length === 0 ? <ObservationEmpty readAtUnixMs={data.as_of.at_unix_ms} /> : null}
+    {data && documents.length === 0 ? <ObservationEmpty readAtUnixMs={data.as_of?.at_unix_ms} /> : null}
     {documents.length > 0 ? <Row gutter={[16, 16]} style={{ width: '100%' }}>
       <Col xs={24} lg={8}>
         <Card size="small" title={t('knowledge.sources')}>

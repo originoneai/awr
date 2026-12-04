@@ -123,7 +123,18 @@ export function AgentConnectPage() {
                 </Col>
                 <Col span={24}>
                 <Card title={t('agentConnect.existing')} data-testid="connect-existing">
-                  <Typography.Text type="secondary">{t('agentConnect.existingLater')}</Typography.Text>
+                  <Space direction="vertical" size={8}>
+                    <Typography.Text type="secondary">
+                      {mcpUrl
+                        ? (i18n.language.startsWith('zh')
+                          ? '当前已连接远端 Team 服务，可直接使用左侧 MCP 地址接入本地 Agent；如需管理个人会话或令牌，请前往账户与连接。'
+                          : 'Connected to the remote Team service. Use the MCP address on the left to connect your local Agent, or manage sessions in Account.')
+                        : t('agentConnect.existingLater')}
+                    </Typography.Text>
+                    <Link to={project ? `/account?scope=${encodeURIComponent(project)}` : '/account'}>
+                      {t('members.viewConnections')}
+                    </Link>
+                  </Space>
                 </Card>
                 </Col>
                 <Col span={24}>

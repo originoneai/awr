@@ -577,7 +577,7 @@ test('the organization demo never issues business receipts and future ops stay o
   assert.equal(action.ok, false);
   assert.equal(action.error.code, 'Unsupported');
   const live = bridgeForTest({ teamUrl: 'http://127.0.0.1:1', demo: false });
-  const future = await live.read('P-001', { op: 'goals.list' });
+  const future = await live.read('P-001', { op: 'lessons.list' });
   assert.equal(future.ok, false);
   assert.equal(future.error.code, 'Unsupported');
   assert.throws(() => createDemoOrganization({ variant: 'unknown' }), /Unknown demo variant/);
@@ -710,10 +710,46 @@ test('only the full demo publishes approvals and the demo viewer scope, and memb
   assert.equal(denied.input, undefined, 'restricted composition cannot expose approval facts');
 });
 
-test('demo work.next identity has no person_id and Agent audit records expose their own disclosure', () => {
+test('demo overview models never bypass capabilities with the fixture viewer shortcut', async () => {
+  for (const demoVariant of ['full', 'canonical']) {
+    const harness = bridgeForTest({ demoVariant, demoTimestampShiftMs: 0, now: () => fixture.now_unix_ms });
+    const demo = harness.bridge.TEAM.demoOrganization;
+    const originalQuery = demo.query;
+    const originalUpstream = demo.upstream;
+    demo.query = (project, query) => {
+      const response = originalQuery(project, query);
+      if (query.op !== 'capabilities') return response;
+      const body = clone(response);
+      delete body.identity.person_id;
+      delete body.identity.person_display_name;
+      return body;
+    };
+    demo.upstream = (project, query) => {
+      const response = originalUpstream(project, query);
+      if (query.op !== 'capabilities') return response;
+      const body = clone(response.json);
+      delete body.identity.person_id;
+      delete body.identity.person_display_name;
+      return { ...response, json: body };
+    };
+    const model = await harness.call('GET /api/team/overview-model',
+      `/api/team/overview-model?project=${demoVariant === 'canonical' ? '' : 'P-001'}`);
+    assert.equal(model.ok, true, `${demoVariant}: ${JSON.stringify(model)}`);
+    assert.equal(Object.hasOwn(model.input.options.views ?? {}, 'me'), false, demoVariant);
+    assert.equal(demo.data.viewer.person_id, fixture.viewer.person_id,
+      'the fixture still has a viewer that a shortcut would expose');
+  }
+});
+
+test('demo capabilities and work.next publish the same viewer person fields as the real service', () => {
   const demo = createDemoOrganization({ variant: 'full', timestampShiftMs: 0 });
+  const capabilities = demo.query('P-001', { protocol_version: 1, op: 'capabilities' });
   const next = demo.query('P-001', { protocol_version: 1, op: 'work.next' });
-  assert.equal(Object.hasOwn(next.data.identity, 'person_id'), false);
+  for (const identity of [capabilities.identity, next.data.identity]) {
+    assert.equal(identity.person_id, fixture.viewer.person_id);
+    assert.equal(identity.person_display_name, fixture.people.find((person) =>
+      person.person_id === fixture.viewer.person_id).display_name);
+  }
   assert.equal(next.data.identity.actor_id, fixture.viewer.actor_id);
   assert.equal(next.data.identity.client_id, fixture.viewer.client_id);
   assert.deepEqual(next.data.identity.business_roles, fixture.viewer.business_roles);
@@ -723,36 +759,71 @@ test('demo work.next identity has no person_id and Agent audit records expose th
   const byId = new Map(audit.map((item) => [item.id, item]));
   // Every record carries the AWR-PPD-055 disclosure objects, whatever they hold.
   for (const item of audit) {
-    assert.deepEqual(Object.keys(item.actor).sort(), ['display_name', 'person_id']);
+    assert.deepEqual(Object.keys(item.actor).sort(), ['display_name', 'kind', 'person_id']);
     assert.deepEqual(Object.keys(item.client), ['display_name']);
   }
   // A client-attributed run names the client and resolves the person behind it.
   assert.equal(byId.get('EV-001').client_id, 'M-002-claude');
-  assert.deepEqual(byId.get('EV-001').actor, { person_id: 'M-002', display_name: '林悦' });
+  assert.deepEqual(byId.get('EV-001').actor, { person_id: 'M-002', display_name: '林悦', kind: 'agent' });
   assert.deepEqual(byId.get('EV-001').client, { display_name: 'Claude 桌面' });
   assert.equal(byId.get('EV-009').client_id, 'M-002-codex');
-  assert.deepEqual(byId.get('EV-009').actor, { person_id: 'M-002', display_name: '林悦' });
+  assert.deepEqual(byId.get('EV-009').actor, { person_id: 'M-002', display_name: '林悦', kind: 'agent' });
   assert.deepEqual(byId.get('EV-009').client, { display_name: 'Codex' });
   assert.equal(byId.get('EV-014').client_id, 'M-006-codex');
-  assert.deepEqual(byId.get('EV-014').actor, { person_id: 'M-006', display_name: '赵衡' });
+  assert.deepEqual(byId.get('EV-014').actor, { person_id: 'M-006', display_name: '赵衡', kind: 'agent' });
   for (const item of audit) {
     if (item.client_id != null) assert.match(item.client_id, /^M-\d{3}-(?:claude|codex)$/);
   }
   // A person acting through a client keeps the client unnamed in the attribution.
   assert.equal(byId.get('EV-002').client_id, null);
-  assert.deepEqual(byId.get('EV-002').actor, { person_id: 'M-001', display_name: '周宁' });
+  assert.deepEqual(byId.get('EV-002').actor, { person_id: 'M-001', display_name: '周宁', kind: 'human' });
   assert.deepEqual(byId.get('EV-002').client, { display_name: 'Claude 桌面' });
   assert.deepEqual(byId.get('EV-005').client, { display_name: 'Claude 桌面' });
   // A run with no named client discloses neither a client name nor an attribution.
   assert.equal(byId.get('EV-006').client_id, null);
-  assert.deepEqual(byId.get('EV-006').actor, { person_id: 'M-004', display_name: '许宁' });
+  assert.deepEqual(byId.get('EV-006').actor, { person_id: 'M-004', display_name: '许宁', kind: 'agent' });
   assert.deepEqual(byId.get('EV-006').client, { display_name: null });
 
   const humanDemo = createDemoOrganization({ variant: 'full', timestampShiftMs: 0 });
-  humanDemo.data.activity[0].actor_id = 'M-002';
+  // A person acting through a client: the record says so itself (AWR-PPD-062).
+  Object.assign(humanDemo.data.activity[0], {
+    actor_id: 'M-002', actor_kind: 'human', actor_display_name: '林悦（通过 Claude 桌面）',
+  });
   const human = humanDemo.query('P-001', { protocol_version: 1, op: 'audit.development' }).data.items[0];
-  assert.equal(human.client_id, null, 'a human actor has no Agent client id');
-  assert.deepEqual(human.actor, { person_id: 'M-002', display_name: '林悦' });
+  assert.equal(human.client_id, null, 'a person acting through a client is not attributed to it');
+  assert.deepEqual(human.actor, { person_id: 'M-002', display_name: '林悦', kind: 'human' });
+  assert.deepEqual(human.client, { display_name: 'Claude 桌面' });
+});
+
+// AWR-PPD-062: the page writes "client (person)" for an Agent's run and "person (via client)"
+// for a person's, following the recorded actor kind. Every demo record states who acted, and
+// composing that sentence from the reply gives exactly the prototype's own phrase.
+test('demo audit records state who acted and still compose the prototype phrase', () => {
+  const demo = createDemoOrganization({ variant: 'full', timestampShiftMs: 0 });
+  const records = ['P-001', 'P-002', 'P-003'].flatMap((project) => ['audit.development', 'audit.requests']
+    .flatMap((op) => demo.query(project, { protocol_version: 1, op }).data.items));
+  assert.equal(records.length, fixture.activity.length * 2);
+  for (const item of records) {
+    const record = fixture.activity.find((entry) => entry.id === item.id);
+    assert.ok(['agent', 'human'].includes(record.actor_kind), `${item.id} states who acted`);
+    assert.equal(item.actor.kind, record.actor_kind, item.id);
+    assert.equal(item.client.display_name != null, record.actor_display_name.includes('（'), item.id);
+    if (item.client.display_name != null) {
+      // An Agent's run is attributed to the client; a person's run through a client is not.
+      assert.equal(item.actor.kind === 'agent', item.client_id != null, item.id);
+    }
+    const { display_name: person } = item.actor;
+    const client = item.client.display_name;
+    const sentence = client == null ? person
+      : item.actor.kind === 'agent' ? `${client}（${person}）`
+        : item.actor.kind === 'human' ? `${person}（通过 ${client}）` : person;
+    assert.equal(sentence, record.actor_display_name, item.id);
+    // The sentence the page wrote before AWR-PPD-062, by the presence of the client id,
+    // is the same sentence: switching the rule to the recorded kind changes no row.
+    const before = client == null ? person
+      : item.client_id != null ? `${client}（${person}）` : `${person}（通过 ${client}）`;
+    assert.equal(before, sentence, item.id);
+  }
 });
 
 function numericTimes(value, path = 'root', found = []) {

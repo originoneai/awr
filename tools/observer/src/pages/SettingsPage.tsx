@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 
 import { FreshnessBadge } from '../components/FreshnessBadge';
+import { useCraftTheme } from '../components/CraftThemeProvider';
 import {
   DataTable,
   DisplayIcon,
@@ -212,6 +213,7 @@ function TableReadState({ children, testId }: { children: ReactNode; testId: str
 /** Prototype settings(): one explanatory strip, two columns and five bordered sections. */
 export function SettingsPage() {
   const { t, i18n } = useTranslation();
+  const { mode: themeMode, toggle: toggleTheme } = useCraftTheme();
   const { revoked } = useRevocation();
   const { projectKey } = useScope();
   const queryClient = useQueryClient();
@@ -420,6 +422,23 @@ export function SettingsPage() {
         </Notice>
       </div>
       {state === 'failed' || state === 'partial' || state === 'unknown' ? <ReadNotice state={state} onRetry={retry} /> : null}
+      <Section title={i18n.language.startsWith('zh') ? '界面与显示偏好' : 'Display preferences'} className="settings-preferences" padded>
+        <div data-testid="settings-preferences" className="settings-preferences-row">
+          <div className="settings-preferences-group">
+            <span>{i18n.language.startsWith('zh') ? '外观主题' : 'Theme'}：</span>
+            <Button size="small" onClick={toggleTheme}>
+              {themeMode === 'dark'
+                ? (i18n.language.startsWith('zh') ? '深色（切换为浅色）' : 'Dark (Switch to Light)')
+                : (i18n.language.startsWith('zh') ? '浅色（切换为深色）' : 'Light (Switch to Dark)')}
+            </Button>
+          </div>
+          <div className="settings-preferences-group">
+            <span>{i18n.language.startsWith('zh') ? '界面语言' : 'Language'}：</span>
+            <Button size="small" type={i18n.language.startsWith('zh') ? 'primary' : 'default'} onClick={() => void i18n.changeLanguage('zh-CN')}>中文</Button>
+            <Button size="small" type={!i18n.language.startsWith('zh') ? 'primary' : 'default'} onClick={() => void i18n.changeLanguage('en-US')}>English</Button>
+          </div>
+        </div>
+      </Section>
       <div className="settings-columns">
         <div className="settings-left" data-testid="settings-left">
           <Section title={t('settings.dutiesTitle')} className="settings-duties">

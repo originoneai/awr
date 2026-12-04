@@ -1,8 +1,10 @@
 use super::QueryRequest;
+use super::binding::{TeamBinding, validate_bearer_token};
 use crate::cli_failure::{CliFailure, CliResult};
 use awr_core::Error;
 use awr_team::RemoteProfile;
 use serde_json::{Value, json};
+use std::path::Path;
 use std::time::Duration;
 use ureq::http::{HeaderValue, Request};
 use url::Url;
@@ -11,7 +13,8 @@ const TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(super) struct TeamClient {
-    url: Url,
+    query_url: Url,
+    command_url: Url,
     token: String,
     authorization: HeaderValue,
     agent: ureq::Agent,
@@ -19,7 +22,8 @@ pub(super) struct TeamClient {
 
 impl TeamClient {
     pub(super) fn new(profile: &RemoteProfile) -> CliResult<Self> {
-        let url = query_url(profile)?;
+        let query_url = query_url(profile)?;
+        let command_url = command_url(profile)?;
         let invalid_credential = || {
             Error::InvalidInput(format!(
                 "set {} to a nonempty valid Bearer credential",
@@ -28,19 +32,30 @@ impl TeamClient {
         };
         let token = std::env::var(&profile.credential_env).map_err(|_| invalid_credential())?;
         // RFC 6750 b64token. Never trim a credential into a different credential.
-        let data = token.trim_end_matches('=');
-        if data.is_empty()
-            || !data
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
-        {
+        if validate_bearer_token(&token).is_err() {
             return Err(invalid_credential().into());
         }
-        let mut authorization =
-            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| invalid_credential())?;
+        Self::with_urls_and_token(query_url, command_url, token)
+    }
+
+    pub(super) fn from_binding(project: &Path, binding: &TeamBinding) -> CliResult<Self> {
+        let query_url = binding.query_url()?;
+        let command_url = binding.command_url()?;
+        let token = binding.read_bearer_token(project)?;
+        Self::with_urls_and_token(query_url, command_url, token)
+    }
+
+    pub(super) fn with_urls_and_token(
+        query_url: Url,
+        command_url: Url,
+        token: String,
+    ) -> CliResult<Self> {
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| Error::InvalidInput("invalid Team Bearer credential".into()))?;
         authorization.set_sensitive(true);
         Ok(Self {
-            url,
+            query_url,
+            command_url,
             token,
             authorization,
             agent: agent(TIMEOUT),
@@ -49,12 +64,28 @@ impl TeamClient {
 
     pub(super) fn query(&self, query: &QueryRequest) -> CliResult<Value> {
         let body = serde_json::to_vec(query).expect("query request serializes");
-        let request = Request::post(self.url.as_str())
+        self.post_json(&self.query_url, &body)
+    }
+
+    pub(super) fn query_raw(&self, payload: &Value) -> CliResult<Value> {
+        let body = serde_json::to_vec(payload)
+            .map_err(|e| Error::InvalidInput(format!("invalid query JSON: {e}")))?;
+        self.post_json(&self.query_url, &body)
+    }
+
+    pub(super) fn command_raw(&self, payload: &Value) -> CliResult<Value> {
+        let body = serde_json::to_vec(payload)
+            .map_err(|e| Error::InvalidInput(format!("invalid command JSON: {e}")))?;
+        self.post_json(&self.command_url, &body)
+    }
+
+    fn post_json(&self, url: &Url, body: &[u8]) -> CliResult<Value> {
+        let request = Request::post(url.as_str())
             .header("Authorization", self.authorization.clone())
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
-            .body(body.as_slice())
-            .map_err(|_| Error::InvalidInput("invalid Team query address or headers".into()))?;
+            .body(body)
+            .map_err(|_| Error::InvalidInput("invalid Team service address or headers".into()))?;
         let response = self.agent.run(request).map_err(transport_error)?;
         let status = response.status().as_u16();
         if (300..400).contains(&status) {
@@ -125,6 +156,14 @@ fn agent(timeout: Duration) -> ureq::Agent {
 }
 
 fn query_url(profile: &RemoteProfile) -> awr_core::Result<Url> {
+    service_url(profile, "query")
+}
+
+fn command_url(profile: &RemoteProfile) -> awr_core::Result<Url> {
+    service_url(profile, "command")
+}
+
+fn service_url(profile: &RemoteProfile, endpoint: &str) -> awr_core::Result<Url> {
     profile.validate().map_err(crate::remote::team_err)?;
     if matches!(profile.project_key.as_str(), "." | "..") {
         return Err(Error::InvalidInput(
@@ -138,7 +177,7 @@ fn query_url(profile: &RemoteProfile) -> awr_core::Result<Url> {
     url.path_segments_mut()
         .map_err(|_| Error::InvalidInput("invalid Team service base path".into()))?
         .pop_if_empty()
-        .extend(["v1", "projects", &profile.project_key, "query"]);
+        .extend(["v1", "projects", &profile.project_key, endpoint]);
     Ok(url)
 }
 

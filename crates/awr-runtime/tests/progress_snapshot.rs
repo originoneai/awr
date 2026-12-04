@@ -73,6 +73,10 @@ fn recorded_snapshot_preserves_facts_and_requires_explicit_source_sync() {
     assert_eq!(recorded["basis"]["file_diagnostics_performed"], false);
     assert_eq!(recorded["work_graph"]["nodes"].as_array().unwrap().len(), 3);
     assert_eq!(recorded["work_graph"]["nodes"][0]["title"], "First task");
+    assert_eq!(
+        recorded["work_graph"]["nodes"][0]["goals"],
+        serde_json::json!(["G"])
+    );
     assert_eq!(recorded["work_graph"]["nodes"][0]["ready"], true);
     assert_eq!(recorded["work_graph"]["edges"][0]["to"], "B");
     assert_eq!(recorded["milestones"]["M1"][0], "A");

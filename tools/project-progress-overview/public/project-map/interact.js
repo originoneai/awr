@@ -1,6 +1,7 @@
 /**
  * Interaction layer of the project map: what makes the cards and lanes of the diagrams alive.
  *
+ *  - the Today board lists live `status --view action` queues; click an item to open the same details panel;
  *  - click or Enter/Space on a card (or a row of the table) opens its details in a panel, with jumpable prerequisites and
  *    dependents; the panel also offers "show in graph", copy key and copy the awr command;
  *  - hovering, focusing or selecting a card highlights its whole dependency chain (upstream and downstream, through every
@@ -31,7 +32,7 @@
   const STATUS_ORDER = ['done', 'developing', 'stalled', 'blocked', 'ready', 'draft', 'waiting', 'cancelled', 'unknown'];
   const FOLD_ATTRS = ['data-lane', 'data-panel', 'data-xlane', 'data-done-lane', 'data-group', 'data-panel-done'];
   const FOLDABLE = FOLD_ATTRS.map((a) => `[${a}]`).join(',');
-  const ACTIVATABLE = '.pm-card,.pm-fold,.pm-btn,.pm-agent,tr[data-key],[data-pm-table-sort],[data-pm-table-reset]';
+  const ACTIVATABLE = '.pm-card,.pm-fold,.pm-btn,.pm-agent,tr[data-key],[data-pm-table-sort],[data-pm-table-reset],[data-pm-queue-key]';
   const TABLE_COLUMNS = ['key', 'title', 'status', 'lane', 'milestone', 'owner', 'idle'];
   const TABLE_FILTERS = [...TABLE_COLUMNS, 'idle_min', 'idle_max'];
   const PAN_THRESHOLD = 4;
@@ -48,6 +49,7 @@
       hover: null,
       search: '',
       filters: new Set(),
+      goalFilters: new Set(),
       table: { open: false, filters: {}, sort: null },
       zoom: { overview: 1, mainline: 1, explore: 1 },
       drawer: null,
@@ -59,13 +61,14 @@
     };
   }
 
-  /** Items matching a search text: key, title, owner, milestone and status, case-insensitive. */
+  /** Items matching a search text: key, title, owner, milestone, goal and status, case-insensitive. */
   function matching(model, text, t) {
     const q = String(text || '').trim().toLowerCase();
     const found = new Set();
     if (!q) return found;
     for (const n of model.nodes.values()) {
-      const fields = [n.id, n.title, n.owner, n.milestone, n.status, t(`map.status.${n.vis}`)];
+      const goalText = (n.goals || []).flatMap((id) => [id, model.meta.goals[id] && model.meta.goals[id].title]);
+      const fields = [n.id, n.title, n.owner, n.milestone, n.status, t(`map.status.${n.vis}`), ...goalText];
       if (fields.some((f) => f && String(f).toLowerCase().includes(q))) found.add(n.id);
     }
     return found;
@@ -150,13 +153,14 @@
    * below; default none), `copy(text)` (clipboard; injectable), `timers` and `win` (the window: resize, scrollBy and the
    * clipboard; injectable for tests). `prepare(key)` is the optional live `work prepare --response-view action`
    * read; `assess(key)` is the optional live `work assess` read; `workShow(key)` overlays recorded `priority`
-   * from `work show`. Exported HTML omits these and keeps the snapshot panel only. Query parameters cannot
+   * from `work show`. `status()` is the optional live `status --view action` read for the Today board.
+   * Exported HTML omits these and keeps the snapshot panel only. Query parameters cannot
    * add `--explain`, `--session`, `--cached`, `--source-sha` or `--branch`, or run work manage.
    * The snapshot is not rewritten.
    */
   function mount({
     container, snapshot, config, t, model: given, restore, offsetTop, copy, win = root, timers = { set: (fn, ms) => setTimeout(fn, ms), clear: (id) => clearTimeout(id) },
-    prepare, assess, workShow, commandFor = detailLib.commandFor, productOnly = false,
+    prepare, assess, workShow, status, commandFor = detailLib.commandFor, productOnly = false,
   }) {
     const model = given || modelLib.loadModel(snapshot, config);
     const views = viewsLib.createViews(t, { productOnly });
@@ -181,6 +185,8 @@
     let assessWait = Promise.resolve();
     let showSeq = 0;
     let showWait = Promise.resolve();
+    let statusSeq = 0;
+    let statusWait = Promise.resolve();
     let matchCursor = -1;
     let pan = null;
     let suppressClick = false;
@@ -190,7 +196,9 @@
     let tableEmpty = null;
     const tableStorageKey = `awr:progress-table:${model.meta.project.id}`;
 
-    const section = (id) => container.querySelector(`#s-${id} .scroll`);
+    const section = (id) => (id === 'action'
+      ? container.querySelector('#s-action')
+      : container.querySelector(`#s-${id} .scroll`));
     const attr = (el, name) => el.getAttribute(name);
     const on = (target, type, fn, options) => {
       target.addEventListener(type, fn, options);
@@ -210,6 +218,7 @@
 
     /** Draw view `id` for the current fold state and make its parts reachable. */
     function draw(id) {
+      if (id === 'action') return;
       const target = section(id);
       if (!target) return;
       const render = id === 'overview' ? views.renderOverview : id === 'mainline' ? views.renderMainline : views.renderExplore;
@@ -279,6 +288,12 @@
       return { key, up: around.up, down: around.down, alone: around.up.size + around.down.size === 0 };
     }
 
+    function goalMatch(key) {
+      if (!state.goalFilters.size) return true;
+      const goals = (model.nodes.get(key) || {}).goals || [];
+      return goals.some((id) => state.goalFilters.has(id));
+    }
+
     function applyEmphasis() {
       const focus = focusSet();
       const found = matching(model, state.search, t);
@@ -286,7 +301,7 @@
       const inFocus = (k) => !focus || focus.alone || k === focus.key || focus.up.has(k) || focus.down.has(k);
       for (const card of container.querySelectorAll('.pm-card')) {
         const key = attr(card, 'data-key');
-        const dim = (focus && !inFocus(key)) || (query && !found.has(key)) || (state.filters.size > 0 && !state.filters.has(attr(card, 'data-vis')));
+        const dim = (focus && !inFocus(key)) || (query && !found.has(key)) || (state.filters.size > 0 && !state.filters.has(attr(card, 'data-vis'))) || !goalMatch(key);
         card.classList.toggle('pm-dim', Boolean(dim));
         card.classList.toggle('pm-self', Boolean(focus && key === focus.key));
         card.classList.toggle('pm-up', Boolean(focus && focus.up.has(key)));
@@ -310,15 +325,17 @@
       }
       for (const row of container.querySelectorAll('tr[data-key]')) {
         const key = attr(row, 'data-key');
-        row.hidden = !tableMatches.has(key) || (query && !found.has(key)) || (state.filters.size > 0 && !state.filters.has(attr(row, 'data-vis')));
+        const statusDim = state.filters.size > 0 && !state.filters.has(attr(row, 'data-vis'));
+        const hidden = !tableMatches.has(key) || (query && !found.has(key)) || statusDim || !goalMatch(key);
+        row.hidden = hidden;
         row.classList.toggle('pm-selected', key === state.selected);
-        row.classList.toggle('pm-dim', Boolean((query && !found.has(key)) || (state.filters.size > 0 && !state.filters.has(attr(row, 'data-vis')))));
+        row.classList.toggle('pm-dim', Boolean((query && !found.has(key)) || statusDim || !goalMatch(key)));
       }
       const visibleRows = tableRows.filter((row) => !row.hidden).length;
       const tableCount = container.querySelector('[data-pm-table-count]');
       if (tableCount) tableCount.textContent = t('map.table.count', { count: visibleRows, total: tableRows.length });
       if (tableEmpty) tableEmpty.hidden = visibleRows > 0;
-      container.classList.toggle('pm-focusing', Boolean(focus || query || state.filters.size));
+      container.classList.toggle('pm-focusing', Boolean(focus || query || state.filters.size || state.goalFilters.size));
       syncToolbar(focus, found, query);
     }
 
@@ -414,11 +431,20 @@
     function toolbarHtml() {
       const present = STATUS_ORDER.filter((v) => all.some((n) => n.vis === v));
       const chips = present.map((v) => `<button type="button" class="pm-chip" data-pm-status="${v}" aria-pressed="false"><span class="pm-swatch" data-vis="${v}"></span>${esc(t(`map.status.${v}`))}</button>`).join('');
+      const goalIds = [...new Set(all.flatMap((n) => n.goals || []))].sort((a, b) => {
+        const title = (id) => (model.meta.goals[id] && model.meta.goals[id].title) || id;
+        return title(a).localeCompare(title(b)) || a.localeCompare(b);
+      });
+      const goalChips = goalIds.map((id) => {
+        const title = (model.meta.goals[id] && model.meta.goals[id].title) || id;
+        return `<button type="button" class="pm-chip" data-pm-goal="${esc(id)}" aria-pressed="false">${esc(title)}</button>`;
+      }).join('');
       const act = (name, label, extra = '') => `<button type="button" data-pm-action="${name}"${extra}>${esc(label)}</button>`;
       return `<div class="pm-bar" role="toolbar" aria-label="${esc(t('map.ui.toolbar'))}">`
         + `<label class="pm-search"><span class="pm-sr">${esc(t('map.ui.search'))}</span><input type="search" data-pm-search placeholder="${esc(t('map.ui.search_placeholder'))}" autocomplete="off" spellcheck="false"></label>`
         + '<span class="pm-count" data-pm-count role="status" aria-live="polite"></span>'
         + `<span class="pm-group" role="group" aria-label="${esc(t('map.ui.filter'))}">${chips}</span>`
+        + (goalChips ? `<span class="pm-group" role="group" aria-label="${esc(t('map.ui.goal_filter'))}">${goalChips}</span>` : '')
         + `<span class="pm-group pm-zoom-group" role="group" aria-label="${esc(t('map.ui.zoom'))}">${act('zoom-out', '\u2212', ` aria-label="${esc(t('map.ui.zoom_out'))}"`)}${act('zoom-fit', t('map.ui.zoom_fit'))}${act('zoom-100', t('map.ui.zoom_100'))}${act('zoom-in', '+', ` aria-label="${esc(t('map.ui.zoom_in'))}"`)}</span>`
         + `<span class="pm-group" role="group" aria-label="${esc(t('map.ui.layout'))}">${act('collapse-all', t('map.ui.collapse_all'))}${act('expand-all', t('map.ui.expand_all'))}${act('toggle-done', t('map.ui.show_done'), ' aria-pressed="false" data-pm-done-toggle')}</span>`
         + `${act('clear', t('map.ui.clear'), ' hidden')}</div><p class="pm-note" data-pm-note>${esc(interactionHint)}</p>`;
@@ -426,12 +452,14 @@
 
     /** Whether the active view has anything for the fold buttons to act on. */
     function foldableNow() {
+      if (state.view === 'action') return { folds: false, done: false };
       if (state.view === 'overview') return { folds: targets.overviewLanes.length > 0, done: targets.overviewDone.length > 0 };
       if (state.view === 'mainline') return { folds: targets.mainlinePanels.length > 0, done: targets.mainlineDone.length > 0 };
       return { folds: targets.exploreLanes.length > 0, done: targets.exploreDone };
     }
 
     function doneIsOpen() {
+      if (state.view === 'action') return false;
       const f = state.fold;
       if (state.view === 'overview') return targets.overviewDone.length > 0 && targets.overviewDone.every((l) => f.overview.doneOpen.has(l));
       if (state.view === 'mainline') return targets.mainlineDone.length > 0 && targets.mainlineDone.every((l) => f.mainline.showDone.has(l));
@@ -448,15 +476,20 @@
       const bar = container.querySelector('.pm-toolbar');
       if (!bar) return;
       for (const chip of bar.querySelectorAll('[data-pm-status]')) chip.setAttribute('aria-pressed', String(state.filters.has(attr(chip, 'data-pm-status'))));
+      for (const chip of bar.querySelectorAll('[data-pm-goal]')) chip.setAttribute('aria-pressed', String(state.goalFilters.has(attr(chip, 'data-pm-goal'))));
       const count = bar.querySelector('[data-pm-count]');
       if (count) count.textContent = query ? (found.size ? t('map.ui.matches', { count: found.size }) : t('map.ui.no_matches')) : '';
       const note = bar.querySelector('[data-pm-note]');
       if (note) note.textContent = focus ? t('map.ui.highlighting', { key: productOnly ? model.nodes.get(focus.key).title : focus.key, up: focus.up.size, down: focus.down.size }) : interactionHint;
       const clear = bar.querySelector('[data-pm-action="clear"]');
-      if (clear) clear.hidden = !(state.selected || state.search || state.filters.size);
+      if (clear) clear.hidden = !(state.selected || state.search || state.filters.size || state.goalFilters.size);
       const can = foldableNow();
+      const graphs = state.view !== 'action';
       setDisabled(bar.querySelector('[data-pm-action="collapse-all"]'), !can.folds);
       setDisabled(bar.querySelector('[data-pm-action="expand-all"]'), !can.folds);
+      for (const name of ['zoom-in', 'zoom-out', 'zoom-fit', 'zoom-100']) {
+        setDisabled(bar.querySelector(`[data-pm-action="${name}"]`), !graphs);
+      }
       const done = bar.querySelector('[data-pm-done-toggle]');
       if (done) {
         const open = doneIsOpen();
@@ -536,7 +569,7 @@
     // ------------------------------------------------------------------ actions
 
     function setView(id) {
-      if (!VIEW_IDS.includes(id)) return;
+      if (id !== 'action' && !VIEW_IDS.includes(id)) return;
       state.view = id;
       const input = container.querySelector(`#v-${id}`);
       if (input) input.checked = true;
@@ -588,6 +621,7 @@
       state.hover = null;
       state.search = '';
       state.filters = new Set();
+      state.goalFilters = new Set();
       const input = container.querySelector('[data-pm-search]');
       if (input) input.value = '';
       applyEmphasis();
@@ -595,6 +629,7 @@
 
     /** Scroll the card of `key` into view in the active view (unfolding what hides it) and pulse it. */
     function reveal(key) {
+      if (state.view === 'action') setView('overview');
       const line = container.querySelector('[data-pm-status-line]');
       if (!ensureVisible(key)) {
         if (line) line.textContent = t('map.detail.not_drawn');
@@ -612,6 +647,7 @@
     function runAction(name) {
       const f = state.fold;
       const view = state.view;
+      if (view === 'action' && ['zoom-in', 'zoom-out', 'zoom-100', 'zoom-fit', 'collapse-all', 'expand-all', 'toggle-done'].includes(name)) return;
       switch (name) {
         case 'zoom-in': setZoom(view, stepZoom(state.zoom[view], 1)); return;
         case 'zoom-out': setZoom(view, stepZoom(state.zoom[view], -1)); return;
@@ -747,6 +783,25 @@
       slot.innerHTML = detailLib.renderPriority(envelope, t);
     }
 
+    async function loadStatus() {
+      const host = container.querySelector('[data-pm-action-slot]');
+      if (!host) return;
+      if (typeof status !== 'function') {
+        host.innerHTML = `<p class="pm-d-none">${esc(t('map.action.export'))}</p>`;
+        return;
+      }
+      const seq = ++statusSeq;
+      host.innerHTML = `<p class="pm-d-none">${esc(t('map.action.loading'))}</p>`;
+      let envelope;
+      try {
+        envelope = await status();
+      } catch (error) {
+        envelope = { ok: false, error: { code: 'BridgeError', message: String(error && error.message || error) } };
+      }
+      if (seq !== statusSeq) return;
+      host.innerHTML = detailLib.renderActionBoard(envelope, t);
+    }
+
     function closeDetails() {
       const box = drawer();
       if (!box || !state.drawer) return false;
@@ -797,11 +852,22 @@
         reveal(key);
         return true;
       }
+      const queued = el.closest('[data-pm-queue-key]');
+      if (queued) {
+        openDetails(attr(queued, 'data-pm-queue-key'));
+        return true;
+      }
       const action = el.closest('[data-pm-action]');
       if (action) { runAction(attr(action, 'data-pm-action')); return true; }
       const chip = el.closest('[data-pm-status]');
       if (chip) {
         toggle(state.filters, attr(chip, 'data-pm-status'));
+        applyEmphasis();
+        return true;
+      }
+      const goal = el.closest('[data-pm-goal]');
+      if (goal) {
+        toggle(state.goalFilters, attr(goal, 'data-pm-goal'));
         applyEmphasis();
         return true;
       }
@@ -858,6 +924,7 @@
         if (input && input.focus) { event.preventDefault(); input.focus(); }
         return;
       }
+      if (state.view === 'action') return;
       if (event.key === '+' || event.key === '=') runAction('zoom-in');
       else if (event.key === '-') runAction('zoom-out');
       else if (event.key === '0') runAction('zoom-100');
@@ -960,6 +1027,8 @@
       const target = section(id);
       if (target) target.classList.add('pm-live');
     }
+    const actionSection = section('action');
+    if (actionSection) actionSection.classList.add('pm-live');
 
     if (restore) {
       // continue from an earlier mount: the folds, zoom, filters and search survive a refresh of the map
@@ -968,8 +1037,9 @@
       state.fold.explore = { collapsed: new Set(restore.fold.explore.collapsed), showDone: Boolean(restore.fold.explore.showDone) };
       Object.assign(state.zoom, restore.zoom);
       state.filters = new Set(restore.filters);
+      state.goalFilters = new Set(restore.goalFilters || []);
       state.search = restore.search || '';
-      if (VIEW_IDS.includes(restore.view)) setView(restore.view);
+      if (restore.view === 'action' || VIEW_IDS.includes(restore.view)) setView(restore.view);
       const input = container.querySelector('[data-pm-search]');
       if (input) input.value = state.search;
       for (const id of VIEW_IDS) draw(id);
@@ -977,6 +1047,9 @@
       for (const id of VIEW_IDS) decorate(id);
     }
     setupTable();
+    applyEmphasis();
+    statusWait = loadStatus();
+    if (!restore && typeof status === 'function') setView('action');
 
     function destroy() {
       endPan();
@@ -993,6 +1066,7 @@
       get prepareWait() { return prepareWait; },
       get assessWait() { return assessWait; },
       get showWait() { return showWait; },
+      get statusWait() { return statusWait; },
     };
   }
 
