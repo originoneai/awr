@@ -255,20 +255,22 @@ test('the card for a stalled item says how long it has been quiet', () => {
 });
 
 test('fields the official CLI does not provide are declared on the page, localized', () => {
+  const closed = new Set(['node.goal', 'node.priority', 'node.milestone']);
   for (const lang of ['en', 'zh-CN']) {
     const out = h.renderDemo(lang).document;
     for (const entry of snapshotLib.UNAVAILABLE) {
-      if (entry.field === 'node.goal') {
-        assert.ok(!out.includes('<code>node.goal</code>'), `${lang} records goals, so the gap is closed`);
+      if (closed.has(entry.field)) {
+        assert.ok(!out.includes(`<code>${entry.field}</code>`), `${lang} records ${entry.field}, so the gap is closed`);
         continue;
       }
       assert.ok(out.includes(`<code>${entry.field}</code>`), `${lang} ${entry.field}`);
       assert.ok(out.includes(page.gapReason(h.tFor(lang), entry)), `${lang} reason of ${entry.field}`);
     }
   }
-  // The overview also lists the remaining gaps under the legend, and names the recorded goal on each card.
+  // The overview also lists the remaining gaps under the legend, and names the recorded goal and priority on each card.
   assert.match(h.renderDemo('en').views[0].svg, /Not provided by the official interfaces: node\.scope/);
   assert.match(h.renderDemo('en').document, /Goal: Demo goal one/);
+  assert.match(h.renderDemo('en').document, /Priority: P1/);
   assert.equal(h.tFor('en')('map.gap.node_goal') !== 'map.gap.node_goal', true);
 });
 

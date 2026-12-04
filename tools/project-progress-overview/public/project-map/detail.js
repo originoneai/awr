@@ -74,6 +74,8 @@
       vis: node.vis,
       lane: lane ? modelLib.laneName(lane, t) : node.lane,
       milestone: node.milestone,
+      priority: node.priority,
+      priorityKnown: !model.snapshot.unavailable.some((u) => u.field === 'node.priority'),
       goalTitles: (node.goals || []).map((id) => (meta.goals[id] && meta.goals[id].title) || id),
       goalKnown: !model.snapshot.unavailable.some((u) => u.field === 'node.goal'),
       owner: node.owner,
@@ -125,6 +127,7 @@
       row(t('map.detail.lane'), esc(d.lane)),
       row(t('map.detail.milestone'), d.milestone ? esc(d.milestone) : `<span class="pm-d-none">${esc(t('map.detail.unset'))}</span>`),
       ...(d.goalKnown ? [row(t('map.detail.goal'), d.goalTitles.length ? esc(d.goalTitles.join(t('map.join.list'))) : `<span class="pm-d-none">${esc(t('map.detail.unset'))}</span>`)] : []),
+      ...(d.priorityKnown ? [row(t('map.detail.priority'), d.priority ? esc(d.priority) : `<span class="pm-d-none">${esc(t('map.detail.unset'))}</span>`)] : []),
       row(t('map.detail.owner'), d.owner ? esc(d.owner) : `<span class="pm-d-none">${esc(t('map.detail.unset'))}</span>`),
       row(t('map.detail.last'), esc(last)),
       row(t('map.detail.chain'), esc(t('map.detail.chain_value', { up: d.upstream, down: d.downstream }))),
@@ -273,8 +276,9 @@
   }
 
   /**
-   * Live `work show` priority. Snapshot facts stay in `renderDetail` and
-   * `node.priority` remains a bulk gap. This overlay does not write the snapshot.
+   * Live `work show` priority for older snapshots that still list `node.priority`
+   * as unavailable. When every graph node reports priority, `renderDetail` shows
+   * it from the snapshot and the interactive layer skips this overlay.
    * Query parameters cannot add `--cached`, `--source-sha` or `--branch`.
    */
   function renderPriority(envelope, t) {

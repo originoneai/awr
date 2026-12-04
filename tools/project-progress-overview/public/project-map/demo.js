@@ -19,6 +19,7 @@
   function buildDemo(t) {
     const node = (key, name, status, deps = [], o = {}) => ({
       key, id: `demo-id-${key}`, title: t(`map.demo.${name}`), status, ready: false, archived: false, milestone: o.milestone || null,
+      priority: o.priority || null,
       goals: key.startsWith('DEMO-C-') || !o.milestone ? [] : (o.milestone === 'M2' ? ['DEMO-G-TWO'] : ['DEMO-G-ONE']),
       owner: o.owner || null, blocker: o.blocker ? t(`map.demo.${o.blocker}`) : null, next_action: null, waits: [],
       claims: o.claim ? [{ id: `claim-${key}`, agent_id: o.claim, session_id: `sess-${o.claim}`, acquired_at: GENERATED_MS - DAY, expires_at: GENERATED_MS + 3 * HOUR }] : [],
@@ -27,24 +28,24 @@
     });
     const stuck = { cancelled: ['DEMO-A-011'] };
     const nodes = [
-      node('DEMO-A-001', 'a001', 'completed', [], { milestone: 'M1' }),
-      node('DEMO-A-002', 'a002', 'completed', ['DEMO-A-001'], { milestone: 'M1' }),
-      node('DEMO-A-003', 'a003', 'completed', ['DEMO-A-001'], { milestone: 'M2' }),
-      node('DEMO-A-004', 'a004', 'in_progress', ['DEMO-A-002', 'DEMO-A-003'], { milestone: 'M1', owner: 'demo-agent-1', claim: 'demo-agent-1', idle: 1 }),
-      node('DEMO-A-005', 'a005', 'planned', ['DEMO-A-004'], { milestone: 'M1' }),
-      node('DEMO-A-006', 'a006', 'planned', ['DEMO-A-005'], { milestone: 'M2' }),
-      node('DEMO-A-007', 'a007', 'planned', ['DEMO-A-003'], { milestone: 'M2' }),
-      node('DEMO-A-008', 'a008', 'blocked', ['DEMO-A-003'], { milestone: 'M2', blocker: 'a008_blocker' }),
-      node('DEMO-A-009', 'a009', 'in_progress', [], { milestone: 'M1', owner: 'demo-agent-2', idle: 20 }),
+      node('DEMO-A-001', 'a001', 'completed', [], { milestone: 'M1', priority: 'P2' }),
+      node('DEMO-A-002', 'a002', 'completed', ['DEMO-A-001'], { milestone: 'M1', priority: 'P2' }),
+      node('DEMO-A-003', 'a003', 'completed', ['DEMO-A-001'], { milestone: 'M2', priority: 'P2' }),
+      node('DEMO-A-004', 'a004', 'in_progress', ['DEMO-A-002', 'DEMO-A-003'], { milestone: 'M1', priority: 'P1', owner: 'demo-agent-1', claim: 'demo-agent-1', idle: 1 }),
+      node('DEMO-A-005', 'a005', 'planned', ['DEMO-A-004'], { milestone: 'M1', priority: 'P1' }),
+      node('DEMO-A-006', 'a006', 'planned', ['DEMO-A-005'], { milestone: 'M2', priority: 'P2' }),
+      node('DEMO-A-007', 'a007', 'planned', ['DEMO-A-003'], { milestone: 'M2', priority: 'P2' }),
+      node('DEMO-A-008', 'a008', 'blocked', ['DEMO-A-003'], { milestone: 'M2', priority: 'P0', blocker: 'a008_blocker' }),
+      node('DEMO-A-009', 'a009', 'in_progress', [], { milestone: 'M1', priority: 'P1', owner: 'demo-agent-2', idle: 20 }),
       node('DEMO-A-010', 'a010', 'draft'),
-      node('DEMO-A-011', 'a011', 'cancelled', ['DEMO-A-001'], { milestone: 'M1' }),
-      node('DEMO-A-012', 'a012', 'planned', ['DEMO-A-011', 'DEMO-A-002'], { milestone: 'M1', ...stuck }),
-      node('DEMO-A-013', 'a013', 'planned', ['DEMO-A-012'], { milestone: 'M2', ...stuck }),
-      node('DEMO-A-014', 'a014', 'planned', ['DEMO-A-013', 'DEMO-A-007'], { milestone: 'M2', ...stuck }),
-      node('DEMO-B-001', 'b001', 'completed', [], { milestone: 'M1' }),
-      node('DEMO-B-002', 'b002', 'in_progress', ['DEMO-B-001'], { milestone: 'M1', owner: 'demo-agent-3', claim: 'demo-agent-3', idle: 0.2 }),
-      node('DEMO-B-003', 'b003', 'planned', ['DEMO-B-002', 'DEMO-A-002'], { milestone: 'M2' }),
-      node('DEMO-B-004', 'b004', 'planned', [], { milestone: 'M2' }),
+      node('DEMO-A-011', 'a011', 'cancelled', ['DEMO-A-001'], { milestone: 'M1', priority: 'P3' }),
+      node('DEMO-A-012', 'a012', 'planned', ['DEMO-A-011', 'DEMO-A-002'], { milestone: 'M1', priority: 'P1', ...stuck }),
+      node('DEMO-A-013', 'a013', 'planned', ['DEMO-A-012'], { milestone: 'M2', priority: 'P2', ...stuck }),
+      node('DEMO-A-014', 'a014', 'planned', ['DEMO-A-013', 'DEMO-A-007'], { milestone: 'M2', priority: 'P2', ...stuck }),
+      node('DEMO-B-001', 'b001', 'completed', [], { milestone: 'M1', priority: 'P2' }),
+      node('DEMO-B-002', 'b002', 'in_progress', ['DEMO-B-001'], { milestone: 'M1', priority: 'P1', owner: 'demo-agent-3', claim: 'demo-agent-3', idle: 0.2 }),
+      node('DEMO-B-003', 'b003', 'planned', ['DEMO-B-002', 'DEMO-A-002'], { milestone: 'M2', priority: 'P2' }),
+      node('DEMO-B-004', 'b004', 'planned', [], { milestone: 'M2', priority: 'P3' }),
       node('DEMO-C-001', 'c001', 'planned'),
       node('DEMO-C-002', 'c002', 'completed'),
     ].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
@@ -72,7 +73,7 @@
       nodes, edges,
       goals: [{ id: 'DEMO-G-ONE', title: t('map.demo.goal_one'), status: 'active' }, { id: 'DEMO-G-TWO', title: t('map.demo.goal_two'), status: 'active' }],
       sessions, doctor: { ok: false, findings },
-      unavailable: snapshotLib.UNAVAILABLE.filter((u) => u.field !== 'node.goal').map((u) => ({ field: u.field, reason: u.reason })),
+      unavailable: snapshotLib.UNAVAILABLE.filter((u) => u.field !== 'node.goal' && u.field !== 'node.priority' && u.field !== 'node.milestone').map((u) => ({ field: u.field, reason: u.reason })),
     };
     const config = {
       version: 1, stale_days: 7, project_goal: t('map.demo.project_goal'),
