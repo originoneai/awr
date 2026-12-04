@@ -422,18 +422,23 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut auth_seen = false;
+            let mut content_length = 0usize;
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
-                if line
-                    .to_ascii_lowercase()
-                    .starts_with("authorization: bearer tok-test-123")
-                {
+                let lower = line.to_ascii_lowercase();
+                if lower.starts_with("authorization: bearer tok-test-123") {
                     auth_seen = true;
+                } else if let Some(len) = lower.strip_prefix("content-length:") {
+                    content_length = len.trim().parse().unwrap_or(0);
                 }
                 if line == "\r\n" || line.is_empty() {
                     break;
                 }
+            }
+            if content_length > 0 {
+                let mut req_body = vec![0u8; content_length];
+                std::io::Read::read_exact(&mut reader, &mut req_body).unwrap();
             }
             assert!(auth_seen, "expected bearer authorization header");
             let body = r#"{"protocol_version":1,"queries":["capabilities"]}"#;
@@ -443,6 +448,8 @@ mod tests {
                 body
             );
             stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
         });
 
         let dir = std::env::temp_dir().join(format!("awr-team-join-{}", awr_core::Id::new()));
