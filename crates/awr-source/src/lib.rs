@@ -16,6 +16,8 @@ pub use git_worktree::{
     GitWorktreeResolution, WORKTREE_ISOLATED_ENV, has_awr_runtime, is_redundant_linked_worktree,
     resolve_git_main_worktree, resolve_project_root, worktree_isolated_override,
 };
+mod github_pr;
+pub use github_pr::GithubPrSnapshotAdapter;
 mod indexer;
 mod ledger_mapping;
 mod limits;
@@ -64,8 +66,8 @@ pub use indexer::{
 };
 pub use ledger_mapping::LedgerMapping;
 pub use limits::{
-    MARKDOWN_READ_CAP, SERVER_LEDGER_READ_CAP, YAML_READ_CAP, ledger_size_limit_exceeded,
-    source_read_cap,
+    JSON_READ_CAP, MARKDOWN_READ_CAP, SERVER_LEDGER_READ_CAP, YAML_READ_CAP,
+    ledger_size_limit_exceeded, source_read_cap,
 };
 pub use locator::{Locator, SourceSnapshot, fingerprint, read_capped, read_source_capped};
 pub use policy::{
