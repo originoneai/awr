@@ -50,9 +50,16 @@ fn refusal_output(
             "argument_index",
             "argument_index_basis",
             "category",
+            "location",
             "next_action",
             "policy_version"
         ]
+    );
+    assert!(details["location"]["line"].as_u64().is_some_and(|l| l >= 1));
+    assert!(
+        details["location"]["column"]
+            .as_u64()
+            .is_some_and(|c| c >= 1)
     );
     report
 }

@@ -175,7 +175,7 @@ impl SensitiveCategory {
     pub(crate) fn repair(self) -> &'static str {
         match self {
             Self::Credential => {
-                "Real credentials must not be stored or managed by AWR. Keep this file outside registered sources and keep real values in env/secret management; inside AWR use only explicit placeholders such as ${VAR} or [redacted]. To continue without it, redact the value in the file (a documentation example too), or pass a candidate manifest that omits the file and lists the sources AWR can read, at least one: awr init --manifest <candidate.toml> (awr source configure --manifest once initialized). awr intake review cannot approve credential findings."
+                "Real credentials must not be stored or managed by AWR. Keep this file outside registered sources and keep real values in env/secret management; inside AWR use only explicit placeholders such as ${VAR} or [redacted]. To continue without it, redact the value in the file (a documentation example too), exclude it during first init with awr init --exclude <path>, or pass a candidate manifest that omits the file and lists the sources AWR can read, at least one: awr init --manifest <candidate.toml> (awr source configure --manifest once initialized). awr intake review cannot approve credential findings."
             }
             Self::LabelledValue => {
                 "If this is a real secret, it must not be stored or managed by AWR: keep the file outside registered sources and reference ${VAR} or [redacted] inside AWR. If this is a public schema, use a complete value-free interface/type declaration or a structured JSON/YAML schema; do not disable scanning. For unchanged suspected public file content, use awr intake review; content or policy changes require a new review."
@@ -636,7 +636,71 @@ fn unquoted_placeholder(rest: &str, require_non_empty: bool) -> bool {
             return unquoted_placeholder_end(&rest[lit.len()..]);
         }
     }
-    !require_non_empty && rest.starts_with([',', ';'])
+    !require_non_empty
+        && (rest.starts_with([
+            ',', ';', ')', ']', '}', '、', '。', '，', '；', '）', '】', '》',
+        ]) || rest
+            .strip_prefix('.')
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace)))
+}
+
+/// A bare assignment prefix in prose (e.g. `masking rule for strings like pwd= (no actual secret)`)
+/// carries an explanatory parenthetical remark after whitespace, not an assigned credential value.
+/// Any adjacent value (`pwd=(...)`), opaque token, digits, or key/value syntax stays rejected.
+fn bare_assignment_parenthetical_prose(text: &str, matched: &str, end: usize) -> bool {
+    if !matched.trim_end().ends_with('=') {
+        return false;
+    }
+    let after = &text[end..];
+    if !after.starts_with([' ', '\t']) {
+        return false;
+    }
+    let trimmed = after.trim_start_matches([' ', '\t']);
+    let (open, close) = if trimmed.starts_with('(') {
+        ('(', ')')
+    } else if trimmed.starts_with('（') {
+        ('（', '）')
+    } else {
+        return false;
+    };
+    let line = trimmed.split('\n').next().unwrap_or("");
+    let rest = &line[open.len_utf8()..];
+    let Some((inside, _)) = rest.split_once(close) else {
+        return false;
+    };
+    let inside = inside.trim();
+    if inside.is_empty() || inside.chars().count() > 160 {
+        return false;
+    }
+    if inside.chars().any(|c| {
+        c.is_ascii_digit()
+            || matches!(
+                c,
+                ':' | '=' | '"' | '\'' | '`' | '_' | '/' | '+' | '@' | '\\' | '$' | '{' | '}'
+            )
+    }) {
+        return false;
+    }
+    let cjk_count = inside
+        .chars()
+        .filter(|c| ('\u{3400}'..='\u{9fff}').contains(c))
+        .count();
+    if cjk_count >= 2 {
+        return inside.chars().all(|c| {
+            ('\u{3400}'..='\u{9fff}').contains(&c)
+                || c.is_ascii_alphabetic()
+                || c.is_whitespace()
+                || matches!(c, '，' | '。' | '、' | '；' | '！' | '？' | ',' | '.' | '-')
+        });
+    }
+    let words: Vec<&str> = inside.split_whitespace().collect();
+    words.len() >= 2
+        && words.iter().all(|word| {
+            let clean = word.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | '!' | '?'));
+            !clean.is_empty()
+                && clean.len() < 24
+                && clean.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
+        })
 }
 fn has_value_with_options(rest: &str, allow_auth_scheme: bool) -> bool {
     let rest = rest.trim_start();
@@ -895,6 +959,7 @@ fn sensitive_matches(text: &str, limit: usize) -> Vec<(SensitiveCategory, usize)
     let strings = OnceCell::new();
     for m in ASSIGNMENT.find_iter(text).filter(|m| {
         !in_valid_env_placeholder(text, m.start(), m.end(), &strings)
+            && !bare_assignment_parenthetical_prose(text, m.as_str(), m.end())
             && range_has_value(
                 text,
                 m.end(),
@@ -1264,9 +1329,109 @@ pub fn sensitive_value_category(value: &Value) -> Option<SensitiveCategory> {
     }
 }
 
+fn sensitive_text_location(text: &str) -> Option<(SensitiveCategory, usize, usize)> {
+    let norm = normalized(text);
+    let (category, start) = sensitive_match(&norm)?;
+    let start = start + norm[start..].len() - norm[start..].trim_start().len();
+    let mut position = 0;
+    let offset = normalized_chars(text)
+        .find(|(_, c)| {
+            let found = position == start;
+            position += c.len_utf8();
+            found
+        })
+        .map_or(text.len(), |(offset, _)| offset);
+    let prefix = &text[..offset];
+    let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+    let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    Some((category, line, column))
+}
+
+fn escape_json_pointer_segment(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
+}
+
+fn sensitive_value_finding_at(
+    value: &Value,
+    pointer: &str,
+) -> Option<(SensitiveCategory, crate::DiagnosticLocation)> {
+    match value {
+        Value::String(s) => sensitive_text_location(s).map(|(category, line, column)| {
+            (
+                category,
+                crate::DiagnosticLocation {
+                    locator: None,
+                    pointer: (!pointer.is_empty()).then_some(pointer.to_owned()),
+                    line: Some(line),
+                    column: Some(column),
+                },
+            )
+        }),
+        Value::Array(values) => values
+            .iter()
+            .enumerate()
+            .find_map(|(idx, item)| sensitive_value_finding_at(item, &format!("{pointer}/{idx}"))),
+        Value::Object(values) => values.iter().find_map(|(key, val)| {
+            let key_sensitive =
+                secret_key(key) || env_key(key) || sensitive_text_category(key).is_some();
+            let safe_pointer = if key_sensitive {
+                format!("{pointer}/[redacted-key]")
+            } else {
+                format!("{pointer}/{}", escape_json_pointer_segment(key))
+            };
+            if let Some(category) = sensitive_text_category(key) {
+                return Some((
+                    category,
+                    crate::DiagnosticLocation {
+                        locator: None,
+                        pointer: Some(safe_pointer),
+                        line: None,
+                        column: None,
+                    },
+                ));
+            }
+            if sensitive_field(key, val) {
+                let category = if env_key(key) {
+                    SensitiveCategory::EnvironmentDump
+                } else {
+                    SensitiveCategory::LabelledValue
+                };
+                return Some((
+                    category,
+                    crate::DiagnosticLocation {
+                        locator: None,
+                        pointer: Some(safe_pointer),
+                        line: None,
+                        column: None,
+                    },
+                ));
+            }
+            sensitive_value_finding_at(val, &safe_pointer)
+        }),
+        _ => None,
+    }
+}
+
+fn sensitive_rule_message(error: &Error) -> Option<&str> {
+    match error {
+        Error::RuleViolation(message) if sensitive_rejection_details(message).is_some() => {
+            Some(message.as_str())
+        }
+        Error::WithDetails { error, .. } => sensitive_rule_message(error),
+        _ => None,
+    }
+}
+
 pub fn ensure_public_text(text: &str) -> Result<()> {
-    if let Some(category) = sensitive_text_category(text) {
-        Err(Error::RuleViolation(category.rejection()))
+    if let Some((category, line, column)) = sensitive_text_location(text) {
+        let location = crate::DiagnosticLocation {
+            locator: None,
+            pointer: None,
+            line: Some(line),
+            column: Some(column),
+        };
+        Err(Error::RuleViolation(category.rejection())
+            .with_details(serde_json::json!({ "location": location })))
     } else {
         Ok(())
     }
@@ -1288,27 +1453,17 @@ pub fn ensure_public_bytes(bytes: &[u8]) -> Result<()> {
 /// Decoded structured-only findings have no invented line or column.
 pub fn ensure_public_source(bytes: &[u8], locator: &str) -> Result<()> {
     match ensure_public_bytes(bytes) {
-        Err(Error::RuleViolation(message)) if sensitive_rejection_details(&message).is_some() => {
+        Err(error) if sensitive_rule_message(&error).is_some() => {
+            let message = sensitive_rule_message(&error).unwrap().to_owned();
             let mut location = crate::DiagnosticLocation {
                 locator: Some(locator.into()),
                 ..Default::default()
             };
-            if let Ok(original) = std::str::from_utf8(bytes) {
-                let text = normalized(original);
-                if let Some((_, start)) = sensitive_match(&text) {
-                    let start = start + text[start..].len() - text[start..].trim_start().len();
-                    let mut position = 0;
-                    if let Some((offset, _)) = normalized_chars(original).find(|(_, c)| {
-                        let found = position == start;
-                        position += c.len_utf8();
-                        found
-                    }) {
-                        let prefix = &original[..offset];
-                        location.line = Some(prefix.bytes().filter(|b| *b == b'\n').count() + 1);
-                        location.column =
-                            Some(prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1);
-                    }
-                }
+            if let Ok(original) = std::str::from_utf8(bytes)
+                && let Some((_, line, column)) = sensitive_text_location(original)
+            {
+                location.line = Some(line);
+                location.column = Some(column);
             }
             if secrets_mode() == SecretsMode::Warn {
                 // Non-strict projects admit the source and keep a queryable receipt;
@@ -1329,8 +1484,9 @@ pub fn ensure_public_source_strict(bytes: &[u8], locator: &str) -> Result<()> {
 }
 
 pub fn ensure_public_value(value: &Value) -> Result<()> {
-    if let Some(category) = sensitive_value_category(value) {
-        Err(Error::RuleViolation(category.rejection()))
+    if let Some((category, location)) = sensitive_value_finding_at(value, "") {
+        Err(Error::RuleViolation(category.rejection())
+            .with_details(serde_json::json!({ "location": location })))
     } else {
         Ok(())
     }
@@ -2702,6 +2858,76 @@ mod tests {
             assert!(ensure_public_value(&value).is_err(), "{value}");
             assert!(ensure_public_bytes(&serde_json::to_vec(&value).unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn bare_assignment_prose_descriptions_pass_while_real_values_stay_rejected() {
+        for text in [
+            "masking rule for strings like pwd= (no actual secret)",
+            "masking rule for password= (不含真实密码)",
+            "example prefix (e.g. pwd=) in documentation",
+            "redact prefixes pwd=, token=, and api_key=.",
+            "脱敏 pwd=、token=。",
+        ] {
+            ensure_public_text(text).unwrap_or_else(|e| panic!("should allow prose: {text}: {e}"));
+            ensure_public_value(&json!({ "open_loops": [text] }))
+                .unwrap_or_else(|e| panic!("should allow checkpoint prose: {text}: {e}"));
+        }
+        for secret in [
+            "pwd=syntheticsecret123",
+            "pwd = syntheticsecret123",
+            "pwd=(no actual secret)",
+            "pwd= (s3cr3t_val123)",
+            "pwd= (no actual secret) token=synthetic_real_token_123",
+            "password = myrealpass",
+            "token= 真实口令",
+        ] {
+            assert!(
+                ensure_public_text(secret).is_err(),
+                "must reject secret: {secret}"
+            );
+            assert!(
+                ensure_public_value(&json!({ "open_loops": [secret] })).is_err(),
+                "must reject structured secret: {secret}"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_value_rejection_reports_exact_field_line_and_column_without_leaking_content() {
+        let draft = json!({
+            "digest": "clean progress note",
+            "open_loops": [
+                "first clean line\nprefix password=synthetic-secret-value"
+            ]
+        });
+        let err = ensure_public_value(&draft).unwrap_err();
+        let report = err.report();
+        assert_eq!(report.code, "RuleViolation");
+        let serialized = serde_json::to_string(&report).unwrap();
+        assert!(!serialized.contains("synthetic-secret-value"));
+        let details = report.details.expect("details present");
+        assert_eq!(details["category"], "labelled_value");
+        assert_eq!(details["location"]["pointer"], "/open_loops/0");
+        assert_eq!(details["location"]["line"], 2);
+        assert_eq!(details["location"]["column"], 8);
+        let rendered = crate::render_diagnostic_details(Some(&details));
+        assert!(
+            rendered.contains("Field: /open_loops/0 (line 2, column 8)"),
+            "{rendered}"
+        );
+
+        // Sensitive object key names are redacted in the pointer.
+        let keyed = json!({ "nested": { "api_key": "synthetic-secret-value" } });
+        let key_err = ensure_public_value(&keyed).unwrap_err();
+        let key_report = key_err.report();
+        let key_json = serde_json::to_string(&key_report).unwrap();
+        assert!(!key_json.contains("api_key"));
+        assert!(!key_json.contains("synthetic-secret-value"));
+        assert_eq!(
+            key_report.details.unwrap()["location"]["pointer"],
+            "/nested/[redacted-key]"
+        );
     }
 }
 

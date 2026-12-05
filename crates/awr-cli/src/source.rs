@@ -580,6 +580,21 @@ fn dir_has_yaml_files(dir: &Path, max_depth: usize) -> bool {
 }
 
 pub(crate) fn discover(root: &Path) -> Result<(Option<Manifest>, Vec<Value>, Vec<String>)> {
+    discover_excluding(root, &[])
+}
+
+pub(crate) fn discover_excluding(
+    root: &Path,
+    excluded: &[String],
+) -> Result<(Option<Manifest>, Vec<Value>, Vec<String>)> {
+    let is_excluded = |candidate: &str| {
+        excluded.iter().any(|path| {
+            candidate == path
+                || candidate
+                    .strip_prefix(path.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
     let locations: &[(&str, &str, &[&str])] = &[
         (
             "goal",
@@ -612,11 +627,12 @@ pub(crate) fn discover(root: &Path) -> Result<(Option<Manifest>, Vec<Value>, Vec
         let found: Vec<_> = paths
             .iter()
             .filter(|path| {
-                if *domain == "decisions" {
-                    root.join(path).is_dir()
-                } else {
-                    root.join(path).is_file()
-                }
+                !is_excluded(path)
+                    && if *domain == "decisions" {
+                        root.join(path).is_dir()
+                    } else {
+                        root.join(path).is_file()
+                    }
             })
             .collect();
         if found.len() > 1 && *domain != "decisions" {
@@ -644,7 +660,7 @@ pub(crate) fn discover(root: &Path) -> Result<(Option<Manifest>, Vec<Value>, Vec
     if !sources.iter().any(|s| s.domain == "ledger") {
         let mut found_dirs: Vec<&str> = Vec::new();
         for rel in ["ledger/shards", "work-ledger", "ledger"] {
-            if found_dirs.iter().any(|p| p.starts_with(&format!("{rel}/"))) {
+            if is_excluded(rel) || found_dirs.iter().any(|p| p.starts_with(&format!("{rel}/"))) {
                 continue;
             }
             if dir_has_yaml_files(&root.join(rel), 4) {

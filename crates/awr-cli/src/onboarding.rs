@@ -38,6 +38,9 @@ pub struct InitArgs {
     /// Apply a reviewed draft whose inventory fingerprint still matches this directory.
     #[arg(long, conflicts_with_all=["manifest","goal"])]
     pub from_draft: Option<PathBuf>,
+    /// Exclude a project-relative file or directory path from intake scanning and auto-mapping (repeatable).
+    #[arg(long, value_name = "PATH", conflicts_with_all=["manifest","from_draft"])]
+    pub exclude: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -143,6 +146,9 @@ struct IntakeDraft {
     /// when the owner's manifest chose the sources, so a file left out of it is listed but never read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inventory_scope: Option<Vec<String>>,
+    /// Project-relative paths explicitly excluded via `--exclude` during intake.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    excluded_paths: Vec<String>,
     git: Value,
     authority_mapping: Manifest,
     generated_files: BTreeMap<String, String>,
@@ -202,6 +208,35 @@ fn in_scope(relative: &str, scope: Option<&[String]>) -> bool {
                     .is_some_and(|rest| rest.starts_with('/'))
         })
     })
+}
+fn is_excluded(relative: &str, excluded: &[String]) -> bool {
+    !excluded.is_empty() && in_scope(relative, Some(excluded))
+}
+fn normalize_excludes(raw: &[String]) -> Result<Vec<String>> {
+    let mut normalized = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let cleaned = entry
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_owned();
+        if cleaned.is_empty()
+            || cleaned.starts_with('/')
+            || cleaned.contains(':')
+            || cleaned
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(Error::InvalidInput(
+                "--exclude paths must be project-relative without '..' or drive prefixes".into(),
+            ));
+        }
+        normalized.push(cleaned);
+    }
+    normalized.sort();
+    normalized.dedup();
+    Ok(normalized)
 }
 /// Findings listed in the details of a stop at the secret boundary; the total is always reported.
 const MAX_LISTED_FINDINGS: usize = 50;
@@ -274,14 +309,15 @@ struct Inventory {
     files: Vec<FileFact>,
     findings: Vec<InventoryFinding>,
 }
-fn inventory(root: &Path, scope: Option<&[String]>) -> Result<Inventory> {
+fn inventory(root: &Path, scope: Option<&[String]>, excluded: &[String]) -> Result<Inventory> {
     let mut skipped = vec![];
-    inventory_with_skips(root, &mut skipped, scope)
+    inventory_with_skips(root, &mut skipped, scope, excluded)
 }
 fn inventory_with_skips(
     root: &Path,
     skipped: &mut Vec<String>,
     scope: Option<&[String]>,
+    excluded: &[String],
 ) -> Result<Inventory> {
     fn walk(
         root: &Path,
@@ -291,6 +327,7 @@ fn inventory_with_skips(
         skipped: &mut Vec<String>,
         findings: &mut Vec<InventoryFinding>,
         scope: Option<&[String]>,
+        excluded: &[String],
     ) -> Result<()> {
         if depth > DEPTH_LIMIT {
             skipped.push(
@@ -327,6 +364,7 @@ fn inventory_with_skips(
                     skipped,
                     findings,
                     scope,
+                    excluded,
                 )?;
             } else if kind.is_file() {
                 if out.len() >= 20000 {
@@ -347,6 +385,7 @@ fn inventory_with_skips(
                 let hash = if document(&path)
                     && bytes <= awr_source::YAML_READ_CAP
                     && in_scope(&relative, scope)
+                    && !is_excluded(&relative, excluded)
                 {
                     match awr_source::read_project_document(root, &path, awr_source::YAML_READ_CAP)
                     {
@@ -374,7 +413,16 @@ fn inventory_with_skips(
     }
     let mut files = vec![];
     let mut findings = vec![];
-    walk(root, root, 0, &mut files, skipped, &mut findings, scope)?;
+    walk(
+        root,
+        root,
+        0,
+        &mut files,
+        skipped,
+        &mut findings,
+        scope,
+        excluded,
+    )?;
     Ok(Inventory { files, findings })
 }
 /// Stop at the secret boundary when a refused document belongs to the mapping being applied (`mapped`, as built by
@@ -401,7 +449,11 @@ fn refuse_mapped(
 /// of the inventory or the Git state is a `SourceConflict` with `changed` as its message. Returns the refused
 /// documents outside the mapping.
 fn recheck(root: &Path, draft: &IntakeDraft, changed: &str) -> Result<Vec<InventoryFinding>> {
-    let Inventory { files, findings } = inventory(root, draft.inventory_scope.as_deref())?;
+    let Inventory { files, findings } = inventory(
+        root,
+        draft.inventory_scope.as_deref(),
+        &draft.excluded_paths,
+    )?;
     let unmapped = refuse_mapped(findings, &manifest_scope(&draft.authority_mapping))?;
     if draft.inventory_fingerprint != fingerprint(&files, &git(root))? {
         return Err(Error::SourceConflict(changed.into()));
@@ -542,11 +594,13 @@ fn supporting_defaults(
     files: &[FileFact],
     mapping: &Manifest,
     owner_chose: bool,
+    excluded: &[String],
 ) -> Vec<&'static str> {
     ["README.md", "AGENTS.md"]
         .into_iter()
         .filter(|name| {
             !owner_chose
+                && !is_excluded(name, excluded)
                 && files.iter().any(|f| f.path == *name)
                 && !mapping
                     .sources
@@ -564,15 +618,17 @@ fn draft(
     root: &Path,
     goal: Option<&str>,
     explicit: Option<Manifest>,
+    excluded: &[String],
 ) -> Result<(IntakeDraft, Vec<InventoryFinding>)> {
     let mut skipped = vec![];
     let scope = explicit.as_ref().map(manifest_scope);
-    let Inventory { files, findings } = inventory_with_skips(root, &mut skipped, scope.as_deref())?;
+    let Inventory { files, findings } =
+        inventory_with_skips(root, &mut skipped, scope.as_deref(), excluded)?;
     let git = git(root);
     let owner_chose = explicit.is_some();
     let (existing, candidates, ambiguous) = match explicit {
         Some(manifest) => (Some(manifest), vec![], vec![]),
-        None => crate::source::discover(root)?,
+        None => crate::source::discover_excluding(root, excluded)?,
     };
     let mut mapping = existing.unwrap_or(Manifest {
         team: Default::default(),
@@ -660,6 +716,9 @@ fn draft(
         let found: Vec<_> = files
             .iter()
             .filter(|f| {
+                if is_excluded(&f.path, excluded) {
+                    return false;
+                }
                 let basename = Path::new(&f.path)
                     .file_name()
                     .unwrap_or_default()
@@ -682,7 +741,7 @@ fn draft(
     // among them stops the draft before any source is read, so that every such file is named in one stop.
     let mut mapped = manifest_scope(&mapping);
     mapped.extend(
-        supporting_defaults(&files, &mapping, owner_chose)
+        supporting_defaults(&files, &mapping, owner_chose, excluded)
             .into_iter()
             .map(String::from),
     );
@@ -768,7 +827,7 @@ fn draft(
             .sources
             .push(source("goal", &path, "markdown-heading-v1", true));
     }
-    for name in supporting_defaults(&files, &mapping, owner_chose) {
+    for name in supporting_defaults(&files, &mapping, owner_chose, excluded) {
         // These are supporting material; a heading is not automatically a hard rule.
         mapping
             .sources
@@ -777,6 +836,12 @@ fn draft(
     // The mapping is final: a refused document it includes stops the draft, even one the prediction above missed.
     let unmapped = refuse_mapped(unmapped, &manifest_scope(&mapping))?;
     observations.extend(unmapped_observation(&unmapped));
+    if !excluded.is_empty() {
+        observations.push(format!(
+            "Excluded from intake by --exclude: {}. Excluded paths were not read or mapped as sources.",
+            excluded.join(", ")
+        ));
+    }
     if owner_chose {
         observations.push("The source list is the supplied manifest; other project files were not mapped or read as sources.".into());
     }
@@ -793,6 +858,7 @@ fn draft(
         inventory_fingerprint: fingerprint(&files, &git)?,
         inventory: files,
         inventory_scope: scope,
+        excluded_paths: excluded.to_vec(),
         git,
         authority_mapping: mapping,
         generated_files: generated,
@@ -805,8 +871,9 @@ fn draft(
 
 pub fn run(root: &Path, args: &InitArgs, json_output: bool) -> Result<()> {
     let root = root.canonicalize()?;
+    let excluded = normalize_excludes(&args.exclude)?;
     if root.join(".awr/project.toml").exists()
-        && (!args.field_map.is_empty() || !args.status_map.is_empty())
+        && (!args.field_map.is_empty() || !args.status_map.is_empty() || !excluded.is_empty())
     {
         return Err(Error::InvalidInput("project already has a manifest; edit its source options and run source reindex to update mappings".into()));
     }
@@ -851,7 +918,7 @@ pub fn run(root: &Path, args: &InitArgs, json_output: bool) -> Result<()> {
         let refused = recheck(&root, &value, stale)?;
         (value, refused)
     } else {
-        match draft(&root, args.goal.as_deref(), manifest) {
+        match draft(&root, args.goal.as_deref(), manifest, &excluded) {
             Ok(built) => built,
             Err(error) => {
                 if let Some(path) = &args.write_draft {

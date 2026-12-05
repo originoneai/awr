@@ -165,6 +165,22 @@ pub fn render_diagnostic_details(details: Option<&serde_json::Value>) -> String 
         }
         if let Some(pointer) = location["pointer"].as_str() {
             output.push_str(&format!("\n  Field: {pointer}"));
+            if location["locator"].is_null()
+                && let Some(line) = location["line"].as_u64()
+            {
+                output.push_str(&format!(" (line {line}"));
+                if let Some(column) = location["column"].as_u64() {
+                    output.push_str(&format!(", column {column}"));
+                }
+                output.push(')');
+            }
+        } else if location["locator"].is_null()
+            && let Some(line) = location["line"].as_u64()
+        {
+            output.push_str(&format!("\n  Position: line {line}"));
+            if let Some(column) = location["column"].as_u64() {
+                output.push_str(&format!(", column {column}"));
+            }
         }
     }
     // A stop at the secret boundary can name every file with a finding; list them, bounded, never their content.
