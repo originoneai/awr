@@ -246,6 +246,21 @@ fn catalog(dir: &Path) -> Result<Catalog> {
     Ok(value)
 }
 
+const REGISTRY_SNAPSHOT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Read project identity metadata without creating SQLite WAL/SHM sidecars in `.awr/`.
+/// Opening a WAL-mode database directly with `SQLITE_OPEN_READ_ONLY` leaves `-wal` and `-shm`
+/// behind on close because a read-only connection cannot take the exclusive lock that unlinks them.
+/// Capturing a bounded private snapshot keeps `.awr/` untouched, falling back to `open_readonly`
+/// only if the database exceeds the snapshot cap or is actively changing mid-capture.
+fn open_project_metadata_store(db: &Path) -> Result<Store> {
+    match Store::read_snapshot(db, REGISTRY_SNAPSHOT_MAX_BYTES) {
+        Ok(store) => Ok(store),
+        Err(Error::SourceConflict(_) | Error::InvalidInput(_)) => Store::open_readonly(db),
+        Err(error) => Err(error),
+    }
+}
+
 /// Inspect only project identity metadata. A discovered directory receives no invented AWR identity.
 /// Linked Git worktrees resolve to their parent repository checkout so each repository stays one project.
 pub fn inspect(root: &Path) -> Result<LocalProject> {
@@ -280,7 +295,7 @@ pub fn inspect(root: &Path) -> Result<LocalProject> {
         registered: false,
     };
     if entry.root.join(".awr").exists() {
-        match Store::open_readonly(&entry.root.join(".awr/state.db"))
+        match open_project_metadata_store(&entry.root.join(".awr/state.db"))
             .and_then(|store| store.project_by_root(&entry.root))
         {
             Ok(project) => {
@@ -405,12 +420,13 @@ pub fn touch(dir: &Path, root: &Path) -> Result<Option<LocalProject>> {
     if !dir.exists() {
         return Ok(None);
     }
-    let entry = inspect(root)?;
+    let resolved = awr_source::resolve_project_root(root).canonicalize()?;
     let _lock = lock(dir, "projects.lock", Duration::from_secs(2))?;
     let mut catalog = catalog(dir)?;
-    if !catalog.projects.iter().any(|old| old.root == entry.root) {
+    if !catalog.projects.iter().any(|old| old.root == resolved) {
         return Ok(None);
     }
+    let entry = inspect(&resolved)?;
     let project = merge(&mut catalog, entry, true)?;
     write_json(&dir.join("projects.json"), &catalog)?;
     Ok(Some(project))
@@ -484,7 +500,7 @@ pub(crate) fn validate(entry: &LocalProject) -> Result<()> {
         .project_id
         .as_deref()
         .ok_or_else(|| Error::NotFound("project awaits AWR intake".into()))?;
-    let store = Store::open_readonly(&entry.root.join(".awr/state.db"))?;
+    let store = open_project_metadata_store(&entry.root.join(".awr/state.db"))?;
     if store.project_by_root(&entry.root)?.id.to_string() != expected {
         return Err(Error::SourceConflict(
             "registered project identity changed".into(),
@@ -1124,5 +1140,38 @@ mod tests {
         let listed = list(&scan_dir).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].root, main.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn inspect_and_touch_leave_project_runtime_directory_without_wal_sidecars() {
+        let fixture = Fixture::new();
+        let project = fixture.project("clean-read");
+        let runtime_dir = project.join(".awr");
+        let runtime_entries = || -> BTreeSet<String> {
+            std::fs::read_dir(&runtime_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        // Ensure a cleanly closed writer leaves no WAL/SHM sidecars before testing.
+        let before = runtime_entries();
+        assert!(!before.contains("state.db-wal"), "{before:?}");
+        assert!(!before.contains("state.db-shm"), "{before:?}");
+
+        // Touching an unregistered project when the local catalog dir exists must neither open
+        // state.db nor create WAL/SHM sidecars.
+        std::fs::create_dir_all(fixture.dir()).unwrap();
+        assert!(touch(&fixture.dir(), &project).unwrap().is_none());
+        assert_eq!(runtime_entries(), before);
+
+        // Registering, inspecting, validating, and touching a registered project must also leave
+        // `.awr/` free of WAL/SHM sidecars.
+        let entry = register(&fixture.dir(), &project).unwrap();
+        assert_eq!(entry.state, ProjectState::Connected);
+        assert_eq!(runtime_entries(), before);
+        assert!(touch(&fixture.dir(), &project).unwrap().is_some());
+        assert_eq!(runtime_entries(), before);
+        assert!(resolve(&fixture.dir(), &entry.key, &[]).is_ok());
+        assert_eq!(runtime_entries(), before);
     }
 }

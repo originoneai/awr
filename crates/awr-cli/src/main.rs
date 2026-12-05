@@ -452,7 +452,11 @@ fn main() -> std::process::ExitCode {
         }
     };
     let stateless_verify = matches!(&cli.command, Some(Command::Verify(args)) if args.stateless());
-    if !matches!(cli.command, Some(Command::Overview(_))) && !stateless_verify {
+    if !matches!(
+        cli.command,
+        Some(Command::Overview(_) | Command::Runtime { .. })
+    ) && !stateless_verify
+    {
         let project = if matches!(cli.command, Some(Command::Capabilities(_))) {
             None
         } else {
