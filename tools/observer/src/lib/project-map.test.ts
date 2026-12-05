@@ -114,7 +114,7 @@ describe('Team projection into the shared project maps', () => {
         expect(descriptions).not.toContain(raw);
       }
       expect(container.querySelector('[data-testid="technical-details"],.notes,[data-pm-action="copy-key"]')).toBeNull();
-      expect(container.querySelectorAll('table th')).toHaveLength(6);
+      expect(container.querySelectorAll('table th')).toHaveLength(7);
       expect(container.textContent).toContain('Build the sign-in service');
     } finally {
       mounted.destroy();
