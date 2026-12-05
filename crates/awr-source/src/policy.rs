@@ -15,6 +15,7 @@ pub const POLICY_VERSION: u64 = 1;
 pub const DEFAULT_CLAIM_TTL_ENV: &str = "AWR_DEFAULT_CLAIM_TTL";
 pub const MIN_CLAIM_TTL_MS: u64 = 60_000;
 pub const MAX_CLAIM_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+pub const MAX_ACTIVE_CLAIMS_CAP: u64 = 1_000;
 const POLICY_READ_CAP: u64 = 64 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -32,6 +33,7 @@ struct PolicyFile {
 struct ClaimsTable {
     default_ttl: Option<String>,
     renew_on_activity: Option<bool>,
+    max_active: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -97,6 +99,7 @@ pub struct ClaimPolicy {
     pub declared: bool,
     default_ttl_ms: Option<u64>,
     renew_on_activity: bool,
+    max_active: Option<usize>,
 }
 
 impl ClaimPolicy {
@@ -115,6 +118,7 @@ impl ClaimPolicy {
             default_ttl_ms: None,
             // A default that is not renewed drops the claim of a task that outlasts it.
             renew_on_activity: true,
+            max_active: None,
         };
         if let Some(file) = file {
             if let Some(text) = &file.claims.default_ttl {
@@ -124,6 +128,14 @@ impl ClaimPolicy {
                 policy.default_ttl_ms = millis(ttl);
             }
             policy.renew_on_activity = file.claims.renew_on_activity.unwrap_or(true);
+            if let Some(max_active) = file.claims.max_active {
+                if max_active == 0 || max_active > MAX_ACTIVE_CLAIMS_CAP {
+                    return Err(Error::InvalidInput(format!(
+                        "{POLICY_FILE}: claims.max_active must be a positive integer between 1 and {MAX_ACTIVE_CLAIMS_CAP}"
+                    )));
+                }
+                policy.max_active = Some(max_active as usize);
+            }
         }
         if let Some(text) = variable {
             let ttl = parse_default_ttl(text).map_err(|error| {
@@ -142,6 +154,11 @@ impl ClaimPolicy {
     /// The time from now to which recorded work extends a live claim; `None` when nothing is renewed.
     pub fn renewal_ttl_ms(&self) -> Option<u64> {
         self.default_ttl_ms.filter(|_| self.renew_on_activity)
+    }
+
+    /// Optional project-wide limit on simultaneous live claims; `None` means unlimited.
+    pub fn max_active(&self) -> Option<usize> {
+        self.max_active
     }
 }
 

@@ -135,7 +135,16 @@ impl Store {
         expected: Revision,
         draft: SessionResumeDraft,
     ) -> Result<(SessionResumed, Event)> {
-        self.resume_session_inner(project, expected, draft, None)
+        self.resume_session_inner(project, expected, draft, None, None)
+    }
+    pub fn resume_session_with_limit(
+        &mut self,
+        project: Id,
+        expected: Revision,
+        draft: SessionResumeDraft,
+        max_active_claims: Option<usize>,
+    ) -> Result<(SessionResumed, Event)> {
+        self.resume_session_inner(project, expected, draft, None, max_active_claims)
     }
     pub fn resume_bound_session(
         &mut self,
@@ -144,8 +153,18 @@ impl Store {
         draft: SessionResumeDraft,
         binding: McpSessionBinding,
     ) -> Result<(SessionResumed, Event)> {
+        self.resume_bound_session_with_limit(project, expected, draft, binding, None)
+    }
+    pub fn resume_bound_session_with_limit(
+        &mut self,
+        project: Id,
+        expected: Revision,
+        draft: SessionResumeDraft,
+        binding: McpSessionBinding,
+        max_active_claims: Option<usize>,
+    ) -> Result<(SessionResumed, Event)> {
         binding.validate()?;
-        self.resume_session_inner(project, expected, draft, Some(binding))
+        self.resume_session_inner(project, expected, draft, Some(binding), max_active_claims)
     }
     fn resume_session_inner(
         &mut self,
@@ -153,6 +172,7 @@ impl Store {
         expected: Revision,
         draft: SessionResumeDraft,
         binding: Option<McpSessionBinding>,
+        max_active_claims: Option<usize>,
     ) -> Result<(SessionResumed, Event)> {
         if [&draft.agent_id, &draft.provider, &draft.model]
             .iter()
@@ -213,7 +233,7 @@ impl Store {
                     tx.execute("INSERT INTO claims(id,project_id,work_item_id,session_id,agent_id,branch_id,status,acquired_at,expires_at,revision) VALUES(?1,?2,?3,?4,?5,?6,'active',?7,?8,1)",params![claim.id.to_string(),project.to_string(),work_id.to_string(),session.id.to_string(),session.agent_id,branch.map(|id|id.to_string()),at,expiration]).map_err(db_error)?;
                     Some(claim)
                 },
-                (ResumeClaim::Acquire,_)=>Some(acquire(tx,&session,draft.claim_ttl_ms,expected,event)?),
+                (ResumeClaim::Acquire,_)=>Some(acquire(tx,&session,draft.claim_ttl_ms,max_active_claims,expected,event)?),
                 _=>None,
             };
             event.session_id=Some(session.id);event.work_item_id=Some(work_id);event.branch_id=branch;event.importance="high".into();
