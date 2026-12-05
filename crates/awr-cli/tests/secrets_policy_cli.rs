@@ -274,3 +274,199 @@ fn concurrent_policy_switch_refuses_without_changing_the_file_then_recovers() {
     f.ok(&["policy", "secrets", "strict", "--actor", "second"]);
     assert_eq!(f.ok(&["policy", "secrets", "show"])["enabled_by"], "second");
 }
+
+#[test]
+fn init_exclude_skips_documentation_example_credential_on_first_init() {
+    let root = std::env::temp_dir().join(format!("awr-init-exclude-{}", awr_core::Id::new()));
+    fs::create_dir_all(root.join("docs/examples")).unwrap();
+    fs::write(
+        root.join("README.md"),
+        "# Example service\n\n    curl -H \"Authorization: Bearer tenant_alpha_secure_token_123\" http://localhost:3000/mcp\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("docs/examples/auth.md"),
+        "# Auth example\n\napi_key=synthetic_example_token_999\n",
+    )
+    .unwrap();
+
+    // Without --exclude, README.md trips the strict credential boundary.
+    let blocked = Command::new(env!("CARGO_BIN_EXE_awr"))
+        .args(["--project", root.to_str().unwrap(), "--json", "init"])
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    let err_text = String::from_utf8_lossy(&blocked.stderr);
+    assert!(err_text.contains("awr init --exclude"), "{err_text}");
+
+    // With --exclude README.md --exclude docs/examples, first init preview and accept succeed cleanly.
+    let preview = Command::new(env!("CARGO_BIN_EXE_awr"))
+        .args([
+            "--project",
+            root.to_str().unwrap(),
+            "--json",
+            "init",
+            "--exclude",
+            "README.md",
+            "--exclude",
+            "docs/examples",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "preview failed: {}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let preview_json: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview_json["status"], "preview");
+    let sources = preview_json["draft"]["authority_mapping"]["sources"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !sources
+            .iter()
+            .any(|s| s["path"].as_str() == Some("README.md"))
+    );
+    assert_eq!(
+        preview_json["draft"]["excluded_paths"],
+        serde_json::json!(["README.md", "docs/examples"])
+    );
+
+    // Round-trip via --write-draft and --from-draft --accept (draft kept outside project root).
+    let draft_file = std::env::temp_dir().join(format!(
+        "awr-init-exclude-draft-{}.json",
+        awr_core::Id::new()
+    ));
+    let write_draft = Command::new(env!("CARGO_BIN_EXE_awr"))
+        .args([
+            "--project",
+            root.to_str().unwrap(),
+            "--json",
+            "init",
+            "--exclude",
+            "README.md",
+            "--exclude",
+            "docs/examples",
+            "--write-draft",
+            draft_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        write_draft.status.success(),
+        "write-draft failed: {}",
+        String::from_utf8_lossy(&write_draft.stderr)
+    );
+    let accept = Command::new(env!("CARGO_BIN_EXE_awr"))
+        .args([
+            "--project",
+            root.to_str().unwrap(),
+            "--json",
+            "init",
+            "--from-draft",
+            draft_file.to_str().unwrap(),
+            "--accept",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        accept.status.success(),
+        "from-draft accept failed: {}",
+        String::from_utf8_lossy(&accept.stderr)
+    );
+
+    // Invalid traversal --exclude is rejected.
+    let bad = Command::new(env!("CARGO_BIN_EXE_awr"))
+        .args([
+            "--project",
+            root.to_str().unwrap(),
+            "--json",
+            "init",
+            "--exclude",
+            "../outside.md",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    let _ = fs::remove_file(draft_file);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn checkpoint_allows_pwd_prose_and_reports_exact_location_for_real_secrets() {
+    let f = Fixture::new(
+        "work_items:\n- id: W\n  title: Carry a key\n  status: ready\n  next_action: Start\n  acceptance: [Deliver]\n",
+    );
+    let init_rev = f.ok(&["status"])["project_revision"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let started = f.ok(&[
+        "session",
+        "start",
+        "--work",
+        "W",
+        "--agent",
+        "dev",
+        "--provider",
+        "fixture",
+        "--model",
+        "local",
+        "--claim",
+        "--expected-revision",
+        &init_rev,
+    ]);
+    let sid = started["session"]["id"].as_str().unwrap().to_owned();
+    let rev = started["project_revision"].as_u64().unwrap().to_string();
+    let hash = "a".repeat(64);
+
+    // Prose describing a pwd= masking rule succeeds instead of being falsely rejected.
+    let ok = f.ok(&[
+        "session",
+        "checkpoint",
+        "--session",
+        &sid,
+        "--context-hash",
+        &hash,
+        "--digest",
+        "Added redaction coverage",
+        "--next-action",
+        "Finish verification",
+        "--open-loop",
+        "masking rule for strings like pwd= (no actual secret)",
+        "--expected-project-revision",
+        &rev,
+    ]);
+    assert!(ok["checkpoint"]["id"].as_str().is_some());
+
+    // Real secret still rejected with line/column location and zero content leak.
+    let rev2 = ok["project_revision"].as_u64().unwrap().to_string();
+    let rejected = f.run_with(
+        &[
+            "session",
+            "checkpoint",
+            "--session",
+            &sid,
+            "--context-hash",
+            &hash,
+            "--digest",
+            "clean",
+            "--next-action",
+            "next",
+            "--open-loop",
+            "password=synthetic_real_secret_42",
+            "--expected-project-revision",
+            &rev2,
+        ],
+        &[],
+    );
+    assert!(!rejected.status.success());
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(!stderr.contains("synthetic_real_secret_42"));
+    let report: Value = serde_json::from_str(&stderr).unwrap();
+    assert_eq!(report["code"], "RuleViolation");
+    assert_eq!(report["details"]["location"]["line"], 1);
+    assert_eq!(report["details"]["location"]["column"], 1);
+}
