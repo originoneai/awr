@@ -819,7 +819,13 @@ fn execution_registration_checks_public_command_arguments_without_cli_preflight(
             .register_execution(f.project, revision, worker, intent)
             .unwrap_err();
         assert!(
-            matches!(&error, Error::RuleViolation(_)),
+            match &error {
+                Error::RuleViolation(_) => true,
+                Error::WithDetails { error: inner, .. } => {
+                    matches!(inner.as_ref(), Error::RuleViolation(_))
+                }
+                _ => false,
+            },
             "{key}: {error:?}"
         );
         let report = error.report();
@@ -827,6 +833,7 @@ fn execution_registration_checks_public_command_arguments_without_cli_preflight(
         let details = report.details.unwrap();
         assert_eq!(details["category"], category, "{key}");
         assert_eq!(details["policy_version"], SECRET_POLICY_VERSION, "{key}");
+        assert_eq!(details["location"]["pointer"], "/command/1", "{key}");
         assert_eq!(
             f.store.executions(f.project, None).unwrap().len(),
             count,
