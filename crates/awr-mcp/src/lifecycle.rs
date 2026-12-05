@@ -284,8 +284,7 @@ pub(crate) fn call(root: &Path, name: &str, args: Value, client: &str) -> Result
                 Some(branch) => store.resolve_branch(project.id, &branch)?,
                 None => project.current_branch_id,
             };
-            let (started, event) = store.start_bound_session(
-                project.id,
+            let (started, event) = Runtime::attach(&mut store, project.id)?.start_bound_session(
                 args.expected_revision,
                 SessionDraft {
                     work_item_key: Some(args.work),

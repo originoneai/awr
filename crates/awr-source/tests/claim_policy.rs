@@ -23,6 +23,7 @@ fn a_project_that_declares_nothing_keeps_the_behaviour_it_had() {
     assert!(!policy.declared);
     assert_eq!(policy.default_ttl_ms(), None);
     assert_eq!(policy.renewal_ttl_ms(), None);
+    assert_eq!(policy.max_active(), None);
 }
 
 #[test]
@@ -213,6 +214,30 @@ fn the_variable_is_checked_and_never_echoed() {
                 assert!(!message.contains("S3CRET"), "{value}: {message}");
             }
             other => panic!("{value:?}: expected InvalidInput, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn max_active_accepts_positive_bounds_and_rejects_zero_or_invalid_values() {
+    for (n, expected) in [(1, 1), (2, 2), (1000, 1000)] {
+        let root = project(Some(&format!("version = 1\n[claims]\nmax_active = {n}\n")));
+        let policy = ClaimPolicy::load_with(&root, None).unwrap();
+        assert!(policy.declared);
+        assert_eq!(policy.max_active(), Some(expected));
+    }
+    for text in [
+        "version = 1\n[claims]\nmax_active = 0\n",
+        "version = 1\n[claims]\nmax_active = 1001\n",
+        "version = 1\n[claims]\nmax_active = -1\n",
+        "version = 1\n[claims]\nmax_active = \"S3CRET\"\n",
+    ] {
+        match ClaimPolicy::load_with(&project(Some(text)), None) {
+            Err(Error::InvalidInput(message)) => {
+                assert!(message.contains(".awr/policy.toml"), "{text}: {message}");
+                assert!(!message.contains("S3CRET"), "{text}: {message}");
+            }
+            other => panic!("{text:?}: expected InvalidInput, got {other:?}"),
         }
     }
 }
