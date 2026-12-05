@@ -30,14 +30,66 @@
     return c;
   };
   const pad2 = (n) => String(n).padStart(2, '0');
-  /** `YYYY-MM-DD HH:MM` in UTC. */
+  /** `YYYY-MM-DD HH:MM` in UTC (kept for backward compatibility). */
   function utc(ms) {
     const d = new Date(ms);
     return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
   }
 
-  function createViews(t, { productOnly = false } = {}) {
+  function formatOffsetMinutes(totalMinutes) {
+    if (!totalMinutes) return 'UTC';
+    const sign = totalMinutes > 0 ? '+' : '-';
+    const abs = Math.abs(totalMinutes);
+    const hours = Math.floor(abs / 60);
+    const minutes = abs % 60;
+    return minutes === 0 ? `UTC${sign}${hours}` : `UTC${sign}${hours}:${pad2(minutes)}`;
+  }
+
+  function normalizeZoneLabel(raw) {
+    if (!raw) return 'UTC';
+    const trimmed = raw.trim();
+    if (trimmed === 'GMT' || trimmed === 'UTC') return 'UTC';
+    const m = /^(?:GMT|UTC)([+-])(\d{1,2})(?::?(\d{2}))?$/.exec(trimmed);
+    if (!m) return trimmed;
+    const sign = m[1];
+    const hours = Number(m[2]);
+    const minutes = m[3] ? Number(m[3]) : 0;
+    if (hours === 0 && minutes === 0) return 'UTC';
+    return minutes === 0 ? `UTC${sign}${hours}` : `UTC${sign}${hours}:${pad2(minutes)}`;
+  }
+
+  /**
+   * Format an epoch timestamp as `YYYY-MM-DD HH:MM <zone>` in the viewer's local
+   * timezone by default, or in an explicit IANA `timeZone` (e.g. `'UTC'`, `'Asia/Shanghai'`).
+   */
+  function formatTime(ms, { timeZone } = {}) {
+    const d = new Date(ms);
+    if (!Number.isFinite(d.getTime())) return '—';
+    if (timeZone === 'UTC' || timeZone === 'Etc/UTC') {
+      return `${utc(d.getTime())} UTC`;
+    }
+    if (typeof timeZone === 'string' && timeZone.trim()) {
+      try {
+        const parts = new Intl.DateTimeFormat('en-US', {
+          timeZone: timeZone.trim(),
+          year: 'numeric', month: '2-digit', day: '2-digit',
+          hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+          timeZoneName: 'shortOffset',
+        }).formatToParts(d);
+        const byType = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+        const hour = byType.hour === '24' ? '00' : byType.hour;
+        return `${byType.year}-${byType.month}-${byType.day} ${hour}:${byType.minute} ${normalizeZoneLabel(byType.timeZoneName)}`;
+      } catch (_) {
+        // Fall through to viewer local timezone on unrecognized zone names.
+      }
+    }
+    const offset = formatOffsetMinutes(-d.getTimezoneOffset());
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())} ${offset}`;
+  }
+
+  function createViews(t, { productOnly = false, timeZone } = {}) {
     const kit = createKit(t, { productOnly });
+    const stamp = (ms) => formatTime(ms, { timeZone });
 
     /** One faint line naming the recorded goals, or null when this work supports none. */
     function goalLine(meta, node) {
@@ -237,7 +289,7 @@
       const body = new Svg(W, 0);
       const cx = W / 2;
       kit.header(body, cx, 74, 'AWR · PROJECT NODE GRAPH', cfg.titles.overview || t('map.title.overview'),
-        t(productOnly ? 'map.overview.product_subtitle' : 'map.overview.subtitle', { nodes: nodes.size, cancelled: tot.cancelled || 0, edges: edges.length, lanes: N, time: utc(now) }),
+        t(productOnly ? 'map.overview.product_subtitle' : 'map.overview.subtitle', { nodes: nodes.size, cancelled: tot.cancelled || 0, edges: edges.length, lanes: N, time: stamp(now) }),
         t('map.overview.note'));
       const pcBottom = kit.projectCard(body, cx, 196, meta.project.name, t(productOnly ? 'map.project.product_progress' : 'map.project.revision', { revision: meta.revision }), t(productOnly ? 'map.project.product_source' : 'map.project.source'), cfg.project_goal || '',
         [[String(nodes.size), t('map.stat.items')], [String(edges.length), t(productOnly ? 'map.stat.dependencies' : 'map.stat.edges')], [String(tot.stalled || 0), ST.stalled.label], [String(tot.blocked || 0), ST.blocked.label]]);
@@ -333,7 +385,7 @@
       const lgBottom = kit.legend(body, X0, barBottom + 40, inner, visItems, [['dep', t('map.edge.dep')]]);
       const gaps = meta.unavailable.map((u) => u.field).join(', ');
       body.add(text(X0 + 6, lgBottom + 4, t(productOnly ? 'map.overview.product_stalled' : 'map.overview.note_stalled', { days: stale }), 9.5, FAINT, 500));
-      body.add(text(X0 + 6, lgBottom + 20, t(productOnly ? 'map.overview.product_counts' : 'map.overview.note_counts', { edges: edges.length, cross: cross.length, fingerprint: meta.fingerprint.slice(7, 19), revision: meta.revision, time: utc(now) }), 9.5, FAINT, 500));
+      body.add(text(X0 + 6, lgBottom + 20, t(productOnly ? 'map.overview.product_counts' : 'map.overview.note_counts', { edges: edges.length, cross: cross.length, fingerprint: meta.fingerprint.slice(7, 19), revision: meta.revision, time: stamp(now) }), 9.5, FAINT, 500));
       if (!productOnly) body.add(text(X0 + 6, lgBottom + 36, t('map.overview.note_gaps', { fields: fit(gaps, 9.5, inner - 20) }), 9.5, FAINT, 500));
       return frame(body, W, Math.floor(lgBottom + 72));
     }
@@ -552,7 +604,7 @@
       const reduced = built.reduce((s, { G }) => s + G.E.length - G.R.length, 0);
       const sv = new Svg(W, 0);
       kit.header(sv, W / 2, 74, 'AWR · DEPENDENCY GRAPH', title,
-        `${built.map(({ p, G }) => t('map.mainline.lane_count', { name: modelLib.laneName(laneMeta.get(p.lane), t), count: G.ids.length })).join(' · ')} · ${t(productOnly ? 'map.mainline.product_dependencies' : 'map.mainline.reduction', { declared, kept: declared - reduced })} · ${utc(now)} UTC`,
+        `${built.map(({ p, G }) => t('map.mainline.lane_count', { name: modelLib.laneName(laneMeta.get(p.lane), t), count: G.ids.length })).join(' · ')} · ${t(productOnly ? 'map.mainline.product_dependencies' : 'map.mainline.reduction', { declared, kept: declared - reduced })} · ${stamp(now)}`,
         t('map.mainline.note'));
       let y = 196;
       for (const { p, G, P, end, folded, doneToggle } of built) {
@@ -634,7 +686,7 @@
       const ce = counter(GE.ids, (k) => nodes.get(k).vis);
       const sv = new Svg(W, 0);
       kit.header(sv, W / 2, 74, 'AWR · DEPENDENCY GRAPH', title,
-        t(productOnly ? 'map.explore.product_subtitle' : byMainline ? 'map.explore.mainline_subtitle' : 'map.explore.subtitle', { live: GE.live.size, declared: GE.E.length, kept: GE.R.length, time: utc(now) }),
+        t(productOnly ? 'map.explore.product_subtitle' : byMainline ? 'map.explore.mainline_subtitle' : 'map.explore.subtitle', { live: GE.live.size, declared: GE.E.length, kept: GE.R.length, time: stamp(now) }),
         t(productOnly ? 'map.explore.product_note' : byMainline ? 'map.explore.mainline_note' : 'map.explore.note'));
       const ox = (W - pw) / 2;
       const oy = 196;
@@ -709,10 +761,10 @@
       return frame(sv, W, Math.floor(lg + 40));
     }
 
-    return { renderOverview, renderMainline, renderExplore, placeholder, compress, utc, prepare, critical, autoEnd };
+    return { renderOverview, renderMainline, renderExplore, placeholder, compress, utc, formatTime, prepare, critical, autoEnd };
   }
 
-  const api = { createViews, utc, GROUP_ORDER };
+  const api = { createViews, utc, formatTime, GROUP_ORDER };
   if (commonJS) module.exports = api;
   else {
     root.AWR_PROJECT_MAP = root.AWR_PROJECT_MAP || {};

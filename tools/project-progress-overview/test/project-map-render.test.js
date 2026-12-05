@@ -452,3 +452,25 @@ test('the renderer sources read nothing from the project: no files, no database,
     }
   }
 });
+
+test('timestamps format in the viewer timezone with compact zone labels and never duplicate UTC', () => {
+  const epoch = Date.parse('2026-01-15T00:00:00Z');
+  assert.equal(viewsLib.formatTime(epoch, { timeZone: 'UTC' }), '2026-01-15 00:00 UTC');
+  assert.equal(viewsLib.formatTime(epoch, { timeZone: 'Asia/Shanghai' }), '2026-01-15 08:00 UTC+8');
+  assert.equal(viewsLib.formatTime(epoch, { timeZone: 'America/New_York' }), '2026-01-14 19:00 UTC-5');
+  assert.equal(viewsLib.formatTime(epoch, { timeZone: 'Asia/Kolkata' }), '2026-01-15 05:30 UTC+5:30');
+  assert.equal(viewsLib.formatTime(Number.NaN), '—');
+
+  const localText = viewsLib.formatTime(epoch);
+  assert.match(localText, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC(?:[+-]\d{1,2}(?::\d{2})?)?$/);
+
+  for (const lang of ['en', 'zh-CN']) {
+    const rendered = h.renderDemo(lang, undefined, { timeZone: 'Asia/Shanghai' });
+    assert.ok(rendered.header.includes('2026-01-15 08:00 UTC+8'), `${lang} header uses UTC+8`);
+    assert.ok(rendered.notes.includes('2026-01-15 08:00 UTC+8'), `${lang} notes use UTC+8`);
+    for (const view of rendered.views) {
+      assert.ok(view.svg.includes('2026-01-15 08:00 UTC+8'), `${lang} ${view.id} svg uses UTC+8`);
+    }
+    assert.doesNotMatch(rendered.document, /UTC[+-]\d+\s+UTC|UTC\s+UTC/);
+  }
+});

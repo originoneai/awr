@@ -326,3 +326,14 @@ test('edges carry their endpoints so the highlight can follow a chain', () => {
     assert.ok(model.nodes.get(to).deps.includes(from), `${from} -> ${to}: data-from is the prerequisite, data-to the dependent`);
   }
 });
+
+test('detail panel timestamps follow the provided timezone instead of hardcoded UTC', () => {
+  const t = h.tFor('zh-CN');
+  const d = detail.detailData(model, 'DEMO-A-004', t);
+  const htmlSh = detail.renderDetail(d, t, (g) => page.gapReason(t, g), { timeZone: 'Asia/Shanghai' });
+  const htmlUtc = detail.renderDetail(d, t, (g) => page.gapReason(t, g), { timeZone: 'UTC' });
+  assert.ok(htmlSh.includes('UTC+8'), 'Shanghai detail panel shows UTC+8');
+  assert.doesNotMatch(htmlSh, /UTC\+8\s+UTC|UTC\s+UTC/);
+  assert.ok(htmlUtc.includes('UTC'), 'UTC detail panel shows UTC');
+  assert.notEqual(htmlSh, htmlUtc);
+});

@@ -160,10 +160,10 @@
    */
   function mount({
     container, snapshot, config, t, model: given, restore, offsetTop, copy, win = root, timers = { set: (fn, ms) => setTimeout(fn, ms), clear: (id) => clearTimeout(id) },
-    prepare, assess, workShow, status, statusEditor, commandFor = detailLib.commandFor, productOnly = false,
+    prepare, assess, workShow, status, statusEditor, commandFor = detailLib.commandFor, productOnly = false, timeZone,
   }) {
     const model = given || modelLib.loadModel(snapshot, config);
-    const views = viewsLib.createViews(t, { productOnly });
+    const views = viewsLib.createViews(t, { productOnly, timeZone });
     const tableColumns = TABLE_COLUMNS.filter((column) => !productOnly || column !== 'key');
     const index = detailLib.dependencyIndex(model);
     const targets = foldTargets(model);
@@ -706,7 +706,7 @@
       placeDrawer();
       state.drawer = key;
       state.selected = key;
-      box.querySelector('.pm-drawer-body').innerHTML = detailLib.renderDetail(data, t, (g) => pageLib.gapReason(t, g), { productOnly });
+      box.querySelector('.pm-drawer-body').innerHTML = detailLib.renderDetail(data, t, (g) => pageLib.gapReason(t, g), { productOnly, timeZone });
       const panel = box.querySelector('.pm-drawer-panel');
       if (panel) panel.setAttribute('aria-labelledby', 'pm-drawer-title');
       box.hidden = false;

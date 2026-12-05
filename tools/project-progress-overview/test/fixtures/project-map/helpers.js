@@ -14,15 +14,15 @@ const readJson = (name) => JSON.parse(fs.readFileSync(path.join(FIXTURES, name),
 const tFor = (lang) => page.makeT(catalogs, lang);
 
 /** Render the built-in demonstration project in one language. */
-function renderDemo(lang, configOverride) {
+function renderDemo(lang, configOverride, { timeZone = 'UTC' } = {}) {
   const t = tFor(lang);
   const { snapshot, config } = demo.buildDemo(t);
-  return page.renderProjectMap(snapshot, configOverride === undefined ? config : configOverride, { t, lang });
+  return page.renderProjectMap(snapshot, configOverride === undefined ? config : configOverride, { t, lang, timeZone });
 }
 
 /** Render a saved snapshot fixture with the display configuration fixture. */
-function renderFixture(name, lang, config) {
-  return page.renderProjectMap(readJson(`${name}.json`), config === undefined ? readJson('config.json') : config, { t: tFor(lang), lang });
+function renderFixture(name, lang, config, { timeZone = 'UTC' } = {}) {
+  return page.renderProjectMap(readJson(`${name}.json`), config === undefined ? readJson('config.json') : config, { t: tFor(lang), lang, timeZone });
 }
 
 /**
