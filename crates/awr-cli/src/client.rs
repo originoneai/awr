@@ -1,3 +1,4 @@
+use crate::client_dialect::{self, HookDecision, HookDialect, HookEvent, LifecycleEvent};
 use crate::query::QueryProject;
 use awr_context::{BootstrapRequest, bootstrap};
 use awr_core::*;
@@ -8,13 +9,13 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{Read, Write},
-    path::Path,
+    io::Read,
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Debug, Args)]
 pub struct Identity {
-    /// Local hook dialect for the continuity record (`generic`, `codex` or `kimi`). This is not an authenticated MCP client principal.
+    /// Local hook dialect for the continuity record (`generic`, `codex`, `kimi` or `claude`). This is not an authenticated MCP client principal.
     #[arg(long)]
     client: String,
     /// Native host conversation/session ID stored as `ClientBinding.external_session`. Use `--session` on `client bind` to attach it to an existing AWR session.
@@ -60,27 +61,55 @@ pub enum ClientCommand {
         #[arg(long)]
         client: String,
         #[arg(long)]
-        work: String,
+        work: Option<String>,
+        /// Installer version recorded with receiver observations.
+        #[arg(long, hide = true)]
+        adapter_version: Option<u64>,
     },
-    /// Preview or install an L2 project-local lifecycle adapter. Currently Codex only; other hosts stay on the L0 generic receiver.
+    /// Preview or install project-local lifecycle hooks for Claude Code or Codex.
     Install {
-        /// Host dialect. Required. Only `codex` currently writes hook files.
+        #[arg(long)]
+        client: String,
+        /// Compatibility argument; ignored by project-wide installation.
+        #[arg(long)]
+        work: Option<String>,
+        /// Use portable Claude Code project settings shared through version control.
+        #[arg(long)]
+        shared: bool,
+        #[arg(long)]
+        accept: bool,
+        /// Require the exact configuration and proposal reviewed in a previous preview.
+        #[arg(long)]
+        expected_preview: Option<String>,
+    },
+    /// Preview or remove this adapter's hooks while retaining other project settings.
+    Uninstall {
         #[arg(long)]
         client: String,
         #[arg(long)]
-        work: String,
-        #[arg(long)]
         accept: bool,
+        #[arg(long)]
+        expected_preview: Option<String>,
+    },
+    /// Inspect project adapters and recorded receiver observations.
+    Status {
+        #[arg(long)]
+        client: Option<String>,
+    },
+    /// Install, remove or execute AWR-managed git hooks (`post-commit`, `pre-push`).
+    GitHooks {
+        #[command(subcommand)]
+        command: crate::git_hooks::GitHooksCommand,
     },
 }
 
 fn validate_identity(client: &str, external: &str) -> Result<()> {
-    if !["codex", "kimi", "generic"].contains(&client)
+    if !["codex", "kimi", "generic", "claude"].contains(&client)
         || external.trim().is_empty()
         || external.len() > 512
     {
         return Err(Error::InvalidInput(
-            "client must be generic, or a documented native dialect (codex or kimi). Other hosts: use --client generic and prefix the conversation ID, e.g. --external-session cursor:<native-id>".into(),
+            "client must be generic, or a documented native dialect (codex, kimi or claude). Other hosts: use --client generic and prefix the conversation ID, e.g. --external-session cursor:<native-id>".into(),
         ));
     }
     Ok(())
@@ -169,7 +198,10 @@ fn new_binding(
         if bound.status == "active" {
             return Ok(binding);
         }
-        return Err(Error::InvalidTransition("this client binding ended; use a new client conversation and bind --from-session to continue it".into()));
+        return Err(Error::InvalidTransition(format!(
+            "this client binding is no longer active ({}); start a new client conversation to continue. This conversation remains pinned to its original session",
+            bound.status
+        )));
     }
     db.finish()?;
     let agent = format!("{client}:{external}");
@@ -315,63 +347,222 @@ fn new_binding(
     save(&mut db.store, project, binding, false)
 }
 
-fn native_hook(root: &Path, client: &str, work: &str) -> Result<Value> {
+fn native_hook(
+    root: &Path,
+    client: &str,
+    work: Option<&str>,
+    adapter_version: Option<u64>,
+) -> Result<Value> {
     let mut bytes = vec![];
     std::io::stdin()
         .take(1024 * 1024 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > 1024 * 1024 {
-        return Err(Error::InvalidInput("client event exceeds 1 MiB".into()));
-    }
-    let input: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| Error::InvalidInput("invalid client event JSON".into()))?;
-    let field = |name: &str| input.get(name).and_then(Value::as_str).unwrap_or("");
-    let external = field("session_id");
-    validate_identity(client, external)?;
-    let event = field("hook_event_name");
-    if ![
-        "SessionStart",
-        "PreCompact",
-        "PostCompact",
-        "Stop",
-        "SessionEnd",
-        "Interrupt",
-    ]
-    .contains(&event)
-    {
-        return Err(Error::Unsupported(
-            "unsupported client lifecycle event".into(),
-        ));
-    }
-    if !Path::new(field("cwd")).canonicalize()?.starts_with(root) {
+    let dialect = client_dialect::dialect(client)?;
+    // Envelope validation and existing lifecycle failures remain caller-visible.
+    let mut event = dialect.parse(&bytes)?;
+    event.cwd = event.cwd.canonicalize()?;
+    if !event.cwd.starts_with(root) {
         return Err(Error::RuleViolation(
             "client event belongs to a different project".into(),
         ));
     }
-    // An opt-in normalized host envelope, not fields assumed to exist in native hooks.
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct CompactionInput {
-        observation: CompactionObservation,
-        #[serde(default)]
-        policy: CompactionPolicy,
+    let (decision, metadata) =
+        if let Some(team_binding) = crate::team::binding::load_project_binding(root)? {
+            process_team_companion_hook(root, client, work, &event, &team_binding)?
+        } else {
+            process_hook(root, client, work, &event, dialect.as_ref())?
+        };
+    if ["codex", "claude"].contains(&client) {
+        if let Err(error) = awr_runtime::host_adapter::installation::record_hook_observation(
+            root,
+            client,
+            adapter_version,
+            event.event.name(),
+        ) {
+            eprintln!(
+                "AWR hook observation could not be saved ({}); run awr doctor.",
+                error.code()
+            );
+        }
     }
-    let compaction: Option<CompactionInput> = input
-        .get("awr_compaction")
-        .map(|value| {
-            serde_json::from_value(value.clone())
-                .map_err(|_| Error::InvalidInput("invalid awr_compaction host envelope".into()))
-        })
-        .transpose()?;
-    if let Some(c) = &compaction {
-        if event != "PostCompact" {
-            return Err(Error::InvalidInput(
-                "awr_compaction is valid only after PostCompact".into(),
+    let mut rendered = dialect.render(&decision, &event);
+    debug_assert_eq!(rendered.exit_code, 0);
+    if !metadata.is_null() {
+        let target = rendered
+            .stdout
+            .as_object_mut()
+            .unwrap()
+            .entry("awr")
+            .or_insert_with(|| json!({}));
+        target
+            .as_object_mut()
+            .unwrap()
+            .extend(metadata.as_object().unwrap().clone());
+    }
+    Ok(rendered.stdout)
+}
+
+fn gate_failure(error: Error) -> (HookDecision, Value) {
+    eprintln!(
+        "AWR hook continued after a gate error ({}); run awr doctor.",
+        error.code()
+    );
+    (
+        HookDecision::allow(),
+        json!({"internal_error":error.code()}),
+    )
+}
+
+fn process_hook(
+    root: &Path,
+    client: &str,
+    work: Option<&str>,
+    event: &HookEvent,
+    dialect: &dyn HookDialect,
+) -> Result<(HookDecision, Value)> {
+    if event.event == LifecycleEvent::PreToolUse {
+        return Ok(write_gate(root, client, event, dialect).unwrap_or_else(gate_failure));
+    }
+    if event.event == LifecycleEvent::Stop {
+        match completion_gate(
+            root,
+            client,
+            event,
+            dialect,
+            &|store, _, session, work, sha| {
+                let gate = awr_runtime::completion_check_gate(
+                    store,
+                    root,
+                    &awr_core::CheckGateRequest {
+                        work: work.meta.external_key.clone(),
+                        branch: session.branch_id,
+                        session: Some(session.id),
+                        source_sha: sha.into(),
+                        check_waiver: None,
+                    },
+                )?;
+                Ok(gate.is_some_and(|gate| gate.applies && !gate.would_refuse))
+            },
+        ) {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => (),
+            Err(error) => return Ok(gate_failure(error)),
+        }
+        match lifecycle_enforcement_gate(root, client, event, dialect) {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => (),
+            Err(error) => return Ok(gate_failure(error)),
+        }
+    }
+    let cached = Store::open_readonly(&crate::source::runtime_dir(root, false)?.join("state.db"))?;
+    let project = cached.project_by_root(root)?;
+    let binding = cached.client_binding(project.id, client, &event.native_session)?;
+    let work = match work {
+        Some(work) => Some(work.to_owned()),
+        None => binding
+            .map(|binding| -> Result<String> {
+                let session = cached.session(project.id, binding.session_id)?;
+                Ok(cached
+                    .work_item_by_id(
+                        project.id,
+                        session.work_item_id.ok_or_else(|| {
+                            Error::InvalidInput("client session has no work".into())
+                        })?,
+                    )?
+                    .item
+                    .meta
+                    .external_key)
+            })
+            .transpose()?,
+    };
+    drop(cached);
+    let Some(work) = work else {
+        if matches!(
+            event.event,
+            LifecycleEvent::SessionStart | LifecycleEvent::PostCompact
+        ) {
+            return Ok((
+                HookDecision::Continue {
+                    context: Some(unbound_context(root, client, event)?),
+                },
+                json!({"bound":false,"checkpoint_saved":false}),
             ));
         }
-        c.observation.validate(now_millis()?)?;
-        c.policy.validate()?;
+        return Ok((
+            HookDecision::allow(),
+            json!({"bound":false,"checkpoint_saved":false}),
+        ));
+    };
+    let value = lifecycle_hook(root, client, &work, event)?;
+    let context = value["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .map(str::to_owned);
+    Ok((HookDecision::Continue { context }, value["awr"].clone()))
+}
+
+fn inactive_binding_message(status: &str) -> String {
+    let reason = if status == "ended" {
+        "the bound session has ended".to_string()
+    } else {
+        format!("the bound session is {status}")
+    };
+    format!(
+        "Continuity was not recorded because {reason}. This conversation remains pinned to that session; start a new client conversation to continue."
+    )
+}
+
+/// An inactive binding stays pinned. Lifecycle hooks report that and exit successfully;
+/// they do not create a successor or move the conversation onto another session.
+fn inactive_binding_notice(
+    db: &QueryProject,
+    client: &str,
+    external: &str,
+    work: &str,
+    event: &str,
+    exchange: Option<&str>,
+) -> Result<Option<Value>> {
+    let project = db.project.id;
+    let Some(binding) = db.store.client_binding(project, client, external)? else {
+        return Ok(None);
+    };
+    let session = db.store.session(project, binding.session_id)?;
+    let Some(work_id) = session.work_item_id else {
+        return Ok(None);
+    };
+    let bound_work = db
+        .store
+        .work_item_by_id(project, work_id)?
+        .item
+        .meta
+        .external_key;
+    if bound_work != work || session.status == "active" {
+        return Ok(None);
     }
+    let mut message = inactive_binding_message(&session.status);
+    eprintln!("AWR: {message}");
+    if let Some(exchange) = exchange {
+        message = format!("{message}\n{exchange}");
+    }
+    Ok(Some(json!({
+        "continue": true,
+        "hookSpecificOutput": {
+            "hookEventName": event,
+            "additionalContext": message,
+        },
+        "awr": {
+            "bound": true,
+            "checkpoint_saved": false,
+            "continuity_recorded": false,
+            "session_id": session.id,
+            "session_status": session.status,
+            "message": message,
+        }
+    })))
+}
+
+fn lifecycle_hook(root: &Path, client: &str, work: &str, hook: &HookEvent) -> Result<Value> {
+    let external = hook.native_session.as_str();
+    let event = hook.event.name();
     let _lock = lock(root, "clients", &format!("{client}:{external}"))?;
     // Other machines publish while this one is idle, so a session that is
     // starting is the cheapest place to notice it. This runs before the project
@@ -387,13 +578,16 @@ fn native_hook(root: &Path, client: &str, work: &str) -> Result<Value> {
     };
     let mut db = QueryProject::open(root)?;
     let project = db.project.id;
-    let model = if field("model").is_empty() {
-        "not-reported"
-    } else {
-        field("model")
-    };
+    if let Some(notice) =
+        inactive_binding_notice(&db, client, external, work, event, exchange.as_deref())?
+    {
+        return Ok(notice);
+    }
+    let model = hook.model.as_deref().unwrap_or("not-reported");
     let mut binding = new_binding(root, &mut db, client, external, work, None, None, model)?;
-    let compaction = compaction
+    let compaction = hook
+        .compaction
+        .as_ref()
         .map(|c| {
             let expected_revision = db.store.project(project)?.project_revision;
             awr_runtime::observe_compaction(
@@ -402,8 +596,8 @@ fn native_hook(root: &Path, client: &str, work: &str) -> Result<Value> {
                 &awr_runtime::ObserveCompactionRequest {
                     session: binding.session_id,
                     expected_revision,
-                    observation: c.observation,
-                    policy: c.policy,
+                    observation: c.observation.clone(),
+                    policy: c.policy.clone(),
                 },
             )
         })
@@ -477,18 +671,14 @@ fn native_hook(root: &Path, client: &str, work: &str) -> Result<Value> {
         .iter()
         .map(|s| (&s.id, &s.fingerprint, &s.freshness))
         .collect();
-    let native_key = if !field("turn_id").is_empty() {
-        Some(field("turn_id"))
-    } else {
-        None
-    };
+    let native_key = hook.turn_id.as_deref();
     let basis = json!([
         client,
         external,
         event,
         native_key,
-        field("trigger"),
-        input.get("stop_hook_active"),
+        hook.trigger.as_deref().unwrap_or(""),
+        hook.reported_stop_hook_active,
         binding.progress_revision,
         source_state,
         db.store.client_work_revision(project, binding.session_id)?
@@ -532,6 +722,559 @@ fn native_hook(root: &Path, client: &str, work: &str) -> Result<Value> {
     Ok(json!({"continue":true,"awr":{"checkpoint_saved":true,"duplicate":false,"binding":binding}}))
 }
 
+fn unbound_context(root: &Path, client: &str, event: &HookEvent) -> Result<String> {
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .arg("--project")
+        .arg(root)
+        .args(["status", "--view", "action"])
+        .env("AWR_LOCAL_WEB", "0")
+        .output()?;
+    if !output.status.success() {
+        return Err(Error::SourceUnavailable(
+            "cannot load the project action view".into(),
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut end = text.len().min(1536);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(format!(
+        "{}\nNext: Bind this conversation to selected work: awr client bind --client {} --external-session {} --work <KEY>. To reuse an active AWR session, add --session <SESSION>.",
+        &text[..end],
+        client,
+        shell_quote(&event.native_session)
+    ))
+}
+
+const MAX_ENFORCEMENT_BLOCKS: usize = 2;
+
+fn gates_enabled() -> bool {
+    std::env::var("AWR_HOOK_GATES").as_deref() != Ok("off")
+}
+
+fn env_enforce_lifecycle() -> bool {
+    std::env::var("AWR_ENFORCE_LIFECYCLE").as_deref() == Ok("1")
+}
+
+fn lifecycle_enforcement_enabled(root: &Path) -> bool {
+    if !gates_enabled() {
+        return false;
+    }
+    if env_enforce_lifecycle() {
+        return true;
+    }
+    awr_source::GatePolicy::load(root)
+        .map(|p| p.hooks.completion_reminder)
+        .unwrap_or(false)
+}
+
+fn lifecycle_enforcement_gate(
+    root: &Path,
+    client: &str,
+    event: &HookEvent,
+    dialect: &dyn HookDialect,
+) -> Result<Option<(HookDecision, Value)>> {
+    if event.stop_hook_active || !lifecycle_enforcement_enabled(root) {
+        return Ok(None);
+    }
+    let db_path = crate::source::runtime_dir(root, false)?.join("state.db");
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let store = Store::open_readonly(&db_path)?;
+    let project = store.project_by_root(root)?;
+    let Some(binding) = store.client_binding(project.id, client, &event.native_session)? else {
+        return Ok(None);
+    };
+    let session = store.session(project.id, binding.session_id)?;
+    if session.status != "active" || session.branch_id != project.current_branch_id {
+        return Ok(None);
+    }
+    let Some(work_id) = session.work_item_id else {
+        return Ok(None);
+    };
+    let work = store.work_item_by_id(project.id, work_id)?.item;
+    if matches!(work.status, WorkStatus::Completed | WorkStatus::Cancelled) {
+        return Ok(None);
+    }
+
+    let head_sha = crate::git_hooks::git_head_sha(root);
+    let is_dirty = crate::git_hooks::git_has_uncommitted_changes(root);
+    let head_changed = match &head_sha {
+        Some(sha) if env_enforce_lifecycle() => {
+            let latest = store.latest_checkpoint(project.id, session.id)?;
+            !latest
+                .as_ref()
+                .is_some_and(|c| c.digest.contains(sha.as_str()))
+        }
+        _ => false,
+    };
+    if !is_dirty && !head_changed {
+        return Ok(None);
+    }
+
+    let head_key = head_sha.as_deref().unwrap_or("no-git");
+    let gate_events = store.query_events(
+        project.id,
+        &awr_store::EventQuery {
+            event_type: Some("client.gate".into()),
+            session_id: Some(session.id),
+            limit: 200,
+            ..Default::default()
+        },
+    )?;
+
+    // Preserve existing completion_gate once-per-commit behavior when AWR_ENFORCE_LIFECYCLE is not explicitly forced.
+    if !env_enforce_lifecycle()
+        && head_sha.is_some()
+        && gate_events.events.iter().any(|e| {
+            e.payload["gate"] == "completion"
+                && e.payload["source_sha"].as_str() == head_sha.as_deref()
+        })
+    {
+        return Ok(None);
+    }
+
+    let prior_blocks = gate_events
+        .events
+        .iter()
+        .filter(|e| {
+            e.payload["gate"] == "lifecycle_enforcement"
+                && e.payload["source_sha"].as_str() == head_sha.as_deref()
+        })
+        .count();
+
+    if prior_blocks >= MAX_ENFORCEMENT_BLOCKS {
+        drop(store);
+        if let Ok(companion) = awr_store::LocalCompanionStore::open(root) {
+            let _ = companion.add_note(
+                &format!("Auto-safety note: {} left unclosed on Stop", work.meta.external_key),
+                &format!(
+                    "Loop breaker triggered after {prior_blocks} Stop blocks at {head_key}. Run: awr finish --work {} --summary \"<brief summary>\"",
+                    work.meta.external_key
+                ),
+                Some(&work.meta.external_key),
+                "scratch",
+            );
+        }
+        return Ok(Some((
+            HookDecision::allow(),
+            json!({
+                "enforcement_loop_breaker": true,
+                "prior_blocks": prior_blocks,
+                "safety_note_recorded": true,
+                "work": work.meta.external_key,
+            }),
+        )));
+    }
+
+    let state_desc = if is_dirty && head_changed {
+        "uncommitted changes and uncheckpointed commits"
+    } else if is_dirty {
+        "uncommitted changes"
+    } else {
+        "uncheckpointed commits since last checkpoint"
+    };
+    let reason = format!(
+        "Active work {} has {} (block {}/{}). Close or checkpoint before stopping:\n  awr finish --work {} --summary \"<brief summary>\"",
+        work.meta.external_key,
+        state_desc,
+        prior_blocks + 1,
+        MAX_ENFORCEMENT_BLOCKS,
+        work.meta.external_key,
+    );
+    let delivery_key = hash_key(&json!([
+        client,
+        event.native_session,
+        "lifecycle_enforcement",
+        session.id,
+        work.meta.id,
+        head_key,
+        prior_blocks
+    ]))?;
+    drop(store);
+    let result = record_gate(
+        root,
+        client,
+        event,
+        dialect,
+        GateCandidate {
+            decision: HookDecision::BlockStop { reason },
+            gate: "lifecycle_enforcement",
+            delivery_key,
+            turn_key: None,
+            path: None,
+            source_sha: head_sha,
+            session: Some(session.id),
+        },
+    )?;
+    if matches!(result.0, HookDecision::Continue { .. }) {
+        return Ok(None);
+    }
+    Ok(Some(result))
+}
+
+fn claimed_work(
+    store: &Store,
+    project: &Project,
+    client: &str,
+    external: &str,
+) -> Result<Option<(Session, WorkItem)>> {
+    let Some(binding) = store.client_binding(project.id, client, external)? else {
+        return Ok(None);
+    };
+    let session = store.session(project.id, binding.session_id)?;
+    if session.status != "active" || session.branch_id != project.current_branch_id {
+        return Ok(None);
+    }
+    let Some(work_id) = session.work_item_id else {
+        return Ok(None);
+    };
+    let now = now_millis()?;
+    let claimed = store
+        .session_claims(project.id, session.id)?
+        .iter()
+        .any(|claim| {
+            claim.status == "active"
+                && claim.work_item_id == work_id
+                && claim.released_at.is_none()
+                && claim.expires_at.is_none_or(|expiry| expiry > now)
+        });
+    if !claimed {
+        return Ok(None);
+    }
+    let work = store.work_item_by_id(project.id, work_id)?.item;
+    if matches!(work.status, WorkStatus::Completed | WorkStatus::Cancelled) {
+        return Ok(None);
+    }
+    Ok(Some((session, work)))
+}
+
+/// Resolve existing symlinks before handling `..`, including a not-yet-created leaf.
+fn target_path(cwd: &Path, path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        cwd.join(path)
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => (),
+            // A Windows drive or UNC prefix needs its root before it is a filesystem path.
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            other => {
+                resolved.push(other);
+                match fs::symlink_metadata(&resolved) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        resolved = resolved.canonicalize()?;
+                    }
+                    Ok(_) => (),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+    }
+    // Canonicalize the existing ancestor as well, so native absolute paths and
+    // project roots use the same platform representation (including Windows prefixes).
+    let mut ancestor = resolved.as_path();
+    let mut suffix = Vec::new();
+    while !ancestor.try_exists()? {
+        suffix.push(
+            ancestor
+                .file_name()
+                .ok_or_else(|| Error::InvalidInput("write target has no existing ancestor".into()))?
+                .to_os_string(),
+        );
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| Error::InvalidInput("write target has no existing ancestor".into()))?;
+    }
+    let mut resolved = ancestor.canonicalize()?;
+    for name in suffix.into_iter().rev() {
+        resolved.push(name);
+    }
+    Ok(resolved)
+}
+
+fn hash_key(value: &Value) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+}
+
+struct GateCandidate {
+    decision: HookDecision,
+    gate: &'static str,
+    delivery_key: String,
+    turn_key: Option<String>,
+    path: Option<String>,
+    source_sha: Option<String>,
+    session: Option<Id>,
+}
+
+fn record_gate(
+    root: &Path,
+    client: &str,
+    event: &HookEvent,
+    dialect: &dyn HookDialect,
+    candidate: GateCandidate,
+) -> Result<(HookDecision, Value)> {
+    // Unsupported decisions are surfaced by the dialect without recording a gate that never ran.
+    if !dialect.supports(&candidate.decision) {
+        return Ok((candidate.decision, json!({})));
+    }
+    let database = crate::source::runtime_dir(root, false)?.join("state.db");
+    let cached = Store::open_readonly(&database)?;
+    let project = cached.project_by_root(root)?;
+    if cached.client_gate_seen(
+        project.id,
+        client,
+        &event.native_session,
+        &candidate.delivery_key,
+        candidate.turn_key.as_deref(),
+    )? {
+        return Ok((HookDecision::allow(), json!({"gate_duplicate":true})));
+    }
+    drop(cached);
+    // No lock file and no writable connection are opened on a pass-through decision.
+    let _lock = lock(
+        root,
+        "clients",
+        &format!("gate:{client}:{}", event.native_session),
+    )?;
+    let mut store = Store::open(&database)?;
+    if store.client_gate_seen(
+        project.id,
+        client,
+        &event.native_session,
+        &candidate.delivery_key,
+        candidate.turn_key.as_deref(),
+    )? {
+        return Ok((HookDecision::allow(), json!({"gate_duplicate":true})));
+    }
+    let mut receipt = EventDraft::new("client.gate", "Returned an opt-in hook decision");
+    receipt.session_id = candidate.session;
+    receipt.branch_id = project.current_branch_id;
+    receipt.payload = json!({"client":client,"external_session":event.native_session,"gate":candidate.gate,"decision":candidate.decision.name(),"reason":candidate.decision.reason(),"path":candidate.path,"delivery_key":candidate.delivery_key,"turn_key":candidate.turn_key,"source_sha":candidate.source_sha});
+    for _ in 0..8 {
+        let revision = store.project(project.id)?.project_revision;
+        match store.record_client_gate(project.id, revision, receipt.clone()) {
+            Ok(saved) => return Ok((candidate.decision, json!({"gate_event_id":saved.id}))),
+            Err(Error::RevisionConflict { .. }) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::Storage(
+        "project stayed busy while recording a hook decision".into(),
+    ))
+}
+
+fn write_gate(
+    root: &Path,
+    client: &str,
+    event: &HookEvent,
+    dialect: &dyn HookDialect,
+) -> Result<(HookDecision, Value)> {
+    let allow = || Ok((HookDecision::allow(), json!({})));
+    if !gates_enabled() {
+        return allow();
+    }
+    let hooks = awr_source::GatePolicy::load(root)?.hooks;
+    if hooks.write_gate == awr_source::WriteGate::Off {
+        return allow();
+    }
+    let Some(tool) = &event.tool else {
+        return allow();
+    };
+    if !dialect.write_tools().contains(&tool.name.as_str()) {
+        return allow();
+    }
+    let mut paths = Vec::new();
+    for path in &tool.paths {
+        let absolute = target_path(&event.cwd, path)?;
+        if let Ok(relative) = absolute.strip_prefix(root) {
+            if !hooks.is_exempt(relative)? {
+                paths.push(relative.to_owned());
+            }
+        }
+    }
+    if paths.is_empty() {
+        return allow();
+    }
+    let store = Store::open_readonly(&crate::source::runtime_dir(root, false)?.join("state.db"))?;
+    let project = store.project_by_root(root)?;
+    let claimed = claimed_work(&store, &project, client, &event.native_session)?;
+    let (decision, path) = if let Some((_, work)) = &claimed {
+        if !hooks.write_gate_paths {
+            return allow();
+        }
+        let mut outside = None;
+        for path in paths {
+            if !awr_source::hook_work_path_matches(&work.paths, &path)? {
+                outside = Some(path);
+                break;
+            }
+        }
+        let Some(path) = outside else {
+            return allow();
+        };
+        (
+            HookDecision::Ask {
+                reason: format!(
+                    "Target {} is outside the paths declared by {}. Review awr work show {} before writing.",
+                    path.display(),
+                    work.meta.external_key,
+                    work.meta.external_key
+                ),
+            },
+            path,
+        )
+    } else {
+        let reason = format!(
+            "No claimed work for this session. See what to continue: awr status. Then: awr session start --work <KEY> --claim --agent <AGENT> --provider <PROVIDER> --model <MODEL> --expected-revision <REV>. Bind it with awr client bind --client {client} --external-session {} --work <KEY> --session <SESSION>.",
+            shell_quote(&event.native_session)
+        );
+        let decision = match hooks.write_gate {
+            awr_source::WriteGate::Deny => HookDecision::Deny { reason },
+            _ => HookDecision::Ask { reason },
+        };
+        (decision, paths.remove(0))
+    };
+    // A host without turn IDs gets one interruption until saved continuity advances.
+    let binding = store.client_binding(project.id, client, &event.native_session)?;
+    let epoch = match &event.turn_id {
+        Some(turn) => json!(["native", turn]),
+        None => json!([
+            "saved",
+            binding
+                .as_ref()
+                .map(|b| (b.progress_revision, b.checkpoint_id))
+        ]),
+    };
+    let turn_key = hash_key(&json!([
+        client,
+        event.native_session,
+        project.current_branch_id,
+        "write",
+        epoch
+    ]))?;
+    let path = path.to_string_lossy().replace('\\', "/");
+    let delivery_key = hash_key(&json!([turn_key, path, decision.reason()]))?;
+    let session = claimed.as_ref().map(|(s, _)| s.id);
+    drop(store);
+    record_gate(
+        root,
+        client,
+        event,
+        dialect,
+        GateCandidate {
+            decision,
+            gate: "write",
+            delivery_key,
+            turn_key: Some(turn_key),
+            path: Some(path),
+            source_sha: None,
+            session,
+        },
+    )
+}
+
+// The production receiver supplies the same evaluator used by completion preflight.
+type CompletionCheck<'a> = dyn Fn(&Store, Id, &Session, &WorkItem, &str) -> Result<bool> + 'a;
+fn completion_gate(
+    root: &Path,
+    client: &str,
+    event: &HookEvent,
+    dialect: &dyn HookDialect,
+    check: &CompletionCheck<'_>,
+) -> Result<Option<(HookDecision, Value)>> {
+    if !gates_enabled() || event.stop_hook_active {
+        return Ok(None);
+    }
+    if !awr_source::GatePolicy::load(root)?
+        .hooks
+        .completion_reminder
+    {
+        return Ok(None);
+    }
+    let store = Store::open_readonly(&crate::source::runtime_dir(root, false)?.join("state.db"))?;
+    let project = store.project_by_root(root)?;
+    let Some((session, work)) = claimed_work(&store, &project, client, &event.native_session)?
+    else {
+        return Ok(None);
+    };
+    if work.status != WorkStatus::InProgress {
+        return Ok(None);
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()?;
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || !is_source_sha(&sha) {
+        return Ok(None);
+    }
+    if !check(&store, project.id, &session, &work, &sha)? {
+        return Ok(None);
+    }
+    let delivery_key = hash_key(&json!([
+        client,
+        event.native_session,
+        "completion",
+        session.id,
+        work.meta.id,
+        sha
+    ]))?;
+    let turn_key = event
+        .turn_id
+        .as_ref()
+        .map(|turn| hash_key(&json!([client, event.native_session, "completion", turn])))
+        .transpose()?;
+    // A repeated Stop must continue into the ordinary checkpoint path.
+    if store.client_gate_seen(
+        project.id,
+        client,
+        &event.native_session,
+        &delivery_key,
+        turn_key.as_deref(),
+    )? {
+        return Ok(None);
+    }
+    let reason = format!(
+        "All checks for {} pass at {}. Complete it: awr work complete {} --session {} --reason <REASON> --input <COMPLETION_INPUT> --expected-revision <REV> --end-session. If it should stay open, tell the user why.",
+        work.meta.external_key, sha, work.meta.external_key, session.id
+    );
+    drop(store);
+    let result = record_gate(
+        root,
+        client,
+        event,
+        dialect,
+        GateCandidate {
+            decision: HookDecision::BlockStop { reason },
+            gate: "completion",
+            delivery_key,
+            turn_key,
+            path: None,
+            source_sha: Some(sha),
+            session: Some(session.id),
+        },
+    )?;
+    if matches!(result.0, HookDecision::Continue { .. }) {
+        return Ok(None);
+    }
+    Ok(Some(result))
+}
+
 fn shell_quote(s: &str) -> String {
     if cfg!(windows) {
         format!("'{}'", s.replace('\'', "''"))
@@ -539,125 +1282,59 @@ fn shell_quote(s: &str) -> String {
         format!("'{}'", s.replace('\'', "'\"'\"'"))
     }
 }
-fn install(root: &Path, client: &str, work: &str, accept: bool) -> Result<Value> {
-    if client != "codex" {
-        return Err(Error::Unsupported("automatic L2 installation currently supports Codex only; other hosts use --client generic with a host-prefixed conversation ID and the lifecycle receiver, with manual checkpoints".into()));
-    }
-    let db = QueryProject::open(root)?;
-    db.finish()?;
-    db.store.work_item(db.project.id, work)?;
-    let exe = std::env::current_exe()?.canonicalize()?;
-    let command = format!(
-        "{}{} --project {} client hook --client codex --work {}",
-        if cfg!(windows) { "& " } else { "" },
-        shell_quote(&exe.to_string_lossy()),
-        shell_quote(&root.to_string_lossy()),
-        shell_quote(work)
-    );
-    let dir = root.join(".codex");
-    let path = dir.join("hooks.json");
-    if dir.exists() {
-        awr_source::open_dir_exact(&dir)?;
-    }
-    let original = if path.exists() {
-        Some(awr_source::read_source_capped(&path, 1024 * 1024)?)
-    } else {
-        None
-    };
-    let mut config: Value = original
-        .as_ref()
-        .map(|bytes| {
-            serde_json::from_slice(bytes).map_err(|_| {
-                Error::InvalidInput(
-                    "existing hooks.json is invalid; preserve and fix it before installation"
-                        .into(),
-                )
-            })
-        })
-        .transpose()?
-        .unwrap_or_else(|| json!({"hooks":{}}));
-    let object = config
-        .as_object_mut()
-        .ok_or_else(|| Error::InvalidInput("hooks configuration must be an object".into()))?;
-    let hooks = object
-        .entry("hooks")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| Error::InvalidInput("hooks field must be an object".into()))?;
-    for event in [
-        "SessionStart",
-        "PreCompact",
-        "PostCompact",
-        "Stop",
-        "SessionEnd",
-        "Interrupt",
-    ] {
-        let entries = hooks
-            .entry(event)
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .ok_or_else(|| Error::InvalidInput("hook event handlers must be arrays".into()))?;
-        if !entries.iter().any(|v| {
-            v["hooks"]
-                .as_array()
-                .is_some_and(|v| v.iter().any(|h| h["command"] == command))
-        }) {
-            entries.push(json!({"hooks":[{"type":"command","command":command,"timeout":if ["SessionEnd","Interrupt"].contains(&event){3}else{15},"statusMessage":"AWR work continuity"}]}));
-        }
-    }
-    if accept {
-        if !dir.exists() {
-            fs::create_dir(&dir)?;
-        }
-        let _lock = lock(root, "clients", "hook-install")?;
-        let actual = if path.exists() {
-            Some(awr_source::read_source_capped(&path, 1024 * 1024)?)
-        } else {
-            None
-        };
-        if actual != original {
-            return Err(Error::SourceConflict(
-                "hook configuration changed during installation".into(),
-            ));
-        }
-        if actual
-            .as_ref()
-            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
-            .as_ref()
-            != Some(&config)
-        {
-            let temp = dir.join(format!("awr-hooks-{}.json", Id::new()));
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)?;
-            file.write_all(&serde_json::to_vec_pretty(&config)?)?;
-            file.sync_all()?;
-            fs::rename(temp, &path)?;
-        }
-        let config_path = dir.join("config.toml");
-        if !config_path.exists() {
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(config_path)?
-                .write_all(b"# Project-local Codex configuration; review AWR hooks in /hooks.\n")?;
-        }
-    }
-    Ok(
-        json!({"installed":accept,"path":path,"configuration":config,"activation_verified":false,"next_action":"Open a fresh trusted client session and review the exact AWR hook definitions in /hooks. A checkpoint receipt proves delivery; configuration alone does not."}),
-    )
-}
 
 pub fn run(root: &Path, command: &ClientCommand, json_output: bool) -> Result<()> {
     let root = root.canonicalize()?;
+    if let Some(team_binding) = crate::team::binding::load_project_binding(&root)? {
+        if let Some(value) = run_team_companion_client(&root, command, &team_binding)? {
+            if json_output {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            }
+            return Ok(());
+        }
+    }
     let mut value = match command {
-        ClientCommand::Hook { client, work } => native_hook(&root, client, work)?,
+        ClientCommand::Hook {
+            client,
+            work,
+            adapter_version,
+        } => native_hook(&root, client, work.as_deref(), *adapter_version)?,
         ClientCommand::Install {
             client,
             work,
+            shared,
             accept,
-        } => install(&root, client, work, *accept)?,
+            expected_preview,
+        } => crate::client_install::change(
+            &root,
+            client,
+            *shared,
+            false,
+            *accept,
+            expected_preview.as_deref(),
+            work.is_some(),
+        )?,
+        ClientCommand::Uninstall {
+            client,
+            accept,
+            expected_preview,
+        } => crate::client_install::change(
+            &root,
+            client,
+            false,
+            true,
+            *accept,
+            expected_preview.as_deref(),
+            false,
+        )?,
+        ClientCommand::Status { client } => {
+            return crate::client_install::status(&root, client.as_deref(), json_output);
+        }
+        ClientCommand::GitHooks { command } => {
+            return crate::git_hooks::run(&root, command, json_output);
+        }
         ClientCommand::Show { identity } => {
             let db = crate::session::RuntimeProject::open(&root, false)?;
             json!({"binding":db.store.client_binding(db.project.id,&identity.client,&identity.external_session)?})
@@ -742,8 +1419,496 @@ pub fn run(root: &Path, command: &ClientCommand, json_output: bool) -> Result<()
         }
     };
     if matches!(command, ClientCommand::Hook { .. }) && !json_output {
+        let unsupported = value["awr"]["unsupported_decision"].clone();
         value.as_object_mut().unwrap().remove("awr");
+        if !unsupported.is_null() {
+            value["awr"] = json!({"unsupported_decision":unsupported});
+        }
+        if matches!(command, ClientCommand::Hook { client, .. } if client == "claude")
+            && value == json!({})
+        {
+            return Ok(());
+        }
     }
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
+}
+
+fn process_team_companion_hook(
+    root: &Path,
+    client: &str,
+    work: Option<&str>,
+    event: &HookEvent,
+    team_binding: &crate::team::binding::TeamBinding,
+) -> Result<(HookDecision, Value)> {
+    let store = awr_store::LocalCompanionStore::open(root)?;
+    let external = event.native_session.as_str();
+    let existing = store.get_binding(client, external)?;
+    let bound = match (existing, work) {
+        (Some(b), Some(w)) if b.work_ref != w => {
+            return Err(Error::SourceConflict(format!(
+                "local companion conversation ({client}, {external}) is already bound to work {}",
+                b.work_ref
+            )));
+        }
+        (Some(b), _) => Some(b),
+        (None, Some(w)) => {
+            let model = event.model.as_deref().unwrap_or("not-reported");
+            Some(store.upsert_binding(client, external, w, None, model)?)
+        }
+        (None, None) => None,
+    };
+    let work_ref = bound.as_ref().map(|b| b.work_ref.as_str()).or(work);
+    let event_name = event.event.name();
+    let short_sha = crate::git_hooks::git_head_short(root);
+    let summary = if event.event == LifecycleEvent::SessionEnd {
+        match (&bound, &short_sha) {
+            (Some(b), Some(sha)) => format!(
+                "SessionEnd safety summary for Team work {} at commit {sha} (next: {})",
+                b.work_ref,
+                b.next_action.as_deref().unwrap_or("none")
+            ),
+            (Some(b), None) => format!(
+                "SessionEnd safety summary for Team work {} (next: {})",
+                b.work_ref,
+                b.next_action.as_deref().unwrap_or("none")
+            ),
+            (None, Some(sha)) => format!("SessionEnd safety summary (unbound) at commit {sha}"),
+            (None, None) => "SessionEnd safety summary (unbound)".to_owned(),
+        }
+    } else {
+        match &bound {
+            Some(b) => format!(
+                "Recorded {event_name} in local companion for Team work {}",
+                b.work_ref
+            ),
+            None => format!("Recorded unbound {event_name} in local companion"),
+        }
+    };
+    let recorded = store.record_hook_event(client, external, event_name, work_ref, &summary)?;
+    let mut safety_note_id: Option<String> = None;
+    let mut loop_breaker_triggered = false;
+
+    if event.event == LifecycleEvent::SessionEnd {
+        if let Some(b) = &bound {
+            let note = store.add_note(
+                &format!("SessionEnd safety summary: {}", b.work_ref),
+                &summary,
+                Some(&b.work_ref),
+                "scratch",
+            )?;
+            safety_note_id = Some(note.id);
+        }
+    }
+
+    let context_note = match &bound {
+        Some(b) => {
+            let next = b
+                .next_action
+                .as_deref()
+                .unwrap_or("Continue Team work and publish checkpoints when ready.");
+            format!(
+                "AWR Team Companion ({}) | work: {} | next: {}",
+                team_binding.project_key, b.work_ref, next
+            )
+        }
+        None => format!(
+            "AWR Team Companion ({}) | no work bound yet; run `awr client bind --client {client} --external-session {external} --work <WORK>`.",
+            team_binding.project_key
+        ),
+    };
+
+    let decision = match event.event {
+        LifecycleEvent::SessionStart | LifecycleEvent::PreCompact | LifecycleEvent::PostCompact => {
+            HookDecision::Continue {
+                context: Some(context_note),
+            }
+        }
+        LifecycleEvent::Stop if !event.stop_hook_active && lifecycle_enforcement_enabled(root) => {
+            if let Some(b) = bound.as_ref().filter(|b| b.status == "active") {
+                let head_sha = crate::git_hooks::git_head_sha(root);
+                let is_dirty = crate::git_hooks::git_has_uncommitted_changes(root);
+                let head_changed = match &head_sha {
+                    Some(sha) => b
+                        .last_published_ref
+                        .as_deref()
+                        .map(|r| !r.contains(sha.as_str()))
+                        .unwrap_or(true),
+                    None => b.last_published_at.is_none(),
+                };
+                if is_dirty || head_changed {
+                    let head_key = head_sha.as_deref().unwrap_or("no-git");
+                    let prior_blocks =
+                        store.count_hook_events(client, external, "StopBlock", head_key)?;
+                    if prior_blocks >= MAX_ENFORCEMENT_BLOCKS {
+                        loop_breaker_triggered = true;
+                        let note = store.add_note(
+                            &format!("Auto-safety note: {} left unclosed on Stop", b.work_ref),
+                            &format!(
+                                "Loop breaker triggered after {prior_blocks} Stop blocks at {head_key}. Run: awr finish --work {} --summary \"<brief summary>\"",
+                                b.work_ref
+                            ),
+                            Some(&b.work_ref),
+                            "scratch",
+                        )?;
+                        safety_note_id = Some(note.id);
+                        let _ = store.record_hook_event(
+                            client,
+                            external,
+                            "StopLoopBreaker",
+                            Some(&b.work_ref),
+                            &format!("Allowed Stop after {prior_blocks} blocks at {head_key}"),
+                        );
+                        HookDecision::allow()
+                    } else {
+                        let _ = store.record_hook_event(
+                            client,
+                            external,
+                            "StopBlock",
+                            Some(&b.work_ref),
+                            &format!(
+                                "Blocked Stop at {head_key} ({}/{})",
+                                prior_blocks + 1,
+                                MAX_ENFORCEMENT_BLOCKS
+                            ),
+                        );
+                        let state_desc = if is_dirty && head_changed {
+                            "uncommitted changes and unpublished commits"
+                        } else if is_dirty {
+                            "uncommitted changes"
+                        } else {
+                            "unpublished progress"
+                        };
+                        HookDecision::BlockStop {
+                            reason: format!(
+                                "Active Team work {} has {} (block {}/{}). Publish/close before stopping:\n  awr finish --work {} --summary \"<brief summary>\"\n  or: awr team publish-checkpoint --client {client} --external-session {external}",
+                                b.work_ref,
+                                state_desc,
+                                prior_blocks + 1,
+                                MAX_ENFORCEMENT_BLOCKS,
+                                b.work_ref,
+                            ),
+                        }
+                    }
+                } else {
+                    HookDecision::allow()
+                }
+            } else {
+                HookDecision::allow()
+            }
+        }
+        _ => HookDecision::allow(),
+    };
+    let metadata = json!({
+        "authority_mode": "team_connected",
+        "companion_storage": awr_store::COMPANION_DB_REL_PATH,
+        "team_project": team_binding.project_key,
+        "binding": bound,
+        "hook_event": recorded,
+        "commit_short": short_sha,
+        "safety_note_id": safety_note_id,
+        "enforcement_loop_breaker": loop_breaker_triggered,
+    });
+    Ok((decision, metadata))
+}
+
+fn run_team_companion_client(
+    root: &Path,
+    command: &ClientCommand,
+    team_binding: &crate::team::binding::TeamBinding,
+) -> Result<Option<Value>> {
+    let store = awr_store::LocalCompanionStore::open(root)?;
+    match command {
+        ClientCommand::Show { identity } => {
+            validate_identity(&identity.client, &identity.external_session)?;
+            let binding = store.get_binding(&identity.client, &identity.external_session)?;
+            Ok(Some(json!({
+                "ok": true,
+                "authority_mode": "team_connected",
+                "companion_storage": awr_store::COMPANION_DB_REL_PATH,
+                "team_project": team_binding.project_key,
+                "binding": binding,
+            })))
+        }
+        ClientCommand::Bind {
+            identity,
+            work,
+            session,
+            from_session: _,
+            model,
+        } => {
+            validate_identity(&identity.client, &identity.external_session)?;
+            let remote_sid = session.map(|id| id.to_string());
+            let binding = store.upsert_binding(
+                &identity.client,
+                &identity.external_session,
+                work,
+                remote_sid.as_deref(),
+                model,
+            )?;
+            Ok(Some(json!({
+                "ok": true,
+                "authority_mode": "team_connected",
+                "companion_storage": awr_store::COMPANION_DB_REL_PATH,
+                "team_project": team_binding.project_key,
+                "binding": binding,
+            })))
+        }
+        ClientCommand::Progress {
+            identity,
+            next_action,
+            digest,
+            open_loop,
+            clear_open_loops,
+        } => {
+            validate_identity(&identity.client, &identity.external_session)?;
+            let binding = store.update_progress(
+                &identity.client,
+                &identity.external_session,
+                next_action,
+                digest.as_deref(),
+                open_loop,
+                *clear_open_loops,
+            )?;
+            Ok(Some(json!({
+                "ok": true,
+                "authority_mode": "team_connected",
+                "companion_storage": awr_store::COMPANION_DB_REL_PATH,
+                "team_project": team_binding.project_key,
+                "binding": binding,
+            })))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client_dialect::{ClaudeDialect, HookDialect};
+    use std::process::Command;
+
+    #[test]
+    fn criterion_3_write_targets_preserve_native_roots_and_missing_leaves() {
+        let native = std::env::temp_dir().join(format!("awr hook paths {}", Id::new()));
+        fs::create_dir_all(native.join("existing")).unwrap();
+        let root = native.canonicalize().unwrap();
+        let relative = Path::new("existing/new-directory/new.rs");
+        let expected = root.join(relative);
+        for target in [
+            relative.to_owned(),
+            native.join(relative),
+            root.join(relative),
+        ] {
+            assert_eq!(target_path(&root, &target).unwrap(), expected);
+        }
+        assert_eq!(
+            target_path(&root, Path::new("existing/../new.rs")).unwrap(),
+            root.join("new.rs")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("awr-reminder-{}", Id::new()));
+            fs::create_dir_all(path.join(".awr")).unwrap();
+            let fixture = Self(path.canonicalize().unwrap());
+            for (name, contents) in [
+                (
+                    ".awr/project.toml",
+                    include_str!("../../../examples/basic/project.toml"),
+                ),
+                ("GOALS.md", include_str!("../../../examples/basic/GOALS.md")),
+                ("PLAN.md", include_str!("../../../examples/basic/PLAN.md")),
+                ("RULES.md", include_str!("../../../examples/basic/RULES.md")),
+                (
+                    "work-ledger.yaml",
+                    include_str!("../../../examples/basic/work-ledger.yaml"),
+                ),
+            ] {
+                fs::write(
+                    fixture.0.join(name),
+                    contents.replace("status: ready", "status: in_progress"),
+                )
+                .unwrap();
+            }
+            fs::write(
+                fixture.0.join(".awr/gates.toml"),
+                "version = 1\n[hooks]\ncompletion_reminder = true\n",
+            )
+            .unwrap();
+            // The indexed fixture is synthetic; no repository or real session state is reused.
+            let mut store = Store::open(&fixture.0.join(".awr/state.db")).unwrap();
+            awr_source::index_project(
+                &mut store,
+                &fixture.0,
+                &awr_source::Manifest::load(&fixture.0).unwrap(),
+                false,
+            )
+            .unwrap();
+            let project = store.project_by_root(&fixture.0).unwrap();
+            let session = store
+                .start_session(
+                    project.id,
+                    project.project_revision,
+                    SessionDraft {
+                        work_item_key: Some("EXAMPLE-001".into()),
+                        agent_id: "fixture".into(),
+                        provider: "fixture".into(),
+                        model: "test".into(),
+                        branch_id: None,
+                        claim: true,
+                        claim_ttl_ms: None,
+                    },
+                )
+                .unwrap()
+                .0
+                .session;
+            drop(store);
+            let mut query = QueryProject::open(&fixture.0).unwrap();
+            new_binding(
+                &fixture.0,
+                &mut query,
+                "claude",
+                "fixture-session",
+                "EXAMPLE-001",
+                Some(session.id),
+                None,
+                "test",
+            )
+            .unwrap();
+            drop(query);
+            fixture.git(&["init", "--quiet"]);
+            fixture.commit();
+            fixture
+        }
+        fn git(&self, args: &[&str]) {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&self.0)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        fn commit(&self) {
+            self.git(&[
+                "-c",
+                "user.name=Synthetic Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "Synthetic gate fixture",
+            ]);
+        }
+        fn stop(&self, turn: &str, active: bool) -> HookEvent {
+            ClaudeDialect.parse(&serde_json::to_vec(&json!({"session_id":"fixture-session","hook_event_name":"Stop","cwd":self.0,"turn_id":turn,"stop_hook_active":active})).unwrap()).unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn criterion_4_passing_completion_gate_blocks_once_per_commit_then_checkpoints() {
+        let f = Fixture::new();
+        let event = f.stop("turn-one", false);
+        let check = |_: &Store, _: Id, _: &Session, _: &WorkItem, sha: &str| {
+            assert!(is_source_sha(sha));
+            Ok(true)
+        };
+        let (decision, receipt) = completion_gate(&f.0, "claude", &event, &ClaudeDialect, &check)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ClaudeDialect.render(&decision, &event).stdout["decision"],
+            "block"
+        );
+        assert!(
+            decision
+                .reason()
+                .unwrap()
+                .contains("awr work complete EXAMPLE-001")
+        );
+        assert!(receipt["gate_event_id"].is_string());
+        assert!(
+            completion_gate(
+                &f.0,
+                "claude",
+                &f.stop("turn-two", false),
+                &ClaudeDialect,
+                &check
+            )
+            .unwrap()
+            .is_none()
+        );
+        let (second, metadata) =
+            process_hook(&f.0, "claude", None, &event, &ClaudeDialect).unwrap();
+        assert_eq!(second, HookDecision::allow());
+        assert_eq!(metadata["checkpoint_saved"], true);
+        f.commit();
+        assert!(
+            completion_gate(
+                &f.0,
+                "claude",
+                &f.stop("turn-three", false),
+                &ClaudeDialect,
+                &check
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn criterion_4_active_stop_and_unsatisfied_checks_never_block() {
+        let f = Fixture::new();
+        assert!(
+            completion_gate(
+                &f.0,
+                "claude",
+                &f.stop("turn-one", true),
+                &ClaudeDialect,
+                &|_, _, _, _, _| panic!("recursive Stop must skip the gate")
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            completion_gate(
+                &f.0,
+                "claude",
+                &f.stop("turn-two", false),
+                &ClaudeDialect,
+                &|_, _, _, _, _| Ok(false)
+            )
+            .unwrap()
+            .is_none()
+        );
+        let store = Store::open_readonly(&f.0.join(".awr/state.db")).unwrap();
+        let project = store.project_by_root(&f.0).unwrap();
+        let gates = store
+            .query_events(
+                project.id,
+                &awr_store::EventQuery {
+                    event_type: Some("client.gate".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(gates.events.is_empty());
+    }
 }

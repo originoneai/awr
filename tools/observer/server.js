@@ -25,6 +25,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { diagnosticRecord } = require('./server/diagnostics');
 
 // Arguments
 
@@ -34,7 +35,10 @@ function parseArgs(argv) {
     demo: null, // resolved after parsing: on unless --team-url
     teamUrl: null,
     teamPublicUrl: null,
+    teamBinding: null,
+    teamTokenFile: null,
     teamFixtureDir: null,
+    demoVariant: process.env.AWR_OBSERVER_DEMO_VARIANT || 'full',
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -43,8 +47,11 @@ function parseArgs(argv) {
       if (Number.isInteger(n) && n >= 0 && n <= 65535) out.port = n;
     }
     else if (a === '--demo') out.demo = true;
+    else if (a === '--demo-variant') out.demoVariant = argv[++i] || 'full';
     else if (a === '--team-url') out.teamUrl = argv[++i] || null;
     else if (a === '--team-public-url') out.teamPublicUrl = argv[++i] || null;
+    else if (a === '--team-binding') out.teamBinding = path.resolve(argv[++i] || '.awr/team-binding.json');
+    else if (a === '--team-token-file') out.teamTokenFile = path.resolve(argv[++i] || '');
     else if (a === '--team-fixture-dir') out.teamFixtureDir = path.resolve(argv[++i] || '.');
     else if (a === '--help' || a === '-h') {
       console.log([
@@ -52,6 +59,7 @@ function parseArgs(argv) {
         '',
         '  --port <port>         Listening port (default: 7390; 0 picks a free port)',
         '  --demo                Serve fixture data (default when --team-url is absent)',
+        '  --demo-variant <name> full, empty, single, restricted, partial or canonical',
         '  --team-url <url>      Proxy Team Web to awr-server /v1/web entry',
         '  --team-public-url <url> Public Team service base URL for member MCP setup',
         '  --team-fixture-dir    Use on-disk team-web-loop fixtures (demo/tests)',
@@ -59,7 +67,7 @@ function parseArgs(argv) {
       process.exit(0);
     }
   }
-  if (out.demo == null) out.demo = !out.teamUrl;
+  if (out.demo == null) out.demo = !out.teamUrl && !out.teamBinding;
   return out;
 }
 
@@ -70,8 +78,11 @@ const { createTeamBridge } = require('./server/team-bridge');
 const teamBridge = createTeamBridge({
   teamUrl: ARGS.teamUrl,
   teamPublicUrl: ARGS.teamPublicUrl,
+  teamBinding: ARGS.teamBinding,
+  teamTokenFile: ARGS.teamTokenFile,
   teamFixtureDir: ARGS.teamFixtureDir,
   demo: ARGS.demo,
+  demoVariant: ARGS.demoVariant,
   port: ARGS.port,
 });
 const routes = Object.assign({}, teamBridge.routes);
@@ -148,6 +159,7 @@ function securityHeaders(nonce) {
 }
 
 function sendJson(res, status, payload) {
+  if (payload?.ok === false) res.observationErrorCode = payload.error?.code || 'ObservationError';
   const headers = {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
@@ -246,6 +258,21 @@ function readBody(req) {
 // HTTP
 
 const server = http.createServer((req, res) => {
+  const requestId = crypto.randomUUID();
+  const startedAt = performance.now();
+  res.once('finish', () => {
+    if (res.statusCode < 400 && !res.observationErrorCode) return;
+    let route = 'unrecognized';
+    try {
+      const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+      if (routes[`${req.method} ${pathname}`]) route = pathname;
+    } catch (_) { /* Malformed request targets carry no caller-controlled log fields. */ }
+    process.stderr.write(`${JSON.stringify(diagnosticRecord({
+      requestId, route, method: ['GET', 'POST'].includes(req.method) ? req.method : 'OTHER',
+      operation: res.observationOperation,
+      status: res.statusCode, code: res.observationErrorCode, durationMs: performance.now() - startedAt,
+    }))}\n`);
+  });
   handleRequest(req, res).catch((err) => {
     try {
       sendJson(res, 500, {
@@ -296,6 +323,7 @@ async function handleRequest(req, res) {
           });
         }
         body = read.body;
+        if (url.pathname === '/api/team/read') res.observationOperation = body?.query?.op;
       }
       return sendJson(res, 200, await handler(url, body, req, res));
     } catch (err) {

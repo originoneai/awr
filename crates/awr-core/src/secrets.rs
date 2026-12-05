@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{borrow::Cow, cell::OnceCell, sync::LazyLock};
 
-pub const SECRET_POLICY_VERSION: u32 = 10;
+pub const SECRET_POLICY_VERSION: u32 = 12;
 pub const SENSITIVE_CONTENT_WITHHELD: &str = "[sensitive content withheld]";
 const REJECTION: &str =
     "sensitive content is not accepted; remove secret values or use explicit redacted placeholders";
@@ -162,7 +162,7 @@ impl SensitiveCategory {
     fn rejection(self) -> String {
         format!("{REJECTION}; category={}", self.name())
     }
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Credential => "credential",
             Self::LabelledValue => "labelled_value",
@@ -175,7 +175,7 @@ impl SensitiveCategory {
     pub(crate) fn repair(self) -> &'static str {
         match self {
             Self::Credential => {
-                "Real credentials must not be stored or managed by AWR. Keep this file outside registered sources (remove it from the source manifest) and keep real values in env/secret management; inside AWR use only explicit placeholders such as ${VAR} or [redacted]."
+                "Real credentials must not be stored or managed by AWR. Keep this file outside registered sources and keep real values in env/secret management; inside AWR use only explicit placeholders such as ${VAR} or [redacted]. To continue without it, redact the value in the file (a documentation example too), exclude it during first init with awr init --exclude <path>, or pass a candidate manifest that omits the file and lists the sources AWR can read, at least one: awr init --manifest <candidate.toml> (awr source configure --manifest once initialized). awr intake review cannot approve credential findings."
             }
             Self::LabelledValue => {
                 "If this is a real secret, it must not be stored or managed by AWR: keep the file outside registered sources and reference ${VAR} or [redacted] inside AWR. If this is a public schema, use a complete value-free interface/type declaration or a structured JSON/YAML schema; do not disable scanning. For unchanged suspected public file content, use awr intake review; content or policy changes require a new review."
@@ -334,7 +334,10 @@ fn environment_block_entry(
             }
             return None;
         }
-        if has_value(value) && !definition_after_assignment(value) {
+        let value_start = start + trimmed.len() - entry.len() + key.len() + 1;
+        if range_has_value(text, value_start, offset, strings, false)
+            && !definition_after_assignment(value)
+        {
             return Some(start + trimmed.len() - entry.len());
         }
         // A YAML value can start on a more deeply indented following line.
@@ -345,8 +348,12 @@ fn environment_block_entry(
                 let content = next.trim_start();
                 let next_indent = next.len() - content.len();
                 if !content.is_empty() && !content.starts_with('#') {
-                    if next_indent > indent && has_value(content) {
-                        return Some(next_offset + next_indent);
+                    let next_value_start = next_offset + next_indent;
+                    let next_line_end = next_offset + next.len();
+                    if next_indent > indent
+                        && range_has_value(text, next_value_start, next_line_end, strings, false)
+                    {
+                        return Some(next_value_start);
                     }
                     break;
                 }
@@ -403,14 +410,180 @@ fn normalized_chars(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     })
 }
 
+const MAX_ENV_NESTING: usize = 2;
+const LITERAL_PLACEHOLDERS: &[&str] = &[
+    "[redacted]",
+    "<redacted>",
+    "[withheld]",
+    "<withheld>",
+    "***",
+];
+
+fn literal_placeholder(text: &str) -> bool {
+    LITERAL_PLACEHOLDERS
+        .iter()
+        .any(|lit| text.eq_ignore_ascii_case(lit))
+}
+
 fn placeholder(text: &str) -> bool {
     let text = text.trim();
-    matches!(
-        text.to_ascii_lowercase().as_str(),
-        "" | "[redacted]" | "<redacted>" | "[withheld]" | "<withheld>" | "***"
-    ) || (text.starts_with("${") && text.ends_with('}') && env_name(&text[2..text.len() - 1]))
-        || (text.starts_with('$') && env_name(&text[1..]))
+    if text.contains(['\n', '\r']) {
+        return false;
+    }
+    text.is_empty() || literal_placeholder(text) || env_placeholder(text, 0)
 }
+
+fn non_empty_placeholder(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty()
+        && !text.contains(['\n', '\r'])
+        && (literal_placeholder(text) || env_placeholder(text, 0))
+}
+
+fn env_placeholder(text: &str, depth: usize) -> bool {
+    let Some(rest) = text.strip_prefix('$') else {
+        return false;
+    };
+    let Some(inner) = rest.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return env_name(rest);
+    };
+    if depth >= MAX_ENV_NESTING {
+        return false;
+    }
+    if env_name(inner) {
+        return true;
+    }
+    if let Some(name) = inner.strip_prefix("env:") {
+        return env_name(name);
+    }
+    let name_len = inner
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if name_len == 0 || !env_name(&inner[..name_len]) {
+        return false;
+    }
+    let op_rest = &inner[name_len..];
+    if op_rest == ":?" || op_rest == "?" {
+        return true;
+    }
+    for op in [":-", "-", ":=", "=", ":+", "+"] {
+        if let Some(default) = op_rest.strip_prefix(op) {
+            return default.is_empty()
+                || default == "\"\""
+                || default == "''"
+                || literal_placeholder(default)
+                || env_placeholder(default, depth + 1);
+        }
+    }
+    false
+}
+
+fn extract_braced_env(s: &str) -> Option<&str> {
+    let tail = s.strip_prefix("${")?;
+    let mut depth = 1usize;
+    let mut chars = tail.char_indices().peekable();
+    while let Some((offset, c)) = chars.next() {
+        match c {
+            '\n' | '\r' => return None,
+            '$' if chars.peek().is_some_and(|(_, next)| *next == '{') => {
+                chars.next();
+                depth += 1;
+                if depth > MAX_ENV_NESTING {
+                    return None;
+                }
+            }
+            '{' => return None,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[..2 + offset + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn decoded_quoted_scalar(text: &str, quote_start: usize, close: usize) -> Option<String> {
+    if !matches!(text.as_bytes().get(quote_start), Some(b'"' | b'\'')) {
+        return None;
+    }
+    let slice = &text[quote_start..=close];
+    serde_json::from_str::<String>(slice)
+        .or_else(|_| serde_yaml_ng::from_str::<String>(slice))
+        .ok()
+}
+
+fn in_valid_env_placeholder(
+    text: &str,
+    start: usize,
+    end: usize,
+    strings: &OnceCell<Vec<(usize, usize)>>,
+) -> bool {
+    if start == 0 || text.as_bytes()[start - 1] != b'$' || text.as_bytes().get(start) != Some(&b'{')
+    {
+        return false;
+    }
+    let expr_start = start - 1;
+    if extract_braced_env(&text[expr_start..])
+        .is_some_and(|expr| end <= expr_start + expr.len() && env_placeholder(expr, 0))
+    {
+        return true;
+    }
+    if !text[start..].contains('\\') && !text[start..].contains("''") {
+        return false;
+    }
+    strings
+        .get_or_init(|| value_envelopes(text))
+        .iter()
+        .any(|&(env_start, close)| {
+            env_start < expr_start
+                && end <= close
+                && decoded_quoted_scalar(text, env_start, close)
+                    .is_some_and(|d| env_placeholder(&d, 0) || auth_scheme_placeholder(&d))
+        })
+}
+
+fn auth_scheme_placeholder(text: &str) -> bool {
+    let text = text.trim();
+    if text.contains(['\n', '\r']) {
+        return false;
+    }
+    let Some((scheme, rest)) = text.split_once(|c: char| matches!(c, ' ' | '\t')) else {
+        return false;
+    };
+    matches!(scheme.to_ascii_lowercase().as_str(), "bearer" | "basic")
+        && non_empty_placeholder(rest)
+}
+
+fn strip_auth_scheme(rest: &str) -> Option<&str> {
+    let (scheme, tail) = rest.split_once(|c: char| matches!(c, ' ' | '\t'))?;
+    if matches!(scheme.to_ascii_lowercase().as_str(), "bearer" | "basic") {
+        Some(tail.trim_start_matches([' ', '\t']))
+    } else {
+        None
+    }
+}
+
+fn is_authorization_name(lower: &str) -> bool {
+    lower == "authorization"
+        || lower.ends_with("_authorization")
+        || lower.ends_with("-authorization")
+}
+
+fn is_authorization_assignment(matched: &str) -> bool {
+    let stripped = matched
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\'' | '`'))
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    is_authorization_name(&stripped.to_ascii_lowercase())
+}
+
+fn is_authorization_key(key: &str) -> bool {
+    is_authorization_name(&normalized(key).to_lowercase())
+}
+
 fn env_name(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -418,8 +591,11 @@ fn env_name(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && !value.as_bytes()[0].is_ascii_digit()
 }
+// `0` is the integer zero only: a count of occurrences that carries no secret. The same
+// end-of-token rule applies, so `00`, `0123`, `0.5`, `0x1f`, `-0` and quoted `"0"` remain
+// values.
 const PUBLIC_LITERALS: &[&str] = &[
-    "true", "True", "TRUE", "false", "False", "FALSE", "null", "Null", "NULL", "~", "{}", "[]",
+    "true", "True", "TRUE", "false", "False", "FALSE", "null", "Null", "NULL", "~", "{}", "[]", "0",
 ];
 fn public_literal_end(tail: &str) -> bool {
     // Quotes and backticks can begin concatenated Shell values. Only verified
@@ -433,7 +609,100 @@ fn public_literal_end(tail: &str) -> bool {
             .strip_prefix('.')
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
-fn has_value(rest: &str) -> bool {
+fn unquoted_placeholder_end(tail: &str) -> bool {
+    public_literal_end(tail) || tail.starts_with(|c: char| matches!(c, '"' | '\'' | '`'))
+}
+fn unquoted_placeholder(rest: &str, require_non_empty: bool) -> bool {
+    if rest.starts_with("${") {
+        let Some(expr) = extract_braced_env(rest) else {
+            return false;
+        };
+        return env_placeholder(expr, 0) && unquoted_placeholder_end(&rest[expr.len()..]);
+    }
+    if let Some(after_dollar) = rest.strip_prefix('$') {
+        let name_len = after_dollar
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        return name_len > 0
+            && env_name(&after_dollar[..name_len])
+            && unquoted_placeholder_end(&after_dollar[name_len..]);
+    }
+    for lit in LITERAL_PLACEHOLDERS {
+        if rest.len() >= lit.len()
+            && rest.is_char_boundary(lit.len())
+            && rest[..lit.len()].eq_ignore_ascii_case(lit)
+        {
+            return unquoted_placeholder_end(&rest[lit.len()..]);
+        }
+    }
+    !require_non_empty
+        && (rest.starts_with([
+            ',', ';', ')', ']', '}', '、', '。', '，', '；', '）', '】', '》',
+        ]) || rest
+            .strip_prefix('.')
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace)))
+}
+
+/// A bare assignment prefix in prose (e.g. `masking rule for strings like pwd= (no actual secret)`)
+/// carries an explanatory parenthetical remark after whitespace, not an assigned credential value.
+/// Any adjacent value (`pwd=(...)`), opaque token, digits, or key/value syntax stays rejected.
+fn bare_assignment_parenthetical_prose(text: &str, matched: &str, end: usize) -> bool {
+    if !matched.trim_end().ends_with('=') {
+        return false;
+    }
+    let after = &text[end..];
+    if !after.starts_with([' ', '\t']) {
+        return false;
+    }
+    let trimmed = after.trim_start_matches([' ', '\t']);
+    let (open, close) = if trimmed.starts_with('(') {
+        ('(', ')')
+    } else if trimmed.starts_with('（') {
+        ('（', '）')
+    } else {
+        return false;
+    };
+    let line = trimmed.split('\n').next().unwrap_or("");
+    let rest = &line[open.len_utf8()..];
+    let Some((inside, _)) = rest.split_once(close) else {
+        return false;
+    };
+    let inside = inside.trim();
+    if inside.is_empty() || inside.chars().count() > 160 {
+        return false;
+    }
+    if inside.chars().any(|c| {
+        c.is_ascii_digit()
+            || matches!(
+                c,
+                ':' | '=' | '"' | '\'' | '`' | '_' | '/' | '+' | '@' | '\\' | '$' | '{' | '}'
+            )
+    }) {
+        return false;
+    }
+    let cjk_count = inside
+        .chars()
+        .filter(|c| ('\u{3400}'..='\u{9fff}').contains(c))
+        .count();
+    if cjk_count >= 2 {
+        return inside.chars().all(|c| {
+            ('\u{3400}'..='\u{9fff}').contains(&c)
+                || c.is_ascii_alphabetic()
+                || c.is_whitespace()
+                || matches!(c, '，' | '。' | '、' | '；' | '！' | '？' | ',' | '.' | '-')
+        });
+    }
+    let words: Vec<&str> = inside.split_whitespace().collect();
+    words.len() >= 2
+        && words.iter().all(|word| {
+            let clean = word.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | '!' | '?'));
+            !clean.is_empty()
+                && clean.len() < 24
+                && clean.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
+        })
+}
+fn has_value_with_options(rest: &str, allow_auth_scheme: bool) -> bool {
     let rest = rest.trim_start();
     if rest.is_empty() {
         return false;
@@ -454,20 +723,24 @@ fn has_value(rest: &str) -> bool {
     {
         return false;
     }
-    let value = if let Some(quote) = rest
+    if let Some(quote) = rest
         .chars()
         .next()
         .filter(|c| matches!(c, '\'' | '"' | '`'))
     {
         let tail = &rest[quote.len_utf8()..];
-        tail.split(quote).next().unwrap_or(tail)
-    } else {
-        rest.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '`'))
-            .next()
-            .unwrap_or(rest)
-    };
+        let Some((value, after)) = tail.split_once(quote) else {
+            return true;
+        };
+        let is_placeholder =
+            placeholder(value) || (allow_auth_scheme && auth_scheme_placeholder(value));
+        return !(is_placeholder && public_literal_end(after));
+    }
+    if allow_auth_scheme && let Some(arg_rest) = strip_auth_scheme(rest) {
+        return !unquoted_placeholder(arg_rest, true);
+    }
     // Nonempty strings and numbers remain values, even when a string spells a literal.
-    !placeholder(value)
+    !unquoted_placeholder(rest, false)
 }
 
 // Raw JSON/YAML strings can contain public notes ending in a scalar. Only
@@ -578,21 +851,54 @@ fn value_envelopes(text: &str) -> Vec<(usize, usize)> {
 }
 
 fn assignment_has_value(text: &str, end: usize, strings: &OnceCell<Vec<(usize, usize)>>) -> bool {
-    let rest = &text[end..];
-    if !has_value(rest) {
+    range_has_value(text, end, text.len(), strings, false)
+}
+fn scalar_string_is_placeholder(
+    text: &str,
+    quote_start: usize,
+    close: usize,
+    bound: usize,
+    allow_auth_scheme: bool,
+) -> bool {
+    close < bound
+        && public_literal_end(&text[close + 1..bound])
+        && decoded_quoted_scalar(text, quote_start, close).is_some_and(|decoded| {
+            placeholder(&decoded) || (allow_auth_scheme && auth_scheme_placeholder(&decoded))
+        })
+}
+fn range_has_value(
+    text: &str,
+    start: usize,
+    bound: usize,
+    strings: &OnceCell<Vec<(usize, usize)>>,
+    allow_auth_scheme: bool,
+) -> bool {
+    let rest = &text[start..bound];
+    if !has_value_with_options(rest, allow_auth_scheme) {
         return false;
     }
-    let candidate = rest.trim_start().trim_start_matches('`');
-    if !PUBLIC_LITERALS
-        .iter()
-        .any(|literal| candidate.starts_with(literal))
-    {
+    let trimmed = rest.trim_start();
+    let trimmed_start = start + (rest.len() - trimmed.len());
+    let candidate = trimmed.trim_start_matches('`');
+    let may_close_at_envelope = trimmed.starts_with(['"', '\'', '`', '$', '[', '<', '*'])
+        || (allow_auth_scheme && strip_auth_scheme(trimmed).is_some())
+        || PUBLIC_LITERALS
+            .iter()
+            .any(|literal| candidate.starts_with(literal));
+    if !may_close_at_envelope {
         return true;
     }
-    strings
-        .get_or_init(|| value_envelopes(text))
-        .iter()
-        .all(|(start, close)| !(*start < end && end <= *close) || has_value(&text[end..*close]))
+    let envelopes = strings.get_or_init(|| value_envelopes(text));
+    if envelopes.iter().any(|&(env_start, close)| {
+        env_start == trimmed_start
+            && scalar_string_is_placeholder(text, env_start, close, bound, allow_auth_scheme)
+    }) {
+        return false;
+    }
+    envelopes.iter().all(|(env_start, close)| {
+        !(*env_start < start && start <= *close && *close < bound)
+            || has_value_with_options(&text[start..*close], allow_auth_scheme)
+    })
 }
 
 pub fn sensitive_text_category(text: &str) -> Option<SensitiveCategory> {
@@ -652,7 +958,15 @@ fn sensitive_matches(text: &str, limit: usize) -> Vec<(SensitiveCategory, usize)
     let declarations: Vec<_> = TYPE_DECLARATION.find_iter(text).collect();
     let strings = OnceCell::new();
     for m in ASSIGNMENT.find_iter(text).filter(|m| {
-        assignment_has_value(text, m.end(), &strings)
+        !in_valid_env_placeholder(text, m.start(), m.end(), &strings)
+            && !bare_assignment_parenthetical_prose(text, m.as_str(), m.end())
+            && range_has_value(
+                text,
+                m.end(),
+                text.len(),
+                &strings,
+                is_authorization_assignment(m.as_str()),
+            )
             && !definition_after_assignment(&text[m.end()..])
             && !narrative_authorization(text, m.as_str(), m.start(), m.end())
             && !declarations
@@ -860,6 +1174,8 @@ fn env_key(key: &str) -> bool {
 fn has_json_value(value: &Value) -> bool {
     match value {
         Value::Null | Value::Bool(_) => false,
+        // The integer zero, as in text; `0.0` and every other number remain values.
+        Value::Number(n) if n.as_u64() == Some(0) || n.as_i64() == Some(0) => false,
         Value::String(s) => !placeholder(s),
         Value::Array(a) => !a.is_empty(),
         Value::Object(o) => !o.is_empty(),
@@ -982,7 +1298,10 @@ fn yaml_definition(text: &str) -> bool {
         .is_some_and(|v| public_definition(&v))
 }
 fn sensitive_field(key: &str, value: &Value) -> bool {
+    let authorization_placeholder =
+        is_authorization_key(key) && value.as_str().is_some_and(auth_scheme_placeholder);
     (secret_key(key) || (env_key(key) && (value.is_object() || value.is_array())))
+        && !authorization_placeholder
         && has_json_value(value)
         && !public_definition(value)
 }
@@ -1010,9 +1329,109 @@ pub fn sensitive_value_category(value: &Value) -> Option<SensitiveCategory> {
     }
 }
 
+fn sensitive_text_location(text: &str) -> Option<(SensitiveCategory, usize, usize)> {
+    let norm = normalized(text);
+    let (category, start) = sensitive_match(&norm)?;
+    let start = start + norm[start..].len() - norm[start..].trim_start().len();
+    let mut position = 0;
+    let offset = normalized_chars(text)
+        .find(|(_, c)| {
+            let found = position == start;
+            position += c.len_utf8();
+            found
+        })
+        .map_or(text.len(), |(offset, _)| offset);
+    let prefix = &text[..offset];
+    let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+    let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    Some((category, line, column))
+}
+
+fn escape_json_pointer_segment(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
+}
+
+fn sensitive_value_finding_at(
+    value: &Value,
+    pointer: &str,
+) -> Option<(SensitiveCategory, crate::DiagnosticLocation)> {
+    match value {
+        Value::String(s) => sensitive_text_location(s).map(|(category, line, column)| {
+            (
+                category,
+                crate::DiagnosticLocation {
+                    locator: None,
+                    pointer: (!pointer.is_empty()).then_some(pointer.to_owned()),
+                    line: Some(line),
+                    column: Some(column),
+                },
+            )
+        }),
+        Value::Array(values) => values
+            .iter()
+            .enumerate()
+            .find_map(|(idx, item)| sensitive_value_finding_at(item, &format!("{pointer}/{idx}"))),
+        Value::Object(values) => values.iter().find_map(|(key, val)| {
+            let key_sensitive =
+                secret_key(key) || env_key(key) || sensitive_text_category(key).is_some();
+            let safe_pointer = if key_sensitive {
+                format!("{pointer}/[redacted-key]")
+            } else {
+                format!("{pointer}/{}", escape_json_pointer_segment(key))
+            };
+            if let Some(category) = sensitive_text_category(key) {
+                return Some((
+                    category,
+                    crate::DiagnosticLocation {
+                        locator: None,
+                        pointer: Some(safe_pointer),
+                        line: None,
+                        column: None,
+                    },
+                ));
+            }
+            if sensitive_field(key, val) {
+                let category = if env_key(key) {
+                    SensitiveCategory::EnvironmentDump
+                } else {
+                    SensitiveCategory::LabelledValue
+                };
+                return Some((
+                    category,
+                    crate::DiagnosticLocation {
+                        locator: None,
+                        pointer: Some(safe_pointer),
+                        line: None,
+                        column: None,
+                    },
+                ));
+            }
+            sensitive_value_finding_at(val, &safe_pointer)
+        }),
+        _ => None,
+    }
+}
+
+fn sensitive_rule_message(error: &Error) -> Option<&str> {
+    match error {
+        Error::RuleViolation(message) if sensitive_rejection_details(message).is_some() => {
+            Some(message.as_str())
+        }
+        Error::WithDetails { error, .. } => sensitive_rule_message(error),
+        _ => None,
+    }
+}
+
 pub fn ensure_public_text(text: &str) -> Result<()> {
-    if let Some(category) = sensitive_text_category(text) {
-        Err(Error::RuleViolation(category.rejection()))
+    if let Some((category, line, column)) = sensitive_text_location(text) {
+        let location = crate::DiagnosticLocation {
+            locator: None,
+            pointer: None,
+            line: Some(line),
+            column: Some(column),
+        };
+        Err(Error::RuleViolation(category.rejection())
+            .with_details(serde_json::json!({ "location": location })))
     } else {
         Ok(())
     }
@@ -1034,36 +1453,40 @@ pub fn ensure_public_bytes(bytes: &[u8]) -> Result<()> {
 /// Decoded structured-only findings have no invented line or column.
 pub fn ensure_public_source(bytes: &[u8], locator: &str) -> Result<()> {
     match ensure_public_bytes(bytes) {
-        Err(Error::RuleViolation(message)) if sensitive_rejection_details(&message).is_some() => {
+        Err(error) if sensitive_rule_message(&error).is_some() => {
+            let message = sensitive_rule_message(&error).unwrap().to_owned();
             let mut location = crate::DiagnosticLocation {
                 locator: Some(locator.into()),
                 ..Default::default()
             };
-            if let Ok(original) = std::str::from_utf8(bytes) {
-                let text = normalized(original);
-                if let Some((_, start)) = sensitive_match(&text) {
-                    let start = start + text[start..].len() - text[start..].trim_start().len();
-                    let mut position = 0;
-                    if let Some((offset, _)) = normalized_chars(original).find(|(_, c)| {
-                        let found = position == start;
-                        position += c.len_utf8();
-                        found
-                    }) {
-                        let prefix = &original[..offset];
-                        location.line = Some(prefix.bytes().filter(|b| *b == b'\n').count() + 1);
-                        location.column =
-                            Some(prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1);
-                    }
-                }
+            if let Ok(original) = std::str::from_utf8(bytes)
+                && let Some((_, line, column)) = sensitive_text_location(original)
+            {
+                location.line = Some(line);
+                location.column = Some(column);
+            }
+            if secrets_mode() == SecretsMode::Warn {
+                // Non-strict projects admit the source and keep a queryable receipt;
+                // the warning still names the position and category, never the content.
+                record_sensitive_warning(&message, &location);
+                return Ok(());
             }
             Err(Error::SensitiveSource { message, location })
         }
         result => result,
     }
 }
+/// Strict validation for request/configuration and write-side reads, retaining
+/// positioned diagnostics even inside a warn-mode project operation.
+pub fn ensure_public_source_strict(bytes: &[u8], locator: &str) -> Result<()> {
+    let _scope = enter_secrets_mode(SecretsMode::Strict, None);
+    ensure_public_source(bytes, locator)
+}
+
 pub fn ensure_public_value(value: &Value) -> Result<()> {
-    if let Some(category) = sensitive_value_category(value) {
-        Err(Error::RuleViolation(category.rejection()))
+    if let Some((category, location)) = sensitive_value_finding_at(value, "") {
+        Err(Error::RuleViolation(category.rejection())
+            .with_details(serde_json::json!({ "location": location })))
     } else {
         Ok(())
     }
@@ -1464,6 +1887,35 @@ mod tests {
     }
 
     #[test]
+    fn credential_repair_names_the_way_forward_without_loosening_the_boundary() {
+        let repair = SensitiveCategory::Credential.repair();
+        // Pinned elsewhere: the file stays outside registered sources.
+        assert!(repair.contains("outside registered sources"));
+        // A first init has no manifest to edit: the repair names the one that continues without the file.
+        assert!(repair.contains("awr init --manifest"));
+        assert!(repair.contains("awr source configure --manifest"));
+        assert!(repair.contains("at least one"));
+        // Review is not an option for credentials, and the text says so rather than staying silent.
+        assert!(repair.contains("cannot approve credential findings"));
+        // The wording never echoes a matched value, and the details carry the same text.
+        let details =
+            sensitive_rejection_details(&SensitiveCategory::Credential.rejection()).unwrap();
+        assert_eq!(details["next_action"], repair);
+        assert_eq!(details["category"], "credential");
+        // The other categories keep naming review where it applies.
+        assert!(
+            SensitiveCategory::LabelledValue
+                .repair()
+                .contains("awr intake review")
+        );
+        assert!(
+            SensitiveCategory::EnvironmentDump
+                .repair()
+                .contains("awr intake review")
+        );
+    }
+
+    #[test]
     fn public_literal_sentence_endings_preserve_wrapped_notes() {
         for text in [
             "Use `refreshToken=false`.",
@@ -1853,6 +2305,60 @@ mod tests {
         }
     }
     #[test]
+    fn zero_counts_under_credential_like_labels_remain_public() {
+        for text in [
+            "app-password: 0",
+            "password: 0.",
+            "driver_output_label_counts:\n  app-password: 0\n  manager-token: 0\n  provider-key:zhipuai-coding-plan: 0\n",
+            "labels: {chen-token: 0, lin-token: 0}",
+        ] {
+            ensure_public_text(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        }
+        ensure_public_bytes(br#"{"app-password":0,"observer-token":0}"#).unwrap();
+        ensure_public_value(&json!({"app-password":0,"nested":{"api_key":0}})).unwrap();
+    }
+
+    #[test]
+    fn only_the_integer_zero_is_public_and_other_values_stay_rejected() {
+        for text in [
+            "password: 1",
+            "password: 12",
+            "password: 00",
+            "password: 0123",
+            "password: 0.5",
+            "password: 0x1f",
+            "password: -0",
+            "password: \"0\"",
+            "password: '0'",
+            "token: 0abc",
+            "app-password: 0\nmanager-token: fixture-value-only",
+            "export PASSWORD=00",
+            "PASSWORD=0123",
+        ] {
+            assert!(ensure_public_text(text).is_err(), "accepted: {text:?}");
+        }
+        for value in [
+            json!({"password":1}),
+            json!({"password":"0"}),
+            json!({"password":0.5}),
+            json!({"password":0.0}),
+        ] {
+            assert!(ensure_public_value(&value).is_err(), "{value}");
+        }
+        assert!(ensure_public_bytes(br#"{"app-password":0,"observer-token":12}"#).is_err());
+        // A zero beside a real value does not hide it. Prefixed names are judged by the text pass.
+        assert!(
+            ensure_public_bytes(br#"{"app-password":0,"manager-token":"fixture-value-only"}"#)
+                .is_err()
+        );
+        // Zero follows the other public literals everywhere, including exported variables.
+        assert_eq!(
+            ensure_public_text("export PASSWORD=0").is_ok(),
+            ensure_public_text("export PASSWORD=false").is_ok()
+        );
+    }
+
+    #[test]
     fn ordinary_discussion_and_explicit_placeholders_remain_usable() {
         ensure_public_text(&format!("task-{}", "a".repeat(40))).unwrap();
         for bytes in [
@@ -2145,4 +2651,546 @@ mod tests {
         assert_eq!(value["proposal_id"], "fixture-id");
         assert!(!value.to_string().contains("fixture-value-only"));
     }
+
+    #[test]
+    fn env_parameter_expansions_with_empty_or_placeholder_defaults_are_public() {
+        let readme_yaml = "Edit `config/domains.yaml`:\n\n```yaml\ncubejs:\n  url: \"http://172.16.70.88:4000\"\n  token: \"${CUBEJS_API_TOKEN:-}\"  # optional\n\nserver:\n  host: \"0.0.0.0\"\n  port: 8080\n```\n";
+        ensure_public_text(readme_yaml).unwrap_or_else(|e| panic!("{readme_yaml}: {e}"));
+        ensure_public_source(readme_yaml.as_bytes(), "README.md").unwrap();
+        assert!(
+            crate::ContentAssessment::scan(readme_yaml.as_bytes(), "README.md")
+                .unwrap()
+                .findings
+                .is_empty()
+        );
+
+        for expr in [
+            "${CUBEJS_API_TOKEN:-}",
+            "${CUBEJS_API_TOKEN-}",
+            "${CUBEJS_API_TOKEN:=}",
+            "${CUBEJS_API_TOKEN=}",
+            "${CUBEJS_API_TOKEN:+}",
+            "${CUBEJS_API_TOKEN+}",
+            "${CUBEJS_API_TOKEN:?}",
+            "${CUBEJS_API_TOKEN?}",
+            "${CUBEJS_API_TOKEN:-\"\"}",
+            "${CUBEJS_API_TOKEN:-''}",
+            "${CUBEJS_API_TOKEN:-[redacted]}",
+            "${CUBEJS_API_TOKEN:-<redacted>}",
+            "${CUBEJS_API_TOKEN:-[withheld]}",
+            "${CUBEJS_API_TOKEN:-***}",
+            "${CUBEJS_API_TOKEN:-${FALLBACK_TOKEN}}",
+            "${CUBEJS_API_TOKEN:-${FALLBACK_TOKEN:-}}",
+            "${CUBEJS_API_TOKEN:-${FALLBACK_TOKEN:-[redacted]}}",
+            "${CUBEJS_API_TOKEN:-$FALLBACK_TOKEN}",
+            "${env:AWR_ENGINEERING_TOKEN}",
+        ] {
+            let yaml_text = if expr.contains('"') {
+                format!("token: '{expr}'\n")
+            } else {
+                format!("token: \"{expr}\"\n")
+            };
+            ensure_public_text(&yaml_text).unwrap_or_else(|e| panic!("{yaml_text}: {e}"));
+            ensure_public_source(yaml_text.as_bytes(), "config.yaml").unwrap();
+            let value = json!({"token": expr});
+            ensure_public_value(&value).unwrap_or_else(|e| panic!("{value}: {e}"));
+            ensure_public_bytes(&serde_json::to_vec(&value).unwrap())
+                .unwrap_or_else(|e| panic!("{value}: {e}"));
+            assert_eq!(redact_sensitive_value(value.clone()), value);
+            let env_line = format!("API_KEY={expr}");
+            ensure_public_text(&env_line).unwrap_or_else(|e| panic!("{env_line}: {e}"));
+        }
+
+        for text in [
+            "export TOKEN=${TOKEN:-}",
+            "environment:\n  CUBEJS_API_TOKEN: \"${CUBEJS_API_TOKEN:-}\"",
+            "# Private prompt\n${PRIVATE_PROMPT:-}\n",
+            "{token: ${CUBEJS_API_TOKEN:-}}",
+            "{token: $API_TOKEN}",
+            "{token: [redacted]}",
+            "Set token=${CUBEJS_API_TOKEN:-}.",
+            "Set token=$API_TOKEN.",
+            "Set token=[redacted].",
+            r#"{"body":"Set token=${CUBEJS_API_TOKEN:-}."}"#,
+            r#"{"body":"Set token=$API_TOKEN."}"#,
+            r#"{"body":"Set token=[redacted]."}"#,
+            "echo \"${CUBEJS_API_TOKEN:-}\"",
+            "{\"body\": \"environment:\\n  PATH: '[redacted]'\"}",
+            "body: \"environment:\n  PATH: '[redacted]'\"",
+            "Use `token: \"${CUBEJS_API_TOKEN:-}\"` in config.",
+            "name = \"API_KEY=${CUBEJS_API_TOKEN:-}\"",
+            "```json\n{\"note\": \"API_KEY=${CUBEJS_API_TOKEN:-}\"}\n```\n",
+        ] {
+            ensure_public_text(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            ensure_public_bytes(text.as_bytes()).unwrap_or_else(|e| panic!("{text}: {e}"));
+        }
+    }
+
+    #[test]
+    fn authorization_scheme_placeholders_are_public_only_for_authorization() {
+        for text in [
+            "Authorization: Bearer ${env:AWR_ENGINEERING_TOKEN}",
+            "Authorization: \"Bearer ${CUBEJS_API_TOKEN:-}\"",
+            "Authorization: Bearer ${TOKEN}",
+            "Authorization: Bearer $TOKEN",
+            "Authorization: Bearer [redacted]",
+            "Use Authorization: Bearer [redacted].",
+            "Authorization: Basic ${BASIC_AUTH}",
+            "proxy_authorization: \"Bearer ${TOKEN:-}\"",
+            "Use `Authorization: Bearer [redacted]` in header.",
+            r#"{"body":"Authorization: Bearer ${env:AWR_ENGINEERING_TOKEN}."}"#,
+            r#"{"body":"Authorization: Bearer [redacted]."}"#,
+            "curl -H \"Authorization: Bearer ${CUBEJS_API_TOKEN:-}\" https://example.com",
+        ] {
+            ensure_public_text(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            ensure_public_source(text.as_bytes(), "README.md").unwrap();
+            assert!(
+                crate::ContentAssessment::scan(text.as_bytes(), "README.md")
+                    .unwrap()
+                    .findings
+                    .is_empty(),
+                "{text}"
+            );
+        }
+        let header_json = json!({
+            "headers": {
+                "Authorization": "Bearer ${env:AWR_ENGINEERING_TOKEN}",
+                "proxy-authorization": "Basic ${BASIC_AUTH:-}"
+            },
+            "escaped": {
+                "Authorization": "Bearer ${CUBEJS_API_TOKEN:-\"\"}"
+            }
+        });
+        ensure_public_value(&header_json).unwrap();
+        ensure_public_bytes(&serde_json::to_vec(&header_json).unwrap()).unwrap();
+        assert_eq!(redact_sensitive_value(header_json.clone()), header_json);
+
+        for text in [
+            "Authorization: Bearer ",
+            "Authorization: Bearer \"\"",
+            "Authorization: Bearer word",
+            "Authorization: Bearer authentication",
+            "Authorization: Bearer ${TOKEN:-synthetic-private-value}",
+            "Authorization: \"Bearer ${TOKEN:-} synthetic-private-value\"",
+            "Authorization: Bearer ${TOKEN:-}synthetic-private-value",
+            "body: \"Authorization: Bearer ${TOKEN}.\"synthetic-private-value",
+            "password: \"Bearer ${TOKEN}\"",
+            "token: Bearer ${TOKEN}",
+            "# Private prompt\nBearer ${TOKEN}\n",
+        ] {
+            let error = ensure_public_text(text).unwrap_err().report();
+            assert!(
+                !serde_json::to_string(&error)
+                    .unwrap()
+                    .contains("synthetic-private-value")
+            );
+        }
+        for value in [
+            json!({"password": "Bearer ${TOKEN}"}),
+            json!({"Authorization": "Bearer ${TOKEN:-synthetic-private-value}"}),
+            json!({"Authorization": "Bearer "}),
+        ] {
+            assert!(ensure_public_value(&value).is_err(), "{value}");
+            assert!(
+                !redact_sensitive_value(value)
+                    .to_string()
+                    .contains("synthetic-private-value")
+            );
+        }
+    }
+
+    #[test]
+    fn env_expansion_defaults_and_glued_placeholder_suffixes_stay_rejected() {
+        for text in [
+            "token: \"${CUBEJS_API_TOKEN:-synthetic-private-value}\"",
+            "token: \"${CUBEJS_API_TOKEN-synthetic-private-value}\"",
+            "token: \"${CUBEJS_API_TOKEN:=synthetic-private-value}\"",
+            "token: \"${CUBEJS_API_TOKEN:+synthetic-private-value}\"",
+            "token: \"${CUBEJS_API_TOKEN:?must be set}\"",
+            "token: \"${CUBEJS_API_TOKEN?synthetic-private-value}\"",
+            "token: \"${CUBEJS_API_TOKEN:-0}\"",
+            "token: \"${CUBEJS_API_TOKEN:-false}\"",
+            "token: \"${CUBEJS_API_TOKEN:-null}\"",
+            "token: \"${CUBEJS_API_TOKEN:-\\\"synthetic-private-value\\\"}\"",
+            "token: '${CUBEJS_API_TOKEN:-\"synthetic-private-value\"}'",
+            "token: \"${CUBEJS_API_TOKEN:-${OTHER:-synthetic-private-value}}\"",
+            "token: \"${A:-${B:-${C}}}\"",
+            "token: \"${A:-${B:-${C:-}}}\"",
+            "token: \"${A:-${B:-${C:-[redacted]}}}\"",
+            "token: \"${CUBEJS_API_TOKEN:-   }\"",
+            "token: \"${1INVALID:-}\"",
+            "token: \"${:-}\"",
+            "token: \"${env:}\"",
+            "token: \"${env:1BAD}\"",
+            "token: \"${CUBEJS_API_TOKEN:-}extra\"",
+            "token: $API_TOKEN.synthetic-private-value",
+            "token: [redacted].synthetic-private-value",
+            "echo \"${DB_PASSWORD:-synthetic-private-value}\"",
+            "# Private prompt\n${A:-}\nsynthetic-private-value\n",
+            "# Private prompt\n${A:-} synthetic-private-value }\n",
+            "export PASSWORD=\"${VAR:-}\"synthetic-private-value",
+            "export PASSWORD=\"\"synthetic-private-value",
+            "export PASSWORD=\"[redacted]\"synthetic-private-value",
+            "export PASSWORD=\"${VAR:-}\"'synthetic-private-value'",
+            "export PASSWORD=\"${VAR:-}\"`printf synthetic-private-value`",
+            "password: \"[redacted]",
+            "token: ${CUBEJS_API_TOKEN:-}synthetic-private-value",
+            "body: \"environment:\n  PATH: '[redacted]'synthetic-private-value\"",
+        ] {
+            let err = ensure_public_text(text).unwrap_err();
+            let report = err.report();
+            assert!(
+                !serde_json::to_string(&report)
+                    .unwrap()
+                    .contains("synthetic-private-value")
+            );
+            let src_err = ensure_public_source(text.as_bytes(), "README.md").unwrap_err();
+            assert!(
+                !serde_json::to_string(&src_err.report())
+                    .unwrap()
+                    .contains("synthetic-private-value")
+            );
+        }
+        for value in [
+            json!({"token": "${CUBEJS_API_TOKEN:-synthetic-private-value}"}),
+            json!({"token": "${CUBEJS_API_TOKEN:?msg}"}),
+        ] {
+            assert!(ensure_public_value(&value).is_err(), "{value}");
+            assert!(ensure_public_bytes(&serde_json::to_vec(&value).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn bare_assignment_prose_descriptions_pass_while_real_values_stay_rejected() {
+        for text in [
+            "masking rule for strings like pwd= (no actual secret)",
+            "masking rule for password= (不含真实密码)",
+            "example prefix (e.g. pwd=) in documentation",
+            "redact prefixes pwd=, token=, and api_key=.",
+            "脱敏 pwd=、token=。",
+        ] {
+            ensure_public_text(text).unwrap_or_else(|e| panic!("should allow prose: {text}: {e}"));
+            ensure_public_value(&json!({ "open_loops": [text] }))
+                .unwrap_or_else(|e| panic!("should allow checkpoint prose: {text}: {e}"));
+        }
+        for secret in [
+            "pwd=syntheticsecret123",
+            "pwd = syntheticsecret123",
+            "pwd=(no actual secret)",
+            "pwd= (s3cr3t_val123)",
+            "pwd= (no actual secret) token=synthetic_real_token_123",
+            "password = myrealpass",
+            "token= 真实口令",
+        ] {
+            assert!(
+                ensure_public_text(secret).is_err(),
+                "must reject secret: {secret}"
+            );
+            assert!(
+                ensure_public_value(&json!({ "open_loops": [secret] })).is_err(),
+                "must reject structured secret: {secret}"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_value_rejection_reports_exact_field_line_and_column_without_leaking_content() {
+        let draft = json!({
+            "digest": "clean progress note",
+            "open_loops": [
+                "first clean line\nprefix password=synthetic-secret-value"
+            ]
+        });
+        let err = ensure_public_value(&draft).unwrap_err();
+        let report = err.report();
+        assert_eq!(report.code, "RuleViolation");
+        let serialized = serde_json::to_string(&report).unwrap();
+        assert!(!serialized.contains("synthetic-secret-value"));
+        let details = report.details.expect("details present");
+        assert_eq!(details["category"], "labelled_value");
+        assert_eq!(details["location"]["pointer"], "/open_loops/0");
+        assert_eq!(details["location"]["line"], 2);
+        assert_eq!(details["location"]["column"], 8);
+        let rendered = crate::render_diagnostic_details(Some(&details));
+        assert!(
+            rendered.contains("Field: /open_loops/0 (line 2, column 8)"),
+            "{rendered}"
+        );
+
+        // Sensitive object key names are redacted in the pointer.
+        let keyed = json!({ "nested": { "api_key": "synthetic-secret-value" } });
+        let key_err = ensure_public_value(&keyed).unwrap_err();
+        let key_report = key_err.report();
+        let key_json = serde_json::to_string(&key_report).unwrap();
+        assert!(!key_json.contains("api_key"));
+        assert!(!key_json.contains("synthetic-secret-value"));
+        assert_eq!(
+            key_report.details.unwrap()["location"]["pointer"],
+            "/nested/[redacted-key]"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tiered admission: strict (default) and warn (opt-in per project policy)
+// ---------------------------------------------------------------------------
+
+/// How this process admits project sources that trip the sensitive-content
+/// detector. `Strict` is the behaviour AWR always had: reject the read.
+/// `Warn` is an explicit per-project opt-in: the source is admitted, the
+/// downgrade is recorded as a queryable receipt, and AWR's own writes stay
+/// strict in both modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretsMode {
+    Strict,
+    Warn,
+}
+impl Default for SecretsMode {
+    fn default() -> Self {
+        Self::Strict
+    }
+}
+
+/// Who enabled warn mode and when; every downgrade receipt carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretsModeProvenance {
+    pub enabled_by: String,
+    pub enabled_at: i64,
+}
+
+/// One admitted sensitive finding: position and category only, never content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensitiveWarning {
+    pub locator: String,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub category: String,
+}
+
+struct SecretsState {
+    mode: SecretsMode,
+    provenance: Option<SecretsModeProvenance>,
+    warnings: Vec<SensitiveWarning>,
+}
+thread_local! {
+    static SECRETS_STATE: std::cell::RefCell<SecretsState> =
+        const { std::cell::RefCell::new(SecretsState { mode: SecretsMode::Strict, provenance: None, warnings: Vec::new() }) };
+}
+
+/// Install a fresh thread-local admission state. Prefer `enter_secrets_mode`
+/// for a bounded command or synchronous project operation.
+pub fn set_secrets_mode(mode: SecretsMode, provenance: Option<SecretsModeProvenance>) {
+    SECRETS_STATE.with(|state| {
+        *state.borrow_mut() = SecretsState {
+            mode,
+            provenance,
+            warnings: Vec::new(),
+        };
+    });
+}
+
+/// Restores the caller's state on success, error or unwind. This guard must not
+/// cross an await point or move to another thread.
+#[must_use]
+pub struct SecretsScope {
+    previous: Option<SecretsState>,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+pub fn enter_secrets_mode(
+    mode: SecretsMode,
+    provenance: Option<SecretsModeProvenance>,
+) -> SecretsScope {
+    let previous = SECRETS_STATE.with(|state| {
+        std::mem::replace(
+            &mut *state.borrow_mut(),
+            SecretsState {
+                mode,
+                provenance,
+                warnings: Vec::new(),
+            },
+        )
+    });
+    SecretsScope {
+        previous: Some(previous),
+        _thread_bound: std::marker::PhantomData,
+    }
+}
+
+impl Drop for SecretsScope {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            SECRETS_STATE.with(|state| *state.borrow_mut() = previous);
+        }
+    }
+}
+
+pub fn secrets_mode() -> SecretsMode {
+    SECRETS_STATE.with(|state| state.borrow().mode)
+}
+
+/// The provenance of the active mode, for receipts. `None` in strict mode
+/// unless a policy file named an operator for the strict switch itself.
+pub fn secrets_mode_provenance() -> Option<SecretsModeProvenance> {
+    SECRETS_STATE.with(|state| state.borrow().provenance.clone())
+}
+
+/// Drain the warnings recorded since the last take; callers persist them as
+/// the receipt of every downgrade.
+pub fn take_sensitive_warnings() -> Vec<SensitiveWarning> {
+    SECRETS_STATE.with(|state| std::mem::take(&mut state.borrow_mut().warnings))
+}
+
+fn record_sensitive_warning(message: &str, location: &crate::DiagnosticLocation) {
+    let category = sensitive_category_for_message(message)
+        .map(SensitiveCategory::name)
+        .unwrap_or("unknown");
+    SECRETS_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        // One receipt per locator and category: a refresh re-validates the same
+        // content at several layers (raw read, parsed value, section reads);
+        // the first finding usually carries the exact position, later ones none.
+        if state.warnings.iter().any(|warning| {
+            warning.locator == location.locator.clone().unwrap_or_default()
+                && warning.category == category
+        }) {
+            return;
+        }
+        state.warnings.push(SensitiveWarning {
+            locator: location.locator.clone().unwrap_or_default(),
+            line: location.line,
+            column: location.column,
+            category: category.into(),
+        });
+    });
+}
+
+#[cfg(test)]
+mod tiered_mode_tests {
+    use super::*;
+
+    fn credential_source() -> Vec<u8> {
+        b"work_items:\n- id: W\n  status: ready\n  api_key: sk-ant-abcdefghijklmnopqrstuvwxyz012345\n".to_vec()
+    }
+
+    #[test]
+    fn strict_mode_rejects_and_warn_mode_records_a_positioned_receipt() {
+        // Default is strict: the read is refused exactly as before.
+        set_secrets_mode(SecretsMode::Strict, None);
+        assert!(matches!(
+            ensure_public_source(&credential_source(), "ledger.yaml"),
+            Err(Error::SensitiveSource { .. })
+        ));
+        assert!(take_sensitive_warnings().is_empty());
+
+        // Warn mode admits the source; the receipt names locator, line and
+        // category, never the content.
+        set_secrets_mode(
+            SecretsMode::Warn,
+            Some(SecretsModeProvenance {
+                enabled_by: "operator-a".into(),
+                enabled_at: 1_794_000_000_000,
+            }),
+        );
+        assert!(ensure_public_source(&credential_source(), "ledger.yaml").is_ok());
+        let warnings = take_sensitive_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].locator, "ledger.yaml");
+        assert_eq!(warnings[0].line, Some(4));
+        assert_eq!(warnings[0].category, "credential");
+        assert!(secrets_mode_provenance().is_some_and(|p| p.enabled_by == "operator-a"));
+
+        // Switching back to strict restores the refusal and drops pending receipts.
+        set_secrets_mode(SecretsMode::Strict, None);
+        assert!(matches!(
+            ensure_public_source(&credential_source(), "ledger.yaml"),
+            Err(Error::SensitiveSource { .. })
+        ));
+        assert!(take_sensitive_warnings().is_empty());
+    }
+
+    #[test]
+    fn placeholders_and_examples_stay_admitted_in_both_modes() {
+        let placeholder_source = b"work_items:\n- id: W\n  status: ready\n  api_key: ${API_KEY}\n  token: \"${CUBEJS_API_TOKEN:-}\"\n  authorization: \"Bearer ${env:AWR_ENGINEERING_TOKEN}\"\n  note: [redacted]\n".to_vec();
+        for mode in [SecretsMode::Strict, SecretsMode::Warn] {
+            set_secrets_mode(mode, None);
+            assert!(
+                ensure_public_source(&placeholder_source, "ledger.yaml").is_ok(),
+                "placeholders must never block in {mode:?}"
+            );
+            assert!(take_sensitive_warnings().is_empty());
+        }
+        set_secrets_mode(SecretsMode::Strict, None);
+    }
+
+    #[test]
+    fn scoped_mode_restores_pending_state_after_unwind() {
+        set_secrets_mode(SecretsMode::Strict, None);
+        let _outer = enter_secrets_mode(
+            SecretsMode::Warn,
+            Some(SecretsModeProvenance {
+                enabled_by: "outer".into(),
+                enabled_at: 1,
+            }),
+        );
+        ensure_public_source(&credential_source(), "outer.yaml").unwrap();
+        let failed = std::panic::catch_unwind(|| {
+            let _inner = enter_secrets_mode(SecretsMode::Strict, None);
+            assert!(ensure_public_source(&credential_source(), "inner.yaml").is_err());
+            panic!("synthetic interrupted request");
+        });
+        assert!(failed.is_err());
+        assert_eq!(secrets_mode(), SecretsMode::Warn);
+        assert_eq!(secrets_mode_provenance().unwrap().enabled_by, "outer");
+        let warnings = take_sensitive_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].locator, "outer.yaml");
+    }
+
+    #[test]
+    fn awr_writes_stay_strict_in_warn_mode() {
+        set_secrets_mode(
+            SecretsMode::Warn,
+            Some(SecretsModeProvenance {
+                enabled_by: "operator-a".into(),
+                enabled_at: 1,
+            }),
+        );
+        // The write-side gate is not policy-aware by design: AWR never stores
+        // sensitive content, whatever a project admits into its own sources.
+        assert!(ensure_public_text("token: sk-ant-abcdefghijklmnopqrstuvwxyz012345").is_err());
+        set_secrets_mode(SecretsMode::Strict, None);
+    }
+}
+
+/// Parsed-source admission, mirroring `ensure_public_source` for values the
+/// adapters decode: strict rejects, warn records a receipt without a line and
+/// admits. AWR's own writes keep calling `ensure_public_value` directly.
+pub fn admit_public_value(value: &Value, locator: &str) -> Result<()> {
+    if let Some(category) = sensitive_value_category(value) {
+        if secrets_mode() == SecretsMode::Warn {
+            SECRETS_STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                // The raw-text gate runs first and carries the exact position;
+                // the parsed view only adds a receipt when the raw scan saw
+                // nothing for this locator at all.
+                if state
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.locator == locator)
+                {
+                    return;
+                }
+                state.warnings.push(SensitiveWarning {
+                    locator: locator.to_owned(),
+                    line: None,
+                    column: None,
+                    category: category.name().into(),
+                });
+            });
+            return Ok(());
+        }
+        return Err(Error::RuleViolation(category.rejection()));
+    }
+    Ok(())
 }

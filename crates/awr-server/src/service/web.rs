@@ -10,7 +10,7 @@ use super::{
     AccessOp, ProjectBinding, StateData, access_dispatch_authorized, denied, dispatch_authorized,
     error_response, response,
 };
-use awr_team_pg::{PgError, WorkstreamQuery};
+use awr_team_pg::PgError;
 use axum::{
     Router,
     body::Bytes,
@@ -32,70 +32,123 @@ pub const WEB_GUARD_HEADER: &str = "x-awr-web";
 const SESSION_TTL_SECS: u64 = 8 * 60 * 60;
 const MAX_SESSIONS: usize = 4096;
 
-#[derive(Clone)]
-pub struct WebSession {
-    pub id: String,
-    pub bearer: String,
-    pub created_at_ms: u64,
-    pub expires_at_ms: u64,
-    pub last_seen_ms: u64,
-    pub revoked: bool,
-}
+pub(crate) use crate::oauth::BrowserSession as WebSession;
 
 #[derive(Default)]
 pub struct WebSessionStore {
     inner: std::sync::Mutex<BTreeMap<String, WebSession>>,
+    shared: Option<Arc<crate::oauth::OAuthStore>>,
 }
 
 impl WebSessionStore {
-    pub fn insert(&self, session: WebSession) -> Result<(), &'static str> {
-        let mut guard = self.inner.lock().map_err(|_| "session store unavailable")?;
-        if guard.len() >= MAX_SESSIONS {
-            let now = now_ms();
-            guard.retain(|_, s| !s.revoked && s.expires_at_ms > now);
-            if guard.len() >= MAX_SESSIONS {
-                return Err("too many web sessions");
-            }
+    pub fn new(shared: Option<Arc<crate::oauth::OAuthStore>>) -> Self {
+        Self {
+            shared,
+            ..Self::default()
         }
-        guard.insert(session.id.clone(), session);
-        Ok(())
+    }
+
+    fn access<T>(
+        &self,
+        persist: bool,
+        operation: impl FnOnce(&mut BTreeMap<String, WebSession>) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        if let Some(shared) = &self.shared {
+            return shared
+                .browser_sessions(persist, |sessions| {
+                    operation(sessions).map_err(|_| crate::oauth::OAuthError::Unavailable)
+                })
+                .map_err(|_| "session store unavailable");
+        }
+        let mut guard = self.inner.lock().map_err(|_| "session store unavailable")?;
+        operation(&mut guard)
+    }
+
+    pub fn insert(&self, session: WebSession) -> Result<(), &'static str> {
+        self.access(true, |guard| {
+            if guard.len() >= MAX_SESSIONS {
+                let now = now_ms();
+                guard.retain(|_, s| !s.revoked && s.expires_at_ms > now);
+                if guard.len() >= MAX_SESSIONS {
+                    return Err("too many web sessions");
+                }
+            }
+            guard.insert(session.id.clone(), session);
+            Ok(())
+        })
     }
 
     pub fn get_live(&self, id: &str) -> Option<WebSession> {
-        let mut guard = self.inner.lock().ok()?;
-        let now = now_ms();
-        let session = guard.get_mut(id)?;
-        if session.revoked || session.expires_at_ms <= now {
-            return None;
-        }
-        session.last_seen_ms = now;
-        Some(session.clone())
-    }
-
-    pub fn revoke(&self, id: &str) -> bool {
-        let Ok(mut guard) = self.inner.lock() else {
-            return false;
-        };
-        if let Some(session) = guard.get_mut(id) {
-            session.revoked = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn revoke_bearer_sessions(&self, bearer: &str) -> usize {
-        let Ok(mut guard) = self.inner.lock() else {
-            return 0;
-        };
-        let mut n = 0;
-        for session in guard.values_mut() {
-            if session.bearer == bearer && !session.revoked {
-                session.revoked = true;
-                n += 1;
+        self.access(false, |guard| {
+            let now = now_ms();
+            let Some(session) = guard.get_mut(id) else {
+                return Ok(None);
+            };
+            if session.revoked || session.expires_at_ms <= now {
+                return Ok(None);
             }
-        }
-        n
+            session.last_seen_ms = now;
+            Ok(Some(session.clone()))
+        })
+        .ok()
+        .flatten()
+    }
+
+    pub fn revoke(&self, id: &str) -> Result<bool, &'static str> {
+        self.access(true, |guard| {
+            if let Some(session) = guard.get_mut(id) {
+                session.revoked = true;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    pub fn revoke_bearer_sessions(&self, bearer: &str) -> Result<usize, &'static str> {
+        self.access(true, |guard| {
+            let mut n = 0;
+            for session in guard.values_mut() {
+                if session.bearer == bearer && !session.revoked {
+                    session.revoked = true;
+                    n += 1;
+                }
+            }
+            Ok(n)
+        })
+    }
+
+    pub(super) fn connections(
+        &self,
+        allows: impl Fn(&str) -> bool,
+    ) -> Result<Vec<Value>, &'static str> {
+        self.access(false, |sessions| {
+            let now = now_ms();
+            Ok(sessions.values().filter(|s| s.expires_at_ms > now && allows(&s.bearer))
+                .map(|s| json!({"connection_id":s.connection_id,"kind":"browser","created_at_ms":s.created_at_ms,
+                    "expires_at_ms":s.expires_at_ms,"last_seen_ms":s.last_seen_ms,"state":if s.revoked {"revoked"} else {"active"},
+                    "revocation_scope":"connection"})).collect())
+        })
+    }
+
+    pub(super) fn revoke_connection(
+        &self,
+        connection: &str,
+        allows: impl Fn(&str) -> bool,
+    ) -> Result<bool, &'static str> {
+        self.access(true, |sessions| {
+            let now = now_ms();
+            let session = sessions.values_mut().find(|s| {
+                s.connection_id == connection && s.expires_at_ms > now && allows(&s.bearer)
+            });
+            match session {
+                Some(session) => {
+                    session.revoked = true;
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        })
     }
 }
 
@@ -129,9 +182,34 @@ pub fn router(state: Arc<StateData>) -> Router {
         .route("/v1/web/logout", post(logout))
         .route("/v1/web/session", get(session_inspect))
         .route("/v1/web/session/revoke", post(session_revoke))
+        .route(
+            "/v1/web/projects/{project}/connections/list",
+            post(connections_list),
+        )
+        .route(
+            "/v1/web/projects/{project}/connections/revoke",
+            post(connections_revoke),
+        )
+        .route("/v1/web/portfolio/overview", post(portfolio_overview))
         .route("/v1/web/projects", get(list_projects))
+        .route(
+            "/v1/web/projects/{project}/directory/read",
+            post(directory_read),
+        )
         .route("/v1/web/projects/{project}/query", post(web_query))
         .route("/v1/web/projects/{project}/command", post(web_command))
+        .route(
+            "/v1/web/projects/{project}/updates/record",
+            post(web_update_record),
+        )
+        .route(
+            "/v1/web/projects/{project}/planning/approve",
+            post(web_planning_approve),
+        )
+        .route(
+            "/v1/web/projects/{project}/planning/reject",
+            post(web_planning_reject),
+        )
         .route(
             "/v1/web/projects/{project}/access/inspect",
             post(web_access_inspect),
@@ -274,14 +352,6 @@ fn secure_cookie(state: &StateData) -> bool {
         .all(|h| h.starts_with("127.0.0.1") || h.starts_with("localhost") || h.starts_with("[::1]"))
 }
 
-fn capabilities_query() -> WorkstreamQuery {
-    serde_json::from_value(json!({
-        "protocol_version": 1,
-        "op": "capabilities"
-    }))
-    .expect("capabilities query shape")
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LoginBody {
@@ -330,6 +400,15 @@ async fn login(State(state): State<Arc<StateData>>, headers: HeaderMap, body: By
         Err(PgError::Forbidden) => return with_cors(denied(), &origin),
         Err(error) => return with_cors(error_response(error), &origin),
     };
+    let tenant_id = authorized[0].tenant_id.clone();
+    if authorized
+        .iter()
+        .any(|project| project.tenant_id != tenant_id)
+    {
+        // A member credential is tenant-scoped. Refuse an ambiguous synthetic
+        // credential rather than choosing which tenant a cookie represents.
+        return with_cors(denied(), &origin);
+    }
     let project_keys: Vec<String> = authorized.iter().map(|p| p.key.clone()).collect();
     let session_id = match new_session_id() {
         Ok(id) => id,
@@ -337,8 +416,10 @@ async fn login(State(state): State<Arc<StateData>>, headers: HeaderMap, body: By
     };
     let now = now_ms();
     let session = WebSession {
+        connection_id: WebSession::reference(&session_id),
         id: session_id.clone(),
         bearer: parsed.bearer,
+        tenant_id,
         created_at_ms: now,
         expires_at_ms: now + SESSION_TTL_SECS * 1000,
         last_seen_ms: now,
@@ -389,7 +470,9 @@ async fn logout(State(state): State<Arc<StateData>>, headers: HeaderMap) -> Resp
         return with_cors(r, &origin);
     }
     if let Some(id) = cookie_session_id(&headers) {
-        state.web_sessions.revoke(&id);
+        if state.web_sessions.revoke(&id).is_err() {
+            return with_cors(super::unavailable(), &origin);
+        }
     }
     let mut res = response(StatusCode::OK, json!({"ok": true, "logged_out": true}));
     clear_session_cookie(&mut res, secure_cookie(&state));
@@ -437,7 +520,10 @@ async fn session_revoke(
     };
     let mut revoked = Vec::new();
     if parsed.all_mine {
-        let n = state.web_sessions.revoke_bearer_sessions(&current.bearer);
+        let n = match state.web_sessions.revoke_bearer_sessions(&current.bearer) {
+            Ok(n) => n,
+            Err(_) => return with_cors(super::unavailable(), &origin),
+        };
         revoked.push(json!({"scope":"all_mine","count": n}));
     } else {
         let target = parsed
@@ -450,7 +536,11 @@ async fn session_revoke(
                 return with_cors(denied(), &origin);
             }
         }
-        if state.web_sessions.revoke(&target) {
+        let ended = match state.web_sessions.revoke(&target) {
+            Ok(ended) => ended,
+            Err(_) => return with_cors(super::unavailable(), &origin),
+        };
+        if ended {
             revoked.push(json!({"session_id": target}));
         }
     }
@@ -588,12 +678,7 @@ async fn authorized_project_bindings(
     for project in candidates {
         match state
             .store
-            .query(
-                &project.tenant_id,
-                &project.project_id,
-                bearer,
-                capabilities_query(),
-            )
+            .authorize_project_entry(&project.tenant_id, &project.project_id, bearer)
             .await
         {
             Ok(_) => out.push(project.clone()),
@@ -639,6 +724,49 @@ async fn require_session(
     Ok((origin, session))
 }
 
+async fn portfolio_overview(
+    State(state): State<Arc<StateData>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    if session.tenant_id.is_empty() {
+        return with_cors(denied(), &origin);
+    }
+    let request: Value = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return with_cors(
+                response(StatusCode::BAD_REQUEST, json!({"code":"InvalidInput"})),
+                &origin,
+            );
+        }
+    };
+    if super::reject_forged_authority_fields(&request).is_err() {
+        return with_cors(denied(), &origin);
+    }
+    let Ok(_permit) = state.permits.try_acquire() else {
+        return with_cors(
+            response(StatusCode::SERVICE_UNAVAILABLE, json!({"code":"Busy"})),
+            &origin,
+        );
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        super::portfolio::overview(&state, &session.tenant_id, &session.bearer, request),
+    )
+    .await;
+    let response = match result {
+        Ok(Ok(data)) => response(StatusCode::OK, data),
+        Ok(Err(error)) => error_response(error),
+        Err(_) => super::unavailable(),
+    };
+    with_cors(response, &origin)
+}
+
 async fn web_query(
     State(state): State<Arc<StateData>>,
     Path(key): Path<String>,
@@ -653,6 +781,140 @@ async fn web_query(
     with_cors(result, &origin)
 }
 
+async fn connections_list(
+    State(state): State<Arc<StateData>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    connections_dispatch(state, key, headers, body, false).await
+}
+
+async fn connections_revoke(
+    State(state): State<Arc<StateData>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    connections_dispatch(state, key, headers, body, true).await
+}
+
+async fn connections_dispatch(
+    state: Arc<StateData>,
+    key: String,
+    headers: HeaderMap,
+    body: Bytes,
+    revoke: bool,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let Some(project) = state.projects.get(&key) else {
+        return with_cors(denied(), &origin);
+    };
+    let request = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return with_cors(
+                response(StatusCode::BAD_REQUEST, json!({"code":"InvalidInput"})),
+                &origin,
+            );
+        }
+    };
+    let action = if revoke {
+        "connections.revoke"
+    } else {
+        "connections.list"
+    };
+    let Ok(_permit) = state.permits.try_acquire() else {
+        return with_cors(super::unavailable(), &origin);
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        super::audited(
+            &state,
+            project,
+            &session.bearer,
+            action,
+            None,
+            super::connections::operate(
+                &state,
+                project,
+                &session.bearer,
+                request,
+                revoke,
+                Some(&session.connection_id),
+            ),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(PgError::Unsupported(
+            "connection result is unconfirmed".into(),
+        ))
+    });
+    let res = match result {
+        Ok(data) => response(StatusCode::OK, json!({"ok":true,"data":data})),
+        Err(error) => error_response(error),
+    };
+    with_cors(res, &origin)
+}
+
+async fn directory_read(
+    State(state): State<Arc<StateData>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let Some(project) = state.projects.get(&key) else {
+        return with_cors(denied(), &origin);
+    };
+    let request: Value = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return with_cors(
+                response(StatusCode::BAD_REQUEST, json!({"code":"InvalidInput"})),
+                &origin,
+            );
+        }
+    };
+    if super::reject_forged_authority_fields(&request).is_err() {
+        return with_cors(denied(), &origin);
+    }
+    let Ok(_permit) = state.permits.try_acquire() else {
+        return with_cors(super::unavailable(), &origin);
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        super::audited(
+            &state,
+            project,
+            &session.bearer,
+            "directory.read",
+            None,
+            super::directory::operate(
+                &state,
+                project,
+                &session.bearer,
+                request,
+                super::directory::Operation::Read,
+            ),
+        ),
+    )
+    .await;
+    let response = match result {
+        Ok(Ok(data)) => response(StatusCode::OK, json!({"ok":true,"data":data})),
+        Ok(Err(error)) => error_response(error),
+        Err(_) => super::unavailable(),
+    };
+    with_cors(response, &origin)
+}
+
 async fn web_command(
     State(state): State<Arc<StateData>>,
     Path(key): Path<String>,
@@ -664,6 +926,104 @@ async fn web_command(
         Err(r) => return r,
     };
     let result = dispatch_authorized(state, key, &session.bearer, body, true).await;
+    with_cors(result, &origin)
+}
+
+async fn web_update_record(
+    State(state): State<Arc<StateData>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(project) = state.projects.get(&key) else {
+        return with_cors(denied(), &origin);
+    };
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+        }
+    };
+    if super::reject_forged_authority_fields(&raw).is_err() {
+        return with_cors(denied(), &origin);
+    }
+    let req: awr_team_pg::UpdateRecordRequest = match serde_json::from_value(raw) {
+        Ok(v) => v,
+        Err(_) => {
+            return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+        }
+    };
+    let Ok(_permit) = state.permits.try_acquire() else {
+        return with_cors(super::unavailable(), &origin);
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        super::audited(
+            &state,
+            project,
+            &session.bearer,
+            "update.record",
+            Some(&req.request_id),
+            state.commands.record_update(
+                &project.tenant_id,
+                &project.project_id,
+                &session.bearer,
+                &req,
+            ),
+        ),
+    )
+    .await;
+    let out = match result {
+        Ok(Ok(value)) => response(StatusCode::OK, value),
+        Ok(Err(error)) => error_response(error),
+        Err(_) => super::unavailable(),
+    };
+    with_cors(out, &origin)
+}
+
+async fn web_planning_approve(
+    State(state): State<Arc<StateData>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let result = super::planning_dispatch_authorized(
+        state,
+        key,
+        &session.bearer,
+        body,
+        super::PlanningOp::Approve,
+    )
+    .await;
+    with_cors(result, &origin)
+}
+
+async fn web_planning_reject(
+    State(state): State<Arc<StateData>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let result = super::planning_dispatch_authorized(
+        state,
+        key,
+        &session.bearer,
+        body,
+        super::PlanningOp::Reject,
+    )
+    .await;
     with_cors(result, &origin)
 }
 
@@ -725,8 +1085,10 @@ mod tests {
         let now = now_ms();
         store
             .insert(WebSession {
+                connection_id: WebSession::reference("ws_a"),
                 id: "ws_a".into(),
                 bearer: "tok".into(),
+                tenant_id: "reader-tenant".into(),
                 created_at_ms: now,
                 expires_at_ms: now + 60_000,
                 last_seen_ms: now,
@@ -734,7 +1096,7 @@ mod tests {
             })
             .unwrap();
         assert!(store.get_live("ws_a").is_some());
-        assert!(store.revoke("ws_a"));
+        assert!(store.revoke("ws_a").unwrap());
         assert!(store.get_live("ws_a").is_none());
     }
 
@@ -756,5 +1118,82 @@ mod tests {
             HeaderValue::from_static("awr_web_session=bad value"),
         );
         assert!(cookie_session_id(&headers).is_none());
+    }
+
+    // A state that never reaches Postgres: the store points at a closed port, so a request that
+    // is refused (or rejected as malformed) before the read never needs it.
+    fn portfolio_state(session_tenant: &str) -> Arc<StateData> {
+        let store = awr_team_pg::WorkstreamReadStore::new("host=127.0.0.1 port=1 dbname=unused");
+        let web_sessions = Arc::new(WebSessionStore::default());
+        let now = now_ms();
+        web_sessions
+            .insert(WebSession {
+                connection_id: WebSession::reference("ws_portfolio"),
+                id: "ws_portfolio".into(),
+                bearer: "synthetic-test-bearer".into(),
+                tenant_id: session_tenant.into(),
+                created_at_ms: now,
+                expires_at_ms: now + 60_000,
+                last_seen_ms: now,
+                revoked: false,
+            })
+            .unwrap();
+        Arc::new(StateData {
+            commands: store.commands(),
+            store,
+            projects: BTreeMap::new(),
+            hosts: vec!["awr.test".into()],
+            web_origins: vec!["https://observer.test".into()],
+            web_sessions,
+            oauth: None,
+            event_outbox: crate::service::event_outbox::EventOutbox::disabled(),
+            permits: Arc::new(tokio::sync::Semaphore::new(1)),
+        })
+    }
+
+    async fn portfolio_call(state: Arc<StateData>, body: &'static [u8]) -> (StatusCode, Value) {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("awr.test"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://observer.test"),
+        );
+        headers.insert(WEB_GUARD_HEADER, HeaderValue::from_static("1"));
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("awr_web_session=ws_portfolio"),
+        );
+        let response = portfolio_overview(State(state), headers, Bytes::from_static(body)).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_bound_tenant_is_refused_before_the_request_is_read() {
+        // Encrypted sessions written before the tenant was stored decode with an empty tenant
+        // (`#[serde(default)]`). They must not read a portfolio, and the refusal must not
+        // depend on what the request body says.
+        let refused = (
+            StatusCode::FORBIDDEN,
+            json!({"code":"Forbidden","message":"access denied"}),
+        );
+        assert_eq!(
+            portfolio_call(portfolio_state(""), b"{}").await,
+            refused,
+            "a legacy session with a valid request"
+        );
+        assert_eq!(
+            portfolio_call(portfolio_state(""), b"not json").await,
+            refused,
+            "the refusal comes before the body is parsed"
+        );
+        // Control: the same session carrying a tenant passes the origin, guard, cookie and tenant
+        // checks and only then fails on the malformed body, so the refusal above is the tenant's.
+        let (status, body) = portfolio_call(portfolio_state("reader-tenant"), b"not json").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "InvalidInput");
     }
 }

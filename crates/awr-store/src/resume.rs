@@ -74,6 +74,47 @@ fn recovery_revision(conn: &Connection, project: Id, session: &Session) -> Resul
     }
 }
 
+fn session_interruption_at(
+    conn: &Connection,
+    project: Id,
+    session_id: Id,
+) -> Result<SessionInterruption> {
+    let ended: Option<(Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT json_extract(payload_json,'$.interrupt_reason'), json_extract(payload_json,'$.resume_after') \
+             FROM events WHERE project_id=?1 AND session_id=?2 AND event_type='session.ended' \
+             ORDER BY project_revision DESC, created_at DESC, id DESC LIMIT 1",
+            params![project.to_string(), session_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let checkpoint: Option<(Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT json_extract(payload_json,'$.interrupt_reason'), json_extract(payload_json,'$.resume_after') \
+             FROM events WHERE project_id=?1 AND session_id=?2 AND event_type='checkpoint.created' \
+             AND (json_extract(payload_json,'$.interrupt_reason') IS NOT NULL OR json_extract(payload_json,'$.resume_after') IS NOT NULL) \
+             ORDER BY project_revision DESC, created_at DESC, id DESC LIMIT 1",
+            params![project.to_string(), session_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let (end_reason, end_after) = ended.unwrap_or((None, None));
+    let (cp_reason, cp_after) = checkpoint.unwrap_or((None, None));
+    Ok(SessionInterruption {
+        interrupt_reason: end_reason.or(cp_reason),
+        resume_after: end_after.or(cp_after),
+    })
+}
+
+fn priority_sort_key(priority: Option<&str>) -> (u8, String) {
+    match priority {
+        Some(value) if !value.trim().is_empty() => (0, value.trim().to_ascii_uppercase()),
+        _ => (1, String::new()),
+    }
+}
+
 impl Store {
     /// The two newest eligible sessions suffice to detect competing active candidates.
     /// Ended sessions are eligible only when a work key is explicitly selected.
@@ -127,6 +168,128 @@ impl Store {
             .map(|id| self.session(project, id))
             .transpose()
     }
+
+    /// Reads interruption metadata recorded on `session.ended` or the latest checkpoint for `session`.
+    pub fn session_interruption(&self, project: Id, session: Id) -> Result<SessionInterruption> {
+        self.session(project, session)?;
+        session_interruption_at(&self.conn, project, session)
+    }
+
+    /// Lists unresumed interrupted sessions on `branch` whose work is still active and non-terminal,
+    /// grouped into `resumable_now` and `resumable_later`.
+    pub fn interrupted_sessions(
+        &self,
+        project: Id,
+        branch: Option<Id>,
+        now: i64,
+    ) -> Result<InterruptedSessionsReport> {
+        self.project(project)?;
+        let columns = SESSION_COLUMNS
+            .split(',')
+            .map(|c| format!("s.{c}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sessions = self
+            .conn
+            .prepare(&format!(
+                "SELECT {columns} FROM sessions s \
+                 JOIN work_items w ON s.work_item_id=w.id AND s.project_id=w.project_id \
+                 JOIN session_workstreams b ON b.project_id=s.project_id AND b.session_id=s.id \
+                 JOIN workstream_ownership o ON o.project_id=b.project_id AND o.work_item_id=b.work_item_id \
+                   AND o.workstream_id=b.workstream_id AND o.revision=b.ownership_revision \
+                 JOIN sources src ON w.source_id=src.id AND w.project_id=src.project_id \
+                 WHERE s.project_id=?1 AND s.branch_id IS ?2 AND s.status='interrupted' \
+                   AND w.active=1 AND src.active=1 \
+                   AND w.status NOT IN ('completed','cancelled','unknown') \
+                   AND NOT EXISTS(SELECT 1 FROM events e WHERE e.project_id=s.project_id \
+                     AND e.event_type='session.resumed' \
+                     AND json_extract(e.payload_json,'$.from_session_id')=s.id) \
+                 ORDER BY coalesce(s.ended_at,s.started_at) ASC, s.id ASC"
+            ))
+            .map_err(db_error)?
+            .query_map(
+                params![project.to_string(), branch.map(|id| id.to_string())],
+                session_row,
+            )
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)?;
+        let mut resumable_now = Vec::new();
+        let mut resumable_later = Vec::new();
+        for session in sessions {
+            let work = session
+                .work_item_id
+                .map(|id| self.work_item_by_id(project, id))
+                .transpose()?;
+            if work.as_ref().is_some_and(|w| w.item.archived) {
+                continue;
+            }
+            let interruption = session_interruption_at(&self.conn, project, session.id)?;
+            let checkpoint = recovery_checkpoint(&self.conn, project, &session)?;
+            let is_ready = interruption.resume_after.is_none_or(|ts| ts <= now);
+            let summary = InterruptedSessionSummary {
+                session_id: session.id,
+                work_item_id: session.work_item_id,
+                work_key: work.as_ref().map(|w| w.item.meta.external_key.clone()),
+                work_title: work.as_ref().map(|w| w.item.title.clone()),
+                work_priority: work.as_ref().and_then(|w| w.item.priority.clone()),
+                work_status: work.as_ref().map(|w| w.item.status),
+                branch_id: session.branch_id,
+                agent_id: session.agent_id,
+                provider: session.provider,
+                model: session.model,
+                ended_at: session.ended_at,
+                end_project_revision: session.end_project_revision,
+                interrupt_reason: interruption.interrupt_reason,
+                resume_after: interruption.resume_after,
+                resume_after_utc: interruption.resume_after.map(format_rfc3339_utc),
+                resumable_now: is_ready,
+                checkpoint_id: checkpoint.as_ref().map(|c| c.id),
+                next_action: checkpoint
+                    .as_ref()
+                    .map(|c| c.next_action.clone())
+                    .or_else(|| work.as_ref().map(|w| w.item.next_action.clone())),
+                open_loops: checkpoint.map(|c| c.open_loops).unwrap_or_default(),
+            };
+            if is_ready {
+                resumable_now.push(summary);
+            } else {
+                resumable_later.push(summary);
+            }
+        }
+        resumable_now.sort_by(|a, b| {
+            priority_sort_key(a.work_priority.as_deref())
+                .cmp(&priority_sort_key(b.work_priority.as_deref()))
+                .then_with(|| {
+                    a.ended_at
+                        .unwrap_or(i64::MAX)
+                        .cmp(&b.ended_at.unwrap_or(i64::MAX))
+                })
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        resumable_later.sort_by(|a, b| {
+            a.resume_after
+                .unwrap_or(i64::MAX)
+                .cmp(&b.resume_after.unwrap_or(i64::MAX))
+                .then_with(|| {
+                    priority_sort_key(a.work_priority.as_deref())
+                        .cmp(&priority_sort_key(b.work_priority.as_deref()))
+                })
+                .then_with(|| {
+                    a.ended_at
+                        .unwrap_or(i64::MAX)
+                        .cmp(&b.ended_at.unwrap_or(i64::MAX))
+                })
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        let total = resumable_now.len() + resumable_later.len();
+        Ok(InterruptedSessionsReport {
+            observed_at: now,
+            resumable_now,
+            resumable_later,
+            total,
+        })
+    }
     /// After source/context preflight, atomically create a successor, inherit recovery references,
     /// close an active predecessor and transfer/reacquire its requested claim.
     pub fn resume_session(
@@ -135,7 +298,16 @@ impl Store {
         expected: Revision,
         draft: SessionResumeDraft,
     ) -> Result<(SessionResumed, Event)> {
-        self.resume_session_inner(project, expected, draft, None)
+        self.resume_session_inner(project, expected, draft, None, None)
+    }
+    pub fn resume_session_with_limit(
+        &mut self,
+        project: Id,
+        expected: Revision,
+        draft: SessionResumeDraft,
+        max_active_claims: Option<usize>,
+    ) -> Result<(SessionResumed, Event)> {
+        self.resume_session_inner(project, expected, draft, None, max_active_claims)
     }
     pub fn resume_bound_session(
         &mut self,
@@ -144,8 +316,18 @@ impl Store {
         draft: SessionResumeDraft,
         binding: McpSessionBinding,
     ) -> Result<(SessionResumed, Event)> {
+        self.resume_bound_session_with_limit(project, expected, draft, binding, None)
+    }
+    pub fn resume_bound_session_with_limit(
+        &mut self,
+        project: Id,
+        expected: Revision,
+        draft: SessionResumeDraft,
+        binding: McpSessionBinding,
+        max_active_claims: Option<usize>,
+    ) -> Result<(SessionResumed, Event)> {
         binding.validate()?;
-        self.resume_session_inner(project, expected, draft, Some(binding))
+        self.resume_session_inner(project, expected, draft, Some(binding), max_active_claims)
     }
     fn resume_session_inner(
         &mut self,
@@ -153,6 +335,7 @@ impl Store {
         expected: Revision,
         draft: SessionResumeDraft,
         binding: Option<McpSessionBinding>,
+        max_active_claims: Option<usize>,
     ) -> Result<(SessionResumed, Event)> {
         if [&draft.agent_id, &draft.provider, &draft.model]
             .iter()
@@ -213,7 +396,7 @@ impl Store {
                     tx.execute("INSERT INTO claims(id,project_id,work_item_id,session_id,agent_id,branch_id,status,acquired_at,expires_at,revision) VALUES(?1,?2,?3,?4,?5,?6,'active',?7,?8,1)",params![claim.id.to_string(),project.to_string(),work_id.to_string(),session.id.to_string(),session.agent_id,branch.map(|id|id.to_string()),at,expiration]).map_err(db_error)?;
                     Some(claim)
                 },
-                (ResumeClaim::Acquire,_)=>Some(acquire(tx,&session,draft.claim_ttl_ms,expected,event)?),
+                (ResumeClaim::Acquire,_)=>Some(acquire(tx,&session,draft.claim_ttl_ms,max_active_claims,expected,event)?),
                 _=>None,
             };
             event.session_id=Some(session.id);event.work_item_id=Some(work_id);event.branch_id=branch;event.importance="high".into();

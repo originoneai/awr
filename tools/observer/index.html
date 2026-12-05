@@ -3,10 +3,23 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/awr-favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="256x256" href="/awr-favicon-256.png" />
+    <link rel="apple-touch-icon" href="/awr-apple-touch-180.png" />
     <title>AWR 观测台</title>
     <!-- server.js replaces the two CSP nonce tokens with a per-response nonce. -->
     <script nonce="__CSP_NONCE_ATTR__">
       window.__CSP_NONCE__ = "__CSP_NONCE_VALUE__";
+    </script>
+    <script nonce="__CSP_NONCE_ATTR__">
+      (() => {
+        let saved = null;
+        try { saved = localStorage.getItem("awr-observer-theme"); } catch { /* Storage can be blocked. */ }
+        const theme = saved === "light" || saved === "dark" ? saved
+          : typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        document.documentElement.dataset.theme = theme;
+        document.documentElement.style.colorScheme = theme;
+      })();
     </script>
   </head>
   <body>

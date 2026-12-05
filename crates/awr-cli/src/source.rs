@@ -84,6 +84,17 @@ pub(crate) fn runtime_dir(root: &Path, create: bool) -> Result<PathBuf> {
     Ok(actual)
 }
 
+/// Read and parse an explicit source manifest; a relative path is taken from the project root.
+pub fn read_manifest(root: &Path, path: &Path) -> Result<Manifest> {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let bytes = awr_source::read_capped(&path, 64 * 1024)?;
+    Manifest::parse(std::str::from_utf8(&bytes).map_err(|e| Error::InvalidInput(e.to_string()))?)
+}
+
 pub fn initialize(
     root: &Path,
     manifest_path: Option<&Path>,
@@ -104,16 +115,7 @@ pub fn initialize(
         None
     };
     let (candidate, candidates, ambiguous) = if let Some(path) = manifest_path {
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            root.join(path)
-        };
-        let bytes = awr_source::read_capped(&path, 64 * 1024)?;
-        let candidate = Manifest::parse(
-            std::str::from_utf8(&bytes).map_err(|e| Error::InvalidInput(e.to_string()))?,
-        )?;
-        (Some(candidate), vec![], vec![])
+        (Some(read_manifest(&root, path)?), vec![], vec![])
     } else if let Some(existing) = &existing {
         (Some(existing.clone()), vec![], vec![])
     } else {
@@ -149,6 +151,81 @@ pub fn initialize(
         }
         return Ok(());
     }
+    let (manifest, report, organization, payload) =
+        apply_initialize(&root, existing, candidate, ambiguous, expected_preview)?;
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "Initialized {} using {}",
+            manifest.project.name,
+            root.join(".awr/project.toml").display()
+        );
+        print_report(&report);
+        println!("{}", organization.rendered());
+    }
+    if !report.ok {
+        return Err(Error::SourceStale(
+            "project initialized with source issues; resolve them and run source reindex".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn initialize_accept_value(
+    root: &Path,
+    manifest_path: Option<&Path>,
+    expected_preview: Option<&str>,
+) -> Result<Value> {
+    let root = root.canonicalize()?;
+    if !root.is_dir() {
+        return Err(Error::InvalidInput(
+            "project root must be a directory".into(),
+        ));
+    }
+    let existing_path = root.join(".awr/project.toml");
+    let existing = if existing_path.exists() {
+        Some(Manifest::load(&root)?)
+    } else {
+        None
+    };
+    let (candidate, _candidates, ambiguous) = if let Some(path) = manifest_path {
+        (Some(read_manifest(&root, path)?), vec![], vec![])
+    } else if let Some(existing) = &existing {
+        (Some(existing.clone()), vec![], vec![])
+    } else {
+        discover(&root)?
+    };
+    if let (Some(existing), Some(candidate)) = (&existing, &candidate)
+        && serde_json::to_value(existing)? != serde_json::to_value(candidate)?
+    {
+        return Err(Error::SourceConflict(
+            "project.toml already exists with another mapping; initialization never overwrites it"
+                .into(),
+        ));
+    }
+    let (_manifest, report, _organization, payload) =
+        apply_initialize(&root, existing, candidate, ambiguous, expected_preview)?;
+    if !report.ok {
+        return Err(Error::SourceStale(
+            "project initialized with source issues; resolve them and run source reindex".into(),
+        ));
+    }
+    Ok(payload)
+}
+
+fn apply_initialize(
+    root: &Path,
+    existing: Option<Manifest>,
+    candidate: Option<Manifest>,
+    ambiguous: Vec<String>,
+    expected_preview: Option<&str>,
+) -> Result<(
+    Manifest,
+    IndexReport,
+    awr_runtime::OrganizationReport,
+    Value,
+)> {
     let manifest = candidate.ok_or_else(|| {
         Error::InvalidInput(if ambiguous.is_empty() {
             "no source candidates; supply an explicit --manifest".into()
@@ -160,7 +237,7 @@ pub fn initialize(
         })
     })?;
     manifest.validate()?;
-    let plan = crate::intake_plan::preview(&root, &manifest, &BTreeMap::new(), false)?;
+    let plan = crate::intake_plan::preview(root, &manifest, &BTreeMap::new(), false)?;
     crate::intake_plan::check_expected(&plan, expected_preview)?;
     crate::intake_plan::require_applicable(&plan)?;
     if existing.is_none() && root.join(".awr/state.db").exists() {
@@ -183,7 +260,7 @@ pub fn initialize(
         .iter()
         .filter(|entry| !previous_ignore.lines().any(|line| line.trim() == **entry))
         .collect();
-    let runtime = runtime_dir(&root, true)?;
+    let runtime = runtime_dir(root, true)?;
     if existing.is_none() {
         let mut file = OpenOptions::new()
             .write(true)
@@ -208,7 +285,7 @@ pub fn initialize(
         file.sync_all()?;
     }
     let mut store = Store::open(&runtime.join("state.db"))?;
-    let report = index_project(&mut store, &root, &manifest, false)?;
+    let report = index_project(&mut store, root, &manifest, false)?;
     let project = store.project(report.project_id)?;
     let works = store.work_items(project.id)?;
     let ready = store.ready_work(
@@ -225,29 +302,16 @@ pub fn initialize(
         &works,
         &ready,
     )?;
-    if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &json!({"initialized":true,"configuration_created":existing.is_none(),
-        "manifest":runtime.join("project.toml"),"authority_mapping":manifest.sources,"index":report,"organization":organization,"next_action":organization.next_action})
-            )?
-        );
-    } else {
-        println!(
-            "Initialized {} using {}",
-            manifest.project.name,
-            runtime.join("project.toml").display()
-        );
-        print_report(&report);
-        println!("{}", organization.rendered());
-    }
-    if !report.ok {
-        return Err(Error::SourceStale(
-            "project initialized with source issues; resolve them and run source reindex".into(),
-        ));
-    }
-    Ok(())
+    let payload = json!({
+        "initialized": true,
+        "configuration_created": existing.is_none(),
+        "manifest": runtime.join("project.toml"),
+        "authority_mapping": manifest.sources,
+        "index": report,
+        "organization": organization,
+        "next_action": organization.next_action,
+    });
+    Ok((manifest, report, organization, payload))
 }
 
 fn configure(
@@ -481,7 +545,56 @@ fn configure_status(root: &Path, fingerprint: &str) -> Result<()> {
     Ok(())
 }
 
+fn dir_has_yaml_files(dir: &Path, max_depth: usize) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_file() {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"))
+            {
+                return true;
+            }
+        } else if ft.is_dir() && max_depth > 0 && dir_has_yaml_files(&path, max_depth - 1) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn discover(root: &Path) -> Result<(Option<Manifest>, Vec<Value>, Vec<String>)> {
+    discover_excluding(root, &[])
+}
+
+pub(crate) fn discover_excluding(
+    root: &Path,
+    excluded: &[String],
+) -> Result<(Option<Manifest>, Vec<Value>, Vec<String>)> {
+    let is_excluded = |candidate: &str| {
+        excluded.iter().any(|path| {
+            candidate == path
+                || candidate
+                    .strip_prefix(path.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
     let locations: &[(&str, &str, &[&str])] = &[
         (
             "goal",
@@ -514,11 +627,12 @@ pub(crate) fn discover(root: &Path) -> Result<(Option<Manifest>, Vec<Value>, Vec
         let found: Vec<_> = paths
             .iter()
             .filter(|path| {
-                if *domain == "decisions" {
-                    root.join(path).is_dir()
-                } else {
-                    root.join(path).is_file()
-                }
+                !is_excluded(path)
+                    && if *domain == "decisions" {
+                        root.join(path).is_dir()
+                    } else {
+                        root.join(path).is_file()
+                    }
             })
             .collect();
         if found.len() > 1 && *domain != "decisions" {
@@ -537,6 +651,33 @@ pub(crate) fn discover(root: &Path) -> Result<(Option<Manifest>, Vec<Value>, Vec
                 path: Some(PathBuf::from(path)),
                 locator: None,
                 adapter: (*adapter).into(),
+                options: Default::default(),
+            });
+        }
+    }
+    // When no single-file YAML ledger exists, auto-discover conventional sharded
+    // `yaml-directory-v1` directories that contain `.yaml`/`.yml` shard files.
+    if !sources.iter().any(|s| s.domain == "ledger") {
+        let mut found_dirs: Vec<&str> = Vec::new();
+        for rel in ["ledger/shards", "work-ledger", "ledger"] {
+            if is_excluded(rel) || found_dirs.iter().any(|p| p.starts_with(&format!("{rel}/"))) {
+                continue;
+            }
+            if dir_has_yaml_files(&root.join(rel), 4) {
+                found_dirs.push(rel);
+            }
+        }
+        if found_dirs.len() > 1 {
+            ambiguous.push("ledger".to_owned());
+        }
+        for path in found_dirs {
+            candidates.push(json!({"domain":"ledger","path":path,"adapter":"yaml-directory-v1"}));
+            sources.push(SourceSpec {
+                domain: "ledger".into(),
+                role: "primary".into(),
+                path: Some(PathBuf::from(path)),
+                locator: None,
+                adapter: "yaml-directory-v1".into(),
                 options: Default::default(),
             });
         }

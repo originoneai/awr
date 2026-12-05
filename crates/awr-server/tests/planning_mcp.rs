@@ -101,11 +101,132 @@ fn draft(id: &str) -> TaskDraft {
         hard_rules: None,
         verification_requirements: None,
         execution_settlement: None,
+        examples: None,
         definition_state: DraftDefinitionState::Draft,
         workstream: None,
         split_from: None,
         split_children: vec![],
     }
+}
+
+#[tokio::test]
+async fn planning_rejection_has_http_mcp_parity_and_retains_the_original_decision() {
+    let (_guard, admin, _db, store) = setup().await;
+    admin
+        .batch_execute(
+            "UPDATE awr_team.project_memberships SET role='maintainer',
+        membership_version=membership_version+1 WHERE actor_id='agent';
+        UPDATE awr_team.workstream_grants SET can_write=true,grant_version=grant_version+1
+        WHERE client_id='cli-a'",
+        )
+        .await
+        .unwrap();
+    let server = start(store).await;
+    let client = connect(&server, A).await;
+    let capabilities = call(
+        &client,
+        "awr_team_query",
+        json!({"protocol_version":1,"op":"capabilities"}),
+        false,
+    )
+    .await;
+    assert!(
+        capabilities["planning_mcp"]["tools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("awr_team_planning_reject"))
+    );
+    let mut task = draft("rejection-parity-work");
+    task.workstream = Some("00000000000000000000000001".into());
+    let created=call(&client,"awr_team_planning_draft",json!({
+        "protocol_version":1,"request_id":"rejection-parity-draft","mode":"create",
+        "changes":[{"op":"create_task","after":task}],"allowed_spec_roots":["specs"],
+        "project_goal_keys":["delivery"],"self_approve_policy":OrdinaryPlanningSelfApprovePolicy::ordinary_default()
+    }),false).await;
+    let input = json!({"protocol_version":1,"request_id":"rejection-parity-decision",
+        "candidate_id":created["result"]["candidate_id"],
+        "candidate_digest":created["result"]["candidate_digest"],
+        "reason":"Describe the user-visible outcome before proposing this work"});
+    let mut stale = input.clone();
+    stale["request_id"] = json!("rejection-parity-stale");
+    stale["candidate_digest"] = json!("0".repeat(64));
+    let response = http()
+        .post(format!("{}/one/planning/reject", server.url))
+        .bearer_auth(A)
+        .json(&stale)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let refused = response.json::<Value>().await.unwrap();
+    assert_eq!(refused["result"]["outcome"], "known_rejection");
+    assert_eq!(refused["result"]["code"], "PlanningCandidateChanged");
+    assert_eq!(refused["result"]["decision_written"], false);
+    let replay = call(&client, "awr_team_planning_reject", stale.clone(), false).await;
+    assert_eq!(replay["result"], refused["result"]);
+    let outcome = call(
+        &client,
+        "awr_team_planning_outcome",
+        json!({
+            "protocol_version":1,"request_id":stale["request_id"]
+        }),
+        false,
+    )
+    .await;
+    assert_eq!(outcome["already_recorded"], true);
+    assert_eq!(outcome["result"]["result"], refused["result"]);
+    let response = http()
+        .post(format!("{}/one/planning/reject", server.url))
+        .bearer_auth(A)
+        .json(&input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let first = response.json::<Value>().await.unwrap();
+    assert_eq!(first["result"]["state"], "rejected");
+    let second = call(&client, "awr_team_planning_reject", input.clone(), false).await;
+    assert_eq!(second["already_recorded"], true);
+    assert_eq!(second["result"], first["result"]);
+    let outcome = call(
+        &client,
+        "awr_team_planning_outcome",
+        json!({"protocol_version":1,
+        "request_id":"rejection-parity-decision"}),
+        false,
+    )
+    .await;
+    assert_eq!(outcome["result"]["result"], first["result"]);
+    let preview = call(
+        &client,
+        "awr_team_planning_preview",
+        json!({"protocol_version":1,
+        "candidate_id":input["candidate_id"]}),
+        false,
+    )
+    .await;
+    assert_eq!(preview["state"], "rejected");
+    let mut changed = input.clone();
+    changed["reason"] = json!("A changed decision");
+    let mcp = call(&client, "awr_team_planning_reject", changed.clone(), true).await;
+    let response = http()
+        .post(format!("{}/one/planning/reject", server.url))
+        .bearer_auth(A)
+        .json(&changed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.json::<Value>().await.unwrap(), mcp);
+    admin
+        .batch_execute(
+            "UPDATE awr_team.project_memberships SET role='developer',
+        membership_version=membership_version+1 WHERE actor_id='agent'",
+        )
+        .await
+        .unwrap();
+    let denied = call(&client, "awr_team_planning_reject", input.clone(), true).await;
+    assert_eq!(denied["code"], "Forbidden");
+    client.cancel().await.unwrap();
 }
 
 #[tokio::test]
@@ -248,6 +369,173 @@ async fn planning_scope_rejection_explains_bounds_and_allows_corrected_retry() {
 }
 
 #[tokio::test]
+async fn planning_draft_edit_without_a_candidate_explains_how_to_start_a_draft() {
+    let (_g, admin, _db, store) = setup().await;
+    admin.batch_execute(
+        "UPDATE awr_team.project_memberships SET role='maintainer', membership_version=membership_version+1 WHERE actor_id='agent';
+         UPDATE awr_team.workstream_grants SET can_write=true, grant_version=grant_version+1 WHERE client_id='cli-a';"
+    ).await.unwrap();
+    let server = start(store).await;
+    let client = connect(&server, A).await;
+    // A supervisor changing existing work picked mode edit; mode is the candidate mode, so the
+    // request has no candidate to edit. The refusal says what to do instead.
+    let input = json!({
+        "protocol_version":1,"request_id":"edit-without-candidate","mode":"edit",
+        "changes":[{"op":"edit_fields","before":draft("QUEUE-CHANGE"),"after":draft("QUEUE-CHANGE")}],
+        "allowed_spec_roots":["specs"],"project_goal_keys":["delivery"]
+    });
+    let denied = call(&client, "awr_team_planning_draft", input.clone(), true).await;
+    assert_eq!(denied["code"], "InvalidInput");
+    assert_eq!(denied["invalid_field"], "/candidate_id");
+    assert_eq!(denied["constraint"], "required_when_editing_a_draft");
+    assert_eq!(denied["request_reserved"], false);
+    let guidance = denied["next_step"].as_str().unwrap();
+    assert!(guidance.contains("mode create") && guidance.contains("before"));
+    assert!(guidance.contains("candidate_id"));
+    let response = http()
+        .post(format!("{}/one/planning/draft", server.url))
+        .bearer_auth(A)
+        .json(&input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.json::<Value>().await.unwrap(), denied);
+    let mut blank = input.clone();
+    blank["candidate_id"] = json!("   ");
+    let blank = call(&client, "awr_team_planning_draft", blank, true).await;
+    assert_eq!(blank["constraint"], "required_when_editing_a_draft");
+    let mut null = input.clone();
+    null["candidate_id"] = Value::Null;
+    let null = call(&client, "awr_team_planning_draft", null, true).await;
+    assert_eq!(null["constraint"], "required_when_editing_a_draft");
+    let mut wrong = input.clone();
+    wrong["mode"] = json!("update");
+    let wrong = call(&client, "awr_team_planning_draft", wrong, true).await;
+    assert_eq!(wrong["invalid_field"], "/mode");
+    assert_eq!(wrong["constraint"], "create_or_edit");
+    assert_eq!(wrong["request_reserved"], false);
+    assert!(
+        wrong["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("changes[].op")
+    );
+    assert!(
+        !wrong.to_string().contains("update"),
+        "the refused mode is not echoed"
+    );
+    let count: i64 = admin.query_one("SELECT count(*) FROM awr_team.planning_command_receipts WHERE request_id='edit-without-candidate'", &[]).await.unwrap().get(0);
+    assert_eq!(
+        count, 0,
+        "an edit without a candidate must not reserve a command"
+    );
+    let count: i64 = admin
+        .query_one("SELECT count(*) FROM awr_team.planning_candidates", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 0, "an edit without a candidate must not create one");
+
+    // The unused request id starts the draft with mode create.
+    let mut started = input;
+    started["mode"] = json!("create");
+    started["changes"] = json!([{"op":"create_task","after":draft("QUEUE-CHANGE")}]);
+    let created = call(&client, "awr_team_planning_draft", started, false).await;
+    assert!(created["result"]["candidate_id"].is_string());
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn planning_draft_create_reusing_a_candidate_id_refuses_a_different_request() {
+    let (_g, admin, _db, store) = setup().await;
+    admin.batch_execute(
+        "UPDATE awr_team.project_memberships SET role='maintainer', membership_version=membership_version+1 WHERE actor_id='agent';
+         UPDATE awr_team.workstream_grants SET can_write=true, grant_version=grant_version+1 WHERE client_id='cli-a';"
+    ).await.unwrap();
+    let server = start(store).await;
+    let client = connect(&server, A).await;
+    let create = |request_id: &str, work: &str| {
+        json!({
+            "protocol_version":1,"request_id":request_id,"mode":"create","candidate_id":"cand-mcp",
+            "changes":[{"op":"create_task","after":draft(work)}],
+            "allowed_spec_roots":["specs"],"project_goal_keys":["delivery"]
+        })
+    };
+    let created = call(
+        &client,
+        "awr_team_planning_draft",
+        create("reuse-1", "REUSE-A"),
+        false,
+    )
+    .await;
+    assert_eq!(created["result"]["candidate_id"], "cand-mcp");
+    let digest = created["result"]["candidate_digest"].clone();
+
+    // The same creation under a new request id is an idempotent retry.
+    let retried = call(
+        &client,
+        "awr_team_planning_draft",
+        create("reuse-2", "REUSE-A"),
+        false,
+    )
+    .await;
+    assert_eq!(
+        retried["result"],
+        json!({"candidate_id":"cand-mcp","draft_revision":1,"candidate_digest":digest,"state":"drafting","resumed":true})
+    );
+
+    // Different changes under the same candidate id are refused, not reported as applied.
+    let denied = call(
+        &client,
+        "awr_team_planning_draft",
+        create("reuse-3", "REUSE-B"),
+        true,
+    )
+    .await;
+    assert_eq!(denied["code"], "InvalidInput");
+    assert_eq!(denied["reason"], "candidate_exists_with_different_request");
+    assert_eq!(denied["invalid_field"], "/candidate_id");
+    assert_eq!(denied["differs_in"], json!(["changes"]));
+    assert_eq!(denied["candidate_id"], "cand-mcp");
+    assert_eq!(denied["draft_revision"], 1);
+    assert_eq!(denied["candidate_digest"], digest);
+    assert_eq!(denied["state"], "drafting");
+    assert_eq!(denied["candidate_changed"], false);
+    assert_eq!(denied["request_reserved"], false);
+    let next = denied["next_step"].as_str().unwrap();
+    assert!(
+        next.contains("mode edit with candidate_id cand-mcp"),
+        "{next}"
+    );
+    assert!(
+        next.contains("new candidate_id or leave candidate_id out"),
+        "{next}"
+    );
+    let response = http()
+        .post(format!("{}/one/planning/draft", server.url))
+        .bearer_auth(A)
+        .json(&create("reuse-4", "REUSE-B"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.json::<Value>().await.unwrap(), denied);
+    let count: i64 = admin.query_one("SELECT count(*) FROM awr_team.planning_command_receipts WHERE request_id IN ('reuse-3','reuse-4')", &[]).await.unwrap().get(0);
+    assert_eq!(count, 0, "a refused create must not reserve its request id");
+    let stored: Value = admin
+        .query_one(
+            "SELECT changes_json FROM awr_team.planning_candidates WHERE id='cand-mcp'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(stored[0]["after"]["work_id"], "REUSE-A");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn planning_input_correction_and_reserved_outcome_have_transport_parity() {
     let (_g, admin, _db, store) = setup().await;
     admin.batch_execute(
@@ -375,6 +663,7 @@ async fn planning_tools_catalog_and_suggest_idempotent_http_mcp_parity() {
         "awr_team_planning_preview",
         "awr_team_planning_approve",
         "awr_team_planning_publish",
+        "awr_team_planning_reject",
         "awr_team_planning_outcome",
     ] {
         assert!(names.iter().any(|n| n == expected), "{names:?}");
@@ -2082,6 +2371,192 @@ async fn storage_failure_http_mcp_and_original_request_recovery() {
         .get(0);
     assert_eq!(receipts, 1);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn grow_registered_ledger(root: &std::path::Path, total_tasks: usize, detail_bytes: usize) {
+    let path = root.join("ledger.yaml");
+    let mut ledger: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let works = ledger["work_items"].as_array_mut().unwrap();
+    for index in works.len()..total_tasks {
+        works.push(json!({
+            "id":format!("SYNTHETIC-{index:04}"),
+            "title":format!("Synthetic package limit task {index:04}"),
+            "status":"planned",
+            "workstream":"alpha",
+            "goals":["alpha"],
+            "acceptance":[format!("Synthetic acceptance {index:04}: {}", "x".repeat(detail_bytes))],
+            "paths":[format!("src/synthetic/{index:04}")],
+            "depends_on":[]
+        }));
+    }
+    let bytes = serde_json::to_vec(&ledger).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let location = awr_source::SoleSourceLocation::server_directory(root, "ledger.yaml").unwrap();
+    let package = awr_source::prepare_publish_from_ledger_bytes(
+        &location,
+        root,
+        &bytes,
+        PROJECT,
+        &awr_source::PublishPrepOptions::default(),
+    )
+    .unwrap();
+    let workstreams = package
+        .files
+        .iter()
+        .find(|file| file.path == "workstreams.json")
+        .unwrap();
+    eprintln!(
+        "synthetic activation package: tasks={total_tasks}, ledger={}, workstreams={}",
+        bytes.len(),
+        workstreams.bytes.len()
+    );
+    assert!(
+        workstreams.bytes.len() > awr_team_pg::MAX_FILE_BYTES,
+        "the reproduction must exceed the old upload-only per-file limit: actual={}",
+        workstreams.bytes.len()
+    );
+}
+
+// The registered server-directory fixture uses POSIX-only sole-source paths.
+#[cfg(unix)]
+#[tokio::test]
+async fn generated_package_above_upload_file_limit_activates_through_http_and_mcp() {
+    let (_g, admin, db, read) = setup().await;
+    enable_writes(&admin).await;
+    let source =
+        awr_team_pg::SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let bound = registered_planning_source(&source).await;
+    grow_registered_ledger(&bound.root, 605, 1_200);
+    let server = start(read).await;
+    let client = connect(&server, A).await;
+    let selection = reviewed_mcp_draft(&client, "SIZE-ACTIVATION").await;
+    let body = json!({"protocol_version":1,"request_id":"generated-package-size-activation",
+        "candidate_id":selection["candidate_id"],"candidate_digest":selection["candidate_digest"],
+        "activate":true,"impact_proven":true});
+    let mcp = client
+        .call_tool(
+            CallToolRequestParams::new("awr_team_planning_publish".to_owned())
+                .with_arguments(body.as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    let response = http()
+        .post(format!("{}/one/planning/publish", server.url))
+        .bearer_auth(A)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let http_status = response.status();
+    let http = response.json::<Value>().await.unwrap();
+    assert_eq!(
+        http_status,
+        reqwest::StatusCode::OK,
+        "mcp={mcp}, http={http}"
+    );
+    assert!(
+        mcp["result"]["activation"]["activated_snapshot_id"].is_string(),
+        "mcp={mcp}, http={http}"
+    );
+    assert_eq!(http["already_recorded"], true);
+    assert_eq!(http["result"], mcp["result"]);
+    let prepared = call(
+        &client,
+        "awr_team_query",
+        json!({"protocol_version":1,"op":"work.prepare","work_id":"SIZE-ACTIVATION"}),
+        false,
+    )
+    .await;
+    assert_eq!(prepared["data"]["work_id"], "SIZE-ACTIVATION");
+    client.cancel().await.unwrap();
+}
+
+// This measurement uses the same POSIX-only registered source fixture.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "expensive synthetic package capacity measurement; run explicitly"]
+async fn generated_package_activation_measurements() {
+    Box::pin(measure_generated_package_activations()).await;
+}
+
+async fn measure_generated_package_activations() {
+    for (label, target, tasks) in [
+        ("1 MiB", 1024 * 1024, 605),
+        ("4 MiB", 4 * 1024 * 1024, 2_400),
+        ("16 MiB", 16 * 1024 * 1024, 9_544),
+    ] {
+        let (_g, admin, db, read) = setup().await;
+        enable_writes(&admin).await;
+        let source = awr_team_pg::SourceStore::from_config(common::with_app_role(
+            &common::test_config(),
+            &db,
+        ));
+        let bound = registered_planning_source(&source).await;
+        grow_registered_ledger(&bound.root, tasks, 1_200);
+        let server = start(read).await;
+        let client = connect(&server, A).await;
+        let selection = reviewed_mcp_draft(&client, &format!("MEASURE-{tasks}")).await;
+        let request: awr_team_pg::PlanningPublishRequest = serde_json::from_value(json!({
+            "protocol_version":1,"request_id":format!("measure-generated-{tasks}"),
+            "candidate_id":selection["candidate_id"],"candidate_digest":selection["candidate_digest"],
+            "activate":true,"impact_proven":true
+        }))
+        .unwrap();
+        let started = std::time::Instant::now();
+        let result = source
+            .planning_publish(TENANT, PROJECT, A, &request)
+            .await
+            .unwrap();
+        let elapsed_ms = started.elapsed().as_millis();
+        let snapshot = result["result"]["activation"]["activated_snapshot_id"]
+            .as_str()
+            .unwrap();
+        let row = admin
+            .query_one(
+                "SELECT pg_column_size(s), octet_length(s.source_ref_json::text),
+                        pg_column_size(s.source_ref_json)
+                 FROM awr_team.source_snapshots s
+                 WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.id=$3",
+                &[&TENANT, &PROJECT, &snapshot],
+            )
+            .await
+            .unwrap();
+        let ledger = std::fs::read(bound.root.join("ledger.yaml")).unwrap();
+        let location =
+            awr_source::SoleSourceLocation::server_directory(&bound.root, "ledger.yaml").unwrap();
+        let package = awr_source::prepare_publish_from_ledger_bytes(
+            &location,
+            &bound.root,
+            &ledger,
+            PROJECT,
+            &awr_source::PublishPrepOptions::default(),
+        )
+        .unwrap();
+        let workstreams = package
+            .files
+            .iter()
+            .find(|file| file.path == "workstreams.json")
+            .unwrap()
+            .bytes
+            .len();
+        let package_bytes: usize = package.files.iter().map(|file| file.bytes.len()).sum();
+        if target == 16 * 1024 * 1024 {
+            assert!(workstreams <= target, "{label}: {workstreams}");
+        } else {
+            assert!(workstreams > target, "{label}: {workstreams}");
+        }
+        eprintln!(
+            "PACKAGE_MEASUREMENT label={label} tasks={} ledger_bytes={} workstreams_bytes={workstreams} package_bytes={package_bytes} activation_ms={elapsed_ms} snapshot_row_pg_column_size_bytes={} snapshot_source_ref_json_bytes={} snapshot_source_ref_pg_column_size_bytes={}",
+            tasks + 1,
+            ledger.len(),
+            row.get::<_, i32>(0),
+            row.get::<_, i32>(1),
+            row.get::<_, i32>(2),
+        );
+        client.cancel().await.unwrap();
+    }
 }
 
 struct RegisteredPlanningSource {

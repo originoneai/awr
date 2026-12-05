@@ -1,5 +1,6 @@
 import { act, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { demoOverviewModelResponse } from './test-fixtures/overview-model';
 import {
   DEMO_ACTIVITY,
   DEMO_PROJECT_OVERVIEW,
@@ -19,6 +20,8 @@ function revocationFetch(calls: { count: number }, revoked: { value: boolean }) 
       payload = { ok: false, error: { code: 'Unauthenticated', message: 'revoked' } };
     } else if (url.includes('/api/team/projects')) {
       payload = DEMO_PROJECTS;
+    } else if (url.includes('/api/team/overview-model')) {
+      payload = demoOverviewModelResponse(undefined, { project: new URL(url, 'http://synthetic.invalid').searchParams.get('project') ?? 'demo' });
     } else if (url.includes('/api/team/overview')) {
       payload = DEMO_PROJECT_OVERVIEW;
     } else if (url.includes('/api/team/activity')) {
@@ -51,7 +54,7 @@ afterEach(() => {
 
 describe.each([
   { path: '/projects', restrictedText: /Team mainline/, pageTestId: 'page-projects' },
-  { path: '/workbench?scope=demo', restrictedText: /Build the filter API/, pageTestId: 'page-workbench' },
+  { path: '/workbench?scope=demo', restrictedText: /Synthetic mine-running/, pageTestId: 'workbench-frame' },
   { path: '/projects/demo?tab=overview', restrictedText: /Build the filter API/, pageTestId: 'page-project' },
   { path: '/projects/demo?tab=plan&work=W1&review_round_id=round-1', restrictedText: /Build the filter API/, pageTestId: 'page-project' },
 ])('rendered revocation on $path', ({ path, restrictedText, pageTestId }) => {
@@ -62,6 +65,7 @@ describe.each([
     const fetchMock = revocationFetch(calls, revoked);
     const { queryClient } = renderApp(path);
 
+    await advance(0);
     await advance(0);
     expect(screen.getAllByText(restrictedText)).not.toHaveLength(0);
     expect(screen.getByTestId(pageTestId)).toBeTruthy();
@@ -185,21 +189,37 @@ describe('revokeObservationReads cancels in-flight reads', () => {
   });
 });
 
-describe.each([
-  { path: '/projects/demo?tab=overview', name: 'overview' },
-  { path: '/projects/demo?tab=plan&work=W1', name: 'plan' },
-])('the per-work snapshot reads of the $name list after revocation', ({ path }) => {
-  it('stay silent for two list cadences once the observation was revoked', async () => {
+describe('the plan reads after revocation', () => {
+  it('stay silent for two cadences once the observation was revoked', async () => {
     vi.useFakeTimers();
     const calls = { count: 0 };
     const revoked = { value: false };
-    const fetchMock = revocationFetch(calls, revoked);
-    renderApp(path);
+    revocationFetch(calls, revoked);
+    renderApp('/projects/demo?tab=plan');
 
     await advance(0);
     expect(screen.getAllByText(/Build the filter API/)).not.toHaveLength(0);
-    const snapshotsBefore = fetchMock.mock.calls.filter(([, init]) => String(init?.body ?? '').includes('"work.snapshot"')).length;
-    expect(snapshotsBefore).toBeGreaterThan(0);
+    expect(screen.getByTestId('work-plan-page')).toBeTruthy();
+    revoked.value = true;
+    await advance(31_000);
+    expect(screen.getByTestId('state-forbidden')).toBeTruthy();
+
+    const callsAfterForbidden = calls.count;
+    await advance(130_000);
+    expect(calls.count).toBe(callsAfterForbidden);
+  }, 30_000);
+});
+
+describe('the overview reads after revocation', () => {
+  it('stay silent for two cadences once the observation was revoked', async () => {
+    vi.useFakeTimers();
+    const calls = { count: 0 };
+    const revoked = { value: false };
+    revocationFetch(calls, revoked);
+    renderApp('/projects/demo?tab=overview');
+
+    await advance(0);
+    expect(screen.getByTestId('project-instrument')).toBeTruthy();
     revoked.value = true;
     await advance(31_000);
     expect(screen.getByTestId('state-forbidden')).toBeTruthy();

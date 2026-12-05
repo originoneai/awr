@@ -1,24 +1,49 @@
 # Daily workflow
 
-This guide walks through a repeatable daily routine with AWR: check the state
-of your project, claim or resume a task, record progress, checkpoint, and hand
-off so you — or an agent — can pick up exactly where things stopped.
+Find the next action, claim or resume work, read its context and save progress for the next session. This routine works through CLI or MCP.
+
+## Use it
 
 Before you start, make sure your project is initialized and you know the basic
 concepts (work items, sessions, claims, checkpoints) — see
 [Quickstart](quickstart.md) and [Concepts](concepts.md). The same routine works
 over MCP; see [MCP](mcp.md).
 
-A note on versions: some capabilities below (the action view and `work edit`)
-reflect the current source tree and may not be enabled in the released package.
-Run `awr --help` to see what your installation supports.
+Run `awr --help` to check the capabilities of your installed build.
 
-## 1. Start your day: find the next action
+From your initialized project directory, set up once per shell so every command is project-bound and JSON-formatted:
+
+<!-- doc-test: session-config -->
+```sh
+AWR_BIN=$(command -v awr)
+AWR_PROJECT=$PWD
+AWR_WORK=INTAKE-001 # replace with a ready task key
+AWR_AGENT=agent-primary
+AWR_MODEL=your-current-model
+AWR_NOTES=$(mktemp -d "${TMPDIR:-/tmp}/awr-session.XXXXXX")
+awrj() { "$AWR_BIN" --project "$AWR_PROJECT" --json "$@"; }
+```
+
+### 1. Start your day: find the next action
 
 Run a status check before doing anything else:
 
+<!-- doc-test: status -->
 ```sh
-awr status
+awr --project "$AWR_PROJECT" status
+```
+
+```text
+Guide project — 1 to continue · 1 claimable · 0 waiting · 0 blocked
+
+Continue (1 of 1)
+  GUIDE-1  Review the revised draft  [note, 2h]
+Claimable (1 of 1)
+  GUIDE-2  Draft the introduction  [ledger, 1d]
+
+Next: awr work prepare GUIDE-1
+More: awr work show <KEY> · awr status --view full
+[ledger] = Read from an authoritative project source. [note] = Supplied by a caller without an independent program check.
 ```
 
 `awr status` and the MCP tool `awr_project_status` default to the action view
@@ -34,30 +59,29 @@ five entries per queue plus exact total and omitted counts:
 
 Narrow the selection with repeatable selectors — they intersect:
 
+<!-- doc-test: scoped-status -->
 ```sh
-awr status --work GUIDE-1 --goal GOAL-1 --milestone M1
+awr --project "$AWR_PROJECT" status --work "$AWR_WORK"
 ```
 
-The queue is navigation, not authorization: claims and completion checks stay
-enforced by their own actions. `awr ready` keeps its narrower meaning —
-eligible for a *new* claim — and omits in-progress work.
+Add `--goal GOAL_KEY` or `--milestone MILESTONE_KEY` to intersect those scopes.
 
-## 2. Claim or resume the task
+`awr ready` selects work eligible for a new claim. Use the action queues for continuation and waiting.
 
-Set up once per shell so every command is project-bound and JSON-formatted:
+## How it behaves
 
-```sh
-AWR_BIN=/absolute/path/to/awr
-AWR_PROJECT=/absolute/path/to/initialized/project
-AWR_WORK=EXAMPLE-001
-AWR_AGENT=agent-primary
-AWR_MODEL=your-current-model
-AWR_NOTES=$(mktemp -d "${TMPDIR:-/tmp}/awr-session.XXXXXX")
-awrj() { "$AWR_BIN" --project "$AWR_PROJECT" --json "$@"; }
-```
+| Stage | Result |
+| --- | --- |
+| Status | Continue, claimable, waiting and blocked queues |
+| Session | Owned work and a current context packet |
+| Checkpoint | Recorded progress and recovery action |
+| Completion | Evidence bound to current acceptance |
+
+### 2. Claim or resume the task
 
 New work, claimed under a new session:
 
+<!-- doc-test: start-session -->
 ```sh
 AWR_REV=$(awrj status | jq -er '.project_revision')
 awrj session start --work "$AWR_WORK" --agent "$AWR_AGENT" \
@@ -66,17 +90,18 @@ awrj session start --work "$AWR_WORK" --agent "$AWR_AGENT" \
 AWR_SESSION=$(jq -er '.session.id' "$AWR_NOTES/start.json")
 ```
 
-The claim is runtime ownership; it does not rewrite the source work status.
+A claim records runtime ownership.
 
 A project can declare a default claim lifetime and renewal in `.awr/policy.toml`; with it `--ttl-ms` can be left out, and `--no-expiry` asks for a claim without an expiry. See [claim policy](../dev/reference/claim-policy.md).
 If a session already exists for the work, inspect it with `session show` and
 confirm ownership — a different agent or model continues through
 `session resume` into its own session.
 
-## 3. Compile your context
+### 3. Compile your context
 
 Before editing, build the context packet for the session:
 
+<!-- doc-test: compile-context -->
 ```sh
 awrj context bootstrap --session "$AWR_SESSION" --budget 1000 \
   > "$AWR_NOTES/bootstrap.json"
@@ -87,13 +112,13 @@ awrj context compile --work "$AWR_WORK" --session "$AWR_SESSION" \
 jq -e '.completeness.complete and (.work_context != null)' "$AWR_NOTES/context.json"
 ```
 
-Read the packet, not just the boolean. On `BudgetExceeded`, widen the budget
-or narrow the scope; on `SourceStale`, run `awr source reindex` first.
+Read the complete packet. On `BudgetExceeded`, widen the budget or narrow the scope; on `SourceStale`, run `awr source reindex` first.
 
-## 4. Work, then checkpoint
+### 4. Work, then checkpoint
 
 Record what really happened — failures, missing context, and open loops:
 
+<!-- doc-test: checkpoint -->
 ```sh
 AWR_CONTEXT_HASH=$(jq -er '.work_context.context_hash' "$AWR_NOTES/context.json")
 AWR_REV=$(awrj status | jq -er '.project_revision')
@@ -107,26 +132,16 @@ awrj session checkpoint --session "$AWR_SESSION" --agent "$AWR_AGENT" \
 
 A few things to understand about checkpoints:
 
-- `--agent` is a caller declaration. One that does not match the session is
-  rejected with resume guidance; a matching one stays **unverified** — the CLI
-  cannot authenticate the real model behind a label. Omitting it records the
-  origin as `undeclared`.
-- Digest and context hash are your assertions. Use the real last-used hash; a
-  saved checkpoint does not prove verified context, passing tests, or
-  completed work.
-- For the revision guard, use the top-level `project_revision` from
-  `session show`, not `session.revision`. On a conflict, inspect the
-  intervening changes before retrying.
-- A checkpoint never rewrites the source-backed next action. To change the
-  contract, edit the authoritative source.
+Use the top-level `project_revision` returned by `session show`. On conflict, inspect intervening changes before retrying. Change the authoritative source to revise the work contract.
 
-## 5. Fix small field edits without hand-editing YAML
+### 5. Preview small field edits
 
 When the source plan needs a small correction — say the source says "Draft the
 guide" but the real next step is "Review the conclusion" — preview the edit:
 
+<!-- doc-test: preview-field-edit -->
 ```sh
-awr --json work edit GUIDE-1 --request-key guide-next-1 --actor writer \
+awrj work edit "$AWR_WORK" --request-key guide-next-1 --actor writer \
   --reason 'Clarify the review step' --next-action 'Review the conclusion'
 ```
 
@@ -138,29 +153,28 @@ fingerprints to accept with. Review them, then repeat the command adding:
 --expected-preview PREVIEW_FINGERPRINT --expected-revision REVISION
 ```
 
-Supported fields are `--title`, `--summary`, `--priority`, and `--next-action`.
-After an uncertain response, check `host status --key guide-next-1`; a field
-edit never changes ownership, lifecycle, or verification.
+Supported fields are `--title`, `--summary`, `--priority`, and `--next-action`. After an uncertain response, check `host status --key guide-next-1`.
 
-## 6. End the session — or hand it off
+### 6. End the session — or hand it off
 
 When you stop for the day:
 
+<!-- doc-test: end-session -->
 ```sh
 AWR_REV=$(awrj status | jq -er '.project_revision')
 awrj session end --session "$AWR_SESSION" --outcome incomplete \
   --expected-revision "$AWR_REV"
 ```
 
-Ending releases the claim; it does not complete the source work. Your
-checkpoint from step 4 is what lets the work resume cleanly.
+Ending releases the claim. The checkpoint from step 4 supplies the next recovery action.
 
-## 7. Pick up where you (or an agent) left off
+### 7. Pick up where you (or an agent) left off
 
 Later — or from a different agent — resume from the predecessor session:
 
+<!-- doc-test: resume-session -->
 ```sh
-AWR_PREDECESSOR=the-recorded-awr-session-id
+AWR_PREDECESSOR="$AWR_SESSION"
 awrj session show "$AWR_PREDECESSOR"
 AWR_REV=$(awrj status | jq -er '.project_revision')
 awrj session resume --from-session "$AWR_PREDECESSOR" \
@@ -170,33 +184,48 @@ jq -e '.context_ready' "$AWR_NOTES/resume.json"
 AWR_SESSION=$(jq -er '.resumed.session.id' "$AWR_NOTES/resume.json")
 ```
 
-Resume creates a new AWR session; it does not switch your host's native chat.
-Then compile context again (step 3) and continue. After host compaction, if the
-same AWR session is still active, just compile again — reserve
-`session resume` for a real handoff.
+Resume creates a new AWR session. Compile context again (step 3). After compaction, compile for the still-active session; use resume for a handoff.
 
 To compare the plan with what was last recorded, check the `progress` object
 exposed by `status --view action` and `work show KEY`:
 
-- `source_next_action` — the authoritative text from the source plan, with its
-  locator, source revision, and freshness.
-- `latest_checkpoint_next_action` — the most recent checkpoint for this exact
-  work, branch, and ownership, or null if there is none.
-- `differs_from_source` — true when the checkpoint text diverges from the
-  source. An observation, not a problem: saving progress never modifies the
-  original contract or establishes completion.
+| Progress field | Meaning |
+| --- | --- |
+| `source_next_action` | Authoritative plan text, locator, source revision and freshness; `trust=source` |
+| `latest_checkpoint_next_action` | Latest checkpoint for this work, branch and ownership, or null; `trust=reported` |
+| `differs_from_source` | Whether checkpoint and source text differ |
 
 Progress text is capped at 240 characters (flagged `truncated`); use
 `work show KEY` and `session show SESSION` for the full text.
 
-## When something goes wrong
+### When something goes wrong
 
-- Uncertain save response → check `host status --key REQUEST_KEY`; use
-  `host recover` only for an inspected pending operation.
-- Revision conflict → read `status` for the current `project_revision` and
-  retry with it.
-- Suspicious checkpoint → read the full record with `session show SESSION`; an
-  interrupted save without a completion receipt is no recovery checkpoint.
+| Situation | Next action |
+| --- | --- |
+| Uncertain save | Read `host status --key REQUEST_KEY`; recover an inspected pending operation |
+| Revision conflict | Read `status`, inspect changes and retry with the current `project_revision` |
+| Suspicious checkpoint | Read the full record with `session show SESSION` |
 
 For more failure modes, see [Troubleshooting](troubleshooting.md). For the
 vocabulary in this routine, see [Concepts](concepts.md).
+
+## Limits
+
+- The action view and `work edit` described here follow development source; released packages have their own capability boundary.
+- Queue rows are navigation; ownership and completion are checked by their respective operations.
+- Claims leave source work status unchanged.
+- Checkpoint `--agent` is caller reported; mismatches require resume, matching labels remain unauthenticated, and omission records `undeclared`.
+- Use the actual last-consumed context hash. Digest and hash are caller assertions; checkpoint success records progress rather than verified tests or completion.
+- The revision guard uses `project_revision`; `session.revision` belongs to the session object.
+- Checkpoint next actions preserve the authoritative source-backed next action.
+- Field edits update planning text; ownership, lifecycle and verification use their own operations.
+- Ending a session leaves source completion to the completion operation.
+- AWR resume changes its own session identity; the host retains control of its native chat.
+- Checkpoint progress records observations; the source contract and completion remain separately governed.
+- Recovery checkpoints require a completed save receipt; an interrupted attempt remains an attempt.
+
+## Code and tests
+
+- [Executable guide checks](../../tests/docs/run_doc_commands.py)
+- [Status output tests](../../crates/awr-cli/tests/checkpoint_progress.rs)
+- [Session lifecycle](../../crates/awr-cli/tests/session_cli.rs)

@@ -40,7 +40,8 @@ pub fn is_domain_event_type(kind: &str) -> bool {
     .any(|prefix| kind.starts_with(prefix))
         || matches!(
             kind,
-            "session.started"
+            "secrets.warned"
+                | "session.started"
                 | "session.resumed"
                 | "session.resumed_from"
                 | "session.ended"
@@ -57,6 +58,7 @@ pub fn is_domain_event_type(kind: &str) -> bool {
                 | "work.draft_activated"
                 | "work.ordinary_confirmed"
                 | "work.admission"
+                | "work.check"
                 | "work.containment"
                 | "work.reassessment"
                 | "work.gap"
@@ -65,6 +67,7 @@ pub fn is_domain_event_type(kind: &str) -> bool {
                 | "claim.expired"
                 | "artifact.recorded"
                 | "evidence.recorded"
+                | "usage.recorded"
         )
 }
 
@@ -141,7 +144,7 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
             | "work.draft_activated"
             | "work.ordinary_confirmed"
     ) {
-        "proposal_id source_id attempt_event_id write_plan_id before_fingerprint after_fingerprint target_after_hash source_revision target_revision actor reason work_action host_edit action_reason creating_session_id released_claim_ids claim_renewal"
+        "proposal_id source_id attempt_event_id write_plan_id before_fingerprint after_fingerprint target_after_hash source_revision target_revision actor reason work_action host_edit action_reason creating_session_id released_claim_ids claim_renewal check_gate"
     } else if matches!(kind, "proposal.apply_conflict" | "proposal.apply_failed") {
         "proposal_id source_id attempt_event_id write_plan_id actor reason"
     } else if matches!(
@@ -158,6 +161,8 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
     } else {
         match kind {
             "workstream.conversation_selected" => "binding workstream_id",
+            "usage.recorded" => "version request_key usage_op usage_subject",
+            "secrets.warned" => "mode findings enabled_by enabled_at",
             "client.compaction_observed" => "observation policy",
             "client.compaction_deferred" => "observation_event_id",
             "management.assessed" => "version request_key input observer assessment",
@@ -177,6 +182,9 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
             }
             "mcp.wait_created" | "mcp.wait_replied" => "wait",
             "client.bound" | "client.updated" | "client.checkpointed" => "binding",
+            "client.gate" => {
+                "client external_session gate decision reason path delivery_key turn_key source_sha"
+            }
             "execution.registered"
             | "execution.starting"
             | "execution.running"
@@ -195,20 +203,27 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
             "work.handoff" => {
                 "from_session_id to_session_id checkpoint_id closed_claim_ids transferred_claim_id next_action open_loops context_requires_refresh"
             }
-            "session.ended" => "status closed_claim_ids last_checkpoint_id completion_event_id",
+            "session.ended" => {
+                "status closed_claim_ids last_checkpoint_id completion_event_id interrupt_reason resume_after"
+            }
             "session.interrupted" => {
                 "session_id status released_claim_ids expired_claim_ids last_checkpoint_id reconciled_at reason source_revision source_fingerprint note"
             }
             "claim.released" | "claim.expired" => {
                 "claim_id agent_id session_id expired_at reconciled_at reason source_revision source_fingerprint note"
             }
-            "checkpoint.started" => "save_schema base_project_revision draft actor",
+            "checkpoint.started" => {
+                "save_schema base_project_revision draft actor interrupt_reason resume_after"
+            }
             "checkpoint.created" => {
-                "checkpoint_id context_hash checkpoint_project_revision changed_entities next_action attempt_id session_delta workstream_binding actor claim_renewal"
+                "checkpoint_id context_hash checkpoint_project_revision changed_entities next_action attempt_id session_delta workstream_binding actor claim_renewal interrupt_reason resume_after"
             }
             "checkpoint.abandoned" => "attempt_id reason",
             "artifact.recorded" => "artifact_id source_event_id sha256 size locator",
-            "evidence.recorded" => "evidence_id external_key level",
+            "evidence.recorded" => "evidence_id external_key level check_events",
+            "work.check" => {
+                "version example criterion_sha256 phase outcome classification reason log_dir exit_code example_oracle oracle_files run_sha256 run_preview source_sha tree_state stdout_sha256 stderr_sha256 started_at finished_at mutants survivors"
+            }
             "branch.created" => {
                 "branch_id name parent_branch_id fork_project_revision git_binding actor reason source_copied git_write_performed"
             }
@@ -226,6 +241,8 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
     // Optional fields and nested snapshots still come from the typed domain constructors.
     let required = match kind {
         "workstream.conversation_selected" => "binding workstream_id",
+        "usage.recorded" => "version request_key usage_op usage_subject",
+        "secrets.warned" => "mode findings",
         "client.compaction_observed" => "observation policy",
         "client.compaction_deferred" => "observation_event_id",
         "management.assessed" => "version request_key input observer assessment",
@@ -233,6 +250,9 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
             "version request_key decision input bound"
         }
         "work.gap" => "version request_key action input decider_agent",
+        "work.check" => {
+            "version example criterion_sha256 phase outcome log_dir oracle_files run_sha256 run_preview tree_state stdout_sha256 stderr_sha256 started_at finished_at"
+        }
         "work.finding" => "version request_key action input decider_agent",
         "mcp.operation_started" | "mcp.operation_finished" | "mcp.operation_recovered" => {
             "operation"
@@ -254,6 +274,7 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
             "proposal_id source_id action to proposal_revision expected_revision"
         }
         "client.bound" | "client.updated" | "client.checkpointed" => "binding",
+        "client.gate" => "client external_session gate decision reason delivery_key",
         "execution.registered"
         | "execution.starting"
         | "execution.running"
@@ -295,6 +316,17 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
     {
         return Err(invalid());
     }
+    if kind == "work.check" {
+        let mut observation = payload.clone();
+        observation
+            .as_object_mut()
+            .unwrap()
+            .remove("mcp_operation_id");
+        serde_json::from_value::<crate::CheckPayload>(observation)
+            .map_err(|_| invalid())?
+            .validate()?;
+        return Ok(());
+    }
     for (key, value) in object {
         if key != "mcp_operation_id" && !allowed.split_whitespace().any(|name| name == key) {
             return Err(invalid());
@@ -304,6 +336,68 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
             continue;
         }
         let valid = match key.as_str() {
+            "version" if kind == "usage.recorded" => value.as_u64() == Some(1),
+            "request_key" if kind == "usage.recorded" => value.as_str().is_some_and(|key| {
+                !key.trim().is_empty() && key.len() <= 256 && !key.chars().any(char::is_control)
+            }),
+            "usage_op" => matches!(
+                value.as_str(),
+                Some(
+                    "ingest_receipt"
+                        | "record_correction"
+                        | "record_allocation"
+                        | "record_counter"
+                        | "record_interval"
+                )
+            ),
+            "usage_subject" => value.as_str().is_some_and(|subject| {
+                !subject.is_empty()
+                    && subject.len() <= 4096
+                    && !subject.chars().any(char::is_control)
+            }),
+            "mode" if kind == "secrets.warned" => matches!(value.as_str(), Some("warn")),
+            "findings" if kind == "secrets.warned" => value.as_array().is_some_and(|v| {
+                !v.is_empty()
+                    && v.len() <= 256
+                    && v.iter().all(|f| {
+                        serde_json::from_value::<crate::SensitiveWarning>(f.clone()).is_ok()
+                    })
+            }),
+            "enabled_by" if kind == "secrets.warned" => {
+                value.is_null()
+                    || value
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty() && s.len() <= 256)
+            }
+            "enabled_at" if kind == "secrets.warned" => value.is_null() || value.as_i64().is_some(),
+            "check_events" if kind == "evidence.recorded" => value
+                .as_array()
+                .is_some_and(|v| !v.is_empty() && v.len() <= 64 && v.iter().all(id)),
+            "client" if kind == "client.gate" => matches!(
+                value.as_str(),
+                Some("codex" | "kimi" | "generic" | "claude")
+            ),
+            "external_session" if kind == "client.gate" => value
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty() && s.len() <= 512),
+            "gate" if kind == "client.gate" => {
+                matches!(
+                    value.as_str(),
+                    Some("write" | "completion" | "lifecycle_enforcement")
+                )
+            }
+            "decision" if kind == "client.gate" => {
+                matches!(value.as_str(), Some("ask" | "deny" | "block_stop"))
+            }
+            "reason" | "path" if kind == "client.gate" => value
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.len() <= 8192),
+            "delivery_key" | "turn_key" if kind == "client.gate" => {
+                value.as_str().is_some_and(crate::is_sha256_hash)
+            }
+            "source_sha" if kind == "client.gate" => {
+                value.as_str().is_some_and(crate::is_source_sha)
+            }
             "actor" if kind.starts_with("checkpoint.") => {
                 value
                     .as_object()
@@ -416,6 +510,8 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
                     )
                     .is_ok()
             }
+            "check_gate" => serde_json::from_value::<crate::CheckGate>(value.clone())
+                .is_ok_and(|gate| gate.would_refuse == (gate.applies && !gate.unmet.is_empty())),
             "workstream_binding" => {
                 serde_json::from_value::<crate::SessionWorkstream>(value.clone()).is_ok()
             }
@@ -433,6 +529,8 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
             "host_edit" => serde_json::from_value::<crate::HostEditBinding>(value.clone())
                 .is_ok_and(|h| {
                     h.validate().is_ok()
+                        && (kind != "work.cancelled"
+                            || h.action == crate::HostEditAction::CancelWork)
                         && (kind != "work.draft_activated"
                             || h.action == crate::HostEditAction::ActivateDraft)
                         && (kind != "work.ordinary_confirmed"
@@ -468,6 +566,14 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
             key if key.ends_with("_revision") => value.as_u64().is_some(),
             "save_schema" | "change_schema" | "size" => value.as_u64().is_some(),
             "expires_at" | "expired_at" | "reconciled_at" => value.as_i64().is_some(),
+            "interrupt_reason" => value.as_str().is_some_and(|s| {
+                !s.trim().is_empty()
+                    && s.len() <= crate::MAX_INTERRUPT_REASON_BYTES
+                    && !s.chars().any(char::is_control)
+            }),
+            "resume_after" => value
+                .as_i64()
+                .is_some_and(|ts| (1..=crate::MAX_RESUME_AFTER_MS).contains(&ts)),
             "context_requires_refresh"
             | "source_write_confirmed"
             | "source_copied"
@@ -533,7 +639,11 @@ pub fn checked_event_payload(
     }
     let cap = if is_domain_event_type(kind) {
         domain_fields(kind, payload)?;
-        DOMAIN_EVENT_PAYLOAD_CAP
+        if kind == "work.check" {
+            crate::CHECK_PAYLOAD_CAP
+        } else {
+            DOMAIN_EVENT_PAYLOAD_CAP
+        }
     } else {
         generic_fields(payload)?;
         GENERIC_EVENT_PAYLOAD_CAP
@@ -572,4 +682,39 @@ pub fn generic_event_payload_schema() -> Value {
     fields.insert("metrics".into(), json!({"type":"object","maxProperties":32,"propertyNames":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"},"additionalProperties":{"type":"number"}}));
     json!({"type":"object","properties":fields,"additionalProperties":false,
            "description":"Generic payload schema v1. Encoded JSON is limited to 1 MiB. Fields are observations, never lifecycle authority; body/stdout/stderr are excluded from default context and search."})
+}
+
+#[cfg(test)]
+mod usage_event_tests {
+    use super::*;
+
+    #[test]
+    fn usage_receipts_require_a_reserved_versioned_domain_event() {
+        assert!(is_domain_event_type("usage.recorded"));
+        let valid = json!({"version":1,"request_key":"observed-call","usage_op":"ingest_receipt","usage_subject":"receipt-one"});
+        assert!(
+            checked_event_payload(
+                "usage.recorded",
+                "normal",
+                "Usage observation recorded",
+                &valid
+            )
+            .is_ok()
+        );
+        for invalid in [
+            json!({"version":2,"request_key":"observed-call","usage_op":"ingest_receipt","usage_subject":"receipt-one"}),
+            json!({"version":1,"request_key":"observed-call","usage_op":"unsupported","usage_subject":"receipt-one"}),
+            json!({"version":1,"request_key":"observed-call","usage_op":"ingest_receipt"}),
+        ] {
+            assert!(
+                checked_event_payload(
+                    "usage.recorded",
+                    "normal",
+                    "Usage observation recorded",
+                    &invalid
+                )
+                .is_err()
+            );
+        }
+    }
 }

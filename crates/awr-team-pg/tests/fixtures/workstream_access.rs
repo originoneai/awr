@@ -46,13 +46,13 @@ pub async fn enable_writes(admin: &Client) {
 }
 
 pub async fn setup() -> (MutexGuard<'static, ()>, Client, String, WorkstreamReadStore) {
-    let (guard, admin, db, store, _) = setup_inner(false, None, false, false).await;
+    let (guard, admin, db, store, _) = setup_inner(false, None, false, false, None).await;
     (guard, admin, db, store)
 }
 
 pub async fn setup_with_three_streams()
 -> (MutexGuard<'static, ()>, Client, String, WorkstreamReadStore) {
-    let (guard, admin, db, store, _) = setup_inner(false, None, true, false).await;
+    let (guard, admin, db, store, _) = setup_inner(false, None, true, false, None).await;
     (guard, admin, db, store)
 }
 
@@ -63,20 +63,29 @@ pub async fn setup_with_legacy_resource() -> (
     WorkstreamReadStore,
     String,
 ) {
-    let (guard, admin, db, store, legacy) = setup_inner(true, None, false, false).await;
+    let (guard, admin, db, store, legacy) = setup_inner(true, None, false, false, None).await;
     (guard, admin, db, store, legacy.expect("legacy resource"))
 }
 
 pub async fn setup_with_specs(
     files: Vec<SourceFile>,
 ) -> (MutexGuard<'static, ()>, Client, String, WorkstreamReadStore) {
-    let (guard, admin, db, store, _) = setup_inner(false, Some(files), false, false).await;
+    let (guard, admin, db, store, _) = setup_inner(false, Some(files), false, false, None).await;
     (guard, admin, db, store)
 }
 
 pub async fn setup_with_assigned_tasks()
 -> (MutexGuard<'static, ()>, Client, String, WorkstreamReadStore) {
-    let (guard, admin, db, store, _) = setup_inner(false, None, false, true).await;
+    let (guard, admin, db, store, _) = setup_inner(false, None, false, true, None).await;
+    (guard, admin, db, store)
+}
+
+pub async fn setup_with_work_external_key(
+    work: &str,
+    external_key: &str,
+) -> (MutexGuard<'static, ()>, Client, String, WorkstreamReadStore) {
+    let (guard, admin, db, store, _) =
+        setup_inner(false, None, false, false, Some((work, external_key))).await;
     (guard, admin, db, store)
 }
 
@@ -85,6 +94,7 @@ async fn setup_inner(
     spec_files: Option<Vec<SourceFile>>,
     third_stream: bool,
     assigned_tasks: bool,
+    work_external_key: Option<(&str, &str)>,
 ) -> (
     MutexGuard<'static, ()>,
     Client,
@@ -156,9 +166,13 @@ async fn setup_inner(
             contract: WorkContract {
                 dependency_acceptance: Default::default(),
                 execution_settlement: None,
+                examples: None,
                 codec: WorkContract::CODEC.into(),
                 work_id: WorkId::new(id).unwrap(),
-                external_key: id.into(),
+                external_key: work_external_key
+                    .filter(|(work, _)| *work == id)
+                    .map_or(id, |(_, external_key)| external_key)
+                    .into(),
                 goals: vec!["ship".into()],
                 hard_rules: vec!["preserve compatibility".into()],
                 scope_paths: vec!["src".into()],
@@ -275,4 +289,47 @@ async fn setup_inner(
     let store =
         WorkstreamReadStore::from_config(common::with_app_role(&common::test_config(), &db));
     (guard, admin, db, store, legacy)
+}
+
+/// The fixed recovery that a claim-bound command names when its claim is no longer live. `private`
+/// lists the values the caller supplied; none of them may come back in the body.
+pub fn assert_claim_lease_expired(body: &serde_json::Value, private: &[&str]) {
+    assert_eq!(body["code"], "LeaseExpired", "{body}");
+    assert_eq!(body["message"], "lease expired", "{body}");
+    assert_eq!(body["reason"], "claim_lease_expired", "{body}");
+    assert_eq!(body.as_object().unwrap().len(), 5, "{body}");
+    let next = body["next_step"].as_str().unwrap();
+    for fragment in [
+        "no longer live",
+        "cannot be renewed",
+        "refusal changed nothing",
+        "session.inspect",
+        "work.prepare",
+        "runtime.work_version",
+        "execution.cancel",
+        "never replay one that already stopped",
+        "claim.acquire",
+        "args.expected_session_version",
+        "args.expected_work_version",
+        "rejection.next_action",
+        "new claim's claim_id, fence and lease_version",
+    ] {
+        assert!(next.contains(fragment), "{fragment}: {next}");
+    }
+    let guidance = body["action_guidance"].as_object().unwrap();
+    assert_eq!(guidance.len(), 4, "{body}");
+    for field in ["condition", "basis", "action", "recheck"] {
+        assert!(guidance[field].is_string(), "{field}");
+    }
+    assert!(
+        guidance["action"]
+            .as_str()
+            .unwrap()
+            .contains("Do not replay an execution that already stopped")
+    );
+    assert!(serde_json::to_vec(body).unwrap().len() < 2560);
+    let text = body.to_string();
+    for value in private {
+        assert!(!text.contains(value), "the refusal echoed {value}");
+    }
 }

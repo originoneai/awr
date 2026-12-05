@@ -65,6 +65,9 @@ pub fn tmcp_actions_for_authorized(action: AuthorizedAction) -> BTreeSet<Action>
             out.insert(SessionMaintainOwn);
         }
         AuthorizedAction::ManageAuthorization => {}
+        AuthorizedAction::ManageDirectory => {
+            out.insert(DirectoryManageProject);
+        }
     }
     out
 }
@@ -190,6 +193,39 @@ pub(crate) async fn authorize_project_action(
         }
     }
     crate::workstream_auth::authorize_domain_action(auth, action, None, None)
+}
+
+/// Project transport admission proves one currently readable scope without
+/// disclosing project-wide capabilities or granting any domain operation.
+pub(crate) async fn authorize_project_entry(
+    tx: &tokio_postgres::Transaction<'_>,
+    auth: &ReaderAuthority,
+    project: &str,
+) -> PgResult<()> {
+    if !auth.membership_actions().contains(&Action::WorkRead) {
+        return Err(PgError::Forbidden);
+    }
+    let has_read = auth.catalog.workstreams.iter().any(|stream| {
+        auth.access
+            .authorize(&auth.catalog, stream.id, awr_core::WorkstreamAction::Read)
+            .is_ok()
+    });
+    if !has_read {
+        return Err(PgError::Forbidden);
+    }
+    if actor_requires_explicit_delegation(&auth.actor_kind) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| PgError::Forbidden)?
+            .as_millis() as i64;
+        let query = serde_json::from_value(serde_json::json!({
+            "protocol_version":1,"op":"work.next"
+        }))
+        .expect("static scope discovery query");
+        let mut scoped = auth.clone();
+        resolve_agent_read_delegation(tx, &mut scoped, project, &query, now).await?;
+    }
+    Ok(())
 }
 
 fn install_delegation(auth: &mut ReaderAuthority, chosen: Option<&ReadDelegation>) {
@@ -463,7 +499,9 @@ async fn effective_delegations(
     Ok(candidates)
 }
 
-fn covers_stream(grant: &AgentAuthorization, stream: awr_core::Id) -> bool {
+/// Whether one delegation's scope covers a whole workstream. Also used by the
+/// portfolio overview's batched entry admission so both resolve one rule.
+pub(crate) fn covers_stream(grant: &AgentAuthorization, stream: awr_core::Id) -> bool {
     match &grant.scope {
         awr_core::AuthorizationScope::Project { .. } => true,
         awr_core::AuthorizationScope::Workstream { workstream_id, .. } => {
@@ -539,18 +577,73 @@ pub(crate) async fn resolve_agent_read_delegation(
     request: &crate::WorkstreamQuery,
     now_ms: i64,
 ) -> PgResult<()> {
-    let discovery = request.work_id.is_none()
-        && request.session_id.is_none()
+    if matches!(request.op.as_str(), "source.content" | "document.history")
+        && actor_requires_explicit_delegation(&auth.actor_kind)
+    {
+        return resolve_source_read_delegation(tx, auth, project, request, now_ms).await;
+    }
+    if actor_requires_explicit_delegation(&auth.actor_kind)
+        && request.work_id.is_none()
+        && request.supports_session_selection()
+        && crate::workstream_auth::query_business_action(&request.op) == Some(Action::WorkRead)
+        && let Some(session) = request.session_id.as_deref()
+    {
+        // Resolve the real target before a delegation narrows credential access.
+        let target =
+            crate::workstream_read::session_binding(tx, &auth.tenant_id, project, auth, session)
+                .await?;
+        let candidates = effective_delegations(tx, auth, project, Some(session), now_ms).await?;
+        let stream = target.work.workstream_id.to_string();
+        // effective_delegations must prune narrowed parents before excluding
+        // task scopes, which still require an explicit work_id on the request.
+        let chosen = candidates.iter().find(|candidate| {
+            matches!(
+                candidate.grant.scope,
+                awr_core::AuthorizationScope::Project { .. }
+                    | awr_core::AuthorizationScope::Workstream { .. }
+            ) && candidate.actions.contains(&Action::WorkRead)
+                && candidate
+                    .grant
+                    .covers_task(project, &target.work.work_item_id, Some(&stream))
+        });
+        install_delegation(auth, chosen);
+        auth.read_delegations = Some(candidates);
+        return restrict_read_scope(tx, auth, project, request).await;
+    }
+    // An edge can need separate grants for its consumer and upstream. Narrowing
+    // consumers retains those read grants, with one covering grant per object.
+    let dependency_observation = request.session_id.is_none()
         && matches!(
             request.op.as_str(),
-            "capabilities"
-                | "workstreams.list"
-                | "work.next"
-                | "work.inbox"
-                | "work.list"
-                | "work.search"
-                | "events.list"
+            "dependencies.list" | "delivery.inspect"
         );
+    let discovery = dependency_observation
+        || (request.work_id.is_none()
+            && request.session_id.is_none()
+            && matches!(
+                request.op.as_str(),
+                "capabilities"
+                    | "workstreams.list"
+                    | "work.next"
+                    | "work.inbox"
+                    | "work.list"
+                    | "work.graph"
+                    | "work.search"
+                    | "planning.candidates"
+                    | "sources.inspect"
+                    | "documents.list"
+                    | "decisions.list"
+                    | "goals.list"
+                    | "goal.inspect"
+                    | "updates.list"
+                    | "update.inspect"
+                    | "usage.summary"
+                    | "handoff.list"
+                    | "review.queue"
+                    | "team.reviewers"
+                    | "dependencies.list"
+                    | "events.list"
+            ));
     if !actor_requires_explicit_delegation(&auth.actor_kind) || !discovery {
         resolve_agent_delegation(
             tx,
@@ -565,7 +658,10 @@ pub(crate) async fn resolve_agent_read_delegation(
         return restrict_read_scope(tx, auth, project, request).await;
     }
     let candidates = effective_delegations(tx, auth, project, None, now_ms).await?;
-    if let Some(stream) = request.workstream_id {
+    if let Some(stream) = request
+        .workstream_id
+        .filter(|_| !dependency_observation && request.op != "documents.list")
+    {
         let chosen = candidates.iter().find(|candidate| {
             candidate.actions.contains(&Action::WorkRead) && covers_stream(&candidate.grant, stream)
         });
@@ -587,7 +683,22 @@ pub(crate) async fn resolve_agent_read_delegation(
                 )
         })
         .collect();
-    if matches!(request.op.as_str(), "work.next" | "work.inbox") {
+    if dependency_observation
+        || matches!(
+            request.op.as_str(),
+            "work.next"
+                | "work.inbox"
+                | "handoff.list"
+                | "review.queue"
+                | "team.reviewers"
+                | "dependencies.list"
+                | "decisions.list"
+                | "documents.list"
+                | "usage.summary"
+                | "goals.list"
+                | "goal.inspect"
+        )
+    {
         let mut scope = NavigationReadScope::default();
         for stream in &auth.catalog.workstreams {
             if readers
@@ -669,6 +780,66 @@ pub(crate) async fn resolve_agent_read_delegation(
     auth.delegated_actions = Some(BTreeSet::from([Action::WorkRead]));
     auth.read_delegations = Some(candidates);
     Ok(())
+}
+
+/// A source is one disclosure object, including when several streams reference
+/// it. Select one live grant that covers every owner before narrowing access.
+async fn resolve_source_read_delegation(
+    tx: &tokio_postgres::Transaction<'_>,
+    auth: &mut ReaderAuthority,
+    project: &str,
+    request: &crate::WorkstreamQuery,
+    now_ms: i64,
+) -> PgResult<()> {
+    if request.op == "document.history" {
+        request.validate()?;
+    }
+    let path = request.source_path.as_deref().ok_or(PgError::Forbidden)?;
+    let required = if request.op == "document.history" {
+        crate::workstream_read::document_history_workstreams(auth, path)?.0
+    } else {
+        crate::workstream_read::source_file_workstreams(auth, path)?
+    };
+    let task_stream = if let Some(work) = request.work_id.as_deref() {
+        crate::tx::bind_workstream_scope(tx, &auth.tenant_id, project).await?;
+        let row = tx
+            .query_opt(
+                "SELECT s.workstream_id FROM awr_team.workstream_snapshot_ownership s
+             JOIN awr_team.workstream_ownership o
+               ON o.tenant_id=s.tenant_id AND o.project_id=s.project_id
+              AND o.work_id=s.work_id AND o.workstream_id=s.workstream_id
+              AND o.ownership_version=s.ownership_version
+             WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.snapshot_id=$3
+               AND s.scope_id='main' AND s.work_id=$4 FOR SHARE OF o",
+                &[&auth.tenant_id, &project, &auth.snapshot, &work],
+            )
+            .await?
+            .ok_or(PgError::Forbidden)?;
+        Some(row.get::<_, String>(0))
+    } else {
+        None
+    };
+    let candidates =
+        effective_delegations(tx, auth, project, request.session_id.as_deref(), now_ms).await?;
+    let chosen = candidates.iter().find(|candidate| {
+        candidate.actions.contains(&Action::WorkRead)
+            && request.work_id.as_deref().is_none_or(|work| {
+                candidate
+                    .grant
+                    .covers_task(project, work, task_stream.as_deref())
+            })
+            && required.iter().all(|stream| {
+                covers_stream(&candidate.grant, *stream)
+                    || request.work_id.as_deref().is_some_and(|work| {
+                        task_stream.as_deref() == Some(stream.to_string().as_str())
+                            && candidate
+                                .grant
+                                .covers_task(project, work, task_stream.as_deref())
+                    })
+            })
+    });
+    install_delegation(auth, chosen);
+    restrict_read_scope(tx, auth, project, request).await
 }
 
 /// Advisory navigation uses a covering grant for this exact work; an action in

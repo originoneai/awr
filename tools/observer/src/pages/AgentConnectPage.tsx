@@ -2,12 +2,13 @@ import { useQuery } from '@tanstack/react-query';
 import { Button, Card, Col, Descriptions, Row, Space, Tabs, Typography } from 'antd';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router';
 import { ObservationForbidden } from '../components/states';
 import { ObservationValue } from '../components/ObservationValue';
-import { TechnicalDetails } from '../components/TechnicalDetails';
+
 import { actionWords } from '../core/observation';
 import { humanText } from '../i18n/human-language';
-import { connectionTechnicalItems } from '../lib/connection-technical';
+
 import { overviewQueryOptions, projectsQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
@@ -19,7 +20,7 @@ function humanOther(count: number, language: string): string {
 /**
  * The connect-your-agent page (prototype 12), verified sources only:
  * the service address from the overview's mcp_url, the identity's effective
- * permissions, and an explicit "independent revocation is unavailable" note.
+ * permissions, and the separate account connection-management entry.
  * No bearer or credential value is ever rendered.
  */
 export function AgentConnectPage() {
@@ -67,7 +68,7 @@ export function AgentConnectPage() {
                 <Card title={t('agentConnect.instructions')} data-testid="connect-instructions">
                   <Space direction="vertical" size={12}>
                     <Typography.Text strong>{t('agentConnect.serviceAddress')}</Typography.Text>
-                    <Typography.Text code>{mcpUrl ?? t('common.notProvided')}</Typography.Text>
+                    <Typography.Text code data-agent-connection-address>{mcpUrl ?? t('common.notProvided')}</Typography.Text>
                     <Space>
                       <Button size="small" onClick={async () => {
                         if (!mcpUrl) return;
@@ -118,16 +119,27 @@ export function AgentConnectPage() {
                         : []),
                     ]}
                   />
-                  <TechnicalDetails items={connectionTechnicalItems(identity, project)} />
                 </Card>
                 </Col>
                 <Col span={24}>
                 <Card title={t('agentConnect.existing')} data-testid="connect-existing">
-                  <Typography.Text type="secondary">{t('agentConnect.existingLater')}</Typography.Text>
+                  <Space direction="vertical" size={8}>
+                    <Typography.Text type="secondary">
+                      {mcpUrl
+                        ? (i18n.language.startsWith('zh')
+                          ? '当前已连接远端 Team 服务，可直接使用左侧 MCP 地址接入本地 Agent；如需管理个人会话或令牌，请前往账户与连接。'
+                          : 'Connected to the remote Team service. Use the MCP address on the left to connect your local Agent, or manage sessions in Account.')
+                        : t('agentConnect.existingLater')}
+                    </Typography.Text>
+                    <Link to={project ? `/account?scope=${encodeURIComponent(project)}` : '/account'}>
+                      {t('members.viewConnections')}
+                    </Link>
+                  </Space>
                 </Card>
                 </Col>
                 <Col span={24}>
                   <Typography.Text type="secondary" data-testid="connect-revocation-note">{t('agentConnect.revocationNote')}</Typography.Text>
+                  <Link to={`/account${project ? `?scope=${encodeURIComponent(project)}` : ''}`} style={{ marginLeft: 8 }}>{t('account.title')}</Link>
                 </Col>
               </Row>
             ),

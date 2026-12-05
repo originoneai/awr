@@ -27,6 +27,35 @@ struct Capability {
 fn catalog() -> Vec<Capability> {
     [
         (
+            "usage.local_ledger",
+            true,
+            &["usage record", "usage list", "usage summary", "usage query"][..],
+            &[
+                "caller_supplied_provenance",
+                "atomic_idempotent_recording",
+                "actual_estimate_unknown_separated",
+                "occurrence_time_attribution",
+                "observed_time_and_coverage",
+                "personal_store_only",
+            ][..],
+        ),
+        (
+            "gates.checks",
+            true,
+            &[
+                "work check",
+                "work prepare",
+                "work prepare-completion",
+                "work complete",
+            ][..],
+            &[
+                "opt_in_project_policy",
+                "observe_records_only",
+                "source_bound_acceptance",
+                "implementation_required_criteria",
+            ][..],
+        ),
+        (
             "local.project_discovery",
             true,
             &["overview discover", "overview projects", "overview inspect"][..],
@@ -165,6 +194,25 @@ fn catalog() -> Vec<Capability> {
             true,
             &["init"],
             &["requires_expected_preview", "individual_files_only"],
+        ),
+        (
+            "intake.takeover",
+            true,
+            &[
+                "takeover",
+                "takeover status",
+                "takeover --await-review",
+                "takeover --reviewed",
+                "takeover --manifest",
+            ],
+            &[
+                "resumable_persisted_steps",
+                "project_files_unchanged_before_accept",
+                "no_commit_no_push",
+                "reviewer_command_or_host_review",
+                "goals_capped_at_candidate",
+                "explicit_manifest_limits_sources_read",
+            ],
         ),
         (
             "intake.semantic_preflight",
@@ -641,6 +689,53 @@ fn catalog() -> Vec<Capability> {
                 "project_file_only_no_runtime_schema_change",
             ][..],
         ),
+        (
+            "definition.example_checks",
+            true,
+            &["work show", "work prepare"][..],
+            &[
+                "optional_example_metadata",
+                "structural_validation_only",
+                "no_check_execution_or_file_reads",
+                "requires_upgraded_source_readers",
+            ][..],
+        ),
+        (
+            "output.trust_field",
+            true,
+            &[
+                "status",
+                "work show",
+                "session show",
+                "evidence show",
+                "work admit",
+            ][..],
+            &[
+                "scoped_json_fields",
+                "provenance_is_not_acceptance",
+                "legacy_fields_preserved",
+            ][..],
+        ),
+        (
+            "mcp.work_check",
+            true,
+            &["work check", "work prepare", "work complete"][..],
+            &[
+                "second_level_write_tool",
+                "session_and_revision_required",
+                "shared_writes_require_request_id",
+                "completion_input_returned_inline",
+            ][..],
+        ),
+        (
+            "verify.commit",
+            true,
+            &["verify", "verify install-hook"][..],
+            &[
+                "local_observations_or_database_free_rerun",
+                "baseline_fail_before_pass_after",
+            ][..],
+        ),
     ]
     .into_iter()
     .map(|(id, available, commands, limitations)| Capability {
@@ -674,21 +769,7 @@ pub fn run(args: &CapabilitiesArgs, json_output: bool) -> Result<()> {
         ));
     }
     let capabilities = catalog();
-    let mut unknown = Vec::new();
-    let mut unsupported = Vec::new();
-    for id in args.required.iter().collect::<BTreeSet<_>>() {
-        match capabilities.iter().find(|c| c.id == id) {
-            None => unknown.push(id.clone()),
-            Some(c) if !c.available => unsupported.push(id.clone()),
-            Some(_) => (),
-        }
-    }
-    if !unknown.is_empty() || !unsupported.is_empty() {
-        return Err(Error::CapabilityUnavailable {
-            unknown,
-            unsupported,
-        });
-    }
+    require_available(&capabilities, &args.required)?;
     // Deliberately no project path, environment lookup, database open or source scan.
     let value = json!({
         "ok": true,
@@ -702,8 +783,12 @@ pub fn run(args: &CapabilitiesArgs, json_output: bool) -> Result<()> {
             "schema_validation_required": true},
         "source_adapters": awr_source::SOURCE_ADAPTERS.iter().map(|id| json!({
             "id": id, "read": true,
-            "write_mode": match *id { "yaml-ledger-v1" => "lossless_supported_fields", "markdown-ledger-v1" => "stable_id_table_or_checklist", _ => "document_body_only" },
-            "lossless_field_write": matches!(*id, "yaml-ledger-v1" | "markdown-ledger-v1")
+            "write_mode": match *id {
+                "yaml-ledger-v1" | "yaml-directory-v1" => "lossless_supported_fields",
+                "markdown-ledger-v1" => "stable_id_table_or_checklist",
+                _ => "document_body_only",
+            },
+            "lossless_field_write": matches!(*id, "yaml-ledger-v1" | "yaml-directory-v1" | "markdown-ledger-v1")
         })).collect::<Vec<_>>(),
         "capabilities": capabilities,
         "source_write_performed": false,
@@ -736,4 +821,64 @@ pub fn run(args: &CapabilitiesArgs, json_output: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn require_available(capabilities: &[Capability], required: &[String]) -> Result<()> {
+    let mut unknown = Vec::new();
+    let mut unsupported = Vec::new();
+    for id in required.iter().collect::<BTreeSet<_>>() {
+        match capabilities.iter().find(|c| c.id == id) {
+            None => unknown.push(id.clone()),
+            Some(c) if !c.available => unsupported.push(id.clone()),
+            Some(_) => (),
+        }
+    }
+    if !unknown.is_empty() || !unsupported.is_empty() {
+        return Err(Error::CapabilityUnavailable {
+            unknown,
+            unsupported,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trust_and_example_check_capabilities_are_both_negotiable() {
+        let capabilities = catalog();
+        let required = [
+            "definition.example_checks".to_owned(),
+            "output.trust_field".to_owned(),
+        ];
+        require_available(&capabilities, &required).unwrap();
+        for id in required {
+            assert_eq!(
+                capabilities.iter().filter(|c| c.id == id).count(),
+                1,
+                "each negotiable capability must occur exactly once: {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn trust_capability_missing_from_legacy_catalog_returns_capability_unavailable() {
+        let legacy = catalog()
+            .into_iter()
+            .filter(|c| c.id != "output.trust_field")
+            .collect::<Vec<_>>();
+        let error = require_available(&legacy, &["output.trust_field".into()]).unwrap_err();
+        match error {
+            Error::CapabilityUnavailable {
+                unknown,
+                unsupported,
+            } => {
+                assert_eq!(unknown, ["output.trust_field"]);
+                assert!(unsupported.is_empty());
+            }
+            other => panic!("expected CapabilityUnavailable, got {other:?}"),
+        }
+    }
 }

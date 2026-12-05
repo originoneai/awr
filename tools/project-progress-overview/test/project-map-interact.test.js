@@ -17,6 +17,7 @@ const page = require('../public/project-map/page.js');
 const interact = require('../public/project-map/interact.js');
 const detail = require('../public/project-map/detail.js');
 const modelLib = require('../public/project-map/model.js');
+const demo = require('../public/project-map/demo.js');
 
 const source = h.readJson('states.json');
 const config = h.readJson('config.json');
@@ -477,6 +478,39 @@ test('the status chips filter by status, several at once, and the clear button r
   click(ctx.action('clear'));
   assert.equal(chip('blocked').getAttribute('aria-pressed'), 'false');
   assert.ok(ctx.cards('overview').every((k) => !has(ctx.card(k, 'overview'), 'pm-dim')));
+});
+
+test('goal chips keep tasks of the selected goals, and search matches a goal title', () => {
+  const built = demo.buildDemo(h.tFor('en'));
+  const ctx = boot({ snapshot: built.snapshot, cfg: built.config });
+  const chip = (id) => ctx.container.querySelector(`[data-pm-goal="${id}"]`);
+  assert.equal(chip('DEMO-G-ONE').textContent, 'Demo goal one: build solid foundations');
+  assert.equal(chip('DEMO-G-TWO').textContent, 'Demo goal two: extend to integration and release');
+  for (const view of ['overview', 'mainline', 'explore']) {
+    assert.match(ctx.card('DEMO-A-004', view).textContent, /Goal: Demo goal one/);
+    assert.match(ctx.card('DEMO-A-008', view).textContent, /Goal: Demo goal two/);
+  }
+  click(chip('DEMO-G-ONE'));
+  assert.equal(chip('DEMO-G-ONE').getAttribute('aria-pressed'), 'true');
+  assert.equal(ctx.action('clear').hidden, false);
+  for (const k of ctx.cards('overview')) {
+    const goals = ctx.app.model.nodes.get(k).goals || [];
+    assert.equal(has(ctx.card(k, 'overview'), 'pm-dim'), !goals.includes('DEMO-G-ONE'), k);
+  }
+  const row = (key) => ctx.container.querySelector(`tr[data-key="${key}"]`);
+  assert.equal(row('DEMO-A-004').hidden, false);
+  assert.equal(row('DEMO-A-008').hidden, true);
+  assert.equal(row('DEMO-A-010').hidden, true);
+  click(chip('DEMO-G-TWO'));
+  assert.equal(has(ctx.card('DEMO-A-008', 'overview'), 'pm-dim'), false);
+  click(ctx.action('clear'));
+  assert.equal(chip('DEMO-G-ONE').getAttribute('aria-pressed'), 'false');
+  assert.ok(ctx.cards('overview').every((k) => !has(ctx.card(k, 'overview'), 'pm-dim')));
+  const input = ctx.container.querySelector('[data-pm-search]');
+  input.value = 'solid foundations';
+  dom.fire(input, 'input');
+  assert.equal(has(ctx.card('DEMO-A-004'), 'pm-dim'), false);
+  assert.equal(has(ctx.card('DEMO-A-008'), 'pm-dim'), true);
 });
 
 test('an executor chip shows only that agent\'s work, and pressing it again lets go', () => {

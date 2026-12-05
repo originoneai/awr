@@ -21,6 +21,13 @@ pub(crate) const NAMES: [&str; 7] = [
     "awr_session_claim",
 ];
 
+pub(crate) fn requires_resolved_wait(name: &str) -> bool {
+    matches!(
+        name,
+        "awr_work_transition" | "awr_work_check" | "awr_session_resume"
+    )
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
@@ -277,8 +284,7 @@ pub(crate) fn call(root: &Path, name: &str, args: Value, client: &str) -> Result
                 Some(branch) => store.resolve_branch(project.id, &branch)?,
                 None => project.current_branch_id,
             };
-            let (started, event) = store.start_bound_session(
-                project.id,
+            let (started, event) = Runtime::attach(&mut store, project.id)?.start_bound_session(
                 args.expected_revision,
                 SessionDraft {
                     work_item_key: Some(args.work),

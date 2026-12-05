@@ -3,8 +3,12 @@ mod agent_completion;
 pub(crate) use agent_completion::verify_execution as verify_integration_execution;
 mod artifact_input;
 mod result_binding;
+pub(crate) use result_binding::{
+    Subject as ResultBindingSubject, require_for_prepare as require_result_binding_for_prepare,
+};
 
 use super::*;
+use crate::BindingStage;
 use crate::review::simulated_member;
 use crate::review::{
     evidence_digest, legacy_pr_snapshot, required_dependencies_covered, resolve_person_id,
@@ -64,7 +68,22 @@ pub(super) struct OpenReview {
     session_id: String,
     expected_session_version: String,
     evidence_id: String,
+    requested_reviewer: Option<RequestedReviewer>,
 }
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum RequestedReviewer {
+    Member { person_id: String },
+    Role { role: ReviewerDuty },
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReviewerDuty {
+    Reviewer,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Decide {
@@ -1147,6 +1166,19 @@ async fn open(
     if !identity(&a.evidence_id) {
         return Err(invalid());
     }
+    let requested_reviewer = a.requested_reviewer.unwrap_or(RequestedReviewer::Role {
+        role: ReviewerDuty::Reviewer,
+    });
+    if let RequestedReviewer::Member { person_id } = &requested_reviewer {
+        if !identity(person_id) {
+            return Err(invalid());
+        }
+        let reviewers = crate::workstream_read::reviews::reviewers(tx, tenant, project).await?;
+        if !reviewers.contains_key(person_id) {
+            return Err(PgError::Forbidden);
+        }
+    }
+    let requested_reviewer = json!(requested_reviewer);
     let row = tx
         .query_opt(
             "SELECT work_id, contract_hash, digest, execution_id, output_digest, execution_result_digest, member_origins_json, created_by, input_digest
@@ -1179,6 +1211,7 @@ async fn open(
             declared: execution_result_digest.as_deref(),
             artifact: artifact_digest.as_deref(),
         },
+        BindingStage::Open,
     )
     .await?;
     crate::delivery_sync::review_submission::require(
@@ -1266,8 +1299,8 @@ async fn open(
             tenant_id, project_id, id, work_id, round_index, bundle_hash,
             contract_hash, author_actor_id, state, author_person_id, evidence_id,
             execution_id, artifact_digest, execution_result_digest, author_client_id, member_origins_json,
-            governance_binding)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open',$9,$10,$11,$12,$13,$14,$15,$16)",
+            governance_binding, requested_reviewer)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open',$9,$10,$11,$12,$13,$14,$15,$16,$17)",
         &[
             &tenant,
             &project,
@@ -1285,6 +1318,7 @@ async fn open(
             &auth.client_id,
             &member_origins_json,
             &governance,
+            &requested_reviewer,
         ],
     )
     .await?;
@@ -1301,6 +1335,7 @@ async fn open(
         data: json!({
             "round_id": id,
             "round_index": round_index,
+            "requested_reviewer": requested_reviewer,
             "bundle_hash": digest_v,
             "contract_hash": contract_hash,
             "evidence_id": a.evidence_id,
@@ -1317,6 +1352,7 @@ async fn open(
                 "bundle_hash": digest_v,
                 "evidence_id": a.evidence_id,
                 "author_person_id": author_person,
+                "requested_reviewer": requested_reviewer,
             }),
         )],
     };
@@ -1516,6 +1552,7 @@ async fn decide(
                     declared: bound.get::<_, Option<String>>(2).as_deref(),
                     artifact: bound.get::<_, Option<String>>(1).as_deref(),
                 },
+                BindingStage::Decide,
             )
             .await?;
         }
@@ -2752,6 +2789,19 @@ pub(crate) async fn inspect_evidence(
     }}))
 }
 
+pub(crate) const REVIEW_EVIDENCE_SCOPE_UNAVAILABLE: &str = "not_in_review_work_scope";
+
+/// The recorded decision describes a role in this review, not current membership permissions.
+pub(crate) fn review_decision_role(approval_basis: &str) -> Option<&'static str> {
+    match approval_basis {
+        "human_independent_review" => Some("independent_reviewer"),
+        "human_author_self_review" => Some("author_reviewer"),
+        "agent_review" => Some("agent_reviewer"),
+        "simulated_member_independent_review" => Some("simulated_member_reviewer"),
+        _ => None,
+    }
+}
+
 async fn inspect_review_evidence_provenance(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -2819,7 +2869,7 @@ async fn inspect_review_evidence_provenance(
             "author_self_report":Value::Null,
             "review_contract_matches_current":contract_matches_current,
             "currentness":if contract_matches_current {"current_contract"} else {"stale_contract"},
-            "evidence_inspection":unavailable("not_in_review_work_scope"),
+            "evidence_inspection":unavailable(REVIEW_EVIDENCE_SCOPE_UNAVAILABLE),
             "execution_inspection":unavailable("no_exact_bound_evidence"),
             "boundary":boundary,
         }));
@@ -2948,7 +2998,8 @@ pub(crate) async fn inspect_review(
         .query_opt(
             "SELECT id, work_id, round_index, bundle_hash, contract_hash, state,
                     author_actor_id, author_person_id, evidence_id, execution_id,
-                    artifact_digest, execution_result_digest, author_client_id, member_origins_json
+                    artifact_digest, execution_result_digest, author_client_id, member_origins_json,
+                    COALESCE(requested_reviewer, jsonb_build_object('kind','role','role','reviewer'))
              FROM awr_team.review_rounds
              WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             &[&tenant, &project, &round_id],
@@ -2961,11 +3012,19 @@ pub(crate) async fn inspect_review(
     let decisions = tx
         .query(
             "SELECT decision, reviewer_actor_id, reviewer_person_id, independence_kind, reason,
-                    approval_basis, reviewer_client_id, id, member_review_basis_json
+                    approval_basis, reviewer_client_id, id, member_review_basis_json,
+                    (extract(epoch FROM created_at)*1000)::bigint
              FROM awr_team.review_decisions
              WHERE tenant_id=$1 AND project_id=$2 AND review_round_id=$3
-             ORDER BY created_at ASC",
-            &[&tenant, &project, &round_id],
+               AND work_id=$4 AND bundle_hash=$5
+             ORDER BY created_at ASC,id ASC",
+            &[
+                &tenant,
+                &project,
+                &round_id,
+                &expected_work,
+                &row.get::<_, String>(3),
+            ],
         )
         .await?;
     let mut data = json!({"review":{
@@ -2982,6 +3041,7 @@ pub(crate) async fn inspect_review(
         "artifact_digest": row.get::<_,Option<String>>(10),
         "execution_result_digest": row.get::<_,Option<String>>(11),
         "author_client_id": row.get::<_,Option<String>>(12),
+        "requested_reviewer": row.get::<_,Value>(14),
         "decisions": decisions.iter().map(|d| {
             let mut item = json!({
             "decision": d.get::<_,String>(0),
@@ -2992,6 +3052,8 @@ pub(crate) async fn inspect_review(
             "approval_basis": d.get::<_,String>(5),
             "reviewer_client_id": d.get::<_,Option<String>>(6),
             "decision_id": d.get::<_,String>(7),
+            "decided_at_unix_ms":d.get::<_,i64>(9),
+            "reviewer_role":review_decision_role(&d.get::<_,String>(5)),
             "human_approval": matches!(d.get::<_,String>(5).as_str(), "human_independent_review" | "human_author_self_review") && d.get::<_,String>(0)=="approve",
             "team_independent_acceptance": d.get::<_,String>(3)=="team_independent" && d.get::<_,String>(0)=="approve",
             });
@@ -3020,6 +3082,7 @@ pub(crate) async fn inspect_review(
         row.get::<_, Option<String>>(11).as_deref(),
     )
     .await?;
+    let decision_due = row.get::<_, String>(5) == "open";
     data["review"]["submission"] = crate::delivery_sync::review_submission::inspect(
         tx,
         tenant,
@@ -3028,6 +3091,7 @@ pub(crate) async fn inspect_review(
         &work,
         evidence.as_deref(),
         Some(row.get::<_, String>(3).as_str()),
+        decision_due,
     )
     .await?;
     if let Some(findings) = crate::review_findings::block(tx, tenant, project, &work).await? {

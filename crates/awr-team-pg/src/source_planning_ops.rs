@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-const RECEIPT_PROTOCOL: &str = "awr-team-planning-command-v1";
+pub(super) const RECEIPT_PROTOCOL: &str = "awr-team-planning-command-v1";
 
 fn planning_protocol_v1() -> u32 {
     1
@@ -75,6 +75,19 @@ pub struct PlanningApproveRequest {
     pub request_id: String,
     pub candidate_id: String,
     pub candidate_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_person_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanningRejectRequest {
+    #[serde(default = "planning_protocol_v1")]
+    pub protocol_version: u32,
+    pub request_id: String,
+    pub candidate_id: String,
+    pub candidate_digest: String,
+    pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_person_id: Option<String>,
 }
@@ -186,7 +199,7 @@ fn action_for_planning_op(op: &str) -> PgResult<awr_team::Action> {
     match op {
         "planning.propose" => Ok(awr_team::Action::PlanningPropose),
         "planning.edit_draft" => Ok(awr_team::Action::PlanningEditDraft),
-        "planning.approve" => Ok(awr_team::Action::PlanningApprove),
+        "planning.approve" | "planning.reject" => Ok(awr_team::Action::PlanningApprove),
         "planning.publish" | "planning.activate" => Ok(awr_team::Action::PlanningPublish),
         other => Err(PgError::Protocol(format!(
             "unsupported planning op '{other}'"
@@ -204,11 +217,48 @@ enum PlanningReservation {
     },
 }
 
+fn planning_decision_result(
+    attempt: super::planning::PlanningDecisionAttempt,
+    candidate_id: &str,
+    candidate_digest: &str,
+) -> Value {
+    use super::planning::PlanningDecisionAttempt;
+    let (code, reason) = match attempt {
+        PlanningDecisionAttempt::Recorded(result) => return result,
+        PlanningDecisionAttempt::SourceBaselineChanged => (
+            "PlanningBaselineChanged",
+            "the retained draft is bound to an earlier source baseline",
+        ),
+        PlanningDecisionAttempt::CandidateChanged => (
+            "PlanningCandidateChanged",
+            "the submitted digest does not match the current draft",
+        ),
+        PlanningDecisionAttempt::CandidateClosed => (
+            "PlanningCandidateClosed",
+            "the candidate already has a decision or is no longer a draft",
+        ),
+    };
+    json!({
+        "outcome":"known_rejection", "code":code,
+        "candidate_id":candidate_id, "candidate_digest":candidate_digest,
+        "decision_written":false, "approval_written":false,
+        "effect_basis":"this_planning_decision_attempt",
+        "guidance":{
+            "when":reason,
+            "because":["the authorized decision transaction rolled back before any decision write"],
+            "action":{"op":"planning.preview","candidate_id":candidate_id,
+                "note":"Review the current candidate. Create a fresh draft if a change is still needed, then use a new decision request. Do not retry this refused intent or treat it as a plan decision."},
+            "recheck_on":"a fresh draft, source change or authority change"
+        }
+    })
+}
+
 #[derive(Clone, Copy)]
 enum PlanningInput<'a> {
     Suggest(&'a PlanningSuggestRequest),
     Draft(&'a PlanningDraftRequest),
     Approve(&'a PlanningApproveRequest),
+    Reject(&'a PlanningRejectRequest),
 }
 
 impl PlanningDraftRequest {
@@ -334,15 +384,26 @@ pub(crate) async fn read_planning_command_receipt(
     let completed = row.get::<_, String>(6) == "completed";
     if row.get::<_, String>(0) == "planning.activate" {
         let outcome =
-            super::writeback::journal::outcome_in_tx(tx, tenant_id, project_id, request_id)
-                .await?
-                .ok_or(PgError::SourceDivergence)?;
-        if !completed || outcome["applied"] != true {
-            return Ok(Some(
-                json!({"protocol":RECEIPT_PROTOCOL,"request_id":request_id,"op":"planning.activate",
-                "already_recorded":false,"result":null,"writeback":outcome,
-                "next_step":"inspect the durable phase and original confirmation before recovery; unconfirmed phases are not applied"}),
-            ));
+            super::writeback::journal::outcome_in_tx(tx, tenant_id, project_id, request_id).await?;
+        if let Some(outcome) = outcome {
+            if !completed || outcome["applied"] != true {
+                return Ok(Some(
+                    json!({"protocol":RECEIPT_PROTOCOL,"request_id":request_id,"op":"planning.activate",
+                    "already_recorded":false,"result":null,"writeback":outcome,
+                    "next_step":"inspect the durable phase and original confirmation before recovery; unconfirmed phases are not applied"}),
+                ));
+            }
+        } else if !completed {
+            return Ok(Some(json!({
+                "protocol":RECEIPT_PROTOCOL,"request_id":request_id,"op":"planning.activate",
+                "request_hash":row.get::<_,String>(1),"status":"reserved",
+                "already_recorded":false,"result":null,"writeback":"absent",
+                "next_step":format!("Retry the identical planning.publish operation and payload with this request_id. If it still fails without a writeback journal, ask the schema owner to run awr-server access writeback-inspect --tenant-id {tenant_id} --project-id {project_id} --request-id {request_id}.")
+            })));
+        } else if super::writeback::unlogged::recorded_decision(&row.get::<_, Value>(4), request_id)
+            .is_none()
+        {
+            return Err(PgError::SourceDivergence);
         }
     }
     if !completed {
@@ -378,14 +439,28 @@ async fn require_activation_confirmation(
     request_id: &str,
     op: &str,
 ) -> PgResult<()> {
-    if op == "planning.activate"
-        && !super::writeback::journal::outcome_in_tx(tx, tenant_id, project_id, request_id)
-            .await?
-            .is_some_and(|outcome| outcome["applied"] == true)
-    {
-        return Err(PgError::SourceDivergence);
+    if op != "planning.activate" {
+        return Ok(());
     }
-    Ok(())
+    if super::writeback::journal::outcome_in_tx(tx, tenant_id, project_id, request_id)
+        .await?
+        .is_some_and(|outcome| outcome["applied"] == true)
+    {
+        return Ok(());
+    }
+    let body = tx
+        .query_opt(
+            "SELECT result_json FROM awr_team.planning_command_receipts
+             WHERE tenant_id=$1 AND project_id=$2 AND request_id=$3 AND status='completed'",
+            &[&tenant_id, &project_id, &request_id],
+        )
+        .await?;
+    if body.is_some_and(|row| {
+        super::writeback::unlogged::recorded_decision(&row.get::<_, Value>(0), request_id).is_some()
+    }) {
+        return Ok(());
+    }
+    Err(PgError::SourceDivergence)
 }
 
 impl SourceStore {
@@ -452,6 +527,15 @@ impl SourceStore {
                 .await?;
         }
         bind_workstream_scope(&tx, tenant_id, project_id).await?;
+        if let Some(PlanningInput::Reject(req)) = input {
+            let candidate =
+                super::planning::load_candidate(&tx, tenant_id, project_id, &req.candidate_id)
+                    .await?;
+            super::planning::authorize_candidate_readable_scope(
+                &tx, &auth, tenant_id, project_id, &candidate,
+            )
+            .await?;
+        }
         let existing = tx
             .query_opt(
                 "SELECT request_hash, status, result_json, actor_id, client_id
@@ -498,6 +582,7 @@ impl SourceStore {
                 PlanningInput::Suggest(req) => req.author_person_id.as_deref(),
                 PlanningInput::Draft(req) => req.author_person_id.as_deref(),
                 PlanningInput::Approve(req) => req.author_person_id.as_deref(),
+                PlanningInput::Reject(req) => req.author_person_id.as_deref(),
             };
             awr_team::attested_actor_person(&auth.actor_id, asserted).map_err(|_| {
                 PgError::Protocol("planning_input/author_person_id/actor_mismatch".into())
@@ -505,13 +590,15 @@ impl SourceStore {
             if let PlanningInput::Draft(req) = input {
                 match req.mode.as_str() {
                     "create" => {
+                        let create = req.create_input(domain_id);
+                        // A create naming an existing candidate id is refused here, before
+                        // this request is reserved, unless it is that candidate's creation.
+                        super::planning::existing_candidate_for_create(
+                            &tx, tenant_id, project_id, &auth, &create, domain_id,
+                        )
+                        .await?;
                         super::planning::prepare_candidate_create(
-                            &tx,
-                            tenant_id,
-                            project_id,
-                            &auth,
-                            &req.create_input(domain_id),
-                            domain_id,
+                            &tx, tenant_id, project_id, &auth, &create, domain_id,
                         )
                         .await?;
                     }
@@ -775,6 +862,21 @@ impl SourceStore {
         req: &PlanningDraftRequest,
     ) -> PgResult<Value> {
         require_request_id(&req.request_id)?;
+        // Both refusals depend on the payload alone, so no receipt can exist for them: they come
+        // before the command lock and before any receipt is reserved.
+        match req.mode.as_str() {
+            "create" => {}
+            "edit" => {
+                if req
+                    .candidate_id
+                    .as_deref()
+                    .is_none_or(|id| id.trim().is_empty())
+                {
+                    return Err(PgError::planning_draft_candidate_required());
+                }
+            }
+            _ => return Err(PgError::planning_draft_mode_invalid()),
+        }
         self.with_planning_command_lock(
             tenant_id,
             project_id,
@@ -908,13 +1010,23 @@ impl SourceStore {
         req: &PlanningApproveRequest,
     ) -> PgResult<Value> {
         require_request_id(&req.request_id)?;
-        self.with_planning_command_lock(
-            tenant_id,
-            project_id,
-            &req.request_id,
-            self.planning_approve_locked(tenant_id, project_id, bearer, req),
-        )
-        .await
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let result = self
+                .with_planning_command_lock(
+                    tenant_id,
+                    project_id,
+                    &req.request_id,
+                    self.planning_approve_locked(tenant_id, project_id, bearer, req),
+                )
+                .await;
+            // Retry only a PostgreSQL-proven rollback. A connection loss keeps
+            // its unknown outcome and the original durable recovery path.
+            if attempts == 3 || !result.as_ref().is_err_and(|error| error.is_retryable()) {
+                return result;
+            }
+        }
     }
 
     async fn planning_approve_locked(
@@ -956,15 +1068,23 @@ impl SourceStore {
         {
             existing
         } else {
-            self.approve_planning_candidate(
-                tenant_id,
-                project_id,
-                bearer,
-                &req.candidate_id,
-                &req.candidate_digest,
-                req.author_person_id.as_deref(),
-            )
-            .await?
+            let bind = super::planning::PlanningCommandBind {
+                request_id: req.request_id.clone(),
+                op: "planning.approve".into(),
+                request_hash: hash.clone(),
+            };
+            let attempt = self
+                .approve_planning_attempt(
+                    tenant_id,
+                    project_id,
+                    bearer,
+                    &req.candidate_id,
+                    &req.candidate_digest,
+                    req.author_person_id.as_deref(),
+                    Some(&bind),
+                )
+                .await?;
+            planning_decision_result(attempt, &req.candidate_id, &req.candidate_digest)
         };
         self.finalize_planning_receipt(
             tenant_id,
@@ -976,6 +1096,185 @@ impl SourceStore {
             result,
         )
         .await
+    }
+
+    /// Explicitly reject an unchanged draft under the existing planning decision authority.
+    pub async fn planning_reject(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        bearer: &str,
+        req: &PlanningRejectRequest,
+    ) -> PgResult<Value> {
+        require_request_id(&req.request_id)?;
+        require_protocol(req.protocol_version)?;
+        if !identity(&req.candidate_id)
+            || req.candidate_digest.len() != 64
+            || !req
+                .candidate_digest
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || req.reason.trim().is_empty()
+            || req.reason.len() > 4096
+            || req.reason.contains('\0')
+        {
+            return Err(PgError::Protocol("invalid planning rejection".into()));
+        }
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let result = self
+                .with_planning_command_lock(
+                    tenant_id,
+                    project_id,
+                    &req.request_id,
+                    self.planning_reject_locked(tenant_id, project_id, bearer, req),
+                )
+                .await;
+            if attempts == 3 || !result.as_ref().is_err_and(|error| error.is_retryable()) {
+                return result;
+            }
+        }
+    }
+
+    async fn planning_reject_locked(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        bearer: &str,
+        req: &PlanningRejectRequest,
+    ) -> PgResult<Value> {
+        let intent = serde_json::to_value(req)
+            .map_err(|_| PgError::Protocol("invalid planning rejection".into()))?;
+        let hash = intent_hash("planning.reject", &intent)?;
+        let reserved = self
+            .reserve_planning_receipt(
+                tenant_id,
+                project_id,
+                bearer,
+                &req.request_id,
+                "planning.reject",
+                &hash,
+                &req.candidate_id,
+                &json!({}),
+                Some(PlanningInput::Reject(req)),
+            )
+            .await?;
+        if let PlanningReservation::Completed(existing) = reserved {
+            return Ok(existing);
+        }
+        let attempt = self
+            .reject_planning_attempt(tenant_id, project_id, bearer, req, &hash)
+            .await?;
+        let result = planning_decision_result(attempt, &req.candidate_id, &req.candidate_digest);
+        self.finalize_planning_receipt(
+            tenant_id,
+            project_id,
+            bearer,
+            &req.request_id,
+            "planning.reject",
+            &hash,
+            result,
+        )
+        .await
+    }
+
+    /// A fresh activation must prove its deterministic package fits before any
+    /// reservation or publication is committed. Existing reservations retain the
+    /// original recovery path and immutable request binding.
+    async fn preflight_fresh_activation(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        bearer: &str,
+        req: &PlanningPublishRequest,
+        request_hash: &str,
+    ) -> PgResult<()> {
+        let mut client = self.connect().await?;
+        crate::check_schema(&client).await?;
+        let tx = client.transaction().await?;
+        let mut auth = authenticate(&tx, tenant_id, project_id, bearer).await?;
+        crate::delegation_auth::authorize_project_action(
+            &tx,
+            &mut auth,
+            project_id,
+            awr_team::Action::PlanningPublish,
+        )
+        .await?;
+        bind_workstream_scope(&tx, tenant_id, project_id).await?;
+        let existing = tx
+            .query_opt(
+                "SELECT request_hash,actor_id,client_id FROM awr_team.planning_command_receipts
+                 WHERE tenant_id=$1 AND project_id=$2 AND request_id=$3",
+                &[&tenant_id, &project_id, &req.request_id],
+            )
+            .await?;
+        if let Some(row) = existing {
+            if row.get::<_, String>(0) != request_hash
+                || row.get::<_, String>(1) != auth.actor_id
+                || row.get::<_, String>(2) != auth.client_id
+            {
+                return Err(PgError::IdempotencyConflict);
+            }
+            tx.commit().await?;
+            return Ok(());
+        }
+        let candidate =
+            super::planning::load_candidate(&tx, tenant_id, project_id, &req.candidate_id).await?;
+        super::planning::authorize_candidate_readable_scope(
+            &tx, &auth, tenant_id, project_id, &candidate,
+        )
+        .await?;
+        let digest = candidate
+            .candidate_digest()
+            .map_err(|_| PgError::StaleApproval)?;
+        let pending_publication = tx
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM awr_team.planning_publish_receipts
+                 WHERE tenant_id=$1 AND project_id=$2 AND candidate_id=$3
+                   AND candidate_digest=$4 AND source_writeback_pending)",
+                &[
+                    &tenant_id,
+                    &project_id,
+                    &req.candidate_id,
+                    &req.candidate_digest,
+                ],
+            )
+            .await?
+            .get::<_, bool>(0);
+        if digest != req.candidate_digest
+            || !matches!(
+                candidate.state,
+                awr_team::CandidateState::Approved | awr_team::CandidateState::Published
+            )
+            || (candidate.state == awr_team::CandidateState::Published && !pending_publication)
+        {
+            tx.commit().await?;
+            return Ok(());
+        }
+        let source = tx
+            .query_one(
+                "SELECT s.source_ref_json FROM awr_team.projects p
+                 JOIN awr_team.source_snapshots s ON s.tenant_id=p.tenant_id
+                   AND s.project_id=p.id AND s.id=p.active_snapshot_id
+                 WHERE p.tenant_id=$1 AND p.id=$2",
+                &[&tenant_id, &project_id],
+            )
+            .await?;
+        let source_ref: Value = source.get(0);
+        let binding: SoleSourceBinding = serde_json::from_value(
+            source_ref
+                .get("sole_source")
+                .cloned()
+                .filter(|value| !value.is_null())
+                .ok_or_else(|| {
+                    PgError::Protocol("active source lacks sole_source binding".into())
+                })?,
+        )
+        .map_err(|e| PgError::Protocol(format!("invalid registered sole_source: {e}")))?;
+        let changes = candidate.changes.clone();
+        tx.commit().await?;
+        super::writeback::preflight_candidate_package(&binding, project_id, &changes)
     }
 
     pub async fn planning_publish(
@@ -1041,6 +1340,10 @@ impl SourceStore {
             "planning.publish"
         };
         let hash = intent_hash(op, &intent)?;
+        if req.activate && req.impact_proven {
+            self.preflight_fresh_activation(tenant_id, project_id, bearer, req, &hash)
+                .await?;
+        }
         let reserved = self
             .reserve_planning_receipt(
                 tenant_id,
@@ -1093,6 +1396,11 @@ impl SourceStore {
                     .ok_or_else(|| PgError::Protocol("publish receipt missing".into()))?
                     .to_string()
             };
+            if abort == Some("after_publication_before_journal") {
+                return Err(PgError::Protocol(
+                    "injected writeback interruption: after_publication_before_journal".into(),
+                ));
+            }
             let activated = self
                 .activate_planning_writeback_registered_inner(
                     tenant_id,

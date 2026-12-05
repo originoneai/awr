@@ -7,6 +7,8 @@ use std::{collections::BTreeMap, path::Path};
 
 #[derive(Debug, Subcommand)]
 pub enum WorkCommand {
+    /// Preview activation of a draft, then accept the reviewed source and revision.
+    Activate(crate::work_activate::ActivateArgs),
     /// Preview a small edit by work ID; apply the reviewed change without editing YAML.
     Edit(crate::work_edit::EditArgs),
     /// Inspect dependencies, impact, readiness and claims without admitting execution.
@@ -39,7 +41,12 @@ pub enum WorkCommand {
     Prepare(crate::work_prepare::PrepareArgs),
     /// Validate a real report and derive evidence metadata without registering or completing.
     PrepareCompletion(crate::work_prepare::CompletionArgs),
-    /// Preview or accept one new source-backed, non-executable task draft.
+    /// Run example checks directly and record results, or inspect their recorded status.
+    Check(crate::work_check::CheckArgs),
+    /// Preview or accept a source-backed draft, optionally attempting activation.
+    #[command(
+        after_help = "Example: awr work create --title 'Review a report' --request-key review-report --acceptance 'The report is reviewed' --goal GUIDE --next-action 'Read the report' --activate"
+    )]
     Create(crate::work_create::CreateArgs),
     /// Read the durable outcome for a stable creation request without applying it.
     CreateStatus(crate::work_create::StatusArgs),
@@ -244,6 +251,31 @@ pub fn status_with_scope(
         ));
     }
     let root = root.canonicalize()?;
+    if let Some(binding) = crate::team::binding::load_project_binding(&root)? {
+        let companion = awr_store::LocalCompanionStore::summary_if_exists(&root)?;
+        let next_action = "Project uses Team authority; run `awr team status` or `awr team work next` for live Team state, and `awr personal list` for private local items.";
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "authority_mode": "team_connected",
+                    "team_binding": binding.summary_json(),
+                    "local_companion": companion,
+                    "next_action": next_action,
+                }))?
+            );
+        } else {
+            println!(
+                "Project uses Team authority ({}, {}).\nLocal companion: {} active binding(s), {} open personal item(s).\nNext: {next_action}",
+                binding.project_key,
+                binding.mcp_url,
+                companion.active_bindings,
+                companion.open_notes
+            );
+        }
+        return Ok(());
+    }
     let query = match QueryProject::open_read(&root, cached) {
         Ok(query) => query,
         Err(error) => {
@@ -307,46 +339,65 @@ pub fn status_with_scope(
             println!("{}", serde_json::to_string(&value)?);
         } else if action_view {
             println!(
-                "Project: {} | {} selected\nContinue: {} | Claimable: {} | Waiting: {} | Blocked: {}\nNext: {}",
+                "{} — {} to continue · {} claimable · {} waiting · {} blocked\n",
                 query.project.name,
-                value["total"],
                 value["current_total"],
                 value["ready_count"],
                 value["waiting_count"],
                 value["blocked_count"],
-                value["guidance"]["next_action"].as_str().unwrap_or("")
             );
-            for bucket in ["current", "ready", "waiting", "blocked"] {
-                for item in value[bucket].as_array().into_iter().flatten() {
-                    println!(
-                        "  {bucket}: {} — {}",
+            let now = now_millis()?;
+            let mut trusts = vec![];
+            for (bucket, label, total) in [
+                ("current", "Continue", "current_total"),
+                ("ready", "Claimable", "ready_count"),
+                ("waiting", "Waiting", "waiting_count"),
+                ("blocked", "Blocked", "blocked_count"),
+            ] {
+                let Some(items) = value[bucket].as_array().filter(|items| !items.is_empty()) else {
+                    continue;
+                };
+                println!("{label} ({} of {})", items.len(), value[total]);
+                for item in items {
+                    let (line, trust) = compact_work_line(
                         item["key"].as_str().unwrap_or(""),
-                        item["next_action"].as_str().unwrap_or("Inspect work show")
+                        item["next_action"].as_str().unwrap_or("Inspect work show"),
+                        &item["progress"],
+                        now,
                     );
-                    if value["progress"].is_null() {
-                        print_progress(&item["progress"], None);
-                    }
+                    println!("{line}");
+                    trusts.push(trust);
                 }
             }
-            for gap in value["organization"]["gaps"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
+            if let Ok(interrupted) = serde_json::from_value::<InterruptedSessionsReport>(
+                value["interrupted_sessions"].clone(),
+            ) {
+                if interrupted.total > 0 {
+                    println!(
+                        "Interrupted ({} resumable now, {} later)",
+                        interrupted.resumable_now.len(),
+                        interrupted.resumable_later.len()
+                    );
+                    crate::recovery::print_interrupted_group(
+                        "  Resumable now",
+                        &interrupted.resumable_now,
+                    );
+                    crate::recovery::print_interrupted_group(
+                        "  Resumable later",
+                        &interrupted.resumable_later,
+                    );
+                }
+            }
+            if let Some(key) = value["suggested_work"]["key"].as_str() {
+                println!("\nNext: awr work prepare {key}");
+            } else {
                 println!(
-                    "  {} [{}]: {}",
-                    gap["code"].as_str().unwrap_or(""),
-                    gap["target"].as_str().unwrap_or(""),
-                    gap["detail"].as_str().unwrap_or("")
+                    "\nNext: {}",
+                    value["guidance"]["next_action"].as_str().unwrap_or("")
                 );
             }
-            println!(
-                "History: {} source-completed; {} not checked in this query; {} failed verification; {} checks blocked.\nDetails: awr work show KEY; awr status --view full; awr intake inspect --source-sha SHA",
-                value["history"]["source_completed"],
-                value["history"]["not_checked"],
-                value["history"]["verification_failed"],
-                value["history"]["check_blocked"]
-            );
+            println!("More: awr work show <KEY> · awr status --view full");
+            print_compact_legend(&trusts);
         } else {
             println!(
                 "Project: {} | {} selected | {} active | {} ready | {} not selectable\nNext: {}\nDetails: awr status --view full; awr work show KEY",
@@ -371,7 +422,7 @@ pub fn status_with_scope(
                 }
             }
         }
-        if !json_output && !value["progress"].is_null() {
+        if !json_output && !action_view && !value["progress"].is_null() {
             print_progress(&value["progress"], None);
         }
         return query.finish();
@@ -439,6 +490,13 @@ pub fn status_with_scope(
     value["next_action"] = json!(next);
     value["suggested_work"] = focus.map(work_brief).unwrap_or(Value::Null);
     value["organization"] = json!(organization);
+    let interrupted =
+        query
+            .store
+            .interrupted_sessions(query.project.id, branch_id, now_millis()?)?;
+    if interrupted.total > 0 {
+        value["interrupted_sessions"] = json!(interrupted);
+    }
     query.check_revision()?;
     if json_output {
         println!("{}", serde_json::to_string_pretty(&value)?);
@@ -468,6 +526,100 @@ pub fn status_with_scope(
         println!("{}", organization.rendered());
     }
     query.finish()
+}
+
+fn compact_work_line(key: &str, fallback: &str, progress: &Value, now: i64) -> (String, Trust) {
+    let source = &progress["source_next_action"];
+    let checkpoint = &progress["latest_checkpoint_next_action"];
+    let source_at = source["projected_at"].as_i64();
+    let checkpoint_at = checkpoint["recorded_at"].as_i64();
+    let (observation, trust, timestamp) = match (source_at, checkpoint_at) {
+        (Some(source_at), Some(checkpoint_at)) if checkpoint_at > source_at => {
+            (checkpoint, Trust::Reported, Some(checkpoint_at))
+        }
+        _ => (source, Trust::Source, source_at),
+    };
+    let action = public_summary(observation["text"].as_str().unwrap_or(fallback), 90)
+        .unwrap_or_else(|_| SENSITIVE_CONTENT_WITHHELD.into());
+    let age = timestamp
+        .map(|timestamp| {
+            let seconds = now.saturating_sub(timestamp).max(0) / 1000;
+            let (count, unit) = match seconds {
+                0..60 => (seconds, "s"),
+                60..3600 => (seconds / 60, "m"),
+                3600..86400 => (seconds / 3600, "h"),
+                _ => (seconds / 86400, "d"),
+            };
+            format!(", {count}{unit}")
+        })
+        .unwrap_or_default();
+    (
+        format!("  {key}  {action}  [{}{age}]", trust.marker()),
+        trust,
+    )
+}
+
+fn print_compact_legend(trusts: &[Trust]) {
+    let legends = [
+        Trust::Source,
+        Trust::Reported,
+        Trust::Recorded,
+        Trust::Verified,
+        Trust::Reviewed,
+    ]
+    .into_iter()
+    .filter(|trust| trusts.contains(trust))
+    .map(|trust| format!("[{}] = {}", trust.marker(), trust.legend()))
+    .collect::<Vec<_>>();
+    if !legends.is_empty() {
+        println!("{}", legends.join(" "));
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+
+    #[test]
+    fn compact_age_uses_seconds_minutes_hours_and_days() {
+        let progress = json!({"source_next_action":{"text":"Review", "projected_at":1000}});
+        for (elapsed, age) in [
+            (0, "0s"),
+            (59, "59s"),
+            (60, "1m"),
+            (3599, "59m"),
+            (3600, "1h"),
+            (86399, "23h"),
+            (86400, "1d"),
+            (518400, "6d"),
+        ] {
+            let (line, trust) =
+                compact_work_line("W", "Fallback", &progress, 1000 + elapsed * 1000);
+            assert_eq!(line, format!("  W  Review  [ledger, {age}]"));
+            assert_eq!(trust, Trust::Source);
+        }
+        assert_eq!(
+            compact_work_line("W", "Fallback", &progress, 0).0,
+            "  W  Review  [ledger, 0s]"
+        );
+    }
+
+    #[test]
+    fn compact_checkpoint_requires_a_strictly_newer_timestamp() {
+        for source_at in [json!(1000), json!(2000), Value::Null] {
+            let progress = json!({
+                "source_next_action":{"text":"Source", "projected_at":source_at},
+                "latest_checkpoint_next_action":{"text":"Checkpoint", "recorded_at":1000}
+            });
+            let (line, trust) = compact_work_line("W", "Fallback", &progress, 2000);
+            assert!(line.contains("  Source  [ledger"), "{line}");
+            assert_eq!(trust, Trust::Source);
+        }
+        assert_eq!(
+            compact_work_line("W", "Fallback", &Value::Null, 2000),
+            ("  W  Fallback  [ledger]".into(), Trust::Source)
+        );
+    }
 }
 
 fn print_progress(progress: &Value, full_source_action: Option<&str>) {
@@ -516,9 +668,33 @@ pub fn ready(
     reference: Option<&str>,
     json_output: bool,
     cached: bool,
+    include_resumable: bool,
 ) -> Result<()> {
     if limit == 0 || limit > 100 {
         return Err(Error::InvalidInput("ready limit must be 1..100".into()));
+    }
+    let root_canon = root.canonicalize()?;
+    if let Some(binding) = crate::team::binding::load_project_binding(&root_canon)? {
+        let companion = awr_store::LocalCompanionStore::summary_if_exists(&root_canon)?;
+        let next_action = "Project uses Team authority; run `awr team work next` to list ready Team work, or `awr personal list` for local companion tasks.";
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "authority_mode": "team_connected",
+                    "team_binding": binding.summary_json(),
+                    "local_companion": companion,
+                    "next_action": next_action,
+                }))?
+            );
+        } else {
+            println!(
+                "Project uses Team authority ({}, {}).\nNext: {next_action}",
+                binding.project_key, binding.mcp_url
+            );
+        }
+        return Ok(());
     }
     let query = QueryProject::open_read(root, cached)?;
     let branch_id = branch(&query.store, &query.project, reference)?;
@@ -571,6 +747,18 @@ pub fn ready(
             .map(ready_brief)
             .collect::<Vec<_>>()
     );
+    let resumable = if include_resumable {
+        let interrupted =
+            query
+                .store
+                .interrupted_sessions(query.project.id, branch_id, now_millis()?)?;
+        value["resumable_now"] = json!(interrupted.resumable_now);
+        value["resumable_later"] = json!(interrupted.resumable_later);
+        value["resumable_total"] = json!(interrupted.total);
+        Some(interrupted)
+    } else {
+        None
+    };
     query.check_revision()?;
     if json_output {
         println!("{}", serde_json::to_string_pretty(&value)?);
@@ -582,10 +770,31 @@ pub fn ready(
             report.blocked.len(),
             report.project_revision
         );
+        let now = now_millis()?;
+        let mut trusts = vec![];
         for work in report.ready.iter().take(limit) {
+            let progress =
+                awr_runtime::work_progress(&query.store, query.project.id, &work.work, branch_id)?;
+            let (line, trust) = compact_work_line(
+                &work.work.item.meta.external_key,
+                &work.work.item.next_action,
+                &progress,
+                now,
+            );
+            println!("{line}");
+            trusts.push(trust);
+        }
+        if let Some(interrupted) = &resumable {
             println!(
-                "{} {}\n  Next: {}",
-                work.work.item.meta.external_key, work.work.item.title, work.work.item.next_action
+                "Interrupted sessions: {} ({} resumable now, {} resumable later)",
+                interrupted.total,
+                interrupted.resumable_now.len(),
+                interrupted.resumable_later.len()
+            );
+            crate::recovery::print_interrupted_group("Resumable now", &interrupted.resumable_now);
+            crate::recovery::print_interrupted_group(
+                "Resumable later",
+                &interrupted.resumable_later,
             );
         }
         if report.ready.is_empty() || !organization.business_execution_ready {
@@ -598,12 +807,14 @@ pub fn ready(
                 report.ready.len()
             );
         }
+        print_compact_legend(&trusts);
     }
     query.finish()
 }
 
 pub fn work(root: &Path, command: &WorkCommand, json_output: bool) -> Result<()> {
     match command {
+        WorkCommand::Activate(args) => crate::work_activate::run(root, args, json_output),
         WorkCommand::Edit(args) => crate::work_edit::run(root, args, json_output),
         WorkCommand::Graph {
             root: roots,
@@ -637,6 +848,7 @@ pub fn work(root: &Path, command: &WorkCommand, json_output: bool) -> Result<()>
         WorkCommand::Gap(args) => crate::management::gap(root, args),
         WorkCommand::Finding(args) => crate::management::finding(root, args),
         WorkCommand::Prepare(args) => crate::work_prepare::prepare(root, args, json_output),
+        WorkCommand::Check(args) => crate::work_check::run(root, args, json_output),
         WorkCommand::PrepareCompletion(args) => {
             crate::work_prepare::completion(root, args, json_output)
         }
@@ -699,6 +911,19 @@ pub fn work(root: &Path, command: &WorkCommand, json_output: bool) -> Result<()>
                     id
                 )?);
             }
+            if let Some(checks) = awr_runtime::work_checks(
+                &query.store,
+                root,
+                &CheckGateRequest {
+                    work: id.clone(),
+                    branch: branch_id,
+                    session: None,
+                    source_sha: source_sha.clone().unwrap_or_default(),
+                    check_waiver: None,
+                },
+            )? {
+                value["checks"] = checks;
+            }
             let admission = query
                 .store
                 .admission_status(query.project.id, id, branch_id)?;
@@ -733,7 +958,7 @@ pub fn work(root: &Path, command: &WorkCommand, json_output: bool) -> Result<()>
             value["missing_dependencies"] = json!(work.dependencies.missing_keys);
             value["dependency_cycles"] = json!(work.dependencies.cycle_keys);
             value["decisions"]=json!(decisions.iter().map(|d|json!({"external_key":d.decision.item.meta.external_key,"summary":short(&d.decision.item.decision),"relevance":d.relevance,"reasons":d.reasons,"source_ref":d.decision.item.meta.source_ref})).collect::<Vec<_>>());
-            value["evidence"]=json!(evidence.iter().map(|e|json!({"external_key":e.evidence.item.external_key,"summary":short(&e.evidence.item.summary),"level":e.evidence.item.level,"currency":e.currency,"missing_bindings":e.missing_bindings,"locator":e.evidence.item.locator,"source_sha":e.evidence.item.source_sha,"reasons":e.reasons})).collect::<Vec<_>>());
+            value["evidence"]=json!(evidence.iter().map(|e|json!({"external_key":e.evidence.item.external_key,"summary":short(&e.evidence.item.summary),"level":e.evidence.item.level,"currency":e.currency,"missing_bindings":e.missing_bindings,"locator":e.evidence.item.locator,"source_sha":e.evidence.item.source_sha,"reasons":e.reasons,"trust":e.evidence.trust})).collect::<Vec<_>>());
             value["evidence_groups"] = json!(awr_core::evidence_groups(&evidence));
             value["evidence_currency_basis"] =
                 json!({"requested_source_sha":source_sha,"branch_id":branch_id});
@@ -757,11 +982,29 @@ pub fn work(root: &Path, command: &WorkCommand, json_output: bool) -> Result<()>
                     work.work.item.blocker.as_deref().unwrap_or("none"),
                 );
                 print_progress(&value["progress"], Some(&work.work.item.next_action));
+                if let Some(obligations) = value["checks"]["obligations"].as_array() {
+                    for obligation in obligations {
+                        if let Some(baselines) = obligation["baselines"].as_array() {
+                            for baseline in baselines {
+                                println!(
+                                    "Baseline {}: {}",
+                                    obligation["example"].as_str().unwrap_or("unknown"),
+                                    baseline["classification"].as_str().unwrap_or("legacy")
+                                );
+                            }
+                        }
+                    }
+                }
                 for diagnostic in &work.diagnostics {
                     println!(
                         "{} [{}]: {}",
                         diagnostic.code, diagnostic.work_item_key, diagnostic.detail
                     );
+                }
+                if let Some(next) =
+                    crate::help::definition_next_action(&value["work"]["diagnostics"])
+                {
+                    println!("Next: {next}");
                 }
                 println!("Acceptance:");
                 for criterion in &work.work.item.acceptance {

@@ -35,6 +35,10 @@ pub enum HostChange {
         work: String,
         source_fingerprint: String,
     },
+    CancelWork {
+        work: String,
+        source_fingerprint: String,
+    },
     ConfirmOrdinary {
         work: String,
         source_fingerprint: String,
@@ -305,6 +309,20 @@ fn prepare(store: &mut Store, root: &Path, request: HostSaveRequest) -> Result<P
             source_fingerprint,
             json!({"status":"planned"}),
             HostEditAction::ActivateDraft,
+        )?,
+        HostChange::CancelWork {
+            work,
+            source_fingerprint,
+        } => preview_fields(
+            store,
+            root,
+            project.id,
+            &request,
+            EntityKind::WorkItem,
+            work,
+            source_fingerprint,
+            json!({"status":"cancelled","blocker":null}),
+            HostEditAction::CancelWork,
         )?,
         HostChange::ConfirmOrdinary {
             work,

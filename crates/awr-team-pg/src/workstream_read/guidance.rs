@@ -533,6 +533,13 @@ fn rejected_integration(data: &Value, owns_session: bool, fallback: Value) -> Va
         "recheck_on":"execution, target, candidate, scope, blocker, ownership or permission changes"})
 }
 
+pub(crate) fn inspect_only() -> Value {
+    json!({"code":"inspect_only","when":"observation is complete and the suggested mutation is outside current authority",
+        "because":"no current covering action and write grant","action":{"op":"work.next",
+        "note":"Stop automatic navigation after this observation. Obtain the required scoped grant before mutations; recheck work.next only after a change listed in recheck_on."},
+        "recheck_on":"member, delegation, source or workstream permissions change"})
+}
+
 /// Preserve legacy action.op while keeping one bounded factual basis. A read
 /// grant must not suggest an unauthorized session or lease mutation.
 pub(super) fn authorized(
@@ -566,10 +573,7 @@ pub(super) fn authorized(
             work,
         )
     }) {
-        hint = json!({"code":"inspect_only","when":"the suggested mutation is outside current authority",
-            "because":"no current covering action and write grant","action":{"op":"work.next",
-            "note":"Inspect your visible work; obtain the required scoped grant before session, responsibility or execution mutations."},
-            "recheck_on":"member, delegation, source or workstream permissions change"});
+        hint = inspect_only();
     }
     if let Some(basis) = hint["because"].as_str() {
         hint["because"] = json!([basis]);
@@ -829,7 +833,7 @@ pub(super) fn select(data: &Value, context_complete: bool, owns_session: bool) -
             "session is active and no higher-priority condition was found",
             "session.checkpoint",
             if execution["terminal_reporting"].is_object() {
-                "Batch progress with next_action/open_loops. Stop and report workspace execution before repository push/publication, external review, merge or deployment; use separate delivery operations. Follow execution.terminal_reporting with measured environment digest and truthful workspace_settlement, even with a live V2 lease. Prior or unknown external effects from this run require recovery; never declare no_external_effects=true for them. Omission preserves recovery; tests do not prove settlement."
+                "Batch progress with next_action/open_loops. Stop and report workspace execution before repository push/publication, external review, merge or deployment; use separate delivery operations. Follow execution.terminal_reporting with measured environment digest and truthful workspace_settlement, even with a live V2 lease. Prior or unknown external effects from this run require recovery; never declare no_external_effects=true for them. State executor_stopped and no_external_effects as true or false; omitted or null is refused; tests do not prove settlement."
             } else {
                 "Batch progress with next_action/open_loops and available host usage; terminal outcomes alone use execution.report. Continue only under existing admission."
             },
@@ -1614,6 +1618,7 @@ mod tests {
         assert!(note.contains("use separate delivery operations"));
         assert!(note.contains("Prior or unknown external effects from this run require recovery"));
         assert!(note.contains("never declare no_external_effects=true"));
+        assert!(note.contains("as true or false; omitted or null is refused"));
         assert!(hint.to_string().len() < 900);
         assert_eq!(select(&data, true, false)["code"], "other_client_session");
         assert_eq!(select(&data, false, true)["code"], "restore_context");

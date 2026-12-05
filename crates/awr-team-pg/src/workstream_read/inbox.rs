@@ -34,9 +34,10 @@ pub(super) async fn facts(
             AND (c.coordinator_epoch IS DISTINCT FROM $5 OR c.workstream_id IS DISTINCT FROM $6
               OR c.ownership_version IS DISTINCT FROM $7 OR c.fence IS DISTINCT FROM r.last_fence))",
         &[&tenant,&project,&work,&contract,&auth.epoch,&binding.workstream_id.to_string(),&ownership]).await?;
-    let delivery_required =
+    let configured_delivery =
         crate::delivery_sync::review_submission::configured(tx, tenant, project, work).await?;
-    let mut data = json!({"review":null,"candidate":null,"verification":[],"delivery_required":delivery_required,
+    let mut data = json!({"review":null,"candidate":null,"verification":[],"delivery_required":configured_delivery,
+        "delivery_channel":null,
         "recovery":{"unsettled_execution":barriers.get::<_,bool>(0),"unknown_resource":barriers.get::<_,bool>(1),
             "expired_claim":barriers.get::<_,bool>(2),"claim_binding_changed":barriers.get::<_,bool>(4)},"claim_present":barriers.get::<_,bool>(3),
         "facts_truncated":false,"integration":null,"publication":null,
@@ -59,14 +60,14 @@ pub(super) async fn facts(
             "candidate_digest":r.get::<_,Option<String>>(4)});
     }
     let selected = tx.query_opt("SELECT s.binding_digest,c.body_json,s.selection_version,
-        s.source_snapshot_id=$4 AND s.ownership_version=$5 AND w.last_fence=s.fence
-          AND cl.coordinator_epoch=$6
+        s.ownership_version=$4 AND w.last_fence=s.fence AND cl.coordinator_epoch=$5,
+        s.source_snapshot_id
         FROM awr_team.delivery_selections s JOIN awr_team.delivery_candidates c
           USING(tenant_id,project_id,binding_digest)
         JOIN awr_team.work_runtime w ON (w.tenant_id,w.project_id,w.scope_id,w.work_id)=(s.tenant_id,s.project_id,s.scope_id,s.work_id)
         JOIN awr_team.claims cl ON (cl.tenant_id,cl.project_id,cl.id)=(s.tenant_id,s.project_id,s.claim_id)
         WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.work_id=$3 AND s.scope_id='main'",
-        &[&tenant,&project,&work,&auth.snapshot,&ownership,&auth.epoch]).await?;
+        &[&tenant,&project,&work,&ownership,&auth.epoch]).await?;
     if let Some(s) = selected {
         let digest: String = s.get(0);
         let candidate: DeliveryCandidate =
@@ -85,8 +86,26 @@ pub(super) async fn facts(
             return Err(PgError::SourceDivergence);
         }
         let version: i64 = s.get(2);
+        // The selection names the project snapshot it was made under. A delivered work whose
+        // contract a later activation left alone keeps that selection (its delivery is read
+        // under the recorded snapshot); a work still in flight needs the current snapshot.
+        let recorded: String = s.get(4);
         let current = s.get::<_, Option<bool>>(3).unwrap_or(false)
+            && crate::delivery_sync::completion::carried_across_snapshots(
+                tx,
+                tenant,
+                project,
+                work,
+                &recorded,
+                &auth.snapshot,
+            )
+            .await?
             && candidate.binding.contract_hash == contract;
+        let bound_snapshot: &str = if current { &recorded } else { &auth.snapshot };
+        // Selecting a candidate binds evidence to that delivery even when no
+        // connector was configured. Report-only work without a selection keeps
+        // its existing review path.
+        data["delivery_required"] = json!(true);
         data["candidate"] = json!({"digest":digest,"selection_version":version.to_string(),
             "current":current,"required_checks":candidate.binding.required_checks});
         if !data["review"].is_null() {
@@ -94,6 +113,53 @@ pub(super) async fn facts(
                 json!(current && data["review"]["candidate_digest"] == digest);
         }
         if current {
+            let registered: bool = tx
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM awr_team.delivery_connectors
+                 WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                   AND workstream_id=$4 AND coordinator_epoch=$5 AND resource=$6 AND enabled)",
+                    &[
+                        &tenant,
+                        &project,
+                        &work,
+                        &binding.workstream_id.to_string(),
+                        &auth.epoch,
+                        &candidate.binding.target.resource,
+                    ],
+                )
+                .await?
+                .get(0);
+            // Registration is navigation metadata, not worker liveness,
+            // verified artifact content or permission to configure a channel.
+            let matching_template_available = if !configured_delivery
+                && candidate
+                    .binding
+                    .source_revision
+                    .as_ref()
+                    .is_none_or(|r| r.resource == candidate.binding.target.resource)
+            {
+                tx.query_one("SELECT EXISTS(
+                    SELECT 1 FROM awr_team.delivery_route_templates t
+                    JOIN awr_team.delivery_connectors c
+                      ON c.tenant_id=t.tenant_id AND c.project_id=t.project_id AND c.id=t.source_connector_id
+                    JOIN awr_team.actors a ON a.tenant_id=c.tenant_id AND a.id=c.principal_actor_id
+                    JOIN awr_team.workstream_snapshot_ownership o
+                      ON o.tenant_id=c.tenant_id AND o.project_id=c.project_id AND o.work_id=c.work_id
+                        AND o.scope_id='main' AND o.snapshot_id=$5 AND o.workstream_id=t.workstream_id
+                    WHERE t.tenant_id=$1 AND t.project_id=$2 AND t.workstream_id=$3
+                      AND t.enabled AND c.enabled AND t.coordinator_epoch=$4 AND c.coordinator_epoch=$4
+                      AND c.workstream_id=t.workstream_id AND c.version=t.source_connector_version
+                      AND c.fact_source='adapter_observation' AND a.kind='system' AND a.status='active'
+                      AND c.resource=$6)",
+                    &[&tenant,&project,&binding.workstream_id.to_string(),&auth.epoch,&auth.snapshot,
+                      &candidate.binding.target.resource]).await?.get::<_,bool>(0)
+            } else {
+                false
+            };
+            data["delivery_channel"] = json!({"registered_for_candidate":registered,
+                "mapping_present":configured_delivery,
+                "matching_template_available":matching_template_available,
+                "basis":"current_enabled_connector_registration"});
             let rows = tx.query("SELECT f.envelope_json FROM awr_team.delivery_fact_heads h
                 JOIN awr_team.delivery_facts f ON (f.tenant_id,f.project_id,f.id)=(h.tenant_id,h.project_id,h.fact_id)
                 JOIN awr_team.delivery_inbox i ON (i.tenant_id,i.project_id,i.id)=(f.tenant_id,f.project_id,f.inbox_id)
@@ -104,7 +170,7 @@ pub(super) async fn facts(
                   AND x.coordinator_epoch=$8 AND c.version=x.connector_version AND c.enabled
                   AND c.coordinator_epoch=x.coordinator_epoch
                 ORDER BY h.connector_id,h.slot LIMIT 33",
-                &[&tenant,&project,&work,&digest,&version,&auth.snapshot,&ownership,&auth.epoch]).await?;
+                &[&tenant,&project,&work,&digest,&version,&bound_snapshot,&ownership,&auth.epoch]).await?;
             data["facts_truncated"] = json!(rows.len() > 32);
             let mut checks = Vec::new();
             for row in rows.iter().take(32) {
@@ -123,13 +189,27 @@ pub(super) async fn facts(
             }
             data["verification"] = json!(checks);
         }
+        // A publication is written under the snapshot that is current when it is prepared, which
+        // can be a later one than the snapshot of the selection; the newest one counts.
+        let publication_snapshots: Vec<&str> = if current && recorded != auth.snapshot {
+            vec![&recorded, &auth.snapshot]
+        } else {
+            vec![bound_snapshot]
+        };
         let publication = tx
             .query_opt(
                 "SELECT id,phase,metadata_revision FROM awr_team.delivery_source_publications
             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND candidate_digest=$4
-              AND selection_version=$5 AND source_snapshot_id=$6
-            ORDER BY metadata_revision DESC,id DESC LIMIT 1",
-                &[&tenant, &project, &work, &digest, &version, &auth.snapshot],
+              AND selection_version=$5 AND source_snapshot_id=ANY($6)
+            ORDER BY created_at DESC,metadata_revision DESC,id DESC LIMIT 1",
+                &[
+                    &tenant,
+                    &project,
+                    &work,
+                    &digest,
+                    &version,
+                    &publication_snapshots,
+                ],
             )
             .await?;
         if let Some(p) = publication {
@@ -137,9 +217,10 @@ pub(super) async fn facts(
                 "metadata_revision":p.get::<_,i64>(2).to_string(),"basis":"recorded_publication_phase"});
         }
     }
-    // Completion of work that delivers a selected candidate waits for its confirmed integration.
+    // Repository integration keeps the existing configured-chain and policy gate.
     data["integration_required"] = json!(false);
-    if delivery_required && !data["candidate"].is_null() {
+    data["repository_integration_policy"] = json!(false);
+    if !data["candidate"].is_null() {
         let policy: Option<String> = tx
             .query_opt(
                 "SELECT contract_json->>'completion_policy' FROM awr_team.work_contracts
@@ -149,16 +230,22 @@ pub(super) async fn facts(
             )
             .await?
             .and_then(|row| row.get(0));
-        data["integration_required"] = json!(
-            crate::DeliverySyncStore::delivers_into_repository_in_tx(
-                tx,
-                tenant,
-                project,
-                work,
-                policy.as_deref().unwrap_or("trusted_execution_and_review"),
-            )
-            .await?
-        );
+        data["repository_integration_policy"] =
+            json!(crate::DeliverySyncStore::repository_integration_policy(
+                policy.as_deref().unwrap_or("trusted_execution_and_review")
+            ));
+        if configured_delivery {
+            data["integration_required"] = json!(
+                crate::DeliverySyncStore::delivers_into_repository_in_tx(
+                    tx,
+                    tenant,
+                    project,
+                    work,
+                    policy.as_deref().unwrap_or("trusted_execution_and_review"),
+                )
+                .await?
+            );
+        }
     }
     // Historical unsettled effects must remain visible even after reselection.
     data["integration"] =
@@ -344,7 +431,13 @@ fn select(
                 "Inspect the refusal and coordinate its resolution with the responsible member. Target changes require a revised candidate, checks and independent review before integration; do not finalize the rejected version."
             },
         )
-    } else if data["waiting_user"] == true || matches!(phase, Some("blocked" | "waiting_user")) {
+    } else if data["waiting_user"] == true
+        || (!closed
+            && data["definition_state"]
+                .as_str()
+                .is_none_or(|s| s == "enabled")
+            && matches!(phase, Some("blocked" | "waiting_user")))
+    {
         (
             "blocked",
             "a current blocker or user wait remains",
@@ -392,6 +485,40 @@ fn select(
             "delivery.neutral.inspect",
             "Inspect submission context; publish actual code and report through the authorized project channel, then bind a candidate and readable manifest evidence before review.",
         )
+    } else if involved
+        && !closed
+        && c["candidate"]["current"] == true
+        && c["delivery_channel"]["registered_for_candidate"] == false
+        && c["delivery_channel"]["mapping_present"] == false
+        && c["delivery_channel"]["matching_template_available"] == true
+        && c["repository_integration_policy"] == true
+        && supervisor
+    {
+        (
+            "delivery_configuration",
+            "a current candidate has an available repository route but no task delivery channel",
+            "an authorized current template matches the selected resource; no task mapping is registered",
+            "delivery.routes",
+            "For repository delivery, discover an authorized matching template and attach it before requesting delivery checks. Preserve the candidate and review. Existing mappings or unsettled effects retain their established recovery path; report-only completion keeps its current contract.",
+        )
+    } else if involved
+        && !closed
+        && c["candidate"]["current"] == true
+        && c["delivery_channel"]["registered_for_candidate"] == false
+        && c["delivery_channel"]["mapping_present"] == false
+        && c["delivery_channel"]["matching_template_available"] == true
+        && c["repository_integration_policy"] == true
+        && deliverer
+    {
+        // Attaching a route (delivery.route.reuse) needs the authority to assign work, which delivery authority alone
+        // does not give: this role is pointed at a supervisor instead of at a step it would be refused (AWR-TFQ-018).
+        (
+            "delivery_configuration",
+            "a current candidate has an available repository route but no task delivery channel",
+            "an authorized current template matches the selected resource; attaching it needs a supervisor who may assign work",
+            "delivery.neutral.inspect",
+            "Attaching a route needs a supervisor who may assign work; delivery authority alone does not allow it. Inspect the candidate facts, ask a supervisor to attach the matching template, and preserve the candidate and review.",
+        )
     } else if !closed
         && c["review"]["state"] == "open"
         && c["review"]["current_candidate"] != false
@@ -403,6 +530,20 @@ fn select(
             "the round is bound to this contract",
             "review.inspect",
             "Inspect the exact round; use a currently authorized independent reviewer for its decision.",
+        )
+    } else if involved
+        && !closed
+        && c["candidate"]["current"] == true
+        && c["delivery_channel"]["registered_for_candidate"] == false
+        && c["integration_required"] == true
+        && (supervisor || deliverer || developer && own)
+    {
+        (
+            "delivery_configuration",
+            "the selected delivery requires repository integration but has no registered channel",
+            "no enabled current-epoch connector covers this work and the selected resource",
+            "delivery.submission.describe",
+            "Record the missing delivery channel and coordinate its setup with the authorized project operator. Preserve the selected version and review; re-inspect after configuration changes. This guidance grants no configuration rights.",
         )
     } else if !closed
         && c["review"]["state"] == "approved"
@@ -541,18 +682,29 @@ pub(super) async fn read(
         };
     let binding = hash(
         &json!({"reader":auth.binding,"snapshot":auth.snapshot,"catalog":auth.catalog,
-        "grants":auth.grant_versions,"op":"work.inbox"}),
+        "grants":auth.grant_versions,"op":"work.inbox","cursor_codec":"lesson_slots_v1"}),
     )?;
     let page = cursor(q, &binding)?;
     let limit = i64::from(q.limit.unwrap_or(20));
-    // Filter before pagination; private tasks never influence ordering or counts.
-    let rows = tx.query("SELECT c.work_id,c.title,c.contract_hash,o.workstream_id,o.ownership_version,c.definition_state
+    // Page task conditions and individual own confirmations in one stable order.
+    // The separator is excluded by work-id validation, so task and lesson cursors stay distinct.
+    let rows = tx.query("SELECT c.work_id,c.title,c.contract_hash,o.workstream_id,o.ownership_version,c.definition_state, slot.lesson_id, slot.page_key
         FROM awr_team.work_contracts c JOIN awr_team.workstream_snapshot_ownership o
           USING(tenant_id,project_id,snapshot_id,scope_id,work_id)
-        WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.snapshot_id=$3 AND c.work_id>$5
+        CROSS JOIN LATERAL (
+          SELECT ''::text lesson_id,c.work_id || chr(1) page_key
+          UNION ALL SELECT l.id,c.work_id || chr(1) || l.id FROM awr_team.lessons l
+            WHERE l.tenant_id=c.tenant_id AND l.project_id=c.project_id AND l.work_id=c.work_id
+              AND l.stage='candidate' AND l.status='active' AND $9 IN ('agent','human')
+              AND (($9='human' AND l.author_person_id=$10) OR EXISTS(SELECT 1 FROM awr_team.person_agent_bindings b JOIN awr_team.persons p
+                ON (p.tenant_id,p.project_id,p.id)=(b.tenant_id,b.project_id,b.person_id)
+                WHERE b.tenant_id=c.tenant_id AND b.project_id=c.project_id AND b.agent_id=$10
+                  AND b.person_id=l.author_person_id AND b.status='active' AND p.status='active'))
+        ) slot
+        WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.snapshot_id=$3 AND slot.page_key COLLATE \"C\">$5
           AND (o.workstream_id=ANY($4) OR EXISTS(SELECT 1 FROM unnest($7::text[],$8::text[]) allowed(work_id,workstream_id)
             WHERE allowed.work_id=c.work_id AND allowed.workstream_id=o.workstream_id))
-        ORDER BY c.work_id LIMIT $6", &[&tenant,&project,&auth.snapshot,&streams,&page.key,&(limit+1),&tasks,&owners]).await?;
+        ORDER BY slot.page_key COLLATE \"C\" LIMIT $6", &[&tenant,&project,&auth.snapshot,&streams,&page.key,&(limit+1),&tasks,&owners,&auth.actor_kind,&auth.actor_id]).await?;
     let mut items = Vec::new();
     for row in rows.iter().take(limit as usize) {
         let work: String = row.get(0);
@@ -574,6 +726,36 @@ pub(super) async fn read(
         .await?;
         let ready = observed["dependencies_ready_advisory"] == true;
         let hint = condition(auth, &observed, stream_id, &work, ready);
+        // Each candidate has its own slot; recovery/review conditions retain their task slot.
+        let lesson_id: String = row.get(6);
+        let hint = if lesson_id.is_empty() {
+            hint
+        } else {
+            let lesson = tx
+                .query_opt(
+                    "SELECT title.content_json->>'title',title.version FROM awr_team.lessons title
+                WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND author_person_id=$4",
+                    &[
+                        &tenant,
+                        &project,
+                        &lesson_id,
+                        &crate::workstream_command::lessons::reader_person(
+                            tx, tenant, project, &reader,
+                        )
+                        .await?,
+                    ],
+                )
+                .await?;
+            lesson.map(|l| {
+                json!({"code":"confirm_lesson","type":"确认经验",
+                    "when":"your Agent recorded a lesson candidate awaiting your confirmation",
+                    "because":["only the attributed person may confirm or revise this candidate"],
+                    "lesson_id":lesson_id,"lesson_version":l.get::<_,i64>(1).to_string(),"lesson_title":l.get::<_,String>(0),
+                    "action":{"op":"work.observe","query":{"protocol_version":1,"op":"work.observe","work_id":work,"workstream_id":stream},
+                        "note":"Review the candidate in your own Agent, then confirm, revise and confirm, or revoke it."},
+                    "recheck_on":"lesson, session or permission change"})
+            })
+        };
         if let Some(hint) = hint {
             let mut collaboration = observed["collaboration"].clone();
             // Query timing describes this read, not a change in the underlying facts.
@@ -583,17 +765,22 @@ pub(super) async fn read(
             let semantic = json!({"work":work,"contract":observed["contract_hash"],"code":hint["code"],
                 "responsibility":observed["responsibility"]["version"],"runtime":observed["runtime"],
                 "progress":{"phase":observed["progress"]["phase"],"blockers":observed["progress"]["blockers"]},
-                "waiting_user":observed["waiting_user"],"collaboration":collaboration,"dependencies_ready":ready});
+                "waiting_user":observed["waiting_user"],"collaboration":collaboration,"dependencies_ready":ready,
+                "lesson_id":hint["lesson_id"],"lesson_version":hint["lesson_version"]});
+            let title = hint["lesson_title"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| row.get::<_, String>(1));
             items.push(json!({"item_key":hash(&semantic)?,"work_id":work,"workstream_id":stream,
-                "contract_hash":observed["contract_hash"],"title":row.get::<_,String>(1).chars().take(160).collect::<String>(),
-                "title_truncated":row.get::<_,String>(1).chars().count()>160,
+                "contract_hash":observed["contract_hash"],"title":title.chars().take(160).collect::<String>(),
+                "title_truncated":title.chars().count()>160,
                 "guidance":hint,"next_query":hint["action"]["query"]}));
         }
     }
     let next = if rows.len() > limit as usize {
         next_cursor(
             &binding,
-            &rows[limit as usize - 1].get::<_, String>(0),
+            &rows[limit as usize - 1].get::<_, String>(7),
             0,
             -1,
         )
@@ -614,4 +801,88 @@ pub(super) async fn read(
         return Err(PgError::ResponseTooLarge);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A current candidate with an available repository route and no task delivery channel, on open work.
+    fn route_available() -> Value {
+        json!({
+            "work_id": "a",
+            "workstream_id": "s",
+            "runtime": {"state": "ready"},
+            "responsibility": {"relation": "unknown"},
+            "progress": {},
+            "collaboration": {
+                "candidate": {"current": true},
+                "review": null,
+                "repository_integration_policy": true,
+                "delivery_channel": {
+                    "registered_for_candidate": false,
+                    "mapping_present": false,
+                    "matching_template_available": true
+                }
+            }
+        })
+    }
+
+    // Attaching a route (delivery.route.reuse) needs the authority to assign work. Delivery authority alone does not
+    // give it, so that role must not be told to attach (AWR-TFQ-018).
+    #[test]
+    fn only_a_supervisor_is_told_to_attach_the_route() {
+        let data = route_available();
+        let supervisor = select(&data, true, false, false, false, true).unwrap();
+        assert_eq!(supervisor["code"], "delivery_configuration");
+        assert_eq!(supervisor["action"]["op"], "delivery.routes");
+        assert!(
+            supervisor["action"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("attach it")
+        );
+        // A role with both authorities is a supervisor first.
+        let both = select(&data, true, false, false, true, true).unwrap();
+        assert_eq!(both["action"]["op"], "delivery.routes");
+    }
+
+    #[test]
+    fn a_deliverer_without_assign_authority_is_pointed_at_a_supervisor() {
+        let data = route_available();
+        let deliverer = select(&data, false, false, false, true, true).unwrap();
+        assert_eq!(deliverer["code"], "delivery_configuration");
+        assert_eq!(deliverer["action"]["op"], "delivery.neutral.inspect");
+        let note = deliverer["action"]["note"].as_str().unwrap();
+        assert!(note.contains("ask a supervisor"), "{note}");
+        assert!(
+            !note.contains("route.reuse") && !note.contains("discover"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn a_role_with_neither_authority_gets_no_route_guidance() {
+        let data = route_available();
+        assert!(select(&data, false, false, false, false, true).is_none());
+    }
+
+    #[test]
+    fn inactive_stale_blocker_phase_is_ignored_while_open_wait_remains() {
+        let mut data = json!({
+            "work_id": "a",
+            "workstream_id": "s",
+            "definition_state": "archived",
+            "runtime": {"state": "pending"},
+            "responsibility": {"relation": "pool"},
+            "progress": {"phase": "blocked", "contract_matches_current": true, "stale": false},
+            "waiting_user": false,
+            "collaboration": {}
+        });
+        assert!(select(&data, false, false, false, false, true).is_none());
+
+        data["waiting_user"] = json!(true);
+        let hint = select(&data, false, false, false, false, true).unwrap();
+        assert_eq!(hint["code"], "blocked");
+    }
 }

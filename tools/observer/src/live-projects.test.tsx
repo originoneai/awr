@@ -1,9 +1,32 @@
-import { screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import i18n from './i18n';
 import { DEMO_OVERVIEW, renderApp, stubFetch } from './test-utils';
 
+afterEach(async () => { await act(async () => { await i18n.changeLanguage('zh-CN'); }); });
+
 describe('live project discovery without display metadata', () => {
+  it.each(['zh-CN', 'en-US'])('distinguishes untitled projects consistently in the list, menu and selected headers in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const user = userEvent.setup();
+    stubFetch({ '/api/team/projects': { ok: true, projects: [{ key: 'first-private' }, { key: 'second-private', title: 'client_obs_658' }] },
+      '/api/team/overview': DEMO_OVERVIEW });
+    const { router } = renderApp('/projects');
+    const first = 'first-private';
+    const second = 'second-private';
+    expect(await screen.findByRole('link', { name: first })).toBeTruthy();
+    const chosen = await screen.findByRole('link', { name: second });
+    expect(chosen.getAttribute('href')).toBe('/projects/second-private');
+    await user.click(chosen);
+    await waitFor(() => expect(router.state.location.pathname).toBe('/projects/second-private'));
+    expect(screen.getByTestId('scope-switcher').textContent).toBe(second);
+    expect(screen.getByTestId('project-title').textContent).toBe(second);
+    await user.click(screen.getByTestId('scope-switcher'));
+    expect(await screen.findByRole('menuitem', { name: first })).toBeTruthy();
+    expect(await screen.findByRole('menuitem', { name: second })).toBeTruthy();
+    expect(document.body.textContent).not.toContain('client_obs_658');
+  });
   it.each([undefined, null, '   '])('opens a project whose title is %s', async (title) => {
     const user = userEvent.setup();
     stubFetch({

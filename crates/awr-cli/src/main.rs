@@ -1,9 +1,10 @@
 mod finished_work;
 mod organization;
 mod overview;
+mod policy;
 mod runtime_snapshot;
 use awr_core::{Error, Result};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 mod assessment;
 mod batch;
@@ -12,6 +13,8 @@ mod capabilities;
 mod catalog;
 mod cli_failure;
 mod client;
+mod client_dialect;
+mod client_install;
 mod compaction;
 mod context;
 mod doctor;
@@ -19,12 +22,18 @@ mod document;
 mod drill;
 mod event_append;
 mod execution;
+mod finish;
+mod git_hooks;
+mod help;
 mod host_save;
 mod intake_plan;
+mod ledger_ops;
 mod management;
 mod mutation;
 mod nav;
 mod onboarding;
+mod personal;
+mod plan_check;
 mod query;
 mod records;
 mod recovery;
@@ -36,8 +45,14 @@ mod source;
 mod source_changes;
 mod source_relocation;
 mod specification;
+mod takeover;
+mod takeover_analysis;
 mod team;
+mod usage;
+mod verify;
 mod work_action;
+mod work_activate;
+mod work_check;
 mod work_create;
 mod work_edit;
 mod work_prepare;
@@ -46,7 +61,7 @@ mod workspace;
 #[derive(Debug, Parser)]
 #[command(
     name = "awr",
-    version,
+    version = env!("AWR_BUILD_VERSION"),
     about = "Persistent work state and minimal context for long-running agents"
 )]
 struct Cli {
@@ -91,6 +106,8 @@ enum Command {
     Capabilities(capabilities::CapabilitiesArgs),
     /// Preview source authority mapping; --accept initializes using the reviewed mapping.
     Init(onboarding::InitArgs),
+    /// Take over an existing project in resumable steps.
+    Takeover(takeover::TakeoverArgs),
     /// Diagnose project organization and recheck readiness after source edits.
     Intake {
         #[command(subcommand)]
@@ -118,6 +135,11 @@ enum Command {
     },
     /// Read-only mainline navigation across scope, dependencies, accounting and blockers.
     Nav(nav::NavArgs),
+    /// Observe project usage, costs and execution time.
+    Usage {
+        #[command(subcommand)]
+        command: usage::UsageCommand,
+    },
     /// Refresh source projections and summarize current project work.
     Status {
         /// Return one page of current queue items (does not include terminal history).
@@ -155,6 +177,9 @@ enum Command {
         /// Use the last recorded snapshot without refreshing business sources.
         #[arg(long)]
         cached: bool,
+        /// Also include unresumed interrupted sessions grouped by resumable_now / resumable_later.
+        #[arg(long)]
+        include_resumable: bool,
     },
     /// Offline assessment replay, shadow compare, and advice kill-switch.
     Assessment {
@@ -176,6 +201,10 @@ enum Command {
         #[command(subcommand)]
         command: records::EvidenceCommand,
     },
+    /// Verify completed work for a commit using local observations or fresh checks.
+    Verify(verify::VerifyArgs),
+    /// Record final summary, close active session, and complete or hand off work.
+    Finish(finish::FinishArgs),
     /// Inspect a specific authoritative decision.
     Decision {
         #[command(subcommand)]
@@ -222,6 +251,26 @@ enum Command {
     Doctor(doctor::DoctorArgs),
     /// Share tracked project files between machines through an object store.
     Workspace(workspace::WorkspaceArgs),
+    /// Read or switch project policy (sensitive-content admission mode).
+    Policy {
+        #[command(subcommand)]
+        command: policy::PolicyCommand,
+    },
+    /// Lint plan quality, check goal alignment/drift, or bootstrap a new project charter.
+    Plan {
+        #[command(subcommand)]
+        command: plan_check::PlanCommand,
+    },
+    /// Inspect ledger scale, archive terminal history, or shard monolithic YAML into a directory.
+    Ledger {
+        #[command(subcommand)]
+        command: ledger_ops::LedgerCommand,
+    },
+    /// Manage private local notes, scratchpads and personal sub-tasks.
+    Personal {
+        #[command(subcommand)]
+        command: personal::PersonalCommand,
+    },
     /// Inspect Team protocol capabilities or submit a remote Team envelope.
     Team {
         #[command(subcommand)]
@@ -237,25 +286,39 @@ enum Command {
 }
 
 fn run(cli: &Cli) -> cli_failure::CliResult<()> {
+    let invocation_root = &cli.project;
+    let project_root = awr_source::resolve_project_root(invocation_root);
+    let project = project_root.as_path();
+    let policy = project
+        .canonicalize()
+        .ok()
+        .and_then(|root| awr_source::SecretsPolicy::load(&root).ok())
+        .unwrap_or_default();
+    let _secrets_scope = policy.enter();
     let result = match &cli.command {
-        Some(Command::Overview(args)) => overview::run(&cli.project, args, cli.json),
-        Some(Command::Host { command }) => host_save::run(&cli.project, command, cli.json),
-        Some(Command::Runtime { command }) => {
-            runtime_snapshot::run(&cli.project, command, cli.json)
+        Some(Command::Verify(args)) => {
+            verify::run_with_git_root(project, invocation_root, args, cli.json)
         }
-        Some(Command::Organization { command }) => {
-            organization::run(&cli.project, command, cli.json)
+        Some(Command::Finish(args)) => {
+            return finish::run_with_git_root(project, invocation_root, args, cli.json);
         }
-        Some(Command::Batch { command }) => batch::run(&cli.project, command, cli.json),
-        Some(Command::Document { command }) => document::run(&cli.project, command, cli.json),
+        Some(Command::Overview(args)) => overview::run(project, args, cli.json),
+        Some(Command::Host { command }) => host_save::run(project, command, cli.json),
+        Some(Command::Runtime { command }) => runtime_snapshot::run(project, command, cli.json),
+        Some(Command::Organization { command }) => organization::run(project, command, cli.json),
+        Some(Command::Batch { command }) => batch::run(project, command, cli.json),
+        Some(Command::Document { command }) => document::run(project, command, cli.json),
         Some(Command::Capabilities(args)) => capabilities::run(args, cli.json),
-        Some(Command::Init(args)) => onboarding::run(&cli.project, args, cli.json),
-        Some(Command::Intake { command }) => onboarding::inspect(&cli.project, command, cli.json),
-        Some(Command::Client { command }) => client::run(&cli.project, command, cli.json),
-        Some(Command::Execution { command }) => execution::run(&cli.project, command, cli.json),
-        Some(Command::Recovery { command }) => recovery::run(&cli.project, command, cli.json),
-        Some(Command::Source { command }) => source::run(&cli.project, command, cli.json),
-        Some(Command::Nav(args)) => nav::run(&cli.project, &args, cli.json),
+        Some(Command::Policy { command }) => policy::run(project, command, cli.json),
+        Some(Command::Init(args)) => onboarding::run(project, args, cli.json),
+        Some(Command::Takeover(args)) => takeover::run(project, args, cli.json),
+        Some(Command::Intake { command }) => onboarding::inspect(project, command, cli.json),
+        Some(Command::Client { command }) => client::run(project, command, cli.json),
+        Some(Command::Execution { command }) => execution::run(project, command, cli.json),
+        Some(Command::Recovery { command }) => recovery::run(project, command, cli.json),
+        Some(Command::Source { command }) => source::run(project, command, cli.json),
+        Some(Command::Nav(args)) => nav::run(project, &args, cli.json),
+        Some(Command::Usage { command }) => usage::run(project, &command, cli.json),
         Some(Command::Status {
             queue,
             offset,
@@ -285,7 +348,7 @@ fn run(cli: &Cli) -> cli_failure::CliResult<()> {
                 .into());
             }
             query::status_with_scope(
-                &cli.project,
+                project,
                 branch.as_deref(),
                 source_sha.as_deref(),
                 cli.json,
@@ -301,33 +364,47 @@ fn run(cli: &Cli) -> cli_failure::CliResult<()> {
             limit,
             branch,
             cached,
-        }) => query::ready(&cli.project, *limit, branch.as_deref(), cli.json, *cached),
-        Some(Command::Assessment { command }) => assessment::run(&cli.project, command, cli.json),
-        Some(Command::Work { command }) => query::work(&cli.project, command, cli.json),
-        Some(Command::Session { command }) => session::run(&cli.project, command, cli.json),
-        Some(Command::Evidence { command }) => records::evidence(&cli.project, command, cli.json),
-        Some(Command::Decision { command }) => records::decision(&cli.project, command, cli.json),
-        Some(Command::Spec { command }) => specification::run(&cli.project, command, cli.json),
-        Some(Command::Artifact { command }) => records::artifact(&cli.project, command, cli.json),
-        Some(Command::Context { command }) => context::run(&cli.project, command, cli.json),
-        Some(Command::Object { command }) => drill::object(&cli.project, command, cli.json),
-        Some(Command::Event { command }) => drill::event(&cli.project, command, cli.json),
-        Some(Command::Search(args)) => search::run(&cli.project, args, cli.json),
-        Some(Command::Proposal { command }) => mutation::run(&cli.project, command, cli.json),
-        Some(Command::Branch { command }) => branch::run(&cli.project, command, cli.json),
-        Some(Command::Doctor(args)) => doctor::run(&cli.project, args, cli.json),
-        Some(Command::Workspace(args)) => workspace::run(&cli.project, args, cli.json),
+            include_resumable,
+        }) => query::ready(
+            project,
+            *limit,
+            branch.as_deref(),
+            cli.json,
+            *cached,
+            *include_resumable,
+        ),
+        Some(Command::Assessment { command }) => assessment::run(project, command, cli.json),
+        Some(Command::Work { command }) => query::work(project, command, cli.json),
+        Some(Command::Session { command }) => session::run(project, command, cli.json),
+        Some(Command::Evidence { command }) => records::evidence(project, command, cli.json),
+        Some(Command::Decision { command }) => records::decision(project, command, cli.json),
+        Some(Command::Spec { command }) => specification::run(project, command, cli.json),
+        Some(Command::Artifact { command }) => records::artifact(project, command, cli.json),
+        Some(Command::Context { command }) => context::run(project, command, cli.json),
+        Some(Command::Object { command }) => drill::object(project, command, cli.json),
+        Some(Command::Event { command }) => drill::event(project, command, cli.json),
+        Some(Command::Search(args)) => search::run(project, args, cli.json),
+        Some(Command::Proposal { command }) => mutation::run(project, command, cli.json),
+        Some(Command::Branch { command }) => branch::run(project, command, cli.json),
+        Some(Command::Doctor(args)) => doctor::run(project, args, cli.json),
+        Some(Command::Workspace(args)) => workspace::run(project, args, cli.json),
+        Some(Command::Plan { command }) => {
+            plan_check::run_with_git_root(project, invocation_root, command, cli.json)
+        }
+        Some(Command::Ledger { command }) => ledger_ops::run(project, command, cli.json),
+        Some(Command::Personal { command }) => personal::run(project, command, cli.json),
         Some(Command::Team { command }) => {
-            require_team(&cli.project)?;
-            return team::run(&cli.project, command, cli.json);
+            if !matches!(command, team::TeamCommand::Status { .. }) {
+                require_team(project)?;
+            }
+            return team::run(project, command, cli.json);
         }
         Some(Command::Remote { command }) => {
-            require_team(&cli.project)?;
-            remote::run(&cli.project, command, cli.json)
+            require_team(project)?;
+            remote::run(project, command, cli.json)
         }
         None => {
-            Cli::command().print_help().map_err(Error::from)?;
-            println!();
+            help::command().print_help().map_err(Error::from)?;
             Ok(())
         }
         Some(Command::Unsupported(args)) => Err(Error::Unsupported(args.join(" "))),
@@ -361,7 +438,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(1);
         }
     }
-    let cli = match Cli::try_parse_from(&args) {
+    let cli = match help::parse_from(&args) {
         Ok(cli) => cli,
         Err(error) => {
             if !error.use_stderr() {
@@ -385,7 +462,12 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(error.exit_code() as u8);
         }
     };
-    if !matches!(cli.command, Some(Command::Overview(_))) {
+    let stateless_verify = matches!(&cli.command, Some(Command::Verify(args)) if args.stateless());
+    if !matches!(
+        cli.command,
+        Some(Command::Overview(_) | Command::Runtime { .. })
+    ) && !stateless_verify
+    {
         let project = if matches!(cli.command, Some(Command::Capabilities(_))) {
             None
         } else {

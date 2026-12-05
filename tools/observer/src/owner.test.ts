@@ -7,6 +7,19 @@ import { deriveOwner, ownerCellText, readsAsName } from './core/observation';
  * the overview row's owner fields are null and the name lives only here.
  */
 describe('deriveOwner', () => {
+  it('shows preserved historical attribution without creating a current assignment', () => {
+    const historical = { name: 'historic-developer', provenance: 'historical' };
+    const row = deriveOwner({ rowOwner: historical, snapshot: null, readState: 'ready' });
+    expect(row.source).toBe('historical');
+    expect(ownerCellText(row, { language: 'zh-CN' })).toBe('historic-developer （历史记录）');
+    const detail = deriveOwner({ rowOwner: null, snapshot: { observation: { responsibility: { historical } } }, readState: 'ready' });
+    expect(ownerCellText(detail, { language: 'en-US' })).toBe('historic-developer (historical record)');
+    expect(deriveOwner({ rowOwner: 'Current owner', snapshot: { observation: { responsibility: { historical } } }, readState: 'ready' }).name).toBe('Current owner');
+    expect(deriveOwner({ rowOwner: null, snapshot: { observation: { responsibility: { historical } } }, readState: 'failed' }).name).toBeNull();
+    expect(deriveOwner({ rowOwner: historical, snapshot: { observation: { responsibility: { owner: 'current', owner_name: 'Current owner', version: '1', historical } } }, readState: 'ready' }).name).toBe('Current owner');
+    expect(deriveOwner({ rowOwner: historical, snapshot: { observation: { responsibility: { owner: null, version: '2', historical } } }, readState: 'ready' }).source).not.toBe('historical');
+    expect(deriveOwner({ rowOwner: null, snapshot: { observation: { responsibility: { owner: null, version: '2', historical } } }, readState: 'ready' }).source).not.toBe('historical');
+  });
   const snapshot = (ownerName: unknown, owner: unknown) => ({
     observation: { responsibility: { owner_name: ownerName, owner } },
   });
@@ -23,10 +36,10 @@ describe('deriveOwner', () => {
     expect(result.source).toBe('snapshot');
   });
 
-  it('falls back further to the owner id as written when it reads as a name', () => {
+  it('never substitutes a short person identifier for a missing display name', () => {
     const result = deriveOwner({ rowOwner: null, snapshot: snapshot(null, 'mei'), readState: 'ready' });
-    expect(result.name).toBe('mei');
-    expect(result.source).toBe('snapshot');
+    expect(result.name).toBeNull();
+    expect(result.source).toBe('none');
   });
 
   it('never shows a machine identifier from the owner field, whatever shape it takes', () => {
@@ -43,7 +56,7 @@ describe('deriveOwner', () => {
     }
   });
 
-  it('refuses the shape gate\'s own edges: too long, wrong characters, digits (S2/S5/S7)', () => {
+  it('rejects machine-shaped names while preserving short Agent model versions', () => {
     // q avoids the hex shapes: 40 a's would be a long hex string by the identifier rules.
     expect(readsAsName('q'.repeat(41))).toBe(false); // S2: past the 40 bound
     expect(readsAsName('q'.repeat(40))).toBe(true);
@@ -52,17 +65,32 @@ describe('deriveOwner', () => {
       const result = deriveOwner({ rowOwner: null, snapshot: snapshot(null, value), readState: 'ready' });
       expect(result.name, value).toBeNull();
     }
-    for (const value of ['agent7', 'lin2', 'dev42']) { // S7: a digit anywhere refuses
-      expect(readsAsName(value), value).toBe(false);
+    for (const value of ['Grok4', 'GLM4.6', 'Agent 2', 'lin2']) {
+      expect(readsAsName(value), value).toBe(true);
     }
-    // Long digit runs were already covered by the identifier shapes; a single digit is the rule.
     expect(readsAsName('2026')).toBe(false);
+    expect(readsAsName('Agent 1234')).toBe(false);
   });
 
-  it('shows owner values that read as names in any script', () => {
+  it.each(['client[secret]=synthetic-name', '{"token":"synthetic-name"}', 'agent_private_123', 'actor-123', 'AWR-OBS-123', 'a'.repeat(64)])(
+    'keeps a supplied unreadable name distinct from an absent name for %s', (value) => {
+      for (const input of [
+        { rowOwner: value, snapshot: null, readState: 'ready' as const },
+        { rowOwner: null, snapshot: snapshot(value, 'person'), readState: 'ready' as const },
+      ]) {
+        const result = deriveOwner(input);
+        expect(result.name).toBeNull();
+        expect(result.source).not.toBe('none');
+        expect(ownerCellText(result, { language: 'zh-CN' })).toBe('名称暂时无法显示');
+        expect(ownerCellText(result, { language: 'en-US' })).toBe('Name cannot be displayed');
+      }
+    },
+  );
+
+  it('recognizes names in any script while requiring an explicit display-name field', () => {
     for (const owner of ['mei', 'Lin', '周宁', 'Zhou Ning', "O'Brien", 'Jean-Luc']) {
       expect(readsAsName(owner), owner).toBe(true);
-      const result = deriveOwner({ rowOwner: null, snapshot: snapshot(null, owner), readState: 'ready' });
+      const result = deriveOwner({ rowOwner: null, snapshot: snapshot(owner, 'internal-person'), readState: 'ready' });
       expect(result.name, owner).toBe(owner);
     }
   });
@@ -92,4 +120,20 @@ describe('deriveOwner', () => {
     expect(ownerCellText(deriveOwner({ rowOwner: null, snapshot: snapshot(null, null), readState: 'ready' }), { language: 'zh-CN' })).toBe('未提供');
     expect(ownerCellText(deriveOwner({ rowOwner: null, snapshot: {}, readState: 'ready' }), { language: 'en-US' })).toBe('Not provided');
   });
+});
+
+
+describe('supplied non-name values', () => {
+  it.each([{ token: 'synthetic-name-object' }, [], 7, false, 'agent7', 'dev42', 'client9', 'agent7a', 'client9x', 'dev42beta'])(
+    'keeps a supplied unsafe name distinct from no name for %j', (value) => {
+      for (const input of [
+        { rowOwner: value, snapshot: null, readState: 'ready' as const },
+        { rowOwner: null, snapshot: { observation: { responsibility: { owner_name: value } } }, readState: 'ready' as const },
+      ]) {
+        const result = deriveOwner(input);
+        expect(result.name).toBeNull();
+        expect(ownerCellText(result, { language: 'en-US' })).toBe('Name cannot be displayed');
+      }
+    },
+  );
 });

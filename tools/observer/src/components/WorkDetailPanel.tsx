@@ -9,26 +9,30 @@ import {
   Space,
   Spin,
   Tabs,
+  Tag,
   Typography,
 } from 'antd';
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router';
 import { LastReportText } from './LastReportText';
+import { LessonCardList } from './LessonCardList';
 import { WorkProgress } from './WorkProgress';
 import { ProgressReport } from './ProgressReport';
 import { NotReportedYet, ObservationEmpty, ObservationForbidden, PartialFailure } from './states';
 import { FieldLabel, ObservationValue } from './ObservationValue';
-import { deriveWorkState, describeProgressReport, documentLabel, rawObservationText } from '../core/observation';
-import { sourceStateTechnicalItems } from '../lib/source-technical';
-import { workStateTechnicalItems } from '../lib/work-state-technical';
+import { absoluteTimeText, deriveWorkState, describeProgressReport, documentLabel, workLabel } from '../core/observation';
 import { RecentChanges } from './RecentChanges';
-import { TechnicalDetails } from './TechnicalDetails';
-import { pageTechnicalItems } from '../lib/activity-technical';
+import { WorkResponsibility } from './WorkResponsibility';
+import { DependencyObservations } from './DependencyObservations';
 import { isAuthError } from '../lib/api';
-import { activityQueryOptions, reviewQueryOptions, workSnapshotQueryOptions } from '../lib/queries';
+import { activityQueryOptions, lessonsListQueryOptions, reviewQueryOptions, workSnapshotQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import type {
+  AcceptanceEvidence,
+  LessonsListData,
   ReviewData,
+  StructuredWaits,
   TeamActivityResponse,
   TeamReadResponse,
   TeamWork,
@@ -39,6 +43,47 @@ import type {
 type SnapshotQuery = UseQueryResult<TeamReadResponse<WorkSnapshotData>, unknown>;
 type ReviewQuery = UseQueryResult<TeamReadResponse<ReviewData>, unknown>;
 type ActivityQuery = UseQueryResult<TeamActivityResponse, unknown>;
+type LessonsQuery = UseQueryResult<TeamReadResponse<LessonsListData>, unknown>;
+
+type AcceptanceStatusKey = 'supported' | 'failed' | 'waiting' | 'no_bound_check' | 'not_started' | 'unknown';
+type AcceptanceReasonKey =
+  | 'bound_checks_passed_and_review_approved'
+  | 'bound_check_failed'
+  | 'review_returned'
+  | 'awaiting_current_candidate'
+  | 'facts_truncated'
+  | 'awaiting_review_approval'
+  | 'awaiting_bound_checks'
+  | 'no_bound_check'
+  | 'work_not_started'
+  | 'work_inactive';
+type CheckOutcomeKey = 'passed' | 'failed' | 'running' | 'unknown' | 'not_recorded';
+type WaitKindKey = 'person' | 'group' | 'external_party';
+
+const ACCEPTANCE_STATUS_COLORS: Record<AcceptanceStatusKey, string | undefined> = {
+  supported: 'success',
+  failed: 'error',
+  waiting: 'warning',
+  no_bound_check: undefined,
+  not_started: undefined,
+  unknown: undefined,
+};
+
+const ACCEPTANCE_REASONS = new Set<AcceptanceReasonKey>([
+  'bound_checks_passed_and_review_approved',
+  'bound_check_failed',
+  'review_returned',
+  'awaiting_current_candidate',
+  'facts_truncated',
+  'awaiting_review_approval',
+  'awaiting_bound_checks',
+  'no_bound_check',
+  'work_not_started',
+  'work_inactive',
+]);
+
+const CHECK_OUTCOMES = new Set<CheckOutcomeKey>(['passed', 'failed', 'running', 'unknown', 'not_recorded']);
+const WAIT_KINDS = new Set<WaitKindKey>(['person', 'group', 'external_party']);
 
 function Measured({ value, testId, field }: { value: unknown; testId?: string; field?: string }) {
   return <ObservationValue value={value} testId={testId} field={field} />;
@@ -56,14 +101,148 @@ function ContractValues({ values }: { values?: WorkContractValue[] }) {
       dataSource={values}
       renderItem={(value) => (
         <List.Item>
-          <Typography.Text>{rawObservationText(value).text}</Typography.Text>
+          <ObservationValue value={value} />
         </List.Item>
       )}
     />
   );
 }
 
-function Requirements({ query }: { query: SnapshotQuery }) {
+function GoalValues({ values, project }: { values?: WorkContractValue[]; project: string }) {
+  const { t } = useTranslation();
+  if (!values) return <Measured value={null} />;
+  if (values.length === 0) {
+    return <Typography.Text type="secondary">{t('workbench.detail.none')}</Typography.Text>;
+  }
+  return (
+    <Space wrap size={[6, 6]} style={{ marginTop: 6, marginBottom: 12, display: 'flex' }}>
+      {values.map((value, idx) => {
+        const text = typeof value === 'string' ? value.trim() : null;
+        if (text && /^[A-Za-z0-9][A-Za-z0-9_.-]{1,64}$/.test(text)) {
+          return (
+            <Link key={`${text}-${idx}`} to={`/projects/${encodeURIComponent(project)}?tab=knowledge`}>
+              <Tag>{text}</Tag>
+            </Link>
+          );
+        }
+        return <ObservationValue key={idx} value={value} />;
+      })}
+    </Space>
+  );
+}
+
+function StructuredWaitsSection({ waits }: { waits?: StructuredWaits | null }) {
+  const { t, i18n } = useTranslation();
+  if (!waits || waits.status !== 'provided' || !waits.items || waits.items.length === 0) return null;
+  return (
+    <section data-testid="work-structured-waits">
+      <Flex justify="space-between" align="baseline" wrap gap={8}>
+        <Typography.Title level={5} style={{ marginBottom: 4 }}>{t('plan.detail.waitsTitle')}</Typography.Title>
+        <Typography.Text type="secondary">{t('plan.detail.waitsDeclaredNote')}</Typography.Text>
+      </Flex>
+      <List
+        size="small"
+        dataSource={waits.items}
+        renderItem={(item, idx) => {
+          const kindKey: WaitKindKey = WAIT_KINDS.has(item.waiting_on.kind)
+            ? item.waiting_on.kind
+            : 'external_party';
+          const sinceLabel = absoluteTimeText(item.since_unix_ms, { language: i18n.language }).text;
+          return (
+            <List.Item key={`${item.waiting_on.name}-${idx}`}>
+              <Flex vertical gap={4} style={{ width: '100%' }}>
+                <Space size={6} wrap>
+                  <Tag color="warning">{t(`plan.detail.waitsKind.${kindKey}`)}</Tag>
+                  <Typography.Text strong>{item.waiting_on.name}</Typography.Text>
+                  <Typography.Text type="secondary">
+                    {t('plan.detail.waitsSince', { time: sinceLabel })}
+                  </Typography.Text>
+                </Space>
+                <Typography.Text>{item.what}</Typography.Text>
+                <Typography.Text type="secondary">
+                  {t('plan.detail.waitsReleaseCondition', { condition: item.release_condition })}
+                </Typography.Text>
+              </Flex>
+            </List.Item>
+          );
+        }}
+      />
+    </section>
+  );
+}
+
+function AcceptanceEvidenceSection({ evidence }: { evidence?: AcceptanceEvidence | null }) {
+  const { t } = useTranslation();
+  if (!evidence || evidence.status !== 'provided' || !evidence.items || evidence.items.length === 0) return null;
+  return (
+    <div data-testid="work-acceptance-evidence" style={{ marginTop: 12 }}>
+      <div style={{ marginBottom: 6 }}>
+        <Typography.Text strong>{t('plan.detail.acceptanceEvidenceTitle')}</Typography.Text>
+      </div>
+      {evidence.facts_truncated ? (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 8 }}
+          message={t('plan.detail.acceptanceEvidenceTruncated')}
+        />
+      ) : null}
+      <List
+        size="small"
+        dataSource={evidence.items}
+        renderItem={(item, idx) => {
+          const statusKey: AcceptanceStatusKey = item.status in ACCEPTANCE_STATUS_COLORS
+            ? (item.status as AcceptanceStatusKey)
+            : 'unknown';
+          const reasonText = ACCEPTANCE_REASONS.has(item.reason as AcceptanceReasonKey)
+            ? t(`plan.detail.acceptanceEvidenceReason.${item.reason as AcceptanceReasonKey}`)
+            : null;
+          const outcomeCounts = new Map<CheckOutcomeKey, number>();
+          for (const check of item.checks) {
+            const key: CheckOutcomeKey = CHECK_OUTCOMES.has(check.outcome as CheckOutcomeKey)
+              ? (check.outcome as CheckOutcomeKey)
+              : 'unknown';
+            outcomeCounts.set(key, (outcomeCounts.get(key) ?? 0) + 1);
+          }
+          return (
+            <List.Item key={`${item.criterion}-${idx}`}>
+              <Flex vertical gap={4} style={{ width: '100%' }}>
+                <Flex justify="space-between" align="center" wrap gap={8}>
+                  <Typography.Text strong>{item.criterion}</Typography.Text>
+                  <Tag color={ACCEPTANCE_STATUS_COLORS[statusKey]}>
+                    {t(`plan.detail.acceptanceEvidenceStatus.${statusKey}`)}
+                  </Tag>
+                </Flex>
+                {reasonText ? <Typography.Text type="secondary">{reasonText}</Typography.Text> : null}
+                <Space size={6} wrap>
+                  {item.examples_count > 0 ? (
+                    <Typography.Text type="secondary">
+                      {t('plan.detail.acceptanceEvidenceExamples', {
+                        count: item.examples_count,
+                        positive: item.positive_examples,
+                        negative: item.negative_examples,
+                      })}
+                    </Typography.Text>
+                  ) : null}
+                  {[...outcomeCounts.entries()].map(([outcome, count]) => (
+                    <Tag
+                      key={outcome}
+                      color={outcome === 'passed' ? 'success' : outcome === 'failed' ? 'error' : undefined}
+                    >
+                      {t(`plan.detail.acceptanceCheckOutcome.${outcome}`)} × {count}
+                    </Tag>
+                  ))}
+                </Space>
+              </Flex>
+            </List.Item>
+          );
+        }}
+      />
+    </div>
+  );
+}
+
+function Requirements({ query, project }: { query: SnapshotQuery; project: string }) {
   const { t, i18n } = useTranslation();
   const data = query.data?.result.data;
   if (query.isPending) return <Spin />;
@@ -97,14 +276,20 @@ function Requirements({ query }: { query: SnapshotQuery }) {
           },
         ]}
       />
-      <TechnicalDetails items={workStateTechnicalItems(state)} />
+
       <section>
         <Typography.Title level={5}>{t('workbench.detail.goalsAcceptance')}</Typography.Title>
-        <Typography.Text strong>{t('workbench.detail.goals')}</Typography.Text>
-        <ContractValues values={contract?.goals} />
-        <Typography.Text strong>{t('workbench.detail.acceptance')}</Typography.Text>
-        <ContractValues values={contract?.acceptance} />
+        <div style={{ marginBottom: 12 }}>
+          <div style={{ marginBottom: 4 }}><Typography.Text strong>{t('workbench.detail.goals')}</Typography.Text></div>
+          <GoalValues values={contract?.goals} project={project} />
+        </div>
+        <div>
+          <div style={{ marginBottom: 4 }}><Typography.Text strong>{t('workbench.detail.acceptance')}</Typography.Text></div>
+          <ContractValues values={contract?.acceptance} />
+          <AcceptanceEvidenceSection evidence={data?.acceptance_evidence} />
+        </div>
       </section>
+      <StructuredWaitsSection waits={data?.observation?.structured_waits} />
       <section>
         <Typography.Title level={5}>{t('plan.detail.requiredSpecs')}</Typography.Title>
         {data?.required_specs ? (
@@ -114,24 +299,19 @@ function Requirements({ query }: { query: SnapshotQuery }) {
             renderItem={(spec, index) => (
               <List.Item>
                 <Flex vertical style={{ minWidth: 0 }}>
-                  <Typography.Text strong data-testid="required-spec-name">
-                    {documentLabel(spec.path, { language: i18n.language, position: index + 1 }).text}
-                  </Typography.Text>
-                  <Typography.Text data-testid="required-spec-text" ellipsis={{ tooltip: spec.text }}>
-                    {spec.text ?? t('common.notProvided')}
+                  <Link to={`/projects/${encodeURIComponent(project)}?tab=knowledge`}>
+                    <Typography.Text strong data-testid="required-spec-name" style={{ color: 'var(--craft-color-accent)' }}>
+                      {documentLabel(spec.path, { language: i18n.language, position: index + 1 }).text}
+                    </Typography.Text>
+                  </Link>
+                  <Typography.Text type="secondary" data-testid="required-spec-text">
+                    {t('plan.detail.materialReference')}
                   </Typography.Text>
                 </Flex>
               </List.Item>
             )}
           />
         ) : <Measured value={null} />}
-        <TechnicalDetails
-          items={(data?.required_specs ?? []).flatMap((spec, index) => [
-            { label: `required_specs[${index}].path`, value: spec.path },
-            { label: `required_specs[${index}].sha256`, value: spec.sha256 },
-            { label: `required_specs[${index}].byte_length`, value: spec.byte_length },
-          ])}
-        />
       </section>
       <section>
         <Typography.Title level={5}>{t('workbench.detail.currentOutcome')}</Typography.Title>
@@ -143,10 +323,15 @@ function Requirements({ query }: { query: SnapshotQuery }) {
   );
 }
 
-function ReviewOutcomes({ query, roundId }: { query: ReviewQuery; roundId: string | null }) {
-  const { t } = useTranslation();
+function ReviewOutcomes({ query, roundId, currentRoundId }: { query: ReviewQuery; roundId: string | null; currentRoundId: string | null }) {
+  const { t, i18n } = useTranslation();
   if (!roundId) {
-    return <Empty data-testid="review-round-unavailable" description={t('plan.detail.reviewRoundUnavailable')} />;
+    return (
+      <Empty
+        data-testid="review-round-unavailable"
+        description={i18n.language.startsWith('zh') ? '该任务尚未提交复核记录。' : 'No review round has been submitted for this task yet.'}
+      />
+    );
   }
   if (query.isPending) return <Spin />;
   if (query.isError) {
@@ -158,6 +343,11 @@ function ReviewOutcomes({ query, roundId }: { query: ReviewQuery; roundId: strin
   }
   return (
     <div data-testid="plan-review">
+      {currentRoundId && roundId !== currentRoundId ? (
+        <Typography.Paragraph type="secondary" data-testid="plan-historical-review">
+          {t('plan.detail.historicalReviewSelected')}
+        </Typography.Paragraph>
+      ) : null}
       <List
         size="small"
         dataSource={review.decisions}
@@ -175,17 +365,7 @@ function ReviewOutcomes({ query, roundId }: { query: ReviewQuery; roundId: strin
           </List.Item>
         )}
       />
-      <Descriptions
-        size="small"
-        column={1}
-        items={[
-          { key: 'actor', label: <FieldLabel field="author_actor_id" />, children: <ObservationValue value={review.author_actor_id} /> },
-          { key: 'person', label: <FieldLabel field="author_person_id" />, children: <ObservationValue value={review.author_person_id} /> },
-          { key: 'artifact', label: <FieldLabel field="artifact_digest" />, children: <ObservationValue value={review.artifact_digest} /> },
-          { key: 'contract', label: <FieldLabel field="contract_hash" />, children: <ObservationValue value={review.contract_hash} /> },
-          { key: 'bundle', label: <FieldLabel field="bundle_hash" />, children: <ObservationValue value={review.bundle_hash} /> },
-        ]}
-      />
+
       <Typography.Paragraph type="secondary">
         {t('state.placeholder.title')} — {t('plan.detail.deliveryPending')}
       </Typography.Paragraph>
@@ -206,7 +386,7 @@ function History({ query, project, workId }: { query: ActivityQuery; project: st
   } else if (data) {
     content = data.items.length === 0
       ? <ObservationEmpty />
-      : <RecentChanges items={data.items} maxSteps={10} viewAllHref={viewAllHref} testId="plan-recent-changes" extraTechnical={pageTechnicalItems(data)} />;
+      : <RecentChanges items={data.items} maxSteps={10} viewAllHref={viewAllHref} testId="plan-recent-changes" />;
   }
   return (
     <div data-testid="plan-history">
@@ -218,14 +398,45 @@ function History({ query, project, workId }: { query: ActivityQuery; project: st
   );
 }
 
-/** Which read this page shows: engineering facts, so they live behind the technical details only. */
-function SourceState({ query }: { query: SnapshotQuery }) {
+function WorkLessons({ query }: { query: LessonsQuery }) {
   const { t } = useTranslation();
+  const errorCode = (query.error as { code?: string } | null)?.code;
+  if (query.isPending) return <Spin />;
+  if (errorCode === 'Unsupported') {
+    return <Empty data-testid="work-lessons-unavailable" description={t('plan.detail.lessonsUnavailable')} />;
+  }
+  if (query.isError) {
+    return <PartialFailure errorCode={errorCode}><div /></PartialFailure>;
+  }
+  const items = query.data?.result.data.items ?? [];
+  if (items.length === 0) {
+    return <Empty data-testid="work-lessons-empty" description={t('plan.detail.lessonsEmpty')} />;
+  }
+  return (
+    <div data-testid="work-lessons">
+      <LessonCardList items={items} testId="work-lessons-list" />
+    </div>
+  );
+}
+
+/** The required project material and its current availability. */
+function SourceState({ query }: { query: SnapshotQuery }) {
+  const { t, i18n } = useTranslation();
+  if (query.isPending) return <Spin />;
+  if (query.isError) return null;
+  const data = query.data?.result.data;
   return (
     <div data-testid="source-state-card">
-      <TechnicalDetails items={sourceStateTechnicalItems(query.data?.result)}>
-        <Typography.Text type="secondary">{t('plan.detail.takeoverNote')}</Typography.Text>
-      </TechnicalDetails>
+      <Alert
+        type={data?.context_complete === true ? 'success' : 'info'}
+        showIcon
+        message={t(data?.context_complete === true ? 'plan.detail.materialReady' : 'plan.detail.materialIncomplete')}
+      />
+      <List
+        size="small"
+        dataSource={data?.required_specs ?? []}
+        renderItem={(spec, index) => <List.Item>{documentLabel(spec.path, { language: i18n.language, position: index + 1 }).text}</List.Item>}
+      />
     </div>
   );
 }
@@ -239,8 +450,9 @@ export function WorkDetailPanel({
   work?: TeamWork;
   reviewRoundId: string | null;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { revoked } = useRevocation();
+  const [activeTab, setActiveTab] = useState('requirements');
   const workId = work?.key ?? null;
   const snapshot = useQuery(workSnapshotQueryOptions(
     work ? project : null,
@@ -248,13 +460,23 @@ export function WorkDetailPanel({
     work?.workstream_id ?? '',
     revoked,
   ));
-  const review = useQuery(reviewQueryOptions(work ? project : null, workId, reviewRoundId, revoked));
+  const currentRoundId = snapshot.isSuccess && snapshot.data.result.data.work_id === workId
+    ? snapshot.data.result.data.observation?.collaboration?.review?.id ?? null
+    : null;
+  const selectedRoundId = reviewRoundId ?? currentRoundId;
+  const review = useQuery(reviewQueryOptions(work ? project : null, workId, selectedRoundId, revoked));
   const activity = useQuery(activityQueryOptions(work ? project : null, revoked, workId ?? undefined));
+  const lessons = useQuery(lessonsListQueryOptions(
+    work ? project : null,
+    workId,
+    revoked,
+    Boolean(work) && activeTab === 'lessons',
+  ));
 
   // Only the work-level read decides the whole panel's access: a Forbidden
   // from a review round of another work (stale/mistyped deep link) or from
   // the activity log must not blank requirements and source state. Those
-  // failures stay inside their own tabs as partial failures with the code.
+  // failures stay inside their own tabs as product-language partial failures.
   if (revoked || isAuthError(snapshot.error)) {
     return <ObservationForbidden />;
   }
@@ -270,24 +492,41 @@ export function WorkDetailPanel({
       <Card data-testid="plan-detail">
         <Flex vertical gap={12}>
           <div>
-            <Typography.Title level={3} style={{ marginTop: 0 }}>{work.title}</Typography.Title>
+            <Typography.Title level={3} style={{ marginTop: 0 }}>{workLabel(work.title, { language: i18n.language, recordedTitle: true }).text}</Typography.Title>
             <Space wrap>
               <WorkProgress work={work} query={snapshot} testId="plan-detail-status" />
-              <Typography.Text type="secondary">{work.key}</Typography.Text>
             </Space>
           </div>
           <Tabs
-            defaultActiveKey="requirements"
+            activeKey={activeTab}
+            onChange={setActiveTab}
             items={[
               {
                 key: 'requirements',
                 label: t('plan.detail.requirements'),
-                children: <Requirements query={snapshot} />,
+                children: <Requirements query={snapshot} project={project} />,
+              },
+              {
+                key: 'responsibility',
+                label: t('collaboration.people'),
+                children: snapshot.isPending ? <Spin /> : snapshot.isError || !snapshot.data
+                  ? <PartialFailure><div /></PartialFailure>
+                  : <WorkResponsibility key={work.key} project={project} workId={work.key} snapshot={snapshot.data.result.data} />,
+              },
+              {
+                key: 'dependencies',
+                label: t('collaboration.list'),
+                children: <DependencyObservations key={work.key} project={project} workId={work.key} />,
               },
               {
                 key: 'outcomes',
                 label: t('plan.detail.outcomes'),
-                children: <ReviewOutcomes query={review} roundId={reviewRoundId} />,
+                children: <ReviewOutcomes query={review} roundId={selectedRoundId} currentRoundId={currentRoundId} />,
+              },
+              {
+                key: 'lessons',
+                label: t('plan.detail.lessons'),
+                children: <WorkLessons query={lessons} />,
               },
               {
                 key: 'history',

@@ -46,6 +46,7 @@ struct Entry<'a> {
 
 fn invalid(pointer: &str, rule: &str, message: &str, repair: &str) -> Error {
     Error::InvalidSource(Box::new(SourceDiagnostic {
+        details: None,
         message: message.into(),
         location: DiagnosticLocation {
             pointer: Some(pointer.into()),
@@ -327,6 +328,7 @@ impl YamlLedgerAdapter {
     ) -> Result<ProjectionBatch> {
         let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(snapshot.text()?)
         .map_err(|error| Error::InvalidSource(Box::new(SourceDiagnostic {
+            details: None,
             message: "invalid YAML ledger document".into(),
             location: DiagnosticLocation {
                 line: error.location().map(|p| p.line()),
@@ -350,6 +352,13 @@ impl YamlLedgerAdapter {
         document: Value,
     ) -> Result<ProjectionBatch> {
         snapshot.ensure_value(&document)?;
+        // Decode the domain from redacted values, retaining the original source
+        // fingerprint and section provenance. Raw credentials never reach rows.
+        let document = if awr_core::secrets_mode() == awr_core::SecretsMode::Warn {
+            awr_core::redact_sensitive_value(document)
+        } else {
+            document
+        };
         let document = mapping.document(document)?;
         if !scoped && document.get("workstreams").is_some() {
             return Err(Error::Unsupported(
@@ -566,9 +575,13 @@ impl YamlLedgerAdapter {
                             "definition does not match the work definition schema",
                             "Use version 1 with a purpose and only the documented fields; unknown fields are rejected.",
                         ))?;
-                        definition.validate().map_err(|_| invalid(
+                        definition.validate().map_err(|error| invalid(
                             &format!("{pointer}/definition"), "ledger.definition",
-                            "definition has invalid, unbounded or sensitive content",
+                            // Structural diagnostics contain field names and bounds, never source values.
+                            &match error {
+                                awr_core::Error::InvalidInput(reason) => reason,
+                                _ => "definition has invalid, unbounded or sensitive content".into(),
+                            },
                             "Keep every list at most 64 entries and text nonblank and public; user decisions and sourced facts need a decision key and a sha256 fingerprint.",
                         ))?;
                         Some(definition)

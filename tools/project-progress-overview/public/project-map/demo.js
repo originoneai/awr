@@ -19,6 +19,7 @@
   function buildDemo(t) {
     const node = (key, name, status, deps = [], o = {}) => ({
       key, id: `demo-id-${key}`, title: t(`map.demo.${name}`), status, ready: false, archived: false, milestone: o.milestone || null,
+      goals: key.startsWith('DEMO-C-') || !o.milestone ? [] : (o.milestone === 'M2' ? ['DEMO-G-TWO'] : ['DEMO-G-ONE']),
       owner: o.owner || null, blocker: o.blocker ? t(`map.demo.${o.blocker}`) : null, next_action: null, waits: [],
       claims: o.claim ? [{ id: `claim-${key}`, agent_id: o.claim, session_id: `sess-${o.claim}`, acquired_at: GENERATED_MS - DAY, expires_at: GENERATED_MS + 3 * HOUR }] : [],
       diagnostics: (o.cancelled || []).map((k) => ({ code: 'dependency_not_completed', detail: 'required dependency has source status cancelled', work_item_key: k })),
@@ -71,7 +72,7 @@
       nodes, edges,
       goals: [{ id: 'DEMO-G-ONE', title: t('map.demo.goal_one'), status: 'active' }, { id: 'DEMO-G-TWO', title: t('map.demo.goal_two'), status: 'active' }],
       sessions, doctor: { ok: false, findings },
-      unavailable: snapshotLib.UNAVAILABLE.map((u) => ({ field: u.field, reason: u.reason })),
+      unavailable: snapshotLib.UNAVAILABLE.filter((u) => u.field !== 'node.goal').map((u) => ({ field: u.field, reason: u.reason })),
     };
     const config = {
       version: 1, stale_days: 7, project_goal: t('map.demo.project_goal'),
@@ -92,7 +93,96 @@
     return { snapshot: snapshotLib.seal(content, GENERATED_AT), config };
   }
 
-  const api = { buildDemo, GENERATED_AT };
+  /** Demo action card: the live viewer does not call the CLI in demonstration mode. */
+  function workPrepare(key, t) {
+    return {
+      ok: false,
+      command: `awr work prepare ${key} --response-view action`,
+      error: { code: 'ContextIncomplete', message: 'resolve required context gaps before execution' },
+      data: {
+        version: 1,
+        ok: false,
+        work: { external_key: key },
+        guidance: {
+          when: t('map.prepare.demo_when'),
+          basis: t('map.prepare.demo_basis'),
+          next_action: t('map.prepare.demo_next'),
+          recheck: t('map.prepare.demo_recheck'),
+        },
+        response_view: { version: 1, view: 'action' },
+      },
+    };
+  }
+
+  /** Demo assess card: the live viewer does not call the CLI in demonstration mode. */
+  function workAssess(key) {
+    return {
+      ok: true,
+      command: `awr work assess ${key}`,
+      data: {
+        version: 1,
+        work: key,
+        decision: {
+          version: 1,
+          mode: 'undetermined',
+          reasons: [{ code: 'unresolved_dependencies', basis: 'source_projection', reference: key }],
+          unknown_observations: ['single_outcome', 'bounded_scope'],
+          reevaluation_signals: [],
+          required_actions: ['preserve_identity_intent_scope_and_current_state', 'assess_unknown_management_facts'],
+          completion_policy: 'unchanged_source_policy',
+          execution_admission: 'not_granted_by_management_classification',
+        },
+        observation_basis: 'host_assertion_not_independently_verified',
+        admission_gaps: ['goal_context_missing'],
+        record_required: true,
+        next_action: 'repair_required_context_before_execution',
+      },
+    };
+  }
+
+  /** Demo priority overlay: the live viewer does not call the CLI in demonstration mode. */
+  function workShow(key) {
+    return {
+      ok: true,
+      command: `awr work show ${key}`,
+      data: { work: { external_key: key, priority: 'P1' } },
+    };
+  }
+
+  /** Demo daily queues: the live viewer does not call the CLI in demonstration mode. */
+  function statusAction(t) {
+    const item = (key, name, next) => ({ key, title: t(`map.demo.${name}`), next_action: next, codes: [] });
+    const current = [item('DEMO-A-004', 'a004', 'Prepare the selected work; continue only with its owned session or explicitly resume it')];
+    const ready = [item('DEMO-B-004', 'b004', 'Prepare required context, then acquire an owned session before execution')];
+    const waiting = [item('DEMO-A-005', 'a005', 'Continue the unfinished prerequisite; recheck its source state')];
+    const blocked = [item('DEMO-A-008', 'a008', 'Inspect the cited current gap or selected completed work and its original evidence')];
+    return {
+      ok: true,
+      command: 'awr status --view action',
+      data: {
+        view: 'action',
+        schema_version: 1,
+        current_total: 1,
+        ready_count: 1,
+        waiting_count: 1,
+        blocked_count: 1,
+        current,
+        ready,
+        waiting,
+        blocked,
+        omissions: { current: 0, ready: 0, waiting: 0, blocked: 0 },
+        guidance: {
+          when: 'Current work can be continued',
+          basis: 'Source structure, dependencies and recorded claims',
+          next_action: 'Prepare the selected work; continue only with its owned session or explicitly resume it',
+          recheck: 'Source, ownership, wait or execution outcome changes',
+        },
+        count_basis: 'source status; queue buckets are navigation, not execution authorization or completion proof',
+      },
+    };
+  }
+
+  const api = { buildDemo, workPrepare, workAssess, workShow, statusAction, GENERATED_AT };
   if (commonJS) module.exports = api;
   else {
     root.AWR_PROJECT_MAP = root.AWR_PROJECT_MAP || {};

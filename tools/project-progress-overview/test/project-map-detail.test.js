@@ -16,6 +16,7 @@ const modelLib = require('../public/project-map/model.js');
 const viewsLib = require('../public/project-map/views.js');
 const detail = require('../public/project-map/detail.js');
 const page = require('../public/project-map/page.js');
+const demo = require('../public/project-map/demo.js');
 
 const source = h.readJson('states.json');
 const config = h.readJson('config.json');
@@ -128,6 +129,42 @@ test('the fields the official commands do not provide are listed, with the reaso
   assert.match(zh, /官方接口未提供/);
   assert.notEqual(en.match(/<code>node\.priority<\/code>: ([^<]*)/)[1], zh.match(/<code>node\.priority<\/code>: ([^<]*)/)[1], 'the reason is translated');
   assert.doesNotMatch(zh, /project\.scenarios|release_funnel/, 'only fields that belong to work items are listed there');
+});
+
+test('a snapshot that records goals names them and drops the goal gap', () => {
+  const t = h.tFor('en');
+  const { snapshot, config: demoConfig } = demo.buildDemo(t);
+  const live = modelLib.loadModel(snapshot, demoConfig);
+  const named = detail.detailData(live, 'DEMO-A-004', t);
+  assert.deepEqual(named.goalTitles, ['Demo goal one: build solid foundations']);
+  assert.equal(named.goalKnown, true);
+  assert.ok(!named.gaps.some((g) => g.field === 'node.goal'));
+  assert.match(detail.renderDetail(named, t, (g) => g.reason), /<dt>Goal<\/dt><dd>Demo goal one: build solid foundations<\/dd>/);
+  const bare = detail.detailData(live, 'DEMO-A-010', t);
+  assert.deepEqual(bare.goalTitles, []);
+  assert.match(detail.renderDetail(bare, t, (g) => g.reason), /<dt>Goal<\/dt><dd><span class="pm-d-none">not set<\/span><\/dd>/);
+  const legacy = detail.detailData(model, 'DEMO-A-004', t);
+  assert.equal(legacy.goalKnown, false);
+  assert.doesNotMatch(detail.renderDetail(legacy, t, (g) => g.reason), /<dt>Goal<\/dt>/);
+});
+
+test('Team details use product language and retain dependency navigation', () => {
+  const t = h.tFor('en');
+  const d = detail.detailData(model, 'DEMO-A-004', t);
+  const html = detail.renderDetail(d, t, (g) => g.reason, { productOnly: true });
+  assert.doesNotMatch(html, /data-testid="technical-details"/);
+  assert.doesNotMatch(html, /&quot;key&quot;: &quot;DEMO-A-004&quot;/);
+  assert.doesNotMatch(html, /<code>|node\.milestone|in_progress|data-pm-action="copy-(?:key|command)"/);
+  assert.deepEqual([...html.matchAll(/data-pm-jump="([^"]+)"/g)].map((m) => m[1]), [...d.prerequisites, ...d.dependents].map((n) => n.key));
+  h.assertWellFormed(html, 'Team detail');
+});
+
+test('missing acquisition and session dates remain unavailable', () => {
+  const t = h.tFor('en');
+  const d = detail.detailData(model, 'DEMO-A-004', t);
+  d.claims[0].acquiredAt = null;
+  d.sessions = [{ id: 'session', agent: 'Developer', status: 'active', startedAt: null, lastEventAt: null }];
+  assert.doesNotMatch(detail.renderDetail(d, t, (g) => g.reason), /1970-01-01|NaN/);
 });
 
 test('jump buttons: one per prerequisite and dependent, each naming the item and its status', () => {
@@ -288,4 +325,15 @@ test('edges carry their endpoints so the highlight can follow a chain', () => {
     if (from === 'BLOCK') continue;
     assert.ok(model.nodes.get(to).deps.includes(from), `${from} -> ${to}: data-from is the prerequisite, data-to the dependent`);
   }
+});
+
+test('detail panel timestamps follow the provided timezone instead of hardcoded UTC', () => {
+  const t = h.tFor('zh-CN');
+  const d = detail.detailData(model, 'DEMO-A-004', t);
+  const htmlSh = detail.renderDetail(d, t, (g) => page.gapReason(t, g), { timeZone: 'Asia/Shanghai' });
+  const htmlUtc = detail.renderDetail(d, t, (g) => page.gapReason(t, g), { timeZone: 'UTC' });
+  assert.ok(htmlSh.includes('UTC+8'), 'Shanghai detail panel shows UTC+8');
+  assert.doesNotMatch(htmlSh, /UTC\+8\s+UTC|UTC\s+UTC/);
+  assert.ok(htmlUtc.includes('UTC'), 'UTC detail panel shows UTC');
+  assert.notEqual(htmlSh, htmlUtc);
 });

@@ -1,11 +1,11 @@
 export { rawObservationText, statusWord, describeUnknown, STATUS_FIELDS } from './values';
-export { absoluteTimeText, ageText } from './time';
+export { absoluteTimeText, ageText, compactTimeText } from './time';
 export { foldOperations, operationWord } from './operations';
-export { actionWords, actorAliases, artifactLabel, checkLabel, documentLabel, workLabel } from './labels';
+export { actionWords, actorAliases, artifactLabel, checkLabel, documentLabel, documentTitle, workLabel } from './labels';
 export { groupWorks } from './groups';
 export { deriveWorkState } from './work-state';
 export { claimState } from './claim';
-export { abbreviateIds, readableSentence } from './readable';
+export { abbreviateIds, readableSentence, readableNarrative } from './readable';
 export { utf8ByteLength, verifyTextDigest } from './digest';
 export { assembleSegments, judgeContentRead } from './content';
 export { IDENTIFIER_PATTERN_IDS, deriveOwner, ownerCellText, readsAsName } from './owner';

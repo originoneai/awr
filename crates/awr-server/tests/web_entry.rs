@@ -74,6 +74,169 @@ fn session_cookie(set_cookie: &reqwest::header::HeaderValue) -> String {
         .to_string()
 }
 
+async fn login_cookie(server: &Server, bearer: &str) -> String {
+    let response = http()
+        .post(format!("{}/v1/web/login", server.base))
+        .headers(web_headers(&server.origin, None))
+        .json(&json!({"bearer":bearer}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    session_cookie(response.headers().get("set-cookie").unwrap())
+}
+
+async fn connections_request(
+    server: &Server,
+    cookie: &str,
+    action: &str,
+    request: Value,
+) -> (u16, Value) {
+    let response = http()
+        .post(format!(
+            "{}/v1/web/projects/one/connections/{action}",
+            server.base
+        ))
+        .headers(web_headers(&server.origin, Some(cookie)))
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    (response.status().as_u16(), response.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn browser_connections_are_individually_revoked_without_disclosing_cookies() {
+    let (_guard, _, _, store) = setup().await;
+    let server = start(
+        store,
+        vec![ProjectBinding {
+            key: "one".into(),
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+        }],
+    )
+    .await;
+    let current = login_cookie(&server, A).await;
+    let other = login_cookie(&server, A).await;
+    let peer = login_cookie(&server, B).await;
+    let (status, list) =
+        connections_request(&server, &current, "list", json!({"protocol_version":1})).await;
+    assert_eq!(status, 200, "{list}");
+    let items = list["data"]["items"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| item["kind"] == "browser")
+            .count(),
+        2
+    );
+    for secret in [A, B, &current, &other, &peer, "sha256:"] {
+        assert!(!list.to_string().contains(secret));
+    }
+    let target = items
+        .iter()
+        .find(|item| item["kind"] == "browser" && item["is_current"] == false)
+        .unwrap()["connection_id"]
+        .clone();
+    let request = json!({"protocol_version":1,"connection_id":target});
+    let (denied, _) = connections_request(&server, &peer, "revoke", request.clone()).await;
+    assert_eq!(denied, 403);
+    for _ in 0..2 {
+        let (status, result) =
+            connections_request(&server, &current, "revoke", request.clone()).await;
+        assert_eq!(status, 200, "{result}");
+        assert_eq!(result["data"]["state"], "revoked");
+        assert_eq!(result["data"]["ends_current"], false);
+    }
+    assert_eq!(
+        connections_request(&server, &other, "list", json!({"protocol_version":1}))
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        connections_request(&server, &current, "list", json!({"protocol_version":1}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        connections_request(
+            &server,
+            &current,
+            "revoke",
+            json!({"protocol_version":1,"connection_id":"browser_unknown"})
+        )
+        .await
+        .0,
+        403
+    );
+    let (status, _) = connections_request(
+        &server,
+        &current,
+        "list",
+        json!({"protocol_version":1,"subject":{"actor_id":"agent","client_id":"cli-b"}}),
+    )
+    .await;
+    assert_eq!(status, 403);
+}
+
+#[tokio::test]
+async fn shared_access_revocation_ends_every_browser_using_that_credential() {
+    let (_guard, _, _, store) = setup().await;
+    let server = start(
+        store,
+        vec![ProjectBinding {
+            key: "one".into(),
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+        }],
+    )
+    .await;
+    let current = login_cookie(&server, A).await;
+    let other = login_cookie(&server, A).await;
+    let peer = login_cookie(&server, B).await;
+    let (_, list) = connections_request(
+        &server,
+        &current,
+        "list",
+        json!({"protocol_version":1,"limit":100}),
+    )
+    .await;
+    let shared = list["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "shared_access")
+        .unwrap();
+    assert_eq!(shared["revocation_scope"], "shared_account_access");
+    let (status, result) = connections_request(
+        &server,
+        &current,
+        "revoke",
+        json!({"protocol_version":1,"connection_id":shared["connection_id"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(result["data"]["state"], "revoked");
+    assert_eq!(result["data"]["ends_current"], true);
+    for cookie in [&current, &other] {
+        assert_eq!(
+            connections_request(&server, cookie, "list", json!({"protocol_version":1}))
+                .await
+                .0,
+            403
+        );
+    }
+    assert_eq!(
+        connections_request(&server, &peer, "list", json!({"protocol_version":1}))
+            .await
+            .0,
+        200
+    );
+}
+
 fn assert_no_project_metadata(body: &Value, forbidden: &str) {
     let mut metadata = body.clone();
     // The opaque session identifier can randomly contain a short project key.
@@ -323,4 +486,170 @@ async fn disjoint_project_credentials_do_not_enumerate_peer_projects() {
     let body: Value = login.json().await.unwrap();
     assert_eq!(body["projects"], json!(["one"]));
     assert_no_project_metadata(&body, "other");
+}
+
+#[tokio::test]
+async fn web_session_records_periodic_updates_and_rejects_planning_candidates() {
+    let (_guard, admin, _db, store) = setup().await;
+    enable_writes(&admin).await;
+    // Grant Supervisor business role & person binding to `agent` so `update.record` succeeds.
+    admin
+        .batch_execute(
+            "UPDATE awr_team.project_memberships
+             SET role='maintainer', business_roles='[\"supervisor\"]'::jsonb,
+                 membership_version=membership_version+1
+             WHERE tenant_id='reader-tenant' AND project_id='reader-project' AND actor_id='agent';
+             INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status)
+             VALUES('reader-tenant','reader-project','agent','Lead Supervisor','active')
+             ON CONFLICT DO NOTHING;
+             INSERT INTO awr_team.person_agent_bindings(tenant_id,project_id,id,person_id,agent_id,status)
+             VALUES('reader-tenant','reader-project','bind-agent-sup','agent','agent','active')
+             ON CONFLICT DO NOTHING;",
+        )
+        .await
+        .unwrap();
+    let server = start(
+        store,
+        vec![ProjectBinding {
+            key: "one".into(),
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+        }],
+    )
+    .await;
+    let cookie = login_cookie(&server, A).await;
+
+    // 1. Unauthenticated update.record is refused.
+    let unauth = http()
+        .post(format!(
+            "{}/v1/web/projects/one/updates/record",
+            server.base
+        ))
+        .headers(web_headers(&server.origin, None))
+        .json(&json!({
+            "protocol_version": 1,
+            "request_id": "web-upd-unauth",
+            "period_kind": "week",
+            "period_key": "2026-W47",
+            "starts_on": "2026-11-16",
+            "ends_on": "2026-11-22",
+            "status": "ok",
+            "summary": "Unauthenticated attempt"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // 2. Authenticated Supervisor records a periodic update via Web session cookie.
+    let update_req = json!({
+        "protocol_version": 1,
+        "request_id": "web-upd-1",
+        "period_kind": "week",
+        "period_key": "2026-W47",
+        "starts_on": "2026-11-16",
+        "ends_on": "2026-11-22",
+        "status": "risk",
+        "summary": "Review queue delayed integration by one day."
+    });
+    let recorded = http()
+        .post(format!(
+            "{}/v1/web/projects/one/updates/record",
+            server.base
+        ))
+        .headers(web_headers(&server.origin, Some(&cookie)))
+        .json(&update_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recorded.status(), 200);
+    let rec_val: Value = recorded.json().await.unwrap();
+    assert_eq!(rec_val["replayed"], false);
+    assert_eq!(rec_val["receipt"]["op"], "update.record");
+    assert_eq!(rec_val["receipt"]["status"], "risk");
+    assert_eq!(
+        rec_val["receipt"]["summary"],
+        "Review queue delayed integration by one day."
+    );
+
+    // 3. Exact replay returns idempotent receipt.
+    let replayed = http()
+        .post(format!(
+            "{}/v1/web/projects/one/updates/record",
+            server.base
+        ))
+        .headers(web_headers(&server.origin, Some(&cookie)))
+        .json(&update_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replayed.status(), 200);
+    let rep_val: Value = replayed.json().await.unwrap();
+    assert_eq!(rep_val["replayed"], true);
+    assert_eq!(
+        rep_val["receipt"]["update_id"],
+        rec_val["receipt"]["update_id"]
+    );
+
+    // 4. Planning reject route on /v1/web enforces cookie auth and dispatches cleanly.
+    let mut task = awr_team::TaskDraft {
+        work_id: "web-plan-task".into(),
+        external_key: "web-plan-task".into(),
+        title: "Web planning draft task".into(),
+        goals: vec!["ship".into()],
+        scope_paths: vec!["src".into()],
+        acceptance: vec!["verified".into()],
+        required_dependencies: vec![],
+        completion_policy: "review".into(),
+        dependency_acceptance: None,
+        hard_rules: None,
+        verification_requirements: None,
+        execution_settlement: None,
+        examples: None,
+        definition_state: awr_team::DraftDefinitionState::Draft,
+        workstream: Some("00000000000000000000000001".into()),
+        split_from: None,
+        split_children: vec![],
+    };
+    task.workstream = Some("00000000000000000000000001".into());
+    let draft_resp = http()
+        .post(format!("{}/v1/projects/one/planning/draft", server.base))
+        .bearer_auth(A)
+        .json(&json!({
+            "protocol_version": 1,
+            "request_id": "web-plan-draft-1",
+            "mode": "create",
+            "changes": [{"op": "create_task", "after": task}],
+            "allowed_spec_roots": ["src"],
+            "project_goal_keys": ["ship"],
+            "self_approve_policy": awr_team::OrdinaryPlanningSelfApprovePolicy::ordinary_default()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(draft_resp.status(), 200);
+    let draft_val: Value = draft_resp.json().await.unwrap();
+    let cand_id = draft_val["result"]["candidate_id"].as_str().unwrap();
+    let cand_digest = draft_val["result"]["candidate_digest"].as_str().unwrap();
+
+    let rejected = http()
+        .post(format!(
+            "{}/v1/web/projects/one/planning/reject",
+            server.base
+        ))
+        .headers(web_headers(&server.origin, Some(&cookie)))
+        .json(&json!({
+            "protocol_version": 1,
+            "request_id": "web-plan-reject-1",
+            "candidate_id": cand_id,
+            "candidate_digest": cand_digest,
+            "reason": "Clarify acceptance scope before approving"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 200);
+    let rej_val: Value = rejected.json().await.unwrap();
+    assert_eq!(rej_val["op"], "planning.reject");
+    assert_eq!(rej_val["result"]["state"], "rejected");
 }

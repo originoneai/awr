@@ -18,6 +18,8 @@ const CODES: &[&str] = &[
     "admission_policy_invalid",
     "admission_unknown",
     "reassessment_unknown",
+    "baseline_unrunnable",
+    "baseline_unclassified",
     "admission_obligations_unmet",
     "admission_missing",
     "admission_pending",
@@ -38,6 +40,28 @@ const CODES: &[&str] = &[
     "reassessment_budget_escalated",
     "reassessment_not_authorized",
 ];
+
+#[test]
+fn baseline_failure_guidance_distinguishes_command_repair_and_independent_review() {
+    for code in [BASELINE_UNRUNNABLE, BASELINE_UNCLASSIFIED] {
+        for outer in [code, "admission_obligations_unmet"] {
+            let detail = format!("{} {code}", "context ".repeat(40));
+            let guidance = view(&[(outer, &detail)], &[]).unwrap();
+            if code == BASELINE_UNRUNNABLE {
+                assert!(
+                    guidance
+                        .next_action
+                        .contains("recognized loading or startup failure")
+                );
+                assert!(!guidance.next_action.contains("justified_alternative"));
+            } else {
+                assert!(guidance.next_action.contains("justified_alternative"));
+                assert!(guidance.next_action.contains("independent"));
+                assert!(!guidance.next_action.contains("Fix the check command"));
+            }
+        }
+    }
+}
 
 #[test]
 fn every_gap_gets_one_instruction_with_a_condition_a_basis_an_action_and_a_recheck() {
@@ -238,6 +262,62 @@ fn forming_a_definition_and_repairing_one_are_told_apart_and_neither_needs_cerem
         assert!(guidance.next_action.contains("no stage document"));
     }
     assert_ne!(forming.when, repairing.when);
+}
+
+#[test]
+fn governance_guidance_missing_definition_has_a_bounded_yaml_starter() {
+    let guidance = view(
+        &[(
+            "admission_obligations_unmet",
+            "definition gaps: definition_not_declared",
+        )],
+        &[],
+    )
+    .unwrap();
+    assert!(
+        guidance.next_action.len() <= 600,
+        "{}",
+        guidance.next_action
+    );
+    for field in ["```yaml\ndefinition:", "purpose:", "examples:", "check:"] {
+        assert!(
+            guidance.next_action.contains(field),
+            "missing {field}: {}",
+            guidance.next_action
+        );
+    }
+}
+
+#[test]
+fn governance_guidance_declared_definition_keeps_its_specific_repair() {
+    let guidance = view(
+        &[(
+            "admission_obligations_unmet",
+            "definition gaps: examples_missing",
+        )],
+        &[],
+    )
+    .unwrap();
+    assert!(guidance.basis.contains("examples_missing"));
+    assert!(!guidance.next_action.contains("```yaml"));
+    assert!(!guidance.when.contains("no definition yet"));
+}
+
+#[test]
+fn governance_guidance_missing_definition_keeps_unicode_details_within_receipt_budget() {
+    for character in ["界", "🧭"] {
+        let detail = format!(
+            "definition gaps: definition_not_declared; {}",
+            character.repeat(500)
+        );
+        let guidance = view(&[("admission_obligations_unmet", &detail)], &[]).unwrap();
+        assert!(
+            serde_json::to_vec(&guidance).unwrap().len() <= ACTION_GUIDANCE_MAX_BYTES,
+            "oversized guidance: {guidance:?}"
+        );
+        assert!(guidance.next_action.contains("```yaml"));
+        assert!(guidance.basis.contains("definition_not_declared"));
+    }
 }
 
 #[test]

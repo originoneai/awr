@@ -197,6 +197,7 @@ fn binding(contract: &str) -> AdmissionBinding {
         contract_fingerprint: contract.into(),
         definition_fingerprint: Some(A.into()),
         examples_fingerprint: Some(A.into()),
+        oracle_fingerprint: None,
         policy_fingerprint: A.into(),
         purpose: Some(WorkPurpose::Implementation),
         tier: Some(DeliveryTier::Required),
@@ -222,6 +223,7 @@ fn report(state: &'static str, gaps: &[&'static str], intent_ok: bool) -> Defini
             })
             .collect(),
         notes: vec![],
+        examples: vec![],
         criterion_tiers: vec![],
         basis: "test",
     }
@@ -260,6 +262,7 @@ impl Case {
     }
     fn status(&self) -> AdmissionStatus {
         evaluate_admission(&AdmissionInputs {
+            baselines: &[],
             work: "W",
             tags: &self.tags,
             completed: self.completed,
@@ -273,6 +276,54 @@ impl Case {
 
 fn codes(status: &AdmissionStatus) -> Vec<&'static str> {
     status.diagnostics.iter().map(|d| d.code).collect()
+}
+
+#[test]
+fn trust_admission_independent_session_approval_is_reviewed() {
+    let mut case = Case::new();
+    let mut decision = recorded(AdmissionDecision::Approved, case.current.clone());
+    decision.proposer_session = Some(Id::new());
+    case.latest = Some(decision);
+    assert_eq!(
+        serde_json::to_value(case.status()).unwrap()["trust"],
+        "reviewed"
+    );
+}
+
+#[test]
+fn trust_admission_self_inline_missing_or_denied_decisions_are_reported() {
+    let mut case = Case::new();
+    assert_eq!(
+        serde_json::to_value(case.status()).unwrap()["trust"],
+        "reported"
+    );
+    for decision in [
+        AdmissionDecision::Proposed,
+        AdmissionDecision::Denied,
+        AdmissionDecision::Approved,
+    ] {
+        let mut record = recorded(decision, case.current.clone());
+        record.proposer_session = record.decider_session;
+        case.latest = Some(record.clone());
+        assert_eq!(
+            serde_json::to_value(case.status()).unwrap()["trust"],
+            "reported"
+        );
+        record.proposer_session = None;
+        case.latest = Some(record.clone());
+        assert_eq!(
+            serde_json::to_value(case.status()).unwrap()["trust"],
+            "reported"
+        );
+        if decision != AdmissionDecision::Approved {
+            record.proposer_session = Some(Id::new());
+            case.latest = Some(record);
+            assert_eq!(
+                serde_json::to_value(case.status()).unwrap()["trust"],
+                "reported"
+            );
+        }
+    }
 }
 
 #[test]
@@ -388,6 +439,31 @@ fn an_approval_goes_stale_for_each_binding_that_changed() {
     case.current.tier = Some(DeliveryTier::Later);
     case.latest = Some(recorded(AdmissionDecision::Approved, binding(A)));
     assert_eq!(case.status().state, "approved");
+}
+
+#[test]
+fn oracle_binding_detects_changed_or_unknown_files_and_keeps_unchanged_files_current() {
+    let with_oracle = |oracle: Value| {
+        let mut value = serde_json::to_value(binding(A)).unwrap();
+        value["oracle_fingerprint"] = oracle;
+        serde_json::from_value::<AdmissionBinding>(value).unwrap()
+    };
+    let approved = with_oracle(json!(A));
+    assert!(approved.changed_from(&with_oracle(json!(A))).is_empty());
+    assert_eq!(approved.changed_from(&with_oracle(json!(B))), ["oracle"]);
+    assert_eq!(approved.changed_from(&with_oracle(Value::Null)), ["oracle"]);
+}
+
+#[test]
+fn legacy_binding_without_an_oracle_ignores_only_that_field() {
+    let legacy = binding(A);
+    let mut value = serde_json::to_value(&legacy).unwrap();
+    assert!(value.get("oracle_fingerprint").is_none());
+    value["oracle_fingerprint"] = json!(B);
+    let mut current: AdmissionBinding = serde_json::from_value(value).unwrap();
+    assert!(legacy.changed_from(&current).is_empty());
+    current.contract_fingerprint = B.into();
+    assert_eq!(legacy.changed_from(&current), ["contract"]);
 }
 
 #[test]
@@ -533,11 +609,13 @@ fn every_store_computes_the_same_binding_and_a_change_in_any_part_shows() {
     // The reviewed examples are bound as a set of their own beside the definition that holds them.
     let mut reviewed = definition.clone();
     reviewed.examples.push(Example {
+        id: None,
         criterion: "Saving failure keeps the user's input".into(),
         kind: ExampleKind::Positive,
         given: "the storage is read-only".into(),
         when: "the user saves".into(),
         then: "the draft stays in the editor".into(),
+        check: None,
     });
     assert_eq!(
         bound.changed_from(&admission_binding(A, &policy, Some(&reviewed)).unwrap()),

@@ -321,6 +321,12 @@ fn add_review_input_schema(command: &mut Value) {
     let fields = json!({
         "session_id":identity,"expected_session_version":{"type":"string","pattern":"^[1-9][0-9]*$"},
         "evidence_id":identity,"round_id":identity,"note":text,"reason":text,
+        "requested_reviewer":{"oneOf":[
+            {"type":"object","additionalProperties":false,"required":["kind","person_id"],
+                "properties":{"kind":{"const":"member"},"person_id":{"type":"string","minLength":1,"maxLength":128}}},
+            {"type":"object","additionalProperties":false,"required":["kind","role"],
+                "properties":{"kind":{"const":"role"},"role":{"const":"reviewer"}}}
+        ]},
         "decision":{"type":"string","enum":["approve","reject"]},
         "context_complete":{"type":"boolean"},"requested_policy":{"type":["string","null"]},
         "findings":{"type":"array","maxItems":32,"items":{
@@ -364,6 +370,10 @@ fn add_review_input_schema(command: &mut Value) {
             "round_id",
             "review.accept / review.return / review.decide / work.rework: round_id from the review receipt; inspect it as review_round_id.",
         ),
+        (
+            "requested_reviewer",
+            "Optional for review.open / delivery.submit_and_request_review: member with person_id, or role with role=reviewer. Omission addresses members with the review duty. Routing metadata grants no review authority.",
+        ),
         ("decision", "review.decide only: approve or reject."),
         (
             "findings",
@@ -387,11 +397,15 @@ fn add_review_input_schema(command: &mut Value) {
         publish_missing_flat_arg(command, name, flat);
     }
     for (op, extra, optional) in [
-        ("review.open", vec!["evidence_id"], vec![]),
+        (
+            "review.open",
+            vec!["evidence_id"],
+            vec!["requested_reviewer"],
+        ),
         (
             "delivery.submit_and_request_review",
             vec!["evidence_id"],
-            vec![],
+            vec!["requested_reviewer"],
         ),
         (
             "review.accept",
@@ -510,17 +524,13 @@ async fn authorize(State(endpoint): State<Endpoint>, request: Request, next: Nex
         };
         // Initialize, discovery, ping and notifications also require current
         // access. Each actual tool then rechecks it in its own operation's tx.
-        let capabilities: WorkstreamQuery =
-            serde_json::from_value(json!({"protocol_version":1,"op":"capabilities"}))
-                .expect("static capabilities query");
         if let Err(error) = endpoint
             .state
             .store
-            .query(
+            .authorize_project_entry(
                 &endpoint.project.tenant_id,
                 &endpoint.project.project_id,
                 &access.bearer,
-                capabilities,
             )
             .await
         {
@@ -675,6 +685,17 @@ fn add_neutral_delivery_schema(command: &mut Value) {
     let fields = command["properties"]["args"]["properties"]
         .as_object_mut()
         .unwrap();
+    fields.extend(
+        json!({
+            "template_id":identity,"expected_template_version":version,
+        "template_version":version,
+            "source_connector_id":identity,"source_connector_version":version,
+            "enabled":{"type":"boolean"}
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
     fields.extend(json!({
         "source_snapshot_id":identity,
         "expected_connector_version":version,
@@ -720,6 +741,27 @@ fn add_neutral_delivery_schema(command: &mut Value) {
         (
             "delivery.connector.configure",
             vec!["expected_connector_version", "mapping"],
+            vec![],
+        ),
+        (
+            "delivery.route.configure",
+            vec![
+                "template_id",
+                "expected_template_version",
+                "source_connector_id",
+                "source_connector_version",
+                "enabled",
+            ],
+            vec![],
+        ),
+        (
+            "delivery.route.reuse",
+            vec![
+                "template_id",
+                "template_version",
+                "source_connector_version",
+                "connector_id",
+            ],
             vec![],
         ),
         (
@@ -964,7 +1006,63 @@ fn add_remaining_closed_command_schemas(command: &mut Value) {
         .clone(),
     );
 
+    command["properties"]["args"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .extend(
+            json!({
+                "request_key":identity.clone(),
+                "question":{"type":"string","minLength":1,"maxLength":2048,"x-nonblank-utf8":true},
+                "impact":{"type":"string","minLength":1,"maxLength":2048,"x-nonblank-utf8":true},
+                "allowed_responder_person_ids":{"type":"array","minItems":1,"maxItems":20,
+                    "uniqueItems":true,"items":identity.clone()},
+                "decision_id":identity.clone(),
+                "expected_decision_version":positive_version.clone(),
+                "reply":{"type":"string","minLength":1,"maxLength":4096,"x-nonblank-utf8":true}
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+
     for (op, required, optional) in [
+        (
+            "decision.request",
+            vec![
+                "session_id",
+                "expected_session_version",
+                "claim_id",
+                "expected_fence",
+                "expected_lease_version",
+                "request_key",
+                "question",
+                "impact",
+                "allowed_responder_person_ids",
+            ],
+            vec![],
+        ),
+        (
+            "decision.respond",
+            vec![
+                "session_id",
+                "expected_session_version",
+                "decision_id",
+                "expected_decision_version",
+                "reply",
+            ],
+            vec![],
+        ),
+        (
+            "decision.cancel",
+            vec![
+                "session_id",
+                "expected_session_version",
+                "decision_id",
+                "expected_decision_version",
+                "reply",
+            ],
+            vec![],
+        ),
         (
             "admission.decide",
             vec![
@@ -1126,6 +1224,55 @@ fn add_remaining_closed_command_schemas(command: &mut Value) {
     }
 }
 
+fn add_lesson_input_schema(command: &mut Value, query: &mut Value) {
+    let text = |limit: u64| json!({"type":"string","minLength":1,"maxLength":limit,"x-nonblank-utf8":true,"x-max-utf8-bytes":limit});
+    let identity = json!({"type":"string","minLength":1,"maxLength":128,"x-identity-utf8":{"maxUtf8Bytes":128,"rejectControls":true}});
+    let content = json!({"type":"object","additionalProperties":false,
+        "required":["title","original_words","when_to_use","not_applicable","observed_result","scope","dependencies"],
+        "properties":{"title":text(200),"original_words":text(8192),"when_to_use":text(2048),
+            "not_applicable":text(2048),"observed_result":text(2048),
+            "scope":{"type":"object","additionalProperties":false,"required":["path_prefixes","task_tags"],
+                "properties":{"path_prefixes":{"type":"array","maxItems":20,"items":text(1024)},
+                    "task_tags":{"type":"array","maxItems":20,"items":identity}},
+                "anyOf":[{"properties":{"path_prefixes":{"minItems":1}}},{"properties":{"task_tags":{"minItems":1}}}]},
+            "dependencies":{"type":"object","additionalProperties":false,"required":["documents","decision_ids"],
+                "properties":{"documents":{"type":"array","maxItems":20,"items":{"type":"object","additionalProperties":false,
+                    "required":["path","sha256"],"properties":{"path":text(1024),"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}},
+                    "decision_ids":{"type":"array","maxItems":20,"items":identity}}}}});
+    command["properties"]["args"]["properties"].as_object_mut().unwrap().extend(
+        json!({"content":content,"lesson_id":identity,"expected_lesson_version":{"type":"string","pattern":"^[1-9][0-9]*$"}}).as_object().unwrap().clone());
+    for op in [
+        "lesson.propose",
+        "lesson.confirm",
+        "lesson.revoke",
+        "lesson.mark_not_applicable",
+        "lesson.promote",
+    ] {
+        let mut required = vec!["session_id", "expected_session_version"];
+        if op == "lesson.propose" {
+            required.push("content");
+        } else {
+            required.extend(["lesson_id", "expected_lesson_version"]);
+        }
+        if op == "lesson.mark_not_applicable" {
+            required.push("reason");
+        }
+        let optional = if op == "lesson.confirm" {
+            vec!["content"]
+        } else {
+            vec![]
+        };
+        add_closed_command_args_schema(command, op, &required, &optional);
+        if op == "lesson.mark_not_applicable" {
+            command["allOf"].as_array_mut().unwrap().last_mut().unwrap()["then"]["properties"]["args"]
+                ["properties"]["reason"] = text(2048);
+        }
+    }
+    query["allOf"].as_array_mut().unwrap().push(json!({
+        "if":{"properties":{"op":{"const":"lessons.list"}},"required":["op"]},
+        "then":{"required":["work_id"],"not":{"required":["session_id"]}}}));
+}
+
 fn catalog() -> Vec<Tool> {
     let mut query = json!({"type":"object","additionalProperties":false,
     "required":["protocol_version","op"],"properties":{
@@ -1144,12 +1291,24 @@ fn catalog() -> Vec<Tool> {
         "change_id":{"type":"string","minLength":1,"maxLength":128,
             "description":"Optional filter for audit.history, audit.export or audit.count."},
         "member_actor_id":{"type":"string","minLength":1,"maxLength":128,
-            "description":"Optional actor filter for audit operations; does not expand visibility."},
+            "description":"Optional actor filter for audit operations and usage.summary; does not expand visibility beyond self without audit.read_project."},
+        "recipient_person_id":{"type":"string","minLength":1,"maxLength":128,
+            "description":"Optional recipient filter for handoff.list or review.queue; current work visibility still applies."},
+        "handoff_state":{"type":"string","enum":["pending","history","all"],
+            "description":"handoff.list defaults to pending. History includes terminal and deadline-expired records; this read never receives or cancels a handoff."},
+        "decision_id":{"type":"string","minLength":1,"maxLength":128,
+            "description":"Optional exact ordinary question selector for decisions.list. Use a recorded decision_id, not an event or review ID."},
+        "decision_state":{"type":"string","enum":["open","replied","cancelled","all"],
+            "description":"decisions.list defaults to open. Replies are ordinary decisions and confer no execution permission or formal acceptance."},
+        "goal_id":{"type":"string","minLength":1,"maxLength":128,
+            "description":"Read the exact registered goal returned by goals.list. Required for goal.inspect; visibility and workstream scope remain enforced. Runtime selectors are at most 128 UTF-8 bytes and exclude control characters."},
+        "update_id":{"type":"string","minLength":1,"maxLength":128,
+            "description":"Required for update.inspect: the exact update_id returned by update.record or updates.list. Omit for updates.list and all other reads."},
         "category":{"type":"string","minLength":1,"maxLength":128,
             "description":"Optional category filter for audit.history, audit.export or audit.count."},
         "include_denies":{"type":"boolean",
             "description":"Optional for audit.history, audit.export or audit.count; authorization still applies."},
-        "search":{"type":"string","maxLength":512,"description":"Required for work.search; optional literal, case-insensitive member-name substring for task.assignees."},"cursor":{"type":"string","maxLength":4096},
+        "search":{"type":"string","maxLength":512,"description":"Required for work.search; optional literal, case-insensitive name substring for task.assignees or documents.list."},"cursor":{"type":"string","maxLength":4096},
         "limit":{"type":"integer","minimum":1,"maximum":100},
         "max_context_bytes":{"type":"integer","minimum":1,"maximum":WorkstreamQuery::MAX_ARTIFACT_BYTES,
             "description":"Defaults stay bounded. Only artifact.content accepts up to 1 MiB of raw bytes; other query budgets are at most 256 KiB. artifact.segment requires expected_sha256 and uses 1..4096 raw bytes per page (default 2048); follow next_query and verify the complete digest. JSON/base64 and metadata add transport overhead."},
@@ -1159,6 +1318,41 @@ fn catalog() -> Vec<Tool> {
         "expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}
     }});
     query["allOf"] = json!([
+        {"if":{"properties":{"op":{"enum":["goals.list","goal.inspect"]}},"required":["op"]},
+            "then":{"not":{"anyOf":[{"required":["work_id"]},{"required":["session_id"]}]}}},
+        {"if":{"properties":{"op":{"const":"goal.inspect"}},"required":["op"]},
+            "then":{"required":["goal_id"]},"else":{"not":{"required":["goal_id"]}}},
+        {"if":{"properties":{"op":{"enum":["updates.list","update.inspect"]}},"required":["op"]},
+            "then":{"not":{"anyOf":[{"required":["work_id"]},{"required":["workstream_id"]},{"required":["session_id"]}]}}},
+        {"if":{"properties":{"op":{"const":"update.inspect"}},"required":["op"]},
+            "then":{"required":["update_id"]},
+            "else":{"not":{"required":["update_id"]}}},
+        {"if":{"properties":{"op":{"const":"decisions.list"}},"required":["op"]},
+            "then":{"not":{"required":["session_id"]}},
+            "else":{"not":{"anyOf":[{"required":["decision_id"]},{"required":["decision_state"]}]}}},
+        {"if":{"properties":{"op":{"const":"documents.list"}},"required":["op"]},
+            "then":{"not":{"required":["session_id"]}}},
+        {"if":{"properties":{"op":{"const":"document.history"}},"required":["op"]},
+            "then":{"required":["source_path"],"not":{"anyOf":[
+                {"required":["session_id"]},{"required":["workstream_id"]},
+                {"required":["limit"]},{"required":["cursor"]},
+                {"required":["search"]},{"required":["expected_sha256"]}
+            ]}}},
+        {"if":{"properties":{"op":{"const":"dependencies.list"}},"required":["op"]},
+            "then":{"not":{"required":["session_id"]}}},
+        {"if":{"properties":{"op":{"const":"usage.summary"}},"required":["op"]},
+            "then":{"not":{"anyOf":[
+                {"required":["session_id"]},{"required":["cursor"]},{"required":["limit"]},
+                {"required":["search"]},{"required":["change_id"]},{"required":["category"]},
+                {"required":["include_denies"]}
+            ]}}},
+        {"if":{"properties":{"op":{"const":"handoff.list"}},"required":["op"]},
+            "then":{"not":{"required":["session_id"]}},
+            "else":{"not":{"required":["handoff_state"]}}},
+        {"if":{"properties":{"op":{"enum":["handoff.list","review.queue"]}},"required":["op"]},
+            "else":{"not":{"required":["recipient_person_id"]}}},
+        {"if":{"properties":{"op":{"enum":["review.queue","team.reviewers"]}},"required":["op"]},
+            "then":{"not":{"required":["session_id"]}}},
         {"if":{"properties":{"op":{"enum":WorkstreamQuery::WORK_SELECTION_OPERATIONS}},"required":["op"]},
             "then":{"anyOf":[{"required":["work_id"]},{"required":["session_id"]}]}},
         {"if":{"properties":{"op":{"const":"artifact.segment"}},"required":["op"]},
@@ -1168,7 +1362,7 @@ fn catalog() -> Vec<Tool> {
         {"if":{"properties":{"op":{"const":"artifact.content"}},"required":["op"]},
             "then":{"properties":{"max_context_bytes":{"maximum":WorkstreamQuery::MAX_ARTIFACT_BYTES}}},
             "else":{"properties":{"max_context_bytes":{"maximum":262144}}}},
-        {"if":{"properties":{"op":{"enum":["delivery.neutral.inspect","delivery.submission.describe","delivery.neutral.outcome","delivery.source.status","delivery.integration.inspect"]}},"required":["op"]},
+        {"if":{"properties":{"op":{"enum":["delivery.neutral.inspect","delivery.routes","delivery.submission.describe","delivery.neutral.outcome","delivery.source.status","delivery.integration.inspect"]}},"required":["op"]},
             "then":{"required":["work_id"],"not":{"required":["session_id"]}}},
         {"if":{"properties":{"op":{"enum":["delivery.neutral.outcome","delivery.integration.inspect"]}},"required":["op"]},
             "then":{"required":["request_id"]}},
@@ -1199,7 +1393,7 @@ fn catalog() -> Vec<Tool> {
         "expected_authority_version":{"type":"string","pattern":"^[1-9][0-9]*$"},
         "expected_ownership_version":{"type":"string","pattern":"^[1-9][0-9]*$"},
         "expected_contract_hash":{"type":"string"},
-        "args":{"type":"object","description":"session.start: conversation_id, optional client_info. session.checkpoint: session_id, expected_session_version, context_hash, next_action, open_loops; optional client_info, progress, usage (schemas below). Batch feedback at meaningful boundaries; execution.report is terminal-only. session.end: session_id, expected_session_version. admission.decide: admission_decision (proposed|approved|denied), binding_fingerprint and expected_admission_version (admission_version) from work.admission, checked against the scope and the decisions recorded now, admission_judgment (approved or proposed), admission_reason (denied), admission_proposal_id (an approval answering a proposal); it is attributed to the verified caller and needs the planning approval permission. All claim/execution actions: session_id, expected_session_version. claim.acquire adds expected_work_version (0 when runtime absent), ttl_seconds (1..3600). claim.renew/release add claim_id, expected_fence, expected_lease_version; renew also ttl_seconds. execution.prepare adds claim_id, expected_fence, expected_lease_version, expected_work_version, input_digest (64 lowercase hex), declared_scope (canonical relative paths). execution.cancel adds execution_id, expected_execution_version. execution.start adds execution_id, expected_execution_version, claim_id, expected_fence, expected_lease_version, expected_work_version, execution_mode (caller_managed or reference_write_v1), optional expected_input_digest. reference_write_v1 requires the prepared input digest and system attestation authority; the service does not dispatch the local runner. execution.report adds execution_id, expected_execution_version, outcome (succeeded/failed/cancelled/unknown), optional output_digest (required for success), observed_paths (all actual workspace effects, including baseline imports), note, optional workspace_settlement and baseline_transition (schemas below). Contribution provenance never exempts observed paths from scope. For an admitted caller_managed independent_workspace_v1/v2 run, include workspace_settlement to settle a terminal result even while the lease is live; execution.start/inspect expose terminal_reporting bindings. V1 requires a live claim; V2 also permits elapsed time on the unchanged original current claim. Omission keeps conservative recovery; tests and expiry do not prove stopping. execution.attest adds execution_id, expected_execution_version, facts; optional reviewed_receipt_id (latest inspected caller receipt) and facts.executor_stopped=true may clear only its attributed reference_write_v1 report barrier with unchanged admission authority and exact resources. Missing confirmation fields preserve legacy settlement without automatic recovery clearing. execution.reconcile also adds expected_work_version, reviewed_receipt_id (latest inspected ID or null), clear_recovery_block, optional previous_epoch_recovery. Old-epoch recovery requires {execution_epoch (exact inspected epoch), executor_stopped (true to settle), review_reference (nonempty, <=2048 bytes, no controls)}; this is an authorized operator assertion, not independently verified fencing. facts: outcome, input_digest, optional output_digest (required for success), environment_digest, observed_paths, note. Digests are 64 lowercase hex. Versions are decimal strings; unknown fields fail. handoff.propose: session_id, expected_session_version, handoff_id, kind (execution|responsibility), to_person_id; the server derives the package from the latest actual checkpoint, artifacts and dependencies. Optional supplied package selectors must match. handoff.inspect returns the complete package, prepared context and consumption receipt; a read-only query is not consumption. handoff.accept adds acceptor_person_id, successor_execution, inspection_request_id from this member/client/session's actual inspection, and current runtime.last_fence as expected_current_fence whenever runtime exists. Read the returned package and context, then accept; reinspect after related facts, session or authority changes. The server verifies execution settlement and expiry using its database clock. Legacy now_ms and assurance booleans are optional annotations and confer no authority. All handoff receiving/closing commands use session_id, expected_session_version, handoff_id, expected_handoff_version; inspect adds inspector_person_id, reject/cancel add by_person_id and reason. Timeout closes the proposal only and does not stop execution. evidence.submit: session_id, expected_session_version, payload, dirty_tree (required boolean); optional claimed_trust/input_digest, conditional execution_id, and artifact_text or legacy artifact_hex (schemas below). Agent completion requires payload.passed=true, payload.output_digest matching execution.report, input_digest matching execution.prepare, execution_id and artifact bytes. For workspace-settled success, execution output_digest and payload.output_digest bind the SHA-256 of the exact submitted artifact bytes. Other policies retain separate output/artifact digest semantics. Inspect evidence and artifact.content before review. delivery.evidence.submit: session_id, expected_session_version, delivery_payload (required typed object, schemas below), dirty_tree (required boolean); optional claimed_trust/input_digest, conditional execution_id, and artifact_text or legacy artifact_hex exactly as evidence.submit. Bound delivery evidence uses this typed entry with args.delivery_payload.delivery_candidate_digest; the generic payload alias is refused, while generic evidence.submit keeps its arbitrary JSON payload. review.open / delivery.submit_and_request_review: session_id, expected_session_version, evidence_id. Configured neutral delivery or a selected candidate requires current payload.delivery_candidate_digest and readable bytes for every manifest entry; report-only submissions return ReviewSubmissionIncomplete. Inspect delivery.neutral.inspect for scoped submission context, then review.inspect submission.artifacts[].query for exact content; never peer paths. Approval rechecks the current binding. review.accept/return: session_id, expected_session_version, round_id, reason. review.decide: session_id, expected_session_version, round_id, decision (approve|reject), reason — requires the matching human or Agent review grant and policy. work.rework: session_id, expected_session_version, round_id, note. work.complete / delivery.finalize: session_id, expected_session_version, evidence_id, context_complete, optional requested_policy. Finalization needs maintainer/project_admin permission and, for an Agent, an explicit finalize_delivery delegation; independent review and current evidence remain required. When a delivery candidate is selected, finalization also needs that candidate's repository integration confirmed for the current selection; IntegrationNotConfirmed names the missing step. delivery.register_pr: session_id, expected_session_version, repository, pr_number, pr_url, head_sha, fact_source (authorized_human_github_verification|operator_recorded_observation), observed_at (RFC3339), optional merge_sha/test_evidence_id/gh_* flags — v1 manual GitHub verification, not webhook sync. delivery.observe_pr: session_id, expected_session_version, delivery_id, expected_head_sha, fact_source, observed_at, optional gh_approved/gh_merged/merge_sha. Query delivery.inspect separates GitHub submitted/approved/merged from AWR acceptance complete."}
+        "args":{"type":"object","description":"session.start: conversation_id, optional client_info. session.checkpoint: session_id, expected_session_version, context_hash, next_action, open_loops; optional client_info, progress, usage (schemas below). Batch feedback at meaningful boundaries; execution.report is terminal-only. When work is waiting on a person, a group, or an external party outside the project, record progress.waits with waiting_on ({kind: person|group|external_party, name <= 80 chars}), what (<= 200 chars), since_unix_ms (Unix ms start time), and release_condition (<= 200 chars); send progress.waits=[] once waits clear, or omit/null only when unreported. external_party requires no membership and grants no authority. session.end: session_id, expected_session_version. admission.decide: admission_decision (proposed|approved|denied), binding_fingerprint and expected_admission_version (admission_version) from work.admission, checked against the scope and the decisions recorded now, admission_judgment (approved or proposed), admission_reason (denied), admission_proposal_id (an approval answering a proposal); it is attributed to the verified caller and needs the planning approval permission. All claim/execution actions: session_id, expected_session_version. claim.acquire adds expected_work_version (0 when runtime absent), ttl_seconds (1..3600). claim.renew/release add claim_id, expected_fence, expected_lease_version; renew also ttl_seconds. execution.prepare adds claim_id, expected_fence, expected_lease_version, expected_work_version, input_digest (64 lowercase hex), declared_scope (canonical relative paths). execution.cancel adds execution_id, expected_execution_version. execution.start adds execution_id, expected_execution_version, claim_id, expected_fence, expected_lease_version, expected_work_version, execution_mode (caller_managed or reference_write_v1), optional expected_input_digest. reference_write_v1 requires the prepared input digest and system attestation authority; the service does not dispatch the local runner. execution.report adds execution_id, expected_execution_version, outcome (succeeded/failed/cancelled/unknown), optional output_digest (required for success), observed_paths (all actual workspace effects, including baseline imports), note, optional workspace_settlement and baseline_transition (schemas below). Contribution provenance never exempts observed paths from scope. For an admitted caller_managed independent_workspace_v1/v2 run, include workspace_settlement to settle a terminal result even while the lease is live; execution.start/inspect expose terminal_reporting bindings. V1 requires a live claim; V2 also permits elapsed time on the unchanged original current claim. For such a run a succeeded/failed/cancelled report must carry workspace_settlement with executor_stopped and no_external_effects as true or false; omission or null is refused (InvalidInput settlement_declaration_incomplete) and changes nothing. False declarations or outcome unknown keep conservative recovery; tests and expiry do not prove stopping. execution.attest adds execution_id, expected_execution_version, facts; optional reviewed_receipt_id (latest inspected caller receipt) and facts.executor_stopped=true may clear only its attributed reference_write_v1 report barrier with unchanged admission authority and exact resources. Missing confirmation fields preserve legacy settlement without automatic recovery clearing. execution.reconcile also adds expected_work_version, reviewed_receipt_id (latest inspected ID or null), clear_recovery_block, optional previous_epoch_recovery. Old-epoch recovery requires {execution_epoch (exact inspected epoch), executor_stopped (true to settle), review_reference (nonempty, <=2048 bytes, no controls)}; this is an authorized operator assertion, not independently verified fencing. facts: outcome, input_digest, optional output_digest (required for success), environment_digest, observed_paths, note. Digests are 64 lowercase hex. Versions are decimal strings; unknown fields fail. handoff.propose: session_id, expected_session_version, handoff_id, kind (execution|responsibility), to_person_id; the server derives the package from the latest actual checkpoint, artifacts and dependencies. Optional supplied package selectors must match. handoff.inspect returns the complete package, prepared context and consumption receipt; a read-only query is not consumption. handoff.accept adds acceptor_person_id, successor_execution, inspection_request_id from this member/client/session's actual inspection, and current runtime.last_fence as expected_current_fence whenever runtime exists. Read the returned package and context, then accept; reinspect after related facts, session or authority changes. The server verifies execution settlement and expiry using its database clock. Legacy now_ms and assurance booleans are optional annotations and confer no authority. All handoff receiving/closing commands use session_id, expected_session_version, handoff_id, expected_handoff_version; inspect adds inspector_person_id, reject/cancel add by_person_id and reason. Timeout closes the proposal only and does not stop execution. evidence.submit: session_id, expected_session_version, payload, dirty_tree (required boolean); optional claimed_trust/input_digest, conditional execution_id, and artifact_text or legacy artifact_hex (schemas below). Agent completion requires payload.passed=true, payload.output_digest matching execution.report, input_digest matching execution.prepare, execution_id and artifact bytes. For workspace-settled success, execution output_digest and payload.output_digest bind the SHA-256 of the exact submitted artifact bytes. Other policies retain separate output/artifact digest semantics. Inspect evidence and artifact.content before review. delivery.evidence.submit: session_id, expected_session_version, delivery_payload (required typed object, schemas below), dirty_tree (required boolean); optional claimed_trust/input_digest, conditional execution_id, and artifact_text or legacy artifact_hex exactly as evidence.submit. Bound delivery evidence uses this typed entry with args.delivery_payload.delivery_candidate_digest; the generic payload alias is refused, while generic evidence.submit keeps its arbitrary JSON payload. review.open / delivery.submit_and_request_review: session_id, expected_session_version, evidence_id. Configured neutral delivery or a selected candidate requires current payload.delivery_candidate_digest and readable bytes for every manifest entry; report-only submissions return ReviewSubmissionIncomplete. Inspect delivery.neutral.inspect for scoped submission context, then review.inspect submission.artifacts[].query for exact content; never peer paths. Approval rechecks the current binding. review.accept/return: session_id, expected_session_version, round_id, reason. review.decide: session_id, expected_session_version, round_id, decision (approve|reject), reason — requires the matching human or Agent review grant and policy. work.rework: session_id, expected_session_version, round_id, note. work.complete / delivery.finalize: session_id, expected_session_version, evidence_id, context_complete, optional requested_policy. Finalization needs maintainer/project_admin permission and, for an Agent, an explicit finalize_delivery delegation; independent review and current evidence remain required. When a delivery candidate is selected, finalization also needs that candidate's repository integration confirmed for the current selection; IntegrationNotConfirmed names the missing step. delivery.register_pr: session_id, expected_session_version, repository, pr_number, pr_url, head_sha, fact_source (authorized_human_github_verification|operator_recorded_observation), observed_at (RFC3339), optional merge_sha/test_evidence_id/gh_* flags — v1 manual GitHub verification, not webhook sync. delivery.observe_pr: session_id, expected_session_version, delivery_id, expected_head_sha, fact_source, observed_at, optional gh_approved/gh_merged/merge_sha. Query delivery.inspect separates GitHub submitted/approved/merged from AWR acceptance complete."}
     }});
     command["properties"]["args"]["properties"] = json!({
         "conversation_id":{"type":"string","minLength":1,"maxLength":128,
@@ -1257,10 +1451,23 @@ fn catalog() -> Vec<Tool> {
                 "cached_input_tokens":{"type":["integer","null"],"minimum":0,"maximum":9007199254740991u64}
             }}
     });
+    command["properties"]["args"]["properties"]["progress"]["properties"]["waits"] = json!({
+        "type":["array","null"],"maxItems":8,
+        "description":"Record structured waits on this progress report whenever work is waiting on a person, a group, or an external party (such as client sign-off or a vendor account), and send an empty array [] once those waits clear. Omit or pass null only when wait state is unreported. Each item specifies waiting_on ({kind: person|group|external_party, name at most 80 characters}), what (at most 200 characters), since_unix_ms (positive safe-integer Unix ms), and release_condition (at most 200 characters). external_party requires no project membership; party names are bounded free text and confer no authority.",
+        "items":{"type":"object","additionalProperties":false,
+            "required":["waiting_on","what","since_unix_ms","release_condition"],
+            "properties":{
+                "waiting_on":{"type":"object","additionalProperties":false,"required":["kind","name"],"properties":{
+                    "kind":{"enum":["person","group","external_party"]},
+                    "name":{"type":"string","minLength":1,"maxLength":80}}},
+                "what":{"type":"string","minLength":1,"maxLength":200},
+                "since_unix_ms":{"type":"integer","minimum":1,"maximum":4102444800000u64},
+                "release_condition":{"type":"string","minLength":1,"maxLength":200}}}
+    });
     command["properties"]["args"]["properties"]["output_digest"] = json!({"type":["string","null"],"pattern":"^[0-9a-f]{64}$",
             "description":"execution.report: required for success. For workspace-settled success, SHA-256 of the exact artifact bytes subsequently submitted as artifact_text or decoded artifact_hex. Other execution policies retain their output digest semantics."});
     command["properties"]["args"]["properties"]["workspace_settlement"] = json!({"type":["object","null"],"additionalProperties":false,
-    "description":"execution.report only: include this declaration to settle an admitted caller_managed independent_workspace_v1/v2 terminal result, including with a live lease. True stop/effect assertions settle only exact admitted workspace paths. V1 requires a live claim; V2 also permits only elapsed time on the unchanged original current claim. Omitted, false or unknown declarations preserve recovery. No external effects, trust or approval are inferred. Recheck contract, execution, claim and effects.",
+    "description":"execution.report only: include this declaration to settle an admitted caller_managed independent_workspace_v1/v2 terminal result, including with a live lease. True stop/effect assertions settle only exact admitted workspace paths. V1 requires a live claim; V2 also permits only elapsed time on the unchanged original current claim. A succeeded, failed or cancelled report must state executor_stopped and no_external_effects as true or false (replace the null placeholders of terminal_reporting); omission or null is refused before any write. False declarations or outcome unknown preserve recovery. No external effects, trust or approval are inferred. Recheck contract, execution, claim and effects.",
     "required":["workspace_id","input_digest","environment_digest","claim_id","expected_fence","expected_lease_version"],
     "properties":{
         "workspace_id":{"type":"string","description":"Exact workspace_id from the admitted execution's settlement_policy; an opaque identity, not a filesystem path."},
@@ -1269,8 +1476,8 @@ fn catalog() -> Vec<Tool> {
         "claim_id":{"type":"string","description":"This execution's unchanged current owned claim; V1 additionally requires it to be live."},
         "expected_fence":{"type":"string","pattern":"^[1-9][0-9]*$"},
         "expected_lease_version":{"type":"string","pattern":"^[1-9][0-9]*$","description":"Current claim lease version, including same-fence renewals."},
-        "executor_stopped":{"type":["boolean","null"],"description":"Explicit caller assertion that this execution has actually stopped; never infer from tests or disconnection."},
-        "no_external_effects":{"type":["boolean","null"],"description":"Explicit caller assertion that the run has no external effects to settle; repository delivery remains a separate flow."}
+        "executor_stopped":{"type":["boolean","null"],"description":"Explicit caller assertion that this execution has actually stopped; never infer from tests or disconnection. A terminal report states true or false; null or omission is refused. Independent of no_external_effects: true when nothing of yours is still running for this execution, including a local test run or local server it started; the AWR execution record stays running until you report."},
+        "no_external_effects":{"type":["boolean","null"],"description":"Explicit caller assertion that the run has no external effects to settle; repository delivery remains a separate flow. External effects are effects outside the admitted workspace paths: a push or other publication, an external review request, a shared-target merge, a deployment, a call that changes another service, or an install outside the workspace. Local edits and commits, test runs and a stopped local server are workspace effects, so they allow true. Independent of executor_stopped; a terminal report states true or false (false for prior or unknown external effects); null or omission is refused."}
     }});
     let fields = &command["properties"]["args"]["properties"];
     let start_properties = json!({
@@ -1384,6 +1591,7 @@ fn catalog() -> Vec<Tool> {
             "then":{"properties":{"args":args}}}));
     }
     add_remaining_closed_command_schemas(&mut command);
+    add_lesson_input_schema(&mut command, &mut query);
     command["properties"]["args"]["properties"]["session_id"] = nullable_session_id;
     command["properties"]["args"]["properties"]["expected_session_version"] =
         nullable_expected_session_version;
@@ -1475,8 +1683,8 @@ fn catalog() -> Vec<Tool> {
         "properties":{
             "protocol_version":{"type":"integer","const":1},
             "request_id":{"type":"string","maxLength":128},
-            "mode":{"type":"string","enum":["create","edit"]},
-            "candidate_id":{"type":["string","null"],"maxLength":128},
+            "mode":{"type":"string","enum":["create","edit"],"description":"create starts a new planning candidate, also for changes to existing work; edit changes an existing candidate and needs candidate_id. A change's own operation goes in changes[].op."},
+            "candidate_id":{"type":["string","null"],"maxLength":128,"description":"Required for mode edit: the candidate_id returned by your earlier create. For create, omit it or pass a new id; a create that names an existing candidate_id only retries that candidate's own creation, and a different request is refused (candidate_exists_with_different_request) without changing the candidate."},
             "changes":{"type":"array","maxItems":256},
             "suggestion_ids":{"type":"array","maxItems":256,"items":{"type":"string"}},
             "allowed_spec_roots":{"type":"array","maxItems":64,"items":{"type":"string"},"description":"For create, supply the project specification roots covering every change scope_path. Edit retains the candidate roots."},
@@ -1505,6 +1713,13 @@ fn catalog() -> Vec<Tool> {
             "author_person_id":{"type":["string","null"],"maxLength":128,"description":"Optional compatibility assertion; normally omit. If supplied, match the credential actor_id, not the responsible member ID. Grants no authority."}
         }
     });
+    let mut planning_reject = planning_approve.clone();
+    planning_reject["required"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("reason"));
+    planning_reject["properties"]["reason"] = json!({"type":"string","minLength":1,"maxLength":4096,
+        "description":"Why this draft needs to be replaced. Nonblank text, at most 4096 UTF-8 bytes, without NUL. No secrets."});
     let planning_publish = json!({
         "type":"object","additionalProperties":false,
         "required":["protocol_version","request_id","candidate_id","candidate_digest"],
@@ -1530,16 +1745,78 @@ fn catalog() -> Vec<Tool> {
             "request_id":{"type":"string","maxLength":128}
         }
     });
+    let update_record = json!({
+        "type":"object","additionalProperties":false,
+        "required":["protocol_version","request_id","period_kind","period_key","starts_on","ends_on","status","summary"],
+        "properties":{
+            "protocol_version":{"type":"integer","const":1},
+            "request_id":{"type":"string","minLength":1,"maxLength":128,
+                "description":"Stable identifier for exact idempotent retry; reuse it only with the unchanged request."},
+            "period_kind":{"type":"string","enum":["week","month"]},
+            "period_key":{"type":"string","minLength":1,"maxLength":64,
+                "description":"ISO week key such as 2026-W47, or month key such as 2026-11; must match period_kind."},
+            "starts_on":{"type":"string","format":"date","description":"First date of this period, YYYY-MM-DD."},
+            "ends_on":{"type":"string","format":"date","description":"Last date of this period, YYYY-MM-DD; must not precede starts_on."},
+            "status":{"type":"string","enum":["ok","risk","off"],
+                "description":"The supervisor's judgment: normal, at risk, or off track."},
+            "summary":{"type":"string","minLength":1,"maxLength":200,"x-nonblank-utf8":true,
+                "description":"The exact sentence written by the responsible supervisor. Whitespace-only text and control characters are refused; the service does not generate, trim or rewrite it."}
+        }
+    });
     vec![
         input_contracts::tool(),
         Tool::new("awr_team_query",
-            "Scoped Team reads. Begin with capabilities (current identity/permissions), then work.next (own sessions and scoped task navigation). Consume work.prepare before any claim or execution. Use work.snapshot for context and observation in one read transaction, within max_context_bytes; its context_hash remains compatible with work.prepare. Supervisors use selector-free work.inbox. work.observe shares bounded neutral candidate/check/review/integration/publication facts and independently scoped role guidance with prepare/snapshot/inbox, preserving context hashes. Follow one action.op and its optional action.query; recheck_on names refresh triggers. Required context and unknown effects retain priority. max_context_bytes bounds the full observation response. Receipt access and unknown model/usage remain explicit. audit.requests and audit.development provide paged metadata/history under the same personal/project permission boundary. Ops audit: audit.history / audit.export / audit.count (TMCP-040) — members see own allowed records; project-wide requires audit.read_project. Counts/exports use the same scope. Not full chat/tool-IO/token billing; PG audit does not claim DB-owner non-repudiation. Tool discovery is navigation-only; each query rechecks authority. Re-prepare after relevant changes. No execution admission. Approved cross-stream content: delivery.exports with consumer work_id, then artifact.content or bounded artifact.segment with export_id and expected_sha256. For segments follow every next_query, concatenate contiguous ranges from zero and verify the full length/digest; the last page alone is not a complete read. Disclosure never satisfies adoption. Neutral facts: delivery.neutral.inspect. Current source synchronization: delivery.source.status. Missing neutral command response: delivery.neutral.outcome with actual work_id and original client retry ID. delivery.integration.inspect uses the generated IntegrationRequest.request_id (data.integration_id), preserving the original candidate. Neutral inspection includes scoped connector versions; review.inspect includes decision IDs. Descriptions grant no authority.",
+            "Read current Team work, goals, evidence and coordination within the caller's permissions. Read task-scoped lessons through lessons.list and own confirmation candidates through work.inbox; use work_id for lessons.list. Lesson attribution is recorded by the author’s Agent and carries no personnel evaluation score. review.queue lists pending rounds grouped by requested reviewer with maximum wait; team.reviewers exposes only names, review duty and scoped queue counts. goals.list reads registered goal status, criteria and bounded task previews plus uncovered goals and orphan references; goal.inspect pages one goal's visible tasks. Hidden tasks contribute counts only; source bodies and raw reports stay outside these goal reads. Begin with capabilities (current identity/permissions), then work.next (own sessions and scoped task navigation). capabilities.identity and work.next.data.identity carry the same person_id and person_display_name for the authenticated viewer alone: agents resolve through one unambiguous active person-agent binding, humans through the shared review resolver, and both fields stay null for conflicting or inactive relationships, disabled or missing bindings, or an inactive person. Resolution is project-scoped and read-only, infers nothing from matching names or id strings, and requires no additional directory permission. capabilities.business_role_presets.action_ceilings publishes every business duty's ceiling as stable action identifiers taken from the same function that constrains authorization, so the listed definitions match the enforced policy; duty names and the listing itself grant nothing (role_names_grant_authority stays false). Consume work.prepare before any claim or execution. Use work.snapshot for context and observation in one read transaction, within max_context_bytes; its context_hash remains compatible with work.prepare. work.snapshot reports acceptance_evidence per criterion from V7 contract examples, current-candidate verification checks and current-candidate review state (supported, failed, waiting, no_bound_check or not_started; not_provided for legacy contracts without examples), without inferring unbound checks. work.snapshot (observation.structured_waits), work.observe (structured_waits), and work.graph (items[].structured_waits) expose caller-declared structured waits with status provided (items array) or not_provided (items null) when a legacy report omitted waits or no report exists; external_party names confer no authority. Supervisors use selector-free work.inbox. work.list / work.search summaries carry an execution liveness fact: the active/ended state of the work's session of record under its current ownership version (the work.observe selector: live claim, active session, latest checkpoint, then newer session id), plus that session's last checkpoint time; it names no session, client or actor, reads no checkpoint content, and grants no authority. work.observe shares bounded neutral candidate/check/review/integration/publication facts and independently scoped role guidance with prepare/snapshot/inbox, preserving context hashes. Follow one action.op and its optional action.query; recheck_on names refresh triggers. Required context and unknown effects retain priority. max_context_bytes bounds the full observation response. Receipt access and unknown model/usage remain explicit. usage.summary summarizes recorded Agent session duration and caller-declared host-session token usage by project, task, and member, with group and member collection coverage; missing observations and uncollected billing cost report not_collected with null values rather than zero, member entries stay ordered by stable identifier without personal comparison ranking, and member granularity is visible only to self or holders of audit.read_project. audit.requests and audit.development provide paged metadata/history under the same personal/project permission boundary; each item additionally carries an `actor` object (person_id, display_name, kind) and a `client` object (display_name). actor.person_id and actor.display_name resolve only from recorded, unambiguous, currently active person-agent bindings — agent accounts through active bindings, human accounts through the shared review resolver, conflicting or inactive relationships stay null — and actor.kind is the recorded kind of the acting account (agent, human or system). client.display_name is the name the client registered for itself when the member approved a connection with the credential behind the row: self-reported and unverified, kept for display only, a part of no authorization, independence check or identity merge (two clients may report the same name), and null for a credential that never approved a connection. Every one of these fields is filled only when the reader separately holds the directory.read authority (agent readers also need a live Project-scoped read delegation); otherwise every identity field is null while the audit rows return unchanged. Ops audit: audit.history / audit.export / audit.count (TMCP-040) — members see own allowed records; project-wide requires audit.read_project. Counts/exports use the same scope. Not full chat/tool-IO/token billing; PG audit does not claim DB-owner non-repudiation. Tool discovery is navigation-only; each query rechecks authority. Re-prepare after relevant changes. No execution admission. Approved cross-stream content: delivery.exports with consumer work_id, then artifact.content or bounded artifact.segment with export_id and expected_sha256. For segments follow every next_query, concatenate contiguous ranges from zero and verify the full length/digest; the last page alone is not a complete read. Disclosure never satisfies adoption. Neutral facts: delivery.neutral.inspect. Current source synchronization: delivery.source.status. Missing neutral command response: delivery.neutral.outcome with actual work_id and original client retry ID. delivery.integration.inspect uses the generated IntegrationRequest.request_id (data.integration_id), preserving the original candidate. Neutral inspection includes scoped connector versions; review.inspect includes decision IDs. Descriptions grant no authority.",
             query.as_object().unwrap().clone())
             .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true).open_world(false)),
         Tool::new("awr_team_command",
-            "Supervisor assignment: task.assign. Member intake: task.accept_assignment or task.claim_available (self-claim). These commands use the current work.prepare header and responsibility versions; existing-work assignment needs no planning draft. Durable sessions, claims, confirmed handoffs and caller-managed execution under the shared TMCP action gate. Use work.prepare preconditions and a stable request_id. Readers cannot claim or write. Developers may maintain own session/execution on authorized work but cannot edit/publish plans or grant permissions. Only a fresh execution.start response with execution_authorized=true permits one run under the live lease. Exact replay reuses the original receipt; changed intent or expired/revoked authority is refused. Body fields cannot forge identity. Preparation, inspection and replay grant no execution rights. For a missing or uncertain neutral-delivery response use delivery.neutral.outcome; for a missing or uncertain legacy-command response use command.inspect before an exact retry. A returned outcome=known_rejection is final for that attempt, so follow its bounded action guidance instead. Never repeat effects from a receipt. Refresh after conflicts or lease/contract changes. Cancellation is a request after start. Reports remain caller_asserted. Attestation requires operator-issued system authority at admission and now. For unknown effects, execution.inspect then operator execution.reconcile; confirm current versions and latest receipt. Recheck on permission, receipt or work changes. Settlement is not work completion. Evidence/review/rework/complete reuse WS-018 under explicit review.decide and delivery.finalize permissions on the same MCP plane: evidence.submit, delivery.evidence.submit, review.open, delivery.submit_and_request_review, review.accept, review.return, review.decide, work.rework, work.complete, delivery.finalize, plus delivery.register_pr / delivery.observe_pr for versioned PR bindings. Neutral candidate/inspection/facts/source operations use args.source_snapshot_id and the common header; eligible human/system management is required for connector and source publication. They store observations or source metadata. delivery.integration.prepare requires current delivery.finalize permission plus exact connector, selection, evidence and review IDs; it reserves an intent. delivery.integration.reject_prepared only rejects before dispatch. Neither exposes a worker permit or executes Git; inspect the generated integration_id through delivery.integration.inspect. No implicit approval or finalization. Author, owner, executor, reviewer and final-submitter are attributed separately on completion. GitHub submitted/approved/merged are distinct from AWR acceptance; URL, green CI, admin role or already-merged cannot skip acceptance. Head/contract/artifact mismatch invalidates approvals. Independence is by person; a second agent of the same person is not team-independent. The explicit caller_managed_execution_and_simulated_member_review policy supports review.decide only when capabilities.simulated_member_review is present: unique active member bindings, explicit Agent review grants and live Review delegation, with member/actor/client distinct from the immutable executor, submitter and round opener. One controller may operate distinct simulated members. Inspect full origins through review.inspect; default receipts carry short summaries. Simulated finalization requires current delivery.finalize authority, actual artifact bytes, settled successful execution and the exact immutable review basis. A work with a selected candidate is also finalized only after its repository integration is confirmed (IntegrationNotConfirmed otherwise). Agents need an explicit live finalize_delivery delegation; Review or development grants are insufficient. Neutral fast-forward integration eligibility reuses that basis; preparation grants no repository rights or effect. Default completion receipts add only a basis summary; human/team-human approval flags stay false. Recheck after authority, source, evidence or review changes. AWR acceptance, repository integration and confirmed source publication remain distinct facts. Explicit caller_managed_execution_and_agent_review contracts allow review.decide with both agent_review membership and live Review delegation, a distinct author actor/client, and false human/team-acceptance flags; completion additionally requires artifact bytes, matching input/output bindings and a successful caller report reconciled by an authorized operator. Its evidence stays caller_asserted. Same-stream inputs require explicit per-edge dependency_acceptance: V2 agent_reviewed_caller_asserted_reconciled or V5 simulated_member_independent. Omitted Agent or simulated inputs remain blocked; original selected receipt, current contract and immutable review must match. Approved disclosure uses delivery.export.publish/revoke under delivery.finalize; capabilities.approved_artifact_exports lists exact arguments. V6 current_contract cross-stream inputs require delivery.exports, exact artifact.content, then consumer delivery.adopt under execution.request_and_report_own with a live session and responsibility/export/disclosure/adoption selectors from fresh work.prepare. Pool members and their pending assignees may adopt before claiming/accepting; reading alone cannot unlock work. All intake, start and finalization gates revalidate the selected adoption. Revocation or relevant version/proof changes require re-prepare and suitable republication/adoption. fixed_delivery adopts a source-pinned historical export replayed under the awr-approved-artifact-export-v2 codec against its recorded provider_source_snapshot_id; it stays valid across provider progress until its pinned artifact is revoked or unavailable; never substitute current_contract for a fixed_delivery edge. Adoption and replays grant no execution rights. PR facts require fact_source+observed_at: Agent verification uses operator_recorded_observation; authorized_human_github_verification requires an actual human observation. No webhook auto-sync claim. Completion receipts are for WS-030 adoption and omit provider-private sessions.",
+            "Record and confirm reusable lessons through lesson.propose / lesson.confirm; revoke your own lesson with lesson.revoke, report a bounded reason with lesson.mark_not_applicable, and promote a confirmed lesson through lesson.promote with supervisor duty. Use a current task-bound own Agent session and stable request_id. The server derives person, source task and session; supplied attribution fields are refused. Original words are recorded by the author’s Agent, verbatim, with candidate visibility limited to that person until confirmation. Withdrawal is terminal; reads clear withdrawn content. Lesson content and feedback stay out of audit and replay receipts. Supervisor assignment: task.assign. Use delivery.routes; keep registered mappings. Reuse missing mappings before delivery effects, including after settled work/review; the selected resource must match; report-only work needs no route. Member intake: task.accept_assignment or task.claim_available (self-claim). These commands use the current work.prepare header and responsibility versions; existing-work assignment needs no planning draft. Durable sessions, claims, confirmed handoffs and caller-managed execution under the shared TMCP action gate. Use session.checkpoint to record checkpoints and progress reports; when work waits on a person, a group, or an external party outside the project, populate progress.waits with waiting_on ({kind: person|group|external_party, name <= 80 chars}), what (<= 200 chars), since_unix_ms, and release_condition (<= 200 chars), and send progress.waits=[] once cleared (external_party needs no membership and grants no authority). Use work.prepare preconditions and a stable request_id. Readers cannot claim or write. Developers may maintain own session/execution on authorized work but cannot edit/publish plans or grant permissions. Only a fresh execution.start response with execution_authorized=true permits one run under the live lease. Exact replay reuses the original receipt; changed intent or expired/revoked authority is refused. Body fields cannot forge identity. Preparation, inspection and replay grant no execution rights. For a missing or uncertain neutral-delivery response use delivery.neutral.outcome; for a missing or uncertain legacy-command response use command.inspect before an exact retry. A returned outcome=known_rejection is final for that attempt, so follow its bounded action guidance instead. Never repeat effects from a receipt. Refresh after conflicts or lease/contract changes. Cancellation is a request after start. Reports remain caller_asserted. Attestation requires operator-issued system authority at admission and now. For unknown effects, execution.inspect then operator execution.reconcile; confirm current versions and latest receipt. Recheck on permission, receipt or work changes. Settlement is not work completion. Evidence/review/rework/complete reuse WS-018 under explicit review.decide and delivery.finalize permissions on the same MCP plane: evidence.submit, delivery.evidence.submit, review.open, delivery.submit_and_request_review, review.accept, review.return, review.decide, work.rework, work.complete, delivery.finalize, plus delivery.register_pr / delivery.observe_pr for versioned PR bindings. Neutral candidate/inspection/facts/source operations use args.source_snapshot_id and the common header; eligible human/system management is required for connector and source publication. They store observations or source metadata. delivery.integration.prepare requires current delivery.finalize permission plus exact connector, selection, evidence and review IDs; it reserves an intent. delivery.integration.reject_prepared only rejects before dispatch. Neither exposes a worker permit or executes Git; inspect the generated integration_id through delivery.integration.inspect. No implicit approval or finalization. Author, owner, executor, reviewer and final-submitter are attributed separately on completion. GitHub submitted/approved/merged are distinct from AWR acceptance; URL, green CI, admin role or already-merged cannot skip acceptance. Head/contract/artifact mismatch invalidates approvals. Independence is by person; a second agent of the same person is not team-independent. The explicit caller_managed_execution_and_simulated_member_review policy supports review.decide only when capabilities.simulated_member_review is present: unique active member bindings, explicit Agent review grants and live Review delegation, with member/actor/client distinct from the immutable executor, submitter and round opener. One controller may operate distinct simulated members. Inspect full origins through review.inspect; default receipts carry short summaries. Simulated finalization requires current delivery.finalize authority, actual artifact bytes, settled successful execution and the exact immutable review basis. Repository-capable completion policies with a configured delivery chain and selected candidate require its confirmed integration (IntegrationNotConfirmed otherwise). Without a configured chain, artifact review follows its completion policy; repository integration remains unconfirmed. Agents need an explicit live finalize_delivery delegation; Review or development grants are insufficient. Neutral fast-forward integration eligibility reuses that basis; preparation grants no repository rights or effect. Default completion receipts add only a basis summary; human/team-human approval flags stay false. Recheck after authority, source, evidence or review changes. AWR acceptance, repository integration and confirmed source publication remain distinct facts. Explicit caller_managed_execution_and_agent_review contracts allow review.decide with both agent_review membership and live Review delegation, a distinct author actor/client, and false human/team-acceptance flags; completion additionally requires artifact bytes, matching input/output bindings and a successful caller report reconciled by an authorized operator. Its evidence stays caller_asserted. Same-stream inputs require explicit per-edge dependency_acceptance: V2 agent_reviewed_caller_asserted_reconciled or V5 simulated_member_independent. Omitted Agent or simulated inputs remain blocked; original selected receipt, current contract and immutable review must match. Approved disclosure uses delivery.export.publish/revoke under delivery.finalize; capabilities.approved_artifact_exports lists exact arguments. V6 current_contract cross-stream inputs require delivery.exports, exact artifact.content, then consumer delivery.adopt under execution.request_and_report_own with a live session and responsibility/export/disclosure/adoption selectors from fresh work.prepare. Pool members and their pending assignees may adopt before claiming/accepting; reading alone cannot unlock work. All intake, start and finalization gates revalidate the selected adoption. Revocation or relevant version/proof changes require re-prepare and suitable republication/adoption. fixed_delivery adopts a source-pinned historical export replayed under the awr-approved-artifact-export-v2 codec against its recorded provider_source_snapshot_id; it stays valid across provider progress until its pinned artifact is revoked or unavailable; never substitute current_contract for a fixed_delivery edge. Adoption and replays grant no execution rights. PR facts require fact_source+observed_at: Agent verification uses operator_recorded_observation; authorized_human_github_verification requires an actual human observation. No webhook auto-sync claim. Completion receipts are for WS-030 adoption and omit provider-private sessions.",
             command.as_object().unwrap().clone())
             .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true).open_world(false)),
+        Tool::new("awr_team_update_record",
+            "Record the responsible supervisor's own status and one-sentence judgment for one project week or month (update.record). The Agent submits the exact caller-supplied sentence; the service never generates, trims or rewrites it. Requires the supervisor business duty, existing project write authority and one live project-scoped edit_planning delegation. A new record for the same period creates a retained version. Exact request_id replay returns the original receipt; changed intent is refused. The service deterministically counts task facts over the period in the project time zone (UTC default), stores them immutably, and returns fact_snapshot_ref; this tool grants no execution or approval authority.",
+            update_record.as_object().unwrap().clone())
+            .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true).open_world(false)),
+        Tool::new("awr_team_connections_list",
+            "List a bounded page of your current client connections. Optional subject requires live project administration. References are non-secret and never authorize requests. Shared access is one revocation unit; connection state does not describe host-process or task execution.",
+            super::connections::schema(false).as_object().unwrap().clone())
+            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true).open_world(false)),
+        Tool::new("awr_team_connections_revoke",
+            "End an authorized connection or connection family by its listed non-secret reference. Repeat the same reference safely; inspect after an uncertain response. Shared access can only be ended for your own client here, affecting every connection using it, including other projects for account-wide access. Member administration retains its preview/apply entry. No claim that external host processes or repository effects stop.",
+            super::connections::schema(true).as_object().unwrap().clone())
+            .with_annotations(ToolAnnotations::new().read_only(false).destructive(true).idempotent(true).open_world(false)),
+        Tool::new("awr_team_directory_read",
+            "Read the registered project's organization, departments and project-qualified member relationships. Requires a current project read delegation and full readable project scope. Grouping grants no access and does not merge people across projects. Refresh after a directory or permission change.",
+            super::directory::schema(super::directory::Operation::Read).as_object().unwrap().clone())
+            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true).open_world(false)),
+        Tool::new("awr_team_directory_preview",
+            "Preview organization and department relationships for this project. Requires project-management authority covering the project. Reference existing project persons. Keep expected_version and plan_digest for apply; re-preview after any directory, member or permission change.",
+            super::directory::schema(super::directory::Operation::Preview).as_object().unwrap().clone())
+            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true).open_world(false)),
+        Tool::new("awr_team_directory_apply",
+            "Apply the previewed project directory with expected_version, expected_plan_digest and a stable request_id. Exact replay returns the original receipt. Grouping leaves permissions and task responsibility unchanged. On an uncertain response query directory_outcome before retrying the same intent; after conflict re-preview.",
+            super::directory::schema(super::directory::Operation::Apply).as_object().unwrap().clone())
+            .with_annotations(ToolAnnotations::new().read_only(false).destructive(true).idempotent(true).open_world(false)),
+        Tool::new("awr_team_directory_outcome",
+            "Inspect your original directory_apply request_id under current project-management authority. Recorded returns its historical receipt; absent leaves the change unconfirmed. Retry only the original unchanged request after inspection. This query changes no relationships.",
+            super::directory::schema(super::directory::Operation::Outcome).as_object().unwrap().clone())
+            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true).open_world(false)),
+        Tool::new("awr_team_portfolio_overview",
+            "Read one member-scoped portfolio summary (portfolio.overview) covering every project this member can currently read in the serving instance: works by recorded state, open decision, dependency and review waits with the oldest open time, the latest current period update per project, and the registered directory group. Recorded facts only, with derived judgment left to the caller; hidden work appears as a count without ids or titles. One page carries at most 200 projects with a resume cursor; a project whose summary fails to read is marked not_read with a reason and never suppresses the others. The read grants no execution or approval authority.",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "required":["protocol_version"],
+                "properties":{
+                    "protocol_version":{"type":"integer","const":1,
+                        "description":"Protocol version of the portfolio read."},
+                    "limit":{"type":"integer","minimum":1,"maximum":200,
+                        "description":"Projects per page, 1 through 200; default 200."},
+                    "cursor":{"type":"string","minLength":1,"maxLength":4096,
+                        "description":"Opaque cursor from the previous page's next_cursor; omit for the first page."}
+                }
+            }).as_object().unwrap().clone())
+            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true).open_world(false)),
         Tool::new("awr_team_access_inspect",
             "Project-admin only. Omit both subject selectors to list a bounded member directory (cursor/limit); supply both to inspect one actor/client. Returns permitted memberships, grants and credential metadata, never raw secrets. Requires access.manage_project and explicit manage grants.",
             access_inspect.as_object().unwrap().clone())
@@ -1561,23 +1838,27 @@ fn catalog() -> Vec<Tool> {
             planning_suggest.as_object().unwrap().clone())
             .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true).open_world(false)),
         Tool::new("awr_team_planning_draft",
-            "Create or edit a planning draft candidate (planning.edit_draft). Split/cancel/archive are DraftChange ops inside changes. V4 supports reviewed workspace declarations; V5 adds explicit simulated-member dependency assurance. Neither grants execution/review authority. Preview and approve the current digest before publishing. No hard-delete of history or forging done via status. Stable request_id.",
+            "Create or edit a planning draft candidate (planning.edit_draft). mode names what happens to the planning candidate: create starts a new candidate and is also how existing work is changed (each change to existing work carries the exact prior definition in before); edit changes an existing candidate, needs the candidate_id returned by your earlier create and replaces its changes with the list you send. Reusing an existing candidate_id in mode create never changes that candidate: only a retry of its same creation answers resumed=true, anything else is refused. Split/cancel/archive are DraftChange ops inside changes. V4 supports reviewed workspace declarations; V5 adds explicit simulated-member dependency assurance; V7 adds optional examples (id, criterion, kind positive/negative, given, when, then, check_id) binding acceptance criteria to Team verification check identifiers. Neither grants execution/review authority. Preview and approve the current digest before publishing. No hard-delete of history or forging done via status. Stable request_id.",
             planning_draft.as_object().unwrap().clone())
             .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true).open_world(false)),
         Tool::new("awr_team_planning_preview",
-            "Preview exact diffs, affected tasks, runtime impact and review requirements for a planning candidate. Read-only; does not mutate.",
+            "Preview exact diffs, affected tasks, runtime impact, review requirements and package_capacity for a planning candidate. Capacity reports the largest file, package and file-count limits, changed-ledger bytes and would_fit. If the registered source cannot be read, capacity is unavailable with a reason while the diff remains readable. Read-only; takes no source writer lock and does not mutate.",
             planning_preview.as_object().unwrap().clone())
             .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true).open_world(false)),
         Tool::new("awr_team_planning_approve",
-            "Approve a planning candidate bound to its current digest (planning.approve). Edited drafts cannot reuse old approvals.",
+            "Approve a digest-bound current-baseline draft (planning.approve). Edits invalidate old approvals. A known_rejection is final for that request: inspect planning.preview, then prepare a fresh draft before a new intent.",
             planning_approve.as_object().unwrap().clone())
             .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true).open_world(false)),
         Tool::new("awr_team_planning_publish",
-            "Publish an approved candidate (planning.publish). Optional activate uses the registered sole source only — no client path/URL/SQL. On disconnect, query outcome with the same request_id.",
+            "Publish an approved candidate (planning.publish). Optional activate uses the registered sole source only — no client path/URL/SQL. A fresh activation generates and validates the package before publication or request reservation, so a deterministic size refusal leaves the approved candidate unchanged and no half-committed activation. Size limits are fixed by code path, never by request fields: server-generated packages allow 256 files, 16 MiB per file and 64 MiB total; client uploads retain 64 files, 1 MiB per file and 4 MiB total. SourcePackageTooLarge (HTTP 413) reports limit_kind, a relative file when applicable, actual, limit, package_bytes and files; reduce plan content or ask a service operator to review the fixed limits. On disconnect, query outcome with the same request_id.",
             planning_publish.as_object().unwrap().clone())
             .with_annotations(ToolAnnotations::new().read_only(false).destructive(true).idempotent(true).open_world(false)),
+        Tool::new("awr_team_planning_reject",
+            "Reject the exact drafting candidate using planning.approve authority. Records the authenticated decision-maker, reason and time. Rejected drafts are terminal; propose a new candidate to revise the plan. Effective sources and work are unchanged. Reuse request_id and inspect planning.outcome after a disconnect. An approval request refusal is never a recorded plan rejection.",
+            planning_reject.as_object().unwrap().clone())
+            .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true).open_world(false)),
         Tool::new("awr_team_planning_outcome",
-            "Query the receipt for an original planning request_id before retrying. Absent receipt is unknown — never resubmit with a new ID.",
+            "Inspect the original planning request_id before retrying. Reserved or absent means unconfirmed; follow its recovery step. A reserved activation without a journal returns status=reserved and writeback=absent, with exact-retry and owner-inspection guidance rather than SourceDivergence. An owner-closed unlogged activation returns its completed closure and reason. A stored known_rejection is a final refusal, not approval; follow its guidance. Never repeat the original intent with a new ID.",
             planning_outcome.as_object().unwrap().clone())
             .with_annotations(ToolAnnotations::new().read_only(true).destructive(false).idempotent(true).open_world(false)),
     ]
@@ -1655,11 +1936,22 @@ fn catalog_for(profile: CatalogProfile) -> Vec<Tool> {
     tools
 }
 
+/// Protocol 2026-07-28 (SEP-2549) requires cache metadata on list results and the
+/// SDK leaves it unset. Match `server/discover`: not cacheable, and private because
+/// the catalog depends on the request's catalog profile.
+fn tool_list_result(tools: Vec<Tool>) -> ListToolsResult {
+    let mut result = ListToolsResult::default()
+        .with_ttl_ms(0)
+        .with_cache_scope(CacheScope::Private);
+    result.tools = tools;
+    result
+}
+
 impl ServerHandler for Endpoint {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("awr-team-mcp", env!("CARGO_PKG_VERSION")))
-            .with_instructions("The URL binds one operator-registered project; bearer credentials are checked on every request. Begin with awr_team_query capabilities, then work.next to resume own work or discover scoped candidates without manual task selection. Supervisors use work.inbox for current permission-filtered coordination; both entries omit work/workstream/session selectors. Follow one next_query and refresh after relevant changes. Project admins manage members via awr_team_access_* tools after local owner bootstrap of the first admin. Raw credentials are never accepted or returned over MCP — generate them using awr-server access token in a protected local operator channel and register only secret_hash. Work/session selectors bind a workstream; missing permissions never mean satisfied dependencies. Consume work.prepare before checkpointing. Follow its single guidance item (when/because/action/recheck_on); it grants no authority. Report client_info from known host metadata at session start or next checkpoint. Batch progress at phase/test completion, blocker, user wait or delivery boundaries; no per-tool reporting loop. Only submit usage with known host counter scope. Routine progress uses session.checkpoint; execution.report is for terminal outcomes. Session journals and claims grant no execution rights. Claim replay is a historical receipt; use claim.inspect for current lease state. If a command outcome is unknown, inspect its original request_id before an exact retry: delivery.neutral.outcome for neutral operations, command.inspect for legacy coordination. Check delivery.neutral.inspect and delivery.source.status for current state. Planning mutations use awr_team_planning_* with stable request_id; on disconnect call awr_team_planning_outcome or planning.outcome before any new ID. Controlled source/artifact content uses source.content / artifact.content; for long artifacts use artifact.segment with the exact digest, follow every next_query, concatenate contiguous ranges and verify length/digest — never path/URL/history bypass. Ops history uses audit.history/export/count within authorized scope. Recheck context and permission after relevant changes. MCP connection closure never closes a durable work session.")
+            .with_instructions("The URL binds one operator-registered project; bearer credentials are checked on every request. Begin with awr_team_query capabilities, then work.next to resume own work or discover scoped candidates without manual task selection. Supervisors use work.inbox for current permission-filtered coordination; both entries omit work/workstream/session selectors. Follow one next_query and refresh after relevant changes. Project admins manage members via awr_team_access_* tools after local owner bootstrap of the first admin. Raw credentials are never accepted or returned over MCP — generate them using awr-server access token in a protected local operator channel and register only secret_hash. Work/session selectors bind a workstream; missing permissions never mean satisfied dependencies. Consume work.prepare before checkpointing. Follow its single guidance item (when/because/action/recheck_on); it grants no authority. Report client_info from known host metadata at session start or next checkpoint. Batch progress at phase/test completion, blocker, user wait or delivery boundaries; no per-tool reporting loop. When waiting on a person, group, or external party, populate session.checkpoint progress.waits with waiting_on (kind+name <= 80 chars), what (<= 200 chars), since_unix_ms, and release_condition (<= 200 chars); pass waits=[] when cleared. Only submit usage with known host counter scope. Routine progress uses session.checkpoint; execution.report is for terminal outcomes. Session journals and claims grant no execution rights. Claim replay is a historical receipt; use claim.inspect for current lease state. If a command outcome is unknown, inspect its original request_id before an exact retry: delivery.neutral.outcome for neutral operations, command.inspect for legacy coordination. Check delivery.neutral.inspect and delivery.source.status for current state. Planning mutations use awr_team_planning_* with stable request_id; on disconnect call awr_team_planning_outcome or planning.outcome before any new ID. Controlled source/artifact content uses source.content / artifact.content; for long artifacts use artifact.segment with the exact digest, follow every next_query, concatenate contiguous ranges and verify length/digest — never path/URL/history bypass. Ops history uses audit.history/export/count within authorized scope. Recheck context and permission after relevant changes. MCP connection closure never closes a durable work session.")
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
@@ -1687,9 +1979,7 @@ impl ServerHandler for Endpoint {
                 None,
             )
         })?;
-        let mut result = ListToolsResult::default();
-        result.tools = catalog_for(profile);
-        Ok(result)
+        Ok(tool_list_result(catalog_for(profile)))
     }
 
     async fn call_tool(
@@ -1723,6 +2013,7 @@ impl ServerHandler for Endpoint {
             .into());
         }
         let action = match request.name.as_ref() {
+            "awr_team_update_record" => "update.record",
             "awr_team_query" => args
                 .get("op")
                 .and_then(Value::as_str)
@@ -1745,7 +2036,10 @@ impl ServerHandler for Endpoint {
             matches!(request.name.as_ref(), "awr_team_query" | "awr_team_command")
                 .then(|| args.clone());
         let input_contract = (request.name == input_contracts::TOOL_NAME).then(|| args.clone());
-        let write = request.name == "awr_team_command";
+        let write = matches!(
+            request.name.as_ref(),
+            "awr_team_command" | "awr_team_update_record"
+        );
         let segmented = request.name == "awr_team_query" && args["op"] == "artifact.segment";
         let result = tokio::time::timeout_at(access.deadline, super::audited(&self.state, &self.project, &access.bearer, &action, work.as_deref(), async {
             match request.name.as_ref() {
@@ -1776,6 +2070,36 @@ impl ServerHandler for Endpoint {
                             c,
                         )
                         .await
+                }
+                "awr_team_update_record" => {
+                    let req: awr_team_pg::UpdateRecordRequest = serde_json::from_value(args)
+                        .map_err(|_| PgError::invalid_command_fields())?;
+                    self.state
+                        .commands
+                        .record_update(
+                            &self.project.tenant_id,
+                            &self.project.project_id,
+                            &access.bearer,
+                            &req,
+                        )
+                        .await
+                }
+                "awr_team_connections_list" | "awr_team_connections_revoke" => {
+                    let req = serde_json::from_value(args).map_err(|_| PgError::Protocol("invalid connection request".into()))?;
+                    super::connections::operate(&self.state, &self.project, &access.bearer, req, request.name == "awr_team_connections_revoke", None).await
+                }
+                "awr_team_directory_read" | "awr_team_directory_preview" | "awr_team_directory_apply" | "awr_team_directory_outcome" => {
+                    let operation = request.name.strip_prefix("awr_team_directory_").and_then(super::directory::Operation::parse).ok_or_else(|| PgError::Protocol("invalid project directory operation".into()))?;
+                    super::directory::operate(&self.state, &self.project, &access.bearer, args, operation).await
+                }
+                "awr_team_portfolio_overview" => {
+                    super::portfolio::overview(
+                        &self.state,
+                        &self.project.tenant_id,
+                        &access.bearer,
+                        args,
+                    )
+                    .await
                 }
                 "awr_team_access_inspect" => {
                     let req: super::AccessInspectBody = serde_json::from_value(args)
@@ -1901,6 +2225,13 @@ impl ServerHandler for Endpoint {
                         )
                         .await
                 }
+                "awr_team_planning_reject" => {
+                    let req: awr_team_pg::PlanningRejectRequest = serde_json::from_value(args)
+                        .map_err(|_| PgError::Protocol("invalid planning rejection".into()))?;
+                    self.state.store.source().planning_reject(
+                        &self.project.tenant_id, &self.project.project_id, &access.bearer, &req,
+                    ).await
+                }
                 "awr_team_planning_publish" => {
                     let req: awr_team_pg::PlanningPublishRequest = serde_json::from_value(args)
                         .map_err(awr_team_pg::PlanningPublishRequest::decode_error)?;
@@ -1967,17 +2298,11 @@ impl ServerHandler for Endpoint {
                 }
             }
             Ok(Err(error)) => {
-                let rejection = super::claim_rejection(&action, &error)
-                    .or_else(|| super::session_end_rejection(&action, &error));
-                let error = super::legacy_claim_acquire_error(&action, error);
                 let mut value = if let Some(input) = &input_contract {
                     input_contracts::public_error(input)
                 } else {
-                    public_error(super::legacy_session_end_error(&action, error)).1
+                    super::command_failure(&action, error).1
                 };
-                if let Some(rejection) = rejection {
-                    value["rejection"] = rejection;
-                }
                 if let Some(input) = diagnostic_input {
                     add_input_diagnostic(&mut value, &input, write);
                 }
@@ -1993,6 +2318,18 @@ impl ServerHandler for Endpoint {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn tool_list_results_carry_the_cache_metadata_protocol_2026_07_28_requires() {
+        for profile in [CatalogProfile::Full, CatalogProfile::Compact] {
+            let tools = catalog_for(profile);
+            assert!(!tools.is_empty());
+            let wire = serde_json::to_value(tool_list_result(tools)).unwrap();
+            assert_eq!(wire["ttlMs"], json!(0), "{profile:?}");
+            assert_eq!(wire["cacheScope"], json!("private"), "{profile:?}");
+            assert!(wire["tools"].as_array().is_some_and(|t| !t.is_empty()));
+        }
+    }
 
     #[test]
     fn planning_activation_confirmation_is_structural_and_has_bounded_input_guidance() {
@@ -2024,6 +2361,84 @@ mod tests {
         assert_eq!(response["publication_performed"], false);
         assert_eq!(response["activation_performed"], false);
         assert!(serde_json::to_vec(&response).unwrap().len() < 1200);
+    }
+
+    #[tokio::test]
+    async fn source_package_size_errors_have_complete_http_mcp_fields_and_no_wire_override() {
+        fn error(index: usize) -> PgError {
+            let limits = awr_team_pg::SourcePackageLimits {
+                max_files: if index == 2 { 1 } else { 2 },
+                max_file_bytes: 8,
+                max_package_bytes: 8,
+            };
+            let files = match index {
+                0 => vec![("workstreams.json".into(), b"SECRET!!!".to_vec())],
+                1 => vec![
+                    ("one.json".into(), b"12345".to_vec()),
+                    ("two.json".into(), b"12345".to_vec()),
+                ],
+                2 => vec![
+                    ("one.json".into(), b"1".to_vec()),
+                    ("two.json".into(), b"2".to_vec()),
+                ],
+                _ => return PgError::source_ledger_too_large("ledger.yaml", 9, 8),
+            };
+            awr_team_pg::validate_package_with_limits(&files, limits).unwrap_err()
+        }
+        for (index, kind, file, actual, expected_limit, package_bytes, files) in [
+            (0, "file_bytes", json!("workstreams.json"), 9, 8, 9, 1),
+            (1, "package_bytes", Value::Null, 10, 8, 10, 2),
+            (2, "file_count", Value::Null, 2, 1, 2, 2),
+            (3, "ledger_bytes", json!("ledger.yaml"), 9, 8, 9, 1),
+        ] {
+            let (status, body) = public_error(error(index));
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(body["code"], "SourcePackageTooLarge");
+            assert_eq!(body["limit_kind"], kind);
+            assert_eq!(body["file"], file);
+            assert_eq!(body["actual"], actual);
+            assert_eq!(body["limit"], expected_limit);
+            assert_eq!(body["package_bytes"], package_bytes);
+            assert_eq!(body["files"], files);
+            assert_eq!(body.as_object().unwrap().len(), 9, "{body}");
+            let next = body["next_step"].as_str().unwrap();
+            assert!(next.contains("Reduce the plan content"));
+            assert!(next.contains("service operator"));
+            assert!(!body.to_string().contains("SECRET"));
+
+            let response = error_response(error(index));
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), body);
+            let mcp = CallToolResult::structured_error(body.clone());
+            assert_eq!(mcp.is_error, Some(true));
+            assert_eq!(mcp.structured_content, Some(body.clone()));
+            let (outcome_status, outcome) = command_failure("planning.outcome", error(index));
+            assert_eq!(outcome_status, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(outcome, body);
+        }
+
+        let publish = catalog()
+            .into_iter()
+            .find(|tool| tool.name == "awr_team_planning_publish")
+            .unwrap();
+        assert_eq!(publish.input_schema["additionalProperties"], false);
+        for field in ["limits", "package_limits", "limit_profile", "generated"] {
+            assert!(publish.input_schema["properties"].get(field).is_none());
+        }
+        let decode = serde_json::from_value::<awr_team_pg::PlanningPublishRequest>(json!({
+            "request_id":"no-limit-override", "candidate_id":"candidate-example",
+            "candidate_digest":"a".repeat(64), "activate":true, "impact_proven":true,
+            "package_limits":"generated"
+        }))
+        .unwrap_err();
+        let (status, refusal) =
+            public_error(awr_team_pg::PlanningPublishRequest::decode_error(decode));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(refusal["code"], "InvalidInput");
+        assert!(!refusal.to_string().contains("generated"));
     }
 
     #[test]
@@ -2168,6 +2583,79 @@ mod tests {
     }
 
     #[test]
+    fn team_query_description_publishes_duty_ceilings_as_descriptive_only() {
+        // AWR-PPD-061: the duty ceilings in capabilities must be discoverable
+        // through the tool description, and the description must keep the
+        // authority semantics: the listing itself grants nothing.
+        let tool = catalog()
+            .into_iter()
+            .find(|tool| tool.name == "awr_team_query")
+            .unwrap();
+        let description = tool.description.as_deref().unwrap_or_default();
+        assert!(
+            description.contains("business_role_presets.action_ceilings"),
+            "the duty ceiling publication must be discoverable"
+        );
+        assert!(
+            description.contains("role_names_grant_authority stays false"),
+            "the listing stays descriptive"
+        );
+    }
+
+    #[test]
+    fn team_query_description_publishes_viewer_person_identity() {
+        let tool = catalog()
+            .into_iter()
+            .find(|tool| tool.name == "awr_team_query")
+            .unwrap();
+        let description = tool.description.as_deref().unwrap_or_default();
+        for expected in [
+            "capabilities.identity and work.next.data.identity",
+            "person_id and person_display_name",
+            "one unambiguous active person-agent binding",
+            "shared review resolver",
+            "both fields stay null",
+            "project-scoped and read-only",
+            "requires no additional directory permission",
+        ] {
+            assert!(
+                description.contains(expected),
+                "viewer identity description must contain {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn team_query_description_states_what_the_audit_identity_fields_are() {
+        // AWR-PPD-062: an agent reading the audit must be able to tell the client's
+        // self-reported name from an identity, know that actor.kind says who acted, and
+        // learn that every identity field follows the directory.read gate. The
+        // description keeps calling the name untrusted display text.
+        let tool = catalog()
+            .into_iter()
+            .find(|tool| tool.name == "awr_team_query")
+            .unwrap();
+        let description = tool.description.as_deref().unwrap_or_default();
+        for fragment in [
+            "`actor` object (person_id, display_name, kind)",
+            "`client` object (display_name)",
+            "actor.kind is the recorded kind of the acting account (agent, human or system)",
+            "client.display_name is the name the client registered for itself when the member approved a connection with the credential behind the row",
+            "self-reported and unverified, kept for display only",
+            "a part of no authorization, independence check or identity merge (two clients may report the same name)",
+            "null for a credential that never approved a connection",
+            "filled only when the reader separately holds the directory.read authority",
+            "otherwise every identity field is null while the audit rows return unchanged",
+        ] {
+            assert!(description.contains(fragment), "missing: {fragment}");
+        }
+        assert!(
+            !description.contains("stays null until a per-client display-name source"),
+            "the description must follow the shipped behaviour"
+        );
+    }
+
+    #[test]
     fn team_command_description_matches_the_declared_fixed_delivery_capability() {
         // AWR-OBS-001 (A21): the processing path, the capabilities query and
         // direct tests support fixed_delivery adoption; the tools/list
@@ -2250,6 +2738,197 @@ mod tests {
             PgError::EpochChanged,
         ));
         assert_eq!(renewed["code"], "EpochChanged");
+    }
+
+    /// Every command or query name a fixed text mentions: lowercase dotted words that start with a
+    /// command or query family. Field paths such as `args.ttl_seconds` are not names.
+    fn named_operations(text: &str) -> BTreeSet<String> {
+        const FAMILIES: [&str; 8] = [
+            "session.",
+            "work.",
+            "claim.",
+            "execution.",
+            "delivery.",
+            "evidence.",
+            "review.",
+            "handoff.",
+        ];
+        text.split(|c: char| !(c.is_ascii_lowercase() || c == '.' || c == '_'))
+            .map(|word| word.trim_matches('.'))
+            .filter(|word| FAMILIES.iter().any(|family| word.starts_with(family)))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    const CLAIM_BOUND: [&str; 4] = [
+        "claim.renew",
+        "execution.prepare",
+        "execution.start",
+        "delivery.candidate.select",
+    ];
+
+    #[test]
+    fn an_elapsed_claim_names_its_recovery_for_the_commands_that_need_a_live_claim() {
+        let mut bodies = BTreeSet::new();
+        for action in CLAIM_BOUND {
+            let (status, body) = crate::service::command_failure(action, PgError::LeaseExpired);
+            assert_eq!(status, StatusCode::CONFLICT, "{action}");
+            // The legacy code and text stay as they were; three fields are added, nothing else.
+            assert_eq!(body["code"], "LeaseExpired", "{action}");
+            assert_eq!(body["message"], "lease expired", "{action}");
+            assert_eq!(body["reason"], "claim_lease_expired", "{action}");
+            assert_eq!(
+                body.as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["action_guidance", "code", "message", "next_step", "reason"],
+                "{action}"
+            );
+            assert!(serde_json::to_vec(&body).unwrap().len() < 2560, "{action}");
+            bodies.insert(body.to_string());
+
+            let next = body["next_step"].as_str().unwrap();
+            for fragment in [
+                "no longer live",
+                "cannot be renewed",
+                "refusal changed nothing",
+                "never replay one that already stopped",
+                "runtime.work_version",
+                "args.session_id",
+                "args.expected_session_version",
+                "args.expected_work_version",
+                "args.ttl_seconds",
+                "does not end your session",
+                "rejection.next_action",
+                "new claim's claim_id, fence and lease_version",
+            ] {
+                assert!(next.contains(fragment), "{action}: {fragment}");
+            }
+            // The order is the recovery: read the state, close an unfinished execution, then acquire.
+            let acquire = next.find("claim.acquire").unwrap();
+            for earlier in ["session.inspect", "work.prepare", "execution.cancel"] {
+                assert!(next.find(earlier).unwrap() < acquire, "{action}: {earlier}");
+            }
+            // Only the commands of the recovery are named, and every one of them exists.
+            let names = named_operations(next);
+            assert_eq!(
+                names,
+                [
+                    "claim.acquire",
+                    "execution.cancel",
+                    "session.inspect",
+                    "work.prepare"
+                ]
+                .map(str::to_owned)
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+                "{action}"
+            );
+            let guidance = &body["action_guidance"];
+            assert_eq!(
+                guidance
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["action", "basis", "condition", "recheck"]
+            );
+            let mut stated = String::new();
+            for field in ["condition", "basis", "action", "recheck"] {
+                stated.push_str(guidance[field].as_str().unwrap());
+                stated.push(' ');
+            }
+            assert!(
+                guidance["action"]
+                    .as_str()
+                    .unwrap()
+                    .contains("claim.acquire")
+            );
+            assert!(
+                guidance["action"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Do not replay an execution that already stopped")
+            );
+            names
+                .iter()
+                .chain(named_operations(&stated).iter())
+                .for_each(|name| {
+                    assert!(
+                        awr_team_pg::WorkstreamCommand::OPERATIONS.contains(&name.as_str())
+                            || awr_team_pg::WorkstreamQuery::OPERATIONS.contains(&name.as_str()),
+                        "{action}: {name} is not a command or query"
+                    );
+                });
+        }
+        assert_eq!(bodies.len(), 1, "one fixed body for every such command");
+    }
+
+    #[test]
+    fn other_refusals_and_other_commands_keep_their_bare_bodies() {
+        fn refusals() -> Vec<PgError> {
+            vec![
+                PgError::IdempotencyConflict,
+                PgError::EpochChanged,
+                PgError::ProjectNotAvailable,
+                PgError::RecoveryBlocked,
+                PgError::ClaimHeld,
+                PgError::StaleFence,
+                PgError::ScopeExceeded,
+                PgError::ResourceConflict,
+                PgError::BindingInvalid,
+                PgError::WaitOpen,
+                PgError::PreconditionsChanged,
+                PgError::Forbidden,
+                PgError::EvidenceInvalid,
+                PgError::Protocol("private-detail".into()),
+            ]
+        }
+        // Only LeaseExpired gets the guidance: every other refusal of these commands is what it was.
+        for action in CLAIM_BOUND {
+            for (error, same) in refusals().into_iter().zip(refusals()) {
+                let legacy = public_error(same);
+                assert!(legacy.1.get("reason").is_none());
+                assert_eq!(
+                    crate::service::command_failure(action, error),
+                    legacy,
+                    "{action}"
+                );
+            }
+        }
+        // LeaseExpired of any other command keeps the bare body; the recovery would mislead it. The
+        // source publication commands answer it for an elapsed publication lease, claim.release for
+        // a claim that is already released, and execution.report only when a settlement races with
+        // expiry.
+        let bare = json!({"code":"LeaseExpired","message":"lease expired"});
+        assert_eq!(public_error(PgError::LeaseExpired).1, bare);
+        for action in [
+            "delivery.source.write",
+            "delivery.source.confirm",
+            "delivery.source.renew",
+            "delivery.source.abandon",
+            "delivery.source.prepare",
+            "execution.report",
+            "execution.cancel",
+            "claim.acquire",
+            "claim.release",
+            "session.start",
+            "session.checkpoint",
+            "session.end",
+            "evidence.submit",
+            "handoff.accept",
+            "work.prepare",
+            "invalid.command",
+            "invalid.query",
+            "awr_team_planning_publish",
+        ] {
+            let (status, body) = crate::service::command_failure(action, PgError::LeaseExpired);
+            assert_eq!(status, StatusCode::CONFLICT, "{action}");
+            assert_eq!(body, bare, "{action}");
+        }
     }
 
     #[test]
@@ -2922,6 +3601,43 @@ mod tests {
     }
 
     #[test]
+    fn route_reuse_refusal_directs_the_current_workflow_without_refresh_loops() {
+        for reason in ["existing_mapping", "work_entered"] {
+            let (status, response) = public_error(PgError::DeliveryRouteReuseBlocked { reason });
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(response["code"], "PreconditionsChanged");
+            assert_eq!(response["reason"], reason);
+            assert!(
+                response["next_step"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Do not retry delivery.route.reuse")
+            );
+            assert!(
+                response["next_step"]
+                    .as_str()
+                    .unwrap()
+                    .contains("work.prepare")
+            );
+            assert!(
+                !response["next_step"]
+                    .as_str()
+                    .unwrap()
+                    .contains("session.checkpoint")
+            );
+            for field in ["condition", "basis", "next_action", "recheck"] {
+                assert!(
+                    !response["action_guidance"][field]
+                        .as_str()
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            assert!(serde_json::to_vec(&response).unwrap().len() <= 1536);
+        }
+    }
+
+    #[test]
     fn delivery_payload_rejection_is_specific_bounded_and_value_free() {
         let (status, response) = public_error(PgError::delivery_payload_invalid(
             "delivery_candidate_digest",
@@ -2959,6 +3675,46 @@ mod tests {
         assert_eq!(generic["code"], "InvalidInput");
         assert!(generic.get("reason").is_none());
         assert!(!generic.to_string().contains("private-payload-detail"));
+    }
+
+    #[test]
+    fn settlement_declaration_refusal_names_the_declaration_and_changes_nothing() {
+        for (field, invalid_field) in [
+            ("workspace_settlement", "/args/workspace_settlement"),
+            (
+                "executor_stopped",
+                "/args/workspace_settlement/executor_stopped",
+            ),
+            (
+                "no_external_effects",
+                "/args/workspace_settlement/no_external_effects",
+            ),
+        ] {
+            let (status, response) =
+                public_error(PgError::settlement_declaration_incomplete(field));
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+            assert_eq!(response["code"], "InvalidInput");
+            assert_eq!(response["reason"], "settlement_declaration_incomplete");
+            assert_eq!(response["invalid_field"], invalid_field);
+            assert_eq!(response["request_reserved"], false);
+            let next = response["next_step"].as_str().unwrap();
+            assert!(next.contains("Write false only for the one you cannot truthfully assert"));
+            assert!(next.contains("They are two independent facts"));
+            assert!(!next.contains("or the executor may still run"));
+            assert!(next.contains("use outcome unknown"));
+            assert!(next.contains("This refusal changed nothing"));
+            assert!(
+                next.contains("External effects are effects outside the admitted workspace paths")
+            );
+            assert!(next.contains("test runs and a local server you have stopped are workspace effects, not external effects"));
+            assert!(serde_json::to_vec(&response).unwrap().len() < 2560);
+        }
+        // An unlisted label never becomes this diagnostic.
+        let (_, generic) = public_error(PgError::Protocol(
+            "settlement_declaration_incomplete/private-detail".into(),
+        ));
+        assert!(generic.get("reason").is_none());
+        assert!(!generic.to_string().contains("private-detail"));
     }
 
     #[test]
@@ -3035,6 +3791,18 @@ mod tests {
         assert!(note.contains("V2 also permits elapsed time"));
         let declaration_note = settlement["description"].as_str().unwrap();
         assert!(declaration_note.contains("including with a live lease"));
+        assert!(declaration_note.contains("omission or null is refused before any write"));
+        let effects_note = settlement["properties"]["no_external_effects"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            effects_note
+                .contains("External effects are effects outside the admitted workspace paths")
+        );
+        assert!(
+            effects_note.contains("test runs and a stopped local server are workspace effects")
+        );
+        assert!(note.contains("settlement_declaration_incomplete"));
         assert!(!declaration_note.contains("V2 permits only elapsed expiry"));
         assert!(note.contains("workspace-settled success"));
         assert!(!note.contains("never substitute that hash for the execution output digest"));
@@ -3388,6 +4156,7 @@ mod tests {
             "artifact_digest_differs_from_execution_result",
         ];
         let http = error_response(PgError::EvidenceResultBinding {
+            stage: awr_team_pg::BindingStage::Open,
             reasons: reasons.clone(),
             execution_result: "bbbbbbbbbbbb".into(),
             declared: "none".into(),
@@ -3431,6 +4200,67 @@ mod tests {
         let plain: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(plain["code"], "EvidenceInvalid");
         assert!(plain.get("reasons").is_none());
+        // At the decision the caller is the reviewer: the guidance tells them to return the round.
+        let at_decision = error_response(PgError::EvidenceResultBinding {
+            stage: awr_team_pg::BindingStage::Decide,
+            reasons: vec!["artifact_digest_differs_from_execution_result"],
+            execution_result: "bbbbbbbbbbbb".into(),
+            declared: "bbbbbbbbbbbb".into(),
+            artifact: "a7778cd982ea".into(),
+        });
+        let bytes = axum::body::to_bytes(at_decision.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            body["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("Do not approve this round")
+        );
+        assert!(body["next_step"].as_str().unwrap().contains("reject"));
+        assert_eq!(
+            body["invalid_field"], "/args/round_id",
+            "the decision names the round, not the evidence"
+        );
+        // An already prepared integration holds the target guard: while it is prepared or leased the repair is to reject
+        // the prepared intent first; once it is dispatched that is refused and the integration is inspected instead. The
+        // lease and dispatch of a prepared intent carry integration_id, not evidence_id.
+        for (stage, needles, field) in [
+            (
+                awr_team_pg::BindingStage::Prepare,
+                vec!["Do not retry delivery.integration.prepare"],
+                "/args/evidence_id",
+            ),
+            (
+                awr_team_pg::BindingStage::Revalidate,
+                vec![
+                    "While the intent is still prepared or leased, reject it with delivery.integration.reject_prepared",
+                    "Once the intent is dispatched, reject_prepared is refused: inspect it with delivery.integration.inspect",
+                    "must not be redispatched",
+                ],
+                "/args/integration_id",
+            ),
+        ] {
+            let response = error_response(PgError::EvidenceResultBinding {
+                stage,
+                reasons: vec!["artifact_digest_differs_from_execution_result"],
+                execution_result: "bbbbbbbbbbbb".into(),
+                declared: "bbbbbbbbbbbb".into(),
+                artifact: "a7778cd982ea".into(),
+            });
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            for needle in needles {
+                assert!(
+                    body["next_step"].as_str().unwrap().contains(needle),
+                    "{stage:?}: {needle}"
+                );
+            }
+            assert_eq!(body["invalid_field"], field, "{stage:?}");
+        }
     }
 
     #[test]
@@ -3443,11 +4273,15 @@ mod tests {
             .input_schema;
         let mut schema_bytes = 0;
         for (op, extra, optional) in [
-            ("review.open", vec!["evidence_id"], vec![]),
+            (
+                "review.open",
+                vec!["evidence_id"],
+                vec!["requested_reviewer"],
+            ),
             (
                 "delivery.submit_and_request_review",
                 vec!["evidence_id"],
-                vec![],
+                vec!["requested_reviewer"],
             ),
             (
                 "review.accept",
@@ -4066,6 +4900,55 @@ mod tests {
     }
 
     #[test]
+    fn requested_reviewer_discovery_keeps_routing_optional_and_reads_nonexecuting() {
+        let tools = catalog();
+        let command = tools.iter().find(|t| t.name == "awr_team_command").unwrap();
+        for op in ["review.open", "delivery.submit_and_request_review"] {
+            let branch = command.input_schema["allOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["if"]["properties"]["op"]["const"] == op)
+                .unwrap();
+            let args = &branch["then"]["properties"]["args"];
+            assert!(
+                !args["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("requested_reviewer"))
+            );
+            let targets = &args["properties"]["requested_reviewer"]["oneOf"];
+            assert_eq!(targets[0]["properties"]["kind"]["const"], "member");
+            assert_eq!(targets[1]["properties"]["role"]["const"], "reviewer");
+            assert_eq!(targets[0]["additionalProperties"], false);
+            assert_eq!(targets[1]["additionalProperties"], false);
+        }
+        let query = tools.iter().find(|t| t.name == "awr_team_query").unwrap();
+        assert_eq!(
+            query.annotations.as_ref().unwrap().read_only_hint,
+            Some(true)
+        );
+        for op in ["review.queue", "team.reviewers"] {
+            assert!(
+                query.input_schema["properties"]["op"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(op))
+            );
+            assert!(WorkstreamQuery::CONTEXT_BUDGET_OPERATIONS.contains(&op));
+        }
+        assert!(
+            query.input_schema["allOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["if"]["properties"]["op"]["enum"]
+                    == json!(["handoff.list", "review.queue"])
+                    && b["else"]["not"]["required"] == json!(["recipient_person_id"]))
+        );
+    }
+
+    #[test]
     fn discovery_explains_work_next_selectors_and_pr_session_versions() {
         let tools = catalog();
         let query = tools.iter().find(|t| t.name == "awr_team_query").unwrap();
@@ -4161,6 +5044,12 @@ mod tests {
             claim_id: None,
             execution_id: None,
             handoff_id: None,
+            recipient_person_id: Some("recipient".into()),
+            handoff_state: Some("pending".into()),
+            decision_id: Some("question".into()),
+            decision_state: Some("open".into()),
+            update_id: Some("update".into()),
+            goal_id: Some("goal".into()),
             evidence_id: None,
             review_round_id: None,
             source_path: Some("spec.md".into()),
@@ -4292,6 +5181,97 @@ mod tests {
     }
 
     #[test]
+    fn lesson_catalog_closes_attribution_fields_and_exposes_each_operation() {
+        let tools = catalog();
+        let command = &tools
+            .iter()
+            .find(|t| t.name == "awr_team_command")
+            .unwrap()
+            .input_schema;
+        for op in [
+            "lesson.propose",
+            "lesson.confirm",
+            "lesson.revoke",
+            "lesson.mark_not_applicable",
+            "lesson.promote",
+        ] {
+            assert!(
+                command["properties"]["op"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(op))
+            );
+            let branch = command["allOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["if"]["properties"]["op"]["const"] == op)
+                .unwrap();
+            let args = &branch["then"]["properties"]["args"];
+            assert_eq!(args["additionalProperties"], false);
+            let required = args["required"].as_array().unwrap();
+            for key in ["session_id", "expected_session_version"] {
+                assert!(required.contains(&json!(key)));
+            }
+            for forbidden in [
+                "author_person_id",
+                "person_id",
+                "source_work_id",
+                "source_session_id",
+            ] {
+                assert!(
+                    args["properties"].get(forbidden).is_none(),
+                    "{op}: {forbidden}"
+                );
+            }
+            if op == "lesson.propose" {
+                assert!(required.contains(&json!("content")));
+                let c = &args["properties"]["content"];
+                assert_eq!(c["additionalProperties"], false);
+                assert_eq!(c["properties"]["original_words"]["maxLength"], 8192);
+                assert_eq!(c["properties"]["scope"]["additionalProperties"], false);
+                assert_eq!(
+                    c["properties"]["dependencies"]["additionalProperties"],
+                    false
+                );
+            } else {
+                for key in ["lesson_id", "expected_lesson_version"] {
+                    assert!(required.contains(&json!(key)));
+                }
+                assert_eq!(
+                    args["properties"].get("content").is_some(),
+                    op == "lesson.confirm"
+                );
+                assert_eq!(
+                    args["properties"].get("reason").is_some(),
+                    op == "lesson.mark_not_applicable"
+                );
+            }
+        }
+        let query = &tools
+            .iter()
+            .find(|t| t.name == "awr_team_query")
+            .unwrap()
+            .input_schema;
+        let branch = query["allOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["if"]["properties"]["op"]["const"] == "lessons.list")
+            .unwrap();
+        assert_eq!(branch["then"]["required"], json!(["work_id"]));
+        let description = tools
+            .iter()
+            .find(|t| t.name == "awr_team_command")
+            .unwrap()
+            .description
+            .as_deref()
+            .unwrap();
+        assert!(description.starts_with("Record and confirm reusable lessons"));
+        assert!(description.contains("server derives person, source task and session"));
+    }
+
+    #[test]
     fn the_compact_catalog_stays_inside_the_provider_schema_budget() {
         // Moonshot's API refused awr_team_command at 130,098 bytes of schema and accepted 43,241 bytes
         // (Kimi Code CLI 2.4.1, 2026-10-31). The budget leaves headroom above the accepted size.
@@ -4307,6 +5287,60 @@ mod tests {
         assert_eq!(
             serde_json::to_value(catalog_for(CatalogProfile::Full)).unwrap(),
             serde_json::to_value(catalog()).unwrap()
+        );
+    }
+
+    #[test]
+    fn structured_waits_schema_and_tool_guidance_are_published() {
+        let tools = catalog();
+        let command = tools.iter().find(|t| t.name == "awr_team_command").unwrap();
+        let query = tools.iter().find(|t| t.name == "awr_team_query").unwrap();
+        let command_desc = command.description.as_deref().unwrap_or_default();
+        let query_desc = query.description.as_deref().unwrap_or_default();
+        assert!(command_desc.contains("progress.waits"));
+        assert!(command_desc.contains("external_party"));
+        assert!(query_desc.contains("structured_waits"));
+        assert!(query_desc.contains("not_provided"));
+
+        let waits = &command.input_schema["properties"]["args"]["properties"]["progress"]["properties"]
+            ["waits"];
+        let waits_desc = waits["description"].as_str().unwrap();
+        assert!(waits_desc.contains("person"));
+        assert!(waits_desc.contains("group"));
+        assert!(waits_desc.contains("external_party"));
+        assert!(waits_desc.contains("80"));
+        assert!(waits_desc.contains("200"));
+        assert!(waits_desc.contains("[]"));
+        assert_eq!(waits["maxItems"], 8);
+        assert_eq!(
+            waits["items"]["required"],
+            json!(["waiting_on", "what", "since_unix_ms", "release_condition"])
+        );
+        assert_eq!(
+            waits["items"]["properties"]["waiting_on"]["properties"]["kind"]["enum"],
+            json!(["person", "group", "external_party"])
+        );
+        assert_eq!(
+            waits["items"]["properties"]["waiting_on"]["properties"]["name"]["maxLength"],
+            80
+        );
+        assert_eq!(waits["items"]["properties"]["what"]["maxLength"], 200);
+        assert_eq!(
+            waits["items"]["properties"]["release_condition"]["maxLength"],
+            200
+        );
+
+        let checkpoint_branch = command.input_schema["allOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["if"]["properties"]["op"]["const"] == "session.checkpoint")
+            .unwrap();
+        assert_eq!(
+            checkpoint_branch["then"]["properties"]["args"]["properties"]["progress"]["properties"]
+                ["waits"],
+            *waits,
+            "session.checkpoint allOf branch must mirror progress.waits schema"
         );
     }
 }

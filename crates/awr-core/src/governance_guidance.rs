@@ -9,6 +9,91 @@
 //! reason, or deciding again on what the work now is.
 use crate::ActionGuidance;
 
+pub fn baseline_review_guidance() -> &'static str {
+    "Inspect the baseline logs. If this is a behavior failure, record justified_alternative with a discrimination.note explaining it, then obtain independent admission approval: awr work admit --input <file>"
+}
+
+pub fn baseline_rerun_guidance(
+    work: &str,
+    example: &str,
+    session: &str,
+    revision: u64,
+    reason: Option<&str>,
+) -> String {
+    let command = crate::cli_next_action(&[
+        "awr",
+        "work",
+        "check",
+        work,
+        "--example",
+        example,
+        "--phase",
+        "baseline",
+        "--session",
+        session,
+        "--expected-revision",
+        &revision.to_string(),
+    ]);
+    let recognized = match reason {
+        Some("timeout") => "the check process exceeded its timeout",
+        Some("spawn_failed") => "the check command could not be started (spawn_failed)",
+        Some(detail) => detail,
+        None => "the recorded check could not run; inspect its captured logs",
+    };
+    format!("Recognized {recognized}. After repair, rerun: {command}")
+}
+
+/// A source-ledger starter; authors still supply their contract and resolve the reported gaps.
+pub const WORK_DEFINITION_GUIDANCE: &str = r#"Declare in one source edit; replace sample values and fill the reported gaps.
+```yaml
+definition:
+  version: 1
+  purpose: implementation
+  examples:
+    - id: result
+      criterion: Copy an acceptance criterion
+      kind: positive
+      given: A valid input
+      when: The operation runs
+      then: The expected result
+      check: {run: [cargo, test], files: [tests/result.rs]}
+```
+Then use one work admit call; no stage document is needed. More: awr work help governance."#;
+
+/// On-demand field shapes for definition gaps, kept out of per-work guidance and receipts.
+pub const WORK_DEFINITION_GAP_GUIDANCE: &str = r#"Gap codes | Path: YAML | Hint
+intent_missing,inputs_unversioned,intent_ref_not_found,intent_ref_stale | definition.intent: [{role: user_decision,decision: <decision>,source_fingerprint: 'sha256:<sha256>'}] | Use a registered decision's front matter id; see file below.
+contribution_missing,contribution_goal_not_found,contribution_outcome_unknown | definition.contributes: [{goal: <goal>,outcome: <outcome>,claim: <why>,by: <by>}] | Exact success criterion.
+granularity_missing | definition.granularity: {judgment: independent_result,reason: <why>,by: <by>} | One result.
+responsibility_missing | definition.responsibility: {name: <name>,kind: delivery} | Named owner.
+scope_missing | paths: [<path>] | Work scope.
+deliverable_missing | definition.deliverable: <what> | Output.
+evidence_method_missing | definition.evidence_method: <how> | Proof.
+failure_recovery_missing | definition.failure_recovery: <when> | Failure/recovery.
+acceptance_missing | acceptance: [<criterion>] | Observable.
+examples_missing,example_criterion_unknown | definition.examples: [{criterion: <criterion>,kind: positive,given: <input>,when: <action>,then: <what>}] | Each acceptance criterion needs one positive and one negative example.
+example_id_missing,example_id_duplicate | definition.examples[0].id: <id> | Unique ID per check.
+discrimination_missing | definition.discrimination: {method: fail_before_pass_after} | Method.
+discrimination_note_missing | definition.discrimination.note: <reason> | For justified_alternative.
+parent_not_found,parent_self,parent_cross_workstream,parent_cycle,step_without_parent,side_line_without_parent | definition.parent: <work> | Known; same stream; acyclic.
+inherits_not_found | definition.inherits: <work> | Current definition.
+tier_conflicts_with_specification | definition.tier: later | Match specification.
+side_line_return_missing | definition.side_line.return_condition: <when> | Rejoin.
+side_line_stop_missing | definition.side_line.stop_condition: <when> | Stop.
+large_work_budget_missing | definition.budget: {rework_cycles: 3} | Large-work budget.
+outline_trigger_missing | definition.outline.trigger: <when> | Elaborate when.
+outline_not_elaborated | definition.outline: null | Elaborate fully.
+Assumptions are not adopted facts; use user_decision or sourced_fact.
+Create this file in the project's registered decisions/ source:
+```markdown
+---
+{"id":"<decision>","status":"accepted","affected_keys":["*"]}
+---
+<decision text>
+```
+Hash the whole file, including front matter.
+source_fingerprint: sha256:<digest> via shasum -a 256 <decision file>."#;
+
 /// The facts the choice reads. They come from the readiness diagnostics and the findings block.
 pub struct GovernanceView<'a> {
     /// `(code, detail)` of every readiness diagnostic of the work.
@@ -24,6 +109,8 @@ const ORDER: &[&str] = &[
     "admission_policy_invalid",
     "admission_unknown",
     "reassessment_unknown",
+    "baseline_unrunnable",
+    "baseline_unclassified",
     "admission_obligations_unmet",
     "admission_missing",
     "admission_pending",
@@ -65,8 +152,11 @@ pub fn governance_guidance(view: &GovernanceView<'_>) -> Option<ActionGuidance> 
         let Some((_, detail)) = view.diagnostics.iter().find(|(c, _)| c == code) else {
             continue;
         };
-        let detail = clip(detail, 200);
-        let basis = format!("{code}: {detail}");
+        let definition_missing =
+            *code == "admission_obligations_unmet" && detail.contains("definition_not_declared");
+        // Reserve room for the YAML starter even when the diagnostic uses multibyte characters.
+        let display_detail = clip(detail, if definition_missing { 64 } else { 200 });
+        let basis = format!("{code}: {display_detail}");
         let (when, next_action, recheck): (&str, &str, &str) = match *code {
             "admission_policy_invalid" => (
                 "The admission policy of this source cannot be used",
@@ -78,11 +168,29 @@ pub fn governance_guidance(view: &GovernanceView<'_>) -> Option<ActionGuidance> 
                 "Refresh the sources and prepare again. An unknown state is neither an approval nor a denial, so nothing is claimed or run on it",
                 "The sources are refreshed and the state reads",
             ),
-            "admission_obligations_unmet" if detail.contains("definition_not_declared") => (
+            "admission_obligations_unmet" if definition_missing => (
                 "The work has no definition yet, and governed work is admitted on one",
-                "Declare the work definition in one source edit (purpose, adopted intent, outcome contribution, responsibility, deliverable, examples and a discrimination method, as the purpose needs), then admit it with one work admit call; no stage document, confirmation round or step-level task is needed",
+                WORK_DEFINITION_GUIDANCE,
                 "The definition report shows no gaps",
             ),
+            "baseline_unrunnable" | "admission_obligations_unmet"
+                if detail.contains("baseline_unrunnable") || *code == "baseline_unrunnable" =>
+            {
+                (
+                    "The baseline check could not run",
+                    "Read the recognized loading or startup failure in admission.baselines[].detail, restore the check's ability to run, then use its baseline command",
+                    "A runnable baseline records a behavior failure",
+                )
+            }
+            "baseline_unclassified" | "admission_obligations_unmet"
+                if detail.contains("baseline_unclassified") || *code == "baseline_unclassified" =>
+            {
+                (
+                    "The baseline failure has no recognized behavior signature",
+                    baseline_review_guidance(),
+                    "An independent reviewer approves the recorded alternative method",
+                )
+            }
             "admission_obligations_unmet" => (
                 "The work definition leaves obligations unmet before admission",
                 "Fill the missing obligations listed in the detail in one source edit, then admit the work with one work admit call; no stage document or step-level task is needed",

@@ -103,6 +103,7 @@ pub(crate) fn acquire(
     conn: &Connection,
     session: &Session,
     ttl: Option<u64>,
+    max_active: Option<usize>,
     revision: Revision,
     event: &mut EventDraft,
 ) -> Result<Claim> {
@@ -165,9 +166,74 @@ pub(crate) fn acquire(
         });
     }
     if !diagnostics.is_empty() {
-        return Err(Error::DependencyBlocked(serde_json::to_string(
-            &diagnostics,
-        )?));
+        let error = Error::DependencyBlocked(serde_json::to_string(&diagnostics)?);
+        let action = error
+            .report()
+            .details
+            .and_then(|d| d["next_action"].as_str().map(str::to_owned));
+        if ready.work.item.status == WorkStatus::Draft
+            && action.is_some_and(|a| a.len() > 300 || a.chars().any(char::is_control))
+        {
+            return Err(error.with_details(serde_json::json!({
+                "next_action":cli_next_action(&["awr", "work", "activate", &work_id.to_string(),
+                    "--request-key", &format!("activate-{}", Id::new())])
+            })));
+        }
+        return Err(error);
+    }
+    if let Some(limit) = max_active {
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.id, c.work_item_id, w.external_key, c.session_id, c.agent_id, c.branch_id, c.acquired_at, c.expires_at \
+                 FROM claims c \
+                 LEFT JOIN work_items w ON w.project_id = c.project_id AND w.id = c.work_item_id \
+                 WHERE c.project_id = ?1 AND c.status = 'active' AND c.released_at IS NULL \
+                 AND (c.expires_at IS NULL OR c.expires_at > ?2) \
+                 ORDER BY c.acquired_at ASC, c.id ASC",
+            )
+            .map_err(db_error)?;
+        let holders = stmt
+            .query_map(params![session.project_id.to_string(), at], |r| {
+                Ok(serde_json::json!({
+                    "claim_id": id_at(r, 0)?,
+                    "work_item_id": id_at(r, 1)?,
+                    "work_key": r.get::<_, Option<String>>(2)?,
+                    "session_id": id_at(r, 3)?,
+                    "agent_id": r.get::<_, String>(4)?,
+                    "branch_id": optional_id(r, 5)?,
+                    "acquired_at": r.get::<_, i64>(6)?,
+                    "expires_at": r.get::<_, Option<i64>>(7)?,
+                }))
+            })
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)?;
+        if holders.len() >= limit {
+            let summary = holders
+                .iter()
+                .map(|h| {
+                    let work_label = h["work_key"]
+                        .as_str()
+                        .or_else(|| h["work_item_id"].as_str())
+                        .unwrap_or("?");
+                    let agent = h["agent_id"].as_str().unwrap_or("?");
+                    let sid = h["session_id"].as_str().unwrap_or("?");
+                    format!("{work_label} ({agent}, session {sid})")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Error::ClaimConflict(format!(
+                "project active claim limit reached ({}/{limit}): held by {summary}",
+                holders.len()
+            ))
+            .with_details(serde_json::json!({
+                "reason": "max_active_claims_reached",
+                "max_active": limit,
+                "active_count": holders.len(),
+                "holders": holders,
+                "next_action": "Release or complete an active claim, wait for a TTL to expire, or raise [claims].max_active in .awr/policy.toml."
+            })));
+        }
     }
     let expired=conn.prepare("SELECT id FROM claims WHERE project_id=?1 AND work_item_id=?2 AND status='active' AND expires_at<=?3").map_err(db_error)?
         .query_map(params![session.project_id.to_string(),work_id.to_string(),at],|r|id_at(r,0)).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
@@ -239,7 +305,11 @@ impl Store {
             .query_map(params![project.to_string(),explicit.map(|id|id.to_string()),work.map(|id|id.to_string()),agent,branch.map(|id|id.to_string())],session_row).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
         match sessions.len() {
             0 => Err(Error::NotFound(
-                "active session matching the supplied identity".into(),
+                if explicit.is_none() && work.is_none() && agent.is_none() {
+                    "active session".into()
+                } else {
+                    "active session matching the supplied identity".into()
+                },
             )),
             1 => Ok(sessions.into_iter().next().unwrap()),
             _ => Err(Error::InvalidInput(format!(
@@ -303,7 +373,16 @@ impl Store {
         expected: Revision,
         draft: SessionDraft,
     ) -> Result<(SessionStarted, Event)> {
-        self.start_session_inner(project, expected, draft, None, None)
+        self.start_session_inner(project, expected, draft, None, None, None)
+    }
+    pub fn start_session_with_limit(
+        &mut self,
+        project: Id,
+        expected: Revision,
+        draft: SessionDraft,
+        max_active_claims: Option<usize>,
+    ) -> Result<(SessionStarted, Event)> {
+        self.start_session_inner(project, expected, draft, None, None, max_active_claims)
     }
     pub fn start_bound_session(
         &mut self,
@@ -312,8 +391,25 @@ impl Store {
         draft: SessionDraft,
         binding: McpSessionBinding,
     ) -> Result<(SessionStarted, Event)> {
+        self.start_bound_session_with_limit(project, expected, draft, binding, None)
+    }
+    pub fn start_bound_session_with_limit(
+        &mut self,
+        project: Id,
+        expected: Revision,
+        draft: SessionDraft,
+        binding: McpSessionBinding,
+        max_active_claims: Option<usize>,
+    ) -> Result<(SessionStarted, Event)> {
         binding.validate()?;
-        self.start_session_inner(project, expected, draft, Some(binding), None)
+        self.start_session_inner(
+            project,
+            expected,
+            draft,
+            Some(binding),
+            None,
+            max_active_claims,
+        )
     }
     pub fn start_session_in_workstream(
         &mut self,
@@ -323,10 +419,30 @@ impl Store {
         binding: Option<McpSessionBinding>,
         workstream: Id,
     ) -> Result<(SessionStarted, Event)> {
+        self.start_session_in_workstream_with_limit(
+            project, expected, draft, binding, workstream, None,
+        )
+    }
+    pub fn start_session_in_workstream_with_limit(
+        &mut self,
+        project: Id,
+        expected: Revision,
+        draft: SessionDraft,
+        binding: Option<McpSessionBinding>,
+        workstream: Id,
+        max_active_claims: Option<usize>,
+    ) -> Result<(SessionStarted, Event)> {
         if let Some(binding) = &binding {
             binding.validate()?;
         }
-        self.start_session_inner(project, expected, draft, binding, Some(workstream))
+        self.start_session_inner(
+            project,
+            expected,
+            draft,
+            binding,
+            Some(workstream),
+            max_active_claims,
+        )
     }
     fn start_session_inner(
         &mut self,
@@ -335,6 +451,7 @@ impl Store {
         draft: SessionDraft,
         binding: Option<McpSessionBinding>,
         workstream: Option<Id>,
+        max_active_claims: Option<usize>,
     ) -> Result<(SessionStarted, Event)> {
         if [&draft.agent_id, &draft.provider, &draft.model]
             .iter()
@@ -371,7 +488,7 @@ impl Store {
             let scope=crate::workstream_runtime::bind(tx,&session,workstream,binding.as_ref())?;
             event.work_item_id=session.work_item_id;event.payload=serde_json::json!({"agent_id":session.agent_id,"provider":session.provider,"model":session.model,"start_project_revision":expected,"workstream_binding":scope});
             if let Some(binding)=binding { event.payload["mcp_binding"]=serde_json::to_value(binding)?; }
-            let claim=if draft.claim {Some(acquire(tx,&session,draft.claim_ttl_ms,expected,event)?)} else {None};
+            let claim=if draft.claim {Some(acquire(tx,&session,draft.claim_ttl_ms,max_active_claims,expected,event)?)} else {None};
             Ok(SessionStarted {session,claim})
         })
     }
@@ -382,13 +499,23 @@ impl Store {
         session: Id,
         ttl_ms: Option<u64>,
     ) -> Result<(Claim, Event)> {
+        self.acquire_claim_with_limit(project, expected, session, ttl_ms, None)
+    }
+    pub fn acquire_claim_with_limit(
+        &mut self,
+        project: Id,
+        expected: Revision,
+        session: Id,
+        ttl_ms: Option<u64>,
+        max_active_claims: Option<usize>,
+    ) -> Result<(Claim, Event)> {
         self.runtime_transaction_with_event(
             project,
             expected,
             EventDraft::new("work.claimed", "Acquired runtime work claim"),
             |tx, _next, event| {
                 let session = session_at(tx, project, session)?;
-                acquire(tx, &session, ttl_ms, expected, event)
+                acquire(tx, &session, ttl_ms, max_active_claims, expected, event)
             },
         )
     }
@@ -416,7 +543,7 @@ impl Store {
         session: Id,
         outcome: SessionOutcome,
     ) -> Result<(Session, Event)> {
-        self.end_session_after(project, expected, session, outcome, None)
+        self.end_session_with_options(project, expected, session, outcome, None, None)
     }
 
     /// Ends the session; `completion_event` names the `work.completed` event of the same request
@@ -429,6 +556,28 @@ impl Store {
         outcome: SessionOutcome,
         completion_event: Option<Id>,
     ) -> Result<(Session, Event)> {
+        self.end_session_with_options(project, expected, session, outcome, completion_event, None)
+    }
+
+    /// Ends the session, optionally recording interruption metadata when `outcome == Interrupted`.
+    pub fn end_session_with_options(
+        &mut self,
+        project: Id,
+        expected: Revision,
+        session: Id,
+        outcome: SessionOutcome,
+        completion_event: Option<Id>,
+        interruption: Option<SessionInterruption>,
+    ) -> Result<(Session, Event)> {
+        let interruption = interruption
+            .map(SessionInterruption::normalized)
+            .transpose()?
+            .flatten();
+        if interruption.is_some() && outcome != SessionOutcome::Interrupted {
+            return Err(Error::InvalidInput(
+                "--interrupt-reason and --resume-after require --outcome interrupted".into(),
+            ));
+        }
         self.runtime_transaction_with_event(project,expected,EventDraft::new("session.ended","Ended agent work session"),|tx,next,event| {
             let current=session_at(tx,project,session)?;require_active(&current)?;let at=now_millis()?;
             let claims=tx.prepare("SELECT id FROM claims WHERE project_id=?1 AND session_id=?2 AND status='active' ORDER BY id").map_err(db_error)?.query_map(params![project.to_string(),session.to_string()],|r|id_at(r,0)).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
@@ -436,6 +585,14 @@ impl Store {
             tx.execute("UPDATE sessions SET status=?1,ended_at=?2,end_project_revision=?3,revision=revision+1 WHERE project_id=?4 AND id=?5",params![outcome.as_str(),at,sqlite_revision(next)?,project.to_string(),session.to_string()]).map_err(db_error)?;
             event.work_item_id=current.work_item_id;event.session_id=Some(session);event.branch_id=current.branch_id;event.payload=serde_json::json!({"status":outcome,"closed_claim_ids":claims,"last_checkpoint_id":current.last_checkpoint_id});
             if let Some(completion) = completion_event { event.payload["completion_event_id"]=serde_json::json!(completion); }
+            if let Some(interruption) = &interruption {
+                if let Some(reason) = &interruption.interrupt_reason {
+                    event.payload["interrupt_reason"] = serde_json::json!(reason);
+                }
+                if let Some(resume_after) = interruption.resume_after {
+                    event.payload["resume_after"] = serde_json::json!(resume_after);
+                }
+            }
             session_at(tx,project,session)
         })
     }

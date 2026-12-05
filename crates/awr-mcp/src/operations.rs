@@ -20,6 +20,46 @@ pub(crate) fn parse<T: DeserializeOwned>(args: Value) -> Result<T> {
     serde_json::from_value(args)
         .map_err(|_| Error::InvalidInput(crate::input_diagnostics::SCHEMA_MISMATCH.into()))
 }
+fn team_connected_status(root: &Path) -> Result<Option<Value>> {
+    let binding_path = match std::env::var("AWR_TEAM_BINDING_FILE") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let p = std::path::PathBuf::from(raw.trim());
+            if p.is_absolute() { p } else { root.join(p) }
+        }
+        _ => root.join(".awr/team-binding.json"),
+    };
+    if !binding_path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&binding_path)
+        .map_err(|e| Error::InvalidInput(format!("reading team binding: {e}")))?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|e| Error::InvalidInput(format!("invalid team binding JSON: {e}")))?;
+    if parsed.get("authority_mode").and_then(Value::as_str) != Some("team_server") {
+        return Ok(None);
+    }
+    let companion = awr_store::LocalCompanionStore::summary_if_exists(root)?;
+    let sanitized_binding = json!({
+        "authority_mode": "team_server",
+        "project_id": parsed.get("project_id").cloned().unwrap_or(Value::Null),
+        "project_key": parsed.get("project_key").cloned().unwrap_or(Value::Null),
+        "tenant_id": parsed.get("tenant_id").cloned().unwrap_or(Value::Null),
+        "mcp_url": parsed.get("mcp_url").cloned().unwrap_or(Value::Null),
+        "web_url": parsed.get("web_url").cloned().unwrap_or(Value::Null),
+        "actor_id": parsed.get("actor_id").cloned().unwrap_or(Value::Null),
+        "client_id": parsed.get("client_id").cloned().unwrap_or(Value::Null),
+        "workstream_id": parsed.get("workstream_id").cloned().unwrap_or(Value::Null),
+    });
+    Ok(Some(json!({
+        "ok": true,
+        "read_only": true,
+        "authority_mode": "team_connected",
+        "team_binding": sanitized_binding,
+        "local_companion": companion,
+        "next_action": "Project uses Team authority; use the Team MCP endpoint or `awr team work next` for shared work, and `awr personal list` / `awr client show` for local companion state.",
+    })))
+}
+
 fn check_sha(sha: Option<&str>) -> Result<()> {
     if sha.is_some_and(|s| !is_source_sha(s)) {
         return Err(Error::InvalidInput(
@@ -61,6 +101,7 @@ pub(crate) fn is_read_only(name: &str) -> bool {
             | "awr_session_list"
             | "awr_operation_get"
             | "awr_compaction_get"
+            | "awr_usage_query"
     )
 }
 
@@ -227,7 +268,7 @@ fn call_as_full(
     if let Err(rejection) = crate::lifecycle::authorize(root, name, &mut args, principal) {
         return rejection.into_result();
     }
-    if matches!(name, "awr_work_transition" | "awr_session_resume") {
+    if crate::lifecycle::requires_resolved_wait(name) {
         if let Some(session) = args.get("session").and_then(Value::as_str) {
             let store = Store::open_readonly(&database(root)?)?;
             let project = store.project_by_root(root)?;
@@ -241,7 +282,9 @@ fn call_as_full(
         }
     }
     let apply = |args: JsonObject| {
-        if crate::compaction::NAMES.contains(&name) {
+        if crate::usage::NAMES.contains(&name) {
+            crate::usage::call(root, name, Value::Object(args))
+        } else if crate::compaction::NAMES.contains(&name) {
             crate::compaction::call(root, name, Value::Object(args))
         } else if crate::lifecycle::NAMES.contains(&name) {
             crate::lifecycle::call(root, name, Value::Object(args), client)
@@ -269,6 +312,40 @@ pub(crate) fn call(root: &Path, name: &str, mut args: JsonObject) -> Result<Call
         return Err(Error::InvalidInput("tool arguments exceed 1 MiB".into()));
     }
     match name {
+        "awr_work_check" => {
+            let args: CheckArgs = parse_tool!(name, args);
+            if args
+                .timeout_seconds
+                .is_some_and(|value| value == 0 || value > 86400)
+            {
+                return Err(Error::InvalidInput(
+                    "timeout_seconds must be 1..86400".into(),
+                ));
+            }
+            let (mut store, project) = write_project(root, args.expected_revision)?;
+            let mut value = awr_runtime::run_check(
+                &mut store,
+                &project.root,
+                &awr_runtime::RunCheckRequest {
+                    work: args.work,
+                    session: args.session,
+                    phase: args.phase,
+                    examples: args.examples,
+                    timeout_seconds: args.timeout_seconds,
+                    expected_revision: args.expected_revision,
+                },
+            )?;
+            if args.require_met && value["met"] != true {
+                value["error"] = json!(
+                    Error::RuleViolation(
+                        "selected checks did not meet the phase expectation".into()
+                    )
+                    .report()
+                );
+                return Ok(CallToolResult::structured_error(value));
+            }
+            return Ok(CallToolResult::structured(value));
+        }
         "awr_work_transition" => return transition(root, parse_tool!(name, args)),
         "awr_event_append" => return append_event(root, parse_tool!(name, args)),
         "awr_evidence_record" => return evidence(root, parse_tool!(name, args)),
@@ -325,6 +402,10 @@ pub(crate) fn call(root: &Path, name: &str, mut args: JsonObject) -> Result<Call
     if name == "awr_project_status" {
         let status: StatusArgs = parse_tool!(name, args.clone());
         check_sha(status.source_sha.as_deref())?;
+        if let Some(team_value) = team_connected_status(root)? {
+            ensure_public_value(&team_value)?;
+            return Ok(CallToolResult::structured(team_value));
+        }
     }
     let mut view = match ReadProject::open(root) {
         Ok(view) => view,
@@ -592,16 +673,28 @@ fn work(view: &ReadProject, args: WorkArgs) -> Result<Value> {
     {
         detail["findings"] = json!(findings);
     }
-    Ok(
-        json!({"work":detail,"acceptance":work.work.item.acceptance,"source_ref":work.work.item.meta.source_ref,
+    let mut value = json!({"work":detail,"acceptance":work.work.item.acceptance,"source_ref":work.work.item.meta.source_ref,
         "progress":awr_runtime::work_progress(&view.store,view.project.id,&work.work,branch)?,
         "required_dependencies":work.dependencies.dependencies.iter().map(|d| json!({"external_key":d.item.meta.external_key,"status":d.item.status,"revision":d.item.meta.revision,"source_revision":d.item.meta.source_ref.source_revision,"freshness":d.source.freshness})).collect::<Vec<_>>(),
         "missing_dependencies":work.dependencies.missing_keys,"dependency_cycles":work.dependencies.cycle_keys,
         "decisions":decisions.iter().map(|d| json!({"external_key":d.decision.item.meta.external_key,"summary":short(&d.decision.item.decision),"relevance":d.relevance,"reasons":d.reasons,"source_ref":d.decision.item.meta.source_ref})).collect::<Vec<_>>(),
-        "evidence":evidence.iter().map(|e| json!({"external_key":e.evidence.item.external_key,"summary":short(&e.evidence.item.summary),"level":e.evidence.item.level,"currency":e.currency,"missing_bindings":e.missing_bindings,"locator":e.evidence.item.locator,"source_sha":e.evidence.item.source_sha,"reasons":e.reasons})).collect::<Vec<_>>(),
+        "evidence":evidence.iter().map(|e| json!({"external_key":e.evidence.item.external_key,"summary":short(&e.evidence.item.summary),"level":e.evidence.item.level,"currency":e.currency,"missing_bindings":e.missing_bindings,"locator":e.evidence.item.locator,"source_sha":e.evidence.item.source_sha,"reasons":e.reasons,"trust":e.evidence.trust})).collect::<Vec<_>>(),
         "evidence_groups":awr_core::evidence_groups(&evidence),
-        "evidence_currency_basis":{"requested_source_sha":args.source_sha,"branch_id":branch}}),
-    )
+        "evidence_currency_basis":{"requested_source_sha":args.source_sha,"branch_id":branch}});
+    if let Some(checks) = awr_runtime::work_checks(
+        &view.store,
+        &view.project.root,
+        &CheckGateRequest {
+            work: args.work,
+            branch,
+            session: None,
+            source_sha: args.source_sha.unwrap_or_default(),
+            check_waiver: None,
+        },
+    )? {
+        value["checks"] = checks;
+    }
+    Ok(value)
 }
 fn context(view: &mut ReadProject, root: &Path, args: ContextArgs) -> Result<Value> {
     check_sha(args.source_sha.as_deref())?;
@@ -777,7 +870,10 @@ fn evidence(root: &Path, args: EvidenceArgs) -> Result<CallToolResult> {
             verified_at: args.verified_at,
         },
     )?;
+    let trust = store.evidence_trust(project.id, evidence.id)?;
+    let mut evidence = serde_json::to_value(evidence)?;
+    evidence["trust"] = json!(trust);
     Ok(CallToolResult::structured(
-        json!({"ok":true,"project_revision":event.project_revision,"evidence":evidence,"event_id":event.id,"validation_basis":"caller_supplied_bindings","freshness_basis":"source_refresh","source_refresh_performed":true}),
+        json!({"ok":true,"project_revision":event.project_revision,"evidence":evidence,"event_id":event.id,"trust":trust,"validation_basis":"caller_supplied_bindings","freshness_basis":"source_refresh","source_refresh_performed":true}),
     ))
 }

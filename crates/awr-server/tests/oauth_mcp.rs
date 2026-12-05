@@ -87,6 +87,264 @@ async fn sdk_call(
     result.structured_content.unwrap()
 }
 
+#[tokio::test]
+async fn task_scoped_agent_uses_mcp_web_and_oauth_without_project_wide_discovery() {
+    let (_guard, admin, db, store) = setup().await;
+    admin.batch_execute("UPDATE awr_team.actors SET kind='agent' WHERE tenant_id='reader-tenant' AND id='agent';
+        INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status)
+          VALUES('reader-tenant','reader-project','connection-owner','Connection owner','active');
+        INSERT INTO awr_team.person_agent_bindings(tenant_id,project_id,id,person_id,agent_id,status)
+          VALUES('reader-tenant','reader-project','connection-binding','connection-owner','agent','active');").await.unwrap();
+    let authorization = serde_json::from_value(json!({
+        "id":"task-connection-access","authorizer_person_id":"connection-owner","responsible_person_id":"connection-owner",
+        "subject_kind":"agent","subject_id":"agent","client_id":"cli-a","session_id":null,"model_id":null,
+        "scope":{"kind":"task","project_id":PROJECT,"work_item_id":"a"},"actions":["inspect","start_work"],
+        "expires_at_ms":null,"status":"active","revoked_at_ms":null,"revoked_by":null,
+        "verifiable_capabilities":[],"self_reported_skill_hints":[],"parent_authorization_id":null,
+        "maintainer_person_id":null,"created_at_ms":1000,"binding_id":"connection-binding"
+    })).unwrap();
+    awr_team_pg::AuthorizationStore::from_config(common::with_app_role(
+        &common::test_config(),
+        &db,
+    ))
+    .issue(
+        TENANT,
+        PROJECT,
+        &awr_core::IssueAuthorizationRequest {
+            request_key: "task-connection-access".into(),
+            authorization,
+        },
+    )
+    .await
+    .unwrap();
+    let server = start(store, true).await;
+    let direct = sdk_client(&server, A).await;
+    for query in [
+        json!({"protocol_version":1,"op":"capabilities"}),
+        json!({"protocol_version":1,"op":"work.prepare","work_id":"b-private"}),
+    ] {
+        let denied = direct
+            .call_tool(
+                CallToolRequestParams::new("awr_team_query".to_owned())
+                    .with_arguments(query.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.is_error, Some(true));
+    }
+    let next = sdk_call(
+        &direct,
+        "awr_team_query",
+        json!({"protocol_version":1,"op":"work.next"}),
+    )
+    .await;
+    assert_eq!(next["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(next["data"]["items"][0]["work_id"], "a");
+    let login = server
+        .post("/v1/web/login")
+        .header("origin", ISSUER)
+        .header("x-awr-web", "1")
+        .json(&json!({"bearer":A}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let (client, issued) = tokens(&server, A).await;
+    let refresh = encode(&[
+        ("grant_type", "refresh_token"),
+        ("client_id", &client),
+        ("refresh_token", issued["refresh_token"].as_str().unwrap()),
+        ("resource", RESOURCE),
+    ]);
+    let refreshed = exchange(&server, refresh).send().await.unwrap();
+    assert_eq!(refreshed.status(), 200);
+    let refreshed: Value = refreshed.json().await.unwrap();
+    let oauth = sdk_client(&server, refreshed["access_token"].as_str().unwrap()).await;
+    let list = sdk_call(
+        &oauth,
+        "awr_team_connections_list",
+        json!({"protocol_version":1}),
+    )
+    .await;
+    let items = list["items"].as_array().unwrap();
+    let agent = items.iter().find(|item| item["kind"] == "agent").unwrap()["connection_id"].clone();
+    let browser =
+        items.iter().find(|item| item["kind"] == "browser").unwrap()["connection_id"].clone();
+    let listed = server
+        .post("/v1/web/projects/one/connections/list")
+        .header("origin", ISSUER)
+        .header("x-awr-web", "1")
+        .header("cookie", &cookie)
+        .json(&json!({"protocol_version":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), 200);
+    sdk_call(
+        &direct,
+        "awr_team_connections_revoke",
+        json!({"protocol_version":1,"connection_id":agent}),
+    )
+    .await;
+    assert_eq!(
+        initialize(&server, "one", refreshed["access_token"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    sdk_call(
+        &direct,
+        "awr_team_connections_revoke",
+        json!({"protocol_version":1,"connection_id":browser}),
+    )
+    .await;
+    let denied = server
+        .post("/v1/web/projects/one/connections/list")
+        .header("origin", ISSUER)
+        .header("x-awr-web", "1")
+        .header("cookie", &cookie)
+        .json(&json!({"protocol_version":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+    let _ = oauth.cancel().await;
+    direct.cancel().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn connection_management_works_through_mcp_and_restores_browser_cutoffs_after_restart() {
+    let (_guard, _, db, store) = setup().await;
+    let directory =
+        std::env::temp_dir().join(format!("awr-connections-http-{}", awr_core::Id::new()));
+    let server = start_with_directory(store, true, Some(directory.clone())).await;
+    let first_token = issue(&server, A).await;
+    let first = sdk_client(&server, &first_token).await;
+    let before = sdk_call(
+        &first,
+        "awr_team_connections_list",
+        json!({"protocol_version":1}),
+    )
+    .await;
+    let first_reference = before["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "agent")
+        .unwrap()["connection_id"]
+        .clone();
+    let second_token = issue(&server, A).await;
+    let second = sdk_client(&server, &second_token).await;
+    let login = server
+        .post("/v1/web/login")
+        .header("origin", ISSUER)
+        .header("x-awr-web", "1")
+        .json(&json!({"bearer":A}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let request = json!({"protocol_version":1,"connection_id":first_reference});
+    let result = sdk_call(&second, "awr_team_connections_revoke", request.clone()).await;
+    assert_eq!(result["state"], "revoked");
+    let cutoff = result["revoked_at_ms"].clone();
+    let list = sdk_call(
+        &second,
+        "awr_team_connections_list",
+        json!({"protocol_version":1}),
+    )
+    .await;
+    let browser_reference = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "browser")
+        .unwrap()["connection_id"]
+        .clone();
+    for secret in [A, &first_token, &second_token, &cookie, "sha256:"] {
+        assert!(!list.to_string().contains(secret));
+    }
+    let _ = first.cancel().await;
+    second.cancel().await.unwrap();
+    server.shutdown().await;
+    let store = awr_team_pg::WorkstreamReadStore::from_config(common::with_app_role(
+        &common::test_config(),
+        &db,
+    ));
+    let server = start_with_directory(store, true, Some(directory.clone())).await;
+    assert_eq!(
+        initialize(&server, "one", &first_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let second = sdk_client(&server, &second_token).await;
+    let replay = sdk_call(&second, "awr_team_connections_revoke", request).await;
+    assert_eq!(replay["revoked_at_ms"], cutoff);
+    let restored = server
+        .post("/v1/web/projects/one/connections/list")
+        .header("origin", ISSUER)
+        .header("x-awr-web", "1")
+        .header("cookie", &cookie)
+        .json(&json!({"protocol_version":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restored.status(), 200);
+    let restored: Value = restored.json().await.unwrap();
+    assert!(
+        restored["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["connection_id"] == browser_reference && item["is_current"] == true)
+    );
+    sdk_call(
+        &second,
+        "awr_team_connections_revoke",
+        json!({"protocol_version":1,"connection_id":browser_reference}),
+    )
+    .await;
+    second.cancel().await.unwrap();
+    server.shutdown().await;
+    let store = awr_team_pg::WorkstreamReadStore::from_config(common::with_app_role(
+        &common::test_config(),
+        &db,
+    ));
+    let server = start_with_directory(store, true, Some(directory.clone())).await;
+    let denied = server
+        .post("/v1/web/projects/one/connections/list")
+        .header("origin", ISSUER)
+        .header("x-awr-web", "1")
+        .header("cookie", &cookie)
+        .json(&json!({"protocol_version":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+    server.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn oauth_restart_rotation_and_concurrent_reconnect_preserve_owned_work_without_duplicate_claims()
@@ -654,6 +912,280 @@ async fn durable_restart_keeps_identity_and_live_revocation_without_new_consent(
             .status(),
         401
     );
+    server.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Register `name`, approve the connection with `credential` and exchange the code.
+async fn connection(server: &Server, credential: &str, name: &str) -> (String, Value) {
+    let pending = begin(server, name).await;
+    let res = consent(server, &pending, "allow", credential)
+        .send()
+        .await
+        .unwrap();
+    let url = completion_callback(res).await;
+    let code = url
+        .query_pairs()
+        .find(|(key, _)| key == "code")
+        .map(|(_, value)| value.into_owned())
+        .unwrap();
+    let res = exchange(
+        server,
+        token_body(&pending.client_id, &code, RESOURCE, VERIFIER),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200);
+    (pending.client_id, res.json().await.unwrap())
+}
+
+async fn one_recorded_request(server: &Server, access_token: &str) {
+    let client = sdk_client(server, access_token).await;
+    sdk_call(
+        &client,
+        "awr_team_query",
+        json!({"protocol_version":1,"op":"capabilities"}),
+    )
+    .await;
+    client.cancel().await.unwrap();
+}
+
+async fn recorded_requests(server: &Server, reader: &str) -> Vec<Value> {
+    let client = sdk_client(server, reader).await;
+    let reply = sdk_call(
+        &client,
+        "awr_team_query",
+        json!({"protocol_version":1,"op":"audit.requests"}),
+    )
+    .await;
+    client.cancel().await.unwrap();
+    reply["data"]["items"].as_array().unwrap().clone()
+}
+
+async fn stored_name(admin: &tokio_postgres::Client, id: &str) -> Option<String> {
+    admin
+        .query_one(
+            "SELECT client_name FROM awr_team.credentials WHERE tenant_id=$1 AND id=$2",
+            &[&TENANT, &id],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+fn rows_of<'a>(rows: &'a [Value], credential: &str) -> Vec<&'a Value> {
+    rows.iter()
+        .filter(|row| row["credential_id"] == credential)
+        .collect()
+}
+
+// AWR-PPD-062: the name a client registers for itself is recorded with the credential
+// the member approves, and the audit read names that credential for a reader who holds
+// the directory gate. The name is self-reported display text: two clients may share it
+// and stay separate, a later connection keeps the first name, and nothing here changes
+// what the connection may do.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_approved_connection_records_its_registered_name_with_its_credential() {
+    let (_guard, admin, db, store) = setup().await;
+    // The reader holds the directory gate: cli-a reads every workstream cli-b reads.
+    admin
+        .batch_execute(
+            "INSERT INTO awr_team.workstream_grants(tenant_id,project_id,actor_id,client_id,
+             workstream_id,authority_version,can_read)
+             SELECT tenant_id,project_id,actor_id,'cli-a',workstream_id,authority_version,can_read
+             FROM awr_team.workstream_grants WHERE client_id='cli-b'",
+        )
+        .await
+        .unwrap();
+    let c = format!("awr1.reader-c.{}", "d".repeat(64));
+    let hash = awr_team_pg::workstream_credential_hash(&c).unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.credentials(tenant_id,id,actor_id,client_id,secret_hash)
+             VALUES('reader-tenant','reader-c','agent','cli-c',$1)",
+            &[&hash],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.workstream_grants(tenant_id,project_id,actor_id,client_id,
+             workstream_id,authority_version,can_read)
+             VALUES('reader-tenant','reader-project','agent','cli-c',$1,1,true)",
+            &[&awr_core::Id::from(1).to_string()],
+        )
+        .await
+        .unwrap();
+    let directory = std::env::temp_dir().join(format!("awr-client-name-{}", awr_core::Id::new()));
+    let server = start_with_directory(store, true, Some(directory.clone())).await;
+
+    // Registration still refuses a name that carries a control character or runs past
+    // 120 characters, so only plain bounded text can ever reach a credential.
+    for name in ["Synthetic\nclient".to_owned(), "x".repeat(121)] {
+        let res = server
+            .post("/oauth/register")
+            .json(&json!({"client_name":name,"redirect_uris":[CALLBACK],
+                "grant_types":["authorization_code","refresh_token"],"token_endpoint_auth_method":"none"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400);
+    }
+    // A name of exactly 120 characters is the longest a registration accepts.
+    let longest = "n".repeat(120);
+    assert_eq!(register(&server, &longest).await["client_name"], longest);
+    assert_eq!(stored_name(&admin, "reader-c").await, None);
+
+    // A successful connection without client_name keeps the presentation fallback
+    // out of the credential and its audit rows, including after durable restore.
+    let unnamed = server
+        .post("/oauth/register")
+        .json(&json!({"redirect_uris":[CALLBACK]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unnamed.status(), 201);
+    let unnamed: Value = unnamed.json().await.unwrap();
+    let pending = begin_registered(&server, &unnamed).await;
+    completion_callback(consent(&server, &pending, "allow", A).send().await.unwrap()).await;
+    assert_eq!(stored_name(&admin, "reader-a").await, None);
+
+    // Two clients register the same name and stay two clients, two connections and two
+    // credentials. A third client connecting through reader-b later changes no name.
+    let (first_client, first) = connection(&server, B, "Synthetic twin client").await;
+    let (second_client, second) = connection(&server, &c, "Synthetic twin client").await;
+    assert_ne!(first_client, second_client);
+    let (_later_client, later) = connection(&server, B, "Synthetic later client").await;
+    for token in [&first, &second, &later] {
+        one_recorded_request(&server, token["access_token"].as_str().unwrap()).await;
+    }
+    assert_eq!(
+        stored_name(&admin, "reader-b").await.as_deref(),
+        Some("Synthetic twin client")
+    );
+    assert_eq!(
+        stored_name(&admin, "reader-c").await.as_deref(),
+        Some("Synthetic twin client")
+    );
+    assert_eq!(stored_name(&admin, "reader-a").await, None);
+    let credentials = admin
+        .query(
+            "SELECT id,client_id FROM awr_team.credentials
+             WHERE tenant_id=$1 AND client_name IS NOT NULL ORDER BY id",
+            &[&TENANT],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        credentials,
+        vec![
+            ("reader-b".to_owned(), "cli-b".to_owned()),
+            ("reader-c".to_owned(), "cli-c".to_owned())
+        ]
+    );
+
+    // The connection list still reads each connection's own registered name.
+    let own = sdk_client(&server, B).await;
+    let list = sdk_call(
+        &own,
+        "awr_team_connections_list",
+        json!({"protocol_version":1}),
+    )
+    .await;
+    let agents = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "agent")
+        .collect::<Vec<_>>();
+    let mut references = agents
+        .iter()
+        .map(|item| item["connection_id"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    references.sort();
+    references.dedup();
+    assert_eq!(references.len(), 2, "two connections through reader-b");
+    let mut listed = agents
+        .iter()
+        .map(|item| item["client_name"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec!["Synthetic later client", "Synthetic twin client"]
+    );
+    own.cancel().await.unwrap();
+
+    // The audit names each credential exactly, under the directory gate.
+    let rows = recorded_requests(&server, A).await;
+    let twin = json!({"display_name":"Synthetic twin client"});
+    for credential in ["reader-b", "reader-c"] {
+        let made = rows_of(&rows, credential);
+        assert!(!made.is_empty(), "{credential}: {rows:?}");
+    }
+    assert!(
+        rows_of(&rows, "reader-b")
+            .iter()
+            .all(|row| row["client"] == twin)
+    );
+    assert!(
+        rows_of(&rows, "reader-c")
+            .iter()
+            .all(|row| row["client"] == twin)
+    );
+    // The reader's own credential never approved a connection: its rows stay unnamed.
+    assert!(!rows_of(&rows, "reader-a").is_empty());
+    assert!(
+        rows_of(&rows, "reader-a")
+            .iter()
+            .all(|row| row["client"]["display_name"].is_null())
+    );
+    // Every credential behind these rows belongs to the human `agent` actor.
+    assert!(rows.iter().all(|row| row["actor"]["kind"] == "human"));
+
+    // The name lives with the credential in PostgreSQL: it survives a restart that
+    // restores the connection, and new requests stay named.
+    server.shutdown().await;
+    let store =
+        awr_team_pg::WorkstreamReadStore::from_config(common::with_db(&common::test_config(), &db));
+    let server = start_with_directory(store, true, Some(directory.clone())).await;
+    let pending = begin_registered(&server, &unnamed).await;
+    completion_callback(consent(&server, &pending, "allow", A).send().await.unwrap()).await;
+    assert_eq!(stored_name(&admin, "reader-a").await, None);
+    one_recorded_request(&server, first["access_token"].as_str().unwrap()).await;
+    let rows = recorded_requests(&server, A).await;
+    assert!(
+        rows_of(&rows, "reader-b")
+            .iter()
+            .all(|row| row["client"] == twin)
+    );
+
+    // Without the directory gate the same rows return, with no name on any of them.
+    let other_stream = awr_core::Id::from(2).to_string();
+    admin
+        .execute(
+            "DELETE FROM awr_team.workstream_grants
+             WHERE tenant_id=$1 AND project_id=$2 AND client_id='cli-a' AND workstream_id=$3",
+            &[&TENANT, &PROJECT, &other_stream],
+        )
+        .await
+        .unwrap();
+    let rows = recorded_requests(&server, A).await;
+    assert!(!rows_of(&rows, "reader-b").is_empty());
+    assert!(
+        rows.iter()
+            .all(|row| row["client"]["display_name"].is_null() && row["actor"]["kind"].is_null())
+    );
+    assert_eq!(
+        stored_name(&admin, "reader-b").await.as_deref(),
+        Some("Synthetic twin client")
+    );
+
     server.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
 }

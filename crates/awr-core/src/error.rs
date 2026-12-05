@@ -6,6 +6,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Error)]
 pub enum Error {
+    /// Attach operation-specific recovery facts while retaining the original error code.
+    #[error("{error}")]
+    WithDetails {
+        error: Box<Error>,
+        details: serde_json::Value,
+    },
     #[error(transparent)]
     Workstream(#[from] crate::WorkstreamError),
     #[error("not found: {0}")]
@@ -148,6 +154,8 @@ pub struct SourceDiagnostic {
     pub location: DiagnosticLocation,
     pub rule: String,
     pub repair: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 /// Render the same structured diagnostic carried by JSON and MCP responses.
@@ -168,6 +176,44 @@ pub fn render_diagnostic_details(details: Option<&serde_json::Value>) -> String 
         }
         if let Some(pointer) = location["pointer"].as_str() {
             output.push_str(&format!("\n  Field: {pointer}"));
+            if location["locator"].is_null()
+                && let Some(line) = location["line"].as_u64()
+            {
+                output.push_str(&format!(" (line {line}"));
+                if let Some(column) = location["column"].as_u64() {
+                    output.push_str(&format!(", column {column}"));
+                }
+                output.push(')');
+            }
+        } else if location["locator"].is_null()
+            && let Some(line) = location["line"].as_u64()
+        {
+            output.push_str(&format!("\n  Position: line {line}"));
+            if let Some(column) = location["column"].as_u64() {
+                output.push_str(&format!(", column {column}"));
+            }
+        }
+    }
+    // A stop at the secret boundary can name every file with a finding; list them, bounded, never their content.
+    if let Some(findings) = details["findings"]
+        .as_array()
+        .filter(|items| items.len() > 1)
+    {
+        let total = details["finding_total"]
+            .as_u64()
+            .unwrap_or(findings.len() as u64);
+        output.push_str(&format!("\n  Files with findings: {total}"));
+        for finding in findings.iter().take(10) {
+            let locator = finding["location"]["locator"].as_str().unwrap_or("?");
+            let line = finding["location"]["line"]
+                .as_u64()
+                .map(|line| format!(":{line}"))
+                .unwrap_or_default();
+            let category = finding["category"].as_str().unwrap_or("?");
+            output.push_str(&format!("\n    {locator}{line} ({category})"));
+        }
+        if total > 10 {
+            output.push_str(&format!("\n    and {} more", total - 10));
         }
     }
     for (key, label) in [("rule", "Rule"), ("repair", "Repair")] {
@@ -188,8 +234,16 @@ fn project_locator_mismatch_details(message: &str) -> Option<serde_json::Value> 
 }
 
 impl Error {
+    pub fn with_details(self, details: serde_json::Value) -> Self {
+        Self::WithDetails {
+            error: Box::new(self),
+            details,
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
+            Self::WithDetails { error, .. } => error.code(),
             Self::Workstream(error) => error.code(),
             Self::NotFound(_) => "NotFound",
             Self::SourceUnavailable(_) => "SourceUnavailable",
@@ -227,6 +281,18 @@ impl Error {
         }
     }
     pub fn report(&self) -> ErrorReport {
+        if let Self::WithDetails { error, details } = self {
+            let mut report = error.report();
+            let mut merged = report.details.unwrap_or_else(|| serde_json::json!({}));
+            if let Some(extra) = details.as_object() {
+                merged
+                    .as_object_mut()
+                    .expect("error details object")
+                    .extend(extra.clone());
+            }
+            report.details = Some(crate::redact_sensitive_value(merged));
+            return report;
+        }
         ErrorReport {
             code: self.code(),
             message: crate::safe_diagnostic(&self.to_string()),
@@ -241,9 +307,15 @@ impl Error {
                     );
                     Some(details)
                 }
-                Self::InvalidSource(diagnostic) | Self::EvidenceDiagnostic(diagnostic) => Some(serde_json::json!({
-                    "location":diagnostic.location,"rule":diagnostic.rule,"repair":diagnostic.repair
-                })),
+                Self::InvalidSource(diagnostic) | Self::EvidenceDiagnostic(diagnostic) => {
+                    let mut details = serde_json::json!({
+                        "location":diagnostic.location,"rule":diagnostic.rule,"repair":diagnostic.repair
+                    });
+                    if let Some(extra) = diagnostic.details.as_ref().and_then(serde_json::Value::as_object) {
+                        details.as_object_mut().unwrap().extend(extra.clone());
+                    }
+                    Some(details)
+                },
                 Self::IntakePreflightRejected { issues, intake_staged } => Some(serde_json::json!({
                     "can_apply":false,"source_issues":issues,"source_write_performed":intake_staged,
                     "configuration_write_performed":false,"runtime_write_performed":intake_staged,
@@ -252,7 +324,10 @@ impl Error {
                 Self::RuleViolation(message) => crate::secrets::sensitive_rejection_details(message),
                 Self::Admission { code, diagnostics, .. } => Some(serde_json::json!({
                     "reason": code, "diagnostics": diagnostics,
-                    "next_action": "Read work prepare for the admission state, repair the listed reasons, then request a decision with work admit; recovery operations stay available."
+                    "next_action": diagnostics.as_array().and_then(|items| items.iter()
+                        .find(|item| matches!(item["code"].as_str(), Some(crate::BASELINE_UNRUNNABLE | crate::BASELINE_UNCLASSIFIED)))
+                        .and_then(|item| item["next_action"].as_str()))
+                        .unwrap_or("Read work prepare for the admission state, repair the listed reasons, then request a decision with work admit; recovery operations stay available.")
                 })),
                 Self::RevisionConflict { expected, actual } => {
                     Some(serde_json::json!({"expected": expected, "actual": actual}))
@@ -268,6 +343,18 @@ impl Error {
                 Self::BudgetExceeded { required, budget } => {
                     Some(serde_json::json!({"required": required, "budget": budget}))
                 }
+                Self::DependencyBlocked(message) => dependency_details(message),
+                Self::ClaimConflict(message) => claim_details(message),
+                Self::Unsupported(capability) => {
+                    let command = cli_next_action(&["awr", "capabilities", "--require", capability]);
+                    Some(serde_json::json!({
+                        "next_action": if command.len() <= 300 && !command.chars().any(char::is_control) {
+                            command
+                        } else {
+                            "awr capabilities".into()
+                        }
+                    }))
+                },
                 Self::ProtocolUnsupported { requested, supported } => Some(serde_json::json!({
                     "requested": requested, "supported": supported,
                     "source_write_performed": false, "runtime_write_performed": false
@@ -315,10 +402,139 @@ impl Error {
     /// Add checkpoint-specific guidance without changing the public conflict code.
     pub fn for_checkpoint(self) -> Self {
         match self {
+            Self::WithDetails { error, details } => error.for_checkpoint().with_details(details),
             Self::RevisionConflict { expected, actual } => {
                 Self::CheckpointRevisionConflict { expected, actual }
             }
             other => other,
         }
+    }
+}
+
+/// Quote literal argv values for a POSIX command line; never interpolate source text as code.
+pub fn cli_next_action(args: &[&str]) -> String {
+    args.iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && arg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_=./:".contains(&b))
+            {
+                (*arg).to_owned()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Require caller-supplied business facts before previewing a draft repair.
+pub fn draft_repair_error(error: Error, work: &crate::WorkItem, fields: &[&str]) -> Error {
+    let request = format!("repair-{}", crate::Id::new());
+    let command = |key: &str| {
+        let mut command = cli_next_action(&[
+            "awr",
+            "work",
+            "edit",
+            key,
+            "--request-key",
+            &request,
+            "--actor",
+            "awr-cli",
+            "--reason",
+            "Complete draft fields",
+        ]);
+        for field in fields {
+            command.push_str(match *field {
+                "title" => " --title \"${AWR_TITLE:?}\"",
+                "acceptance" => " --acceptance \"${AWR_ACCEPTANCE:?}\"",
+                "goal" => " --goal \"${AWR_GOAL:?}\"",
+                "kind" => " --kind \"${AWR_KIND:?}\"",
+                "milestone" => " --milestone \"${AWR_MILESTONE:?}\"",
+                "next_action" => " --next-action \"${AWR_NEXT_ACTION:?}\"",
+                _ => unreachable!("draft repair fields are defined by activation checks"),
+            });
+        }
+        command
+    };
+    let mut next = command(&work.meta.external_key);
+    if next.len() > 300 || next.chars().any(char::is_control) {
+        next = command(&work.meta.id.to_string());
+    }
+    error.with_details(serde_json::json!({"missing":fields,"next_action":next,
+        "repair":"Set the named AWR_* variables to the missing business facts, execute the edit preview, accept its reviewed values, then activate the repaired draft."}))
+}
+
+fn dependency_details(message: &str) -> Option<serde_json::Value> {
+    let diagnostics: serde_json::Value = serde_json::from_str(message).ok()?;
+    let draft = diagnostics.as_array()?.iter().find(|d| {
+        d["code"] == "status_not_selectable" && d["detail"] == "source status is draft"
+    })?;
+    let key = draft["work_item_key"].as_str()?;
+    let request = format!("activate-{}", crate::Id::new());
+    Some(serde_json::json!({"diagnostics":diagnostics,
+        "next_action":cli_next_action(&["awr", "work", "activate", key, "--request-key", &request])}))
+}
+
+fn claim_details(message: &str) -> Option<serde_json::Value> {
+    let claims: serde_json::Value = serde_json::from_str(message).ok()?;
+    let holder = claims.as_array()?.first()?;
+    let session = holder["session_id"].as_str()?;
+    let next = if let Some(expiry) = holder["expires_at"].as_i64() {
+        format!(
+            "Wait until Unix time {expiry} ms, or ask holding session {session} to hand off its claim."
+        )
+    } else {
+        format!("Ask holding session {session} to hand off its claim; this claim has no expiry.")
+    };
+    Some(
+        serde_json::json!({"holding_session":session,"expires_at":holder["expires_at"],"claims":claims,"next_action":next}),
+    )
+}
+
+#[cfg(test)]
+mod findings_rendering {
+    use super::render_diagnostic_details;
+    use serde_json::json;
+
+    fn finding(path: &str, line: u64, category: &str) -> serde_json::Value {
+        json!({ "category": category, "location": { "locator": path, "line": line } })
+    }
+
+    #[test]
+    fn several_findings_are_listed_without_content_and_bounded() {
+        let listed: Vec<_> = (1..=12)
+            .map(|n| finding(&format!("docs/{n}.md"), n, "credential"))
+            .collect();
+        let details = json!({
+            "category": "credential",
+            "location": { "locator": "docs/1.md", "line": 1 },
+            "findings": listed,
+            "finding_total": 60,
+        });
+        let text = render_diagnostic_details(Some(&details));
+        assert!(text.contains("Files with findings: 60"), "{text}");
+        assert!(
+            text.contains("docs/1.md:1 (credential)")
+                && text.contains("docs/10.md:10 (credential)"),
+            "{text}"
+        );
+        assert!(!text.contains("docs/11.md"), "only ten are listed: {text}");
+        assert!(text.contains("and 50 more"), "{text}");
+    }
+
+    #[test]
+    fn a_single_finding_renders_as_before() {
+        let one = json!({
+            "category": "credential",
+            "location": { "locator": "README.md", "line": 4 },
+            "findings": [finding("README.md", 4, "credential")],
+            "finding_total": 1,
+        });
+        assert!(!render_diagnostic_details(Some(&one)).contains("Files with findings"));
+        let plain =
+            json!({ "category": "credential", "location": { "locator": "README.md", "line": 4 } });
+        assert!(render_diagnostic_details(Some(&plain)).contains("Source: README.md:4"));
     }
 }

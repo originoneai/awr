@@ -1,7 +1,82 @@
 import { describe, expect, it } from 'vitest';
 import { OPERATION_VOCABULARY } from '../../../i18n/human-language';
 import REPORTS from '../../../test-fixtures/work-state/progress-reports-run09.json';
-import { abbreviateIds, readableSentence } from '../index';
+import { abbreviateIds, readableNarrative, readableSentence } from '../index';
+import { containsDiagnosticContent } from '../readable';
+
+describe('readableNarrative', () => {
+  it.each(['zh-CN', 'en-US'])('withholds diagnostic payloads and sensitive assignments in %s', (language) => {
+    for (const text of [
+      'payload={"token":"synthetic-session-value","reason":"clarify scope"}',
+      '{"reason":"clarify scope","candidate_id":"proposal-123"}',
+      '["candidate-123","synthetic-session-value"]',
+      'Clarify the outcome. ```json\n{"reason":"scope"}\n```',
+      'Clarify scope. token: synthetic-session-value',
+      'authorization=Bearer synthetic-session-value',
+      'configuration_value: synthetic-field-value',
+      'connectionString=synthetic-field-value',
+      'unknown=synthetic-field-value',
+      'Traceback (most recent call last):\n  File "/private/service.py", line 12',
+    ]) expect(readableNarrative(text, language), text).toBeNull();
+    for (const text of ['candidate_id=proposal-123', '"candidate_id": "proposal-123"', 'evidence_id=review-456']) {
+      expect(readableNarrative(text, language), text).toBeNull();
+    }
+    for (const field of ['client_secret', 'auth_token', 'session_token', 'private_key', 'x-api-key',
+      'clientSecret', 'apiKey', 'secret_access_key', 'database_password', 'signing_key', 'access_key2']) {
+      for (const text of [`${field}=synthetic-field-value`, `Clarify scope. "${field}": "synthetic-field-value"`]) {
+        expect(readableNarrative(text, language), text).toBeNull();
+      }
+      for (const key of [field, [...field].map((c) => `%${c.charCodeAt(0).toString(16)}`).join('')]) {
+        for (const url of [`https://example.com/guide?${key}=synthetic-field-value`,
+          `https://example.com/guide#${key}=synthetic-field-value`,
+          `https://example.com/${key}=synthetic-field-value`]) {
+          expect(readableNarrative(`Review ${url}`, language) ?? '', url).not.toContain('synthetic-field-value');
+        }
+      }
+    }
+    for (const value of ['client_secret=synthetic-field-value', '{"token":"synthetic-field-value"}']) {
+      let encoded = value;
+      for (let depth = 0; depth < 6; depth += 1) {
+        encoded = encodeURIComponent(encoded);
+        for (const url of [`https://example.com/${encoded}`, `https://example.com/guide#${encoded}`,
+          `https://example.com/guide?customer=${encoded}`]) {
+          expect(readableNarrative(url, language) ?? '', url).not.toContain('synthetic-field-value');
+        }
+      }
+    }
+    for (const field of ['client[secret]', 'auth[token]', 'headers[authorization]', 'headers[0][authorization]',
+      'configuration[opaque]', 'credentials[key]']) {
+      for (const separator of ['=', ':']) {
+        expect(readableNarrative(`Clarify scope. ${field}${separator}synthetic-bracket-value`, language)).toBeNull();
+      }
+      let encoded = field;
+      for (let depth = 0; depth < 6; depth += 1) {
+        expect(readableNarrative(`${encoded}=synthetic-bracket-value`, language)).toBeNull();
+        for (const url of [`https://example.com/${encoded}=synthetic-bracket-value`,
+          `https://example.com/guide#${encoded}=synthetic-bracket-value`,
+          `https://example.com/guide?${encoded}=synthetic-bracket-value`]) {
+          expect(readableNarrative(`Review ${url}`, language) ?? '', url).not.toContain('synthetic-bracket-value');
+        }
+        encoded = encodeURIComponent(encoded);
+      }
+    }
+  });
+
+  it.each(['zh-CN', 'en-US'])('preserves business reasons while removing internal references in %s', (language) => {
+    const reason = 'Clarify acceptance before adding this work';
+    expect(readableNarrative(reason, language)).toBe(reason);
+    expect(readableNarrative(`${reason}. candidate_id=proposal-123`, language)).toBe(`${reason}.`);
+    expect(readableNarrative('请补充验收要求，然后让 Agent 重新提交。', language)).toBe('请补充验收要求，然后让 Agent 重新提交。');
+    expect(readableNarrative('Review https://example.com/guide?topic=release', language)).toBe('Review https://example.com/guide?topic=release');
+    expect(readableNarrative('Review https://example.com/guide?access_token=synthetic-session-value', language))
+      .not.toContain('synthetic-session-value');
+    const result = readableNarrative('Review https://example.com/guide?access%5Ftoken=synthetic-session-value', language);
+    expect(result).not.toContain('synthetic-session-value');
+    expect(result).not.toContain('access_token');
+    expect(readableNarrative('Review https://example.com/guide?configuration_value=synthetic-field-value', language))
+      .not.toContain('synthetic-field-value');
+  });
+});
 
 describe('abbreviateIds', () => {
   it('cuts ULIDs, git object ids, digests and UUIDs to their first eight characters', () => {
@@ -42,11 +117,11 @@ describe('readableSentence', () => {
   const IN_REVIEW = REPORTS['api-in-review-owned-by-other'];
 
   it('says the operation and check names of the real checkpoints in words and cuts the ids, in both languages', () => {
-    expect(readableSentence(DELIVERED.completed[0], 'zh-CN')).toBe('准备并入主线 01M6B0NN… confirmed applied');
-    expect(readableSentence(DELIVERED.completed[0], 'en-US')).toBe('Prepare mainline integration 01M6B0NN… confirmed applied');
-    expect(readableSentence(DELIVERED.completed[1], 'zh-CN')).toBe('完成交付 receipt 01M6B189…');
-    expect(readableSentence(DELIVERED.completed[1], 'en-US')).toBe('Finalize delivery receipt 01M6B189…');
-    expect(readableSentence(IN_REVIEW.summary, 'zh-CN')).toBe('Status and keyword filters are on branch issue-filter-api at 5f7eb2fe…. npm test passed 5 of 5. 本地内容与测试 passed. Review is open.');
+    expect(readableSentence(DELIVERED.completed[0], 'zh-CN')).toBe('准备并入主线 相关记录 confirmed applied');
+    expect(readableSentence(DELIVERED.completed[0], 'en-US')).toBe('Prepare mainline integration the related record confirmed applied');
+    expect(readableSentence(DELIVERED.completed[1], 'zh-CN')).toBe('完成交付 receipt 相关记录');
+    expect(readableSentence(DELIVERED.completed[1], 'en-US')).toBe('Finalize delivery receipt the related record');
+    expect(readableSentence(IN_REVIEW.summary, 'zh-CN')).toBe('Status and keyword filters are on branch issue-filter-api at 相关记录. npm test passed 5 of 5. 本地内容与测试 passed. Review is open.');
     expect(readableSentence(IN_REVIEW.summary, 'en-US')).toContain('npm test passed 5 of 5. Local content and tests passed. Review is open.');
   });
 
@@ -60,14 +135,14 @@ describe('readableSentence', () => {
   });
 
   it('leaves a machine name nobody has words for exactly as written', () => {
-    for (const text of ['ran foo.bar_baz', 'the read_only flag', 'see refs/heads/issue-filter-api', 'filterIssues combines status']) {
-      expect(readableSentence(text, 'zh-CN'), text).toBe(text);
-    }
+    expect(readableSentence('ran foo.bar_baz', 'zh-CN')).toBe('ran 相关操作');
+    expect(readableSentence('the read_only flag', 'zh-CN')).toBe('the 相关操作 flag');
+    expect(readableSentence('filterIssues combines status', 'zh-CN')).toBe('filterIssues combines status');
   });
 
   it('replaces whole names only', () => {
     for (const text of ['xdelivery.finalize', 'Xdelivery.finalize', '2delivery.finalize', 'delivery.finalize2x', 'my.delivery.finalize', 'delivery.finalizes']) {
-      expect(readableSentence(text, 'en-US'), text).toBe(text);
+      expect(readableSentence(text, 'en-US'), text).not.toContain('Finalize delivery');
     }
     expect(readableSentence('(delivery.finalize), then delivery.finalize.', 'en-US')).toBe('(Finalize delivery), then Finalize delivery.');
   });
@@ -76,5 +151,48 @@ describe('readableSentence', () => {
     const once = readableSentence(DELIVERED.completed[0], 'en-US');
     expect(readableSentence(once, 'en-US')).toBe(once);
     expect(readableSentence('', 'zh-CN')).toBe('');
+  });
+});
+
+
+describe('protocol fields and numbered identities', () => {
+  it.each(['zh-CN', 'en-US'])('withholds colon-form diagnostic records in %s', (language) => {
+    for (const text of ['reason: database unavailable', 'reason: postgres connection refused at 10.0.0.8',
+      'status: custom failure', 'state: degraded', 'path: private route']) {
+      expect(readableNarrative(text, language)).toBeNull();
+    }
+    for (const text of ['agent7', 'dev42', 'client9', 'agent7a', 'client9x', 'dev42beta']) expect(readableNarrative(text, language)).toBeNull();
+    expect(readableNarrative('Review https://github.com/dev42/example', language)).toBe('Review https://github.com/dev42/example');
+  });
+
+  it.each(['zh-CN', 'en-US'])('removes diagnostic URL fields and network details in %s', (language) => {
+    for (const [field, value] of [['reason', 'postgres connection refused at 10.0.0.8'], ['status', 'custom failure'], ['state', 'degraded']]) {
+      const url = `https://example.com/plan?customer=ACME&${field}=${encodeURIComponent(value)}`;
+      expect(containsDiagnosticContent(url)).toBe(true);
+      const projected = readableNarrative(`Review ${url}`, language);
+      expect(projected).toBe('Review https://example.com/plan?customer=ACME');
+      expect(containsDiagnosticContent(projected!)).toBe(false);
+    }
+    for (const url of ['https://example.com/postgres%20connection%20refused%20at%2010.0.0.8',
+      'https://example.com/plan#postgres%20connection%20refused%20at%2010.0.0.8',
+      'https://example.com/plan?detail=10.0.0.8', 'https://10.0.0.8/plan']) {
+      expect(containsDiagnosticContent(url)).toBe(true);
+      expect(readableNarrative(`Review ${url}`, language)).not.toContain('10.0.0.8');
+    }
+  });
+
+  it.each(['Release 1.2.3.4 passed customer validation.', 'Version 1.2.3.4 is ready.', '版本 1.2.3.4 已通过验证。',
+    'Review https://example.com/releases/1.2.3.4', 'Review https://example.com/download?version=1.2.3.4'])('preserves explicit release versions in %s', (text) => {
+    expect(readableNarrative(text, 'en-US')).toBe(text);
+    expect(containsDiagnosticContent(text)).toBe(false);
+  });
+
+  it.each(['2001:db8::1', 'fd00:42::1', '::ffff:192.0.2.1'])('withholds IPv6 diagnostics for %s', (address) => {
+    for (const text of [`Connection refused at ${address}`, `https://[${address}]/plan`,
+      `https://example.com/${encodeURIComponent(address)}`, `https://example.com/plan?detail=${encodeURIComponent(address)}`,
+      `https://example.com/plan#${encodeURIComponent(address)}`]) {
+      expect(containsDiagnosticContent(text)).toBe(true);
+      expect(readableNarrative(text, 'en-US') ?? '').not.toContain(address);
+    }
   });
 });

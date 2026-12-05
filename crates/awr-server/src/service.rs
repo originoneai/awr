@@ -1,14 +1,19 @@
 //! Operator-bound multi-project HTTP/MCP service. Every request authenticates
 //! inside PostgreSQL; tenant/actor/client/grants are never taken from its JSON.
 mod action_auth;
+mod connections;
 pub mod delivery_sync;
 pub mod delivery_workers;
+mod directory;
+pub mod event_outbox;
 pub mod github_webhook;
 pub mod github_worker;
 pub mod local_git_worker;
 mod mcp;
 mod oauth;
+mod portfolio;
 mod web;
+mod web_static;
 
 pub use crate::named_agent_host::{
     named_agent_host_capabilities, negotiate_named_adapter, usable_named_clients,
@@ -21,8 +26,8 @@ pub use oauth::OAuthConfig;
 
 use awr_team_pg::{
     AdminAccessPlan, PgError, PlanningApproveRequest, PlanningDraftRequest, PlanningPublishRequest,
-    PlanningSuggestRequest, WorkstreamCommand, WorkstreamCommandStore, WorkstreamQuery,
-    WorkstreamReadStore,
+    PlanningRejectRequest, PlanningSuggestRequest, WorkstreamCommand, WorkstreamCommandStore,
+    WorkstreamQuery, WorkstreamReadStore,
 };
 use axum::{
     Router,
@@ -142,6 +147,7 @@ pub(crate) struct StateData {
     web_origins: Vec<String>,
     web_sessions: Arc<web::WebSessionStore>,
     oauth: Option<oauth::OAuthRuntime>,
+    event_outbox: event_outbox::EventOutbox,
     permits: Arc<tokio::sync::Semaphore>,
 }
 
@@ -150,12 +156,25 @@ pub fn router(
     actual: SocketAddr,
     store: WorkstreamReadStore,
 ) -> Result<Router, String> {
+    router_with_web_dist(config, actual, store, None)
+}
+
+pub fn router_with_web_dist(
+    config: ServiceConfig,
+    actual: SocketAddr,
+    store: WorkstreamReadStore,
+    web_dist: Option<&FilePath>,
+) -> Result<Router, String> {
+    let static_root = web_dist.map(web_static::WebStaticRoot::open).transpose()?;
     config.validate()?;
     let oauth = config
         .oauth
         .as_ref()
         .map(|c| oauth::OAuthRuntime::new(c, &config.projects))
         .transpose()?;
+    let event_webhooks = event_outbox::EventWebhooksConfig::from_environment(&config)?;
+    let event_outbox =
+        event_outbox::EventOutbox::start_with_env(event_webhooks, |name| std::env::var(name).ok())?;
     let mut hosts = config.allowed_hosts;
     if actual.ip().is_loopback() {
         hosts.push(actual.to_string());
@@ -172,13 +191,20 @@ pub fn router(
             .collect(),
         hosts,
         web_origins,
-        web_sessions: Arc::new(web::WebSessionStore::default()),
+        web_sessions: Arc::new(web::WebSessionStore::new(
+            oauth.as_ref().map(|runtime| runtime.store.clone()),
+        )),
         oauth,
+        event_outbox,
         permits: Arc::new(tokio::sync::Semaphore::new(64)),
     });
     let mut router = Router::new()
         .route("/v1/projects/{project}/query", post(query))
         .route("/v1/projects/{project}/command", post(command))
+        .route(
+            "/v1/projects/{project}/directory/{operation}",
+            post(directory::dispatch),
+        )
         .route(
             "/v1/projects/{project}/access/inspect",
             post(access_inspect),
@@ -209,6 +235,10 @@ pub fn router(
             post(planning_approve),
         )
         .route(
+            "/v1/projects/{project}/planning/reject",
+            post(planning_reject),
+        )
+        .route(
             "/v1/projects/{project}/planning/publish",
             post(planning_publish),
         )
@@ -224,6 +254,9 @@ pub fn router(
     router = router.merge(web::router(state.clone()));
     if state.oauth.is_some() {
         router = router.merge(oauth::router(state));
+    }
+    if let Some(static_root) = static_root {
+        router = router.merge(static_root.fallback_router());
     }
     Ok(router)
 }
@@ -263,6 +296,25 @@ async fn command(
     body: Bytes,
 ) -> Response {
     dispatch(state, key, headers, body, true).await
+}
+
+/// The audit result of a request: a refusal the service decided on itself is `denied` or `failed`; an error whose effect
+/// on the stored state is not certain stays `unknown` until command.inspect resolves it.
+fn audit_status(result: &Result<Value, PgError>) -> &'static str {
+    match result {
+        Ok(_) => "succeeded",
+        Err(PgError::Forbidden) => "denied",
+        Err(error) if error.is_expired_agent_authorization() => "denied",
+        Err(error) if error.source_storage_reason().is_some() => "unknown",
+        Err(
+            PgError::Protocol(_)
+            | PgError::Unsupported(_)
+            | PgError::PreconditionsChanged
+            | PgError::IdempotencyConflict
+            | PgError::EvidenceResultBinding { .. },
+        ) => "failed",
+        Err(_) => "unknown",
+    }
 }
 
 async fn dispatch(
@@ -364,15 +416,16 @@ pub(crate) async fn dispatch_authorized(
     )
     .await;
     match result {
-        Ok(Ok(value)) => response(StatusCode::OK, value),
-        Ok(Err(error)) => {
-            let rejection =
-                claim_rejection(&action, &error).or_else(|| session_end_rejection(&action, &error));
-            let error = legacy_claim_acquire_error(&action, error);
-            let (status, mut value) = public_error(legacy_session_end_error(&action, error));
-            if let Some(rejection) = rejection {
-                value["rejection"] = rejection;
+        Ok(Ok(value)) => {
+            if write {
+                state
+                    .event_outbox
+                    .emit_for_command(project, &action, work.as_deref(), &value);
             }
+            response(StatusCode::OK, value)
+        }
+        Ok(Err(error)) => {
+            let (status, mut value) = command_failure(&action, error);
             if let Some(raw) = &raw {
                 mcp::add_input_diagnostic(&mut value, raw, write);
             }
@@ -397,19 +450,7 @@ pub(crate) async fn audited(
         .request_audit_begin(&project.tenant_id, &project.project_id, token, action, work)
         .await?;
     let result = future.await;
-    let status = match &result {
-        Ok(_) => "succeeded",
-        Err(PgError::Forbidden) => "denied",
-        Err(error) if error.is_expired_agent_authorization() => "denied",
-        Err(error) if error.source_storage_reason().is_some() => "unknown",
-        Err(
-            PgError::Protocol(_)
-            | PgError::Unsupported(_)
-            | PgError::PreconditionsChanged
-            | PgError::IdempotencyConflict,
-        ) => "failed",
-        Err(_) => "unknown",
-    };
+    let status = audit_status(&result);
     // Do not turn a committed command into a retryable failure. Its access record
     // stays unknown if the final metadata write fails; command.inspect resolves it.
     let _ = state
@@ -717,6 +758,14 @@ async fn planning_approve(
 ) -> Response {
     planning_dispatch(state, key, headers, body, PlanningOp::Approve).await
 }
+async fn planning_reject(
+    State(state): State<Arc<StateData>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    planning_dispatch(state, key, headers, body, PlanningOp::Reject).await
+}
 async fn planning_publish(
     State(state): State<Arc<StateData>>,
     Path(key): Path<String>,
@@ -734,11 +783,12 @@ async fn planning_outcome(
     planning_dispatch(state, key, headers, body, PlanningOp::Outcome).await
 }
 
-enum PlanningOp {
+pub(super) enum PlanningOp {
     Suggest,
     Draft,
     Preview,
     Approve,
+    Reject,
     Publish,
     Outcome,
 }
@@ -756,6 +806,16 @@ async fn planning_dispatch(
     let Some(token) = bearer(&headers) else {
         return denied();
     };
+    planning_dispatch_authorized(state, key, token, body, op).await
+}
+
+pub(super) async fn planning_dispatch_authorized(
+    state: Arc<StateData>,
+    key: String,
+    token: &str,
+    body: Bytes,
+    op: PlanningOp,
+) -> Response {
     let Some(project) = state.projects.get(&key) else {
         return denied();
     };
@@ -772,6 +832,7 @@ async fn planning_dispatch(
         PlanningOp::Draft => "planning.draft",
         PlanningOp::Preview => "planning.preview",
         PlanningOp::Approve => "planning.approve",
+        PlanningOp::Reject => "planning.reject",
         PlanningOp::Publish => "planning.publish",
         PlanningOp::Outcome => "planning.outcome",
     };
@@ -814,6 +875,11 @@ async fn planning_dispatch(
                 source
                     .planning_approve(&project.tenant_id, &project.project_id, token, &req)
                     .await
+            }
+            PlanningOp::Reject => {
+                let req: PlanningRejectRequest = serde_json::from_slice(&body)
+                    .map_err(|_| PgError::Protocol("invalid planning rejection".into()))?;
+                source.planning_reject(&project.tenant_id, &project.project_id, token, &req).await
             }
             PlanningOp::Publish => {
                 let req: PlanningPublishRequest = serde_json::from_slice(&body)
@@ -882,6 +948,30 @@ fn retryable_value() -> Value {
 
 // Shared by HTTP and MCP; never expose SQL, URLs, credentials or source bodies.
 fn public_error(error: PgError) -> (StatusCode, Value) {
+    if let PgError::SourcePackageTooLarge {
+        limit_kind,
+        file,
+        actual,
+        limit,
+        package_bytes,
+        files,
+    } = &error
+    {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({
+                "code":"SourcePackageTooLarge",
+                "message":"source package or server ledger exceeds a deterministic size limit",
+                "limit_kind":limit_kind.as_str(),
+                "file":file,
+                "actual":actual,
+                "limit":limit,
+                "package_bytes":package_bytes,
+                "files":files,
+                "next_step":"Reduce the plan content that generated this package, or ask a service operator to review and adjust the fixed limits; then retry the reviewed operation."
+            }),
+        );
+    }
     if let Some(diagnostic) = error.evidence_input_binding_diagnostic() {
         return (StatusCode::CONFLICT, diagnostic);
     }
@@ -900,6 +990,9 @@ fn public_error(error: PgError) -> (StatusCode, Value) {
         return (StatusCode::BAD_REQUEST, diagnostic);
     }
     if let Some(diagnostic) = error.delivery_payload_invalid_diagnostic() {
+        return (StatusCode::BAD_REQUEST, diagnostic);
+    }
+    if let Some(diagnostic) = error.settlement_declaration_incomplete_diagnostic() {
         return (StatusCode::BAD_REQUEST, diagnostic);
     }
     if error.is_expired_agent_authorization() {
@@ -975,6 +1068,9 @@ fn public_error(error: PgError) -> (StatusCode, Value) {
         return (StatusCode::CONFLICT, diagnostic);
     }
     if let Some(diagnostic) = error.integration_not_confirmed_diagnostic() {
+        return (StatusCode::CONFLICT, diagnostic);
+    }
+    if let Some(diagnostic) = error.delivery_route_reuse_diagnostic() {
         return (StatusCode::CONFLICT, diagnostic);
     }
     if error.is_review_submission_incomplete() {
@@ -1221,6 +1317,24 @@ fn public_error(error: PgError) -> (StatusCode, Value) {
     }
 }
 
+/// The public status and body of a failed Team command or query. HTTP, the Web entry and MCP all
+/// render a refusal through this one function, so they answer it with the same fields.
+pub(crate) fn command_failure(action: &str, error: PgError) -> (StatusCode, Value) {
+    let rejection =
+        claim_rejection(action, &error).or_else(|| session_end_rejection(action, &error));
+    let expired = claim_lease_expired_guidance(action, &error);
+    let error = legacy_claim_acquire_error(action, error);
+    let (status, mut value) = public_error(legacy_session_end_error(action, error));
+    if let Some(rejection) = rejection {
+        value["rejection"] = rejection;
+    }
+    // Added to the unchanged `code` and `message`; no other field of the body moves.
+    if let (Some(Value::Object(fields)), Some(body)) = (expired, value.as_object_mut()) {
+        body.extend(fields);
+    }
+    (status, value)
+}
+
 /// Keep the error code `claim.acquire` already published before this change.
 ///
 /// The coordinator now separates a changed epoch and a stale fence from the same
@@ -1298,6 +1412,43 @@ pub(crate) fn claim_rejection(action: &str, error: &PgError) -> Option<Value> {
     }))
 }
 
+/// Commands whose `LeaseExpired` refusal means that the claim named in their arguments is no
+/// longer live. Only for these does [`claim_lease_expired_guidance`] apply. Every other refusal that
+/// shares the code keeps its bare body, because the recovery would mislead it: the source
+/// publication commands (`delivery.source.write`, `delivery.source.confirm`) answer it for an
+/// elapsed publication lease, `claim.release` for a claim that is already released, the delivery
+/// workers hold leases of their own, and `execution.report` can answer it only when the claim lapses
+/// while a settlement is being recorded, where the report is repeated rather than the claim replaced.
+const CLAIM_LEASE_COMMANDS: &[&str] = &[
+    "claim.renew",
+    "execution.prepare",
+    "execution.start",
+    "delivery.candidate.select",
+];
+
+/// Say how to recover when the claim named by a claim-bound command is no longer live.
+///
+/// `LeaseExpired` alone gave a member no way to tell that an expired claim cannot be renewed and
+/// must be replaced. The transaction has already rolled back, so nothing was written and the
+/// request ID is unused. The text is fixed: it carries no claim, session, work, execution, actor or
+/// other value from the request and grants no authority. HTTP, the Web entry and MCP add the same
+/// fields to the unchanged `code` and `message`, and the delivery workers never read them.
+pub(crate) fn claim_lease_expired_guidance(action: &str, error: &PgError) -> Option<Value> {
+    if !matches!(error, PgError::LeaseExpired) || !CLAIM_LEASE_COMMANDS.contains(&action) {
+        return None;
+    }
+    Some(json!({
+        "reason": "claim_lease_expired",
+        "next_step": "This claim is no longer live: its lease expired, or it was released or replaced. It cannot be renewed, and it cannot prepare or start an execution or select a delivery candidate. This refusal changed nothing; do not repeat the request with this claim. Stop any effects you still produce under it, then read the current state with session.inspect (session_version) and work.prepare (runtime.work_version and the guidance for the next step). If an execution of yours is still running or unreported, settle it first as that guidance says. An execution stays bound to the claim it was prepared under: never replay one that already stopped, and close one that was prepared but never started with execution.cancel. Then call claim.acquire with args.session_id, args.expected_session_version and args.expected_work_version set to those current values and args.ttl_seconds from 1 to 3600; an expired claim does not end your session. If claim.acquire is refused with a rejection object, follow its rejection.next_action. Continue only with the new claim's claim_id, fence and lease_version.",
+        "action_guidance": {
+            "condition": "A command that needs a live claim named a claim that is no longer live.",
+            "basis": "The server's own clock and claim records decided. A claim that is not live is never renewed or revived; a new claim carries a new fence, and an execution stays bound to the claim it was prepared under. Nothing was recorded.",
+            "action": "Follow next_step: read session.inspect and work.prepare, settle any unfinished execution as their guidance says, call claim.acquire with the current expected_session_version and expected_work_version, then continue with the new claim only. Do not replay an execution that already stopped.",
+            "recheck": "Before claim.acquire, because the session version, work version, responsibility, an open wait or an unsettled execution may have changed. This advice grants no authority; claim.acquire is still checked in full."
+        }
+    }))
+}
+
 /// Explain a known synchronous `session.end` rejection without exposing rows.
 ///
 /// The command transaction has already rolled back. These fixed strings name
@@ -1345,6 +1496,14 @@ pub(crate) fn session_end_rejection(action: &str, error: &PgError) -> Option<Val
 }
 
 pub async fn serve(path: &FilePath) -> Result<(), String> {
+    let web_dist = std::env::var_os("AWR_WEB_DIST").map(std::path::PathBuf::from);
+    serve_with_web_dist(path, web_dist.as_deref()).await
+}
+
+pub async fn serve_with_web_dist(
+    path: &FilePath,
+    web_dist: Option<&FilePath>,
+) -> Result<(), String> {
     let config = ServiceConfig::read(path)?;
     let workers = crate::config::DeliveryWorkerConfig::from_environment(&config)?;
     let git_workers = crate::config::LocalGitWorkerConfig::from_environment(&config)?;
@@ -1375,7 +1534,8 @@ pub async fn serve(path: &FilePath) -> Result<(), String> {
         github_workers.as_ref(),
         |name| std::env::var(name).ok(),
     )?;
-    let router = router(config.clone(), actual, store)?.merge(hooks.router());
+    let router =
+        router_with_web_dist(config.clone(), actual, store, web_dist)?.merge(hooks.router());
     let workers = delivery_workers::DeliveryWorkers::start_with_github(
         &config,
         workers,
@@ -1388,7 +1548,12 @@ pub async fn serve(path: &FilePath) -> Result<(), String> {
     hooks.connect(&workers.github_monitor());
     println!(
         "{}",
-        json!({"service":"awr-team-workstream","listen":actual.to_string(),"protocol_version":1})
+        json!({
+            "service": "awr-team-workstream",
+            "listen": actual.to_string(),
+            "protocol_version": 1,
+            "web_dist_enabled": web_dist.is_some()
+        })
     );
     serve_router_with_delivery_workers(listener, router, workers, shutdown_signal()).await
 }
@@ -1445,6 +1610,22 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod retryable_tests {
     use super::*;
+
+    #[test]
+    fn a_digest_binding_refusal_is_audited_as_failed_while_other_errors_stay_unknown() {
+        let refusal = PgError::EvidenceResultBinding {
+            stage: awr_team_pg::BindingStage::Open,
+            reasons: vec!["artifact_digest_differs_from_execution_result"],
+            execution_result: "bbbbbbbbbbbb".into(),
+            declared: "bbbbbbbbbbbb".into(),
+            artifact: "a7778cd982ea".into(),
+        };
+        assert_eq!(audit_status(&Err(refusal)), "failed");
+        assert_eq!(audit_status(&Ok(json!({}))), "succeeded");
+        assert_eq!(audit_status(&Err(PgError::Forbidden)), "denied");
+        // An error whose effect on stored state is not certain keeps the conservative class.
+        assert_eq!(audit_status(&Err(PgError::EvidenceInvalid)), "unknown");
+    }
 
     #[test]
     fn a_retryable_conflict_says_nothing_was_committed_and_how_to_repeat_the_request() {

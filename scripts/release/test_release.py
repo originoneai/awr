@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Release-channel and artifact-integrity checks without registry writes."""
 from contextlib import redirect_stdout
+import ast
 import hashlib
 import io
 import json
@@ -10,15 +11,100 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import assemble_release
+import build_packages
 from build_packages import ROOT, copy_contract_docs, python_version
 from mcp_catalog import DOMAIN_TOOLS, validate_stdio_tools
 import publish_npm
 
 
 class ReleaseChecks(unittest.TestCase):
+    def test_license_bundle_includes_vendored_runtime_and_build_dependencies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            packages = []
+            for name, source in [("awr-cli", None), ("awr-mcp", None), ("awr-core", None),
+                                 ("vendored-parser", None), ("build-helper", None),
+                                 ("registry-dep", "registry+example"), ("dev-only", None),
+                                 ("unused-vendor", None), ("awr-server", None), ("server-tls", "registry+example")]:
+                base = root / name
+                base.mkdir()
+                (base / "LICENSE").write_text(f"Synthetic license for {name}\n")
+                packages.append({"id": name, "name": name, "version": "1.0.0",
+                                 "source": source, "manifest_path": str(base / "Cargo.toml"),
+                                 "license": "MIT", "repository": f"https://example.org/{name}"})
+            def dependency(name, kind=None):
+                return {"pkg": name, "dep_kinds": [{"kind": kind}]}
+            nodes = [{"id": p["id"], "deps": []} for p in packages]
+            nodes[0]["deps"] = [dependency("awr-core"), dependency("vendored-parser"),
+                                dependency("build-helper", "build"), dependency("dev-only", "dev")]
+            nodes[1]["deps"] = [dependency("awr-core"), dependency("registry-dep")]
+            server = next(node for node in nodes if node["id"] == "awr-server")
+            server["deps"] = [dependency("awr-core"), dependency("server-tls"),
+                              dependency("dev-only", "dev")]
+            metadata = {"packages": packages, "resolve": {"nodes": nodes},
+                        "workspace_members": ["awr-cli", "awr-mcp", "awr-core", "awr-server"]}
+            with patch.object(build_packages, "run", return_value=json.dumps(metadata)):
+                notices, inventory = build_packages.license_bundle("synthetic-target")
+                self.assertEqual({p["name"] for p in inventory},
+                                 {"vendored-parser", "build-helper", "registry-dep"})
+                for package in inventory:
+                    license_file = root / package["name"] / "LICENSE"
+                    self.assertIn(license_file.read_text(), notices)
+                    self.assertEqual(package["notices"][0]["sha256"],
+                                     hashlib.sha256(license_file.read_bytes()).hexdigest())
+                for name in ["awr-cli", "awr-mcp", "awr-core", "dev-only", "unused-vendor"]:
+                    self.assertNotIn(f"Synthetic license for {name}\n", notices)
+                notices, inventory = build_packages.license_bundle(
+                    "synthetic-target", package_names=("awr-server",), features=("awr-server/tls",))
+                self.assertEqual({package["name"] for package in inventory}, {"server-tls"})
+                self.assertIn("Synthetic license for server-tls", notices)
+                self.assertNotIn("Synthetic license for registry-dep", notices)
+                self.assertNotIn("Synthetic license for dev-only", notices)
+                build_packages.run.assert_called_with([
+                    "cargo", "metadata", "--locked", "--format-version=1", "--filter-platform",
+                    "synthetic-target", "--features", "awr-server/tls"])
+                with self.assertRaises(KeyError):
+                    build_packages.license_bundle("synthetic-target", package_names=("missing-package",))
+                (root / "vendored-parser" / "LICENSE").unlink()
+                with self.assertRaisesRegex(ValueError, "license text missing: vendored-parser"):
+                    build_packages.license_bundle("synthetic-target")
+
+    def version_reader_check(self, script, function, output):
+        tree = ast.parse((ROOT / "scripts/release" / script).read_text())
+        body = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == function)
+        checks = [n for n in ast.walk(body) if isinstance(n, (ast.If, ast.Assert))
+                  and "version" in ast.unparse(n.test)
+                  and ("not in" in ast.unparse(n.test) or "result.stdout" in ast.unparse(n.test))]
+        self.assertEqual(len(checks), 1, f"expected one version check in {script}")
+        code = compile(ast.Module(body=checks, type_ignores=[]), script, "exec")
+        exec(code, {"version": "0.7.0", "binary": Path("awr"), "name": "awr",
+                    "run": lambda args: output, "versions": {"awr": output},
+                    "result": SimpleNamespace(stdout=output, stderr="")})
+
+    def test_version_identity_ac3_release_readers_accept_parenthesized_commits(self):
+        for script, function in [("build_packages.py", "main"),
+                                 ("build_host_bundle.py", "main"), ("smoke_install.py", "exercise")]:
+            for output in ["awr 0.7.0 (abcdef12)\n", "awr-mcp 0.7.0 (abcdef12-dirty)\n"]:
+                with self.subTest(script=script, output=output):
+                    self.version_reader_check(script, function, output)
+
+    def test_version_identity_ac3_release_readers_still_reject_another_version(self):
+        for script, function in [("build_packages.py", "main"),
+                                 ("build_host_bundle.py", "main"), ("smoke_install.py", "exercise")]:
+            with self.subTest(script=script), self.assertRaises((ValueError, AssertionError)):
+                self.version_reader_check(script, function, "awr 9.9.9 (abcdef12)\n")
+
+    def test_version_identity_ac4_release_build_refuses_a_dirty_source_tree(self):
+        import build_packages
+        with patch.object(sys, "argv", ["build_packages.py", "--output", "unused-output"]), \
+                patch.object(build_packages, "run", side_effect=["a" * 40, " M Cargo.toml"]):
+            with self.assertRaisesRegex(ValueError, "commit the reviewed release inputs"):
+                build_packages.main()
+
     def test_installed_catalog_requires_continuity_tools_and_unique_names(self):
         names = sorted(DOMAIN_TOOLS)
         self.assertEqual(validate_stdio_tools(list(reversed(names))), names)

@@ -706,3 +706,222 @@ fn capabilities_expose_the_operating_baseline_to_a_host_that_requires_it() {
         assert!(features.contains(name), "{name}: {features}");
     }
 }
+
+#[test]
+fn max_active_caps_concurrent_claims_across_cli_commands_and_reports_holders() {
+    let f = Fixture::new(Some(
+        "version = 1\n\n[claims]\ndefault_ttl = \"4h\"\nmax_active = 1\n",
+    ));
+    let first = f.start("W", "worker-a", &[]);
+    let first_session = first["session"]["id"].as_str().unwrap();
+    let first_claim = first["claim"]["id"].as_str().unwrap();
+    let rev_before = f.revision();
+
+    // Starting a second claimed session is rejected atomically and lists the current holder.
+    for extra in [&[][..], &["--ttl-ms", "600000"][..]] {
+        let mut args = vec![
+            "session",
+            "start",
+            "--work",
+            "OTHER",
+            "--agent",
+            "worker-b",
+            "--provider",
+            "p",
+            "--model",
+            "m",
+            "--claim",
+            "--expected-revision",
+            &rev_before,
+        ];
+        args.extend(extra);
+        let out = f.run(&args);
+        let message = f.refused(&out, "ClaimConflict");
+        assert!(
+            message.contains("W")
+                && message.contains("worker-a")
+                && message.contains(first_session),
+            "{message}"
+        );
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(
+            err["details"]["reason"], "max_active_claims_reached",
+            "{err}"
+        );
+        assert_eq!(err["details"]["max_active"], 1, "{err}");
+        assert_eq!(err["details"]["active_count"], 1, "{err}");
+        assert_eq!(err["details"]["holders"][0]["work_key"], "W", "{err}");
+        assert_eq!(
+            err["details"]["holders"][0]["agent_id"], "worker-a",
+            "{err}"
+        );
+        assert_eq!(
+            err["details"]["holders"][0]["session_id"], first_session,
+            "{err}"
+        );
+        assert_eq!(f.revision(), rev_before);
+    }
+
+    // Starting an unclaimed session succeeds, while `work claim` on it is capped.
+    let other_started = f.ok(&[
+        "session",
+        "start",
+        "--work",
+        "OTHER",
+        "--agent",
+        "worker-b",
+        "--provider",
+        "p",
+        "--model",
+        "m",
+        "--expected-revision",
+        &rev_before,
+    ]);
+    let other_session = other_started["session"]["id"].as_str().unwrap();
+    let rev = f.revision();
+    let claim_out = f.run(&[
+        "work",
+        "claim",
+        "OTHER",
+        "--session",
+        other_session,
+        "--expected-revision",
+        &rev,
+    ]);
+    let message = f.refused(&claim_out, "ClaimConflict");
+    assert!(
+        message.contains("W") && message.contains(first_session),
+        "{message}"
+    );
+
+    // Once the holding claim expires, the slot opens up for `OTHER`.
+    f.sql(
+        "UPDATE claims SET expires_at=?1 WHERE id=?2",
+        rusqlite::params![now_millis().unwrap() - MINUTE, first_claim],
+    );
+    let rev = f.revision();
+    let acquired = f.ok(&[
+        "work",
+        "claim",
+        "OTHER",
+        "--session",
+        other_session,
+        "--expected-revision",
+        &rev,
+    ]);
+    assert!(acquired["claim"]["id"].is_string(), "{acquired}");
+
+    // Releasing via `session end` frees the slot for `W` again.
+    let rev = f.revision();
+    f.ok(&[
+        "session",
+        "end",
+        "--session",
+        other_session,
+        "--outcome",
+        "ended",
+        "--expected-revision",
+        &rev,
+    ]);
+    let reclaimed = f.start("W", "worker-c", &[]);
+    assert!(reclaimed["claim"]["id"].is_string(), "{reclaimed}");
+}
+
+#[test]
+fn max_active_allows_resume_replacing_own_claim_but_blocks_extra_acquisition() {
+    let f = Fixture::new(Some("version = 1\n\n[claims]\nmax_active = 1\n"));
+    let first = f.start("W", "worker-a", &[]);
+    let first_session = first["session"]["id"].as_str().unwrap();
+    f.checkpoint(first_session);
+
+    // Inheriting or explicitly reacquiring on resume transfers the slot without exceeding max_active.
+    let rev = f.revision();
+    let inherited = f.ok(&[
+        "session",
+        "resume",
+        "--from-session",
+        first_session,
+        "--agent",
+        "worker-a2",
+        "--provider",
+        "p",
+        "--model",
+        "m",
+        "--expected-revision",
+        &rev,
+    ]);
+    let second_session = inherited["resumed"]["session"]["id"].as_str().unwrap();
+    assert!(
+        inherited["resumed"]["claim"]["id"].is_string(),
+        "{inherited}"
+    );
+
+    let rev = f.revision();
+    let replaced = f.ok(&[
+        "session",
+        "resume",
+        "--from-session",
+        second_session,
+        "--agent",
+        "worker-a3",
+        "--provider",
+        "p",
+        "--model",
+        "m",
+        "--claim",
+        "--expected-revision",
+        &rev,
+    ]);
+    let third_session = replaced["resumed"]["session"]["id"].as_str().unwrap();
+    assert!(replaced["resumed"]["claim"]["id"].is_string(), "{replaced}");
+
+    // Another unclaimed session cannot acquire a new claim on resume while `W` holds the slot.
+    let rev = f.revision();
+    let other = f.ok(&[
+        "session",
+        "start",
+        "--work",
+        "OTHER",
+        "--agent",
+        "worker-b",
+        "--provider",
+        "p",
+        "--model",
+        "m",
+        "--expected-revision",
+        &rev,
+    ]);
+    let other_session = other["session"]["id"].as_str().unwrap();
+    let rev = f.revision();
+    f.ok(&[
+        "session",
+        "end",
+        "--session",
+        other_session,
+        "--outcome",
+        "interrupted",
+        "--expected-revision",
+        &rev,
+    ]);
+    let rev = f.revision();
+    let out = f.run(&[
+        "session",
+        "resume",
+        "--from-session",
+        other_session,
+        "--agent",
+        "worker-b2",
+        "--provider",
+        "p",
+        "--model",
+        "m",
+        "--claim",
+        "--expected-revision",
+        &rev,
+    ]);
+    let message = f.refused(&out, "ClaimConflict");
+    assert!(
+        message.contains("W") && message.contains(third_session),
+        "{message}"
+    );
+}

@@ -1,4 +1,4 @@
-import { CHECK_VOCABULARY, OPERATION_VOCABULARY } from '../../i18n/human-language';
+import { CHECK_VOCABULARY, OPERATION_VOCABULARY, STATUS_LABELS } from '../../i18n/human-language';
 
 const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi;
 /** Git object ids and sha256 digests. */
@@ -12,7 +12,7 @@ function shorten(id: string): string {
 /**
  * A sentence a reporter wrote, with its long machine identifiers (UUIDs, git object ids and digests,
  * ULIDs) cut to their first eight characters so they stop drowning the words around them. Nothing
- * else changes, and the original sentence stays in the technical details.
+ * else changes. Original reports remain in retained service history.
  */
 export function abbreviateIds(text: string): string {
   return text.replace(UUID, shorten).replace(LONG_HEX, shorten).replace(ULID, shorten);
@@ -31,12 +31,156 @@ function knownName(name: string, zh: boolean): string | null {
 }
 
 /**
- * A sentence a reporter wrote, made readable: the machine names the shared vocabularies know are said in
- * their plain words ("delivery.finalize" as "Finalize delivery"), long ids are cut as `abbreviateIds`
- * does, and everything else, machine names nobody has a word for included, stays as written. The
- * original sentence stays in the technical details.
+ * Present the business sentence without protocol names or machine identifiers.
+ * The original report remains in the service's retained project history.
  */
 export function readableSentence(text: string, language: string): string {
   const zh = language.toLowerCase().startsWith('zh');
-  return abbreviateIds(text.replace(MACHINE_NAME, (name) => knownName(name, zh) ?? name));
+  const reference = zh ? '相关记录' : 'the related record';
+  return text
+    .replace(UUID, reference)
+    .replace(LONG_HEX, reference)
+    .replace(ULID, reference)
+    .replace(/\bAWR-[A-Z0-9]+(?:-[A-Z0-9]+)+\b/g, reference)
+    .replace(/\bsha256:[a-f0-9]+/gi, reference)
+    .replace(MACHINE_NAME, (name) => knownName(name, zh) ?? (zh ? '相关操作' : 'the related operation'))
+    .replace(/\b[A-Z][A-Za-z]*(?:Error|Exception)\b/g, zh ? '执行问题' : 'an execution problem');
+}
+
+const INTERNAL_FIELDS = new Set([
+  'actor_id', 'client_id', 'session_id', 'execution_id', 'claim_id', 'receipt_id', 'credential_id',
+  'source_snapshot_id', 'workstream_id', 'decision_id', 'request_id', 'request_key', 'contract_hash',
+  'baseline_digest', 'candidate_id', 'candidate_digest', 'project_revision', 'decision_version', 'allowed_responder_person_ids',
+]);
+const DIAGNOSTIC_FIELDS = new Set(['status', 'state', 'reason', 'actor', 'client', 'source', 'path']);
+const ERROR_CODE = /\b(?:Forbidden|Unauthenticated|SessionExpired|CursorExpired|ContextIncomplete|ResponseTooLarge|InvalidInput|BadGateway)\b/i;
+const INTERNAL_TOKEN = /\b(?:client|actor|session|execution|claim|receipt|credential|snapshot|workstream|decision|request|agent)[_-](?=[a-z0-9_-]*\d)[a-z0-9_-]+\b/i;
+const NUMBERED_ROLE = /\b(?:client|actor|session|execution|claim|receipt|credential|snapshot|workstream|decision|request|agent|dev)\d[a-z0-9]*\b/i;
+const NETWORK_ADDRESS = /\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/;
+const RELEASE_VERSION = /(?:\b(?:releases?|version)[\s/_-]+v?|版本\s*v?)\d+(?:\.\d+){3}(?:[-+][\w.-]+)?/gi;
+const DIAGNOSTIC_RECORD = new RegExp(`^\\s*["']?(?:${[...DIAGNOSTIC_FIELDS].join('|')})["']?\\s*[:：=]`, 'im');
+const SYSTEM_PATH = /(?:[A-Za-z]:\\|\/(?:Users|home|var|private|tmp|opt|etc|srv)\/|~\/|\b(?:crates|tools|src|target|\.local)\/)[^\s<>"']+/;
+const OPAQUE_URL_COMPONENT = new RegExp([UUID.source, LONG_HEX.source, ULID.source, INTERNAL_TOKEN.source].join('|'), 'i');
+const SENSITIVE_FIELD = /(?:^payload$|(?:authorization|cookie|credential|password|passwd|passphrase|secret|token|(?:api|private|access|signing)[_-]?key)\d*(?:$|[_-]))/i;
+
+function internalField(field: string): boolean {
+  return INTERNAL_FIELDS.has(field) || /_(?:id|hash|digest)$/.test(field);
+}
+
+function hasNetworkAddress(text: string): boolean {
+  const prose = text.replace(RELEASE_VERSION, '');
+  return NETWORK_ADDRESS.test(prose) || [...prose.matchAll(/[a-f0-9]*:[a-f0-9:.]+/gi)]
+    .some(([value]) => URL.canParse(`http://[${value.replace(/\.+$/, '')}]/`));
+}
+
+function diagnosticValue(field: string, value: string): boolean {
+  const scalar = value.replace(/^["']|["']$/g, '').replace(/[.!?]+$/, '');
+  return ERROR_CODE.test(scalar) || INTERNAL_TOKEN.test(scalar) || NUMBERED_ROLE.test(scalar) || SYSTEM_PATH.test(scalar)
+    || ['status', 'state'].includes(field) && Object.hasOwn(STATUS_LABELS, scalar.toLowerCase());
+}
+
+function removeDiagnosticAssignments(text: string): string {
+  return text.replace(/["']?\b([a-z][a-z0-9_]*)["']?\s*([:：=])\s*("[^"\n]*"|'[^'\n]*'|[^\s,;]+)/gi,
+    (original, rawField: string, separator: string, value: string, offset: number) => {
+      const field = rawField.toLowerCase();
+      if (internalField(field) || DIAGNOSTIC_FIELDS.has(field) && (separator === '=' || diagnosticValue(field, value))) return '';
+      const lineStart = text.lastIndexOf('\n', offset - 1) + 1;
+      return field === 'reason' && text.slice(lineStart, offset).trim() !== ''
+        ? value.replace(/^["']|["']$/g, '') : original;
+    });
+}
+
+function diagnosticContent(text: string): boolean {
+  return /[{}\[\]]|```|%[a-f0-9]{2}/i.test(text)
+    || [...text.matchAll(/["']?\b([a-z][a-z0-9_-]*)["']?\s*([:：=])/gi)]
+      .some(([, field, separator]) => SENSITIVE_FIELD.test(field)
+        || DIAGNOSTIC_FIELDS.has(field.toLowerCase()) || separator === '=' || /[_-]|[a-z][A-Z]/.test(field))
+    || /\bBearer\s+\S+|-----BEGIN [A-Z ]*PRIVATE KEY-----|^\s*(?:Traceback\b|at\s+\S+\s*\([^\n]+:\d+)/im.test(text);
+}
+
+function decodeReferencePart(text: string): string | null {
+  for (let depth = 0; depth < 4; depth += 1) {
+    let decoded: string;
+    try { decoded = decodeURIComponent(text); } catch { return null; }
+    if (decoded === text) return text;
+    text = decoded;
+  }
+  return /%[a-f0-9]{2}/i.test(text) ? null : text;
+}
+
+function businessUrl(text: string, reference: string): string {
+  let url: URL;
+  try { url = new URL(text); } catch { return reference; }
+  if (/^(?:(?:[a-z0-9-]+\.)*localhost|127(?:\.\d+){3}|\[::1\]|0\.0\.0\.0)$/.test(url.hostname.replace(/\.$/, ''))
+    || hasNetworkAddress(url.hostname) || url.username || url.password || /^\/v\d+\/(?:projects|web)(?:\/|$)/.test(url.pathname)) return reference;
+  const pathname = decodeReferencePart(url.pathname);
+  if (pathname === null || diagnosticContent(pathname)
+    || /^\/v\d+\/(?:projects|web)(?:\/|$)/.test(pathname)
+    || OPAQUE_URL_COMPONENT.test(url.hostname) || OPAQUE_URL_COMPONENT.test(pathname)
+    || hasNetworkAddress(pathname) || SYSTEM_PATH.test(pathname)) return reference;
+  let changed = false;
+  for (const [rawField, rawValue] of [...url.searchParams]) {
+    const decodedField = decodeReferencePart(rawField);
+    const value = decodeReferencePart(rawValue);
+    if (decodedField === null || value === null) return reference;
+    const field = decodedField.toLowerCase();
+    if (SENSITIVE_FIELD.test(field) || diagnosticContent(decodedField) || diagnosticContent(value)) return reference;
+    if (internalField(field) || DIAGNOSTIC_FIELDS.has(field)) {
+      url.searchParams.delete(rawField);
+      changed = true;
+    } else if (/[_-]|[a-z][A-Z]/.test(decodedField)
+      || OPAQUE_URL_COMPONENT.test(field) || OPAQUE_URL_COMPONENT.test(value) || hasNetworkAddress(`${field} ${value}`)) {
+      return reference;
+    }
+  }
+  const fragment = decodeReferencePart(url.hash);
+  if (fragment === null || hasNetworkAddress(fragment) || diagnosticContent(removeDiagnosticAssignments(fragment))) return reference;
+  if (removeDiagnosticAssignments(fragment) !== fragment || OPAQUE_URL_COMPONENT.test(fragment)) {
+    url.hash = ''; changed = true;
+  }
+  return changed ? url.toString() : text;
+}
+
+/** The UI guard uses the same structured-content and public-reference checks as the projection. */
+export function containsDiagnosticContent(text: string): boolean {
+  return text.split(/(https?:\/\/[^\s()]+)/gi).some((part) => /^https?:\/\//i.test(part)
+    ? businessUrl(part, '') !== part
+    : diagnosticContent(part) || INTERNAL_TOKEN.test(part) || NUMBERED_ROLE.test(part)
+      || hasNetworkAddress(part) || SYSTEM_PATH.test(part) || ERROR_CODE.test(part));
+}
+
+/** Recorded software names may discuss interfaces and error classes. Reuse the
+ * credential, structured-payload and instance-identity checks for their data. */
+export function containsNameDiagnostics(text: string): boolean {
+  return text.split(/([a-z][a-z0-9+.-]*:\/\/[^\s()]+)/gi).some((part) => /^[a-z][a-z0-9+.-]*:\/\//i.test(part)
+    ? businessUrl(part, '') !== part
+    : diagnosticContent(part) || INTERNAL_TOKEN.test(part) || NUMBERED_ROLE.test(part)
+      || hasNetworkAddress(part) || [...part.matchAll(new RegExp(SYSTEM_PATH.source, 'g'))]
+        .some(([path]) => /^(?:[A-Za-z]:\\|\/|~\/)/.test(path)));
+}
+
+/** Preserve business prose and public references while removing internal diagnostic values. */
+export function readableNarrative(text: string, language: string): string | null {
+  // Diagnostic payloads stay in protected service history. A partial scrub of
+  // structured content cannot establish that the remaining values are prose.
+  const parts = text.split(/(https?:\/\/[^\s()]+)/gi);
+  if (parts.some((part) => {
+    if (/^https?:\/\//i.test(part)) return false;
+    const prose = removeDiagnosticAssignments(part);
+    return DIAGNOSTIC_RECORD.test(prose) || hasNetworkAddress(prose) || diagnosticContent(prose);
+  })) return null;
+  const zh = language.toLowerCase().startsWith('zh');
+  const record = zh ? '相关记录' : 'the related record';
+  const file = zh ? '相关文件' : 'the related file';
+  const result = parts.map((part) => {
+    if (/^https?:\/\//i.test(part)) return businessUrl(part, record);
+    const redacted = removeDiagnosticAssignments(part)
+      .replace(new RegExp(SYSTEM_PATH.source, 'g'), file)
+      .replace(new RegExp(INTERNAL_TOKEN.source, 'gi'), record)
+      .replace(new RegExp(NUMBERED_ROLE.source, 'gi'), record)
+      .replace(new RegExp(ERROR_CODE.source, 'gi'), zh ? '处理问题' : 'a processing issue');
+    return readableSentence(redacted, language);
+  }).join('').trim();
+  const content = result.replaceAll(record, '').replaceAll(file, '').replace(/[^\p{L}\p{N}]+/gu, '');
+  return content ? result : null;
 }

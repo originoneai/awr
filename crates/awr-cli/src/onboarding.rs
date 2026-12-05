@@ -15,6 +15,7 @@ use std::{
 
 #[derive(Debug, Args)]
 pub struct InitArgs {
+    /// Explicit source mapping; with --write-draft the draft maps exactly the listed sources.
     #[arg(long)]
     pub manifest: Option<PathBuf>,
     #[arg(long)]
@@ -32,11 +33,14 @@ pub struct InitArgs {
     #[arg(long, conflicts_with_all=["manifest","from_draft"])]
     pub field_map: Vec<String>,
     /// Save a reviewable JSON draft without initializing the project.
-    #[arg(long, conflicts_with_all=["manifest","accept","from_draft"])]
+    #[arg(long, conflicts_with_all=["accept","from_draft"])]
     pub write_draft: Option<PathBuf>,
     /// Apply a reviewed draft whose inventory fingerprint still matches this directory.
     #[arg(long, conflicts_with_all=["manifest","goal"])]
     pub from_draft: Option<PathBuf>,
+    /// Exclude a project-relative file or directory path from intake scanning and auto-mapping (repeatable).
+    #[arg(long, value_name = "PATH", conflicts_with_all=["manifest","from_draft"])]
+    pub exclude: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -138,6 +142,13 @@ struct IntakeDraft {
     project_root: String,
     inventory_fingerprint: String,
     inventory: Vec<FileFact>,
+    /// Source paths whose documents were read for the inventory. Absent when the whole project was read; present
+    /// when the owner's manifest chose the sources, so a file left out of it is listed but never read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inventory_scope: Option<Vec<String>>,
+    /// Project-relative paths explicitly excluded via `--exclude` during intake.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    excluded_paths: Vec<String>,
     git: Value,
     authority_mapping: Manifest,
     generated_files: BTreeMap<String, String>,
@@ -186,17 +197,137 @@ fn document(path: &Path) -> bool {
         Some("md" | "yaml" | "yml" | "toml" | "json")
     )
 }
-fn inventory(root: &Path) -> Result<Vec<FileFact>> {
-    let mut skipped = vec![];
-    inventory_with_skips(root, &mut skipped)
+/// Whether the documents at `relative` are read for the inventory: always when no scope is set, otherwise when the
+/// path is a scope entry or lies under one.
+fn in_scope(relative: &str, scope: Option<&[String]>) -> bool {
+    scope.is_none_or(|paths| {
+        paths.iter().any(|path| {
+            relative == path
+                || relative
+                    .strip_prefix(path.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    })
 }
-fn inventory_with_skips(root: &Path, skipped: &mut Vec<String>) -> Result<Vec<FileFact>> {
+fn is_excluded(relative: &str, excluded: &[String]) -> bool {
+    !excluded.is_empty() && in_scope(relative, Some(excluded))
+}
+fn normalize_excludes(raw: &[String]) -> Result<Vec<String>> {
+    let mut normalized = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let cleaned = entry
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_owned();
+        if cleaned.is_empty()
+            || cleaned.starts_with('/')
+            || cleaned.contains(':')
+            || cleaned
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(Error::InvalidInput(
+                "--exclude paths must be project-relative without '..' or drive prefixes".into(),
+            ));
+        }
+        normalized.push(cleaned);
+    }
+    normalized.sort();
+    normalized.dedup();
+    Ok(normalized)
+}
+/// Findings listed in the details of a stop at the secret boundary; the total is always reported.
+const MAX_LISTED_FINDINGS: usize = 50;
+
+/// One error for every file the intake scan refused. A single finding is returned as it is, so what a caller sees
+/// for one file does not change. For several, the first finding keeps its fields (code, category, location) and the
+/// details gain `findings`, the category and location of each file (no content), and `finding_total`, so that the
+/// owner can deal with all of them in one round instead of finding them one run at a time.
+fn all_findings(mut findings: Vec<Error>) -> Error {
+    if findings.len() <= 1 {
+        return findings.remove(0);
+    }
+    let total = findings.len();
+    let listed: Vec<Value> = findings
+        .iter()
+        .take(MAX_LISTED_FINDINGS)
+        .filter_map(|error| {
+            let details = error.report().details?;
+            Some(json!({ "category": details["category"], "location": details["location"] }))
+        })
+        .collect();
+    let first = findings.remove(0);
+    Error::WithDetails {
+        error: Box::new(first),
+        details: json!({ "findings": listed, "finding_total": total }),
+    }
+}
+
+/// The paths of a manifest's file sources, normalized, sorted and without repeats.
+fn manifest_scope(manifest: &Manifest) -> Vec<String> {
+    let mut paths: Vec<String> = manifest
+        .sources
+        .iter()
+        .filter_map(|source| source.path.as_ref())
+        .map(|path| {
+            path.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .to_owned()
+        })
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+/// A document the secret boundary refused while the intake listed the project.
+#[derive(Debug)]
+struct InventoryFinding {
+    /// The project-relative path, as the inventory lists it.
+    path: String,
+    error: Error,
+}
+impl InventoryFinding {
+    /// Where the finding is and what kind of content it is, never the content: `path`, `line` (null when the
+    /// finding has none) and `category`.
+    fn place(&self) -> Value {
+        let details = self.error.report().details.unwrap_or_default();
+        json!({
+            "path": self.path,
+            "line": details["location"]["line"],
+            "category": details["category"],
+        })
+    }
+}
+/// The files of a project as the intake lists them, and the documents among them that the secret boundary refused.
+/// A refused document is listed by path and size only; whether it stops the intake depends on the mapping being
+/// applied (see [`refuse_mapped`]).
+struct Inventory {
+    files: Vec<FileFact>,
+    findings: Vec<InventoryFinding>,
+}
+fn inventory(root: &Path, scope: Option<&[String]>, excluded: &[String]) -> Result<Inventory> {
+    let mut skipped = vec![];
+    inventory_with_skips(root, &mut skipped, scope, excluded)
+}
+fn inventory_with_skips(
+    root: &Path,
+    skipped: &mut Vec<String>,
+    scope: Option<&[String]>,
+    excluded: &[String],
+) -> Result<Inventory> {
     fn walk(
         root: &Path,
         dir: &Path,
         depth: usize,
         out: &mut Vec<FileFact>,
         skipped: &mut Vec<String>,
+        findings: &mut Vec<InventoryFinding>,
+        scope: Option<&[String]>,
+        excluded: &[String],
     ) -> Result<()> {
         if depth > DEPTH_LIMIT {
             skipped.push(
@@ -225,7 +356,16 @@ fn inventory_with_skips(root: &Path, skipped: &mut Vec<String>) -> Result<Vec<Fi
                 continue;
             }
             if kind.is_dir() {
-                walk(root, &entry.path(), depth + 1, out, skipped)?;
+                walk(
+                    root,
+                    &entry.path(),
+                    depth + 1,
+                    out,
+                    skipped,
+                    findings,
+                    scope,
+                    excluded,
+                )?;
             } else if kind.is_file() {
                 if out.len() >= 20000 {
                     return Err(Error::InvalidInput(
@@ -234,24 +374,36 @@ fn inventory_with_skips(root: &Path, skipped: &mut Vec<String>) -> Result<Vec<Fi
                 }
                 let path = entry.path();
                 let bytes = entry.metadata()?.len();
-                let hash = if document(&path) && bytes <= awr_source::YAML_READ_CAP {
-                    Some(format!(
-                        "{:x}",
-                        Sha256::digest(awr_source::read_project_document(
-                            root,
-                            &path,
-                            awr_source::YAML_READ_CAP
-                        )?)
-                    ))
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                // A document outside the scope is listed with its size and never read. A file the secret boundary
+                // refuses is listed the same way and noted, and the walk goes on, so that every such file is
+                // reported at once. Any other error ends the walk as before.
+                let hash = if document(&path)
+                    && bytes <= awr_source::YAML_READ_CAP
+                    && in_scope(&relative, scope)
+                    && !is_excluded(&relative, excluded)
+                {
+                    match awr_source::read_project_document(root, &path, awr_source::YAML_READ_CAP)
+                    {
+                        Ok(content) => Some(format!("{:x}", Sha256::digest(content))),
+                        Err(error @ Error::SensitiveSource { .. }) => {
+                            findings.push(InventoryFinding {
+                                path: relative.clone(),
+                                error,
+                            });
+                            None
+                        }
+                        Err(error) => return Err(error),
+                    }
                 } else {
                     None
                 };
                 out.push(FileFact {
-                    path: path
-                        .strip_prefix(root)
-                        .unwrap()
-                        .to_string_lossy()
-                        .replace('\\', "/"),
+                    path: relative,
                     bytes,
                     sha256: hash,
                 });
@@ -260,8 +412,113 @@ fn inventory_with_skips(root: &Path, skipped: &mut Vec<String>) -> Result<Vec<Fi
         Ok(())
     }
     let mut files = vec![];
-    walk(root, root, 0, &mut files, skipped)?;
-    Ok(files)
+    let mut findings = vec![];
+    walk(
+        root,
+        root,
+        0,
+        &mut files,
+        skipped,
+        &mut findings,
+        scope,
+        excluded,
+    )?;
+    Ok(Inventory { files, findings })
+}
+/// Stop at the secret boundary when a refused document belongs to the mapping being applied (`mapped`, as built by
+/// [`manifest_scope`]; a directory source covers the files under it). Those are the documents AWR reads as sources,
+/// so the stop is the one an owner has always seen: a single finding as it is, several summarized by
+/// [`all_findings`]. A refused document outside the mapping is not read as a source; it is returned so that the
+/// draft can say where it is, never what it holds.
+fn refuse_mapped(
+    findings: Vec<InventoryFinding>,
+    mapped: &[String],
+) -> Result<Vec<InventoryFinding>> {
+    let (mapped, unmapped): (Vec<_>, Vec<_>) = findings
+        .into_iter()
+        .partition(|finding| in_scope(&finding.path, Some(mapped)));
+    if !mapped.is_empty() {
+        return Err(all_findings(
+            mapped.into_iter().map(|finding| finding.error).collect(),
+        ));
+    }
+    Ok(unmapped)
+}
+/// Check a reviewed draft against the project as it is now. A refused document its mapping includes stops the intake
+/// before the fingerprint is compared, so that a reviewer who maps one learns which file to redact; any other change
+/// of the inventory or the Git state is a `SourceConflict` with `changed` as its message. Returns the refused
+/// documents outside the mapping.
+fn recheck(root: &Path, draft: &IntakeDraft, changed: &str) -> Result<Vec<InventoryFinding>> {
+    let Inventory { files, findings } = inventory(
+        root,
+        draft.inventory_scope.as_deref(),
+        &draft.excluded_paths,
+    )?;
+    let unmapped = refuse_mapped(findings, &manifest_scope(&draft.authority_mapping))?;
+    if draft.inventory_fingerprint != fingerprint(&files, &git(root))? {
+        return Err(Error::SourceConflict(changed.into()));
+    }
+    Ok(unmapped)
+}
+/// Refused documents outside the mapping named in the draft's observation and in the JSON preview; the count is
+/// always exact.
+const MAX_OBSERVED_FINDINGS: usize = 10;
+
+/// The observation for refused documents outside the mapping: the path of each, with the line and category of its
+/// finding when known, and never any of its content.
+fn unmapped_observation(findings: &[InventoryFinding]) -> Option<String> {
+    if findings.is_empty() {
+        return None;
+    }
+    let mut listed = findings
+        .iter()
+        .take(MAX_OBSERVED_FINDINGS)
+        .map(|finding| {
+            let place = finding.place();
+            let mut text = finding.path.clone();
+            if let Some(line) = place["line"].as_u64() {
+                text.push_str(&format!(":{line}"));
+            }
+            if let Some(category) = place["category"].as_str() {
+                text.push_str(&format!(" ({category})"));
+            }
+            text
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if findings.len() > MAX_OBSERVED_FINDINGS {
+        listed.push_str(&format!(
+            ", and {} more",
+            findings.len() - MAX_OBSERVED_FINDINGS
+        ));
+    }
+    Some(if findings.len() == 1 {
+        format!(
+            "1 document holds content the secret boundary refuses and is not a mapped source; it is listed by path and size and was not fingerprinted: {listed}. AWR does not read it as a source; map it only after redacting it."
+        )
+    } else {
+        format!(
+            "{} documents hold content the secret boundary refuses and are not mapped sources; they are listed by path and size and were not fingerprinted: {listed}. AWR does not read them as sources; map one only after redacting it.",
+            findings.len()
+        )
+    })
+}
+/// The same refused documents for the JSON preview, so that a host does not have to parse the observation: the exact
+/// `total`, the place of the first ones (see [`InventoryFinding::place`]) and what being listed means. `None` when
+/// there are none, so that the preview of a project without such documents is unchanged.
+fn refused_documents(findings: &[InventoryFinding]) -> Option<Value> {
+    if findings.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "total": findings.len(),
+        "documents": findings
+            .iter()
+            .take(MAX_OBSERVED_FINDINGS)
+            .map(InventoryFinding::place)
+            .collect::<Vec<_>>(),
+        "meaning": "Documents holding content the secret boundary refuses that the mapping does not include. The inventory lists them by path and size; they were not fingerprinted and are not read as sources. Redact one before mapping it.",
+    }))
 }
 fn git(root: &Path) -> Value {
     let run = |args: &[&str]| {
@@ -331,11 +588,48 @@ fn intake_goal_markdown(goal: Option<&str>) -> String {
         intake_goal_provenance(goal)
     )
 }
-fn draft(root: &Path, goal: Option<&str>) -> Result<IntakeDraft> {
+/// The supporting documents a draft maps on its own: README.md and AGENTS.md at the project root, unless the owner
+/// supplied the manifest or the mapping already lists them.
+fn supporting_defaults(
+    files: &[FileFact],
+    mapping: &Manifest,
+    owner_chose: bool,
+    excluded: &[String],
+) -> Vec<&'static str> {
+    ["README.md", "AGENTS.md"]
+        .into_iter()
+        .filter(|name| {
+            !owner_chose
+                && !is_excluded(name, excluded)
+                && files.iter().any(|f| f.path == *name)
+                && !mapping
+                    .sources
+                    .iter()
+                    .any(|s| s.path.as_deref() == Some(Path::new(name)))
+        })
+        .collect()
+}
+/// Build the intake draft. With `explicit` (a manifest the owner wrote) the draft maps exactly its sources: nothing
+/// is discovered, no conventional file names are added and README.md/AGENTS.md are not mapped on their own, so a
+/// file the owner left out is not read again. Missing goal and ledger sources are still proposed under
+/// `.awr/intake/`, as for any other draft. Also returns the documents the secret boundary refused that the draft does
+/// not map.
+fn draft(
+    root: &Path,
+    goal: Option<&str>,
+    explicit: Option<Manifest>,
+    excluded: &[String],
+) -> Result<(IntakeDraft, Vec<InventoryFinding>)> {
     let mut skipped = vec![];
-    let files = inventory_with_skips(root, &mut skipped)?;
+    let scope = explicit.as_ref().map(manifest_scope);
+    let Inventory { files, findings } =
+        inventory_with_skips(root, &mut skipped, scope.as_deref(), excluded)?;
     let git = git(root);
-    let (existing, candidates, ambiguous) = crate::source::discover(root)?;
+    let owner_chose = explicit.is_some();
+    let (existing, candidates, ambiguous) = match explicit {
+        Some(manifest) => (Some(manifest), vec![], vec![]),
+        None => crate::source::discover_excluding(root, excluded)?,
+    };
     let mut mapping = existing.unwrap_or(Manifest {
         team: Default::default(),
         project: ProjectConfig {
@@ -361,7 +655,7 @@ fn draft(root: &Path, goal: Option<&str>) -> Result<IntakeDraft> {
             })
             .collect(),
     });
-    if !root.join(".awr/project.toml").exists() {
+    if !owner_chose && !root.join(".awr/project.toml").exists() {
         // New intake records this choice in the reviewable manifest; existing profiles are preserved.
         mapping.project.context_profile = awr_source::ContextProfile::Minimal;
     }
@@ -413,7 +707,8 @@ fn draft(root: &Path, goal: Option<&str>) -> Result<IntakeDraft> {
             "markdown-heading-v1",
         ),
     ] {
-        if mapping.sources.iter().any(|s| s.domain == domain)
+        if owner_chose
+            || mapping.sources.iter().any(|s| s.domain == domain)
             || ambiguous_domains.iter().any(|d| d == domain)
         {
             continue;
@@ -421,6 +716,9 @@ fn draft(root: &Path, goal: Option<&str>) -> Result<IntakeDraft> {
         let found: Vec<_> = files
             .iter()
             .filter(|f| {
+                if is_excluded(&f.path, excluded) {
+                    return false;
+                }
                 let basename = Path::new(&f.path)
                     .file_name()
                     .unwrap_or_default()
@@ -438,21 +736,40 @@ fn draft(root: &Path, goal: Option<&str>) -> Result<IntakeDraft> {
             ambiguous_domains.push(domain.into());
         }
     }
-    // Goals can live in a primary YAML ledger; do not introduce a second authority just for layout.
+    // Every project file the draft maps is known here: the sources found so far and README.md/AGENTS.md, which are
+    // added below; the rest are generated under `.awr/intake/`, which the walk never lists. A refused document
+    // among them stops the draft before any source is read, so that every such file is named in one stop.
+    let mut mapped = manifest_scope(&mapping);
+    mapped.extend(
+        supporting_defaults(&files, &mapping, owner_chose, excluded)
+            .into_iter()
+            .map(String::from),
+    );
+    let unmapped = refuse_mapped(findings, &mapped)?;
+    // Goals can live in a primary YAML ledger (single-file or sharded directory);
+    // do not introduce a second authority just for layout.
     let mut embedded_goals = false;
-    for spec in mapping
-        .sources
-        .iter()
-        .filter(|s| s.domain == "ledger" && s.role == "primary" && s.adapter == "yaml-ledger-v1")
-    {
-        let snapshot = awr_source::Locator::from_spec(root, &mapping, spec)?
-            .read(root, awr_source::YAML_READ_CAP)?;
-        let document: serde_yaml_ng::Value = serde_yaml_ng::from_str(snapshot.text()?)
-            .map_err(|_| Error::InvalidInput("invalid YAML ledger document".into()))?;
-        embedded_goals |= document.get("goals").is_some_and(|g| {
-            g.as_sequence().is_some_and(|v| !v.is_empty())
-                || g.as_mapping().is_some_and(|v| !v.is_empty())
-        });
+    for spec in mapping.sources.iter().filter(|s| {
+        s.domain == "ledger"
+            && s.role == "primary"
+            && matches!(s.adapter.as_str(), "yaml-ledger-v1" | "yaml-directory-v1")
+    }) {
+        if spec.adapter == "yaml-ledger-v1" {
+            let snapshot = awr_source::Locator::from_spec(root, &mapping, spec)?
+                .read(root, awr_source::YAML_READ_CAP)?;
+            embedded_goals |= yaml_has_goals(snapshot.text()?)?;
+        } else if let Some(rel) = &spec.path {
+            let mut shard_files = Vec::new();
+            collect_yaml_shard_files(&root.join(rel), 4, &mut shard_files)?;
+            shard_files.sort();
+            for shard in shard_files {
+                let bytes = awr_source::read_capped(&shard, awr_source::YAML_READ_CAP)?;
+                let text = std::str::from_utf8(&bytes).map_err(|_| {
+                    Error::InvalidInput("invalid UTF-8 in YAML ledger shard".into())
+                })?;
+                embedded_goals |= yaml_has_goals(text)?;
+            }
+        }
     }
     let goal_missing = !embedded_goals
         && !mapping.sources.iter().any(|s| s.domain == "goal")
@@ -510,18 +827,23 @@ fn draft(root: &Path, goal: Option<&str>) -> Result<IntakeDraft> {
             .sources
             .push(source("goal", &path, "markdown-heading-v1", true));
     }
-    for name in ["README.md", "AGENTS.md"] {
-        if files.iter().any(|f| f.path == name)
-            && !mapping
-                .sources
-                .iter()
-                .any(|s| s.path.as_deref() == Some(Path::new(name)))
-        {
-            // These are supporting material; a heading is not automatically a hard rule.
-            mapping
-                .sources
-                .push(source("plan", name, "markdown-heading-v1", false));
-        }
+    for name in supporting_defaults(&files, &mapping, owner_chose, excluded) {
+        // These are supporting material; a heading is not automatically a hard rule.
+        mapping
+            .sources
+            .push(source("plan", name, "markdown-heading-v1", false));
+    }
+    // The mapping is final: a refused document it includes stops the draft, even one the prediction above missed.
+    let unmapped = refuse_mapped(unmapped, &manifest_scope(&mapping))?;
+    observations.extend(unmapped_observation(&unmapped));
+    if !excluded.is_empty() {
+        observations.push(format!(
+            "Excluded from intake by --exclude: {}. Excluded paths were not read or mapped as sources.",
+            excluded.join(", ")
+        ));
+    }
+    if owner_chose {
+        observations.push("The source list is the supplied manifest; other project files were not mapped or read as sources.".into());
     }
     if mapping
         .sources
@@ -530,28 +852,47 @@ fn draft(root: &Path, goal: Option<&str>) -> Result<IntakeDraft> {
     {
         observations.push("The existing Markdown ledger remains authoritative and read-only in AWR; source edits stay in that file and are reindexed.".into());
     }
-    Ok(IntakeDraft {
+    let draft = IntakeDraft {
         schema_version: 1,
         project_root: root.to_string_lossy().into_owned(),
         inventory_fingerprint: fingerprint(&files, &git)?,
         inventory: files,
+        inventory_scope: scope,
+        excluded_paths: excluded.to_vec(),
         git,
         authority_mapping: mapping,
         generated_files: generated,
         gaps,
         ambiguous_domains,
         observations,
-    })
+    };
+    Ok((draft, unmapped))
 }
 
 pub fn run(root: &Path, args: &InitArgs, json_output: bool) -> Result<()> {
     let root = root.canonicalize()?;
+    let excluded = normalize_excludes(&args.exclude)?;
     if root.join(".awr/project.toml").exists()
-        && (!args.field_map.is_empty() || !args.status_map.is_empty())
+        && (!args.field_map.is_empty() || !args.status_map.is_empty() || !excluded.is_empty())
     {
         return Err(Error::InvalidInput("project already has a manifest; edit its source options and run source reindex to update mappings".into()));
     }
-    if args.manifest.is_some()
+    // A manifest with --write-draft maps exactly the listed sources into a reviewable draft; it never replaces
+    // an existing mapping, as the manifest path of init never does.
+    let manifest = match (&args.manifest, &args.write_draft) {
+        (Some(path), Some(_)) => {
+            if root.join(".awr/project.toml").exists() {
+                return Err(Error::SourceConflict(
+                    "project.toml already exists; initialization never overwrites it".into(),
+                ));
+            }
+            let manifest = crate::source::read_manifest(&root, path)?;
+            manifest.validate()?;
+            Some(manifest)
+        }
+        _ => None,
+    };
+    if (args.manifest.is_some() && args.write_draft.is_none())
         || (root.join(".awr/project.toml").exists()
             && args.from_draft.is_none()
             && args.goal.is_none()
@@ -565,20 +906,20 @@ pub fn run(root: &Path, args: &InitArgs, json_output: bool) -> Result<()> {
             args.expected_preview.as_deref(),
         );
     }
-    let mut candidate = if let Some(path) = &args.from_draft {
+    let (mut candidate, refused) = if let Some(path) = &args.from_draft {
         let bytes = awr_source::read_source_capped(&path.canonicalize()?, 4 * 1024 * 1024)?;
         let value: IntakeDraft = serde_json::from_slice(&bytes)
             .map_err(|_| Error::InvalidInput("invalid intake draft JSON".into()))?;
-        if value.schema_version != 1
-            || value.project_root != root.to_string_lossy()
-            || value.inventory_fingerprint != fingerprint(&inventory(&root)?, &git(&root))?
-        {
-            return Err(Error::SourceConflict("project inventory changed or draft belongs to another directory; regenerate and review the intake draft".into()));
+        let stale = "project inventory changed or draft belongs to another directory; regenerate and review the intake draft";
+        if value.schema_version != 1 || value.project_root != root.to_string_lossy() {
+            return Err(Error::SourceConflict(stale.into()));
         }
-        value
+        // The reviewed mapping decides which refused documents stop the intake.
+        let refused = recheck(&root, &value, stale)?;
+        (value, refused)
     } else {
-        match draft(&root, args.goal.as_deref()) {
-            Ok(draft) => draft,
+        match draft(&root, args.goal.as_deref(), manifest, &excluded) {
+            Ok(built) => built,
             Err(error) => {
                 if let Some(path) = &args.write_draft {
                     if error
@@ -696,12 +1037,11 @@ pub fn run(root: &Path, args: &InitArgs, json_output: bool) -> Result<()> {
         } else {
             "standard"
         };
-        println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &json!({"status":"preview","requires_accept":true,"preview":preview,"draft":candidate,"organization":organization,"ambiguous_domains":candidate.ambiguous_domains,"authority_mapping":if candidate.ambiguous_domains.is_empty(){Some(&candidate.authority_mapping)}else{None},"next_action":"Review the draft and organization actions. Use init --accept, or edit an external --write-draft before init --from-draft <file> --accept. Then run awr intake inspect."})
-            )?
-        );
+        let mut output = json!({"status":"preview","requires_accept":true,"preview":preview,"draft":candidate,"organization":organization,"ambiguous_domains":candidate.ambiguous_domains,"authority_mapping":if candidate.ambiguous_domains.is_empty(){Some(&candidate.authority_mapping)}else{None},"next_action":"Review the draft and organization actions. Use init --accept, or edit an external --write-draft before init --from-draft <file> --accept. Then run awr intake inspect."});
+        if let Some(refused) = refused_documents(&refused) {
+            output["refused_documents"] = refused;
+        }
+        println!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(());
     }
     if !candidate.ambiguous_domains.is_empty() {
@@ -754,11 +1094,11 @@ pub fn run(root: &Path, args: &InitArgs, json_output: bool) -> Result<()> {
             .map_err(|e| Error::InvalidInput(e.to_string()))?,
     )?;
     // Recheck after staging, before making the intake authoritative.
-    if candidate.inventory_fingerprint != fingerprint(&inventory(&root)?, &git(&root))? {
-        return Err(Error::SourceConflict(
-            "project changed during intake; staged draft retained for inspection".into(),
-        ));
-    }
+    recheck(
+        &root,
+        &candidate,
+        "project changed during intake; staged draft retained for inspection",
+    )?;
     // Staging is inside the ignored runtime; published targets and sources must
     // still match the effect inventory accepted by the host.
     if args.expected_preview.is_some() {
@@ -781,4 +1121,206 @@ pub fn run(root: &Path, args: &InitArgs, json_output: bool) -> Result<()> {
         },
         other => other,
     })
+}
+
+fn yaml_has_goals(text: &str) -> Result<bool> {
+    if text.trim().is_empty() {
+        return Ok(false);
+    }
+    let document: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)
+        .map_err(|_| Error::InvalidInput("invalid YAML ledger document".into()))?;
+    Ok(document.get("goals").is_some_and(|g| {
+        g.as_sequence().is_some_and(|v| !v.is_empty())
+            || g.as_mapping().is_some_and(|v| !v.is_empty())
+    }))
+}
+
+fn collect_yaml_shard_files(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_file() {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"))
+            {
+                out.push(path);
+            }
+        } else if ft.is_dir() && max_depth > 0 {
+            collect_yaml_shard_files(&path, max_depth - 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &str = "# Notes\n\nsetup\npassword: hunter2hunter2hunter2\n";
+
+    fn finding(path: &str) -> InventoryFinding {
+        let error =
+            awr_core::ensure_public_source_strict(SECRET.as_bytes(), &format!("file:///p/{path}"))
+                .unwrap_err();
+        InventoryFinding {
+            path: path.into(),
+            error,
+        }
+    }
+
+    fn scope(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|path| path.to_string()).collect()
+    }
+
+    #[test]
+    fn findings_outside_the_mapping_are_returned_instead_of_stopping() {
+        let unmapped = refuse_mapped(
+            vec![finding("docs/guide.md"), finding("docs/decisions-old/a.md")],
+            &scope(&["README.md", "docs/decisions"]),
+        )
+        .unwrap();
+        let paths: Vec<&str> = unmapped.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["docs/guide.md", "docs/decisions-old/a.md"]);
+        assert!(refuse_mapped(vec![], &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_mapped_finding_stops_as_it_always_has() {
+        let error = refuse_mapped(
+            vec![finding("docs/guide.md"), finding("docs/decisions/a.md")],
+            &scope(&["README.md", "docs/decisions"]),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::SensitiveSource { .. }), "{error:?}");
+        let details = error.report().details.unwrap();
+        assert_eq!(
+            details["location"]["locator"],
+            "file:///p/docs/decisions/a.md"
+        );
+        assert!(details.get("finding_total").is_none(), "{details}");
+    }
+
+    #[test]
+    fn several_mapped_findings_stop_together_and_leave_the_unmapped_ones_out() {
+        let error = refuse_mapped(
+            vec![
+                finding("README.md"),
+                finding("docs/guide.md"),
+                finding("AGENTS.md"),
+            ],
+            &scope(&["AGENTS.md", "README.md"]),
+        )
+        .unwrap_err();
+        let report = error.report();
+        assert_eq!(report.code, "RuleViolation");
+        let details = report.details.unwrap();
+        assert_eq!(details["finding_total"], 2, "{details}");
+        assert!(!details.to_string().contains("docs/guide.md"), "{details}");
+    }
+
+    #[test]
+    fn the_observation_names_places_and_categories_and_never_content() {
+        assert_eq!(unmapped_observation(&[]), None);
+
+        let one = unmapped_observation(&[finding("docs/guide.md")]).unwrap();
+        assert!(
+            one.starts_with(
+                "1 document holds content the secret boundary refuses and is not a mapped source;"
+            ) && one
+                .contains(": docs/guide.md:4 (labelled_value). AWR does not read it as a source;"),
+            "{one}"
+        );
+
+        let many: Vec<InventoryFinding> = (0..12)
+            .map(|n| finding(&format!("docs/note-{n:02}.md")))
+            .collect();
+        let text = unmapped_observation(&many).unwrap();
+        assert!(text.starts_with("12 documents hold content"), "{text}");
+        assert!(
+            text.contains("docs/note-09.md:4 (labelled_value), and 2 more. AWR does not read them"),
+            "{text}"
+        );
+        assert!(!text.contains("docs/note-10.md"), "{text}");
+        for text in [one, text] {
+            assert!(
+                !text.contains("hunter2") && !text.contains("file://"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_json_preview_counts_refused_documents_and_names_only_where_they_are() {
+        assert_eq!(refused_documents(&[]), None);
+        let many: Vec<InventoryFinding> = (0..12)
+            .map(|n| finding(&format!("docs/note-{n:02}.md")))
+            .collect();
+        let summary = refused_documents(&many).unwrap();
+        assert_eq!(summary["total"], 12, "{summary}");
+        let documents = summary["documents"].as_array().unwrap();
+        assert_eq!(documents.len(), MAX_OBSERVED_FINDINGS, "{summary}");
+        assert_eq!(
+            documents[0],
+            json!({"path": "docs/note-00.md", "line": 4, "category": "labelled_value"})
+        );
+        let text = summary.to_string();
+        assert!(
+            !text.contains("hunter2") && !text.contains("file://") && !text.contains("repair"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn readme_and_agents_are_mapped_by_default_only_when_present_and_not_chosen() {
+        let file = |path: &str| FileFact {
+            path: path.into(),
+            bytes: 1,
+            sha256: None,
+        };
+        let files = [file("README.md"), file("AGENTS.md"), file("docs/README.md")];
+        let mut mapping = Manifest {
+            team: Default::default(),
+            project: ProjectConfig {
+                name: "p".into(),
+                external_key: None,
+                authority_mode: AuthorityMode::SourceFirst,
+                authorized_roots: vec![],
+                context_profile: awr_source::ContextProfile::Minimal,
+            },
+            sources: vec![],
+        };
+        assert_eq!(
+            supporting_defaults(&files, &mapping, false, &[]),
+            ["README.md", "AGENTS.md"]
+        );
+        assert_eq!(
+            supporting_defaults(&files, &mapping, false, &["README.md".into()]),
+            ["AGENTS.md"]
+        );
+        assert!(supporting_defaults(&files, &mapping, true, &[]).is_empty());
+        assert_eq!(
+            supporting_defaults(&files[1..], &mapping, false, &[]),
+            ["AGENTS.md"]
+        );
+        mapping
+            .sources
+            .push(source("plan", "AGENTS.md", "markdown-heading-v1", true));
+        assert_eq!(
+            supporting_defaults(&files, &mapping, false, &[]),
+            ["README.md"]
+        );
+    }
 }

@@ -20,7 +20,8 @@
   const snapshotLib = commonJS ? require('./snapshot.js') : root.AWR_PROJECT_MAP.snapshot;
   const modelLib = commonJS ? require('./model.js') : root.AWR_PROJECT_MAP.model;
 
-  const GRAPH_CAP = 1000; // work graph refuses --limit above this
+  // Must equal awr-core::MAX_WORKSTREAM_GRAPH_NODES (crates/awr-core/src/workstream_graph.rs); the frontend cannot import that Rust constant.
+  const GRAPH_CAP = 16384;
   const TRANSIENT = new Set(['RevisionConflict', 'MutationConflict', 'SourceConflict', 'SourceStale', 'BridgeBusy', 'NoOutput']);
   const MAX_EVENT_PAGES = 500;
 
@@ -142,12 +143,15 @@
 
     const keyOfId = new Map(graph.nodes.map((n) => [n.id, n.key]));
     const haveMilestones = graph.nodes.length > 0 && graph.nodes.every((n) => Object.prototype.hasOwnProperty.call(n, 'milestone'));
+    // An empty graph must not look like it recorded membership. An older graph that omits the field keeps the gap.
+    const haveGoals = graph.nodes.length > 0 && graph.nodes.every((n) => Array.isArray(n.goals));
     const nodes = [...graph.nodes].sort((a, b) => compare(a.key, b.key)).map((gn) => {
       const nn = navNodes.get(gn.key) || gn;
       if (nn.status !== gn.status) throw new AwrCallError('StatusMismatch', `${gn.key}: work graph ${gn.status} vs nav ${nn.status}`);
       const last = haveNodeActivity ? gn.last_event_at : lastByWork.get(gn.id);
       return {
         key: gn.key, id: gn.id, title: gn.title, status: gn.status, ready: gn.ready, archived: gn.archived,
+        ...(haveGoals ? { goals: [...gn.goals].map(String).sort(compare) } : {}),
         milestone: milestoneOf.get(gn.key) ?? gn.milestone ?? nn.milestone ?? null, owner: nn.person_responsibility ?? null, blocker: nn.blocker ?? null, next_action: nn.next_action ?? null,
         waits: (nn.explainable_waits || []).map((w) => ({ kind: w.kind, summary: w.summary, release_condition: w.release_condition })),
         claims: [...gn.active_claims].sort((a, b) => compare(a.id, b.id)).map((c) => ({ id: c.id, agent_id: c.agent_id, session_id: c.session_id, acquired_at: c.acquired_at, expires_at: c.expires_at })),
@@ -177,7 +181,7 @@
       },
       nodes, edges, goals, sessions,
       doctor: { ok: doctor.ok, findings },
-      unavailable: snapshotLib.UNAVAILABLE.filter((u) => !haveMilestones || u.field !== 'node.milestone').map((u) => ({ field: u.field, reason: u.reason })),
+      unavailable: snapshotLib.UNAVAILABLE.filter((u) => (u.field !== 'node.goal' || !haveGoals) && (u.field !== 'node.milestone' || !haveMilestones)).map((u) => ({ field: u.field, reason: u.reason })),
     };
   }
 

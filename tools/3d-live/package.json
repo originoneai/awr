@@ -1,0 +1,17 @@
+{
+  "name": "awr-3d-live",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone real-time 3D multi-project AWR city visualization",
+  "bin": {
+    "awr-3d-live": "server.mjs"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

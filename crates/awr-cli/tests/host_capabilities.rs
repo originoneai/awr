@@ -39,6 +39,89 @@ impl Drop for Host {
 }
 
 #[test]
+fn check_capabilities_negotiate_together_and_unknown_checks_are_unavailable() {
+    let host = Host::new();
+    let result = host.ok(&[
+        "--json",
+        "capabilities",
+        "--require",
+        "definition.example_checks",
+        "--require",
+        "gates.checks",
+        "--require",
+        "mcp.work_check",
+    ]);
+    assert!(
+        result["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "mcp.work_check" && c["available"] == true)
+    );
+    let refused = host.run(&["--json", "capabilities", "--require", "mcp.unknown_check"]);
+    assert_eq!(refused.status.code(), Some(1));
+    let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(error["code"], "CapabilityUnavailable");
+    assert_eq!(
+        error["details"]["unknown"],
+        serde_json::json!(["mcp.unknown_check"])
+    );
+    assert_eq!(fs::read_dir(&host.0).unwrap().count(), 0);
+}
+
+#[test]
+fn the_takeover_capability_names_commands_that_exist() {
+    let host = Host::new();
+    let result = host.ok(&["--json", "capabilities", "--require", "intake.takeover"]);
+    let capability = result["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "intake.takeover")
+        .expect("the takeover capability is listed");
+    assert_eq!(capability["available"], true);
+    let commands: Vec<&str> = capability["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    for needed in ["takeover", "takeover --await-review", "takeover --reviewed"] {
+        assert!(commands.contains(&needed), "{needed} in {commands:?}");
+    }
+    // What is advertised exists: every flag named in the capability is in the command's own help.
+    let help = host.run(&["takeover", "--help"]);
+    assert!(help.status.success());
+    let help = String::from_utf8_lossy(&help.stdout).into_owned();
+    for command in &commands {
+        for flag in command
+            .split_whitespace()
+            .filter(|word| word.starts_with("--"))
+        {
+            assert!(
+                help.contains(flag),
+                "{flag} is advertised but not in `takeover --help`:\n{help}"
+            );
+        }
+    }
+    assert_eq!(fs::read_dir(&host.0).unwrap().count(), 0);
+}
+
+#[test]
+fn trust_capability_is_negotiable_without_a_project() {
+    let host = Host::new();
+    let result = host.ok(&["--json", "capabilities", "--require", "output.trust_field"]);
+    assert!(
+        result["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "output.trust_field" && c["available"] == true)
+    );
+    assert_eq!(fs::read_dir(&host.0).unwrap().count(), 0);
+}
+
+#[test]
 fn negotiation_needs_no_project_tty_model_or_environment() {
     let host = Host::new();
     let result = host.ok(&[
@@ -127,9 +210,11 @@ fn capability_modes_advertise_the_finite_writers() {
         assert_eq!(adapter["read"], true);
         assert_eq!(
             adapter["lossless_field_write"],
-            adapter["id"] == "yaml-ledger-v1" || adapter["id"] == "markdown-ledger-v1"
+            adapter["id"] == "yaml-ledger-v1"
+                || adapter["id"] == "yaml-directory-v1"
+                || adapter["id"] == "markdown-ledger-v1"
         );
-        if adapter["id"] == "yaml-ledger-v1" {
+        if adapter["id"] == "yaml-ledger-v1" || adapter["id"] == "yaml-directory-v1" {
             assert_eq!(adapter["write_mode"], "lossless_supported_fields");
         } else if adapter["id"] == "markdown-ledger-v1" {
             assert_eq!(adapter["write_mode"], "stable_id_table_or_checklist");

@@ -46,7 +46,7 @@ fn finding(
 }
 
 /// Findings that advise and never fail `doctor`: a project that was healthy for the exit code stays so.
-pub(crate) const ADVISORY_FINDINGS: &[&str] = &["claim_without_expiry"];
+pub(crate) const ADVISORY_FINDINGS: &[&str] = &["claim_without_expiry", "host_adapter_outdated"];
 
 /// Inspect current files without calling the source indexer or changing retained freshness.
 pub fn diagnose_project(
@@ -129,6 +129,15 @@ pub fn diagnose_project(
             error,
         ));
     }
+    if let Err(error) = awr_source::GatePolicy::load(&root) {
+        report.findings.push(finding(
+            "gates_policy_unreadable",
+            "error",
+            "policy",
+            awr_source::GATES_FILE,
+            error,
+        ));
+    }
     if let Some(manifest) = &manifest {
         inspect_sources(&store, project.id, &root, manifest, &mut report)?;
     }
@@ -140,6 +149,7 @@ pub fn diagnose_project(
         max_bytes,
         &mut report,
     )?;
+    inspect_host_adapters(&root, &mut report);
     let final_revision = store.project(project.id)?.project_revision;
     report.observed_final_revision = Some(final_revision);
     if final_revision != inspected.project_revision {
@@ -166,6 +176,40 @@ pub fn diagnose_project(
             .iter()
             .any(|f| f.severity != "info" && !ADVISORY_FINDINGS.contains(&f.code.as_str()));
     Ok(report)
+}
+
+fn inspect_host_adapters(root: &Path, report: &mut ProjectDoctorReport) {
+    match crate::host_adapter::installation::inspect_host_adapters(root, None) {
+        Ok(adapters) => {
+            let enabled = adapters
+                .iter()
+                .any(|a| a.write_gate != "off" || a.completion_reminder);
+            if enabled && !adapters.iter().any(|a| a.installed) {
+                report.findings.push(finding("host_adapter_missing", "info", "host_adapter", "project", "Hook gates are enabled; preview an adapter with awr client install --client claude or --client codex."));
+            }
+            for adapter in adapters.into_iter().filter(|a| a.installed) {
+                if adapter.outdated {
+                    report.findings.push(finding("host_adapter_outdated", "warning", "host_adapter", &adapter.client, "Project hooks use an older adapter or a work-specific command; preview client install to update them."));
+                }
+                if adapter.observed_at.is_none() {
+                    report.findings.push(finding(
+                        "host_adapter_inactive",
+                        "info",
+                        "host_adapter",
+                        &adapter.client,
+                        "Project hooks are installed; a receiver event has not been observed.",
+                    ));
+                }
+            }
+        }
+        Err(error) => report.findings.push(finding(
+            "host_adapter_unreadable",
+            "warning",
+            "host_adapter",
+            "project",
+            error,
+        )),
+    }
 }
 
 fn inspect_sources(
@@ -372,6 +416,7 @@ fn inspect_artifacts(
             )),
         }
     }
+    inspect_check_logs(store, project, root, cap, report, &mut registered)?;
     let directory = root.join(".awr/artifacts");
     match fs::symlink_metadata(&directory) {
         Ok(_) => {}
@@ -411,6 +456,104 @@ fn inspect_artifacts(
             directory.display(),
             error,
         ));
+    }
+    Ok(())
+}
+
+/// Check logs are journal-backed files, distinct from imported report artifacts.
+fn inspect_check_logs(
+    store: &Store,
+    project: Id,
+    root: &Path,
+    cap: u64,
+    report: &mut ProjectDoctorReport,
+    registered: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    let observations = store.check_log_observations(project)?;
+    if observations.is_empty() {
+        return Ok(());
+    }
+    let base = root.join(".awr/artifacts/checks");
+    let mut known = BTreeSet::new();
+    for observation in observations {
+        let directory = root.join(&observation.log_dir);
+        for (name, expected) in [
+            ("stdout.log", observation.stdout_sha256),
+            ("stderr.log", observation.stderr_sha256),
+        ] {
+            let path = directory.join(name);
+            let result = (|| -> Result<String> {
+                let resolved = path.canonicalize()?;
+                if !resolved.starts_with(root)
+                    || fs::symlink_metadata(&path)?.file_type().is_symlink()
+                {
+                    return Err(Error::RuleViolation(
+                        "check log escapes managed storage".into(),
+                    ));
+                }
+                hash_file(&path, fs::metadata(&path)?.len(), cap)
+            })();
+            match result {
+                Ok(actual) if actual == expected => (),
+                Ok(_) => report.findings.push(finding(
+                    "check_log_digest_mismatch",
+                    "error",
+                    "check_log",
+                    path.display(),
+                    "Check log differs from its recorded digest.",
+                )),
+                Err(error) => report.findings.push(finding(
+                    "check_log_unavailable",
+                    "error",
+                    "check_log",
+                    path.display(),
+                    error,
+                )),
+            }
+            known.insert(path);
+        }
+        let mut ancestor = Some(directory.as_path());
+        while let Some(path) = ancestor {
+            if !path.starts_with(&base) {
+                break;
+            }
+            known.insert(path.to_path_buf());
+            ancestor = path.parent();
+        }
+    }
+    registered.insert(base.clone());
+    let mut pending = vec![base];
+    while let Some(directory) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) => {
+                report.findings.push(finding(
+                    "check_log_unavailable",
+                    "error",
+                    "check_log",
+                    directory.display(),
+                    error,
+                ));
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if !known.contains(&path) {
+                report.findings.push(finding("orphan_artifact", "warning", "check_log", path.display(), "Check storage entry has no recorded check. Preserve it until its writer is checked."));
+            } else if entry.file_type()?.is_symlink() {
+                report.findings.push(finding(
+                    "check_log_unavailable",
+                    "error",
+                    "check_log",
+                    path.display(),
+                    "Check storage must not contain symbolic links.",
+                ));
+            } else if entry.file_type()?.is_dir() {
+                pending.push(path);
+            }
+        }
     }
     Ok(())
 }

@@ -1,7 +1,7 @@
 use crate::error::{PgError, PgResult};
 use tokio_postgres::Client;
 
-pub const EXPECTED_SCHEMA_VERSION: i32 = 59;
+pub const EXPECTED_SCHEMA_VERSION: i32 = 70;
 const MIGRATIONS: &[(&str, i32)] = &[
     (include_str!("../migrations/20260917000001_init.sql"), 1),
     (
@@ -235,6 +235,43 @@ const MIGRATIONS: &[(&str, i32)] = &[
     (
         include_str!("../migrations/20261103000059_task_definition_cancelled.sql"),
         59,
+    ),
+    (
+        include_str!("../migrations/20261108000060_delivery_route_templates.sql"),
+        60,
+    ),
+    (
+        include_str!("../migrations/20261115000061_ordinary_decisions.sql"),
+        61,
+    ),
+    (
+        include_str!("../migrations/20261115000062_project_directory.sql"),
+        62,
+    ),
+    (
+        include_str!("../migrations/20261115000063_planning_rejections.sql"),
+        63,
+    ),
+    (
+        include_str!("../migrations/20261115000064_project_period_updates.sql"),
+        64,
+    ),
+    (
+        include_str!("../migrations/20261119000065_project_update_fact_snapshots.sql"),
+        65,
+    ),
+    (
+        include_str!("../migrations/20261119000066_portfolio_read_policies.sql"),
+        66,
+    ),
+    (include_str!("../migrations/20261122000067_lessons.sql"), 67),
+    (
+        include_str!("../migrations/20261122000068_credential_client_name.sql"),
+        68,
+    ),
+    (
+        include_str!("../migrations/20261123000070_review_requested_reviewer.sql"),
+        70,
     ),
 ];
 

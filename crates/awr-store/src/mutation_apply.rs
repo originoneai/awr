@@ -185,6 +185,10 @@ impl Store {
             event.payload=json!({"proposal_id":id,"source_id":proposal.source_id,"attempt_event_id":attempt_id,"write_plan_id":attempt.plan.id,"before_fingerprint":attempt.plan.before_fingerprint,"after_fingerprint":attempt.plan.after_fingerprint,"target_after_hash":attempt.plan.target_after_hash,"source_revision":target.source.revision,"target_revision":meta.revision,"actor":actor,"reason":reason});
             if let Some(host)=&patch.host_edit {
                 event.payload["host_edit"]=json!(host);
+                if host.action==HostEditAction::CancelWork {
+                    event.event_type="work.cancelled".into();
+                    event.summary="Cancelled work at the user's request".into();
+                }
                 if host.action==HostEditAction::ActivateDraft {
                     event.event_type="work.draft_activated".into();
                     event.summary="Explicitly activated source-declared draft".into();
@@ -197,6 +201,9 @@ impl Store {
             if let Some(binding)=patch.work_action {
                 event.event_type=binding.action.event_type().into();
                 event.summary=format!("Verified source work action {:?}",binding.action);
+                if let Some(gate) = binding.completion.as_ref().and_then(|c| c.check_gate.as_ref()) {
+                    event.payload["check_gate"]=json!(gate);
+                }
                 event.payload["work_action"]=json!(binding);
                 event.payload["action_reason"]=json!(patch.intent);
                 event.payload["creating_session_id"]=json!(proposal.created_by_session);

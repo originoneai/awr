@@ -1,6 +1,7 @@
 {
   "contract_id": "awr-native-platforms",
-  "version": "1.5.0",
+  "version": "1.10.0",
+  "workflow_runs": 12,
   "work_item": "AWR-QA-004",
   "rust_version": "1.93.1",
   "command_timeout_seconds": 1800,
@@ -10,7 +11,7 @@
     {"id": "macos-x64", "runner": "macos-15-intel", "system": "Darwin", "machine": "x86_64", "rust_host": "x86_64-apple-darwin", "gate_timeout_seconds": {"workspace": 3600}},
     {"id": "linux-x64", "runner": "ubuntu-24.04", "system": "Linux", "machine": "x86_64", "rust_host": "x86_64-unknown-linux-gnu"},
     {"id": "linux-arm64", "runner": "ubuntu-24.04-arm", "system": "Linux", "machine": "arm64", "rust_host": "aarch64-unknown-linux-gnu"},
-    {"id": "windows-x64", "runner": "windows-2025", "system": "Windows", "machine": "x86_64", "rust_host": "x86_64-pc-windows-msvc"}
+    {"id": "windows-x64", "runner": "windows-2025", "system": "Windows", "machine": "x86_64", "rust_host": "x86_64-pc-windows-msvc", "gate_timeout_seconds": {"workspace": 3600}}
   ],
   "workspace_members": [
     "awr-cli",
@@ -28,7 +29,14 @@
     "awr-workspace"
   ],
   "required_gates": ["environment", "runner_tests", "build", "ignored_inventory", "workspace", "doctests", "crash_recovery", "cli_mcp_parity", "cli_lifecycle", "native_cli", "workflow_oracle", "workflow_scenarios", "format", "source_unchanged"],
+  "platform_required_gates": {"linux-x64": ["doc_commands"]},
+  "cli_mcp_parity": {"tests_run": 14, "tools_exercised": 14},
   "ignored_tests": [
+    "admission_check_process_fixture",
+    "check_process_fixture",
+    "checked_work::checked_draft_process_fixture",
+    "checked_work::checked_draft_process_fixture",
+    "verify_process_fixture",
     "fixture_contender",
     "fixture_wal_writer",
     "mutation_apply::recovery_tests::fixture_worker",
@@ -39,6 +47,10 @@
     "slow_child"
   ],
   "ignored_routes": {
+    "admission_check_process_fixture": "work_admission_cli parents launch this native fixture through declared direct checks to record failed or passing baselines and verify admission oracle renewal; fixture invocations are not additional business scenarios",
+    "check_process_fixture": "work_check_cli parents launch this native fixture through declared direct checks to observe pass/fail results, oracle changes and timeout cleanup; fixture invocations are not additional business scenarios",
+    "checked_work::checked_draft_process_fixture": "golden_paths_cli and governance_overhead_cli parents launch their own native assertion fixture through declared checks to compare the draft output with its oracle; the two inventory entries are subprocess helpers, not additional business scenarios",
+    "verify_process_fixture": "verify_cli parents launch this native fixture through declared direct checks to verify baseline failure, acceptance results and database-free reruns; fixture invocations are not additional business scenarios",
     "fixture_contender": "workspace parents launch isolated claim contenders",
     "fixture_wal_writer": "workspace parents launch and kill isolated committed/uncommitted WAL writers",
     "mutation_apply::recovery_tests::fixture_worker": "workspace and crash_recovery parents launch isolated mutation writers",

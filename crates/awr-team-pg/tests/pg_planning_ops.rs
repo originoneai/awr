@@ -8,8 +8,9 @@ use awr_team::{
     DraftChange, DraftDefinitionState, DraftOpKind, OrdinaryPlanningSelfApprovePolicy, TaskDraft,
 };
 use awr_team_pg::{
-    PgError, PlanningApproveRequest, PlanningDraftRequest, PlanningPublishRequest,
-    PlanningSuggestRequest, SourceStore, WorkstreamQuery, WorkstreamReadStore,
+    DraftCandidateCreate, PgError, PlanningApproveRequest, PlanningDraftRequest,
+    PlanningPublishRequest, PlanningRejectRequest, PlanningSuggestRequest, SourceStore,
+    WorkstreamQuery, WorkstreamReadStore,
 };
 use fixture::*;
 use serde_json::json;
@@ -195,6 +196,7 @@ fn task(id: &str, title: &str) -> TaskDraft {
         hard_rules: None,
         verification_requirements: None,
         execution_settlement: None,
+        examples: None,
         definition_state: DraftDefinitionState::Draft,
         workstream: None,
         split_from: None,
@@ -219,6 +221,497 @@ fn create_req(request_id: &str, work_id: &str) -> PlanningDraftRequest {
         self_approve_policy: Some(OrdinaryPlanningSelfApprovePolicy::ordinary_default()),
         author_person_id: Some("agent".into()),
     }
+}
+
+async fn rejection_draft(store: &SourceStore, request: &str) -> PlanningRejectRequest {
+    let mut create = create_req(request, request);
+    create.changes[0].after.workstream = Some("00000000000000000000000001".into());
+    let created = store
+        .planning_draft(TENANT, PROJECT, A, &create)
+        .await
+        .unwrap();
+    PlanningRejectRequest {
+        protocol_version: 1,
+        request_id: format!("{request}-reject"),
+        candidate_id: created["result"]["candidate_id"].as_str().unwrap().into(),
+        candidate_digest: created["result"]["candidate_digest"]
+            .as_str()
+            .unwrap()
+            .into(),
+        reason: "Clarify the acceptance criteria before adding this work".into(),
+        author_person_id: None,
+    }
+}
+
+#[tokio::test]
+async fn planning_rejection_is_terminal_attributed_observable_and_exactly_recoverable() {
+    let (_g, admin, db, read) = setup().await;
+    elev_maintainer(&admin).await;
+    let store = SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let req = rejection_draft(&store, "reject-lifecycle").await;
+    let before: i64 = admin
+        .query_one("SELECT count(*) FROM awr_team.source_snapshots", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let first = store
+        .planning_reject(TENANT, PROJECT, A, &req)
+        .await
+        .unwrap();
+    let result = &first["result"];
+    assert_eq!(result["state"], "rejected");
+    assert_eq!(result["reason"], req.reason);
+    assert_eq!(result["reviewer_actor_id"], "agent");
+    assert_eq!(result["reviewer_client_id"], "cli-a");
+    assert!(result["decided_at_unix_ms"].as_i64().unwrap() > 0);
+    let replay = store
+        .planning_reject(TENANT, PROJECT, A, &req)
+        .await
+        .unwrap();
+    assert_eq!(replay["already_recorded"], true);
+    assert_eq!(&replay["result"], result);
+    let mut changed = req.clone();
+    changed.reason = "Another decision".into();
+    assert!(matches!(
+        store.planning_reject(TENANT, PROJECT, A, &changed).await,
+        Err(PgError::IdempotencyConflict)
+    ));
+    changed = req.clone();
+    changed.request_id.push_str("-another");
+    let refused = store
+        .planning_reject(TENANT, PROJECT, A, &changed)
+        .await
+        .unwrap();
+    assert_eq!(refused["result"]["code"], "PlanningCandidateClosed");
+    assert_eq!(refused["result"]["decision_written"], false);
+
+    // Reproduce a committed domain decision whose final command response was lost.
+    admin
+        .execute(
+            "UPDATE awr_team.planning_command_receipts SET status='reserved',
+        result_json=jsonb_build_object('domain_id',$4::text,'status','reserved')
+        WHERE tenant_id=$1 AND project_id=$2 AND request_id=$3",
+            &[&TENANT, &PROJECT, &req.request_id, &req.candidate_id],
+        )
+        .await
+        .unwrap();
+    let recovered = store
+        .planning_reject(TENANT, PROJECT, A, &req)
+        .await
+        .unwrap();
+    assert_eq!(&recovered["result"], result);
+    let counts = admin
+        .query_one(
+            "SELECT (SELECT count(*) FROM awr_team.planning_rejections),
+        (SELECT count(*) FROM awr_team.ops_audit_records WHERE action='planning.reject'),
+        (SELECT count(*) FROM awr_team.planning_approvals),
+        (SELECT count(*) FROM awr_team.planning_publish_receipts),
+        (SELECT count(*) FROM awr_team.source_snapshots)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts.get::<_, i64>(0), 1);
+    assert_eq!(counts.get::<_, i64>(1), 1);
+    assert_eq!(counts.get::<_, i64>(2), 0);
+    assert_eq!(counts.get::<_, i64>(3), 0);
+    assert_eq!(counts.get::<_, i64>(4), before);
+
+    let page = read
+        .query(
+            TENANT,
+            PROJECT,
+            A,
+            serde_json::from_value(json!({
+                "protocol_version":1,"op":"planning.candidates","workstream_id":"00000000000000000000000001"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let item = &page["data"]["items"][0];
+    assert_eq!(item["state"], "rejected");
+    assert_eq!(item["rejection"]["value"]["reason"], req.reason);
+    assert_eq!(
+        item["rejection"]["value"]["actor_id"],
+        result["reviewer_actor_id"]
+    );
+    assert_eq!(
+        item["rejection"]["value"]["at_unix_ms"],
+        result["decided_at_unix_ms"]
+    );
+    assert!(item["rejection"]["reason"].is_null());
+    let approval = PlanningApproveRequest {
+        protocol_version: 1,
+        request_id: "reject-approve".into(),
+        candidate_id: req.candidate_id.clone(),
+        candidate_digest: req.candidate_digest.clone(),
+        author_person_id: None,
+    };
+    let refused = store
+        .planning_approve(TENANT, PROJECT, A, &approval)
+        .await
+        .unwrap();
+    assert_eq!(refused["result"]["code"], "PlanningCandidateClosed");
+    assert_eq!(refused["result"]["approval_written"], false);
+    assert!(
+        store
+            .edit_planning_candidate(
+                TENANT,
+                PROJECT,
+                A,
+                &req.candidate_id,
+                vec![DraftChange {
+                    op: DraftOpKind::CreateTask,
+                    before: None,
+                    after: task("another", "Another task")
+                }]
+            )
+            .await
+            .is_err()
+    );
+    let after = store
+        .preview_planning_candidate(TENANT, PROJECT, A, &req.candidate_id)
+        .await
+        .unwrap();
+    assert_eq!(after["state"], "rejected");
+    assert_eq!(after["diff"]["candidate_digest"], req.candidate_digest);
+    admin
+        .batch_execute(
+            "UPDATE awr_team.workstream_grants SET active=false,
+        grant_version=grant_version+1 WHERE client_id='cli-a'",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.planning_reject(TENANT, PROJECT, A, &req).await,
+        Err(PgError::Forbidden)
+    ));
+    admin
+        .batch_execute(
+            "UPDATE awr_team.workstream_grants SET active=true,
+        grant_version=grant_version+1 WHERE client_id='cli-a'",
+        )
+        .await
+        .unwrap();
+    admin
+        .batch_execute(
+            "UPDATE awr_team.project_memberships SET role='developer',
+        membership_version=membership_version+1 WHERE actor_id='agent'",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.planning_reject(TENANT, PROJECT, A, &req).await,
+        Err(PgError::Forbidden)
+    ));
+}
+
+#[tokio::test]
+async fn planning_rejection_checks_input_and_current_digest_without_recording_a_decision_on_refusal()
+ {
+    let (_g, admin, db, _) = setup().await;
+    elev_maintainer(&admin).await;
+    let store = SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let req = rejection_draft(&store, "reject-invalid").await;
+    let mut forged = req.clone();
+    forged.author_person_id = Some("another-person".into());
+    assert!(
+        store
+            .planning_reject(TENANT, PROJECT, A, &forged)
+            .await
+            .is_err()
+    );
+    let mut outside = req.clone();
+    outside.request_id.push_str("-outside");
+    assert!(matches!(
+        store.planning_reject(TENANT, PROJECT, B, &outside).await,
+        Err(PgError::Forbidden)
+    ));
+    for reason in [" ".into(), "x\0y".into(), "界".repeat(1366)] {
+        let mut invalid = req.clone();
+        invalid.reason = reason;
+        assert!(
+            store
+                .planning_reject(TENANT, PROJECT, A, &invalid)
+                .await
+                .is_err()
+        );
+    }
+    let mut stale = req.clone();
+    stale.candidate_digest = "0".repeat(64);
+    let refused = store
+        .planning_reject(TENANT, PROJECT, A, &stale)
+        .await
+        .unwrap();
+    assert_eq!(refused["result"]["outcome"], "known_rejection");
+    assert_eq!(refused["result"]["code"], "PlanningCandidateChanged");
+    assert_eq!(refused["result"]["decision_written"], false);
+    let outcome = store
+        .get_planning_command_receipt(TENANT, PROJECT, A, &stale.request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome["already_recorded"], true);
+    assert_eq!(outcome["result"]["result"], refused["result"]);
+    let replay = store
+        .planning_reject(TENANT, PROJECT, A, &stale)
+        .await
+        .unwrap();
+    assert_eq!(replay["result"], refused["result"]);
+    assert!(matches!(
+        store.planning_reject(TENANT, PROJECT, A, &req).await,
+        Err(PgError::IdempotencyConflict)
+    ));
+    let count: i64 = admin
+        .query_one("SELECT count(*) FROM awr_team.planning_rejections", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 0);
+    assert_eq!(
+        store
+            .preview_planning_candidate(TENANT, PROJECT, A, &req.candidate_id)
+            .await
+            .unwrap()["state"],
+        "drafting"
+    );
+}
+
+#[tokio::test]
+async fn approval_and_rejection_have_only_one_winner_and_duplicate_rejection_reuses_one_decision() {
+    let (_g, admin, db, _) = setup().await;
+    elev_maintainer(&admin).await;
+    let store = SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let req = rejection_draft(&store, "reject-race").await;
+    let approval = PlanningApproveRequest {
+        protocol_version: 1,
+        request_id: "approve-race".into(),
+        candidate_id: req.candidate_id.clone(),
+        candidate_digest: req.candidate_digest.clone(),
+        author_person_id: None,
+    };
+    let (approved, rejected) = tokio::join!(
+        store.planning_approve(TENANT, PROJECT, A, &approval),
+        store.planning_reject(TENANT, PROJECT, A, &req)
+    );
+    let approved = approved.unwrap();
+    let rejected = rejected.unwrap();
+    assert_ne!(
+        approved["result"]["state"] == "approved",
+        rejected["result"]["state"] == "rejected",
+        "exactly one decision must win"
+    );
+    assert_ne!(
+        approved["result"]["outcome"] == "known_rejection",
+        rejected["result"]["outcome"] == "known_rejection",
+        "the losing attempt must record a definitive refusal"
+    );
+    for (request, expected) in [
+        (&approval.request_id, &approved),
+        (&req.request_id, &rejected),
+    ] {
+        let outcome = store
+            .get_planning_command_receipt(TENANT, PROJECT, A, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome["already_recorded"], true);
+        assert_eq!(outcome["result"]["result"], expected["result"]);
+    }
+    assert_eq!(
+        store
+            .planning_approve(TENANT, PROJECT, A, &approval)
+            .await
+            .unwrap()["result"],
+        approved["result"]
+    );
+    assert_eq!(
+        store
+            .planning_reject(TENANT, PROJECT, A, &req)
+            .await
+            .unwrap()["result"],
+        rejected["result"]
+    );
+    let req = rejection_draft(&store, "reject-replay-race").await;
+    let (left, right) = tokio::join!(
+        store.planning_reject(TENANT, PROJECT, A, &req),
+        store.planning_reject(TENANT, PROJECT, A, &req)
+    );
+    assert_eq!(left.unwrap()["result"], right.unwrap()["result"]);
+    let count: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM awr_team.planning_rejections WHERE candidate_id=$1",
+            &[&req.candidate_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn committed_planning_decisions_already_have_a_completed_command_receipt() {
+    let (_guard, admin, db, _) = setup().await;
+    elev_maintainer(&admin).await;
+    let store = SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    // The deferred assertion runs inside the decision commit, before the
+    // command layer can finalize a separate transaction or return a response.
+    admin
+        .batch_execute(
+            "CREATE FUNCTION awr_team.check_decision_receipt() RETURNS trigger
+             LANGUAGE plpgsql AS $$ BEGIN
+               IF EXISTS (SELECT 1 FROM awr_team.planning_command_receipts
+                          WHERE status='reserved' AND result_json->>'domain_id'=NEW.id) THEN
+                 RAISE EXCEPTION 'decision committed with an unresolved command';
+               END IF;
+               RETURN NEW;
+             END $$;
+             CREATE CONSTRAINT TRIGGER require_decision_receipt
+             AFTER UPDATE ON awr_team.planning_candidates DEFERRABLE INITIALLY DEFERRED
+             FOR EACH ROW WHEN (NEW.state IN ('approved','rejected'))
+             EXECUTE FUNCTION awr_team.check_decision_receipt()",
+        )
+        .await
+        .unwrap();
+    for approve in [true, false] {
+        let req = rejection_draft(&store, &format!("atomic-decision-{approve}")).await;
+        let result = if approve {
+            store
+                .planning_approve(
+                    TENANT,
+                    PROJECT,
+                    A,
+                    &PlanningApproveRequest {
+                        protocol_version: 1,
+                        request_id: req.request_id.clone(),
+                        candidate_id: req.candidate_id.clone(),
+                        candidate_digest: req.candidate_digest.clone(),
+                        author_person_id: None,
+                    },
+                )
+                .await
+        } else {
+            store.planning_reject(TENANT, PROJECT, A, &req).await
+        }
+        .unwrap();
+        assert_eq!(
+            result["result"]["state"],
+            if approve { "approved" } else { "rejected" }
+        );
+        let outcome = store
+            .get_planning_command_receipt(TENANT, PROJECT, A, &req.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome["already_recorded"], true);
+        assert_eq!(outcome["result"]["result"], result["result"]);
+    }
+}
+
+#[tokio::test]
+async fn repeated_new_work_ids_authorize_every_declared_workstream() {
+    let (_guard, admin, db, _) = setup().await;
+    elev_maintainer(&admin).await;
+    let store = SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    for selectors in [["alpha", "private-beta"], ["private-beta", "alpha"]] {
+        let mut request = create_req(&format!("denied-{}", selectors[0]), "new-shared-id");
+        let mut other = request.changes[0].clone();
+        request.changes[0].after.workstream = Some(selectors[0].into());
+        other.after.workstream = Some(selectors[1].into());
+        request.changes.push(other);
+        assert!(matches!(
+            store.planning_draft(TENANT, PROJECT, A, &request).await,
+            Err(PgError::Forbidden)
+        ));
+    }
+    let counts = admin
+        .query_one(
+            "SELECT (SELECT count(*) FROM awr_team.planning_candidates),
+                    (SELECT count(*) FROM awr_team.planning_command_receipts)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        counts.get::<_, i64>(0),
+        0,
+        "denied targets create no candidate"
+    );
+    assert_eq!(
+        counts.get::<_, i64>(1),
+        0,
+        "denied targets reserve no request"
+    );
+    admin
+        .batch_execute(
+            "INSERT INTO awr_team.workstream_grants(tenant_id,project_id,actor_id,client_id,
+             workstream_id,authority_version,can_read,can_write,active)
+             VALUES('reader-tenant','reader-project','agent','cli-a',
+                    '00000000000000000000000002',1,true,true,true)",
+        )
+        .await
+        .unwrap();
+    let mut candidates = Vec::new();
+    for selectors in [["alpha", "private-beta"], ["private-beta", "alpha"]] {
+        let mut request = create_req(&format!("repeated-{}", selectors[0]), "new-shared-id");
+        let mut other = request.changes[0].clone();
+        request.changes[0].after.workstream = Some(selectors[0].into());
+        other.after.workstream = Some(selectors[1].into());
+        request.changes.push(other);
+        let created = store
+            .planning_draft(TENANT, PROJECT, A, &request)
+            .await
+            .unwrap();
+        candidates.push(PlanningRejectRequest {
+            protocol_version: 1,
+            request_id: format!("{}-decision", request.request_id),
+            candidate_id: created["result"]["candidate_id"].as_str().unwrap().into(),
+            candidate_digest: created["result"]["candidate_digest"]
+                .as_str()
+                .unwrap()
+                .into(),
+            reason: "Clarify the proposed work".into(),
+            author_person_id: None,
+        });
+    }
+    admin
+        .batch_execute(
+            "UPDATE awr_team.workstream_grants SET active=false, grant_version=grant_version+1
+             WHERE client_id='cli-a' AND workstream_id='00000000000000000000000002'",
+        )
+        .await
+        .unwrap();
+    for candidate in candidates {
+        assert!(matches!(
+            store
+                .preview_planning_candidate(TENANT, PROJECT, A, &candidate.candidate_id)
+                .await,
+            Err(PgError::Forbidden)
+        ));
+        assert!(matches!(
+            store.planning_reject(TENANT, PROJECT, A, &candidate).await,
+            Err(PgError::Forbidden)
+        ));
+        let count: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM awr_team.planning_command_receipts WHERE request_id=$1",
+                &[&candidate.request_id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            count, 0,
+            "an unreadable candidate cannot reserve a decision"
+        );
+    }
+    let count: i64 = admin
+        .query_one("SELECT count(*) FROM awr_team.planning_rejections", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 0);
 }
 
 #[tokio::test]
@@ -454,6 +947,143 @@ async fn reserved_edit_resume_does_not_bump_revision_again() {
         .unwrap()
         .get(0);
     assert_eq!(revision, 2);
+}
+
+#[tokio::test]
+async fn stale_approval_records_known_rejection_and_recovers_on_fresh_draft() {
+    let (_guard, admin, db, read) = setup().await;
+    elev_maintainer(&admin).await;
+    let store = SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let created = store
+        .planning_draft(
+            TENANT,
+            PROJECT,
+            A,
+            &create_req("before-source-change", "RECOVER-PLAN"),
+        )
+        .await
+        .unwrap();
+    let candidate_id = created["result"]["candidate_id"].as_str().unwrap();
+    let candidate_digest = created["result"]["candidate_digest"].as_str().unwrap();
+    admin
+        .batch_execute(
+            "UPDATE awr_team.source_snapshots
+             SET manifest_digest='sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+             WHERE tenant_id='reader-tenant' AND project_id='reader-project'
+               AND id=(SELECT active_snapshot_id FROM awr_team.projects
+                       WHERE tenant_id='reader-tenant' AND id='reader-project')",
+        )
+        .await
+        .unwrap();
+    let request = PlanningApproveRequest {
+        protocol_version: 1,
+        request_id: "approve-stale-plan".into(),
+        candidate_id: candidate_id.into(),
+        candidate_digest: candidate_digest.into(),
+        author_person_id: Some("agent".into()),
+    };
+    let (left, right) = tokio::join!(
+        store.planning_approve(TENANT, PROJECT, A, &request),
+        store.planning_approve(TENANT, PROJECT, A, &request),
+    );
+    let first = left.expect("a verified pre-write refusal must have a durable outcome");
+    let replay = right.unwrap();
+    assert_eq!(first["result"]["outcome"], "known_rejection");
+    assert_eq!(first["result"]["code"], "PlanningBaselineChanged");
+    assert_eq!(first["result"]["approval_written"], false);
+    assert_eq!(
+        first["result"]["guidance"]["action"]["op"],
+        "planning.preview"
+    );
+    assert_eq!(
+        first["result"]["guidance"]["action"]["candidate_id"],
+        candidate_id
+    );
+    assert!(first["result"].to_string().len() < 2000);
+    assert_eq!(first["result"], replay["result"]);
+    assert_eq!(first["request_hash"], replay["request_hash"]);
+    let state = admin
+        .query_one(
+            "SELECT state,(SELECT count(*) FROM awr_team.planning_approvals WHERE candidate_id=$1)
+             FROM awr_team.planning_candidates WHERE id=$1",
+            &[&candidate_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.get::<_, String>(0), "drafting");
+    assert_eq!(state.get::<_, i64>(1), 0);
+    let query: WorkstreamQuery = serde_json::from_value(json!({
+        "protocol_version":1,"op":"planning.outcome","request_id":request.request_id
+    }))
+    .unwrap();
+    let observed = read.query(TENANT, PROJECT, A, query).await.unwrap();
+    assert_eq!(observed["data"]["already_recorded"], true);
+    assert_eq!(observed["data"]["result"]["result"], first["result"]);
+    let mut changed = request.clone();
+    changed.candidate_digest = "b".repeat(64);
+    assert!(matches!(
+        store.planning_approve(TENANT, PROJECT, A, &changed).await,
+        Err(PgError::IdempotencyConflict)
+    ));
+
+    // A new draft binds the current source; the rejected attempt cannot approve it.
+    let fresh = store
+        .planning_draft(
+            TENANT,
+            PROJECT,
+            A,
+            &create_req("after-source-change", "RECOVER-PLAN"),
+        )
+        .await
+        .unwrap();
+    let fresh_id = fresh["result"]["candidate_id"].as_str().unwrap();
+    let fresh_request = PlanningApproveRequest {
+        request_id: "approve-current-plan".into(),
+        candidate_id: fresh_id.into(),
+        candidate_digest: fresh["result"]["candidate_digest"].as_str().unwrap().into(),
+        ..request.clone()
+    };
+    let approved = store
+        .planning_approve(TENANT, PROJECT, A, &fresh_request)
+        .await
+        .unwrap();
+    assert_eq!(approved["result"]["state"], "approved");
+    assert!(approved["result"]["approval_id"].is_string());
+
+    // Lost response after an actual approval still recovers that proof, even
+    // when a later source change would prevent another approval now.
+    rewind_receipt(
+        &admin,
+        &fresh_request.request_id,
+        "planning.approve",
+        fresh_id,
+        None,
+    )
+    .await;
+    admin
+        .batch_execute(
+            "UPDATE awr_team.source_snapshots
+             SET manifest_digest='sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+             WHERE tenant_id='reader-tenant' AND project_id='reader-project'
+               AND id=(SELECT active_snapshot_id FROM awr_team.projects
+                       WHERE tenant_id='reader-tenant' AND id='reader-project')",
+        )
+        .await
+        .unwrap();
+    let recovered = store
+        .planning_approve(TENANT, PROJECT, A, &fresh_request)
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered["result"]["approval_id"],
+        approved["result"]["approval_id"]
+    );
+    assert_eq!(recovered["result"]["state"], "approved");
+    let old = store
+        .planning_approve(TENANT, PROJECT, A, &request)
+        .await
+        .unwrap();
+    assert_eq!(old["result"], first["result"]);
 }
 
 #[tokio::test]
@@ -785,4 +1415,468 @@ async fn reserved_outcome_exposes_pending_state_without_claiming_an_effect() {
             .unwrap()["already_recorded"],
         true
     );
+}
+
+// AWR-TFQ-023: a create that names an existing candidate_id resumes only the same creation.
+
+/// Stored facts of a candidate that a refused create must leave untouched.
+async fn candidate_row(admin: &tokio_postgres::Client, candidate_id: &str) -> serde_json::Value {
+    let row = admin
+        .query_one(
+            "SELECT changes_json, draft_revision, candidate_digest, state, updated_at::text,
+                    suggestion_ids, allowed_spec_roots, project_goal_keys, self_approve_policy_json
+             FROM awr_team.planning_candidates
+             WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            &[&TENANT, &PROJECT, &candidate_id],
+        )
+        .await
+        .unwrap();
+    json!({
+        "changes_json": row.get::<_, serde_json::Value>(0),
+        "draft_revision": row.get::<_, i32>(1),
+        "candidate_digest": row.get::<_, String>(2),
+        "state": row.get::<_, String>(3),
+        "updated_at": row.get::<_, String>(4),
+        "suggestion_ids": row.get::<_, serde_json::Value>(5),
+        "allowed_spec_roots": row.get::<_, serde_json::Value>(6),
+        "project_goal_keys": row.get::<_, serde_json::Value>(7),
+        "self_approve_policy_json": row.get::<_, serde_json::Value>(8),
+    })
+}
+
+/// Row counts of every table a planning create writes.
+async fn planning_write_counts(admin: &tokio_postgres::Client) -> Vec<i64> {
+    let mut counts = Vec::new();
+    for table in [
+        "planning_candidates",
+        "planning_candidate_history",
+        "planning_command_receipts",
+        "ops_audit_records",
+        "events",
+    ] {
+        let count: i64 = admin
+            .query_one(&format!("SELECT count(*) FROM awr_team.{table}"), &[])
+            .await
+            .unwrap()
+            .get(0);
+        counts.push(count);
+    }
+    counts
+}
+
+fn create_with_candidate(
+    request_id: &str,
+    candidate_id: &str,
+    work_id: &str,
+) -> PlanningDraftRequest {
+    let mut req = create_req(request_id, work_id);
+    req.candidate_id = Some(candidate_id.into());
+    req
+}
+
+fn assert_candidate_exists_refusal(
+    err: &PgError,
+    existing: &serde_json::Value,
+    candidate_id: &str,
+    differs_in: serde_json::Value,
+) {
+    let diagnostic = err
+        .planning_input_diagnostic()
+        .unwrap_or_else(|| panic!("expected the candidate-exists diagnostic, got {err:?}"));
+    assert_eq!(diagnostic["code"], "InvalidInput");
+    assert_eq!(
+        diagnostic["reason"],
+        "candidate_exists_with_different_request"
+    );
+    assert_eq!(diagnostic["invalid_field"], "/candidate_id");
+    assert_eq!(diagnostic["request_reserved"], false);
+    assert_eq!(diagnostic["candidate_changed"], false);
+    assert_eq!(diagnostic["differs_in"], differs_in);
+    assert_eq!(diagnostic["candidate_id"], candidate_id);
+    assert_eq!(diagnostic["draft_revision"], existing["draft_revision"]);
+    assert_eq!(diagnostic["candidate_digest"], existing["candidate_digest"]);
+    assert_eq!(diagnostic["state"], existing["state"]);
+    let next = diagnostic["next_step"].as_str().unwrap();
+    assert!(
+        next.contains("mode edit") && next.contains(candidate_id),
+        "{next}"
+    );
+    assert!(
+        next.contains("new candidate_id") && next.contains("was not changed"),
+        "{next}"
+    );
+}
+
+#[tokio::test]
+async fn create_reusing_a_candidate_id_with_different_changes_is_refused_before_any_write() {
+    let (_g, admin, db, _read) = setup().await;
+    elev_maintainer(&admin).await;
+    let store = SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let first = store
+        .planning_draft(
+            TENANT,
+            PROJECT,
+            A,
+            &create_with_candidate("reuse-create-1", "cand-reuse", "OPS-REUSE-1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["result"]["candidate_id"], "cand-reuse");
+    let before = candidate_row(&admin, "cand-reuse").await;
+    let counts = planning_write_counts(&admin).await;
+
+    // A supervisor reuses the candidate id with different changes under a new request id.
+    let reused = create_with_candidate("reuse-create-2", "cand-reuse", "OPS-REUSE-2");
+    let outcome = store.planning_draft(TENANT, PROJECT, A, &reused).await;
+    assert_eq!(
+        candidate_row(&admin, "cand-reuse").await,
+        before,
+        "the stored candidate keeps its original changes"
+    );
+    assert_eq!(
+        planning_write_counts(&admin).await,
+        counts,
+        "a refused create writes no candidate, history, receipt, audit or event row"
+    );
+    let err = outcome.expect_err("a different create on an existing candidate id must be refused");
+    assert_candidate_exists_refusal(&err, &before, "cand-reuse", json!(["changes"]));
+
+    // The refused request id stays unused: the same id with a new candidate id creates it.
+    let mut fresh = reused.clone();
+    fresh.candidate_id = None;
+    let created = store
+        .planning_draft(TENANT, PROJECT, A, &fresh)
+        .await
+        .unwrap();
+    assert_ne!(created["result"]["candidate_id"], "cand-reuse");
+    assert!(created["result"].get("resumed").is_none());
+
+    // The domain entry refuses the same way for an unbound caller.
+    let direct = reused.clone();
+    let direct = DraftCandidateCreate {
+        changes: direct.changes,
+        suggestion_ids: direct.suggestion_ids,
+        allowed_spec_roots: direct.allowed_spec_roots,
+        project_goal_keys: direct.project_goal_keys,
+        self_approve_policy: direct.self_approve_policy,
+        author_person_id: direct.author_person_id,
+        predetermined_candidate_id: Some("cand-reuse".into()),
+    };
+    let counts = planning_write_counts(&admin).await;
+    let err = store
+        .create_planning_candidate(TENANT, PROJECT, A, &direct)
+        .await
+        .expect_err("the domain create refuses a different creation too");
+    assert_candidate_exists_refusal(&err, &before, "cand-reuse", json!(["changes"]));
+    assert_eq!(candidate_row(&admin, "cand-reuse").await, before);
+    assert_eq!(planning_write_counts(&admin).await, counts);
+}
+
+#[tokio::test]
+async fn create_reusing_a_candidate_id_with_other_creation_parameters_is_refused() {
+    let (_g, admin, db, _read) = setup().await;
+    elev_maintainer(&admin).await;
+    let store = SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    store
+        .planning_draft(
+            TENANT,
+            PROJECT,
+            A,
+            &create_with_candidate("params-create-1", "cand-params", "OPS-PARAMS-1"),
+        )
+        .await
+        .unwrap();
+    let before = candidate_row(&admin, "cand-params").await;
+    let counts = planning_write_counts(&admin).await;
+
+    let mut roots = create_with_candidate("params-create-2", "cand-params", "OPS-PARAMS-1");
+    roots.allowed_spec_roots = vec!["specs".into(), "docs".into()];
+    let err = store
+        .planning_draft(TENANT, PROJECT, A, &roots)
+        .await
+        .expect_err("different spec roots are a different creation");
+    assert_candidate_exists_refusal(&err, &before, "cand-params", json!(["allowed_spec_roots"]));
+
+    let mut policy = create_with_candidate("params-create-3", "cand-params", "OPS-PARAMS-2");
+    let mut other_policy = OrdinaryPlanningSelfApprovePolicy::ordinary_default();
+    other_policy.allow_self_approve_ordinary = !other_policy.allow_self_approve_ordinary;
+    policy.self_approve_policy = Some(other_policy);
+    let err = store
+        .planning_draft(TENANT, PROJECT, A, &policy)
+        .await
+        .expect_err("a different policy and changes are a different creation");
+    assert_candidate_exists_refusal(
+        &err,
+        &before,
+        "cand-params",
+        json!(["changes", "self_approve_policy"]),
+    );
+    assert_eq!(candidate_row(&admin, "cand-params").await, before);
+    assert_eq!(planning_write_counts(&admin).await, counts);
+
+    // Omitted goals and policy resolve to the stored defaults, so this is the same creation.
+    let mut defaults = create_with_candidate("params-create-4", "cand-params", "OPS-PARAMS-1");
+    defaults.project_goal_keys = vec![];
+    defaults.self_approve_policy = None;
+    defaults.author_person_id = None;
+    let resumed = store
+        .planning_draft(TENANT, PROJECT, A, &defaults)
+        .await
+        .unwrap();
+    assert_eq!(resumed["result"]["resumed"], true);
+    assert_eq!(
+        resumed["result"]["candidate_digest"],
+        before["candidate_digest"]
+    );
+}
+
+#[tokio::test]
+async fn create_retry_of_the_same_creation_still_resumes() {
+    let (_g, admin, db, _read) = setup().await;
+    elev_maintainer(&admin).await;
+    let store = SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let req = create_with_candidate("same-create-1", "cand-same", "OPS-SAME-1");
+    let first = store
+        .planning_draft(TENANT, PROJECT, A, &req)
+        .await
+        .unwrap();
+    let before = candidate_row(&admin, "cand-same").await;
+
+    // The first response was lost and the client retries under a new request id.
+    let mut retry = req.clone();
+    retry.request_id = "same-create-2".into();
+    let again = store
+        .planning_draft(TENANT, PROJECT, A, &retry)
+        .await
+        .unwrap();
+    assert_eq!(
+        again["result"],
+        json!({
+            "candidate_id": "cand-same",
+            "draft_revision": 1,
+            "candidate_digest": first["result"]["candidate_digest"],
+            "state": "drafting",
+            "resumed": true,
+        })
+    );
+    assert_eq!(candidate_row(&admin, "cand-same").await, before);
+
+    // The domain entry resumes the same creation for an unbound caller too.
+    let direct = DraftCandidateCreate {
+        changes: req.changes.clone(),
+        suggestion_ids: req.suggestion_ids.clone(),
+        allowed_spec_roots: req.allowed_spec_roots.clone(),
+        project_goal_keys: req.project_goal_keys.clone(),
+        self_approve_policy: req.self_approve_policy.clone(),
+        author_person_id: req.author_person_id.clone(),
+        predetermined_candidate_id: Some("cand-same".into()),
+    };
+    let direct = store
+        .create_planning_candidate(TENANT, PROJECT, A, &direct)
+        .await
+        .unwrap();
+    assert_eq!(direct, again["result"]);
+
+    // An edit moves the candidate to revision 2. A crashed original create (receipt still
+    // reserved) resumes against the creation it recorded and reports the current revision.
+    let edit = PlanningDraftRequest {
+        protocol_version: 1,
+        request_id: "same-edit".into(),
+        mode: "edit".into(),
+        candidate_id: Some("cand-same".into()),
+        changes: vec![DraftChange {
+            op: DraftOpKind::EditFields,
+            before: Some(task("OPS-SAME-1", "one")),
+            after: task("OPS-SAME-1", "edited"),
+        }],
+        suggestion_ids: vec![],
+        allowed_spec_roots: vec![],
+        project_goal_keys: vec![],
+        self_approve_policy: None,
+        author_person_id: None,
+    };
+    let edited = store
+        .planning_draft(TENANT, PROJECT, A, &edit)
+        .await
+        .unwrap();
+    assert_eq!(edited["result"]["draft_revision"], 2);
+    rewind_receipt(
+        &admin,
+        "same-create-1",
+        "planning.edit_draft",
+        "cand-same",
+        None,
+    )
+    .await;
+    let history: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM awr_team.planning_candidate_history WHERE candidate_id='cand-same'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let resumed = store
+        .planning_draft(TENANT, PROJECT, A, &req)
+        .await
+        .unwrap();
+    assert_eq!(resumed["result"]["resumed"], true);
+    assert_eq!(resumed["result"]["draft_revision"], 2);
+    assert_eq!(
+        resumed["result"]["candidate_digest"],
+        edited["result"]["candidate_digest"]
+    );
+    let history_after: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM awr_team.planning_candidate_history WHERE candidate_id='cand-same'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(history_after, history);
+
+    // The edited content is not the recorded creation: a new create with it is refused.
+    let mut as_edited = create_with_candidate("same-create-3", "cand-same", "OPS-SAME-1");
+    as_edited.changes = edit.changes.clone();
+    let current = candidate_row(&admin, "cand-same").await;
+    let err = store
+        .planning_draft(TENANT, PROJECT, A, &as_edited)
+        .await
+        .expect_err("only the recorded creation resumes");
+    assert_candidate_exists_refusal(&err, &current, "cand-same", json!(["changes"]));
+}
+
+#[tokio::test]
+async fn create_reusing_a_candidate_id_through_another_client_is_refused_as_author() {
+    let (_g, admin, db, _read) = setup().await;
+    elev_maintainer(&admin).await;
+    // Token B is the same actor through a second client (cli-b); let it write too.
+    admin
+        .batch_execute(
+            "UPDATE awr_team.workstream_grants SET can_write=true, grant_version=grant_version+1
+             WHERE client_id='cli-b';",
+        )
+        .await
+        .unwrap();
+    let store = SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let req = create_with_candidate("author-create-1", "cand-author", "OPS-AUTHOR-1");
+    store
+        .planning_draft(TENANT, PROJECT, A, &req)
+        .await
+        .unwrap();
+    let before = candidate_row(&admin, "cand-author").await;
+    let counts = planning_write_counts(&admin).await;
+
+    // The same body through another client is not the creation this candidate recorded.
+    let mut other_client = req.clone();
+    other_client.request_id = "author-create-2".into();
+    let err = store
+        .planning_draft(TENANT, PROJECT, B, &other_client)
+        .await
+        .expect_err("a create through another client is a different creation");
+    assert_candidate_exists_refusal(&err, &before, "cand-author", json!(["author"]));
+    assert_eq!(candidate_row(&admin, "cand-author").await, before);
+    assert_eq!(
+        planning_write_counts(&admin).await,
+        counts,
+        "the refused create writes nothing"
+    );
+    let unused: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM awr_team.planning_command_receipts WHERE request_id='author-create-2'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(unused, 0, "the refused request id stays unused");
+
+    // The original author retrying the same body still resumes.
+    let mut same_author = req.clone();
+    same_author.request_id = "author-create-3".into();
+    let resumed = store
+        .planning_draft(TENANT, PROJECT, A, &same_author)
+        .await
+        .unwrap();
+    assert_eq!(resumed["result"]["resumed"], true);
+    assert_eq!(
+        resumed["result"]["candidate_digest"],
+        before["candidate_digest"]
+    );
+}
+
+#[tokio::test]
+async fn create_reusing_a_candidate_id_compares_suggestion_ids() {
+    let (_g, admin, db, _read) = setup().await;
+    elev_maintainer(&admin).await;
+    let store = SourceStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let mut suggestion_ids = Vec::new();
+    for n in 1..=2 {
+        let suggested = store
+            .planning_suggest(
+                TENANT,
+                PROJECT,
+                A,
+                &PlanningSuggestRequest {
+                    protocol_version: 1,
+                    request_id: format!("sugg-ids-{n}"),
+                    rationale: format!("suggestion {n}"),
+                    affected_work_keys: vec!["a".into()],
+                    proposed_notes: json!({"note": n}),
+                    author_person_id: Some("agent".into()),
+                },
+            )
+            .await
+            .unwrap();
+        suggestion_ids.push(
+            suggested["result"]["suggestion_id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let mut req = create_with_candidate("sugg-create-1", "cand-sugg", "OPS-SUGG-1");
+    req.suggestion_ids = vec![suggestion_ids[0].clone()];
+    store
+        .planning_draft(TENANT, PROJECT, A, &req)
+        .await
+        .unwrap();
+    let before = candidate_row(&admin, "cand-sugg").await;
+    assert_eq!(before["suggestion_ids"], json!([suggestion_ids[0]]));
+
+    // (a) The same suggestion ids: an idempotent retry.
+    let mut same = req.clone();
+    same.request_id = "sugg-create-2".into();
+    let resumed = store
+        .planning_draft(TENANT, PROJECT, A, &same)
+        .await
+        .unwrap();
+    assert_eq!(resumed["result"]["resumed"], true);
+    assert_eq!(
+        resumed["result"]["candidate_digest"],
+        before["candidate_digest"]
+    );
+
+    // (b) Different suggestion ids with the same changes: refused, nothing written.
+    let counts = planning_write_counts(&admin).await;
+    let mut other = req.clone();
+    other.request_id = "sugg-create-3".into();
+    other.suggestion_ids = vec![suggestion_ids[1].clone()];
+    let err = store
+        .planning_draft(TENANT, PROJECT, A, &other)
+        .await
+        .expect_err("different suggestion ids are a different creation");
+    assert_candidate_exists_refusal(&err, &before, "cand-sugg", json!(["suggestion_ids"]));
+    assert_eq!(candidate_row(&admin, "cand-sugg").await, before);
+    assert_eq!(planning_write_counts(&admin).await, counts);
+    let state: String = admin
+        .query_one(
+            "SELECT state FROM awr_team.planning_suggestions WHERE id=$1",
+            &[&suggestion_ids[1]],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(state, "open", "the refused create accepts no suggestion");
 }

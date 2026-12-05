@@ -313,6 +313,26 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
     let has = |names: &[&str]| names.iter().any(|name| fields.contains(*name));
     let mut sources = Vec::new();
     let mut classified = std::collections::BTreeSet::new();
+    if tool == "awr_team_command" && op == "delivery.route.reuse" {
+        classified.extend(
+            [
+                "template_id",
+                "template_version",
+                "source_connector_version",
+                "connector_id",
+            ]
+            .map(str::to_owned),
+        );
+        sources.push(json!({
+            "fields":["template_id","template_version","source_connector_version"],
+            "read_op":"delivery.routes",
+            "pointers":{"template_id":"/data/items/*/template_id","template_version":"/data/items/*/template_version",
+                "source_connector_version":"/data/items/*/source_connector_version"},
+            "freshness":"Select one current template for this exact work; refresh after version or authority changes. Registration may follow settled implementation or review before delivery effects; any selected candidate must match the template resource."
+        }));
+        sources.push(json!({"fields":["connector_id"],"source":"caller_stable_identifier",
+            "rule":"Choose one new project-unique connector name for this task. Preserve it and request_id after an uncertain response; inspect delivery.neutral.outcome before retry."}));
+    }
     if tool == "awr_team_command" {
         sources.push(json!({
             "fields":["workstream_id","work_id","coordinator_epoch","expected_project_revision",
@@ -343,6 +363,35 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
             "fields":["context_hash"],"read_op":"work.prepare","pointer":"/data/context_hash",
             "freshness":"Use the hash from the context actually consumed. session.inspect context_hash is historical."
         }));
+    }
+    if has(&["decision_id", "expected_decision_version"]) {
+        classified.extend(["decision_id", "expected_decision_version"].map(str::to_owned));
+        sources.push(json!({"fields":["decision_id","expected_decision_version"],
+            "read_op":"decisions.list",
+            "pointers":{"decision_id":"/data/items/*/decision_id","expected_decision_version":"/data/items/*/decision_version"},
+            "freshness":"Read the exact persisted question in this work. Use its current version. An answer never grants execution authority or formal acceptance."}));
+    }
+    if op == "decision.request" {
+        classified.extend(
+            [
+                "request_key",
+                "question",
+                "impact",
+                "allowed_responder_person_ids",
+            ]
+            .map(str::to_owned),
+        );
+        sources.push(json!({"fields":["request_key"],"source":"caller_stable_identifier",
+            "rule":"Keep the same ordinary-question key and content across reconnects. Inspect decisions.list or command.inspect after an uncertain response before proposing a different question."}));
+        sources.push(json!({"fields":["question","impact"],"source":"caller_observed_business_request",
+            "rule":"Describe the exact question and its effect on the project in product language. Do not include credentials or raw diagnostics."}));
+        sources.push(json!({"fields":["allowed_responder_person_ids"],"source":"current_verified_project_members",
+            "rule":"Use explicit person IDs from current responsibility or authorized membership records. Do not derive an identity from a display name or grant permissions through this list."}));
+    }
+    if matches!(op, "decision.respond" | "decision.cancel") {
+        classified.insert("reply".to_owned());
+        sources.push(json!({"fields":["reply"],"source":"caller_observed_answer_or_withdrawal",
+            "rule":"Answer or withdraw only the exact selected question. General chat consent cannot answer another question. Wait for the service receipt before reporting a confirmed outcome."}));
     }
     if has(&["expected_responsibility_version", "expected_work_version"]) {
         classified.extend(
@@ -445,7 +494,7 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
         sources.push(json!({
             "fields":["dirty_tree","artifact_text or artifact_hex","input_digest","execution_id"],
             "source":"caller-observed workspace plus the exact current execution",
-            "freshness":"Submit actual bytes and state. Simulated-member evidence requires the actual execution_id; do not invent digests or artifact identifiers."
+            "freshness":"Submit actual bytes and state. Simulated-member evidence requires the actual execution_id; do not invent digests or artifact identifiers. For a workspace-settled execution, evidence you want reviewed must declare payload.output_digest and store an artifact whose sha256 both equal the output digest the execution reported."
         }));
     }
     if op == "delivery.evidence.submit" {
@@ -462,7 +511,7 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
         sources.push(json!({
             "fields":["evidence_id"],"source":"successful evidence submission receipt",
             "pointer":"/receipt/data/evidence_id",
-            "freshness":"Use the primary evidence under review, then refresh the session version. Do not resend the evidence payload as review args."
+            "freshness":"Use the primary evidence under review, then refresh the session version. Do not resend the evidence payload as review args. Evidence from the executor of a workspace-settled execution is refused here, with the failing reasons, unless its declared output digest and stored artifact sha256 both equal the output the execution reported."
         }));
     }
     if tool == "awr_team_query" && op == "claim.inspect" {
@@ -596,7 +645,7 @@ mod tests {
         let catalog = super::super::catalog();
         assert_eq!(
             WorkstreamQuery::OPERATIONS.len() + WorkstreamCommand::OPERATIONS.len(),
-            85
+            113
         );
         for (tool, operations) in [
             ("awr_team_query", WorkstreamQuery::OPERATIONS),
@@ -1101,6 +1150,12 @@ mod tests {
                         "fact_source":"caller_declared","enabled":true,"source_locator":null}}),
             ),
             (
+                "delivery.route.configure",
+                json!({"source_snapshot_id":"snapshot","template_id":"team-repository",
+                    "expected_template_version":"0","source_connector_id":"connector",
+                    "source_connector_version":"1","enabled":true}),
+            ),
+            (
                 "delivery.candidate.select",
                 json!({"source_snapshot_id":"snapshot","session_id":"session","claim_id":"claim",
                     "fence":"1","lease_version":"1","expected_selected_digest":null,
@@ -1257,6 +1312,102 @@ mod tests {
                 .to_string()
                 .contains("actual claim receipt")
         );
+    }
+
+    #[test]
+    fn route_registry_discovery_and_configuration_keep_runtime_selectors_and_closed_args() {
+        let configure = contract("awr_team_command", "delivery.route.configure");
+        let args = &configure["schema"]["properties"]["args"];
+        let valid = json!({"source_snapshot_id":"snapshot","template_id":"repository",
+            "expected_template_version":"0","source_connector_id":"connector",
+            "source_connector_version":"1","enabled":true});
+        assert_eq!(args["additionalProperties"], false);
+        for missing in [
+            "source_snapshot_id",
+            "template_id",
+            "expected_template_version",
+            "source_connector_id",
+            "source_connector_version",
+            "enabled",
+        ] {
+            let mut incomplete = valid.clone();
+            incomplete.as_object_mut().unwrap().remove(missing);
+            assert!(
+                super::super::input_diagnostics::shape_issue(&incomplete, args, "/args").is_some(),
+                "{missing}"
+            );
+        }
+        let mut extra = valid;
+        extra["principal_actor_id"] = json!("invented-worker");
+        assert!(super::super::input_diagnostics::shape_issue(&extra, args, "/args").is_some());
+        let query = contract("awr_team_query", "delivery.routes");
+        let schema = &query["schema"];
+        let valid_query = json!({"protocol_version":1,"op":"delivery.routes","work_id":"work","limit":1,
+            "max_context_bytes":4096});
+        assert!(super::super::input_diagnostics::shape_issue(&valid_query, schema, "").is_none());
+        assert!(schema["allOf"].as_array().unwrap().iter().any(|branch| {
+            branch["required"] == json!(["work_id"])
+                && branch["not"]["required"] == json!(["session_id"])
+        }));
+        for invalid in [
+            json!({"protocol_version":1,"op":"delivery.routes"}),
+            json!({"protocol_version":1,"op":"delivery.routes","work_id":"work","session_id":"session"}),
+        ] {
+            assert!(
+                serde_json::from_value::<WorkstreamQuery>(invalid)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn route_reuse_contract_sources_versions_from_discovery_and_never_accepts_worker_identity() {
+        let reuse = contract("awr_team_command", "delivery.route.reuse");
+        assert_eq!(
+            reuse["value_sources"]["unclassified_required_fields"],
+            json!([])
+        );
+        assert!(
+            reuse["value_sources"]
+                .to_string()
+                .contains("delivery.routes")
+        );
+        let args = &reuse["schema"]["properties"]["args"];
+        let valid = json!({"source_snapshot_id":"snapshot","template_id":"route","template_version":"1",
+            "source_connector_version":"1","connector_id":"new-task-mapping"});
+        assert!(super::super::input_diagnostics::shape_issue(&valid, args, "/args").is_none());
+        let mut forged = valid;
+        forged["principal_actor_id"] = json!("forged-worker");
+        assert!(super::super::input_diagnostics::shape_issue(&forged, args, "/args").is_some());
+        let description = super::super::catalog()
+            .into_iter()
+            .find(|t| t.name == "awr_team_command")
+            .unwrap()
+            .description
+            .unwrap();
+        assert!(description.contains("keep registered mappings"));
+        assert!(description.contains("Reuse missing mappings before delivery effects"));
+        assert!(description.contains("report-only work needs no route"));
+    }
+
+    #[test]
+    fn evidence_and_review_contracts_state_the_digest_binding_rule() {
+        for op in ["evidence.submit", "delivery.evidence.submit"] {
+            let sources = contract("awr_team_command", op)["value_sources"].to_string();
+            assert!(
+                sources.contains("store an artifact whose sha256 both equal the output digest the execution reported"),
+                "{op}"
+            );
+        }
+        for op in ["review.open", "delivery.submit_and_request_review"] {
+            let sources = contract("awr_team_command", op)["value_sources"].to_string();
+            assert!(
+                sources.contains("declared output digest and stored artifact sha256 both equal the output the execution reported"),
+                "{op}"
+            );
+        }
     }
 
     #[test]

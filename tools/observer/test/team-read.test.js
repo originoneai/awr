@@ -3,7 +3,7 @@
 /**
  * AWR-OBS-001 read adapter: one bounded, authorized, read-only entry for the
  * observation workspace. Every implemented Team query is exposed except the
- * deferred full ops audit (audit.history/audit.export/audit.count); commands
+ * deferred full ops audit and Agent-side route setup discovery; commands
  * are never forwarded. Selectors, sizes and the response envelope are checked
  * per op; the upstream service reauthorizes the caller's own cookie session.
  */
@@ -87,13 +87,20 @@ const ENVELOPE = {
   coordinator_epoch: 'epoch-1',
 };
 
-// One minimal valid selector set per registered read op. audit.history,
-// audit.export and audit.count are deliberately absent (deferred full ops
-// audit); no command op is present.
+// One minimal valid selector set per registered read op. Explicitly deferred
+// audit and Agent route setup queries are absent; no command op is present.
 const VALID_QUERIES = {
   'capabilities': {},
   'workstreams.list': { limit: 10 },
   'work.list': { workstream_id: 'stream' },
+  'planning.candidates': { workstream_id: 'stream', limit: 5, max_context_bytes: 65536 },
+  'sources.inspect': { work_id: 'WORK', workstream_id: 'stream', limit: 5, max_context_bytes: 65536 },
+  'documents.list': { work_id: 'WORK', workstream_id: 'stream', search: 'guide', limit: 5, max_context_bytes: 65536 },
+  'document.history': { source_path: 'docs/GOALS.md', work_id: 'WORK', max_context_bytes: 65536 },
+  'decisions.list': { work_id: 'WORK', workstream_id: 'stream', decision_id: 'question', decision_state: 'all', limit: 5, max_context_bytes: 65536 },
+  'usage.summary': { work_id: 'WORK', workstream_id: 'stream', max_context_bytes: 65536 },
+  'review.rounds': { work_id: 'WORK', workstream_id: 'stream', limit: 5, max_context_bytes: 65536 },
+  'handoff.list': { work_id: 'WORK', workstream_id: 'stream', recipient_person_id: 'recipient', handoff_state: 'all', limit: 5, max_context_bytes: 65536 },
   'work.search': { search: 'observation', workstream_id: 'stream', limit: 25, cursor: 'opaque-cursor' },
   'work.next': { limit: 5 },
   'work.inbox': { limit: 20, max_context_bytes: 65536 },
@@ -149,6 +156,104 @@ test('read adapter forwards every registered read op with its exact selectors, u
       if (parsed.op === 'claim.inspect') echo.claim_id = parsed.claim_id;
       if (parsed.op === 'artifact.segment') echo.artifact_id = parsed.artifact_id;
       if (parsed.op === 'delivery.integration.inspect') echo.integration_id = parsed.request_id;
+      if (parsed.op === 'sources.inspect') {
+        response.end(JSON.stringify({ ...ENVELOPE, workstream_id: parsed.workstream_id, authority_version: '1', data: {
+          work_id: parsed.work_id, items: [], total: 0, next_cursor: null, truncated: false, execution_authorized: false,
+          collection: { complete: true, completeness: 'complete', required_total: 0, checked_at_unix_ms: 1793534400000,
+            scope: 'work', verification_basis: 'active_source_snapshot', reasons: [], recovery_scope: 'page', recovery: [] },
+          as_of: { at_unix_ms: 1793534400000, source_snapshot_id: ENVELOPE.source_snapshot_id, project_revision: ENVELOPE.project_revision },
+        } }));
+        return;
+      }
+      if (parsed.op === 'documents.list') {
+        response.end(JSON.stringify({ ...ENVELOPE, workstream_id: parsed.workstream_id, authority_version: '1', data: {
+          work_id: parsed.work_id, items: [], total: 0, next_cursor: null, truncated: false,
+          read_only: true, execution_authorized: false, content_read_limit_bytes: 262144, scope: 'work',
+          as_of: { at_unix_ms: 1793534400000, source_snapshot_id: ENVELOPE.source_snapshot_id,
+            project_revision: ENVELOPE.project_revision },
+        } }));
+        return;
+      }
+      if (parsed.op === 'document.history') {
+        response.end(JSON.stringify({ ...ENVELOPE,
+          selection_basis: parsed.work_id ? 'work' : 'project',
+          ...(parsed.work_id ? { workstream_id: 'stream', authority_version: '1' } : {}),
+          data: {
+            path: parsed.source_path, work_id: parsed.work_id ?? null,
+            items: [{
+              source_snapshot_id: ENVELOPE.source_snapshot_id,
+              recorded_at_unix_ms: 1793534400000,
+              digest_prefix: 'a'.repeat(12),
+              submitted_by: null,
+            }],
+            total: 1, limit: 20, truncated: false, order: 'newest_first',
+            source_kind: 'registered_source_snapshots', attribution_basis: 'snapshot_submitter',
+            read_only: true, execution_authorized: false,
+            as_of: { at_unix_ms: 1793534400000, source_snapshot_id: ENVELOPE.source_snapshot_id,
+              project_revision: ENVELOPE.project_revision },
+          } }));
+        return;
+      }
+      if (parsed.op === 'decisions.list') {
+        response.end(JSON.stringify({ ...ENVELOPE, workstream_id: parsed.workstream_id, authority_version: '1',
+          selection_basis: parsed.work_id ? 'work' : parsed.workstream_id ? 'explicit' : 'project', data: {
+          work_id: parsed.work_id ?? null, decision_id: parsed.decision_id ?? null, decision_state: parsed.decision_state ?? 'open',
+          items: [], next_cursor: null, truncated: false, execution_authorized: false,
+          as_of: { at_unix_ms: 1793534400000, source_snapshot_id: ENVELOPE.source_snapshot_id,
+            project_revision: ENVELOPE.project_revision },
+        } }));
+        return;
+      }
+      if (parsed.op === 'usage.summary') {
+        response.end(JSON.stringify({ ...ENVELOPE, selection_basis: parsed.work_id ? 'work' : 'project', data: {
+          project_id: 'demo',
+          scope: parsed.work_id ? 'work' : 'project',
+          work_id: parsed.work_id ?? null,
+          workstream_id: parsed.workstream_id ?? null,
+          collection: {
+            personal_ledger_collected: false, billing_collected: false, cost_status: 'not_collected',
+            usage_scope: 'host_session', usage_provenance: 'caller_declared',
+            duration_basis: 'recorded_session_events',
+            is_historical_observation: true, is_not_estimated_remaining_time: true,
+          },
+          project: {
+            session_count: 0, active_session_count: 0,
+            duration: { status: 'not_collected', summed_ms: null, wall_clock_ms: null, sessions_with_duration: 0, sessions_without_duration: 0 },
+            tokens: { status: 'not_collected', input_tokens: null, output_tokens: null, cached_input_tokens: null, sessions_with_usage: 0, sessions_without_usage: 0 },
+            cost: { status: 'not_collected', amount_micros: null, currency: null },
+          },
+          by_task: [], by_member: [],
+          member_scope: 'self', member_ordering: 'identifier_asc', personal_comparison_ranking: false,
+          coverage: {
+            status: 'not_collected', cost_status: 'not_collected', usage_status: 'not_collected',
+            duration_status: 'not_collected', hidden_work_count: 0,
+            groups: { registered: false, collected: [], missing: [] },
+            members: { scope: 'self', collected: [], missing: [], hidden_member_count: 0 },
+          },
+          as_of: { at_unix_ms: 1793534400000, source_snapshot_id: ENVELOPE.source_snapshot_id,
+            project_revision: ENVELOPE.project_revision },
+          execution_authorized: false,
+        } }));
+        return;
+      }
+      if (parsed.op === 'review.rounds') {
+        response.end(JSON.stringify({ ...ENVELOPE, workstream_id: parsed.workstream_id, authority_version: '1', data: {
+          work_id: parsed.work_id, items: [], total: 0, next_cursor: null, truncated: false, execution_authorized: false,
+          as_of: { at_unix_ms: 1793534400000, source_snapshot_id: ENVELOPE.source_snapshot_id,
+            project_revision: ENVELOPE.project_revision, rounds_revision: 'a'.repeat(32) },
+        } }));
+        return;
+      }
+      if (parsed.op === 'handoff.list') {
+        response.end(JSON.stringify({ ...ENVELOPE, workstream_id: parsed.workstream_id, authority_version: '1', data: {
+          work_id: parsed.work_id, recipient_person_id: parsed.recipient_person_id, handoff_state: parsed.handoff_state,
+          items: [], total: 0, next_cursor: null, truncated: false, execution_authorized: false,
+          count_scope: 'authorized_matches', count_limited: true, hidden_count: null,
+          as_of: { at_unix_ms: 1793534400000, source_snapshot_id: ENVELOPE.source_snapshot_id,
+            project_revision: ENVELOPE.project_revision, handoffs_revision: 'a'.repeat(32) },
+        } }));
+        return;
+      }
       response.end(JSON.stringify(parsed.op === 'capabilities'
         ? { protocol: 'awr-team-workstream', protocol_version: 1, queries: [], commands: [] }
         : parsed.op === 'workstreams.list'
@@ -284,13 +389,13 @@ test('flat workstream reads preserve upstream session, project and cursor denial
   }
 });
 
-test('read adapter rejects commands, the deferred full ops audit and unknown ops without forwarding', async () => {
+test('read adapter rejects commands, deferred queries and unknown ops without forwarding', async () => {
   let calls = 0;
   const upstream = await startMockUpstream((_request, response) => { calls++; response.end('{}'); });
   const bridge = await startLiveBridge(upstream.base);
   try {
     for (const op of ['claim.acquire', 'work.complete', 'delivery.adopt', 'session.start',
-      'audit.history', 'audit.export', 'audit.count', 'work.drop', '']) {
+      ...READ_DEFERRED_OPS, 'work.drop', '']) {
       const read = await req(bridge.base, 'POST', '/api/team/read',
         { body: { project: 'demo', query: { protocol_version: 1, op } } });
       assert.equal(read.json.ok, false, op);
@@ -483,7 +588,8 @@ test('read adapter registry stays in sync with the service query list (drift gua
   assert.ok(match, 'QUERIES list not found in workstream_read.rs');
   const serviceOps = [...match[1].matchAll(/"([a-z_.]+)"/g)].map((m) => m[1]);
   assert.ok(serviceOps.length > 30, `expected the full service query list, got ${serviceOps.length}`);
-  assert.deepEqual([...READ_DEFERRED_OPS].sort(), ['audit.count', 'audit.export', 'audit.history']);
+  assert.deepEqual([...READ_DEFERRED_OPS].sort(),
+    ['audit.count', 'audit.export', 'audit.history', 'delivery.routes']);
   for (const op of serviceOps) {
     assert.ok(READ_OPS.has(op) || READ_DEFERRED_OPS.has(op),
       `service query ${op} is neither exposed by the read adapter nor explicitly deferred`);
@@ -526,6 +632,80 @@ test('read adapter rejects path escapes and separators in source_path', async ()
       assert.equal(read.json.error.code, 'InvalidInput', JSON.stringify(source_path));
     }
     assert.equal(calls, 0);
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
+});
+
+test('read adapter exposes live lessons.list with strict work attribution and non-evaluation guard', async () => {
+  let payload = null;
+  const upstream = await startMockUpstream((_request, response) => {
+    response.end(JSON.stringify(payload));
+  });
+  const bridge = await startLiveBridge(upstream.base);
+  const validReply = () => ({
+    ...ENVELOPE,
+    selection_basis: 'work',
+    workstream_id: 'WS-1',
+    authority_version: '3',
+    data: {
+      work_id: 'WORK',
+      items: [{
+        lesson_id: 'lesson-1',
+        work_id: 'WORK',
+        author_person_id: 'person-1',
+        source_session_id: 'session-1',
+        stage: 'project',
+        status: 'active',
+        lesson_version: '2',
+        content: {
+          title: 'Bounded retries',
+          original_words: 'Check the first receipt before retrying.',
+          when_to_use: 'After an ambiguous write timeout.',
+          not_applicable: 'Idempotent read requests.',
+          observed_result: 'Avoided duplicate submissions.',
+          scope: { path_prefixes: ['src/service'], task_tags: ['writes'] },
+          dependencies: { documents: [], decision_ids: [] },
+        },
+        created_at_unix_ms: 1700000000000,
+        updated_at_unix_ms: 1700000001000,
+        not_applicable_count: 0,
+        use_for_personnel_evaluation: false,
+        original_words_provenance: 'recorded_by_authors_agent',
+      }],
+      next_cursor: null,
+      truncated: false,
+      use_for_personnel_evaluation: false,
+      execution_authorized: false,
+    },
+  });
+  try {
+    const missingWork = await req(bridge.base, 'POST', '/api/team/read',
+      { body: { project: 'demo', query: { protocol_version: 1, op: 'lessons.list' } } });
+    assert.equal(missingWork.json.ok, false);
+    assert.equal(missingWork.json.error.code, 'InvalidInput');
+
+    payload = validReply();
+    const ok = await req(bridge.base, 'POST', '/api/team/read',
+      { body: { project: 'demo', query: { protocol_version: 1, op: 'lessons.list', work_id: 'WORK' } } });
+    assert.equal(ok.json.ok, true);
+    assert.equal(ok.json.result.data.items.length, 1);
+    assert.equal(ok.json.result.data.items[0].content.title, 'Bounded retries');
+
+    payload = validReply();
+    payload.data.use_for_personnel_evaluation = true;
+    const evalFlag = await req(bridge.base, 'POST', '/api/team/read',
+      { body: { project: 'demo', query: { protocol_version: 1, op: 'lessons.list', work_id: 'WORK' } } });
+    assert.equal(evalFlag.json.ok, false);
+    assert.equal(evalFlag.json.error.code, 'BadGateway');
+
+    payload = validReply();
+    payload.data.work_id = 'OTHER';
+    const wrongWork = await req(bridge.base, 'POST', '/api/team/read',
+      { body: { project: 'demo', query: { protocol_version: 1, op: 'lessons.list', work_id: 'WORK' } } });
+    assert.equal(wrongWork.json.ok, false);
+    assert.equal(wrongWork.json.error.code, 'BadGateway');
   } finally {
     await bridge.close();
     await upstream.close();
@@ -602,5 +782,88 @@ test('read adapter errors never echo selector values on any rejection path', asy
   } finally {
     await bridge.close();
     await upstream.close();
+  }
+});
+
+function questionPage(state = 'open') {
+  const person = { person_id: 'lin', display_name: 'Lin Chen' };
+  const actor = { ...person, actor_id: 'lin-agent', client_id: 'lin-client' };
+  const item = {
+    decision_id: 'question', work_id: 'WORK', workstream_id: 'stream', work_title: 'Prepare the customer portal',
+    session_id: 'session', request_key: 'portal-theme', question: 'Should the portal use the blue theme?',
+    impact: 'The answer lets the design work continue.', reply: null, state,
+    decision_version: '1', contract_hash: 'a'.repeat(64), baseline_matches_current: true,
+    requester: actor, allowed_responder_person_ids: ['lin'], allowed_responders: [person],
+    resolution: null, created_at_unix_ms: 1000, source_snapshot_id: 'snap-1', approval_granted: false,
+  };
+  if (state !== 'open') {
+    item.reply = 'Use the blue theme.';
+    item.decision_version = '2';
+    item.resolution = { ...actor, kind: state, session_id: 'later-session', request_id: 'reply', at_unix_ms: 2000 };
+  }
+  return { ...ENVELOPE, workstream_id: 'stream', authority_version: '1', selection_basis: 'work', data: {
+    work_id: 'WORK', decision_id: 'question', decision_state: state, items: [item], next_cursor: null,
+    truncated: false, execution_authorized: false, as_of: { at_unix_ms: 3000,
+      source_snapshot_id: ENVELOPE.source_snapshot_id, project_revision: ENVELOPE.project_revision },
+  } };
+}
+
+test('ordinary question reads preserve confirmed responses and refuse malformed or mismatched observations', async () => {
+  let result = questionPage();
+  const upstream = await startMockUpstream((_request, response) => response.end(JSON.stringify(result)));
+  const bridge = await startLiveBridge(upstream.base);
+  const read = (state = 'open', extra = {}) => req(bridge.base, 'POST', '/api/team/read', { body: {
+    project: 'demo', query: { protocol_version: 1, op: 'decisions.list', work_id: 'WORK', workstream_id: 'stream',
+      decision_id: 'question', decision_state: state, limit: 1, max_context_bytes: 65536, ...extra },
+  } });
+  try {
+    for (const state of ['open', 'replied', 'cancelled']) {
+      result = questionPage(state);
+      assert.equal((await read(state)).json.ok, true, state);
+    }
+    const mutations = [
+      (page) => { page.data.items[0].work_id = 'OTHER'; },
+      (page) => { page.data.items[0].workstream_id = 'OTHER'; },
+      (page) => { page.data.items[0].decision_id = 'OTHER'; },
+      (page) => { page.data.decision_id = null; },
+      (page) => { page.data.work_id = null; },
+      (page) => { page.data.decision_state = 'all'; },
+      (page) => { delete page.authority_version; },
+      (page) => { page.selection_basis = 'project'; },
+      (page) => { page.data.execution_authorized = true; },
+      (page) => { page.data.items[0].approval_granted = true; },
+      (page) => { page.data.items[0].baseline_matches_current = null; },
+      (page) => { page.data.items[0].allowed_responder_person_ids = ['other']; },
+      (page) => { page.data.items[0].allowed_responders = []; },
+      (page) => { page.data.items[0].requester.display_name = 42; },
+      (page) => { page.data.items[0].resolution = { kind: 'replied' }; },
+      (page) => { page.data.items[0].question = '\0private'; },
+      (page) => { page.data.items[0].question = '文'.repeat(683); },
+      (page) => { page.data.items[0].reply = 'unconfirmed'; },
+      (page) => { page.data.items.push(structuredClone(page.data.items[0])); },
+      (page) => { page.data.truncated = true; },
+      (page) => { page.data.as_of.source_snapshot_id = 'other'; },
+    ];
+    for (const [index, mutate] of mutations.entries()) {
+      result = questionPage(); mutate(result);
+      assert.equal((await read()).json.error.code, 'BadGateway', `mutation ${index}`);
+    }
+    result = questionPage('replied');
+    result.data.items[0].resolution.at_unix_ms = 500;
+    assert.equal((await read('replied')).json.error.code, 'BadGateway');
+    result = questionPage();
+    result.data.items[0].workstream_id = 'OTHER';
+    const workOnly = await req(bridge.base, 'POST', '/api/team/read', { body: { project: 'demo', query: {
+      protocol_version: 1, op: 'decisions.list', work_id: 'WORK', decision_id: 'question', limit: 1,
+    } } });
+    assert.equal(workOnly.json.error.code, 'BadGateway');
+    for (const extra of [{ session_id: 'private' }, { decision_state: 'private' }, { question: 'private' }]) {
+      assert.equal((await read('open', extra)).json.error.code, 'InvalidInput');
+    }
+    const command = await req(bridge.base, 'POST', '/api/team/read', { body: { project: 'demo',
+      query: { protocol_version: 1, op: 'decision.respond' } } });
+    assert.equal(command.json.error.code, 'Unsupported');
+  } finally {
+    await bridge.close(); await upstream.close();
   }
 });

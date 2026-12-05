@@ -5,6 +5,8 @@ mod workstream_readset;
 pub use workstream_readset::*;
 mod branch;
 mod branch_close;
+pub mod check;
+pub use check::*;
 mod completion;
 mod error;
 mod event_payload;
@@ -33,6 +35,8 @@ pub use work_view::*;
 mod content_review;
 mod mutation;
 mod query;
+mod trust;
+pub use trust::*;
 mod runtime;
 mod secrets;
 pub use content_review::*;
@@ -44,7 +48,8 @@ pub use branch::*;
 pub use branch_close::*;
 pub use completion::*;
 pub use error::{
-    DiagnosticLocation, Error, ErrorReport, Result, SourceDiagnostic, render_diagnostic_details,
+    DiagnosticLocation, Error, ErrorReport, Result, SourceDiagnostic, cli_next_action,
+    draft_repair_error, render_diagnostic_details,
 };
 pub use event_payload::*;
 pub use execution::*;

@@ -13,11 +13,12 @@ use awr_core::{Id, WorkstreamAction};
 use awr_team::{
     AffectedTaskImpact, BaselineView, CandidateState, DraftChange,
     OrdinaryPlanningSelfApprovePolicy, PLANNING_CODEC, PLANNING_CODEC_V2, PLANNING_CODEC_V3,
-    PLANNING_CODEC_V4, PLANNING_CODEC_V5, PLANNING_CODEC_V6, PlanningApproval, PlanningCandidate,
-    PlanningSuggestion, ResourceRef, SUGGESTION_ADDS_FORMAL_WORK, SUGGESTION_CLAIMABLE,
-    SuggestionState, attested_actor_person, authorize_planning_approve, authorize_planning_publish,
-    build_candidate_diff, edit_candidate, ensure_independent_review_not_downgraded,
-    planning_codec_for_changes, refuse_reader_suggestion_write, validate_candidate,
+    PLANNING_CODEC_V4, PLANNING_CODEC_V5, PLANNING_CODEC_V6, PLANNING_CODEC_V7, PlanningApproval,
+    PlanningCandidate, PlanningSuggestion, ResourceRef, SUGGESTION_ADDS_FORMAL_WORK,
+    SUGGESTION_CLAIMABLE, SuggestionState, attested_actor_person, authorize_planning_approve,
+    authorize_planning_publish, build_candidate_diff, edit_candidate,
+    ensure_independent_review_not_downgraded, planning_codec_for_changes,
+    refuse_reader_suggestion_write, validate_candidate,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -67,6 +68,51 @@ pub struct PlanningCommandBind {
 }
 
 const PLANNING_RECEIPT_PROTOCOL: &str = "awr-planning-command-receipt-v1";
+
+pub(crate) enum PlanningDecisionAttempt {
+    Recorded(Value),
+    SourceBaselineChanged,
+    CandidateChanged,
+    CandidateClosed,
+}
+
+/// Keep a committed decision recoverable even if the candidate changes before
+/// the command layer receives the commit acknowledgement.
+async fn complete_decision_receipt(
+    tx: &Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    auth: &ReaderAuthority,
+    bind: &PlanningCommandBind,
+    result: &Value,
+) -> PgResult<()> {
+    let wrapped = json!({
+        "protocol":super::planning_ops::RECEIPT_PROTOCOL,
+        "request_id":bind.request_id, "op":bind.op,
+        "request_hash":bind.request_hash, "result":result, "already_recorded":false
+    });
+    let updated = tx
+        .execute(
+            "UPDATE awr_team.planning_command_receipts
+         SET status='completed',result_json=$4,updated_at=clock_timestamp()
+         WHERE tenant_id=$1 AND project_id=$2 AND request_id=$3 AND request_hash=$5
+           AND actor_id=$6 AND client_id=$7",
+            &[
+                &tenant_id,
+                &project_id,
+                &bind.request_id,
+                &wrapped,
+                &bind.request_hash,
+                &auth.actor_id,
+                &auth.client_id,
+            ],
+        )
+        .await?;
+    if updated != 1 {
+        return Err(PgError::IdempotencyConflict);
+    }
+    Ok(())
+}
 
 async fn bind_planning_receipt_and_ops_audit(
     tx: &tokio_postgres::Transaction<'_>,
@@ -406,23 +452,12 @@ impl SourceStore {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(new_id);
-        // Resume: if the reserved candidate already exists, return its digest.
-        if let Some(row) = tx
-            .query_opt(
-                "SELECT id, draft_revision, candidate_digest, state
-                 FROM awr_team.planning_candidates
-                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
-                &[&tenant_id, &project_id, &candidate_id],
-            )
-            .await?
+        // Resume: if the reserved candidate already exists and this is the creation it recorded,
+        // return its digest. A different creation under that id is refused before any write.
+        if let Some(result) =
+            existing_candidate_for_create(&tx, tenant_id, project_id, &auth, create, &candidate_id)
+                .await?
         {
-            let result = json!({
-                "candidate_id": row.get::<_, String>(0),
-                "draft_revision": row.get::<_, i32>(1),
-                "candidate_digest": row.get::<_, String>(2),
-                "state": row.get::<_, String>(3),
-                "resumed": true,
-            });
             tx.commit().await?;
             return Ok(result);
         }
@@ -638,6 +673,23 @@ impl SourceStore {
         authorize_candidate_readable_scope(&tx, &auth, tenant_id, project_id, &candidate).await?;
         let impacts = load_impacts(&tx, tenant_id, project_id, &candidate).await?;
         let diff = build_candidate_diff(&candidate, impacts).map_err(map_team)?;
+        let source = tx
+            .query_opt(
+                "SELECT s.source_ref_json FROM awr_team.projects p
+                 JOIN awr_team.source_snapshots s ON s.tenant_id=p.tenant_id
+                   AND s.project_id=p.id AND s.id=p.active_snapshot_id
+                 WHERE p.tenant_id=$1 AND p.id=$2",
+                &[&tenant_id, &project_id],
+            )
+            .await?;
+        let binding = source.and_then(|row| {
+            let source_ref: Value = row.get(0);
+            source_ref
+                .get("sole_source")
+                .filter(|value| !value.is_null())
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok())
+        });
         let result = json!({
             "candidate_id": candidate_id,
             "state": match candidate.state {
@@ -645,12 +697,20 @@ impl SourceStore {
                 CandidateState::Approved => "approved",
                 CandidateState::Published => "published",
                 CandidateState::Superseded => "superseded",
+                CandidateState::Rejected => "rejected",
             },
             "draft_revision": candidate.draft_revision,
             "diff": diff,
             "approval": candidate.approval,
         });
         tx.commit().await?;
+        let package_capacity = super::writeback::candidate_package_capacity(
+            binding.as_ref(),
+            project_id,
+            &candidate.changes,
+        );
+        let mut result = result;
+        result["package_capacity"] = package_capacity;
         Ok(result)
     }
 
@@ -664,6 +724,41 @@ impl SourceStore {
         candidate_digest: &str,
         author_person_id: Option<&str>,
     ) -> PgResult<Value> {
+        match self
+            .approve_planning_attempt(
+                tenant_id,
+                project_id,
+                bearer,
+                candidate_id,
+                candidate_digest,
+                author_person_id,
+                None,
+            )
+            .await?
+        {
+            PlanningDecisionAttempt::Recorded(result) => Ok(result),
+            PlanningDecisionAttempt::SourceBaselineChanged => Err(PgError::PreconditionsChanged),
+            PlanningDecisionAttempt::CandidateChanged => Err(PgError::Protocol(
+                "approval digest does not match current candidate".into(),
+            )),
+            PlanningDecisionAttempt::CandidateClosed => Err(PgError::Protocol(
+                "approve requires a drafting candidate".into(),
+            )),
+        }
+    }
+
+    /// Only a confirmed pre-write rollback is a definitive baseline refusal.
+    /// Database, authorization and commit failures remain ordinary errors.
+    pub(crate) async fn approve_planning_attempt(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        bearer: &str,
+        candidate_id: &str,
+        candidate_digest: &str,
+        author_person_id: Option<&str>,
+        bind: Option<&PlanningCommandBind>,
+    ) -> PgResult<PlanningDecisionAttempt> {
         let mut client = self.connect().await?;
         crate::check_schema(&client).await?;
         let tx = client
@@ -680,25 +775,31 @@ impl SourceStore {
         )
         .await?;
         let row = tx
-            .query_one(
+            .query_opt(
                 "SELECT self_approve_policy_json, delivery_completion_policy
                  FROM awr_team.planning_candidates
                  WHERE tenant_id=$1 AND project_id=$2 AND id=$3 FOR UPDATE",
                 &[&tenant_id, &project_id, &candidate_id],
             )
-            .await
-            .map_err(|_| PgError::Protocol("planning candidate not found".into()))?;
+            .await?
+            .ok_or_else(|| PgError::Protocol("planning candidate not found".into()))?;
         let policy_json: Value = row.get(0);
         let delivery_policy: String = row.get(1);
         let policy: OrdinaryPlanningSelfApprovePolicy =
             serde_json::from_value(policy_json).map_err(|e| PgError::Protocol(e.to_string()))?;
         let mut candidate = load_candidate(&tx, tenant_id, project_id, candidate_id).await?;
-        let (live_digest, live_epoch) = current_baseline(&tx, tenant_id, project_id).await?;
-        ensure_baseline_current(&candidate, &live_digest, &live_epoch)?;
         authorize_candidate_readable_scope(&tx, &auth, tenant_id, project_id, &candidate).await?;
         // Do not copy a caller-supplied person into the approver scope. That
         // substitution both forges the receipt and clears the self-approve ban.
         attested_actor_person(&auth.actor_id, author_person_id).map_err(map_team)?;
+        if candidate.state != CandidateState::Drafting {
+            tx.rollback().await?;
+            return Ok(PlanningDecisionAttempt::CandidateClosed);
+        }
+        if candidate.candidate_digest().map_err(map_team)? != candidate_digest {
+            tx.rollback().await?;
+            return Ok(PlanningDecisionAttempt::CandidateChanged);
+        }
         let scope = crate::workstream_auth::authority_scope(&auth, None, None);
         let resource = ResourceRef {
             tenant_id: tenant_id.into(),
@@ -716,6 +817,15 @@ impl SourceStore {
             &delivery_policy,
         )
         .map_err(map_team)?;
+        let (live_digest, live_epoch) = current_baseline(&tx, tenant_id, project_id).await?;
+        match ensure_baseline_current(&candidate, &live_digest, &live_epoch) {
+            Ok(()) => {}
+            Err(PgError::PreconditionsChanged) => {
+                tx.rollback().await?;
+                return Ok(PlanningDecisionAttempt::SourceBaselineChanged);
+            }
+            Err(error) => return Err(error),
+        }
         let approval_id = new_id();
         tx.execute(
             "INSERT INTO awr_team.planning_approvals(
@@ -769,14 +879,149 @@ impl SourceStore {
                 "candidate",
             );
             audit.target_id = Some(candidate_id.to_string());
+            audit.request_id = bind.map(|command| command.request_id.clone());
             audit.change_id = Some(candidate_id.to_string());
             audit.source_version = Some(candidate_digest.to_string());
             audit.digest = Some(crate::ops_audit::digest_of(&summary));
             audit.summary = summary;
             crate::ops_audit::record_in_tx(&tx, tenant_id, project_id, &audit).await?;
         }
+        if let Some(bind) = bind {
+            complete_decision_receipt(&tx, tenant_id, project_id, &auth, bind, &result).await?;
+        }
         tx.commit().await?;
-        Ok(result)
+        Ok(PlanningDecisionAttempt::Recorded(result))
+    }
+
+    /// Closing a draft records a decision without changing sources or live work.
+    pub(super) async fn reject_planning_attempt(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        bearer: &str,
+        req: &super::planning_ops::PlanningRejectRequest,
+        request_hash: &str,
+    ) -> PgResult<PlanningDecisionAttempt> {
+        let mut client = self.connect().await?;
+        crate::check_schema(&client).await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .start()
+            .await?;
+        let mut auth = authenticate_writer(&tx, tenant_id, project_id, bearer).await?;
+        crate::delegation_auth::authorize_project_action(
+            &tx,
+            &mut auth,
+            project_id,
+            awr_team::Action::PlanningApprove,
+        )
+        .await?;
+        lock_candidate(&tx, tenant_id, project_id, &req.candidate_id).await?;
+        let candidate = load_candidate(&tx, tenant_id, project_id, &req.candidate_id).await?;
+        authorize_candidate_readable_scope(&tx, &auth, tenant_id, project_id, &candidate).await?;
+        attested_actor_person(&auth.actor_id, req.author_person_id.as_deref()).map_err(map_team)?;
+        // Recover only this command's exact committed decision after a lost final receipt.
+        let previous = tx
+            .query_opt(
+                "SELECT id,candidate_digest,draft_revision,reviewer_person_id,reviewer_actor_id,
+                reviewer_client_id,reason,(extract(epoch FROM decided_at)*1000)::bigint,
+                request_id,request_hash FROM awr_team.planning_rejections
+             WHERE tenant_id=$1 AND project_id=$2 AND candidate_id=$3",
+                &[&tenant_id, &project_id, &req.candidate_id],
+            )
+            .await?;
+        if let Some(row) = previous {
+            if row.get::<_, String>(8) != req.request_id {
+                tx.rollback().await?;
+                return Ok(PlanningDecisionAttempt::CandidateClosed);
+            }
+            if candidate.state != CandidateState::Rejected
+                || row.get::<_, String>(9) != request_hash
+                || row.get::<_, String>(4) != auth.actor_id
+                || row.get::<_, String>(5) != auth.client_id
+            {
+                return Err(PgError::IdempotencyConflict);
+            }
+            let result = rejection_result(&req.candidate_id, &row);
+            tx.commit().await?;
+            return Ok(PlanningDecisionAttempt::Recorded(result));
+        }
+        if candidate.state != CandidateState::Drafting {
+            tx.rollback().await?;
+            return Ok(PlanningDecisionAttempt::CandidateClosed);
+        }
+        if candidate.candidate_digest().map_err(map_team)? != req.candidate_digest {
+            tx.rollback().await?;
+            return Ok(PlanningDecisionAttempt::CandidateChanged);
+        }
+        let scope = crate::workstream_auth::authority_scope(&auth, None, None);
+        let resource = ResourceRef {
+            tenant_id: tenant_id.into(),
+            project_id: project_id.into(),
+            workstream_id: None,
+            work_id: None,
+        };
+        candidate
+            .authorize_rejection(&scope, &resource, now_unix_ms(), &req.candidate_digest)
+            .map_err(map_team)?;
+        let id = new_id();
+        let row = tx
+            .query_one(
+                "INSERT INTO awr_team.planning_rejections(tenant_id,project_id,candidate_id,id,
+                candidate_digest,draft_revision,reviewer_person_id,reviewer_actor_id,
+                reviewer_client_id,reason,request_id,request_hash)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+             RETURNING id,candidate_digest,draft_revision,reviewer_person_id,reviewer_actor_id,
+                reviewer_client_id,reason,(extract(epoch FROM decided_at)*1000)::bigint",
+                &[
+                    &tenant_id,
+                    &project_id,
+                    &req.candidate_id,
+                    &id,
+                    &req.candidate_digest,
+                    &(candidate.draft_revision as i32),
+                    &scope.person_id,
+                    &auth.actor_id,
+                    &auth.client_id,
+                    &req.reason,
+                    &req.request_id,
+                    &request_hash,
+                ],
+            )
+            .await?;
+        tx.execute(
+            "UPDATE awr_team.planning_candidates SET state='rejected',updated_at=clock_timestamp()
+            WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            &[&tenant_id, &project_id, &req.candidate_id],
+        )
+        .await?;
+        let result = rejection_result(&req.candidate_id, &row);
+        let bind = PlanningCommandBind {
+            request_id: req.request_id.clone(),
+            op: "planning.reject".into(),
+            request_hash: request_hash.into(),
+        };
+        let summary = json!({"candidate_id":req.candidate_id,"candidate_digest":req.candidate_digest,
+            "rejection_id":id,"reason_sha256":sha256_hex(req.reason.as_bytes())});
+        bind_planning_receipt_and_ops_audit(
+            &tx,
+            tenant_id,
+            project_id,
+            &auth,
+            Some(&bind),
+            "planning.reject",
+            "candidate",
+            Some(&req.candidate_id),
+            Some(&req.candidate_id),
+            Some(&req.candidate_digest),
+            summary,
+            &result,
+        )
+        .await?;
+        complete_decision_receipt(&tx, tenant_id, project_id, &auth, &bind, &result).await?;
+        tx.commit().await?;
+        Ok(PlanningDecisionAttempt::Recorded(result))
     }
 
     /// Publish is separate from approve and also digest-bound. Does not write
@@ -931,7 +1176,7 @@ impl SourceStore {
     pub fn planning_capabilities() -> Value {
         json!({
             "codec": PLANNING_CODEC,
-            "supported_candidate_codecs": [PLANNING_CODEC, PLANNING_CODEC_V2, PLANNING_CODEC_V3, PLANNING_CODEC_V4, PLANNING_CODEC_V5, PLANNING_CODEC_V6],
+            "supported_candidate_codecs": [PLANNING_CODEC, PLANNING_CODEC_V2, PLANNING_CODEC_V3, PLANNING_CODEC_V4, PLANNING_CODEC_V5, PLANNING_CODEC_V6, PLANNING_CODEC_V7],
             "cross_workstream_policy": {
                 "review_assurance": ["team_independent", "simulated_member_independent"],
                 "version_policy": ["fixed_delivery", "current_contract"],
@@ -990,12 +1235,8 @@ async fn authorize_candidate_writable_scope(
     if auth.access.grants.iter().all(|g| !g.write) {
         return Err(PgError::Forbidden);
     }
-    let mut seen = std::collections::BTreeSet::new();
     for change in &candidate.changes {
         let work_id = change.after.work_id.as_str();
-        if !seen.insert(work_id.to_owned()) {
-            continue;
-        }
         let row = tx
             .query_opt(
                 "SELECT workstream_id FROM awr_team.workstream_ownership
@@ -1014,6 +1255,25 @@ async fn authorize_candidate_writable_scope(
                     .map_err(|_| PgError::Forbidden)?;
             }
             None => {
+                if let Some(selector) = &change.after.workstream {
+                    let stream = auth
+                        .catalog
+                        .workstreams
+                        .iter()
+                        .find(|stream| {
+                            stream.id.to_string() == *selector || stream.external_key == *selector
+                        })
+                        .ok_or(PgError::Forbidden)?;
+                    auth.access
+                        .authorize(&auth.catalog, stream.id, WorkstreamAction::Write)
+                        .map_err(|_| PgError::Forbidden)?;
+                    authorize_domain_action(
+                        auth,
+                        awr_team::Action::PlanningEditDraft,
+                        Some(stream.id),
+                        Some(work_id),
+                    )?;
+                }
                 // Unbound/new draft work: require at least one live write grant
                 // (already checked) but do not invent stream authority.
                 if !auth.access.grants.iter().any(|g| g.write) {
@@ -1038,12 +1298,8 @@ pub(super) async fn authorize_candidate_readable_scope(
     if auth.access.grants.iter().all(|g| !g.read) {
         return Err(PgError::Forbidden);
     }
-    let mut seen = std::collections::BTreeSet::new();
     for change in &candidate.changes {
         let work_id = change.after.work_id.as_str();
-        if !seen.insert(work_id.to_owned()) {
-            continue;
-        }
         let row = tx
             .query_opt(
                 "SELECT workstream_id FROM awr_team.workstream_ownership
@@ -1068,6 +1324,25 @@ pub(super) async fn authorize_candidate_readable_scope(
                 )?;
             }
             None => {
+                if let Some(selector) = &change.after.workstream {
+                    let stream = auth
+                        .catalog
+                        .workstreams
+                        .iter()
+                        .find(|stream| {
+                            stream.id.to_string() == *selector || stream.external_key == *selector
+                        })
+                        .ok_or(PgError::Forbidden)?;
+                    auth.access
+                        .authorize(&auth.catalog, stream.id, WorkstreamAction::Read)
+                        .map_err(|_| PgError::Forbidden)?;
+                    authorize_domain_action(
+                        auth,
+                        awr_team::Action::WorkRead,
+                        Some(stream.id),
+                        Some(work_id),
+                    )?;
+                }
                 // Unbound/new draft work: require at least one live read grant
                 // (already checked) but do not invent stream authority.
                 if !auth.access.grants.iter().any(|g| g.read) {
@@ -1204,6 +1479,7 @@ pub(super) async fn load_candidate(
         "approved" => CandidateState::Approved,
         "published" => CandidateState::Published,
         "superseded" => CandidateState::Superseded,
+        "rejected" => CandidateState::Rejected,
         other => {
             return Err(PgError::Protocol(format!(
                 "unknown planning candidate state: {other}"
@@ -1240,10 +1516,23 @@ pub(super) async fn load_candidate(
         // approve/publish the stored digest is authoritative for binding.
         candidate.baseline_digest = row.get(2);
     }
-    if computed != stored && matches!(state, CandidateState::Approved | CandidateState::Published) {
+    if computed != stored
+        && matches!(
+            state,
+            CandidateState::Approved | CandidateState::Published | CandidateState::Rejected
+        )
+    {
         return Err(PgError::StaleApproval);
     }
     Ok(candidate)
+}
+
+fn rejection_result(candidate_id: &str, row: &tokio_postgres::Row) -> Value {
+    json!({"state":"rejected","candidate_id":candidate_id,"rejection_id":row.get::<_,String>(0),
+        "candidate_digest":row.get::<_,String>(1),"draft_revision":row.get::<_,i32>(2),
+        "reviewer_person_id":row.get::<_,String>(3),"reviewer_actor_id":row.get::<_,String>(4),
+        "reviewer_client_id":row.get::<_,String>(5),"reason":row.get::<_,String>(6),
+        "decided_at_unix_ms":row.get::<_,i64>(7)})
 }
 
 async fn load_impacts(
@@ -1306,6 +1595,106 @@ fn now_unix_ms() -> u64 {
 }
 
 /// Share definition validation between fresh request admission and the domain write.
+/// A create may name a candidate id that already exists only to retry the creation that
+/// candidate recorded (its first response was lost). Returns `None` when no candidate has this
+/// id, the resume answer when the request is that same creation, and refuses any other request
+/// with [`PgError::PlanningCandidateExists`] without writing anything.
+///
+/// The creation is compared as stored: the changes the candidate was created with (revision 1
+/// of its history, so a later edit does not break the retry), the stored suggestion ids, spec
+/// roots, goal keys (an empty request resolves to the stored default) and self-approve policy
+/// (an omitted policy resolves to the ordinary default), and the author person, actor and client
+/// that created it.
+///
+/// The refusal's `request_reserved: false` means only that this call reserved nothing: a receipt
+/// that an earlier, crashed call reserved for this candidate id, before the candidate was created
+/// under another request, stays `reserved` and is not cleared here.
+pub(super) async fn existing_candidate_for_create(
+    tx: &Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    auth: &ReaderAuthority,
+    create: &DraftCandidateCreate,
+    candidate_id: &str,
+) -> PgResult<Option<Value>> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT c.id, c.draft_revision, c.candidate_digest, c.state,
+                    c.author_person_id, c.author_actor_id, c.author_client_id,
+                    c.suggestion_ids, c.allowed_spec_roots, c.project_goal_keys,
+                    c.self_approve_policy_json,
+                    COALESCE(h.changes_json,
+                             CASE WHEN c.draft_revision = 1 THEN c.changes_json END)
+             FROM awr_team.planning_candidates c
+             LEFT JOIN awr_team.planning_candidate_history h
+               ON h.tenant_id = c.tenant_id AND h.project_id = c.project_id
+              AND h.candidate_id = c.id AND h.draft_revision = 1
+             WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.id=$3",
+            &[&tenant_id, &project_id, &candidate_id],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let person = attested_actor_person(&auth.actor_id, create.author_person_id.as_deref())
+        .map_err(map_team)?;
+    let policy = create
+        .self_approve_policy
+        .clone()
+        .unwrap_or_else(OrdinaryPlanningSelfApprovePolicy::ordinary_default);
+    let goals = if create.project_goal_keys.is_empty() {
+        vec!["delivery".to_owned()]
+    } else {
+        create.project_goal_keys.clone()
+    };
+    let json_of = |value: Result<Value, serde_json::Error>| {
+        value.map_err(|e| PgError::Protocol(e.to_string()))
+    };
+    let created_changes: Option<Value> = row.get(11);
+    let mut differs_in = Vec::new();
+    if created_changes.as_ref() != Some(&json_of(serde_json::to_value(&create.changes))?) {
+        differs_in.push("changes");
+    }
+    if row.get::<_, Value>(7) != json_of(serde_json::to_value(&create.suggestion_ids))? {
+        differs_in.push("suggestion_ids");
+    }
+    if row.get::<_, Value>(8) != json_of(serde_json::to_value(&create.allowed_spec_roots))? {
+        differs_in.push("allowed_spec_roots");
+    }
+    if row.get::<_, Value>(9) != json_of(serde_json::to_value(&goals))? {
+        differs_in.push("project_goal_keys");
+    }
+    if row.get::<_, Value>(10) != json_of(serde_json::to_value(&policy))? {
+        differs_in.push("self_approve_policy");
+    }
+    if row.get::<_, String>(4) != person
+        || row.get::<_, String>(5) != auth.actor_id
+        || row.get::<_, String>(6) != auth.client_id
+    {
+        differs_in.push("author");
+    }
+    let candidate_id: String = row.get(0);
+    let draft_revision: i32 = row.get(1);
+    let candidate_digest: String = row.get(2);
+    let state: String = row.get(3);
+    if !differs_in.is_empty() {
+        return Err(PgError::PlanningCandidateExists {
+            candidate_id,
+            draft_revision,
+            candidate_digest,
+            state,
+            differs_in,
+        });
+    }
+    Ok(Some(json!({
+        "candidate_id": candidate_id,
+        "draft_revision": draft_revision,
+        "candidate_digest": candidate_digest,
+        "state": state,
+        "resumed": true,
+    })))
+}
+
 pub(super) async fn prepare_candidate_create(
     tx: &Transaction<'_>,
     tenant_id: &str,

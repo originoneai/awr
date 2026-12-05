@@ -25,7 +25,7 @@ pub enum SourceWriteMode {
 pub fn source_write_mode(adapter: &str) -> Result<SourceWriteMode> {
     match adapter {
         "yaml-ledger-v1" | "markdown-ledger-v1" => Ok(SourceWriteMode::PrecisePatch),
-        "markdown-directory-v1" => Ok(SourceWriteMode::ShardedFiles),
+        "markdown-directory-v1" | "yaml-directory-v1" => Ok(SourceWriteMode::ShardedFiles),
         "yaml-workstream-ledger-v1" | "markdown-heading-v1" | "markdown-rules-v1" => {
             Err(Error::MutationUnsupported(format!(
                 "{adapter} is read-only for concurrent source writes; refuse rather than invent a writer"

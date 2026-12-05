@@ -1,7 +1,9 @@
 /** Human-language vocabulary and forbidden visible-text patterns (no UI imports). */
 export const HUMAN_VOCABULARY = {
   'zh-CN': {
-    technicalDetails: '技术细节',
+    contentUnavailable: '详细内容暂时无法显示',
+    reportedContentUnavailable: '已收到汇报，详细内容暂时无法显示',
+    nameUnavailable: '名称暂时无法显示',
     copy: '复制',
     copied: '已复制',
     notMeasured: '尚未读取',
@@ -14,7 +16,7 @@ export const HUMAN_VOCABULARY = {
     empty: '这里暂时没有内容',
     notOpen: '该功能尚未开放',
     currentLogin: '当前登录状态',
-    revokeLocal: '退出登录只影响这台设备上的登录；要让其他设备或 Agent 失效，请联系管理员',
+    revokeLocal: '退出使用同一口令的浏览器登录，Agent 的访问可在下方连接列表中单独断开',
     contentVerified: '内容未被改动',
     contentMismatch: '内容对不上，请勿采信',
     noCompletion: '还没有完成记录',
@@ -39,6 +41,7 @@ export const HUMAN_VOCABULARY = {
     operatorMissing: '未提供操作者',
     workNone: '无关联工作',
     workUnnamed: '某项工作',
+    workstreamUnnamed: '某条工作线',
     loading: '加载中…',
     nextStepMissing: '未报告下一步',
     reportedByAt: '{{name}} 于 {{time}} 汇报',
@@ -50,6 +53,10 @@ export const HUMAN_VOCABULARY = {
     moreLines: '还有 {{count}} 条',
     checkNumbered: '检查 {{count}}',
     documentNumbered: '文档 {{count}}',
+    documentGoals: '项目目标',
+    documentPlan: '项目计划',
+    documentRules: '项目约定',
+    documentGuide: '项目说明',
     artifactNumbered: '产出 {{count}}',
     actionsOther: '另有 {{count}} 项其他操作',
     deliveredUnconfirmed: '汇报称已交付',
@@ -59,7 +66,9 @@ export const HUMAN_VOCABULARY = {
     troubleExecutionUnknown: '上一次尝试的结果不明，需要核对',
   },
   'en-US': {
-    technicalDetails: 'Technical details',
+    contentUnavailable: 'Details are currently unavailable',
+    reportedContentUnavailable: 'A report was received, but its details cannot be displayed',
+    nameUnavailable: 'Name cannot be displayed',
     copy: 'Copy',
     copied: 'Copied',
     notMeasured: 'Not read yet',
@@ -72,7 +81,7 @@ export const HUMAN_VOCABULARY = {
     empty: 'Nothing here yet',
     notOpen: 'This feature is not available yet',
     currentLogin: 'Current sign-in',
-    revokeLocal: 'Signing out only affects this device. Contact an administrator to sign out other devices or agents',
+    revokeLocal: 'Sign out browser sessions using the same passphrase. Disconnect Agent access separately in the list below',
     contentVerified: 'Content is unchanged',
     contentMismatch: 'Content does not match; do not trust it',
     noCompletion: 'No completion record yet',
@@ -97,6 +106,7 @@ export const HUMAN_VOCABULARY = {
     operatorMissing: 'Operator not provided',
     workNone: 'No related work',
     workUnnamed: 'A work item',
+    workstreamUnnamed: 'A workstream',
     loading: 'Loading…',
     nextStepMissing: 'No next step reported',
     reportedByAt: 'Reported by {{name}} on {{time}}',
@@ -108,6 +118,10 @@ export const HUMAN_VOCABULARY = {
     moreLines: '{{count}} more',
     checkNumbered: 'Check {{count}}',
     documentNumbered: 'Document {{count}}',
+    documentGoals: 'Project goals',
+    documentPlan: 'Project plan',
+    documentRules: 'Project rules',
+    documentGuide: 'Project guide',
     artifactNumbered: 'Output {{count}}',
     actionsOther: '{{count}} more operations',
     deliveredUnconfirmed: 'Reported as delivered',
@@ -133,6 +147,10 @@ export const STATUS_LABELS: Record<string, readonly [string, string]> = {
   claimed: ['已认领', 'Claimed'],
   unclaimed: ['未认领', 'Unclaimed'],
   completed: ['已完成', 'Completed'],
+  planned: ['计划中', 'Planned'],
+  ready: ['待开始', 'Ready'],
+  in_progress: ['进行中', 'In progress'],
+  draft: ['草稿', 'Draft'],
   starting: ['刚开始', 'Just started'],
   implementing: ['开发中', 'In development'],
   testing: ['测试中', 'Testing'],
@@ -281,6 +299,67 @@ export const OPERATION_VOCABULARY: Record<string, { kind: OperationKind; zh: str
   'source.activated': { kind: 'other', zh: '启用来源', en: 'Activate source' },
   'delivery.finalize': { kind: 'acceptance', zh: '完成交付', en: 'Finalize delivery' },
   'work.completed': { kind: 'acceptance', zh: '完成工作', en: 'Complete work' },
+  'admission.decide': { kind: 'acceptance', zh: '记录开工决定', en: 'Record start decision' },
+  'audit.count': { kind: 'read', zh: '统计审计记录', en: 'Count audit records' },
+  'audit.export': { kind: 'read', zh: '读取审计档案', en: 'Read audit archive' },
+  'audit.history': { kind: 'read', zh: '读取审计历史', en: 'Read audit history' },
+  awr_team_input_contract: { kind: 'read', zh: '查看项目约定', en: 'View project agreement' },
+  'claim.release': { kind: 'other', zh: '松开工作负责权', en: 'Give up work responsibility' },
+  'claim.renew': { kind: 'other', zh: '延长工作负责时间', en: 'Extend work responsibility' },
+  'command.inspect': { kind: 'read', zh: '查看操作结果', en: 'View operation outcome' },
+  'decision.cancel': { kind: 'other', zh: '撤回待决定的问题', en: 'Withdraw a decision request' },
+  'decision.request': { kind: 'other', zh: '提出需要决定的问题', en: 'Raise a decision request' },
+  'decision.respond': { kind: 'other', zh: '回答需要决定的问题', en: 'Answer a decision request' },
+  'decisions.list': { kind: 'read', zh: '查看决定记录', en: 'View decision records' },
+  'delivery.adopt': { kind: 'acceptance', zh: '采用上游成果', en: 'Adopt an upstream outcome' },
+  'delivery.export.publish': { kind: 'evidence', zh: '发布可复用成果', en: 'Publish a reusable outcome' },
+  'delivery.export.revoke': { kind: 'evidence', zh: '撤回可复用成果', en: 'Withdraw a reusable outcome' },
+  'delivery.integration.reject_prepared': { kind: 'acceptance', zh: '退回并入主线准备', en: 'Return mainline integration preparation' },
+  'delivery.neutral.outcome': { kind: 'read', zh: '查看交付操作结果', en: 'View delivery operation outcome' },
+  'delivery.observe_pr': { kind: 'execute', zh: '同步外部评审状态', en: 'Sync external review status' },
+  'delivery.register_pr': { kind: 'execute', zh: '登记外部评审', en: 'Register an external review' },
+  'delivery.source.abandon': { kind: 'execute', zh: '停止本次来源同步', en: 'Stop this source sync' },
+  'delivery.source.renew': { kind: 'execute', zh: '延长来源同步时间', en: 'Extend source sync time' },
+  'documents.list': { kind: 'read', zh: '读取项目资料', en: 'Read project documents' },
+  'events.list': { kind: 'read', zh: '查看工作经过', en: 'View work history' },
+  'evidence.submit': { kind: 'evidence', zh: '提交成果依据', en: 'Submit outcome evidence' },
+  'execution.attest': { kind: 'execute', zh: '确认执行结果', en: 'Attest an execution result' },
+  'execution.cancel': { kind: 'execute', zh: '停止执行', en: 'Stop execution' },
+  'execution.reconcile': { kind: 'execute', zh: '核对执行结果', en: 'Reconcile execution results' },
+  'goal.inspect': { kind: 'read', zh: '查看目标', en: 'View a goal' },
+  'goals.list': { kind: 'read', zh: '查看目标清单', en: 'View goals' },
+  'handoff.accept': { kind: 'handoff', zh: '接受交接', en: 'Accept a handoff' },
+  'handoff.cancel': { kind: 'handoff', zh: '取消交接', en: 'Cancel a handoff' },
+  'handoff.inspect': { kind: 'read', zh: '查看交接', en: 'View a handoff' },
+  'handoff.propose': { kind: 'handoff', zh: '提出交接', en: 'Propose a handoff' },
+  'handoff.reject': { kind: 'handoff', zh: '退回交接', en: 'Return a handoff' },
+  'handoff.timeout': { kind: 'handoff', zh: '交接已超时', en: 'Handoff timed out' },
+  'lesson.inspect': { kind: 'read', zh: '查看经验', en: 'View a lesson' },
+  'lessons.list': { kind: 'read', zh: '查看经验清单', en: 'View lessons' },
+  'planning.approve': { kind: 'acceptance', zh: '批准拆解', en: 'Approve a breakdown' },
+  'planning.candidates': { kind: 'read', zh: '查看拆解候选', en: 'View breakdown candidates' },
+  'planning.edit_draft': { kind: 'other', zh: '修改拆解草稿', en: 'Edit a breakdown draft' },
+  'planning.outcome': { kind: 'read', zh: '查看拆解操作结果', en: 'View breakdown operation outcome' },
+  'planning.propose': { kind: 'other', zh: '提出拆解', en: 'Propose a breakdown' },
+  'planning.publish': { kind: 'other', zh: '发布拆解', en: 'Publish a breakdown' },
+  query: { kind: 'read', zh: '读取项目记录', en: 'Read project records' },
+  'review.accept': { kind: 'acceptance', zh: '复核通过', en: 'Approve a review' },
+  'review.open': { kind: 'acceptance', zh: '发起复核', en: 'Open a review' },
+  'review.return': { kind: 'acceptance', zh: '复核退回', en: 'Return a review' },
+  'review.rounds': { kind: 'read', zh: '查看复核历程', en: 'View review history' },
+  'source.content': { kind: 'read', zh: '读取来源内容', en: 'Read source content' },
+  'sources.inspect': { kind: 'read', zh: '查看资料准备情况', en: 'View document readiness' },
+  'task.assignees': { kind: 'read', zh: '查看可接手成员', en: 'View available assignees' },
+  'update.inspect': { kind: 'read', zh: '查看一期更新', en: 'View a phase update' },
+  'update.record': { kind: 'other', zh: '记录一期更新', en: 'Record a phase update' },
+  'update.recorded': { kind: 'other', zh: '记录一期更新', en: 'Record a phase update' },
+  'updates.list': { kind: 'read', zh: '查看历次更新', en: 'View phase updates' },
+  'work.complete': { kind: 'acceptance', zh: '完成工作', en: 'Complete work' },
+  'work.graph': { kind: 'read', zh: '查看工作关系', en: 'View work relationships' },
+  'work.list': { kind: 'read', zh: '查看工作清单', en: 'View work list' },
+  'work.rework': { kind: 'other', zh: '退回返工', en: 'Return work for rework' },
+  'work.search': { kind: 'read', zh: '搜索工作', en: 'Search work' },
+  'workstreams.list': { kind: 'read', zh: '查看工作线', en: 'View workstreams' },
 };
 
 export const OPERATION_KIND_LABELS: Record<OperationKind, { zh: string; en: string; enPlural: string }> = {
@@ -307,6 +386,39 @@ export function humanText(key: HumanVocabularyKey, language: string): string {
   return HUMAN_VOCABULARY[locale][key];
 }
 
+export interface AllowedProductWord {
+  readonly word: string;
+  readonly language: HumanLanguage;
+  /** Why this word is ordinary product language rather than an internal protocol token. */
+  readonly rationale: string;
+  /** Prototype or product copy where the word appears. */
+  readonly example: string;
+  /** Related internal identifier, protocol field, hash, or raw status code that remains flagged. */
+  readonly forbiddenCounterexample: string;
+}
+
+/**
+ * Product words intentionally allowed by the shared visible-text scanner.
+ * Each entry records why the word belongs to user-facing copy rather than internal protocol vocabulary,
+ * together with a real internal token that remains rejected by FORBIDDEN_VISIBLE_PATTERNS.
+ */
+export const ALLOWED_PRODUCT_WORDS: ReadonlyArray<AllowedProductWord> = [
+  {
+    word: '绑定',
+    language: 'zh-CN',
+    rationale: '原型管理设置页「什么算依据」固定文案（「测试结果：绑定到代码版本」）中的常用中文动词，表达测试结果与代码版本的对应关系，不暴露内部对象、字段名或协议标识。',
+    example: '绑定到代码版本',
+    forbiddenCounterexample: 'current_binding',
+  },
+  {
+    word: 'completion',
+    language: 'en-US',
+    rationale: 'Ordinary English noun describing whether work is finished (for example, "The Agent reported completion" or "No completion record yet"). Internal fields, operations, and raw status codes such as selected_completion_id, completion_not_recorded, and completion.inspect remain flagged by snake_case and operation_name.',
+    example: 'The Agent reported completion, but did not submit it for review, so it is not complete',
+    forbiddenCounterexample: 'selected_completion_id',
+  },
+];
+
 export const FORBIDDEN_VISIBLE_PATTERNS: ReadonlyArray<{ id: string; pattern: RegExp }> = [
   { id: 'snake_case', pattern: /\b[a-z]+_[a-z_]+\b/ },
   { id: 'operation_name', pattern: /\b[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+\b/ },
@@ -315,7 +427,9 @@ export const FORBIDDEN_VISIBLE_PATTERNS: ReadonlyArray<{ id: string; pattern: Re
   { id: 'uuid', pattern: /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/i },
   { id: 'sha256', pattern: /\bsha256:/i },
   { id: 'error_class', pattern: /\b[A-Z][A-Za-z0-9]*Error\b/ },
-  { id: 'engineering_word', pattern: /\b(?:claim|lease|digest|checkpoint|fence|epoch|payload|cursor|OAuth|client_id|request_id|snapshot|completion)\b/i },
-  { id: 'engineering_copy', pattern: /切片|占位|合同|回执|绑定|轮号|未测量|快照/ },
+  // Ordinary English word "completion" is allowed; see ALLOWED_PRODUCT_WORDS.
+  { id: 'engineering_word', pattern: /\b(?:claim|lease|digest|checkpoint|fence|epoch|payload|cursor|OAuth|client_id|request_id|snapshot)\b/i },
+  // Mandatory prototype word "绑定" is allowed; see ALLOWED_PRODUCT_WORDS.
+  { id: 'engineering_copy', pattern: /切片|占位|合同|回执|轮号|未测量|快照/ },
   { id: 'not_measured', pattern: /\bnot measured\b/i },
 ];

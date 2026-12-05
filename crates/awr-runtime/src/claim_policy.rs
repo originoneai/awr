@@ -45,3 +45,10 @@ pub(crate) fn renewal_for(root: &Path) -> Option<ClaimRenewal> {
     let ttl_ms = ClaimPolicy::load(root).ok()?.renewal_ttl_ms()?;
     Some(ClaimRenewal { ttl_ms })
 }
+
+/// Optional cap on simultaneous live claims for the project. An unreadable policy does not invent a
+/// cap on explicit-TTL acquisitions (default-TTL requests fail in `resolve_claim_ttl`, and `doctor`
+/// reports the unreadable policy).
+pub fn max_active_claims(root: &Path) -> Option<usize> {
+    ClaimPolicy::load(root).ok()?.max_active()
+}

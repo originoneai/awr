@@ -258,12 +258,17 @@ test('fields the official CLI does not provide are declared on the page, localiz
   for (const lang of ['en', 'zh-CN']) {
     const out = h.renderDemo(lang).document;
     for (const entry of snapshotLib.UNAVAILABLE) {
+      if (entry.field === 'node.goal') {
+        assert.ok(!out.includes('<code>node.goal</code>'), `${lang} records goals, so the gap is closed`);
+        continue;
+      }
       assert.ok(out.includes(`<code>${entry.field}</code>`), `${lang} ${entry.field}`);
       assert.ok(out.includes(page.gapReason(h.tFor(lang), entry)), `${lang} reason of ${entry.field}`);
     }
   }
-  // The overview also lists them under the legend, never silently filled in.
-  assert.match(h.renderDemo('en').views[0].svg, /Not provided by the official interfaces: node\.goal, node\.scope/);
+  // The overview also lists the remaining gaps under the legend, and names the recorded goal on each card.
+  assert.match(h.renderDemo('en').views[0].svg, /Not provided by the official interfaces: node\.scope/);
+  assert.match(h.renderDemo('en').document, /Goal: Demo goal one/);
   assert.equal(h.tFor('en')('map.gap.node_goal') !== 'map.gap.node_goal', true);
 });
 
@@ -312,6 +317,73 @@ test('the lane configuration decides the grouping, the stale threshold decides w
   // titles in the configuration replace the defaults
   assert.ok(render({ ...config, titles: { page: 'My map', overview: 'My overview' } }).document.includes('<h1>My map</h1>'));
 });
+
+for (const status of ['claimed', 'in_progress']) {
+  for (const timestamp of [null, undefined]) {
+    test(`${status} keeps its progress when the activity timestamp is ${timestamp}`, () => {
+      const t = h.tFor('en');
+      const { snapshot, config } = demo.buildDemo(t);
+      const changed = JSON.parse(JSON.stringify(snapshot));
+      const node = changed.nodes.find((item) => item.key === 'DEMO-A-004');
+      node.status = status;
+      node.last_event_at = timestamp;
+      const sealed = snapshotLib.seal(changed, snapshot.generated_at);
+      const rendered = page.renderProjectMap(sealed, config, { t, lang: 'en' });
+      assert.equal(rendered.model.nodes.get(node.key).vis, 'developing');
+      assert.equal(rendered.model.nodes.get(node.key).idle, null);
+      const facts = detail.detailData(rendered.model, node.key, t);
+      assert.equal(facts.lastEventAt, timestamp);
+      assert.equal(facts.idleDays, null);
+      for (const language of ['en', 'zh-CN']) {
+        const translate = h.tFor(language);
+        for (const productOnly of [false, true]) {
+          const html = detail.renderDetail(facts, translate, (gap) => page.gapReason(translate, gap), { productOnly });
+          assert.ok(html.includes(translate('map.detail.never')));
+          assert.doesNotMatch(html, /1970-01-01|NaN/);
+        }
+      }
+      for (const view of rendered.views) {
+        assert.match(view.svg, /data-key="DEMO-A-004" data-vis="developing"/);
+      }
+    });
+  }
+
+  for (const [days, expected] of [[0, 'developing'], [1, 'developing'], [7, 'stalled'], [8, 'stalled']]) {
+    test(`${status} with a known ${days}-day activity age is ${expected}`, () => {
+      const { snapshot, config } = demo.buildDemo(h.tFor('en'));
+      const changed = JSON.parse(JSON.stringify(snapshot));
+      const node = changed.nodes.find((item) => item.key === 'DEMO-A-004');
+      node.status = status;
+      node.last_event_at = Date.parse(snapshot.generated_at) - days * 86400000;
+      const model = modelLib.loadModel(snapshotLib.seal(changed, snapshot.generated_at), { ...config, stale_days: 7 });
+      assert.equal(model.nodes.get(node.key).vis, expected);
+      assert.equal(model.nodes.get(node.key).idle, days);
+    });
+  }
+
+  test(`${status} treats the Unix epoch as a known activity timestamp`, () => {
+    const t = h.tFor('en');
+    const { snapshot, config } = demo.buildDemo(t);
+    const changed = JSON.parse(JSON.stringify(snapshot));
+    const node = changed.nodes.find((item) => item.key === 'DEMO-A-004');
+    node.status = status;
+    node.last_event_at = 0;
+    const model = modelLib.loadModel(snapshotLib.seal(changed, snapshot.generated_at), config);
+    assert.equal(model.nodes.get(node.key).vis, 'stalled');
+    assert.equal(model.nodes.get(node.key).idle, Date.parse(snapshot.generated_at) / 86400000);
+    const facts = detail.detailData(model, node.key, t);
+    assert.equal(facts.lastEventAt, 0);
+    for (const language of ['en', 'zh-CN']) {
+      const translate = h.tFor(language);
+      for (const productOnly of [false, true]) {
+        const html = detail.renderDetail(facts, translate, (gap) => page.gapReason(translate, gap), { productOnly });
+        assert.match(html, /1970-01-01/);
+        assert.ok(!html.includes(translate('map.detail.never')));
+        assert.doesNotMatch(html, /NaN/);
+      }
+    }
+  });
+}
 
 test('text from the project cannot inject markup', () => {
   const t = h.tFor('en');
@@ -378,5 +450,27 @@ test('the renderer sources read nothing from the project: no files, no database,
     for (const forbidden of [/require\(['"](?:node:)?(?:fs|child_process|net|http|https|sqlite3?)['"]\)/, /\bsqlite/i, /work-ledger/, /state\.db/, /\.awr\b/, /\bXMLHttpRequest\b/, /\bfetch\(/, /\beval\(/, /new Function/]) {
       assert.doesNotMatch(source, forbidden, `${file} must stay free of ${forbidden}`);
     }
+  }
+});
+
+test('timestamps format in the viewer timezone with compact zone labels and never duplicate UTC', () => {
+  const epoch = Date.parse('2026-01-15T00:00:00Z');
+  assert.equal(viewsLib.formatTime(epoch, { timeZone: 'UTC' }), '2026-01-15 00:00 UTC');
+  assert.equal(viewsLib.formatTime(epoch, { timeZone: 'Asia/Shanghai' }), '2026-01-15 08:00 UTC+8');
+  assert.equal(viewsLib.formatTime(epoch, { timeZone: 'America/New_York' }), '2026-01-14 19:00 UTC-5');
+  assert.equal(viewsLib.formatTime(epoch, { timeZone: 'Asia/Kolkata' }), '2026-01-15 05:30 UTC+5:30');
+  assert.equal(viewsLib.formatTime(Number.NaN), '—');
+
+  const localText = viewsLib.formatTime(epoch);
+  assert.match(localText, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC(?:[+-]\d{1,2}(?::\d{2})?)?$/);
+
+  for (const lang of ['en', 'zh-CN']) {
+    const rendered = h.renderDemo(lang, undefined, { timeZone: 'Asia/Shanghai' });
+    assert.ok(rendered.header.includes('2026-01-15 08:00 UTC+8'), `${lang} header uses UTC+8`);
+    assert.ok(rendered.notes.includes('2026-01-15 08:00 UTC+8'), `${lang} notes use UTC+8`);
+    for (const view of rendered.views) {
+      assert.ok(view.svg.includes('2026-01-15 08:00 UTC+8'), `${lang} ${view.id} svg uses UTC+8`);
+    }
+    assert.doesNotMatch(rendered.document, /UTC[+-]\d+\s+UTC|UTC\s+UTC/);
   }
 });

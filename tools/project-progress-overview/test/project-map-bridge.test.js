@@ -65,6 +65,14 @@ test('each map route runs exactly the command the export would run', async () =>
     [`/api/map/events?limit=500&through=100&cursor=${encodeURIComponent(JSON.stringify(cursor))}`, 'events', { limit: 500, through: 100, cursor }],
     ['/api/map/sessions', 'sessions', {}],
     ['/api/map/doctor', 'doctor', {}],
+    ['/api/map/prepare?key=WORK', 'workPrepare', { key: 'WORK' }],
+    ['/api/map/assess?key=WORK', 'workAssess', { key: 'WORK' }],
+    ['/api/map/assess?key=WORK&explain=1', 'workAssess', { key: 'WORK' }],
+    ['/api/map/show?key=WORK', 'workShow', { key: 'WORK' }],
+    ['/api/map/show?key=WORK&cached=1&source_sha=abc&branch=main', 'workShow', { key: 'WORK' }],
+    ['/api/map/status', 'statusAction', {}],
+    ['/api/map/status?cached=1', 'statusAction', { cached: true }],
+    ['/api/map/status?view=full&branch=main&source_sha=abc&queue=ready&explain=1&work=WORK', 'statusAction', {}],
   ];
   for (const [route, name, params] of cases) {
     const { envelope, argvs } = await ran(bridge, route);
@@ -74,7 +82,7 @@ test('each map route runs exactly the command the export would run', async () =>
 });
 
 test('every command is read-only: none of the map routes can start, claim, append, reindex or complete anything', async () => {
-  for (const route of ['/api/map/work-graph?limit=5', '/api/map/nav?milestone=M1', '/api/map/goals', '/api/map/events', '/api/map/sessions', '/api/map/doctor']) {
+  for (const route of ['/api/map/work-graph?limit=5', '/api/map/nav?milestone=M1', '/api/map/goals', '/api/map/events', '/api/map/sessions', '/api/map/doctor', '/api/map/prepare?key=W1', '/api/map/assess?key=W1', '/api/map/show?key=W1', '/api/map/status']) {
     const { argvs } = await ran(bridge, route);
     for (const argv of argvs) assert.ok(!argv.some((a) => ['reindex', 'complete', 'claim', 'append', 'start', 'end', 'progress', 'block', 'cancel', 'create'].includes(a)), argv.join(' '));
   }
@@ -87,13 +95,19 @@ test('every command is read-only: none of the map routes can start, claim, appen
 
 test('bad parameters are rejected before awr is started', async () => {
   const bad = [
-    '/api/map/work-graph?limit=0', '/api/map/work-graph?limit=1001', '/api/map/work-graph?limit=abc', '/api/map/work-graph?limit=1.5',
+    '/api/map/work-graph?limit=0', '/api/map/work-graph?limit=16385', '/api/map/work-graph?limit=abc', '/api/map/work-graph?limit=1.5',
     '/api/map/nav?milestone=not%20a%20key', `/api/map/nav?milestone=${'x'.repeat(201)}`, '/api/map/nav?milestone=M1;rm',
     '/api/map/events?limit=0', '/api/map/events?limit=1001', '/api/map/events?through=-1', '/api/map/events?through=x',
     '/api/map/events?cursor=not-json', `/api/map/events?cursor=${encodeURIComponent('{"event_id":"E"}')}`,
     `/api/map/events?cursor=${encodeURIComponent(JSON.stringify({ project_id: 'P', project_revision: 1, created_at: 1, event_id: 'E', extra: 1 }))}`,
     `/api/map/events?cursor=${encodeURIComponent(JSON.stringify({ project_id: 'P;x', project_revision: 1, created_at: 1, event_id: 'E' }))}`,
     `/api/map/events?cursor=${encodeURIComponent(JSON.stringify({ project_id: 'P', project_revision: -1, created_at: 1, event_id: 'E' }))}`,
+    '/api/map/prepare', '/api/map/prepare?key=', '/api/map/prepare?key=not%20a%20key',
+    `/api/map/prepare?key=${'x'.repeat(201)}`, '/api/map/prepare?key=W1;rm',
+    '/api/map/assess', '/api/map/assess?key=', '/api/map/assess?key=not%20a%20key',
+    `/api/map/assess?key=${'x'.repeat(201)}`, '/api/map/assess?key=W1;rm',
+    '/api/map/show', '/api/map/show?key=', '/api/map/show?key=not%20a%20key',
+    `/api/map/show?key=${'x'.repeat(201)}`, '/api/map/show?key=W1;rm',
   ];
   for (const route of bad) {
     const { envelope, argvs } = await ran(bridge, route);
@@ -168,7 +182,7 @@ test('the request-origin boundary covers the map routes', async () => {
 
 test('retired diagnostic and Team routes are absent and never launch awr', async () => {
   const before = recorded().length;
-  for (const route of ['/api/status', '/api/ready', '/api/work?id=WORK', '/api/assess?id=WORK', '/api/search?q=test', '/api/sources', '/api/sessions', '/api/session', '/api/recovery', '/api/events', '/api/event', '/api/compaction', '/api/execution', '/api/mainline-nav', '/api/team/projects', '/api/team/overview']) {
+  for (const route of ['/api/status', '/api/ready', '/api/work?id=WORK', '/api/assess?id=WORK', '/api/prepare?key=WORK', '/api/search?q=test', '/api/sources', '/api/sessions', '/api/session', '/api/recovery', '/api/events', '/api/event', '/api/compaction', '/api/execution', '/api/mainline-nav', '/api/team/projects', '/api/team/overview']) {
     const response = await fetch(bridge.base + route, { headers: GUARD });
     assert.equal(response.status, 404, route);
     assert.equal((await response.json()).error.code, 'NoRoute', route);

@@ -3,8 +3,8 @@ import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { ageText, foldOperations, operationWord } from '../core/observation';
+import { referenceNowUnixMs, useDisplayTimeZone } from '../lib/display-clock';
 import type { TeamActivityItem } from '../lib/types';
-import { TechnicalDetails, type TechnicalDetailItem } from './TechnicalDetails';
 
 /** The pause after which two records no longer read as one stretch of work (owner decision). */
 const PAUSE_THRESHOLD_MS = 30 * 60 * 1000;
@@ -13,21 +13,18 @@ const PAUSE_THRESHOLD_MS = 30 * 60 * 1000;
  * The newest stretches of activity in plain words: consecutive operations of one kind fold into a
  * count ("3 reads"), a lone operation says what it was, and a stretch that includes an unknown
  * result says so. Every record is still counted: the raw actions and audit ids of the shown steps
- * are in the collapsed technical details.
+ * remain in the service's audit history.
  */
 export function RecentChanges({
   items,
   maxSteps,
   viewAllHref,
   testId,
-  extraTechnical = [],
 }: {
   items: TeamActivityItem[];
   maxSteps: number;
   viewAllHref: string;
   testId?: string;
-  /** The service's own statements about these records, shown in the same collapsed block. */
-  extraTechnical?: TechnicalDetailItem[];
 }) {
   const { t, i18n } = useTranslation();
   const language = i18n.language;
@@ -40,8 +37,10 @@ export function RecentChanges({
   const notes = Array.from(new Map(
     folded.disclosures.filter((item) => item.code !== 'time-gap').map((item) => [item.code, item]),
   ).values());
-  const nowUnixMs = Date.now();
-  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  // Display clock (AWR-PPO-079): this list has no model read of its own, so ages fall
+  // back to the viewer's clock through the shared read; the zone is the deployment's.
+  const nowUnixMs = referenceNowUnixMs(null);
+  const timeZone = useDisplayTimeZone();
   return (
     <div data-testid={testId}>
       <List
@@ -72,16 +71,6 @@ export function RecentChanges({
         </Typography.Paragraph>
       ))}
       <Link to={viewAllHref} data-testid="recent-changes-all">{t('recentChanges.viewAll')} →</Link>
-      <TechnicalDetails
-        items={[
-          ...steps.map((step, index) => ({
-            label: `step ${index + 1}`,
-            value: `${step.technical.rawActions.map((action) => action ?? 'null').join(', ')} | ${step.technical.eventIds.map((id) => id ?? 'null').join(', ')}`,
-            testId: `recent-step-technical-${index}`,
-          })),
-          ...extraTechnical,
-        ]}
-      />
     </div>
   );
 }

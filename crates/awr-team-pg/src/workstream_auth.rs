@@ -541,9 +541,18 @@ fn membership_allows_manage(role: &str) -> bool {
 pub fn command_business_action(op: &str) -> Option<awr_team::Action> {
     use awr_team::Action::*;
     Some(match op {
-        "task.assign" => WorkAssign,
+        "task.assign" | "delivery.route.reuse" | "lesson.promote" => WorkAssign,
         "task.accept_assignment" | "task.claim_available" => ClaimManageOwn,
-        "session.start" | "session.checkpoint" | "session.end" => SessionMaintainOwn,
+        "session.start"
+        | "session.checkpoint"
+        | "session.end"
+        | "decision.respond"
+        | "decision.cancel"
+        | "lesson.propose"
+        | "lesson.confirm"
+        | "lesson.revoke"
+        | "lesson.mark_not_applicable" => SessionMaintainOwn,
+        "decision.request" => ClaimManageOwn,
         "claim.acquire" | "claim.renew" | "claim.release" | "handoff.propose"
         | "handoff.accept" | "handoff.reject" | "handoff.cancel" | "handoff.timeout"
         | "handoff.inspect" => ClaimManageOwn,
@@ -568,11 +577,12 @@ pub fn command_business_action(op: &str) -> Option<awr_team::Action> {
         | "delivery.export.publish"
         | "delivery.export.revoke" => DeliveryFinalize,
         "planning.propose" => PlanningPropose,
-        "planning.edit_draft" => PlanningEditDraft,
+        "planning.edit_draft" | "update.record" => PlanningEditDraft,
         "planning.approve" | "admission.decide" => PlanningApprove,
         "planning.publish" => PlanningPublish,
         "access.manage_project"
         | "delivery.connector.configure"
+        | "delivery.route.configure"
         | "delivery.source.prepare"
         | "delivery.source.renew"
         | "delivery.source.write"
@@ -591,6 +601,7 @@ pub fn query_business_action(op: &str) -> Option<awr_team::Action> {
         "capabilities",
         "workstreams.list",
         "work.list",
+        "work.graph",
         "work.search",
         "work.prepare",
         "work.snapshot",
@@ -608,11 +619,17 @@ pub fn query_business_action(op: &str) -> Option<awr_team::Action> {
         "claim.inspect",
         "execution.inspect",
         "handoff.inspect",
+        "handoff.list",
+        "dependencies.list",
         "evidence.inspect",
         "review.inspect",
+        "review.rounds",
+        "review.queue",
+        "team.reviewers",
         "completion.inspect",
         "delivery.inspect",
         "delivery.neutral.inspect",
+        "delivery.routes",
         "delivery.submission.describe",
         "delivery.neutral.outcome",
         "delivery.source.status",
@@ -622,6 +639,17 @@ pub fn query_business_action(op: &str) -> Option<awr_team::Action> {
         "artifact.segment",
         "delivery.exports",
         "planning.outcome",
+        "planning.candidates",
+        "sources.inspect",
+        "documents.list",
+        "document.history",
+        "decisions.list",
+        "lessons.list",
+        "goals.list",
+        "goal.inspect",
+        "updates.list",
+        "update.inspect",
+        "usage.summary",
         "audit.history",
         "audit.export",
         "audit.count",
@@ -752,10 +780,18 @@ pub(crate) fn command_authority(op: &str) -> Option<DomainAuthority> {
     Some(match op {
         "session.checkpoint" | "session.end" | "claim.release" | "execution.cancel"
         | "execution.report" | "handoff.reject" | "handoff.cancel" | "handoff.timeout"
-        | "handoff.inspect" | "review.return" | "work.rework" => DomainAuthority::WritePreserve,
+        | "lesson.revoke" | "handoff.inspect" | "review.return" | "work.rework"
+        | "decision.cancel" => DomainAuthority::WritePreserve,
         "session.start"
+        | "lesson.propose"
+        | "lesson.confirm"
+        | "lesson.mark_not_applicable"
+        | "lesson.promote"
+        | "decision.request"
+        | "decision.respond"
         | "admission.decide"
         | "task.assign"
+        | "delivery.route.reuse"
         | "task.accept_assignment"
         | "task.claim_available"
         | "claim.acquire"
@@ -783,6 +819,7 @@ pub(crate) fn command_authority(op: &str) -> Option<DomainAuthority> {
         | "delivery.inspection.reserve"
         | "delivery.facts.ingest" => DomainAuthority::WriteActive,
         "delivery.connector.configure"
+        | "delivery.route.configure"
         | "delivery.source.prepare"
         | "delivery.source.renew"
         | "delivery.source.write"
@@ -818,6 +855,16 @@ pub(crate) fn authorize_command(
     op: &str,
     phase: CommandAuthPhase,
 ) -> PgResult<()> {
+    if op.starts_with("lesson.")
+        && (auth.actor_kind != "agent"
+            || (op == "lesson.promote"
+                && !auth
+                    .business_roles
+                    .as_ref()
+                    .is_some_and(|roles| roles.contains(&awr_team::BusinessRole::Supervisor))))
+    {
+        return Err(PgError::Forbidden);
+    }
     let required = command_authority(op).ok_or_else(|| {
         PgError::Unsupported(format!("unsupported workstream command capability: {op}"))
     })?;
@@ -922,6 +969,10 @@ pub(crate) fn workstream_boundary_capabilities() -> serde_json::Value {
         "action_authorization": "tmcp_010_shared_decision",
         "delegation_action_intersection": "tmcp_030_ws016_intersect",
         "trusted_executor_upgrade": "never_from_product_roles",
+        "delivery_routes": {"discover":"delivery.routes","configure":"delivery.route.configure",
+            "reuse":"delivery.route.reuse","reuse_action":"work.assign",
+            "when":"Before dispatch or claim of unconfigured repository work; report-only work needs no route.",
+            "rights_created":false},
         "permission_policy_id": awr_team::PERMISSION_POLICY_ID,
         "permission_policy_version": awr_team::PERMISSION_POLICY_VERSION,
         "write_authorization_phases": ["admission_write_grant", "effect_active_or_special"],
@@ -1146,6 +1197,7 @@ mod tests {
     fn neutral_management_requires_management_scope_and_eligible_identity_on_replay() {
         for op in [
             "delivery.connector.configure",
+            "delivery.route.configure",
             "delivery.source.prepare",
             "delivery.source.renew",
             "delivery.source.write",

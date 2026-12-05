@@ -14,6 +14,7 @@ import queue
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -297,9 +298,14 @@ class Parity(unittest.TestCase):
                 self.assertEqual(cli["error"], error)
                 self.assertEqual(error["code"], "ContextIncomplete")
             mcp = self.tool("awr_context_compile", args, error=work != "W", readonly=True)
+            # Budget selection is CLI transport metadata; compare every context fact unchanged.
+            self.assertEqual(cli.pop("budget"), {"applied": 5000, "basis": "default"})
             self.equal_read(cli, mcp)  # No hash, rendered text or gap normalization.
         _, error = self.cli(["context", "compile", "--work", "W", "--detached", "--budget", "1"], code=1)
-        self.assertEqual(error, self.tool("awr_context_compile", {"work": "W", "detached": True, "budget": 1}, error=True, readonly=True))
+        mcp_error = self.tool("awr_context_compile", {"work": "W", "detached": True, "budget": 1}, error=True, readonly=True)
+        self.assertIn("--work W --detached", error["details"].pop("next_action"))
+        self.assertNotIn("next_action", mcp_error["details"])
+        self.assertEqual(error, mcp_error)
 
     def test_explicit_branch_reads_do_not_switch_defaults(self):
         branch = self.cli(["branch", "create", "review", "--actor", "fixture", "--reason", "Review shared work",
@@ -331,23 +337,101 @@ class Parity(unittest.TestCase):
             self.assertIsInstance(value["event"].pop("created_at"), int)
         self.assertEqual(cli, mcp)
 
-        draft = {"external_key": "E", "work_item_key": "W", "evidence_type": "report", "level": "implemented",
+        draft = {"external_key": "E", "work_item_key": "W", "evidence_type": "check_run", "level": "implemented",
                  "summary": "Evidence summary " * 24, "locator": "report.json", "command": "Documented command " * 24,
                  "scope": [f"scope-{i}" for i in range(24)], "branch_id": None}
         (self.root / "evidence.json").write_text(json.dumps(draft))
         expected = self.revision()
         snapshot = self.snapshot()
         cli = self.cli(["evidence", "add", "--input", "evidence.json", "--expected-revision", expected])
+        self.assertEqual(cli["trust"], "reported")
         self.assertEqual(cli["evidence"]["summary"], draft["summary"])
         self.assertEqual(cli["evidence"]["scope"], draft["scope"])
         self.restore(snapshot)
         args = {**draft, "expected_revision": expected, "work": draft["work_item_key"], "branch": "main"}
         del args["work_item_key"], args["branch_id"]
         mcp = self.tool("awr_evidence_record", args)
+        self.assertEqual(mcp["trust"], "reported")
         for value in [cli, mcp]:
             self.assertEqual(len(value.pop("event_id")), 26)
             self.assertEqual(len(value["evidence"].pop("id")), 26)
         self.assertEqual(cli, mcp)
+
+    def test_manual_evidence_type_strings_are_reported_in_cli_and_mcp(self):
+        for kind in ["check_run", "test_run", "review"]:
+            with self.subTest(evidence_type=kind):
+                key = "manual-" + kind
+                draft = {"external_key": key, "work_item_key": "W", "evidence_type": kind,
+                         "level": "implemented", "summary": "Caller-supplied report",
+                         "locator": "run.json", "scope": ["W"], "branch_id": None}
+                (self.root / "evidence.json").write_text(json.dumps(draft))
+                expected = self.revision()
+                snapshot = self.snapshot()
+                cli = self.cli(["evidence", "add", "--input", "evidence.json", "--expected-revision", expected])
+                cli_evidence = self.cli(["evidence", "show", key])
+                cli_work = self.cli(["work", "show", "W"])
+                self.restore(snapshot)
+                args = {**draft, "expected_revision": expected, "work": "W", "branch": "main"}
+                del args["work_item_key"], args["branch_id"]
+                mcp = self.tool("awr_evidence_record", args)
+                mcp_work = self.tool("awr_work_get", {"work": "W"}, readonly=True)
+                observations = {
+                    "CLI registration receipt": cli["trust"],
+                    "CLI registration": cli["evidence"]["trust"],
+                    "CLI evidence receipt": cli_evidence["trust"],
+                    "CLI evidence read": cli_evidence["evidence"]["trust"],
+                    "CLI work read": next(e["trust"] for e in cli_work["evidence"] if e["external_key"] == key),
+                    "MCP registration receipt": mcp["trust"],
+                    "MCP registration": mcp["evidence"]["trust"],
+                    "MCP work read": next(e["trust"] for e in mcp_work["evidence"] if e["external_key"] == key),
+                }
+                self.assertEqual(observations, dict.fromkeys(observations, "reported"))
+
+    def test_generated_check_evidence_is_recorded_then_verified_in_cli_and_mcp(self):
+        criterion = "Deliver the reviewed analysis"
+        definition = {"version": 1, "purpose": "implementation", "tier": "required",
+                      "examples": [{"id": "saved-analysis", "criterion": criterion, "kind": "positive",
+                                    "given": "A reviewed analysis is saved", "when": "Its contents are checked",
+                                    "then": "The analysis remains available",
+                                    "check": {"run": [sys.executable, "-c",
+                                                      "from pathlib import Path; assert Path('analysis.txt').read_text() == 'reviewed analysis\\n'"],
+                                              "files": ["analysis.txt"], "timeout_seconds": 10}}]}
+        work = WORK.replace("  acceptance: [Deliver the reviewed analysis]\n",
+                            "  acceptance: [Deliver the reviewed analysis]\n  definition: " + json.dumps(definition) + "\n")
+        (self.root / "work.yaml").write_text(work)
+        (self.root / "analysis.txt").write_text("reviewed analysis\n")
+        self.cli(["status"])
+        sid = self.session()
+        self.cli(["work", "progress", "W", "--session", sid, "--reason", "The analysis is ready for checking",
+                  "--next-action", "Run the declared check", "--expected-revision", self.revision()])
+        for args in [["init"], ["config", "user.email", "parity@example.invalid"],
+                     ["config", "user.name", "Check parity fixture"],
+                     ["add", "work.yaml", "rules.md", "goal.md", "analysis.txt", "project.toml"],
+                     ["commit", "-m", "Create the check provenance fixture"]]:
+            subprocess.run(["git", *args], cwd=self.root, capture_output=True, check=True)
+        completion = self.root / "check-completion.json"
+        checked = self.cli(["work", "check", "W", "--session", sid, "--phase", "acceptance",
+                            "--write-input", completion, "--expected-revision", self.revision()])
+        self.assertEqual(checked["evidence"]["trust"], "recorded")
+        key = checked["evidence"]["external_key"]
+
+        def assert_trust(expected):
+            shown = self.cli(["evidence", "show", key])
+            cli = self.cli(["work", "show", "W"])
+            mcp = self.tool("awr_work_get", {"work": "W"}, readonly=True)
+            cli_record = next(e for e in cli["evidence"] if e["external_key"] == key)
+            mcp_record = next(e for e in mcp["evidence"] if e["external_key"] == key)
+            self.assertEqual(shown["evidence"]["id"], checked["evidence"]["id"])
+            self.assertEqual(cli_record, mcp_record)
+            self.assertEqual(cli_record["locator"], checked["evidence"]["locator"])
+            observations = {"CLI evidence receipt": shown["trust"], "CLI evidence": shown["evidence"]["trust"],
+                            "CLI work": cli_record["trust"], "MCP work": mcp_record["trust"]}
+            self.assertEqual(observations, dict.fromkeys(observations, expected))
+
+        assert_trust("recorded")
+        self.cli(["work", "complete", "W", "--session", sid, "--reason", "The report bytes match",
+                  "--input", completion, "--expected-revision", self.revision()])
+        assert_trust("verified")
 
     def test_transitions_share_receipts_source_changes_and_rejections(self):
         sid = self.session()
@@ -609,6 +693,163 @@ class Parity(unittest.TestCase):
             self.assertNotIn("result", response)
         finally:
             client.close()
+
+    def test_check_path_matches_baseline_admission_acceptance_and_completion_and_detects_unmet_drift(self):
+        def normalize_generated_source(source, locator):
+            self.assertIn(locator, json.loads(source)["work_items"][0]["evidence"])
+            encoded_locator = json.dumps(locator)
+            self.assertIn(encoded_locator, source)
+            return source.replace(encoded_locator, json.dumps("<generated-check-report>"))
+
+        def normalize_baseline_events(obligations, results):
+            normalized = deepcopy(obligations)
+            for obligation in normalized:
+                result = next(row for row in results if row["example"] == obligation["example"])
+                self.assertEqual(len(obligation["baselines"]), 1)
+                run = obligation["baselines"][0]
+                self.assertEqual(run, {key: result[key] for key in run})
+                run["event_id"] = "<baseline-" + result["example"] + ">"
+            return normalized
+
+        for locator in (".awr/artifacts/generated-report", r".awr\artifacts\generated-report"):
+            source = json.dumps({"work_items": [{"evidence": [locator]}]})
+            expected = json.dumps({"work_items": [{"evidence": ["<generated-check-report>"]}]})
+            self.assertEqual(normalize_generated_source(source, locator), expected)
+            with self.assertRaises(AssertionError, msg="a missing source reference must remain visible"):
+                normalize_generated_source(source, locator + "-missing")
+
+        criterion = "A saved draft survives a failed save"
+        decision = '---\n{"id":"scope","status":"accepted","affected_keys":["*"]}\n---\n# Scope\n\n## Decision\nKeep the local draft available.\n'
+        (self.root / "decisions").mkdir()
+        # Use CRLF on every host to catch fingerprints computed from normalized text.
+        decision_path = self.root / "decisions/scope.md"
+        decision_path.write_bytes(decision.replace("\n", "\r\n").encode("utf-8"))
+        manifest = (self.root / ".awr/project.toml").read_text()
+        manifest = manifest.replace("adapter = \"yaml-ledger-v1\"", 'adapter = "yaml-ledger-v1"\n[sources.options.admission_policy]\nversion=1\nmode="governed_enforce"\nscope="all"')
+        manifest += '\n[[sources]]\ndomain="decisions"\nrole="supporting"\npath="decisions"\nadapter="markdown-directory-v1"\n'
+        (self.root / ".awr/project.toml").write_text(manifest)
+        (self.root / ".awr/gates.toml").write_text('version=1\n[checks]\nmode="enforce"\nscope="all"\n')
+        probe = ('from pathlib import Path\nfrom unittest import TestCase\n'
+                 'TestCase().assertEqual(Path("draft.txt").read_text(), "retained")\n')
+        (self.root / "check.py").write_text(probe)
+        definition = {"version": 1, "purpose": "implementation", "tier": "required",
+                      "intent": [{"role": "user_decision", "decision": "scope",
+                                  "source_fingerprint": "sha256:" + hashlib.sha256(decision_path.read_bytes()).hexdigest()}],
+                      "contributes": [{"goal": "G", "outcome": criterion, "claim": "Retains a local draft", "by": "parity-executor"}],
+                      "granularity": {"judgment": "independent_result", "reason": "One observable save result", "by": "parity-executor"},
+                      "responsibility": {"name": "draft-storage", "kind": "delivery"},
+                      "deliverable": "A retained local draft", "evidence_method": "Run the same checks before and after the fix",
+                      "failure_recovery": "Keep the draft after a failed save", "discrimination": {"method": "fail_before_pass_after"},
+                      "examples": [{"id": kind, "criterion": criterion, "kind": kind, "given": "a pending draft",
+                                    "when": "saving fails", "then": "the draft remains available",
+                                    "check": {"run": [sys.executable, "check.py"], "files": ["check.py"]}}
+                                   for kind in ("positive", "negative")]}
+        ledger = {"goals": [{"id": "G", "title": "Retain drafts", "status": "active", "success_criteria": [criterion]}],
+                  "work_items": [{"id": "W", "title": "Retain drafts", "status": "in_progress", "goal": "G",
+                                  "paths": ["draft.txt"], "next_action": "Implement draft retention", "acceptance": [criterion],
+                                  "definition": definition}]}
+        (self.root / "work.yaml").write_text(json.dumps(ledger))
+        (self.root / ".gitignore").write_text(".awr/\ndraft.txt\nsnapshot.db\n*-input.json\nreport.json\n")
+        for args in (["init"], ["config", "user.email", "parity@example.invalid"], ["config", "user.name", "Parity fixture"],
+                     ["add", "work.yaml", "rules.md", "goal.md", "decisions", "check.py", ".gitignore"],
+                     ["commit", "-m", "Declare draft retention checks"]):
+            subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+        sha = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True).strip()
+        self.cli(["source", "reindex"])
+        sid = self.cli(["session", "start", "--work", "W", "--agent", "parity-executor", "--provider", "fixture",
+                        "--model", "no-model-call", "--expected-revision", self.revision()])["session"]["id"]
+        snapshot = self.snapshot()
+
+        def path(mcp):
+            trace = {}
+            (self.root / "draft.txt").write_text("lost")
+
+            def check(phase, error=False):
+                args = {"work": "W", "session": sid, "phase": phase, "expected_revision": self.revision()}
+                if mcp:
+                    return self.tool("awr_work_check", args, error=error)
+                command = ["work", "check", "W", "--session", sid, "--phase", phase, "--expected-revision", args["expected_revision"]]
+                return self.cli(command, code=1)[1] if error else self.cli(command)
+
+            refused = check("acceptance", error=True)
+            self.assertEqual(refused["code"], "AdmissionRequired")
+            trace["admission_refusal"] = refused
+            trace["before_unmet"] = (self.tool("awr_work_get", {"work": "W", "source_sha": sha}, readonly=True)
+                                     if mcp else self.cli(["work", "show", "W", "--source-sha", sha]))["checks"]["unmet"]
+            baseline = check("baseline")
+            self.assertTrue(baseline["met"])
+            self.assertEqual([r["outcome"] for r in baseline["results"]], ["failed", "failed"])
+            self.assertEqual([r["classification"] for r in baseline["results"]],
+                             ["failed_as_expected", "failed_as_expected"])
+            with closing(sqlite3.connect(f"file:{self.root / '.awr/state.db'}?mode=ro", uri=True)) as db:
+                for result in baseline["results"]:
+                    event = db.execute("SELECT payload_json FROM events WHERE id=? AND event_type='work.check'",
+                                       (result["event_id"],)).fetchone()
+                    self.assertIsNotNone(event)
+                    self.assertEqual(json.loads(event[0]), {key: value for key, value in result.items() if key != "event_id"})
+            prepared = (self.tool("awr_work_prepare", {"work": "W", "session": sid, "budget": 9000}, readonly=True)
+                        if mcp else self.cli(["work", "prepare", "W", "--session", sid, "--budget", 9000]))
+            # Validate generated event references before comparing separate executions.
+            trace["obligations"] = normalize_baseline_events(prepared["check_obligations"], baseline["results"])
+            changed = deepcopy(prepared["check_obligations"])
+            changed[0]["baselines"][0]["event_id"] = baseline["results"][1]["event_id"]
+            with self.assertRaises(AssertionError, msg="a baseline linked to another example must fail"):
+                normalize_baseline_events(changed, baseline["results"])
+            admission = {"work": "W", "session": sid, "expected_revision": self.revision(), "request_key": "approve-draft",
+                         "decision": "approved", "contract_fingerprint": prepared["management"]["contract_fingerprint"],
+                         "judgment": {"contribution": "Keeps the draft", "necessity": "Drafts are lost today",
+                                      "alternatives": "Reuse the local buffer", "deliverable": "A retained draft",
+                                      "exit": "All checks pass", "responsibility": "draft-storage"}}
+            (self.root / "admit-input.json").write_text(json.dumps(admission))
+            approved = self.tool("awr_work_admit", admission) if mcp else self.cli(["work", "admit", "--input", self.root / "admit-input.json"])
+            trace["admission_state"] = approved["admission"]["state"]
+            self.cli(["work", "claim", "W", "--session", sid, "--expected-revision", self.revision()])
+            (self.root / "draft.txt").write_text("retained")
+            acceptance = check("acceptance")
+            self.assertTrue(acceptance["met"])
+            self.assertEqual([r["outcome"] for r in acceptance["results"]], ["passed", "passed"])
+            self.assertIsNotNone(acceptance["completion_input"])
+            report = {"version": 1, "work_item": "W", "source_sha": sha, "command": "Inspect retained draft",
+                      "scope": ["W"], "verified_at": 1,
+                      "checks": [{"name": "draft", "passed": True, "details": "Draft retained", "criteria": [criterion]}]}
+            (self.root / "report.json").write_text(json.dumps(report) + "\n")
+            preflight = (self.tool("awr_completion_prepare", {"work": "W", "report": "report.json", "evidence_key": "review",
+                                                              "source_sha": sha, "level": "locally_verified"}, readonly=True)
+                         if mcp else self.cli(["work", "prepare-completion", "W", "--report", "report.json", "--evidence-key", "review",
+                                              "--source-sha", sha, "--level", "locally_verified"]))
+            trace["after_unmet"] = preflight["checks"]["unmet"]
+            self.assertEqual(trace["after_unmet"], [])
+            completion = acceptance["completion_input"]
+            (self.root / "complete-input.json").write_text(json.dumps(completion))
+            completed = (self.tool("awr_work_transition", {"work": "W", "session": sid, "action": "complete", "reason": "Retained draft verified",
+                                                          "completion": completion, "expected_revision": self.revision()})
+                         if mcp else self.cli(["work", "complete", "W", "--session", sid, "--reason", "Retained draft verified",
+                                              "--input", self.root / "complete-input.json", "--expected-revision", self.revision()]))
+            trace["completion"] = {key: completed[key] for key in ("ok", "code", "project_revision", "source_write_performed", "write_outcome", "error")}
+            self.assertEqual(completed["event"]["event_type"], "work.completed")
+            trace["completion_gate"] = completed["check_gate"]
+            # Each execution allocates a fresh artifact identity. Validate its actual
+            # bytes and source reference before comparing the remaining source text.
+            locator = acceptance["evidence"]["locator"]
+            report_bytes = (self.root / locator).read_bytes()
+            self.assertEqual(hashlib.sha256(report_bytes).hexdigest(), acceptance["evidence"]["sha256"])
+            source = (self.root / "work.yaml").read_text()
+            trace["completed_source"] = normalize_generated_source(source, locator)
+            with closing(sqlite3.connect(f"file:{self.root / '.awr/state.db'}?mode=ro", uri=True)) as db:
+                events = [json.loads(row[0]) for row in db.execute("SELECT payload_json FROM events WHERE event_type='work.check' ORDER BY project_revision")]
+            self.assertEqual(len(events), 4)
+            trace["events"] = [{k: v for k, v in event.items() if k not in ("started_at", "finished_at")} for event in events]
+            return trace
+
+        cli = path(False)
+        self.restore(snapshot)
+        shutil.rmtree(self.root / ".awr/artifacts")
+        mcp = path(True)
+        self.assertEqual(cli, mcp)
+        changed = deepcopy(mcp)
+        changed["after_unmet"] = [{"example": "positive", "reason": "acceptance_missing"}]
+        with self.assertRaises(AssertionError, msg="unmet drift must fail the comparison"):
+            self.assertEqual(cli, changed)
 
 
 if __name__ == "__main__":

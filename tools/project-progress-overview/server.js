@@ -125,6 +125,10 @@ const COMMANDS = {
   mapEvents: ['event', 'history'],
   mapSessions: ['session', 'list', '--active', '--limit', '100'],
   mapDoctor: ['doctor'],
+  workPrepare: ['work', 'prepare'],
+  workAssess: ['work', 'assess'],
+  workShow: ['work', 'show'],
+  statusAction: ['status', '--view', 'action'],
 };
 
 function asKey(value) {
@@ -279,8 +283,8 @@ const routes = {
   'GET /api/map/work-graph': async (url) => {
     const limit = url.searchParams.get('limit');
     const n = limit == null || limit === '' ? 100 : Number(limit);
-    if (!Number.isInteger(n) || n < 1 || n > 1000) {
-      return { ok: false, error: { code: 'BadRequest', message: 'limit must be an integer from 1 to 1000' } };
+    if (!Number.isInteger(n) || n < 1 || n > 16384) {
+      return { ok: false, error: { code: 'BadRequest', message: 'limit must be an integer from 1 to 16384' } };
     }
     const extra = ['--limit', String(n)];
     if (url.searchParams.get('cached') === '1') extra.push('--cached');
@@ -325,6 +329,29 @@ const routes = {
   'GET /api/map/sessions': async () => runCommand('mapSessions', []),
 
   'GET /api/map/doctor': async () => runCommand('mapDoctor', []),
+
+  'GET /api/map/prepare': async (url) => {
+    const key = asKey(url.searchParams.get('key'));
+    if (!key) return { ok: false, error: { code: 'BadRequest', message: 'key must be a valid work key' } };
+    return runCommand('workPrepare', [key, '--response-view', 'action']);
+  },
+
+  'GET /api/map/assess': async (url) => {
+    const key = asKey(url.searchParams.get('key'));
+    if (!key) return { ok: false, error: { code: 'BadRequest', message: 'key must be a valid work key' } };
+    return runCommand('workAssess', [key]);
+  },
+
+  'GET /api/map/show': async (url) => {
+    const key = asKey(url.searchParams.get('key'));
+    if (!key) return { ok: false, error: { code: 'BadRequest', message: 'key must be a valid work key' } };
+    return runCommand('workShow', [key]);
+  },
+
+  'GET /api/map/status': async (url) => {
+    const extra = url.searchParams.get('cached') === '1' ? ['--cached'] : [];
+    return runCommand('statusAction', extra);
+  },
 
 };
 

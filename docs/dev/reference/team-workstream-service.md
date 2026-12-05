@@ -24,7 +24,7 @@ not a server ACL or confidentiality sandbox.
 ## Start an operator-bound service
 
 Build `awr-server` from this source branch. Migrate the intended database to
-schema 34 explicitly as its owner, and apply application-role grants using the
+schema 65 explicitly as its owner, and apply application-role grants using the
 [PostgreSQL setup](team-postgres.md). `serve` checks the schema without migrating
 it. Run the listener using the application connection, not an owner or superuser
 connection.
@@ -110,7 +110,7 @@ POST JSON to `/v1/projects/<alias>/query` with an
 {"protocol_version":1,"op":"capabilities"}
 ```
 
-The response advertises the following queries and twelve session/claim/execution commands.
+The response advertises the supported queries and work commands.
 The operation list describes implemented protocol, not a grant to invoke it.
 Unsupported operations or protocol versions fail explicitly.
 
@@ -125,7 +125,18 @@ asking anyway is refused as `Unsupported`. The lists name operations of this pro
 | --- | --- |
 | `workstreams.list` | Authorized workstreams only; `limit`, `cursor` |
 | `work.list` | Selected workstream's work summaries and count; `limit`, `cursor` |
+| `work.graph` | Selected workstream's bounded progress nodes, current leases and readable dependencies; `limit`, `cursor` |
 | `work.search` | Same visibility boundary; required literal substring `search` |
+| `planning.candidates` | Readable planning candidates and server-computed differences from the current plan; optional `workstream_id`, `limit`, `cursor`, `max_context_bytes` |
+| `sources.inspect` | Required document integrity in the active snapshot; optional `work_id`, `workstream_id`, `limit`, `cursor`, `max_context_bytes`; no document bodies |
+| `documents.list` | Project document discovery across authorized workstreams and exact delegated tasks; optional `work_id`, `workstream_id`, literal case-insensitive `search`, `limit`, `cursor`, `max_context_bytes`; verified display metadata, availability and transaction `as_of` |
+| `document.history` | Registered source change history for one controlled `source_path`, returning up to 20 most recent changes across activated snapshots (time, 12-character digest prefix, source snapshot ID, and determinable snapshot submitter); optional `work_id`, `max_context_bytes` |
+| `decisions.list` | Authorized ordinary questions and recorded answers, with optional `work_id`, `workstream_id`, exact `decision_id`, `decision_state`, `limit`, `cursor`, `max_context_bytes`. Defaults to open questions and includes transaction `as_of`. |
+| `updates.list` | Current project period updates, newest period first; optional `limit`, `cursor`, `max_context_bytes`; no work/session selector. |
+| `update.inspect` | Required `update_id`; one current or retained update with its author, record time, status, exact sentence, fact-snapshot reference and visibility-projected task facts with coverage. |
+| `review.rounds` | Read-only ordered review history for a required work/session selection with bounded `limit`, `cursor`, `max_context_bytes` and transaction `as_of` |
+| `handoff.list` | Read-only authorized handoff discovery with optional `work_id`, `workstream_id`, `recipient_person_id`, `handoff_state`, `limit`, `cursor`, `max_context_bytes` |
+| `dependencies.list` | Read-only authorized dependency edges with required, available, adopted and consumed versions; optional `work_id`, `workstream_id`, `limit`, `cursor`, `max_context_bytes` |
 | `work.prepare` | Required `work_id` or `session_id`; optional `max_context_bytes`; returns published contract, required_specs and authorized_readable_refs (TMCP-023) |
 | `work.admission` | Required `work_id`; whether the work is governed, its admission state and diagnostics, the scope a decision will be checked against and its `binding_fingerprint`; see [Team governance](team-governance.md) |
 | `work.observe` | Required `work_id` or `session_id`; returns bounded session/checkpoint, claim lease, execution and PR delivery observations under current WorkRead authority |
@@ -135,7 +146,7 @@ asking anyway is refused as `Unsupported`. The lists name operations of this pro
 | `command.inspect` | Required work/session and `request_id`; this actor/client's committed receipt or unknown outcome |
 | `claim.inspect` | Required work/session and `claim_id`; current lease state, ownership, fence and epoch validity |
 | `execution.inspect` | Required work/session and `execution_id`; current intent state/version, cancellation and contract/epoch validity |
-| `source.content` | Required relative `source_path` on the **active** snapshot; optional `expected_sha256`, `max_context_bytes`. Rejects `..`, absolute paths, URLs and history selectors (TMCP-023). |
+| `source.content` | Required relative `source_path` on the **active** snapshot; optional `work_id`, `expected_sha256`, `max_context_bytes`. Rejects `..`, absolute paths, URLs and history selectors (TMCP-023). |
 | `artifact.content` | Required `work_id` + `artifact_id` bound to that work's evidence; optional digest/budget (TMCP-023). |
 | `planning.outcome` | Required `request_id`; planning mutation receipt or unknown (TMCP-023). |
 
@@ -143,6 +154,270 @@ Optional [session feedback](team-session-feedback.md) records declared client
 metadata and nonterminal progress in existing checkpoint calls. `work.observe`
 returns independently timed summaries and host usage snapshots, with explicit
 missing reasons; it never infers token costs or settles execution from progress.
+
+`work.list` and `work.search` add a versioned `summary` to every item. Its
+`owner`, `phase`, `runtime`, `execution`, `outcome`, `blocker`, `next_action`
+and `report` fields each contain `value`, `as_of_unix_ms` and `reason`. A
+missing value is explicitly null, with a reason such as `unassigned`,
+`no_session`, `client_capability_unknown` or `no_reported_blocker`; it is
+never guessed from the task title. A populated field has an as-of time and a
+null reason.
+
+The owner includes the recorded `person_id` and `display_name`. Phase and next
+action come from the latest actual progress report, even when a newer ordinary
+checkpoint contains no progress. Their time is the report's receive time.
+Runtime and responsibility are read as of the current transaction. `execution`
+is the work's liveness fact: the `active`/`ended` state of its session of
+record under the current ownership version and that session's last checkpoint
+time, or an explicit `no_session` when none exists. Selection uses the same
+rule as `work.observe`: a session holding a live claim first, then an active
+session, then the latest checkpoint, then the newer session id. The fact names
+no session, client or actor (see [Agent activity in work.list
+summaries](work-list-agent-activity.md)). Outcome
+retains the reported summary and completed work alongside the selected
+integration's state and `current_binding`. Only a rejection of the current
+selection becomes an integration blocker. Report metadata retains attribution,
+contract currency and staleness; no claim of independent validation is added.
+
+List summaries use the same report and integration selectors as `work.snapshot`
+under the caller's current WorkRead scope. One page performs a fixed set of
+batched data queries — total count, bounded page selection (including execution
+liveness), retained owners, latest progress reports and integration summaries —
+regardless of its item count, in addition to existing authorization
+and transaction checks. Pagination, search and visibility remain unchanged.
+These fields are read-only observations; they grant no execution or approval.
+
+`planning.candidates` returns proposed changes, their author and receive times,
+the original baseline, and recorded approval, publication and source activation.
+The baseline's `source_manifest_digest` identifies the source content used to
+prepare the proposal. `matches_current` compares that digest and the authority
+epoch with the active source. The response envelope's `source_snapshot_id`
+identifies the current snapshot record.
+Its `current_diff` groups work as added, removed from the active plan, changed or
+unchanged. Field differences compare the proposal with the active source
+snapshot, rather than trusting its historical before-image. The browser does
+not calculate these differences. Changes include dependency acceptance and
+execution settlement policies. An omitted optional field retains its current
+value. Unreadable dependency values and acceptance maps are null with
+`permission_restricted`; identifiers and titles from hidden work are not exposed.
+
+Only candidates whose affected work is fully readable are enumerated. This
+filter precedes counts, ordering and pagination. A workstream selector restricts
+which candidates match without expanding the reader's scope. Cursors bind the
+read authority, source snapshot and visible planning-record fingerprint, so a
+changed draft or decision requires a fresh first page. Results include an
+as-of record, `total`, `next_cursor` and `truncated`. The full response defaults
+to a 256 KiB bound; a smaller requested budget is honored. Oversized results
+return `ResponseTooLarge` rather than silently omitting differences.
+
+Approval and publication must match the candidate's exact digest and draft
+revision. A published proposal can still have source writeback pending; only
+an activation record reports that it was applied. Missing records are explicit
+nulls with reasons. The service records drafting, approved, published, superseded
+and rejected candidate states. An explicit `planning.reject` decision records
+the authenticated reviewer, reason and database decision time. `rejection` is
+null with `not_rejected` when there is no such decision. A refused approval
+request never produces a rejected-plan record. The bridge exposes
+the same scoped read at `GET /api/team/plans?project=PROJECT`, with optional
+`workstream_id`, `limit`, `cursor` and `max_context_bytes`; no planning commands
+are exposed by that route.
+
+`handoff.list` discovers metadata from the existing `execution` and
+`responsibility` handoff records. It defaults to `handoff_state:pending`.
+Use `history` for terminal or elapsed proposals and `all` for both groups.
+An optional `recipient_person_id` filters the recorded receiving person.
+Project discovery uses the same current workstream and exact-task read scopes
+as `work.next`. A work or recipient filter cannot widen them. A session selector
+is unsupported. Selecting a work requires its current read authority.
+
+The standard envelope contains `data.work_id`, `recipient_person_id`,
+`handoff_state`, `items`, `total`, `next_cursor`, `truncated` and `as_of`.
+Each item includes its handoff and work identities, work title, kind, version,
+recorded `status`, sender and recipient with available display names, and
+creation, update and optional expiration times. `pending`, `expired`, `group`
+and `effective_status` separate waiting work from history. The recorded states
+remain `proposed`, `inspected`, `accepted`, `rejected`, `cancelled` or `timed_out`.
+A proposal past its deadline has `effective_status:expired` and `pending:false`
+while retaining its recorded status. The observation uses the transaction clock
+and does not perform a timeout transition. Accepted or cancelled records do not
+become expired merely because their former deadline has passed.
+
+The default page has 20 rows and the maximum is 100, ordered by creation time
+and identifier. The serialized response budget defaults to 262,144 bytes.
+`handoff_position` is contiguous within the selected visible collection.
+`total` counts authorized matches. `count_scope:authorized_matches` and
+`count_limited:true` explicitly avoid promising a project-wide count.
+`hidden_count` remains null. Neither hidden handoff existence nor its count is
+disclosed. Packages, checkpoint content, raw bodies and acceptance material
+are absent from discovery.
+
+`as_of` binds the transaction read time, source snapshot, project revision
+and visible handoff-history fingerprint. Cursors additionally bind current
+authority, grant versions and request filters. Changes to readable records,
+recipient filters, permission scope or relevant deadlines require a fresh page.
+The Observer bridge exposes `GET /api/team/handoffs` with `project` and the same
+selection, paging and budget fields. It checks attribution, expiry semantics,
+conservative counts, metadata-only rows and complete page coverage.
+Product pages use localized descriptions for these observations.
+Reads never inspect a package for consumption, accept a transfer, cancel it,
+start execution or alter responsibility.
+
+`review.rounds` discovers review history for one readable work. Its standard
+envelope contains `data.work_id`, `items`, `total`, `next_cursor`, `truncated`
+and `as_of`. The default page has 20 rows and the maximum is 100. The response
+budget, including the envelope, defaults to 262,144 bytes. Reads cannot grant
+execution or approve a review.
+Task-scoped Agent delegations require the exact `work_id` and `workstream_id`
+alongside a session selector. A session selector alone cannot widen that grant.
+
+Each readable row includes `round_id`, historical `round_index`, contiguous
+`round_position`, recorded `state`, `bundle_hash`, `contract_hash`,
+`contract_matches_current` and `artifact_digest`. These bindings use the same
+stored round as `review.inspect`. Approved, returned and invalidated rounds
+remain in history. State is one of `open`, `approved`, `rejected` or `invalidated`.
+The latest decision matching that work and bundle supplies `decision`,
+`decided_at_unix_ms`, reviewer attribution and `reason_first_line`. Ties use the
+decision identifier after the recorded time, matching inspection order.
+
+`reviewer_role` describes the recorded approval basis as `independent_reviewer`,
+`author_reviewer`, `agent_reviewer` or `simulated_member_reviewer`.
+It does not infer a historical role from current membership. Unknown historical
+roles and absent decisions remain null with `missing` reasons. A round whose
+bound evidence belongs outside the selected work stays counted as a placeholder
+with `readable:false` and `reason:not_in_review_work_scope`. Only its round
+identifier, index and position remain visible. The other summary fields are
+null with the same missing reason. Unbound legacy rounds remain readable with
+their recorded metadata and explicit gaps.
+
+`as_of` records the transaction read time, active source snapshot, project
+revision and a visible-history fingerprint. Cursors bind that history, work,
+snapshot, epoch and current authority. A changed visible round or matching
+decision expires the cursor. Hidden body values do not enter the fingerprint.
+The Observer bridge exposes this through `GET /api/team/reviews` with `project`
+and the same selection, paging and budget fields. It validates exact attribution,
+missing-field semantics and complete positional pages. Internal metadata stays
+in the service contract and backend records. Product pages use localized
+business descriptions.
+
+`sources.inspect` checks the required documents declared by readable workstreams.
+An optional `work_id` selects that work's workstream; a supplied `workstream_id`
+must agree. With neither selector it covers the caller's readable workstreams,
+including current Agent delegation restrictions. It does not scan a developer's
+filesystem or claim that unpublished local changes have been checked.
+
+For example, `{"protocol_version":1,"op":"sources.inspect","work_id":"WORK","limit":20}`
+returns the standard envelope with `data.items`, `total`, `next_cursor`,
+`truncated`, `as_of` and `collection`. Each item contains its readable `path`,
+`expected_sha256`, rehashed `current_sha256`, `checked_at_unix_ms`,
+`source_position` and `status`: `consistent`, `changed`, `missing`, `forbidden`
+or `unverified`. Missing metadata remains null with an explicit `missing`
+reason; it never becomes a successful check. No document bodies are returned.
+Forbidden documents expose neither paths nor digests.
+
+`documents.list` discovers the unique documents registered in readable workstreams'
+`acceptance_contracts`. A work selection restricts the catalog to that work's
+workstream, using the same document authorization and metadata as the project read.
+Unregistered files are excluded. Documents shared with another workstream require
+read access to every referencing workstream before any metadata is disclosed. Selector-free
+task grants contribute only the acceptance documents of their current task owners.
+The response uses `authorized_works` when exact task scopes participate. Task
+scope remains bound to the current authorized work and its source requirements.
+
+Each row includes `document_position`, `path`, `name`, `summary`, `summary_kind`,
+`sha256`, `byte_length`, `source_kind`, `readable`, `status` and `reason`.
+`source_kind` is `registered_source`. `summary_kind` is `source_excerpt`, derived
+from the first Markdown section after the stored source bytes and digest agree.
+Titles and excerpts are bounded to 256 and 512 Unicode characters. They are display
+metadata, without generated interpretation or a separate document body.
+
+Availability is `available`, `missing`, `restricted`, `changed`, `unverified` or
+`too_large`. Restricted rows disclose neither path, title, excerpt, digest nor size.
+Missing or unverifiable content has no title, excerpt, digest or size. Only
+`available` rows are readable. Documents above the existing 262,144-byte
+`source.content` limit retain verified metadata and use `too_large`.
+The browser requests bodies only through `source.content` with the listed digest,
+which rechecks current access and source content independently. Rows can include `content_work_id` when the
+controlled read needs an exact task selection. Carry that value as `work_id` in
+`source.content`, alongside the registered path and expected digest. The catalog
+uses the same selected read authority before advertising content availability.
+For each source, one live delegation must cover every referencing workstream.
+Independent grants can expose separate documents, while a shared document requires
+one covering grant. Grant creation order does not change content availability.
+Pages scoped to `authorized_workstreams` carry no task content selector.
+Restricted rows retain no content selector. Revocation and ownership changes are
+rechecked on every read and invalidate earlier cursors.
+
+Search matches the authorized title, excerpt or path. Pagination uses opaque
+cursors bound to the current identity, permissions, source, selection, search and
+document facts. Changed inputs or authority invalidate the cursor. The response
+includes the scoped count, `next_cursor`, `truncated`, `read_only: true`,
+`execution_authorized: false` and transaction `as_of`. The Observer read bridge
+validates page coverage, scope, redaction and availability before forwarding it.
+The project knowledge page uses this catalog when advertised by capabilities.
+Older services retain the existing work-reference view.
+Catalog and whole-source browser requests explicitly use the supported 262,144-byte
+budget. Source-derived titles pass a dedicated document-name presentation check.
+Raw source excerpts remain service metadata until the user opens the document body.
+An expired cursor immediately hides the retained page, clears the project's cached
+catalog and document bodies, and reloads the first authorized page.
+Shared catalog access is derived from the activated workstream catalog before
+source bytes or availability are inspected. Removing a private workstream from
+stored text, malformed text or missing text cannot reduce that access boundary.
+Authorized readers still receive the appropriate integrity or missing-data state.
+
+`document.history` reads the append-only `source_snapshots` rows activated for
+the project and reports up to the 20 most recent digest changes for one
+controlled relative `source_path`, ordered newest first. Unactivated candidates
+(pending, approved, rejected or superseded) remain excluded. Consecutive
+activated snapshots that preserve the same SHA-256 digest are collapsed to the
+snapshot that introduced that digest, while a later revert to an earlier digest
+records a new change entry. Each item carries `source_snapshot_id`,
+`recorded_at_unix_ms` (from the `source.activated` event time, falling back to
+snapshot creation time), the 12-character lowercase hex `digest_prefix`, and
+`submitted_by`.
+
+History retention covers activated registered source snapshots persisted in
+PostgreSQL; pre-import git commit history and per-file git authorship stay
+outside snapshot storage. `submitted_by` reflects the snapshot submitter when
+resolved to an active project person and disclosed under the `directory.read`
+gate; system actors, unbound agents, departed members, missing records and
+readers without directory disclosure receive `submitted_by: null`.
+
+`document.history` enforces the same referencing-workstream read boundary as
+`source.content`, including optional `work_id` selection for task-delegated
+agents. Unauthorized streams, shared documents with missing stream coverage,
+revoked credentials and cross-project requests return `Forbidden`. Authorized
+registered paths absent from activated snapshots, and unregistered paths read
+by a full-project reader, return `InvalidInput` (`source_path` /
+`registered_source_required`). Partial-stream readers receive `Forbidden` for
+unregistered paths to keep hidden streams private. The Observer bridge exposes
+the operation through both `POST /api/team/read` and `GET /api/team/document-history`
+under the observation contract.
+
+`collection.complete` covers the entire required set before pagination.
+Its `reasons` includes all incomplete conditions; its `recovery` contains
+read-only suggestions for the current page, linked by `source_position`.
+Existing reasons include `required_spec_missing`, `required_spec_forbidden`,
+`spec_digest_mismatch` and `spec_path_rejected`. Unrecognized reasons remain
+explicit with `recognized:false` and a null `next_action`; no repair is executed.
+The verification basis is `active_source_snapshot`, with a transaction read time.
+An empty required set is complete but does not prove any documents were checked.
+
+Cursors bind current read authority, snapshot and observed source integrity.
+A changed binding returns `CursorExpired`; malformed selectors return
+`InvalidInput`, unauthorized selection returns `Forbidden`, and a response
+exceeding the requested bound (default 256 KiB) returns `ResponseTooLarge`.
+Restart pagination after a cursor expires. The bridge exposes the same read at
+`GET /api/team/sources?project=PROJECT`, accepting only `work_id`,
+`workstream_id`, `limit`, `cursor` and `max_context_bytes` in addition to `project`.
+It forwards the member's existing browser session and never falls back to
+fixtures after a failed or revoked live read. Selected work and workstream
+identities must be echoed exactly. The bridge rejects incomplete pages,
+contradictory readiness, mismatched observation versions and forbidden metadata
+disclosures with `BadGateway`, without forwarding the rejected payload.
+Internal digests and reason codes
+belong to backend diagnostics; product views translate them into document
+readiness and recovery guidance without rendering technical fields.
 
 Work/session selectors derive the workstream. An explicit `workstream_id` must
 agree with them. Without work/session, a unique authorized workstream can be
@@ -260,6 +535,7 @@ call SourceStore planning entrypoints only:
 | `POST .../planning/draft` / `awr_team_planning_draft` | `planning.edit_draft` | `mode=create|edit`; split/cancel/archive are `changes[].op`. |
 | `POST .../planning/preview` / `awr_team_planning_preview` | read (propose/edit/approve/publish/work.read) | Exact diff + impact; no mutation. |
 | `POST .../planning/approve` / `awr_team_planning_approve` | `planning.approve` | Bound to current `candidate_digest`. |
+| `POST .../planning/reject` / `awr_team_planning_reject` | `planning.approve` | Closes the exact drafting candidate with a recorded reason. |
 | `POST .../planning/publish` / `awr_team_planning_publish` | `planning.publish` | Optional `activate` uses the **registered** sole source only; client paths/URLs are refused. |
 | `POST .../planning/outcome` / `awr_team_planning_outcome` / query `planning.outcome` | work.read or planning.* | Original `request_id`; scoped Agents with `planning.propose` recover only their own suggestion under one live covering delegation. Reserved commands stay unknown. |
 
@@ -267,6 +543,25 @@ Unsupported adapters (for example private management repo writeback), publish
 blocked by in-flight claims, and missing context return sanitized `code` /
 `message` / `next_step` on both HTTP and MCP. Members, planners and admins use
 these surfaces for daily planning — not hand-edited JSON or SQL.
+
+Rejection requires `protocol_version`, a stable `request_id`, `candidate_id`,
+the current `candidate_digest`, and a nonblank `reason` of at most 4,096 UTF-8
+bytes without NUL. The optional `author_person_id` remains a compatibility
+assertion that must match the authenticated actor. Decision authority and full
+candidate visibility are rechecked for every request, including replay.
+
+Only drafting candidates can be rejected. A rejected candidate is terminal and
+keeps its original content, version and decision. Create a new candidate to
+propose a revision. A stale source baseline can be rejected because the decision
+leaves the effective source and work unchanged. A stale candidate digest is
+refused. Concurrent approval and rejection can produce only one decision.
+
+After a disconnect, inspect `planning.outcome` using the original request ID,
+then replay the exact request when instructed. Recovery reuses the committed
+decision and its original time. Changed content under the same request returns
+`IdempotencyConflict`. Invalid fields or a terminal candidate return
+`InvalidInput`; missing current authority or visibility returns `Forbidden`.
+Responses and errors follow the same contract through HTTP and MCP.
 
 ### Controlled context and content reads
 
@@ -284,6 +579,148 @@ Dedicated queries:
   `work_id`; metadata-only artifacts are refused.
 
 Capabilities advertise `artifact_content` / `source_content` / `planning_mcp`.
+
+## Project period updates (schema 65)
+
+A supervisor records a project week or month through the dedicated MCP tool
+`awr_team_update_record` (`update.record`). This is deliberately not a generic
+`awr_team_command` operation: that envelope requires a task, contract and
+workstream ownership anchor, while a period update belongs to the project. The
+read operations remain ordinary `awr_team_query` / HTTP query operations.
+
+The caller supplies the complete judgment. The service performs deterministic
+validation, attribution, versioning, task-fact calculation and receipt recovery;
+it does not call a model, generate a sentence, trim the sentence or rewrite it.
+The seven fact rows, exact sources, deduplication and half-open period window are
+defined in [Project period-update fact snapshots](project-update-facts.md).
+The window uses `projects.settings_json.time_zone`, defaulting to UTC when absent.
+
+```json
+{
+  "protocol_version": 1,
+  "request_id": "stable-request-for-this-intent",
+  "period_kind": "week",
+  "period_key": "2026-W47",
+  "starts_on": "2026-11-16",
+  "ends_on": "2026-11-22",
+  "status": "risk",
+  "summary": "The responsible supervisor wrote this exact sentence."
+}
+```
+
+`period_kind` is `week` or `month`. Week keys use `YYYY-Www` (01–53), month keys
+use `YYYY-MM`, and dates are real `YYYY-MM-DD` dates with `ends_on >= starts_on`.
+`status` is `ok` (normal), `risk` (at risk) or `off` (off track). After trimming
+only for the emptiness check, `summary` must be nonempty, at most 200 Unicode
+characters and contain no control characters. The stored and returned sentence
+retains the caller's original leading and trailing whitespace. Unknown fields,
+including a caller-supplied fact snapshot, are refused as `InvalidInput`.
+
+Recording requires all of the following, evaluated again for every call:
+
+- the authenticated member's explicit `business_roles` contains `supervisor`;
+- existing membership and workstream write authority satisfies the same
+  `planning.edit_draft` action tier, including write access to every active
+  workstream for a project-scoped Agent;
+- one live project-scoped `edit_planning` delegation covers the Agent and its
+  active responsible-person binding.
+
+A workstream/task delegation cannot become project authority. A maintainer
+without the explicit supervisor duty, an Agent without the covering project
+delegation, a read-only member and a request through another tenant/project
+binding are all `Forbidden`. Validation and authorization happen before the
+update, operation or event insert; every such refusal leaves all three absent.
+
+The first record for a project/kind/key has version `1`. Recording that period
+again inserts the next version and advances a separate current pointer.
+`project_period_updates` rejects update/delete through its history trigger, so
+an earlier sentence, author, timestamp, version and fact snapshot remain
+unchanged. The current pointer and supersedes reference use composite foreign
+keys to prevent crossing periods. Both tables have forced project/tenant RLS.
+
+An exact `request_id` and payload replay returns the original receipt with
+`replayed=true`, does not recalculate facts and does not insert another version.
+Reusing that ID with changed content returns `IdempotencyConflict`. The receipt
+uses protocol `awr-team-project-update-v1` and includes the update ID, period,
+status, exact summary, author, record time, version, supersedes ID, current
+project revision and non-null `fact_snapshot_ref`. The facts and resolved window
+are inserted in the same immutable history row. Rows recorded by schema 64 retain
+a null reference; they are not backfilled as though they had been observed at the
+time. Changed task data enter facts only through a newly recorded version.
+
+### Read and sample contract
+
+`updates.list` selects the current version of each period in the URL-bound
+project, ordered by `starts_on`, `ends_on`, `period_key` and update ID descending.
+It accepts `limit` (1–100, default 20), a keyset `cursor` and an optional response
+budget. The cursor binds reader identity, live delegation, source catalog and
+grant versions; an authority change returns `CursorExpired` instead of mixing
+scopes. Newer periods cannot displace or duplicate an already returned keyset
+entry. `data.items[]` contains `update_id`, `period_kind`, `period_key`,
+`starts_on`, `ends_on`, `status`, `summary`, `author.person_id`,
+`author.display_name`, `recorded_at_unix_ms`, decimal-string `version`,
+`supersedes_update_id`, `fact_snapshot_ref` and `current=true`.
+
+`update.inspect` requires `update_id` and returns the same record under
+`data.update`; `current` is false for a retained version. It also returns
+`data.fact_snapshot` and `data.fact_snapshot_coverage`. The stored project facts
+are immutable; the returned facts are recounted through the reader's current
+visible workstreams/tasks. `coverage.complete` is false when task IDs were hidden,
+and `hidden_work_count` gives only their number. Unknown or foreign IDs return
+`Forbidden`. Both reads run in the existing repeatable-read transaction, return
+an `as_of` block and never mutate updates, operations or events. For an Agent,
+they require a live project/workstream read delegation in addition to the
+underlying workstream read grant. A task-only delegation cannot disclose a
+project update. Read-only members may read within this boundary but cannot record.
+
+Synthetic verbatim responses emitted by the actual read store are committed at
+`crates/awr-team-pg/tests/samples/updates-list.json` and
+`crates/awr-team-pg/tests/samples/update-inspect.json`. They are response-shape
+fixtures for the later PPD-012 bridge, not hand-written demo shapes and not
+proof of validation on a deployed service. AWR-PPD-090 performs that deployed
+service verification. The recording and read integration tests are
+`crates/awr-team-pg/tests/pg_project_updates.rs` and
+`crates/awr-server/tests/project_updates_mcp.rs`.
+
+## Ordinary decisions across sessions
+
+An Agent with the current owned live claim can use `decision.request` to ask a
+specific question and record its impact. Supply the owned `session_id`, current
+`expected_session_version`, `claim_id`, `expected_fence`,
+`expected_lease_version`, a stable `request_key`, `question`, `impact` and explicit
+`allowed_responder_person_ids`. Person identities come from current project
+membership or responsibility records. The selected people still need live
+permission when responding.
+
+The wait mechanism supports one open question per work, with execution,
+claim and completion guards. The request binds the contract,
+responsibility, workstream authority and verified required-source fingerprints.
+Unrelated audit activity and unrelated source documents preserve that baseline.
+
+Read `decisions.list` after reconnecting or losing a response. Reuse the same
+business request key and content to recover its existing question across sessions.
+The query supports `decision_state` values `open`, `replied`, `cancelled` and `all`.
+`work.prepare` and `work.snapshot` include up to three selected questions in
+`ordinary_decisions`, with a bounded follow-up query for history.
+
+A selected responder uses their own active session with `decision.respond`.
+Supply `session_id`, `expected_session_version`, the exact `decision_id`,
+`expected_decision_version` from the read and `reply`. Concurrent responses have
+one applied answer. A later caller receives `applied=false` and
+`already_resolved=true` with the recorded outcome. Changed baselines refuse an
+unapplied answer, and every request rechecks credential and scope authority.
+
+`decision.cancel` uses the same fields and records the reason in `reply`.
+The requester, selected responders, current task owner and an authorized
+supervisor can withdraw an open question. This supports recovery after a goal,
+responsibility or participant change. Versioned ordinary questions retain their
+attributed resolution history.
+
+Ordinary answers record project decisions. Execution admission uses
+`execution.start`, formal review uses `review.decide`, and delivery acceptance
+uses `work.complete` or `delivery.finalize`. Observation clients display the
+question, impact, responsibility and confirmed result. Technical bindings belong
+in service records.
 
 ## Durable session commands
 
@@ -414,6 +851,32 @@ diagnostic only: the rejected call writes nothing, advances no fence and no
 epoch, and leaves claim rows, work version and project revision unchanged. It is
 not a reservation, and no caller may use it to skip `claim.acquire` or its
 `expected_work_version`.
+
+A command that needs a live claim (`claim.renew`, `execution.prepare`,
+`execution.start` and `delivery.candidate.select`) refuses a claim whose lease has
+expired, or that was released, with HTTP 409 and the unchanged `code` `LeaseExpired`
+and `message`. `delivery.candidate.select` answers a claim that a newer claim replaced
+the same way; the other three answer it with `StaleFence`. The body adds
+`reason: "claim_lease_expired"`, a fixed `next_step` and
+`action_guidance: {condition, basis, action, recheck}`. They give the order of the
+recovery:
+
+| Step | Action |
+| --- | --- |
+| 1 | The claim cannot be renewed. Stop effects under it and do not repeat the request with it. |
+| 2 | Read `session.inspect` (`session_version`) and `work.prepare` (`runtime.work_version` and the guidance for the next step). |
+| 3 | Settle a running or unreported execution as that guidance says. Never replay an execution that already stopped; close one that was prepared but never started with `execution.cancel`. |
+| 4 | Call `claim.acquire` with the current `expected_session_version` and `expected_work_version`. The session survives the expiry; a refusal carries its own `rejection.next_action`. |
+| 5 | Continue only with the new claim's `claim_id`, fence and lease version. |
+
+The text is fixed and never repeats a value of the request. HTTP, the Web entry and MCP
+return it identically, the refused call writes nothing and leaves its `request_id`
+unused, and it grants no authority: `claim.acquire` is still checked in full. Other
+commands keep the bare `LeaseExpired` body, because this recovery does not fit them:
+`delivery.source.write` and `delivery.source.confirm` answer it for an elapsed source
+publication lease, `claim.release` for a claim that is already released, and
+`execution.report` only when the claim lapses while a settlement is being recorded.
+Every other refusal of these commands is unchanged.
 
 Receipts are historical: `lease_state_basis: "at_commit"` describes the original
 commit. Replaying an old acquire after expiry or release returns that same receipt
@@ -717,6 +1180,61 @@ acceptance contract). Team PG schema 27.
 
 Artifact/contract changes invalidate prior open/approved rounds for other
 bundles; reject/return/rework keep historical rounds.
+
+## Dependency version observations
+
+`dependencies.list` uses the current authenticated project scope. A reader may
+narrow it to one work or workstream. Each page contains at most 100 edges,
+ordered by consumer work and declared predecessor order. It carries contiguous
+`dependency_position` values, `total`, `next_cursor`, and transaction `as_of`.
+The cursor binds the current reader, grants, source snapshot and project revision.
+A changed binding requires a fresh first page. Counts cover authorized consumers
+and explicitly retain `count_limited=true` with `hidden_count=null`.
+
+Each edge retains its consumer-owned predecessor reference. Upstream titles and
+version metadata require current upstream read authority or a valid exact artifact
+disclosure. Missing fields carry reasons such as `permission_restricted` and
+`not_recorded`. The read returns no document bodies, export proof bundles or
+execution payloads. It performs no adoption, claim, handoff or execution effects.
+
+`required_version` describes the declared current-contract requirement or the
+verified original fixed delivery. `available_version` describes the receipt that
+currently satisfies that requirement. Same-workstream `adopted_version` comes
+from the latest committed execution admission for the consumer's current contract.
+Cross-workstream `adopted_version` comes from its selected, revalidated export.
+`consumed_version` separately describes the inputs recorded at execution admission.
+An unstarted consumer can therefore have an available result and null adopted
+and consumed versions. A later adoption preserves the earlier execution inputs.
+
+Fixed deliveries retain their original contract and source snapshot. Cross-stream
+disclosures reuse the existing proof and artifact validation, including revocation.
+Invalid or unreadable disclosure metadata becomes a reasoned null. Same-stream
+availability reuses the exact current-receipt assurance gate used by admission.
+
+`validity` is `valid`, `upstream_changed` or `unavailable`. A valid edge can still
+have no recorded consumption. Reasons identify changed execution inputs, invalidated
+bindings, unavailable completion, missing adoption, invalidated disclosure or
+restricted access. The observation supplies coordination facts for a later Agent
+decision. It grants no execution or completion authority.
+
+`delivery.inspect` exposes the identical per-edge projection under
+`data.delivery.dependencies`. Collection-only position and consumer-title fields
+are added by `dependencies.list`. PostgreSQL and bridge fixtures compare every
+shared field, including missing-value reasons. The Observer adapter exposes
+`GET /api/team/dependencies` and preserves these fields through its bounded read
+route. Product pages translate the states and reasons into their localized
+progress and recovery vocabulary.
+
+Dependency reads preserve separate current grants for consumer and upstream
+objects, including task grants during workstream-filtered reads. Every selected
+consumer still needs its own covering read grant. Delivery inspection uses the
+same rule for work-selected reads. Command authorization continues to resolve
+its own single covering grant.
+
+Older supported services may omit the new dependency field in delivery
+inspection. The adapter preserves their existing delivery facts. Callers treat
+the absent observation as unknown and never convert it to an empty dependency
+set. A present array receives full shape, binding and adoption-state validation.
 
 ## Limits and errors
 

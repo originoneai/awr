@@ -1,25 +1,27 @@
-import { useQuery } from '@tanstack/react-query';
-import { Button, Card, Col, Input, List, Pagination, Row, Space, Tag, Typography, theme } from 'antd';
+import { ProjectQuestions } from '../components/ProjectQuestions';
+import { ObservationValue } from '../components/ObservationValue';
+import { useQueries, useQuery } from '@tanstack/react-query';
+import { Button, Card, Col, Input, List, Pagination, Row, Space, Tabs, Tag, Typography, theme } from 'antd';
 import { useState } from 'react';
-import { Stamp } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Link, useSearchParams } from 'react-router';
+import { StampIcon } from '../components/icons/prototype-icons';
 import { ObservationEmpty, ObservationForbidden } from '../components/states';
-import { TechnicalDetails } from '../components/TechnicalDetails';
+
 import {
   documentLabel,
+  workLabel,
   judgeContentRead,
-  rawObservationText,
   utf8ByteLength,
   type ContentReadStatus,
 } from '../core/observation';
 import { isAuthError } from '../lib/api';
 import { OBSERVATION_PAGE_SIZE, validObservationPage } from '../lib/pagination';
 import { contractGroups } from '../lib/contract-groups';
-import { overviewQueryOptions, readableSourceRef, sourceContentQueryOptions } from '../lib/queries';
+import { overviewQueryOptions, readableSourceRef, sourceContentQueryOptions, workSnapshotQueryOptions } from '../lib/queries';
+import { ProjectDocumentLibrary } from './ProjectDocumentLibrary';
 import { useRevocation } from '../lib/revocation';
 import { useTextDigest, type DigestCheck } from '../lib/text-digest';
-import { useWorkSnapshots } from '../lib/work-snapshots';
 import { craftSelectionStyle } from '../theme';
 import type { WorkContractValue } from '../lib/types';
 
@@ -51,8 +53,23 @@ const DIGEST_LABEL = {
   pending: 'knowledge.digestUnverified',
 } as const satisfies Record<DigestCheck, string>;
 
-/** Assemble the knowledge list from per-work reads, never a project-level read. */
 export function ProjectKnowledge({ project }: { project: string }) {
+  const { t } = useTranslation();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab = searchParams.get('knowledge') === 'confirmations' ? 'confirmations' : 'documents';
+  return <Tabs destroyOnHidden activeKey={activeTab} onChange={(key) => {
+    const next = new URLSearchParams(searchParams);
+    next.set('knowledge', key);
+    next.delete('page');
+    setSearchParams(next);
+  }} items={[
+    { key: 'documents', label: t('knowledge.sources'), children: <ProjectDocumentLibrary key={project} project={project} unsupportedFallback={<WorkDocumentReferences project={project} />} /> },
+    { key: 'confirmations', label: t('knowledge.confirmations'), children: <ProjectQuestions key={project} project={project} confirmedOnly /> },
+  ]} />;
+}
+
+/** Compatibility for services that have not published project document discovery. */
+function WorkDocumentReferences({ project }: { project: string }) {
   const { t, i18n } = useTranslation();
   const { token } = theme.useToken();
   const { revoked } = useRevocation();
@@ -64,14 +81,19 @@ export function ProjectKnowledge({ project }: { project: string }) {
     Math.max(1, Math.ceil(works.length / OBSERVATION_PAGE_SIZE)),
   );
   const visibleWorks = works.slice((page - 1) * OBSERVATION_PAGE_SIZE, page * OBSERVATION_PAGE_SIZE);
-  const snapshots = useWorkSnapshots(project, visibleWorks, revoked);
+  const snapshots = useQueries({
+    queries: visibleWorks.map((work) => ({
+      ...workSnapshotQueryOptions(project, work.key, work.workstream_id, revoked, 'list'),
+      refetchOnMount: 'always' as const,
+    })),
+  });
   const [filter, setFilter] = useState('');
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
   const failedReads = snapshots.filter((query) => query.isError).length;
   const entries = new Map<string, SourceEntry>();
   snapshots.forEach((query, index) => {
-    const data = query.data?.result.data;
+    const data = query.isFetchedAfterMount && !query.isError ? query.data?.result.data : undefined;
     const work = visibleWorks[index];
     if (!data || !work) return;
     const sources: Array<{
@@ -139,7 +161,7 @@ export function ProjectKnowledge({ project }: { project: string }) {
     (entry.path ?? '').toLowerCase().includes(needle) || (names.get(entry.key) ?? '').toLowerCase().includes(needle)
   ));
   const selected = visibleEntries.find((entry) => entry.key === selectedKey) ?? visibleEntries[0];
-  const loadedCount = snapshots.filter((query) => query.data).length;
+  const loadedCount = snapshots.filter((query) => query.isFetchedAfterMount && !query.isError && query.data).length;
   const otherVersions = selected ? allEntries.filter((entry) => entry.path === selected.path) : [];
   const groups = [
     { id: 'specs', title: t('knowledge.groupSpecs'), entries: visibleEntries.filter((entry) => entry.isSpec) },
@@ -150,8 +172,8 @@ export function ProjectKnowledge({ project }: { project: string }) {
   // not checked, never verified.
   const digestCheck = useTextDigest(selected?.contentIncluded ? selected.text : null, selected?.sha256);
 
-  // Read the full text only after a person asks for it, only once per (project, path, digest),
-  // never polled, never refetched on focus, and silently gone once access is revoked.
+  // Explicit full-text requests recheck authorization after remount or selection.
+  // Bodies are never polled or refetched on focus.
   const [requestedKeys, setRequestedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const selectedTruncated = Boolean(
     selected?.text && selected.byteLength != null && utf8ByteLength(selected.text) !== selected.byteLength,
@@ -165,17 +187,22 @@ export function ProjectKnowledge({ project }: { project: string }) {
       selected?.path ?? '',
       selected?.sha256 ?? '',
       revoked,
+      selected?.citingWorks[0]?.key,
     ),
     enabled: readRequested && refReadable && !revoked,
+    staleTime: 0,
+    refetchOnMount: 'always',
   });
-  const readData = contentRead.data?.result?.data;
+  const readData = contentRead.isFetchedAfterMount && !contentRead.isError ? contentRead.data?.result?.data : undefined;
   const readText = typeof readData?.text === 'string' ? readData.text : null;
   const readVerdict = useTextDigest(readRequested && readText != null ? readText : null, selected?.sha256);
   // A 503 is a failed read, never a confirmed change: only the two digests in hand can say changed,
   // and only when the held extent does not already explain the difference.
   // While the digest check is still running the text is not shown at all: a text that turns
   // out not to match must never be on the page, not even for one render.
-  const readStatus: ContentReadStatus | 'not-text' | 'checking' | null = contentRead.data
+  const readStatus: ContentReadStatus | 'not-text' | 'checking' | null = readRequested && !contentRead.isFetchedAfterMount && !contentRead.isError
+    ? 'checking'
+    : readData
     ? (readText == null
         ? 'not-text'
         : readVerdict === 'pending'
@@ -187,9 +214,9 @@ export function ProjectKnowledge({ project }: { project: string }) {
             more: false,
           }))
     : null;
-  const showingReadResult = readRequested && (contentRead.data != null || contentRead.isError);
+  const showingReadResult = readRequested && (readData != null || contentRead.isError);
 
-  if (revoked || isAuthError(overview.error)) return <ObservationForbidden />;
+  if (revoked || isAuthError(overview.error) || isAuthError(contentRead.error)) return <ObservationForbidden />;
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }} data-testid="page-knowledge">
@@ -222,8 +249,10 @@ export function ProjectKnowledge({ project }: { project: string }) {
         }}
         style={{ display: 'flex', justifyContent: 'flex-end' }}
       />
-      {allEntries.length === 0 ? (
-        <ObservationEmpty />
+      {allEntries.length === 0 && (overview.isPending || snapshots.some((query) => query.isPending || !query.isFetchedAfterMount && !query.isError)) ? (
+        <Typography.Text type="secondary">{t('common.loading')}</Typography.Text>
+      ) : allEntries.length === 0 ? (
+        failedReads > 0 ? null : <ObservationEmpty />
       ) : (
         <Row gutter={[16, 16]} style={{ width: '100%' }}>
           <Col xs={24} lg={8}>
@@ -281,7 +310,7 @@ export function ProjectKnowledge({ project }: { project: string }) {
                         <Tag color="warning">{t('knowledge.partial')}</Tag>
                       ) : (
                         <Tag data-testid="read-digest" color={readVerdict === 'verified' ? 'success' : 'default'}>
-                          {readVerdict === 'verified' ? <Stamp size={16} strokeWidth={1.5} aria-label={t('knowledge.digestVerified')} /> : null}
+                          {readVerdict === 'verified' ? <StampIcon size={16} strokeWidth={1.5} aria-label={t('knowledge.digestVerified')} /> : null}
                           {t(DIGEST_LABEL[readVerdict === 'pending' ? 'pending' : readVerdict])}
                         </Tag>
                       )}
@@ -299,7 +328,7 @@ export function ProjectKnowledge({ project }: { project: string }) {
                           data-testid="digest-check"
                           color={digestCheck === 'verified' ? 'success' : digestCheck === 'mismatch' ? 'error' : 'default'}
                         >
-                          {digestCheck === 'verified' ? <Stamp size={16} strokeWidth={1.5} aria-label={t('knowledge.digestVerified')} /> : null}
+                          {digestCheck === 'verified' ? <StampIcon size={16} strokeWidth={1.5} aria-label={t('knowledge.digestVerified')} /> : null}
                           {t(DIGEST_LABEL[digestCheck])}
                         </Tag>
                       ) : null}
@@ -314,7 +343,7 @@ export function ProjectKnowledge({ project }: { project: string }) {
                           data-testid="read-full"
                           // A not-yet-requested read is also "pending" in the query cache;
                           // only a request actually in flight shows as loading.
-                          loading={readRequested && contentRead.isPending}
+                          loading={readRequested && contentRead.isFetching}
                           onClick={() => {
                             setRequestedKeys((keys) => new Set(keys).add(selected.key));
                           }}
@@ -334,7 +363,7 @@ export function ProjectKnowledge({ project }: { project: string }) {
                     {selected.citingWorks.map((work, index) => (
                       <span key={work.key}>
                         {index > 0 ? ' · ' : ''}
-                        <Link to={`/projects/${project}?tab=plan&work=${encodeURIComponent(work.key)}`}>{work.title}</Link>
+                        <Link to={`/projects/${project}?tab=plan&work=${encodeURIComponent(work.key)}`}>{workLabel(work.title, { language: i18n.language, recordedTitle: true }).text}</Link>
                       </span>
                     ))}
                   </Typography.Text>
@@ -348,32 +377,15 @@ export function ProjectKnowledge({ project }: { project: string }) {
                     <Typography.Text type="secondary" data-testid="read-checking">{t('common.loading')}</Typography.Text>
                   ) : null}
                   {contractGroups(selected.citingWorks).map((group) => (
-                    <Card key={group.titles.join('\u0000')} size="small" type="inner" title={t('knowledge.contractFor', { title: group.titles.join(t('knowledge.titleSeparator')) })}>
+                    <Card key={group.titles.join('\u0000')} size="small" type="inner" title={t('knowledge.contractFor', { title: group.titles.map((title) => workLabel(title, { language: i18n.language, recordedTitle: true }).text).join(t('knowledge.titleSeparator')) })}>
                       {group.goals?.length ? (
-                        <List size="small" header={t('workbench.detail.goals')} dataSource={group.goals} renderItem={(goal) => <List.Item>{rawObservationText(goal).text}</List.Item>} />
+                        <List size="small" header={t('workbench.detail.goals')} dataSource={group.goals} renderItem={(goal) => <List.Item><ObservationValue value={goal} /></List.Item>} />
                       ) : null}
                       {group.acceptance?.length ? (
-                        <List size="small" header={t('workbench.detail.acceptance')} dataSource={group.acceptance} renderItem={(item) => <List.Item>{rawObservationText(item).text}</List.Item>} />
+                        <List size="small" header={t('workbench.detail.acceptance')} dataSource={group.acceptance} renderItem={(item) => <List.Item><ObservationValue value={item} /></List.Item>} />
                       ) : null}
                     </Card>
                   ))}
-                  <TechnicalDetails
-                    items={[
-                      { label: 'path', value: selected.path },
-                      { label: 'sha256', value: selected.sha256 },
-                      { label: 'byte_length', value: selected.byteLength },
-                      { label: 'content_included', value: selected.contentIncluded },
-                      { label: 'digest_check', value: digestCheck },
-                      { label: 'citing_works', value: selected.citingWorks.map((work) => work.key) },
-                      ...(otherVersions.length > 1 ? [{ label: 'versions_of_this_path', value: otherVersions.map((entry) => entry.sha256) }] : []),
-                      ...(readRequested ? [
-                        { label: 'read_status', value: contentRead.isError ? 'failed' : readStatus },
-                        { label: 'read_error_code', value: (contentRead.error as { code?: string } | null)?.code ?? null },
-                        { label: 'read_received_sha256', value: readData?.sha256 ?? null },
-                        { label: 'read_received_byte_length', value: readData?.byte_length ?? null },
-                      ] : []),
-                    ]}
-                  />
                 </Space>
               </Card>
             </Col>

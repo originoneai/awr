@@ -79,19 +79,19 @@ This example explains the collaboration model; it is not an executed benchmark.
 
 ## What you can use today
 
-The **0.7.0** CLI/MCP packages provide source-backed goals and tasks,
+The **0.8.1** CLI/MCP packages provide source-backed goals and tasks,
 dependency navigation, focused context, session claims and checkpoints,
 version-bound evidence, a [shared HTTP MCP service](docs/dev/reference/mcp-service.md)
 for multiple clients/projects, and Personal Workspace file exchange.
 
 This release adds **a bundled local Project Hub and Project Progress Overview**,
-with searchable project cards, three progress views, table filters and sorting,
+with searchable project cards, daily action queues, three progress graphs, table filters and sorting,
 offline exports, and one recoverable background service. Optional work definitions
 and governance help keep decomposition, admission and rework tied to the goal.
 Team surfaces are compiled in but **off by default**; see the
 [Team runtime switch](docs/dev/reference/team-switch.md). It does not provide an
 authenticated Team service in the packages.
-See [what changed in 0.7.0](docs/dev/release/0.7.0.md).
+See [what changed in 0.8.1](docs/dev/release/0.8.1.md).
 
 Both npm and PyPI packages embed [Project Hub](docs/dev/reference/local-project-hub.md)
 and its assets in the native payload. `awr overview` opens the local workspace;
@@ -100,7 +100,7 @@ you can also visit its address directly after the first CLI/MCP use.
 
 **Development on `main`:** the Team service, versioned cross-workstream delivery
 adoption and Team collaboration/review are outside this release. The
-[release notes](https://github.com/originoneai/awr/releases/tag/v0.7.0) define the
+[release notes](https://github.com/originoneai/awr/releases/tag/v0.8.1) define the
 published package boundary.
 
 ## Quickstart
@@ -110,13 +110,13 @@ published package boundary.
 Choose one package manager. Both install the native `awr` and `awr-mcp` commands.
 
 ```sh
-npm install -g @originoneai/awr@0.7.0
+npm install -g @originoneai/awr@0.8.1
 ```
 
 Or, inside a Python virtual environment:
 
 ```sh
-python -m pip install originoneai-awr==0.7.0
+python -m pip install originoneai-awr==0.8.1
 ```
 
 ```sh
@@ -131,7 +131,7 @@ the [package migration steps](docs/dev/release/DISTRIBUTIONS.md#migrate-from-the
 Prebuilt packages support **macOS 15+ (Apple Silicon and Intel)**,
 **Linux x64/arm64 (glibc 2.39+)** and **Windows x64**. Launchers require
 Node 22.14+ or Python 3.9+. See the
-[0.7.0 installation and upgrade guide](https://github.com/originoneai/awr/blob/v0.7.0/docs/dev/release/DISTRIBUTIONS.md).
+[0.8.1 installation and upgrade guide](https://github.com/originoneai/awr/blob/v0.8.1/docs/dev/release/DISTRIBUTIONS.md).
 
 **First use starts the local workspace.** After installation, the first ordinary
 AWR command (including `awr --version`) or an Agent connection through the local
@@ -151,7 +151,7 @@ refresh changed projections; keep the matching backup for rollback. See the
 (with SQLite's backup API), your sources and the old binaries first. The explicit
 source refresh migrates SQLite schema 7 to 14; the new tables are additive. Older
 binaries cannot open schema 14; rollback needs the matching pre-upgrade snapshot.
-See the [upgrade guide](https://github.com/originoneai/awr/blob/v0.7.0/docs/dev/release/DISTRIBUTIONS.md#upgrading-from-05x-schema-7--14).
+See the [upgrade guide](https://github.com/originoneai/awr/blob/v0.8.1/docs/dev/release/DISTRIBUTIONS.md#upgrading-from-05x-schema-7--14).
 
 ### 2. Connect your project
 
@@ -175,18 +175,26 @@ If intake reports `NeedsOrganization`, let your agent complete the goals, tasks
 and acceptance criteria before starting implementation. See the
 [project intake guide](docs/dev/TAKEOVER.md) for custom fields and existing ledgers.
 
-### 3. Give your agent the working agreement
+### 3. Install your agent's lifecycle hooks
 
-With CLI access to the initialized project, give your agent this instruction:
+Use a [current source build](CONTRIBUTING.md) for these installers. From your
+initialized project directory, preview the Codex configuration:
 
-> Use AWR to carry this project from its goal to verified delivery. Start by
-> reading the goal, shared rules, dependencies and latest checkpoint. Break this
-> request into work with clear acceptance criteria, ownership and next actions.
-> Check an upstream result's version and evidence before using it. Keep
-> implementation, verification, merge and release facts separate. Record available
-> usage data and its gaps. Before stopping, save a checkpoint so the next agent
-> can check current sources and continue. Use the installed version's supported
-> capabilities and report any missing integration.
+```sh
+awr client install --client codex
+```
+
+Review `configuration`, `path` and `preview_fingerprint`. Replace `PREVIEW_SHA256`
+with that fingerprint, then accept the reviewed preview:
+
+```sh
+awr client install --client codex --accept --expected-preview PREVIEW_SHA256
+awr client status --client codex
+```
+
+Use `--client claude` throughout for Claude Code. Start a fresh trusted host session,
+then inspect receiver observations with `awr client status`. For the 0.8.1 packages
+or another host, use the [manual working agreement](docs/series/agents.md#hosts-without-lifecycle-hooks).
 
 You can inspect progress at any time with `awr status`. For the explicit
 claim → context → checkpoint workflow, see the
@@ -229,8 +237,9 @@ path and provides instructions for your Agent. **Delete** hides a card persisten
 Use **Refresh projects** when needed; the list does not poll every minute.
 
 Opening a project reads its latest recorded SQLite state. **Sync project sources**
-is the explicit action for importing source-file changes. The local workspace is
-an observation surface; your Agent continues to manage work through CLI/MCP.
+is the explicit action for importing source-file changes. On `main`, select **Change task status**
+beside the current status to cancel a task or confirm completion for work covered
+by the project’s ordinary-work policy.
 
 ## Architecture
 
@@ -264,6 +273,7 @@ optional lifecycle adapters provide deeper integration where supported.
 | Cursor | [Client configuration](docs/dev/integrations/cursor.md) |
 | Kimi Code | [Host integration note](docs/dev/integrations/kimi.md) |
 | Grok Build | [Host integration note](docs/dev/integrations/grok.md) |
+| DeepSeek Harness | [Host integration note](docs/dev/integrations/deepseek-harness.md) |
 | Application or custom harness | [Host contract](docs/dev/reference/host-contract.md) |
 
 Hook availability and activation depend on the host. A configuration file alone

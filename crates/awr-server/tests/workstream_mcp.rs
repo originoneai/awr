@@ -20,6 +20,66 @@ use std::time::Duration;
 type Client = RunningService<RoleClient, ()>;
 
 #[tokio::test]
+async fn dependency_observation_discovery_is_read_only_and_matches_http_delivery_inspection() {
+    let (_guard, admin, _, store) = setup().await;
+    let server = start(store).await;
+    let client = connect(&server, "one", A).await.unwrap();
+    let tools = client.list_all_tools().await.unwrap();
+    let query_tool = tools
+        .iter()
+        .find(|tool| tool.name == "awr_team_query")
+        .unwrap();
+    assert!(
+        query_tool.input_schema["properties"]["op"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("dependencies.list"))
+    );
+    let q = json!({"protocol_version":1,"op":"dependencies.list","work_id":"c",
+        "workstream_id":awr_core::Id::from(1).to_string(),"limit":1,"max_context_bytes":65536});
+    let before: i64 = admin
+        .query_one("SELECT count(*) FROM awr_team.events", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let mcp = call(&client, "awr_team_query", q.clone(), false).await;
+    let response = http()
+        .post(format!("{}/one/query", server.url))
+        .bearer_auth(A)
+        .json(&q)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let http_result: Value = response.json().await.unwrap();
+    assert_eq!(mcp["data"]["items"], http_result["data"]["items"]);
+    assert_eq!(mcp["data"]["items"][0]["reason"], "permission_restricted");
+    assert!(mcp["data"]["items"][0]["provider_title"].is_null());
+    let inspect = call(
+        &client,
+        "awr_team_query",
+        json!({"protocol_version":1,"op":"delivery.inspect","work_id":"c"}),
+        false,
+    )
+    .await;
+    let mut edge = mcp["data"]["items"][0].clone();
+    edge.as_object_mut().unwrap().remove("dependency_position");
+    edge.as_object_mut().unwrap().remove("work_title");
+    assert_eq!(inspect["data"]["delivery"]["dependencies"], json!([edge]));
+    let mut invalid = q;
+    invalid["session_id"] = json!("session-a");
+    let refused = call(&client, "awr_team_query", invalid, true).await;
+    assert_eq!(refused["code"], "InvalidInput");
+    let after: i64 = admin
+        .query_one("SELECT count(*) FROM awr_team.events", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(before, after);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_compact_catalog_client_lists_a_slim_command_tool_and_reads_every_contract_from_the_full_catalog()
  {
     let (_guard, _admin, _, store) = setup().await;
@@ -611,6 +671,121 @@ fn raw(server: &Server, token: &str) -> reqwest::RequestBuilder {
 }
 
 #[tokio::test]
+async fn delegated_session_reads_match_http_and_mcp_and_recheck_revocation() {
+    use awr_core::*;
+    use awr_team_pg::AuthorizationStore;
+    use std::collections::BTreeSet;
+
+    let (_guard, admin, db, store) = setup().await;
+    admin.batch_execute("UPDATE awr_team.actors SET kind='agent' WHERE tenant_id='reader-tenant' AND id='agent';
+        INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status) VALUES('reader-tenant','reader-project','alice','Alice','active');
+        INSERT INTO awr_team.person_agent_bindings(tenant_id,project_id,id,person_id,agent_id,status) VALUES('reader-tenant','reader-project','bind-agent','alice','agent','active');
+        INSERT INTO awr_team.workstream_grants(tenant_id,project_id,actor_id,client_id,workstream_id,authority_version,can_read)
+        SELECT tenant_id,project_id,actor_id,'cli-a',workstream_id,authority_version,can_read FROM awr_team.workstream_grants WHERE client_id='cli-b';").await.unwrap();
+    let authorizations =
+        AuthorizationStore::from_config(common::with_app_role(&common::test_config(), &db));
+    for (id, stream, created_at_ms) in [("alpha-read", 1, 1000), ("beta-read", 2, 1001)] {
+        authorizations
+            .issue(
+                TENANT,
+                PROJECT,
+                &IssueAuthorizationRequest {
+                    request_key: id.into(),
+                    authorization: AgentAuthorization {
+                        id: id.into(),
+                        authorizer_person_id: PersonId::new("alice").unwrap(),
+                        responsible_person_id: PersonId::new("alice").unwrap(),
+                        subject_kind: ExecutionSubjectKind::Agent,
+                        subject_id: "agent".into(),
+                        client_id: "cli-a".into(),
+                        session_id: None,
+                        model_id: None,
+                        scope: AuthorizationScope::Workstream {
+                            project_id: PROJECT.into(),
+                            workstream_id: Id::from(stream).to_string(),
+                        },
+                        actions: BTreeSet::from([AuthorizedAction::Inspect]),
+                        expires_at_ms: None,
+                        status: AuthorizationStatus::Active,
+                        revoked_at_ms: None,
+                        revoked_by: None,
+                        verifiable_capabilities: vec![],
+                        self_reported_skill_hints: vec![],
+                        parent_authorization_id: None,
+                        maintainer_person_id: None,
+                        created_at_ms,
+                        binding_id: Some("bind-agent".into()),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let server = start(store).await;
+    let client = connect(&server, "one", A).await.unwrap();
+    for revoked in [false, true] {
+        if revoked {
+            authorizations
+                .revoke(
+                    TENANT,
+                    PROJECT,
+                    &RevokeAuthorizationRequest {
+                        request_key: "revoke-beta".into(),
+                        authorization_id: "beta-read".into(),
+                        revoked_by: PersonId::new("alice").unwrap(),
+                        revoked_at_ms: 2000,
+                        reason: "Synthetic session-read revocation check".into(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        for op in ["work.observe", "session.inspect"] {
+            let args = json!({"protocol_version":1,"op":op,"session_id":"session-b"});
+            let mcp = call(&client, "awr_team_query", args.clone(), revoked).await;
+            let response = http()
+                .post(format!("{}/one/query", server.url))
+                .bearer_auth(A)
+                .json(&args)
+                .send()
+                .await
+                .unwrap();
+            if revoked {
+                assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+                assert_eq!(mcp, json!({"code":"Forbidden","message":"access denied"}));
+                assert_eq!(response.json::<Value>().await.unwrap(), mcp);
+            } else {
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+                let http: Value = response.json().await.unwrap();
+                for read in [&mcp, &http] {
+                    assert_eq!(read["selection_basis"], "session");
+                    assert_eq!(read["workstream_id"], Id::from(2).to_string());
+                    if op == "work.observe" {
+                        assert_eq!(read["data"]["work_id"], "b-private");
+                        assert_eq!(read["data"]["session"]["id"], "session-b");
+                        assert_eq!(read["data"]["execution_authorized"], false);
+                    } else {
+                        assert_eq!(read["data"]["items"][0]["session_id"], "session-b");
+                    }
+                }
+                let mut mcp_data = mcp["data"].clone();
+                let mut http_data = http["data"].clone();
+                mcp_data
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("observed_at_unix_ms");
+                http_data
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("observed_at_unix_ms");
+                assert_eq!(mcp_data, http_data);
+            }
+        }
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn mcp_inbox_discovery_reconnect_and_http_reads_share_current_scoped_conditions() {
     let (_guard, admin, _, store) = setup().await;
     enable_writes(&admin).await;
@@ -1134,12 +1309,6 @@ async fn query_contract_diagnostics_match_http_and_mcp_and_corrected_reads_succe
         ),
         (
             json!({"op":"source.content","source_path":"docs/alpha.md"}),
-            "source_path",
-            json!("src/synthetic-private-value.rs"),
-            "registered_source_required",
-        ),
-        (
-            json!({"op":"source.content","source_path":"docs/alpha.md"}),
             "max_context_bytes",
             json!(262145),
             "bounds",
@@ -1189,7 +1358,7 @@ async fn query_contract_diagnostics_match_http_and_mcp_and_corrected_reads_succe
         }
         assert!(!mcp.to_string().contains("synthetic-private"));
         assert!(mcp.to_string().len() < 900);
-        let read = call(&client, "awr_team_query", corrected.clone(), false).await;
+        let mut read = call(&client, "awr_team_query", corrected.clone(), false).await;
         let response = http()
             .post(format!("{}/one/query", server.url))
             .bearer_auth(A)
@@ -1198,11 +1367,28 @@ async fn query_contract_diagnostics_match_http_and_mcp_and_corrected_reads_succe
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
-        let http: Value = response.json().await.unwrap();
+        let mut http: Value = response.json().await.unwrap();
+        // The HTTP and MCP reads are separate transactions; each list item's
+        // execution-liveness as-of time is its own measurement, so zero those
+        // before comparing the payloads.
+        for result in [&mut http, &mut read] {
+            let count = result["data"]["items"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
+            for index in 0..count {
+                if let Some(time) = result.pointer_mut(&format!(
+                    "/data/items/{index}/summary/execution/as_of_unix_ms"
+                )) {
+                    *time = json!(0);
+                }
+            }
+        }
         assert_eq!(http["data"], read["data"]);
     }
-    // A syntactically valid selector does not confer access. Invalid credentials
-    // and forged authority continue to fail without query guidance or values.
+    // A syntactically valid selector does not confer access. Unregistered source
+    // paths are refused before checking availability, preserving the same
+    // boundary as private sources. Denials reveal no path or query guidance.
     for (token, input) in [
         (
             "synthetic-private-credential",
@@ -1215,6 +1401,14 @@ async fn query_contract_diagnostics_match_http_and_mcp_and_corrected_reads_succe
         (
             A,
             json!({"protocol_version":1,"op":"completion.inspect","work_id":"b-private"}),
+        ),
+        (
+            A,
+            json!({"protocol_version":1,"op":"source.content","source_path":"src/synthetic-private-value.rs"}),
+        ),
+        (
+            A,
+            json!({"protocol_version":1,"op":"source.content","source_path":"docs/private-beta.md"}),
         ),
     ] {
         let response = http()
@@ -1802,11 +1996,15 @@ async fn review_completion_fields_are_flat_discoverable_and_event_id_is_not_an_a
     assert_ne!(flat["evidence_id"], flat["event_id"]);
 
     for (op, extra, optional) in [
-        ("review.open", vec!["evidence_id"], vec![]),
+        (
+            "review.open",
+            vec!["evidence_id"],
+            vec!["requested_reviewer"],
+        ),
         (
             "delivery.submit_and_request_review",
             vec!["evidence_id"],
-            vec![],
+            vec!["requested_reviewer"],
         ),
         (
             "review.accept",
@@ -2249,9 +2447,17 @@ async fn sdk_clients_negotiate_tools_and_isolate_workstreams_on_one_service() {
     assert_eq!(info.server_info.as_ref().unwrap().name, "awr-team-mcp");
     assert!(info.capabilities.tools.is_some());
     let tools = a.list_all_tools().await.unwrap();
-    // Query/command, their on-demand input-contract projection, member access
-    // and planning are discoverable; calls still recheck effective authority.
-    assert_eq!(tools.len(), 13);
+    // Query/command, input contracts, connections, directory, member access,
+    // planning, project updates and the member portfolio overview are
+    // discoverable; calls still recheck authority.
+    assert_eq!(tools.len(), 22);
+    for name in [
+        "awr_team_planning_reject",
+        "awr_team_update_record",
+        "awr_team_portfolio_overview",
+    ] {
+        assert!(tools.iter().any(|tool| tool.name == name), "missing {name}");
+    }
     let caps = call(
         &a,
         "awr_team_query",
@@ -2284,6 +2490,21 @@ async fn sdk_clients_negotiate_tools_and_isolate_workstreams_on_one_service() {
     );
     assert_eq!(ar["data"]["total"], 2);
     assert!(!ar.to_string().contains("private"));
+    // The execution liveness fact rides the same summary over MCP: the first
+    // readable work has a live session, and no session id appears anywhere.
+    assert_eq!(
+        ar["data"]["items"][0]["summary"]["execution"]["value"]["session_state"],
+        "active"
+    );
+    assert!(
+        ar["data"]["items"][0]["summary"]["execution"]["value"]["last_checkpoint_at_unix_ms"]
+            .is_i64()
+    );
+    assert!(
+        ar["data"]["items"][1]["summary"]["execution"]["reason"] == "no_session"
+            && ar["data"]["items"][1]["summary"]["execution"]["value"].is_null()
+    );
+    assert!(!ar.to_string().contains("session-a"));
     assert_eq!(br["data"]["items"][0]["work_id"], "b-private");
     for work in ["b-private", "does-not-exist"] {
         let r = call(
@@ -2681,6 +2902,54 @@ async fn baseline_transition_discovery_and_report_are_concise_and_transport_stab
             "baseline_transition":transition.clone()}),
     ))
     .unwrap();
+    // A terminal report without an explicit effect declaration is refused with the same
+    // value-free diagnostic on both transports, and leaves the request id unused.
+    let mut incomplete = report.clone();
+    incomplete["args"]["workspace_settlement"]
+        .as_object_mut()
+        .unwrap()
+        .remove("no_external_effects");
+    let refused = http()
+        .post(format!("{}/one/command", server.url))
+        .bearer_auth(A)
+        .json(&incomplete)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body = refused.json::<Value>().await.unwrap();
+    assert_eq!(body["code"], "InvalidInput");
+    assert_eq!(body["reason"], "settlement_declaration_incomplete");
+    assert_eq!(
+        body["invalid_field"],
+        "/args/workspace_settlement/no_external_effects"
+    );
+    assert_eq!(body["request_reserved"], false);
+    assert!(
+        body["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("re-send with both declarations")
+    );
+    assert!(!body.to_string().contains("mcp-workspace"));
+    let mcp_refused = call(&client, "awr_team_command", incomplete.clone(), true).await;
+    assert_eq!(mcp_refused, body);
+    incomplete["args"]["workspace_settlement"]["executor_stopped"] = Value::Null;
+    incomplete["args"]["workspace_settlement"]["no_external_effects"] = json!(true);
+    let null_refused = call(&client, "awr_team_command", incomplete, true).await;
+    assert_eq!(
+        null_refused["invalid_field"],
+        "/args/workspace_settlement/executor_stopped"
+    );
+    let still_running: String = admin
+        .query_one(
+            "SELECT state FROM awr_team.executions WHERE id=$1",
+            &[&execution["execution_id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(still_running, "running");
     let reported = call(&client, "awr_team_command", report.clone(), false).await;
     let data = &reported["receipt"]["data"];
     assert_eq!(data["state"], "succeeded");
@@ -4514,5 +4783,363 @@ async fn typed_delivery_evidence_shares_http_mcp_rejection_and_success() {
         via_mcp["receipt"]["data"]["evidence_id"],
         accepted["receipt"]["data"]["evidence_id"]
     );
+    client.cancel().await.unwrap();
+}
+
+/// One refused command sent over MCP and then over HTTP: both answer with the same body.
+async fn refused_on_both_transports(server: &Server, client: &Client, input: &Value) -> Value {
+    let over_mcp = call(client, "awr_team_command", input.clone(), true).await;
+    let response = http()
+        .post(format!("{}/one/command", server.url))
+        .bearer_auth(A)
+        .json(input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let over_http: Value = response.json().await.unwrap();
+    assert_eq!(over_mcp, over_http);
+    over_http
+}
+
+/// Rows a refused command must leave untouched.
+async fn command_state(admin: &tokio_postgres::Client) -> Value {
+    admin
+        .query_one(
+            "SELECT jsonb_build_object(
+            'claims',(SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM awr_team.claims c),
+            'work',(SELECT jsonb_agg(to_jsonb(w) ORDER BY work_id) FROM awr_team.work_runtime w),
+            'executions',(SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM awr_team.executions e),
+            'events',(SELECT count(*) FROM awr_team.events),
+            'operations',(SELECT count(*) FROM awr_team.operations),
+            'revision',(SELECT project_revision FROM awr_team.projects WHERE tenant_id=$1 AND id=$2))",
+            &[&TENANT, &PROJECT],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[tokio::test]
+async fn an_elapsed_claim_names_its_recovery_identically_over_http_and_mcp_and_the_recovery_works()
+{
+    let (_guard, admin, _, store) = setup().await;
+    enable_writes(&admin).await;
+    let server = start(store).await;
+    let client = connect(&server, "one", A).await.unwrap();
+    let taken = call(
+        &client,
+        "awr_team_command",
+        serde_json::to_value(command(
+            &prepared(&client).await,
+            "lease-take",
+            "claim.acquire",
+            json!({"session_id":"session-a","expected_session_version":"1",
+                "expected_work_version":"0","ttl_seconds":60}),
+        ))
+        .unwrap(),
+        false,
+    )
+    .await;
+    let claim = taken["receipt"]["data"].clone();
+    let digest = "a".repeat(64);
+    let other_digest = "b".repeat(64);
+    let live = prepared(&client).await;
+    let intent = call(
+        &client,
+        "awr_team_command",
+        serde_json::to_value(command(
+            &live,
+            "lease-prepare",
+            "execution.prepare",
+            json!({"session_id":"session-a","expected_session_version":"1",
+                "claim_id":claim["claim_id"],"expected_fence":claim["fence"],
+                "expected_lease_version":claim["lease_version"],
+                "expected_work_version":live["data"]["runtime"]["work_version"],
+                "input_digest":digest,"declared_scope":["src"]}),
+        ))
+        .unwrap(),
+        false,
+    )
+    .await;
+    let execution = intent["receipt"]["data"].clone();
+    assert_eq!(execution["state"], "prepared");
+
+    // The claim lapses while an execution prepared under it was never started.
+    admin
+        .batch_execute(
+            "UPDATE awr_team.claims SET expires_at=clock_timestamp()-interval '1 second'",
+        )
+        .await
+        .unwrap();
+    let header = prepared(&client).await;
+    let claim_args = |extra: Value| {
+        let mut args = json!({"session_id":"session-a","expected_session_version":"1",
+            "claim_id":claim["claim_id"],"expected_fence":claim["fence"],
+            "expected_lease_version":claim["lease_version"]});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        args
+    };
+    let renew = serde_json::to_value(command(
+        &header,
+        "lease-sentinel-renew",
+        "claim.renew",
+        claim_args(json!({"ttl_seconds":120})),
+    ))
+    .unwrap();
+    let start = serde_json::to_value(command(
+        &header,
+        "lease-sentinel-start",
+        "execution.start",
+        claim_args(json!({"execution_id":execution["execution_id"],
+            "expected_execution_version":execution["execution_version"],
+            "expected_work_version":header["data"]["runtime"]["work_version"],
+            "execution_mode":"caller_managed","expected_input_digest":Value::Null})),
+    ))
+    .unwrap();
+    let prepare = serde_json::to_value(command(
+        &header,
+        "lease-sentinel-prepare",
+        "execution.prepare",
+        claim_args(
+            json!({"expected_work_version":header["data"]["runtime"]["work_version"],
+            "input_digest":other_digest,"declared_scope":["src"]}),
+        ),
+    ))
+    .unwrap();
+
+    let before = command_state(&admin).await;
+    let mut refusals = Vec::new();
+    for input in [&renew, &start, &prepare] {
+        let body = refused_on_both_transports(&server, &client, input).await;
+        // Nothing the caller supplied comes back; the refusal is the same fixed text each time.
+        assert_claim_lease_expired(
+            &body,
+            &[
+                "lease-sentinel-renew",
+                "lease-sentinel-start",
+                "lease-sentinel-prepare",
+                "claim.renew",
+                "execution.start",
+                "execution.prepare",
+                claim["claim_id"].as_str().unwrap(),
+                execution["execution_id"].as_str().unwrap(),
+                "session-a",
+                A,
+                &digest,
+                &other_digest,
+                TENANT,
+                PROJECT,
+            ],
+        );
+        refusals.push(body);
+    }
+    assert!(refusals.windows(2).all(|pair| pair[0] == pair[1]));
+    // The refused requests wrote nothing and left their request IDs unused.
+    assert_eq!(command_state(&admin).await, before);
+    assert_eq!(
+        admin
+            .query_one(
+                "SELECT count(*) FROM awr_team.operations WHERE request_id LIKE 'lease-sentinel-%'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+
+    // Follow next_step literally. A prepared execution that was never started is closed first.
+    let cancelled = call(
+        &client,
+        "awr_team_command",
+        serde_json::to_value(command(
+            &prepared(&client).await,
+            "lease-cancel",
+            "execution.cancel",
+            json!({"session_id":"session-a","expected_session_version":"1",
+                "execution_id":execution["execution_id"],"expected_execution_version":"1"}),
+        ))
+        .unwrap(),
+        false,
+    )
+    .await;
+    assert_eq!(cancelled["receipt"]["data"]["stop_confirmed"], true);
+    // Read the current state: the session survives the expiry and work.prepare shows the version.
+    let inspected = call(
+        &client,
+        "awr_team_query",
+        json!({"protocol_version":1,"op":"session.inspect","work_id":"a","session_id":"session-a"}),
+        false,
+    )
+    .await;
+    let session = &inspected["data"]["items"][0];
+    assert_eq!(session["state"], "active");
+    let current = prepared(&client).await;
+    let fresh = call(
+        &client,
+        "awr_team_command",
+        serde_json::to_value(command(
+            &current,
+            "lease-reacquire",
+            "claim.acquire",
+            json!({"session_id":session["session_id"],
+                "expected_session_version":session["session_version"],
+                "expected_work_version":current["data"]["runtime"]["work_version"],
+                "ttl_seconds":60}),
+        ))
+        .unwrap(),
+        false,
+    )
+    .await["receipt"]["data"]
+        .clone();
+    assert_ne!(fresh["claim_id"], claim["claim_id"]);
+    assert_eq!(fresh["fence"], "2");
+    assert_eq!(fresh["lease_version"], "1");
+    // The replaced claim stays unusable. These commands refuse it with StaleFence, not LeaseExpired,
+    // and keep their bare bodies.
+    let header = prepared(&client).await;
+    for (request, op, extra) in [
+        ("lease-old-renew", "claim.renew", json!({"ttl_seconds":60})),
+        ("lease-old-release", "claim.release", json!({})),
+        (
+            "lease-old-prepare",
+            "execution.prepare",
+            json!({"expected_work_version":header["data"]["runtime"]["work_version"],
+                "input_digest":digest,"declared_scope":["src"]}),
+        ),
+    ] {
+        let body = refused_on_both_transports(
+            &server,
+            &client,
+            &serde_json::to_value(command(&header, request, op, claim_args(extra))).unwrap(),
+        )
+        .await;
+        assert_eq!(body, json!({"code":"StaleFence","message":"stale fence"}));
+    }
+    // Continue only with the new claim: a fresh execution prepares and the new claim renews.
+    let current = prepared(&client).await;
+    let next = call(
+        &client,
+        "awr_team_command",
+        serde_json::to_value(command(
+            &current,
+            "lease-fresh-prepare",
+            "execution.prepare",
+            json!({"session_id":"session-a","expected_session_version":"1",
+                "claim_id":fresh["claim_id"],"expected_fence":fresh["fence"],
+                "expected_lease_version":fresh["lease_version"],
+                "expected_work_version":current["data"]["runtime"]["work_version"],
+                "input_digest":digest,"declared_scope":["src"]}),
+        ))
+        .unwrap(),
+        false,
+    )
+    .await;
+    assert_eq!(next["receipt"]["data"]["state"], "prepared");
+    assert_ne!(
+        next["receipt"]["data"]["execution_id"],
+        execution["execution_id"]
+    );
+    let renewed = call(
+        &client,
+        "awr_team_command",
+        serde_json::to_value(command(
+            &prepared(&client).await,
+            "lease-fresh-renew",
+            "claim.renew",
+            json!({"session_id":"session-a","expected_session_version":"1",
+                "claim_id":fresh["claim_id"],"expected_fence":fresh["fence"],
+                "expected_lease_version":fresh["lease_version"],"ttl_seconds":120}),
+        ))
+        .unwrap(),
+        false,
+    )
+    .await;
+    assert_eq!(renewed["receipt"]["data"]["lease_version"], "2");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_released_claim_is_refused_like_an_expired_one_when_it_is_renewed() {
+    let (_guard, admin, _, store) = setup().await;
+    enable_writes(&admin).await;
+    let server = start(store).await;
+    let client = connect(&server, "one", A).await.unwrap();
+    let claim = call(
+        &client,
+        "awr_team_command",
+        serde_json::to_value(command(
+            &prepared(&client).await,
+            "released-take",
+            "claim.acquire",
+            json!({"session_id":"session-a","expected_session_version":"1",
+                "expected_work_version":"0","ttl_seconds":60}),
+        ))
+        .unwrap(),
+        false,
+    )
+    .await["receipt"]["data"]
+        .clone();
+    let released = call(
+        &client,
+        "awr_team_command",
+        serde_json::to_value(command(
+            &prepared(&client).await,
+            "released-release",
+            "claim.release",
+            json!({"session_id":"session-a","expected_session_version":"1",
+                "claim_id":claim["claim_id"],"expected_fence":claim["fence"],
+                "expected_lease_version":claim["lease_version"]}),
+        ))
+        .unwrap(),
+        false,
+    )
+    .await["receipt"]["data"]
+        .clone();
+    assert_eq!(released["state"], "released");
+    // A live lease on the clock does not help: the claim itself is no longer active.
+    let renew = serde_json::to_value(command(
+        &prepared(&client).await,
+        "released-sentinel-renew",
+        "claim.renew",
+        json!({"session_id":"session-a","expected_session_version":"1",
+            "claim_id":claim["claim_id"],"expected_fence":claim["fence"],
+            "expected_lease_version":released["lease_version"],"ttl_seconds":120}),
+    ))
+    .unwrap();
+    let body = refused_on_both_transports(&server, &client, &renew).await;
+    assert_claim_lease_expired(
+        &body,
+        &[
+            "released-sentinel-renew",
+            "claim.renew",
+            claim["claim_id"].as_str().unwrap(),
+            "session-a",
+            A,
+        ],
+    );
+    // The same recovery works: the session is active and a new claim takes the next fence.
+    let current = prepared(&client).await;
+    let fresh = call(
+        &client,
+        "awr_team_command",
+        serde_json::to_value(command(
+            &current,
+            "released-reacquire",
+            "claim.acquire",
+            json!({"session_id":"session-a","expected_session_version":"1",
+                "expected_work_version":current["data"]["runtime"]["work_version"],
+                "ttl_seconds":60}),
+        ))
+        .unwrap(),
+        false,
+    )
+    .await["receipt"]["data"]
+        .clone();
+    assert_eq!(fresh["fence"], "2");
+    assert_eq!(fresh["state"], "active");
     client.cancel().await.unwrap();
 }

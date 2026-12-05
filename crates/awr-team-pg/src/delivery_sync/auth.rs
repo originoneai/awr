@@ -64,6 +64,7 @@ async fn admit_authority(
         let op = match action {
             Action::DeliverySubmitAndRequestReview => "delivery.register_pr",
             Action::DeliveryFinalize => "delivery.finalize",
+            Action::WorkAssign => "delivery.route.reuse",
             _ => return Err(PgError::Forbidden),
         };
         crate::delegation_auth::resolve_agent_delegation(
@@ -311,6 +312,7 @@ pub(super) async fn finish(
         .get("candidate_digest")
         .or_else(|| data.get("inspection_id"))
         .or_else(|| data.get("connector_id"))
+        .or_else(|| data.get("template_id"))
         .or_else(|| {
             data.get("observation_receipt")
                 .and_then(|r| r.get("receipt_id"))

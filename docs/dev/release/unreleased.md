@@ -1,8 +1,8 @@
 # Unreleased
 
-Personal CLI/MCP changes shipped in 0.7.0 are listed in [0.7.0](0.7.0.md).
-The Team/Observer changes and standalone library work below remain outside that
-packaged release. Earlier changes are listed in [0.6.0](0.6.0.md).
+Personal CLI/MCP release changes are listed in [0.8.1](0.8.1.md),
+[0.8.0](0.8.0.md) and [0.7.0](0.7.0.md).
+The Team/Observer changes and standalone library work below remain outside the packaged releases.
 
 ## Added
 
@@ -17,6 +17,7 @@ packaged release. Earlier changes are listed in [0.6.0](0.6.0.md).
   `not_measured` (a bare `project_revision` is not a comparable measurement and never
   borrows another clock), `page_read` is `measured`, and `report_received` follows the
   usual contract. Envelope-carrying reads are unchanged.
+
 - A compact Team MCP tool catalog for clients whose model provider caps the size of a tool schema
   (AWR-TF-014AN). Moonshot's API refuses `awr_team_command` because its full input schema is about
   130 KB (`schema exceeds maximum allowed size`), which stopped every Kimi Code turn against a Team
@@ -26,6 +27,7 @@ packaged release. Earlier changes are listed in [0.6.0](0.6.0.md).
   `awr_team_input_contract` still reads the exact input of one operation from the full catalog, and
   every call is still checked against the full schema. The default and `?catalog=full` are
   unchanged; any other value, or the parameter given twice, is refused when listing.
+
 - One observation freshness and coverage contract for the Observer Team reads (AWR-OBS-002): every
   read (`POST /api/team/read`, `/api/team/inbox-detail`, `GET /api/team/inbox`, `GET /api/team/work`)
   carries a `freshness` envelope that presents the report-received clock, the authoritative
@@ -53,6 +55,7 @@ packaged release. Earlier changes are listed in [0.6.0](0.6.0.md).
   auth/permission revocation clears the whole response, a mixed-revision composition claims no
   common version, and the whole composition answers within one deadline with whatever is left
   unread declared failed as `ReadTimeout` rather than as empty data.
+
 - Team evidence keeps the caller's claim and the recorded outcome of an execution apart. `evidence.submit` compares a
   claim bound to an execution with the Team's record of it (same work, scope, contract and input digest; a claim of
   success against a recorded failure or cancellation, or the reverse) and refuses a provable contradiction as
@@ -63,6 +66,7 @@ packaged release. Earlier changes are listed in [0.6.0](0.6.0.md).
   they are read, and only after the work binding, the replay of the evidence digest, the current review contract and
   the current work binding of the execution; otherwise they say `unverifiable` with a reason and show no execution
   fact. Completion and integration keep their strict result binding. No schema change.
+
 - Governed work in a Team: a snapshot may declare governance (`governance.json`, written by
   `PublishPrepOptions::governance`), the Team reuses the Core admission rules on its own facts, and
   `admission.decide` records decisions attributed to the verified caller (`planning.approve`, a
@@ -76,16 +80,19 @@ packaged release. Earlier changes are listed in [0.6.0](0.6.0.md).
   instead of reopening it. New schema version 58 (`snapshot_governance`, `work_governance`,
   append-only `work_admissions`, `review_rounds.governance_binding`, append-only `review_findings`).
   See [Team governance](../reference/team-governance.md).
+
 - The contract of a context packing kernel with no store (`awr-context-kernel`, a library crate, not in the binaries): a request of fixed
   text chunks with stable names, entities and revisions, required and ranked optional chunks, atomic groups and a token or byte budget;
   a result that is a consistent partition of it; `validate_request` and `check_result` that say why a request or a result is refused, with
   a corpus of 69 offline cases. Mandatory content is never dropped to fit, unsupported input fails by name, and nothing a result carries
   says anything of authority, readiness or acceptance. The packing itself moves out of `awr-context` in a later step. See
   [context packing kernel](../reference/context-component.md).
+
 - The capabilities of the Team workstream protocol say, for each of the five result layers (work readiness,
   execution admission, context completeness, delivery observation, completion validity), which Team operations carry
   it and which entries of the personal CLI and MCP server have no Team operation, with the reason; the report is checked
   against the protocol's own operation lists. Asking for such an entry is still refused as `Unsupported`.
+
 - A bounded, read-only observation entry in the Observer Team bridge (`POST /api/team/read`): every implemented Team
   query is reachable except the deferred full ops audit (`audit.history`, `audit.export`, `audit.count`); commands are
   never exposed, an arbitrary command or a full audit export cannot be requested. Each operation's selectors, paging and
@@ -98,6 +105,26 @@ packaged release. Earlier changes are listed in [0.6.0](0.6.0.md).
 
 ## Changed
 
+- `awr init` and `awr takeover` stop at the secret boundary only for the documents the intake maps (#661):
+  sources found by conventional name or directory, `README.md` and `AGENTS.md`, `--manifest` sources, or
+  the sources of a reviewed draft. A refused document outside the mapping no longer stops the intake: it is
+  listed by path and size with `sha256: null`, is not read as a source, and is named without its content as
+  `path:line (category)` (ten at most, with the exact count) in a draft observation, in `refused_documents`
+  of the `init --json` preview, and in the takeover record and receipt; plain takeover output prints the
+  count. A finding in a mapped document stops as before. A reviewed draft that maps a refused document stops
+  at it, and a takeover then suggests leaving the file out of the reviewed mapping. Projects without findings
+  get the same draft and output as before.
+
+- Follow-ups of the early digest check: `delivery.integration.prepare` now refuses evidence whose declared output digest or
+  stored artifact digest differs from the settled execution's reported output with the same 409 `EvidenceInvalid` reasons,
+  digest prefixes and repair as `review.open` (stage `prepare`), instead of the generic refusal; the refusal at an approving
+  `review.decide` is written for the reviewer (return the round); a present but malformed declared digest is shown as
+  `invalid` instead of `none`; the input contracts of `evidence.submit`, `delivery.evidence.submit`, `review.open` and
+  `delivery.submit_and_request_review` state the rule; and such a refusal is audited as `failed` instead of `unknown`.
+  An already prepared integration whose evidence no longer binds is refused at its lease, dispatch or recheck with guidance
+  of its own (reject the prepared intent while it is prepared or leased; inspect it once it is dispatched), and the refusal at
+  `review.decide` names `/args/round_id`. No schema change.
+
 - Evidence for a workspace-settled execution is checked against the execution's reported result when a review
   round is bound to it, not only at completion and integration. `review.open` and an approving `review.decide`
   refuse it with HTTP 409 `EvidenceInvalid` when the `payload.output_digest` it declares or the sha256 of its stored
@@ -106,6 +133,7 @@ packaged release. Earlier changes are listed in [0.6.0](0.6.0.md).
   stored artifact's hash). `evidence.submit` still accepts such evidence (one execution can have auxiliary evidence)
   and reports the relation in `execution_consistency.result_binding`. Works whose completion does not verify an exact
   result, and executions that are not workspace-settled, are unchanged. No schema change.
+
 - A work that delivers a selected candidate into a repository (a connector is configured for it, a
   candidate is selected and its completion policy can be integrated) can no longer be completed before
   that candidate's integration is confirmed. `delivery.finalize` and `work.complete` (and the library
@@ -120,6 +148,90 @@ packaged release. Earlier changes are listed in [0.6.0](0.6.0.md).
   [delivery integration](../integrations/delivery-integration.md#finalize-only-after-the-integration-is-confirmed).
 
 ## Fixed
+
+- Mapped documentation with empty-or-placeholder environment parameter expansions (such as
+  `token: "${CUBEJS_API_TOKEN:-}"`, `${VAR:?}`, and `${env:AWR_ENGINEERING_TOKEN}`) or
+  `Authorization: Bearer`/`Basic` placeholder headers (such as
+  `"Authorization": "Bearer ${env:AWR_ENGINEERING_TOKEN}"`) is no longer rejected as
+  `labelled_value`. Before, `placeholder()` recognized only bare `$VAR` and `${VAR}`, so
+  Docker Compose / POSIX empty-default expansions like `${CUBEJS_API_TOKEN:-}` in a mapped
+  root `README.md` stopped `awr init` (and `ASSIGNMENT` also matched `{CUBEJS_API_TOKEN:` inside
+  the braces). Non-empty fallback defaults (such as `${VAR:-secret}` or `${VAR:-0}`), message-bearing
+  `${VAR:?msg}`, and non-placeholder `Bearer`/`Basic` values remain rejected, and closing
+  delimiters on quoted placeholders now require a valid token boundary so glued suffixes such as
+  `export PASSWORD="${VAR:-}"secret` or `export PASSWORD=""secret` are caught as well.
+  `SECRET_POLICY_VERSION` moves from 11 to 12 and FTS `POLICY_VERSION` moves from 13 to 14 so
+  existing search caches rebuild on first read.
+
+- A command that needs a live claim now says what to do when the claim is no longer live.
+  `claim.renew`, `execution.prepare`, `execution.start` and `delivery.candidate.select` still
+  refuse it with HTTP 409 `LeaseExpired` and the message `lease expired`, and the body now adds
+  `reason: "claim_lease_expired"`, a `next_step` and `action_guidance`: an expired claim cannot be
+  renewed; read `session.inspect` and `work.prepare`, settle or cancel an unfinished execution,
+  call `claim.acquire` with the current `expected_session_version` and `expected_work_version`,
+  and continue only with the new claim. The text is fixed, repeats no value of the request and is
+  identical over HTTP, the Web entry and MCP. Before, the body held only the code and the message,
+  and a member whose claim had expired needed two failed attempts to find `claim.acquire`.
+  `LeaseExpired` from any other command (the source publication commands, the delivery workers, a
+  settlement that races with expiry in `execution.report`) and every other refusal are unchanged
+  (AWR-TFQ-024).
+
+- `awr_team_planning_draft` in `create` mode with a `candidate_id` that already exists no longer
+  answers `resumed: true` for a different request. Only a retry of the creation that candidate
+  recorded (same changes, suggestion IDs, spec roots, goal keys, self-approve policy and author)
+  resumes; any other request is refused before any command is reserved as `InvalidInput` with the
+  reason `candidate_exists_with_different_request`, `differs_in`, the existing candidate's
+  `candidate_id`, `draft_revision`, `candidate_digest` and `state`, and a next step (use `edit` with
+  that `candidate_id`, or `create` with a new one or none). Before, a supervisor that reused a
+  candidate ID with new changes was told the draft was created while it still held the old changes
+  (AWR-TFQ-023).
+
+- A `succeeded`, `failed` or `cancelled` `execution.report` for a caller-managed run admitted
+  under a stored workspace settlement policy must now state `executor_stopped` and
+  `no_external_effects` in `workspace_settlement` as `true` or `false`. A report that omits
+  `workspace_settlement`, omits either declaration or leaves it `null` (the placeholder of
+  `terminal_reporting`) is refused with HTTP 400 `InvalidInput`, reason
+  `settlement_declaration_incomplete`, `invalid_field` naming the declaration and
+  `request_reserved: false`. Nothing is recorded, so the same `request_id` works with both
+  declarations. Before, such a report was committed as unsettled: the execution became `unknown`,
+  the task's recovery was blocked and its reservations were marked unknown, and only a
+  `project_admin` reconcile could clear it, so the member's run stopped. Outcome `unknown`, explicit
+  `false` declarations, other settlement mismatches and runs without a stored policy are unchanged
+  (AWR-TFQ-022).
+
+- A work that was integrated, completed and written back to the source is no longer shown as stale
+  after a later plan activation that left its contract alone. Before, every activation made the
+  project snapshot differ from the one recorded with the selection and the source publication, so
+  `work.observe` reported the delivered work's candidate, review round and integration binding as
+  not current, `delivery.source.status` reported `source_synchronized` false,
+  `delivery.neutral.inspect` reported its selection and facts as not current, and the Observer
+  said the earlier integration record does not apply to the current result, although the delivered
+  bytes and the contract had not changed and nothing could repair it. A completed work now stays
+  current while its contract hash is the same in the current snapshot, and turns stale when an
+  activation changes it. The reads of a work that is not completed, integration preparation,
+  dispatch, the reservation of a new inspection, `delivery.schedule` and
+  `delivery.submission.describe` are unchanged (AWR-TFQ-021).
+
+- `awr_team_planning_draft` in `edit` mode without a `candidate_id`, or whose mode is neither
+  `create` nor `edit`, is now refused before any command is reserved or candidate created:
+  `InvalidInput` at `/candidate_id` (constraint `required_when_editing_a_draft`) or at `/mode`
+  (`create_or_edit`), with the next step. `edit` changes an existing planning candidate by the
+  `candidate_id` of your earlier `create`; to start a draft, including a change to existing work,
+  use `create` with the changes (each one carries the exact prior definition in `before`).
+  The tool description and schema say what `mode` means. Before, such a request was answered with
+  the generic "query fields or bounds are invalid" text, and a supervisor that picked `edit` for
+  existing work could not recover (AWR-TFQ-020).
+
+- `review.inspect` of an open round now ends its reading guidance with the reviewer's next step:
+  read what the delivery service observed in `delivery.neutral.inspect`, then record the decision
+  with `review.decide` (approve or reject, with a reason that states what was verified and what
+  could not be). A source revision that the reviewer cannot verify (no source locator disclosed)
+  is a limit to state in the decision, not a reason to withhold it; approval still integrates and
+  delivers nothing. For a candidate without a source revision the note says that
+  `delivery.integration.prepare` refuses it. Before, the reviewer was told only that the revision
+  needs an authorized-channel check "else version unverified", and a careful reviewer agent read
+  the review as blocked and made no decision. The neutral inspection and decided rounds are
+  unchanged (AWR-TFQ-019).
 
 - The next-action guidance after a repository target moved no longer tells the developer to
   update against the current target, or to rebuild, "in a new admitted execution"

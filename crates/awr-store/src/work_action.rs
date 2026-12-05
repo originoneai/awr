@@ -36,6 +36,15 @@ pub(crate) fn validate_action(
             let work: WorkItem = serde_json::from_value(target.clone())?;
             validate_draft_activation(conn, project, revision, &work)?;
         }
+        if host.action == HostEditAction::CancelWork {
+            let work: WorkItem = serde_json::from_value(target.clone())?;
+            WorkAction::Cancel.next_status(work.status)?;
+            if has_live_claim(conn, project, work.meta.id)? {
+                return Err(Error::ClaimConflict(
+                    "release the active claim before cancelling work from the host".into(),
+                ));
+            }
+        }
         if host.action == HostEditAction::ConfirmOrdinary {
             let work: WorkItem = serde_json::from_value(target.clone())?;
             let receipt: OrdinaryCompletion =
@@ -47,8 +56,7 @@ pub(crate) fn validate_action(
             ) {
                 return Err(Error::InvalidTransition("ordinary confirmation requires active work; draft, cancelled and completed work need their explicit lifecycle action".into()));
             }
-            let claimed: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM claims WHERE project_id=?1 AND work_item_id=?2 AND status='active' AND released_at IS NULL AND (expires_at IS NULL OR expires_at>?3))", params![project.to_string(),work.meta.id.to_string(),now_millis()?], |r|r.get(0)).map_err(db_error)?;
-            if claimed {
+            if has_live_claim(conn, project, work.meta.id)? {
                 return Err(Error::ClaimConflict(
                     "finish or release the active execution before ordinary confirmation".into(),
                 ));
@@ -120,6 +128,16 @@ pub(crate) fn validate_action(
     Ok(())
 }
 
+fn has_live_claim(conn: &Connection, project: Id, work: Id) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM claims WHERE project_id=?1 AND work_item_id=?2
+         AND status='active' AND released_at IS NULL AND (expires_at IS NULL OR expires_at>?3))",
+        params![project.to_string(), work.to_string(), now_millis()?],
+        |row| row.get(0),
+    )
+    .map_err(db_error)
+}
+
 fn validate_draft_activation(
     conn: &Connection,
     project: Id,
@@ -131,17 +149,31 @@ fn validate_draft_activation(
             "only a draft can be explicitly activated".into(),
         ));
     }
-    validate_criteria(&work.acceptance)?;
+    validate_criteria(&work.acceptance)
+        .map_err(|error| draft_repair_error(error, work, &["acceptance"]))?;
     if work.title.trim().is_empty()
         || work.next_action.trim().is_empty()
         || work.kind.as_deref() == Some("intake")
     {
-        return Err(Error::RuleViolation(
-            "draft needs a title, delivery acceptance and a concrete next action".into(),
+        let mut missing = Vec::new();
+        if work.title.trim().is_empty() {
+            missing.push("title");
+        }
+        if work.next_action.trim().is_empty() {
+            missing.push("next_action");
+        }
+        if work.kind.as_deref() == Some("intake") {
+            missing.push("kind");
+        }
+        return Err(draft_repair_error(
+            Error::RuleViolation(
+                "draft needs a title, delivery acceptance and a concrete next action".into(),
+            ),
+            work,
+            &missing,
         ));
     }
-    let claimed:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM claims WHERE project_id=?1 AND work_item_id=?2 AND status='active' AND released_at IS NULL AND (expires_at IS NULL OR expires_at>?3))",params![project.to_string(),work.meta.id.to_string(),now_millis()?],|r|r.get(0)).map_err(db_error)?;
-    if claimed {
+    if has_live_claim(conn, project, work.meta.id)? {
         return Err(Error::ClaimConflict(
             "release existing runtime occupancy before activating a draft".into(),
         ));
@@ -160,32 +192,47 @@ fn validate_draft_activation(
     let minimal = !configs.is_empty() && configs.iter().all(|c| c["context_profile"] == "minimal");
     if !minimal {
         let rules:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sources WHERE project_id=?1 AND domain='rules' AND active=1 AND freshness='fresh')",[project.to_string()],|r|r.get(0)).map_err(db_error)?;
-        if !rules
-            || work
-                .milestone
-                .as_deref()
-                .is_none_or(|m| m.trim().is_empty())
-        {
+        if !rules {
             return Err(Error::RuleViolation(
                 "standard projects retain their declared rule and milestone requirements".into(),
+            )
+            .with_details(
+                serde_json::json!({"missing":["rules"],"next_action":"awr source list"}),
+            ));
+        }
+        if work
+            .milestone
+            .as_deref()
+            .is_none_or(|m| m.trim().is_empty())
+        {
+            return Err(draft_repair_error(
+                Error::RuleViolation(
+                    "standard projects retain their declared rule and milestone requirements"
+                        .into(),
+                ),
+                work,
+                &["milestone"],
             ));
         }
     }
     if let Some(key) = &work.milestone {
-        let p: Projected<Plan> = crate::query::projection(conn, project, EntityKind::Plan, key)?;
+        let p: Projected<Plan> = crate::query::projection(conn, project, EntityKind::Plan, key)
+            .map_err(|error| draft_repair_error(error, work, &["milestone"]))?;
         if p.source.freshness != Freshness::Fresh {
             return Err(Error::SourceStale("draft milestone is stale".into()));
         }
     }
     let goal_keys=conn.prepare("SELECT e.to_key FROM edges e JOIN sources s ON s.id=e.source_id AND s.project_id=e.project_id WHERE e.project_id=?1 AND e.active=1 AND s.active=1 AND e.from_kind='work_item' AND e.from_key=?2 AND e.to_kind='goal' AND e.relation='supports'").map_err(db_error)?.query_map(params![project.to_string(),work.meta.external_key],|r|r.get::<_,String>(0)).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
     if goal_keys.is_empty() {
-        return Err(Error::RuleViolation(
-            "draft activation requires an explicit goal link".into(),
+        return Err(draft_repair_error(
+            Error::RuleViolation("draft activation requires an explicit goal link".into()),
+            work,
+            &["goal"],
         ));
     }
     for key in goal_keys {
-        let goal: Projected<Goal> =
-            crate::query::projection(conn, project, EntityKind::Goal, &key)?;
+        let goal: Projected<Goal> = crate::query::projection(conn, project, EntityKind::Goal, &key)
+            .map_err(|error| draft_repair_error(error, work, &["goal"]))?;
         if goal.source.role != "primary"
             || goal.source.freshness != Freshness::Fresh
             || goal.item.title.trim().is_empty()
@@ -200,8 +247,12 @@ fn validate_draft_activation(
                 .contains(".awr/intake/")
                 && goal.item.title == "Establish a verified project baseline")
         {
-            return Err(Error::RuleViolation(
-                "draft goal is missing, unconfirmed, finished or an intake placeholder".into(),
+            return Err(draft_repair_error(
+                Error::RuleViolation(
+                    "draft goal is missing, unconfirmed, finished or an intake placeholder".into(),
+                ),
+                work,
+                &["goal"],
             ));
         }
     }
@@ -416,5 +467,85 @@ impl Store {
         binding: &CompletionBinding,
     ) -> Result<()> {
         validate_completion_binding(&self.conn, project, work, branch, binding)
+    }
+}
+
+impl Store {
+    /// Gather current source oracles and exact-branch observations for the pure check gate.
+    pub fn work_check_gate(
+        &self,
+        project: Id,
+        request: &CheckGateRequest,
+        policy: &CheckGatePolicy,
+    ) -> Result<CheckGate> {
+        let work = self.work_item(project, &request.work)?.item;
+        let report = self.work_definition_report(project, &request.work)?;
+        let required: Vec<_> = report
+            .criterion_tiers
+            .iter()
+            .filter(|(_, tier)| *tier == DeliveryTier::Required)
+            .map(|(criterion, _)| criterion.clone())
+            .collect();
+        let mut definition = work.definition.clone();
+        if let Some(definition) = &mut definition
+            && definition.discrimination.is_none()
+            && let Some(parent) = &definition.inherits
+        {
+            definition.discrimination = match self.work_item(project, parent) {
+                Ok(parent) => parent.item.definition.and_then(|d| d.discrimination),
+                Err(Error::NotFound(_)) => None,
+                Err(error) => return Err(error),
+            };
+        }
+        let root = self.project(project)?.root;
+        let mut oracles = Vec::new();
+        if let Some(definition) = &definition {
+            for example in &definition.examples {
+                if required.contains(&example.criterion)
+                    && let (Some(id), Some(check)) = (&example.id, &example.check)
+                {
+                    let oracle =
+                        crate::admission::current_oracle_files(std::path::Path::new(&root), check)
+                            .map(|files| example_oracle(id, &check.run, &files))
+                            .transpose()?;
+                    oracles.push((id.clone(), oracle));
+                }
+            }
+        }
+        let known: Option<Vec<_>> = oracles
+            .iter()
+            .map(|(id, hash)| hash.clone().map(|h| (id.clone(), h)))
+            .collect();
+        let fingerprint = known
+            .filter(|o| !o.is_empty())
+            .map(|o| oracle_fingerprint(&o))
+            .transpose()?;
+        let admission =
+            crate::admission::latest_admission(&self.conn, project, work.meta.id, request.branch)?;
+        let events = self.check_events(project, &request.work, request.branch)?;
+        let observations: Vec<CheckPayload> = events
+            .into_iter()
+            .map(|mut event| {
+                if let Some(object) = event.payload.as_object_mut() {
+                    object.remove("mcp_operation_id");
+                }
+                serde_json::from_value(event.payload).map_err(Error::from)
+            })
+            .collect::<Result<_>>()?;
+        evaluate_check_gate(
+            &CheckGateDefinition {
+                definition: definition.as_ref(),
+                tags: &work.tags,
+                required_criteria: &required,
+                oracles: &oracles,
+                oracle_fingerprint: fingerprint.as_deref(),
+                session: request.session,
+                check_waiver: request.check_waiver.as_deref(),
+            },
+            admission.as_ref().map(|(_, admission)| admission),
+            &observations,
+            &request.source_sha,
+            policy,
+        )
     }
 }
