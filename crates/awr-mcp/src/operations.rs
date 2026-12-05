@@ -20,6 +20,46 @@ pub(crate) fn parse<T: DeserializeOwned>(args: Value) -> Result<T> {
     serde_json::from_value(args)
         .map_err(|_| Error::InvalidInput(crate::input_diagnostics::SCHEMA_MISMATCH.into()))
 }
+fn team_connected_status(root: &Path) -> Result<Option<Value>> {
+    let binding_path = match std::env::var("AWR_TEAM_BINDING_FILE") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let p = std::path::PathBuf::from(raw.trim());
+            if p.is_absolute() { p } else { root.join(p) }
+        }
+        _ => root.join(".awr/team-binding.json"),
+    };
+    if !binding_path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&binding_path)
+        .map_err(|e| Error::InvalidInput(format!("reading team binding: {e}")))?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|e| Error::InvalidInput(format!("invalid team binding JSON: {e}")))?;
+    if parsed.get("authority_mode").and_then(Value::as_str) != Some("team_server") {
+        return Ok(None);
+    }
+    let companion = awr_store::LocalCompanionStore::summary_if_exists(root)?;
+    let sanitized_binding = json!({
+        "authority_mode": "team_server",
+        "project_id": parsed.get("project_id").cloned().unwrap_or(Value::Null),
+        "project_key": parsed.get("project_key").cloned().unwrap_or(Value::Null),
+        "tenant_id": parsed.get("tenant_id").cloned().unwrap_or(Value::Null),
+        "mcp_url": parsed.get("mcp_url").cloned().unwrap_or(Value::Null),
+        "web_url": parsed.get("web_url").cloned().unwrap_or(Value::Null),
+        "actor_id": parsed.get("actor_id").cloned().unwrap_or(Value::Null),
+        "client_id": parsed.get("client_id").cloned().unwrap_or(Value::Null),
+        "workstream_id": parsed.get("workstream_id").cloned().unwrap_or(Value::Null),
+    });
+    Ok(Some(json!({
+        "ok": true,
+        "read_only": true,
+        "authority_mode": "team_connected",
+        "team_binding": sanitized_binding,
+        "local_companion": companion,
+        "next_action": "Project uses Team authority; use the Team MCP endpoint or `awr team work next` for shared work, and `awr personal list` / `awr client show` for local companion state.",
+    })))
+}
+
 fn check_sha(sha: Option<&str>) -> Result<()> {
     if sha.is_some_and(|s| !is_source_sha(s)) {
         return Err(Error::InvalidInput(
@@ -363,6 +403,10 @@ pub(crate) fn call(root: &Path, name: &str, mut args: JsonObject) -> Result<Call
     if name == "awr_project_status" {
         let status: StatusArgs = parse_tool!(name, args.clone());
         check_sha(status.source_sha.as_deref())?;
+        if let Some(team_value) = team_connected_status(root)? {
+            ensure_public_value(&team_value)?;
+            return Ok(CallToolResult::structured(team_value));
+        }
     }
     let mut view = match ReadProject::open(root) {
         Ok(view) => view,

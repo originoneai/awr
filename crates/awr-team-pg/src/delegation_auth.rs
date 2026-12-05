@@ -499,7 +499,9 @@ async fn effective_delegations(
     Ok(candidates)
 }
 
-fn covers_stream(grant: &AgentAuthorization, stream: awr_core::Id) -> bool {
+/// Whether one delegation's scope covers a whole workstream. Also used by the
+/// portfolio overview's batched entry admission so both resolve one rule.
+pub(crate) fn covers_stream(grant: &AgentAuthorization, stream: awr_core::Id) -> bool {
     match &grant.scope {
         awr_core::AuthorizationScope::Project { .. } => true,
         awr_core::AuthorizationScope::Workstream { workstream_id, .. } => {
@@ -575,8 +577,38 @@ pub(crate) async fn resolve_agent_read_delegation(
     request: &crate::WorkstreamQuery,
     now_ms: i64,
 ) -> PgResult<()> {
-    if request.op == "source.content" && actor_requires_explicit_delegation(&auth.actor_kind) {
+    if matches!(request.op.as_str(), "source.content" | "document.history")
+        && actor_requires_explicit_delegation(&auth.actor_kind)
+    {
         return resolve_source_read_delegation(tx, auth, project, request, now_ms).await;
+    }
+    if actor_requires_explicit_delegation(&auth.actor_kind)
+        && request.work_id.is_none()
+        && request.supports_session_selection()
+        && crate::workstream_auth::query_business_action(&request.op) == Some(Action::WorkRead)
+        && let Some(session) = request.session_id.as_deref()
+    {
+        // Resolve the real target before a delegation narrows credential access.
+        let target =
+            crate::workstream_read::session_binding(tx, &auth.tenant_id, project, auth, session)
+                .await?;
+        let candidates = effective_delegations(tx, auth, project, Some(session), now_ms).await?;
+        let stream = target.work.workstream_id.to_string();
+        // effective_delegations must prune narrowed parents before excluding
+        // task scopes, which still require an explicit work_id on the request.
+        let chosen = candidates.iter().find(|candidate| {
+            matches!(
+                candidate.grant.scope,
+                awr_core::AuthorizationScope::Project { .. }
+                    | awr_core::AuthorizationScope::Workstream { .. }
+            ) && candidate.actions.contains(&Action::WorkRead)
+                && candidate
+                    .grant
+                    .covers_task(project, &target.work.work_item_id, Some(&stream))
+        });
+        install_delegation(auth, chosen);
+        auth.read_delegations = Some(candidates);
+        return restrict_read_scope(tx, auth, project, request).await;
     }
     // An edge can need separate grants for its consumer and upstream. Narrowing
     // consumers retains those read grants, with one covering grant per object.
@@ -601,7 +633,14 @@ pub(crate) async fn resolve_agent_read_delegation(
                     | "sources.inspect"
                     | "documents.list"
                     | "decisions.list"
+                    | "goals.list"
+                    | "goal.inspect"
+                    | "updates.list"
+                    | "update.inspect"
+                    | "usage.summary"
                     | "handoff.list"
+                    | "review.queue"
+                    | "team.reviewers"
                     | "dependencies.list"
                     | "events.list"
             ));
@@ -650,9 +689,14 @@ pub(crate) async fn resolve_agent_read_delegation(
             "work.next"
                 | "work.inbox"
                 | "handoff.list"
+                | "review.queue"
+                | "team.reviewers"
                 | "dependencies.list"
                 | "decisions.list"
                 | "documents.list"
+                | "usage.summary"
+                | "goals.list"
+                | "goal.inspect"
         )
     {
         let mut scope = NavigationReadScope::default();
@@ -747,8 +791,15 @@ async fn resolve_source_read_delegation(
     request: &crate::WorkstreamQuery,
     now_ms: i64,
 ) -> PgResult<()> {
+    if request.op == "document.history" {
+        request.validate()?;
+    }
     let path = request.source_path.as_deref().ok_or(PgError::Forbidden)?;
-    let required = crate::workstream_read::source_file_workstreams(auth, path)?;
+    let required = if request.op == "document.history" {
+        crate::workstream_read::document_history_workstreams(auth, path)?.0
+    } else {
+        crate::workstream_read::source_file_workstreams(auth, path)?
+    };
     let task_stream = if let Some(work) = request.work_id.as_deref() {
         crate::tx::bind_workstream_scope(tx, &auth.tenant_id, project).await?;
         let row = tx

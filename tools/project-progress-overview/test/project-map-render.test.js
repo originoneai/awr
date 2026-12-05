@@ -258,12 +258,17 @@ test('fields the official CLI does not provide are declared on the page, localiz
   for (const lang of ['en', 'zh-CN']) {
     const out = h.renderDemo(lang).document;
     for (const entry of snapshotLib.UNAVAILABLE) {
+      if (entry.field === 'node.goal') {
+        assert.ok(!out.includes('<code>node.goal</code>'), `${lang} records goals, so the gap is closed`);
+        continue;
+      }
       assert.ok(out.includes(`<code>${entry.field}</code>`), `${lang} ${entry.field}`);
       assert.ok(out.includes(page.gapReason(h.tFor(lang), entry)), `${lang} reason of ${entry.field}`);
     }
   }
-  // The overview also lists them under the legend, never silently filled in.
-  assert.match(h.renderDemo('en').views[0].svg, /Not provided by the official interfaces: node\.goal, node\.scope/);
+  // The overview also lists the remaining gaps under the legend, and names the recorded goal on each card.
+  assert.match(h.renderDemo('en').views[0].svg, /Not provided by the official interfaces: node\.scope/);
+  assert.match(h.renderDemo('en').document, /Goal: Demo goal one/);
   assert.equal(h.tFor('en')('map.gap.node_goal') !== 'map.gap.node_goal', true);
 });
 
@@ -445,5 +450,27 @@ test('the renderer sources read nothing from the project: no files, no database,
     for (const forbidden of [/require\(['"](?:node:)?(?:fs|child_process|net|http|https|sqlite3?)['"]\)/, /\bsqlite/i, /work-ledger/, /state\.db/, /\.awr\b/, /\bXMLHttpRequest\b/, /\bfetch\(/, /\beval\(/, /new Function/]) {
       assert.doesNotMatch(source, forbidden, `${file} must stay free of ${forbidden}`);
     }
+  }
+});
+
+test('timestamps format in the viewer timezone with compact zone labels and never duplicate UTC', () => {
+  const epoch = Date.parse('2026-01-15T00:00:00Z');
+  assert.equal(viewsLib.formatTime(epoch, { timeZone: 'UTC' }), '2026-01-15 00:00 UTC');
+  assert.equal(viewsLib.formatTime(epoch, { timeZone: 'Asia/Shanghai' }), '2026-01-15 08:00 UTC+8');
+  assert.equal(viewsLib.formatTime(epoch, { timeZone: 'America/New_York' }), '2026-01-14 19:00 UTC-5');
+  assert.equal(viewsLib.formatTime(epoch, { timeZone: 'Asia/Kolkata' }), '2026-01-15 05:30 UTC+5:30');
+  assert.equal(viewsLib.formatTime(Number.NaN), '—');
+
+  const localText = viewsLib.formatTime(epoch);
+  assert.match(localText, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC(?:[+-]\d{1,2}(?::\d{2})?)?$/);
+
+  for (const lang of ['en', 'zh-CN']) {
+    const rendered = h.renderDemo(lang, undefined, { timeZone: 'Asia/Shanghai' });
+    assert.ok(rendered.header.includes('2026-01-15 08:00 UTC+8'), `${lang} header uses UTC+8`);
+    assert.ok(rendered.notes.includes('2026-01-15 08:00 UTC+8'), `${lang} notes use UTC+8`);
+    for (const view of rendered.views) {
+      assert.ok(view.svg.includes('2026-01-15 08:00 UTC+8'), `${lang} ${view.id} svg uses UTC+8`);
+    }
+    assert.doesNotMatch(rendered.document, /UTC[+-]\d+\s+UTC|UTC\s+UTC/);
   }
 });

@@ -27,6 +27,7 @@ Commands:
   session       Start, inspect, checkpoint or end an explicitly identified agent session
   evidence      Add evidence records or inspect a specific record and its report reference
   verify        Verify completed work for a commit using local observations or fresh checks
+  finish        Record final summary, close active session, and complete or hand off work
   decision      Inspect a specific authoritative decision
   spec          Inspect explicit specification versions, supersessions and requirement coverage
   artifact      Import, inspect or explicitly read a registered artifact
@@ -39,6 +40,9 @@ Commands:
   doctor        Diagnose project/database state; apply only explicitly selected runtime repairs
   workspace     Share tracked project files between machines through an object store
   policy        Read or switch project policy (sensitive-content admission mode)
+  plan          Lint plan quality, check goal alignment/drift, or bootstrap a new project charter
+  ledger        Inspect ledger scale, archive terminal history, or shard monolithic YAML into a directory
+  personal      Manage private local notes, scratchpads and personal sub-tasks
   team          Inspect Team protocol capabilities or submit a remote Team envelope
   remote        Store Team remote endpoint and credential environment references
   help          Print this message or the help of the given subcommand(s)

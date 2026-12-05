@@ -1,9 +1,56 @@
+@import './theme-fallback.css';
+
 html,
 body,
 #root {
   margin: 0;
   padding: 0;
   min-height: 100vh;
+}
+
+/* Prototype body: antialiased interface type at 400 14px/20px on the body itself. */
+html,
+body {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 400;
+}
+
+html,
+body {
+  background: var(--craft-color-page);
+  color: var(--craft-color-ink);
+}
+
+.shell-theme {
+  flex: 0 0 auto;
+  /* Prototype .side-foot: the row spans the sidebar padding box, no inset of its own. */
+  padding: 0;
+}
+
+.shell-theme-toggle.ant-btn {
+  height: 36px;
+  justify-content: flex-start;
+  gap: 10px;
+  padding-inline: 12px;
+  color: var(--ant-color-text-secondary);
+  font-weight: 400;
+  /* Prototype .side-foot button: 20px line box, wrap allowed, flush left. */
+  line-height: 20px;
+  white-space: normal;
+  text-align: left;
+  /* antd's transparent 1px border shifts the icon one pixel in; the prototype row has none. */
+  border: 0;
+}
+
+.shell-theme-toggle.ant-btn:hover {
+  color: var(--ant-color-text);
 }
 
 .shell-sider {
@@ -19,24 +66,73 @@ body,
 .shell-brand {
   display: flex;
   align-items: center;
-  height: 64px;
-  padding: 0 24px;
-  flex: 0 0 64px;
+  gap: var(--craft-brand-gap);
+  height: var(--craft-brand-row-height);
+  padding: 0 var(--craft-brand-padding-inline);
+  margin-bottom: var(--craft-brand-margin-bottom);
+  flex: 0 0 var(--craft-brand-row-height);
 }
 
-.shell-brand img {
-  display: block;
-  width: 120px;
-  height: auto;
+.shell-brand-mobile {
+  flex: 0 0 auto;
+  padding: 0;
+  margin: 0;
+}
+
+.shell-brand-mark {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: var(--craft-brand-mark-width);
+  height: var(--craft-brand-mark-height);
+  object-fit: contain;
+}
+
+.shell-brand-mark-white {
+  display: none;
+}
+
+html[data-theme="dark"] .shell-brand-mark-color {
+  display: none;
+}
+
+html[data-theme="dark"] .shell-brand-mark-white {
+  display: inline-block;
+}
+
+.shell-brand-wordmark {
+  color: var(--craft-color-ink);
+  font-size: var(--craft-brand-wordmark-font-size);
+  font-weight: var(--craft-brand-wordmark-font-weight);
+  line-height: var(--craft-brand-wordmark-line-height);
 }
 
 .shell-nav {
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 400;
+}
+
+/* Prototype .nav: a plain grid. antd's ::before/::after clear-fix pseudos become zero-height
+   grid rows that shift every item 2px down and stretch the list 4px; drop them. */
+.shell-nav.ant-menu::before,
+.shell-nav.ant-menu::after {
+  display: none;
+}
+
+/* antd 6 renders the icon as a bare svg (no .ant-menu-item-icon wrapper), so the 10px
+   prototype gap comes from the item's own column gap. */
+.shell-nav .ant-menu-item {
+  column-gap: 10px;
+  text-align: left;
+}
+
+/* Prototype .nav button: the label sits on the body 20px line box, not the 36px row. */
+.shell-nav .ant-menu-title-content {
+  line-height: 20px;
 }
 
 .shell-nav .ant-menu-item,
-.shell-header .ant-btn {
+.shell-header .ant-btn,
+.shell-theme-toggle.ant-btn {
   transition:
     color 160ms cubic-bezier(0.22, 1, 0.36, 1),
     background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -45,11 +141,15 @@ body,
 }
 
 .shell-nav .ant-menu-item-selected {
-  box-shadow: inset 0 0 0 1px var(--ant-color-border-secondary);
+  background: var(--craft-color-accent-soft);
+  color: var(--craft-color-accent);
+  font-weight: 500;
+  box-shadow: none;
 }
 
 .shell-header button:focus-visible,
 .shell-nav a:focus-visible,
+.shell-theme-toggle:focus-visible,
 .shell-content a:focus-visible,
 .shell-content button:focus-visible,
 .shell-content [role="button"]:focus-visible {
@@ -61,9 +161,47 @@ body,
 .shell-header {
   display: flex;
   align-items: center;
-  gap: 12px;
   min-width: 0;
-  padding-inline: 24px;
+  /* Prototype .top: the page tone at 88% over the scrolled content, blurred 8px. */
+  background: color-mix(in srgb, var(--craft-color-page) var(--craft-shell-topbar-page-mix), transparent);
+  backdrop-filter: blur(var(--craft-shell-topbar-blur));
+}
+
+/* Prototype .top geometry (56px bar, 16px gaps, 0 32px padding, body 20px line box) owns
+   the class; the compact media block below is the only override. No inline metrics remain. */
+.shell-header.ant-layout-header {
+  flex-wrap: nowrap;
+  gap: 16px;
+  height: 56px;
+  min-height: 56px;
+  padding: 0 32px;
+  line-height: 20px;
+}
+
+/* Prototype .crumb: every level and its chevron share the same vertical centre. */
+.shell-header .ant-breadcrumb > ol {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.shell-header .ant-breadcrumb > ol > li,
+.shell-header .ant-breadcrumb .ant-breadcrumb-link,
+.shell-header .ant-breadcrumb .ant-breadcrumb-separator {
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Prototype .crumb 13px text on the body 20px line box. */
+.shell-header .ant-breadcrumb {
+  line-height: 20px;
+}
+
+/* Prototype .crumb keeps a full 8px gap on each side of the chevron; antd's separator
+   margins are 4px. */
+.shell-header .ant-breadcrumb .ant-breadcrumb-separator {
+  margin-inline: 8px;
 }
 
 .shell-scope {
@@ -72,6 +210,11 @@ body,
   gap: 8px;
   min-width: 0;
   max-width: 300px;
+  /* Prototype .crumb text is 13px on the body line box, plain like the crumb's own
+     labels: antd's transparent 1px button border would add 2px of chrome. */
+  font-size: 13px;
+  line-height: 20px;
+  border: 0;
 }
 
 .shell-scope-label {
@@ -85,47 +228,120 @@ body,
   min-width: 0;
 }
 
-.shell-search {
-  flex: 0 1 240px;
-  width: 240px;
+/* Prototype button.search (with the draft-3 override): 200x32 flat field, hairline border,
+   weak ink 13px, 8px gaps, no shadow; hover deepens border and ink. */
+.shell-search.ant-btn {
+  flex: none;
+  width: 200px;
+  height: 32px;
+  margin-left: auto;
   min-width: 0;
+  gap: 8px;
+  padding: 0 8px 0 12px;
+  color: var(--craft-color-muted);
+  font-size: 13px;
+  line-height: 20px;
+  white-space: normal;
+  text-align: left;
+  border-color: var(--craft-color-hairline);
+  box-shadow: none;
 }
 
+.shell-search.ant-btn:not(:disabled):hover {
+  border-color: var(--craft-color-hairline-strong);
+  color: var(--craft-color-secondary);
+}
+
+/* Prototype .top > .tog: the layers glyph beside a 13px label in a hairline 32px field.
+   The product control explains the page's read source; hover only deepens the ink. */
+.shell-data-source.ant-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 10px;
+  border-color: var(--craft-color-hairline);
+  border-radius: 8px;
+  background: var(--craft-color-surface);
+  color: var(--craft-color-secondary);
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+  box-shadow: none;
+}
+
+.shell-data-source.ant-btn:not(:disabled):hover {
+  border-color: var(--craft-color-hairline);
+  background: var(--craft-color-surface);
+  color: var(--craft-color-ink);
+}
+
+.shell-data-source-explanation {
+  max-width: 280px;
+  color: var(--craft-color-secondary);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.shell-data-source-explanation p {
+  margin: 0;
+}
+
+.shell-data-source-explanation p + p {
+  margin-top: 4px;
+  color: var(--craft-color-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+/* Prototype .bell: quiet ink-2 glyph; hover raises the surface and the ink. */
+.shell-header .ant-badge button.ant-btn {
+  color: var(--craft-color-secondary);
+}
+
+.shell-header .ant-badge button.ant-btn:not(:disabled):hover {
+  background: var(--craft-color-raised);
+  color: var(--craft-color-ink);
+}
+
+/* Prototype .wrap: no top padding (the page header owns it), 32px sides, 64px bottom. */
 .shell-content {
   min-width: 0;
   width: 100%;
-  max-width: 1600px;
-  margin-inline: auto;
-  padding: 24px;
+  max-width: 1480px;
+  padding: 0 32px 64px;
+}
+
+/* Prototype .side-foot .side-note: the weak 12px/16px notice under the theme row. The
+   product notice replaces the prototype's demo-only wording; its style and slot are shared. */
+.shell-demo-note {
+  flex: 0 0 auto;
+  margin: 8px 12px 0;
+  color: var(--craft-color-muted);
+  font-size: 12px;
+  line-height: 16px;
 }
 
 .shell-avatar-button {
   flex: 0 0 auto;
+  /* antd's transparent button border would pinch the 28px avatar to 26px. */
+  border: 0;
 }
 
-/* Below lg the sider is replaced by the header entry (.shell-nav-toggle); its 40px box comes
-   from craftTokens.touchTarget as an inline style, because antd's icon-only button width would
-   otherwise win over a plain class rule. */
-.shell-nav-toggle {
-  flex: 0 0 auto;
+/* Prototype .av: raised fill and quiet ink-2 for the initial. */
+.shell-avatar.ant-avatar {
+  background: var(--craft-color-raised);
+  color: var(--craft-color-secondary);
 }
 
-/* The drawer shows the same menus with 40px rows: at touch widths the acceptance requires a
-   40px tap area, taller than the 36px desktop navigation rows. */
-.shell-drawer .shell-nav .ant-menu-item {
-  height: 40px;
-  line-height: 40px;
-}
-
-/* Phones have no Escape key, so the close button keeps antd's own button, raised to the same
-   40px touch target as the entry. */
-.shell-drawer .ant-drawer-close {
-  width: 40px;
-  height: 40px;
-}
-
-.shell-drawer .shell-brand {
-  padding: 0;
+/* Prototype .av prints the initial on the body 20px line box, wrap allowed, default align.
+   antd keeps the glyph centred in its own absolutely placed string; only the typography
+   needs realigning (a forced box width would trip antd's overflow auto-scale). */
+.shell-avatar-button .ant-avatar-string {
+  line-height: 20px;
+  white-space: normal;
+  text-align: start;
 }
 
 @media (max-width: 768px) {
@@ -157,6 +373,75 @@ body,
   }
 }
 
+/* Prototype @media (max-width: 860px): compact shell only. Desktop declarations above stay
+   byte-for-byte in effect at 861px and wider. Every compact metric lives here as a token
+   (antd padding steps, the mobile shell size tokens); AppShell keeps no inline sizing. */
+@media (max-width: 860px) {
+  [data-testid="mobile-navigation"] {
+    display: flex;
+    align-items: center;
+    /* Prototype @media 860px .side row: 12px 16px (xs+xxs / sm) with the 8px gap. */
+    gap: 8px;
+    min-width: 0;
+    padding: 12px 16px;
+    line-height: var(--craft-leading-body);
+  }
+
+  .shell-brand-mobile .shell-brand-mark {
+    width: var(--craft-shell-mobile-brand-mark-size);
+    height: var(--craft-shell-mobile-brand-mark-size);
+  }
+
+  [data-testid="mobile-theme-toggle"].ant-btn {
+    width: var(--craft-shell-mobile-theme-button-size);
+    height: var(--craft-shell-mobile-theme-button-size);
+    flex: 0 0 var(--craft-shell-mobile-theme-button-size);
+    justify-content: center;
+    gap: var(--craft-brand-gap);
+    padding: 0;
+    border: 0;
+    color: var(--craft-color-secondary);
+    font-size: var(--ant-font-size);
+    line-height: var(--craft-leading-body);
+    white-space: normal;
+    text-align: left;
+  }
+
+  .shell-header.ant-layout-header {
+    height: auto;
+    min-height: 0;
+    flex-wrap: wrap;
+    /* Prototype @media 860px .top: static auto-height bar, 8px 16px, 8px gaps. */
+    padding: 8px 16px;
+    gap: 8px;
+    font-size: var(--craft-text-small);
+    line-height: var(--craft-leading-body);
+    text-align: start;
+  }
+
+  /* Prototype .tog .lbl below 860px: the glyph stands alone. */
+  .shell-data-source .shell-data-source-label {
+    display: none;
+  }
+
+  /* The probe reads text from the first real text owner: prototype .crumb's first span,
+     application .shell-scope-label. Match its typography on the button that owns it. */
+  .shell-header .shell-scope.ant-btn {
+    color: var(--craft-color-muted);
+    font-size: var(--craft-text-small);
+    line-height: var(--craft-leading-body);
+    text-align: start;
+  }
+
+  .shell-header .shell-avatar-button {
+    display: none;
+  }
+
+  .shell-content {
+    padding: 0 16px 48px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root {
     --ant-motion-duration-fast: 0ms;
@@ -166,6 +451,7 @@ body,
 
   .shell-nav .ant-menu-item,
   .shell-header .ant-btn,
+  .shell-theme-toggle.ant-btn,
   .shell-content *,
   .shell-content *::before,
   .shell-content *::after {

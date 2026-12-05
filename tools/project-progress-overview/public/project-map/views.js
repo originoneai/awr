@@ -17,7 +17,6 @@
   const CW = 214;
   const GAP = 28;
   const LANE_Y = 318;
-  const TOP = 414;
   const GROUP_ORDER = ['developing', 'stalled', 'blocked', 'ready', 'draft', 'waiting', 'unknown'];
   const RANK = { blocked: 3, stalled: 2, developing: 1 };
   const BLOCK = 'BLOCK';
@@ -31,14 +30,74 @@
     return c;
   };
   const pad2 = (n) => String(n).padStart(2, '0');
-  /** `YYYY-MM-DD HH:MM` in UTC. */
+  /** `YYYY-MM-DD HH:MM` in UTC (kept for backward compatibility). */
   function utc(ms) {
     const d = new Date(ms);
     return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())} ${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`;
   }
 
-  function createViews(t, { productOnly = false } = {}) {
+  function formatOffsetMinutes(totalMinutes) {
+    if (!totalMinutes) return 'UTC';
+    const sign = totalMinutes > 0 ? '+' : '-';
+    const abs = Math.abs(totalMinutes);
+    const hours = Math.floor(abs / 60);
+    const minutes = abs % 60;
+    return minutes === 0 ? `UTC${sign}${hours}` : `UTC${sign}${hours}:${pad2(minutes)}`;
+  }
+
+  function normalizeZoneLabel(raw) {
+    if (!raw) return 'UTC';
+    const trimmed = raw.trim();
+    if (trimmed === 'GMT' || trimmed === 'UTC') return 'UTC';
+    const m = /^(?:GMT|UTC)([+-])(\d{1,2})(?::?(\d{2}))?$/.exec(trimmed);
+    if (!m) return trimmed;
+    const sign = m[1];
+    const hours = Number(m[2]);
+    const minutes = m[3] ? Number(m[3]) : 0;
+    if (hours === 0 && minutes === 0) return 'UTC';
+    return minutes === 0 ? `UTC${sign}${hours}` : `UTC${sign}${hours}:${pad2(minutes)}`;
+  }
+
+  /**
+   * Format an epoch timestamp as `YYYY-MM-DD HH:MM <zone>` in the viewer's local
+   * timezone by default, or in an explicit IANA `timeZone` (e.g. `'UTC'`, `'Asia/Shanghai'`).
+   */
+  function formatTime(ms, { timeZone } = {}) {
+    const d = new Date(ms);
+    if (!Number.isFinite(d.getTime())) return '—';
+    if (timeZone === 'UTC' || timeZone === 'Etc/UTC') {
+      return `${utc(d.getTime())} UTC`;
+    }
+    if (typeof timeZone === 'string' && timeZone.trim()) {
+      try {
+        const parts = new Intl.DateTimeFormat('en-US', {
+          timeZone: timeZone.trim(),
+          year: 'numeric', month: '2-digit', day: '2-digit',
+          hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+          timeZoneName: 'shortOffset',
+        }).formatToParts(d);
+        const byType = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+        const hour = byType.hour === '24' ? '00' : byType.hour;
+        return `${byType.year}-${byType.month}-${byType.day} ${hour}:${byType.minute} ${normalizeZoneLabel(byType.timeZoneName)}`;
+      } catch (_) {
+        // Fall through to viewer local timezone on unrecognized zone names.
+      }
+    }
+    const offset = formatOffsetMinutes(-d.getTimezoneOffset());
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())} ${offset}`;
+  }
+
+  function createViews(t, { productOnly = false, timeZone } = {}) {
     const kit = createKit(t, { productOnly });
+    const stamp = (ms) => formatTime(ms, { timeZone });
+
+    /** One faint line naming the recorded goals, or null when this work supports none. */
+    function goalLine(meta, node) {
+      const ids = node.goals || [];
+      if (!ids.length) return null;
+      const titles = ids.map((id) => (meta.goals[id] && meta.goals[id].title) || id);
+      return [t('map.card.goal', { goals: titles.join(t('map.join.list')) }), FAINT];
+    }
     const { ST } = kit;
 
     /** ['OPS-001','OPS-002'] -> 'OPS-001/002' (works on the shortened keys). */
@@ -102,6 +161,10 @@
       const inner = N * CW + (N - 1) * GAP;
       const W = Math.floor(Math.max(1100, inner + 2 * 70));
       const X0 = (W - inner) / 2;
+      const laneCx = lanes.map((_, i) => X0 + i * (CW + GAP) + CW / 2);
+      const laneHeaders = lanes.map((lane, i) => kit.laneHead(laneCx[i], LANE_Y, laneTitle(lane), lane.tag, lane.color, CW,
+        { attr: 'data-lane', value: lane.id, open: !collapsedLanes.has(lane.id) }, CW));
+      const laneHeaderBottom = LANE_Y + Math.max(42, ...laneHeaders.map(([, , height]) => height));
       const now = meta.generated_at;
       const all = [...nodes.values()];
       const byLane = new Map(lanes.map((l) => [l.id, all.filter((n) => n.lane === l.id)]));
@@ -135,6 +198,8 @@
 
       const cardOf = (n, { owner = false, tag = null, lines = [], prereq = false } = {}) => (x, y, w) => {
         const ls = [...lines];
+        const goal = goalLine(meta, n);
+        if (goal) ls.unshift(goal);
         if (prereq) {
           const unmet = n.deps.filter((d) => nodes.get(d).status !== 'completed');
           if (unmet.length) ls.push([t(productOnly ? 'map.card.prereq_count' : 'map.card.prereq', { count: unmet.length, keys: compress(unmet.map(shortOf)) }), FAINT]);
@@ -158,7 +223,7 @@
       const ends = new Map();
       lanes.forEach((lane, i) => {
         const sv = new Svg(0, 0);
-        const col = new Col(kit, sv, X0 + i * (CW + GAP), TOP, CW);
+        const col = new Col(kit, sv, X0 + i * (CW + GAP), laneHeaderBottom + 54, CW);
         bufs.set(lane.id, sv);
         const ns = byLane.get(lane.id);
         const done = ns.filter((n) => n.vis === 'done');
@@ -188,7 +253,7 @@
           col.put((x, y, w) => kit.card(x, y, w, {
             vis: 'blocked', nid: `${shortOf(c)} → ${shortOf(depsOf[0])}`, full: `${c} <- ${depsOf[0]}`, key: c,
             title: t(productOnly ? 'map.defect.product_title' : 'map.defect.title', { count: depsOf.length, key: shortOf(c) }), tag: t('map.defect.tag'), compact: true, titleSize: 11.5,
-            lines: [[t('map.defect.line', { count: down.size }), RED]],
+            lines: [goalLine(meta, nodes.get(c)), [t('map.defect.line', { count: down.size }), RED]].filter(Boolean),
           }));
         }
         for (const vis of GROUP_ORDER) {
@@ -224,12 +289,11 @@
       const body = new Svg(W, 0);
       const cx = W / 2;
       kit.header(body, cx, 74, 'AWR · PROJECT NODE GRAPH', cfg.titles.overview || t('map.title.overview'),
-        t(productOnly ? 'map.overview.product_subtitle' : 'map.overview.subtitle', { nodes: nodes.size, cancelled: tot.cancelled || 0, edges: edges.length, lanes: N, time: utc(now) }),
+        t(productOnly ? 'map.overview.product_subtitle' : 'map.overview.subtitle', { nodes: nodes.size, cancelled: tot.cancelled || 0, edges: edges.length, lanes: N, time: stamp(now) }),
         t('map.overview.note'));
       const pcBottom = kit.projectCard(body, cx, 196, meta.project.name, t(productOnly ? 'map.project.product_progress' : 'map.project.revision', { revision: meta.revision }), t(productOnly ? 'map.project.product_source' : 'map.project.source'), cfg.project_goal || '',
         [[String(nodes.size), t('map.stat.items')], [String(edges.length), t(productOnly ? 'map.stat.dependencies' : 'map.stat.edges')], [String(tot.stalled || 0), ST.stalled.label], [String(tot.blocked || 0), ST.blocked.label]]);
       const busY = pcBottom + 20;
-      const laneCx = lanes.map((_, i) => X0 + i * (CW + GAP) + CW / 2);
       body.add(`<path d="M${cx},${pcBottom} L${cx},${busY}" stroke="#b7c9ee" stroke-width="1.6" fill="none"/>`);
       body.add(`<path d="M${laneCx[0]},${busY} L${laneCx[laneCx.length - 1]},${busY}" stroke="#b7c9ee" stroke-width="1.6" fill="none"/>`);
       for (const lx of laneCx) body.add(`<path d="M${lx},${busY} L${lx},${LANE_Y - 2}" stroke="#b7c9ee" stroke-width="1.6" fill="none" marker-end="url(#aBlue)"/>`);
@@ -240,18 +304,18 @@
       lanes.forEach((lane, i) => {
         const x = X0 + i * (CW + GAP);
         const c = counts.get(lane.id);
-        const [head] = kit.laneHead(laneCx[i], LANE_Y, laneTitle(lane), lane.tag, lane.color, 150, { attr: 'data-lane', value: lane.id, open: !collapsedLanes.has(lane.id) });
+        const [head] = laneHeaders[i];
         body.add(head);
-        kit.stackedBar(body, x + 4, LANE_Y + 52, CW - 8, c);
-        body.add(text(x + 4, LANE_Y + 80, t('map.lane.done_of', { done: c.done || 0, total: Object.values(c).reduce((s, v) => s + v, 0) }), 10.5, INK, 650));
+        kit.stackedBar(body, x + 4, laneHeaderBottom + 10, CW - 8, c);
+        body.add(text(x + 4, laneHeaderBottom + 38, t('map.lane.done_of', { done: c.done || 0, total: Object.values(c).reduce((s, v) => s + v, 0) }), 10.5, INK, 650));
         let rx = x + CW - 4;
         for (const vis of ['blocked', 'stalled', 'developing']) {
           if (c[vis]) {
             const lab = String(c[vis]);
             rx -= tw(lab, 10) + 4;
-            body.add(text(rx, LANE_Y + 80, lab, 10, ST[vis].fg, 700));
+            body.add(text(rx, laneHeaderBottom + 38, lab, 10, ST[vis].fg, 700));
             rx -= 10;
-            body.add(kit.dot(rx + 1, LANE_Y + 76.5, vis, 3.6));
+            body.add(kit.dot(rx + 1, laneHeaderBottom + 34.5, vis, 3.6));
             rx -= 7;
           }
         }
@@ -321,7 +385,7 @@
       const lgBottom = kit.legend(body, X0, barBottom + 40, inner, visItems, [['dep', t('map.edge.dep')]]);
       const gaps = meta.unavailable.map((u) => u.field).join(', ');
       body.add(text(X0 + 6, lgBottom + 4, t(productOnly ? 'map.overview.product_stalled' : 'map.overview.note_stalled', { days: stale }), 9.5, FAINT, 500));
-      body.add(text(X0 + 6, lgBottom + 20, t(productOnly ? 'map.overview.product_counts' : 'map.overview.note_counts', { edges: edges.length, cross: cross.length, fingerprint: meta.fingerprint.slice(7, 19), revision: meta.revision, time: utc(now) }), 9.5, FAINT, 500));
+      body.add(text(X0 + 6, lgBottom + 20, t(productOnly ? 'map.overview.product_counts' : 'map.overview.note_counts', { edges: edges.length, cross: cross.length, fingerprint: meta.fingerprint.slice(7, 19), revision: meta.revision, time: stamp(now) }), 9.5, FAINT, 500));
       if (!productOnly) body.add(text(X0 + 6, lgBottom + 36, t('map.overview.note_gaps', { fields: fit(gaps, 9.5, inner - 20) }), 9.5, FAINT, 500));
       return frame(body, W, Math.floor(lgBottom + 72));
     }
@@ -397,8 +461,10 @@
       const { nodes, meta } = model;
       const nd = nodes.get(n);
       const tag = nd.vis === 'stalled' ? (nd.idle !== null ? t('map.card.stalled_idle', { days: f0(nd.idle) }) : ST.stalled.label) : null;
+      const goal = goalLine(meta, nd);
       return (x, y) => kit.card(x, y, w, {
         vis: nd.vis, nid: nd.short, full: nd.id, key: nd.id, title: nd.title, owner: nd.vis === 'developing' || nd.vis === 'stalled' ? nd.owner : null,
+        lines: goal ? [goal] : [],
         tag, compact: true, titleSize: size, tmax, stuck: meta.stuck.has(n), opaque: true,
       });
     }
@@ -538,7 +604,7 @@
       const reduced = built.reduce((s, { G }) => s + G.E.length - G.R.length, 0);
       const sv = new Svg(W, 0);
       kit.header(sv, W / 2, 74, 'AWR · DEPENDENCY GRAPH', title,
-        `${built.map(({ p, G }) => t('map.mainline.lane_count', { name: modelLib.laneName(laneMeta.get(p.lane), t), count: G.ids.length })).join(' · ')} · ${t(productOnly ? 'map.mainline.product_dependencies' : 'map.mainline.reduction', { declared, kept: declared - reduced })} · ${utc(now)} UTC`,
+        `${built.map(({ p, G }) => t('map.mainline.lane_count', { name: modelLib.laneName(laneMeta.get(p.lane), t), count: G.ids.length })).join(' · ')} · ${t(productOnly ? 'map.mainline.product_dependencies' : 'map.mainline.reduction', { declared, kept: declared - reduced })} · ${stamp(now)}`,
         t('map.mainline.note'));
       let y = 196;
       for (const { p, G, P, end, folded, doneToggle } of built) {
@@ -620,7 +686,7 @@
       const ce = counter(GE.ids, (k) => nodes.get(k).vis);
       const sv = new Svg(W, 0);
       kit.header(sv, W / 2, 74, 'AWR · DEPENDENCY GRAPH', title,
-        t(productOnly ? 'map.explore.product_subtitle' : byMainline ? 'map.explore.mainline_subtitle' : 'map.explore.subtitle', { live: GE.live.size, declared: GE.E.length, kept: GE.R.length, time: utc(now) }),
+        t(productOnly ? 'map.explore.product_subtitle' : byMainline ? 'map.explore.mainline_subtitle' : 'map.explore.subtitle', { live: GE.live.size, declared: GE.E.length, kept: GE.R.length, time: stamp(now) }),
         t(productOnly ? 'map.explore.product_note' : byMainline ? 'map.explore.mainline_note' : 'map.explore.note'));
       const ox = (W - pw) / 2;
       const oy = 196;
@@ -695,10 +761,10 @@
       return frame(sv, W, Math.floor(lg + 40));
     }
 
-    return { renderOverview, renderMainline, renderExplore, placeholder, compress, utc, prepare, critical, autoEnd };
+    return { renderOverview, renderMainline, renderExplore, placeholder, compress, utc, formatTime, prepare, critical, autoEnd };
   }
 
-  const api = { createViews, utc, GROUP_ORDER };
+  const api = { createViews, utc, formatTime, GROUP_ORDER };
   if (commonJS) module.exports = api;
   else {
     root.AWR_PROJECT_MAP = root.AWR_PROJECT_MAP || {};

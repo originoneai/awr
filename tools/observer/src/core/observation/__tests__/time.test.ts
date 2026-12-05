@@ -1,8 +1,97 @@
 import { describe, expect, it } from 'vitest';
-import { absoluteTimeText, ageText } from '../index';
+import { absoluteTimeText, ageText, compactTimeText } from '../index';
 import { OVERVIEW_REPLY, SNAPSHOT_REPLY } from './fixtures';
 
 const OPTIONS = { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false } as const;
+
+describe('compactTimeText', () => {
+  it('keeps relative and today wording without seconds in both languages', () => {
+    const at = Date.UTC(2026, 10, 18, 9, 40, 59);
+    expect(compactTimeText(at, { language: 'zh-CN', nowUnixMs: at + 12 * 60_000, timeZone: 'Asia/Shanghai' })).toBe('12 分钟前');
+    expect(compactTimeText(at, { language: 'en-US', nowUnixMs: at + 12 * 60_000, timeZone: 'America/New_York' })).toBe('12 minutes ago');
+    expect(compactTimeText(at, { language: 'zh-CN', nowUnixMs: at + 2 * 60 * 60_000, timeZone: 'Asia/Shanghai' })).toBe('今天 17:40');
+    expect(compactTimeText(at, { language: 'en-US', nowUnixMs: at + 2 * 60 * 60_000, timeZone: 'America/New_York' })).toBe('Today at 04:40');
+  });
+
+  it('uses the viewer zone across midnight instead of the UTC date', () => {
+    const at = Date.UTC(2026, 0, 2, 16, 30, 45);
+    const now = Date.UTC(2026, 0, 3, 4, 0);
+    expect(compactTimeText(at, { language: 'zh-CN', nowUnixMs: now, timeZone: 'Asia/Shanghai' })).toBe('今天 00:30');
+    expect(compactTimeText(at, { language: 'zh-CN', nowUnixMs: now, timeZone: 'UTC' })).toBe('昨天 16:30');
+    // Beyond 24 hours the same zone split reads as the two zones' own calendar dates.
+    const lateNow = Date.UTC(2026, 0, 3, 18, 0);
+    expect(compactTimeText(at, { language: 'zh-CN', nowUnixMs: lateNow, timeZone: 'Asia/Shanghai' })).toBe('1 月 3 日 00:30');
+    expect(compactTimeText(at, { language: 'en-US', nowUnixMs: lateNow, timeZone: 'America/New_York' })).toBe('Jan 2, 11:30');
+  });
+
+  it('keeps yesterday wording only inside the last 24 hours of the reference clock', () => {
+    // The prototype's ledger: 15:20 twenty hours old still says 昨天, the same yesterday
+    // five hours older already says its calendar date (11 月 18 日 10:02).
+    const now = Date.UTC(2026, 10, 19, 12, 0);
+    expect(compactTimeText(Date.UTC(2026, 10, 18, 15, 20), { language: 'zh-CN', nowUnixMs: now, timeZone: 'UTC' })).toBe('昨天 15:20');
+    expect(compactTimeText(Date.UTC(2026, 10, 18, 15, 20), { language: 'en-US', nowUnixMs: now, timeZone: 'UTC' })).toBe('Yesterday at 15:20');
+    expect(compactTimeText(Date.UTC(2026, 10, 18, 10, 2), { language: 'zh-CN', nowUnixMs: now, timeZone: 'UTC' })).toBe('11 月 18 日 10:02');
+    expect(compactTimeText(Date.UTC(2026, 10, 18, 10, 2), { language: 'en-US', nowUnixMs: now, timeZone: 'UTC' })).toBe('Nov 18, 10:02');
+  });
+
+  it('crosses midnight with relative wording inside the hour and calendar wording after it', () => {
+    const now = Date.UTC(2026, 10, 19, 0, 30);
+    expect(compactTimeText(Date.UTC(2026, 10, 18, 23, 45), { language: 'zh-CN', nowUnixMs: now, timeZone: 'UTC' })).toBe('45 分钟前');
+    expect(compactTimeText(Date.UTC(2026, 10, 18, 22, 0), { language: 'zh-CN', nowUnixMs: now, timeZone: 'UTC' })).toBe('昨天 22:00');
+    // The same pair in a zone west of UTC keeps its own day split.
+    expect(compactTimeText(Date.UTC(2026, 10, 18, 22, 0), { language: 'zh-CN', nowUnixMs: now, timeZone: 'America/New_York' })).toBe('今天 17:00');
+  });
+
+  it('crosses a month boundary with yesterday inside 24 hours and a calendar date beyond', () => {
+    const now = Date.UTC(2026, 11, 1, 10, 0);
+    expect(compactTimeText(Date.UTC(2026, 10, 30, 20, 0), { language: 'zh-CN', nowUnixMs: now, timeZone: 'UTC' })).toBe('昨天 20:00');
+    expect(compactTimeText(Date.UTC(2026, 10, 29, 8, 0), { language: 'zh-CN', nowUnixMs: now, timeZone: 'UTC' })).toBe('11 月 29 日 08:00');
+  });
+
+  it('crosses a year boundary the same way, adding the year only for earlier years', () => {
+    const now = Date.UTC(2027, 0, 1, 10, 0);
+    expect(compactTimeText(Date.UTC(2026, 11, 31, 20, 0), { language: 'zh-CN', nowUnixMs: now, timeZone: 'UTC' })).toBe('昨天 20:00');
+    expect(compactTimeText(Date.UTC(2026, 11, 30, 23, 0), { language: 'zh-CN', nowUnixMs: now, timeZone: 'UTC' })).toBe('2026 年 12 月 30 日 23:00');
+    expect(compactTimeText(Date.UTC(2026, 11, 30, 23, 0), { language: 'en-US', nowUnixMs: now, timeZone: 'UTC' })).toBe('Dec 30, 2026, 23:00');
+  });
+
+  it('keeps the zone calendar on daylight-saving switch days', () => {
+    // America/New_York leaves DST on 2026-11-01: the 22-hour-old fact below spans the
+    // repeated hour and still reads as yesterday's wall clock.
+    const fallNow = Date.UTC(2026, 10, 1, 17, 0);
+    expect(compactTimeText(Date.UTC(2026, 9, 31, 19, 0), { language: 'zh-CN', nowUnixMs: fallNow, timeZone: 'America/New_York' })).toBe('昨天 15:00');
+    // Entering DST on 2026-03-08: 23 hours old, still yesterday.
+    const springNow = Date.UTC(2026, 2, 8, 16, 0);
+    expect(compactTimeText(Date.UTC(2026, 2, 7, 17, 0), { language: 'zh-CN', nowUnixMs: springNow, timeZone: 'America/New_York' })).toBe('昨天 12:00');
+  });
+
+  it('falls back to the calendar fact when no reference clock is supplied', () => {
+    const at = Date.UTC(2026, 10, 18, 10, 2);
+    expect(compactTimeText(at, { language: 'zh-CN', nowUnixMs: Number.NaN, timeZone: 'UTC' })).toBe('2026 年 11 月 18 日 10:02');
+    expect(compactTimeText(at, { language: 'en-US', nowUnixMs: Number.NaN, timeZone: 'UTC' })).toBe('Nov 18, 2026, 10:02');
+  });
+
+  it('handles new year boundaries and includes the year only for earlier years', () => {
+    const now = Date.UTC(2027, 0, 1, 12, 0);
+    const at = Date.UTC(2026, 11, 31, 16, 5, 30);
+    expect(compactTimeText(at, { language: 'zh-CN', nowUnixMs: now, timeZone: 'Asia/Shanghai' })).toBe('今天 00:05');
+    expect(compactTimeText(at, { language: 'en-US', nowUnixMs: now, timeZone: 'America/New_York' })).toBe('Yesterday at 11:05');
+
+    const olderNow = Date.UTC(2027, 0, 3, 12, 0);
+    const older = Date.UTC(2025, 11, 31, 23, 5, 59);
+    expect(compactTimeText(older, { language: 'zh-CN', nowUnixMs: olderNow, timeZone: 'Asia/Shanghai' })).toBe('2026 年 1 月 1 日 07:05');
+    expect(compactTimeText(older, { language: 'en-US', nowUnixMs: olderNow, timeZone: 'America/New_York' })).toBe('Dec 31, 2025, 18:05');
+  });
+
+  it('uses compact numeric dates within the current year and never emits seconds', () => {
+    const now = Date.UTC(2026, 11, 31, 12, 0);
+    const at = Date.UTC(2026, 10, 18, 10, 2, 59);
+    expect(compactTimeText(at, { language: 'zh-CN', nowUnixMs: now, timeZone: 'Asia/Shanghai' })).toBe('11 月 18 日 18:02');
+    expect(compactTimeText(at, { language: 'en-US', nowUnixMs: now, timeZone: 'America/New_York' })).toBe('Nov 18, 05:02');
+    expect(compactTimeText(at, { language: 'en-US', nowUnixMs: now, timeZone: 'America/New_York' })).not.toContain(':59');
+    expect(compactTimeText(Number.NaN, { language: 'zh-CN', nowUnixMs: now, timeZone: 'Asia/Shanghai' })).toBe('未提供');
+  });
+});
 
 describe('absoluteTimeText', () => {
   it('matches the established absolute format for a real snapshot timestamp', () => {

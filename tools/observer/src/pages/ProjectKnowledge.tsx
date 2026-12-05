@@ -3,9 +3,9 @@ import { ObservationValue } from '../components/ObservationValue';
 import { useQueries, useQuery } from '@tanstack/react-query';
 import { Button, Card, Col, Input, List, Pagination, Row, Space, Tabs, Tag, Typography, theme } from 'antd';
 import { useState } from 'react';
-import { Stamp } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Link, useSearchParams } from 'react-router';
+import { StampIcon } from '../components/icons/prototype-icons';
 import { ObservationEmpty, ObservationForbidden } from '../components/states';
 
 import {
@@ -310,7 +310,7 @@ function WorkDocumentReferences({ project }: { project: string }) {
                         <Tag color="warning">{t('knowledge.partial')}</Tag>
                       ) : (
                         <Tag data-testid="read-digest" color={readVerdict === 'verified' ? 'success' : 'default'}>
-                          {readVerdict === 'verified' ? <Stamp size={16} strokeWidth={1.5} aria-label={t('knowledge.digestVerified')} /> : null}
+                          {readVerdict === 'verified' ? <StampIcon size={16} strokeWidth={1.5} aria-label={t('knowledge.digestVerified')} /> : null}
                           {t(DIGEST_LABEL[readVerdict === 'pending' ? 'pending' : readVerdict])}
                         </Tag>
                       )}
@@ -328,7 +328,7 @@ function WorkDocumentReferences({ project }: { project: string }) {
                           data-testid="digest-check"
                           color={digestCheck === 'verified' ? 'success' : digestCheck === 'mismatch' ? 'error' : 'default'}
                         >
-                          {digestCheck === 'verified' ? <Stamp size={16} strokeWidth={1.5} aria-label={t('knowledge.digestVerified')} /> : null}
+                          {digestCheck === 'verified' ? <StampIcon size={16} strokeWidth={1.5} aria-label={t('knowledge.digestVerified')} /> : null}
                           {t(DIGEST_LABEL[digestCheck])}
                         </Tag>
                       ) : null}
@@ -363,7 +363,7 @@ function WorkDocumentReferences({ project }: { project: string }) {
                     {selected.citingWorks.map((work, index) => (
                       <span key={work.key}>
                         {index > 0 ? ' · ' : ''}
-                        <Link to={`/projects/${project}?tab=plan&work=${encodeURIComponent(work.key)}`}>{workLabel(work.title, { language: i18n.language }).text}</Link>
+                        <Link to={`/projects/${project}?tab=plan&work=${encodeURIComponent(work.key)}`}>{workLabel(work.title, { language: i18n.language, recordedTitle: true }).text}</Link>
                       </span>
                     ))}
                   </Typography.Text>
@@ -377,7 +377,7 @@ function WorkDocumentReferences({ project }: { project: string }) {
                     <Typography.Text type="secondary" data-testid="read-checking">{t('common.loading')}</Typography.Text>
                   ) : null}
                   {contractGroups(selected.citingWorks).map((group) => (
-                    <Card key={group.titles.join('\u0000')} size="small" type="inner" title={t('knowledge.contractFor', { title: group.titles.map((title) => workLabel(title, { language: i18n.language }).text).join(t('knowledge.titleSeparator')) })}>
+                    <Card key={group.titles.join('\u0000')} size="small" type="inner" title={t('knowledge.contractFor', { title: group.titles.map((title) => workLabel(title, { language: i18n.language, recordedTitle: true }).text).join(t('knowledge.titleSeparator')) })}>
                       {group.goals?.length ? (
                         <List size="small" header={t('workbench.detail.goals')} dataSource={group.goals} renderItem={(goal) => <List.Item><ObservationValue value={goal} /></List.Item>} />
                       ) : null}

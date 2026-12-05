@@ -3,6 +3,487 @@ mod common;
 use awr_team_pg::{EXPECTED_SCHEMA_VERSION, check_schema, migrate};
 use serde_json::{Value, json};
 
+async fn credentials_shape(admin: &tokio_postgres::Client) -> (Vec<String>, Vec<String>) {
+    let columns = admin
+        .query(
+            "SELECT column_name FROM information_schema.columns
+             WHERE table_schema='awr_team' AND table_name='credentials' ORDER BY ordinal_position",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>();
+    let constraints = admin
+        .query(
+            "SELECT conname FROM pg_constraint WHERE conrelid='awr_team.credentials'::regclass
+             ORDER BY conname",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>();
+    (columns, constraints)
+}
+
+// AWR-PPD-062 (schema 68): the upgrade adds exactly one nullable column to
+// `credentials` and nothing else. Existing credentials read NULL from it. Numbers skip
+// 67 on this branch: that version belongs to a change that has not landed, and the
+// migration list applies by version.
+#[tokio::test]
+async fn schema68_adds_only_a_nullable_client_name_and_keeps_old_credentials_null() {
+    let (_guard, admin, db) = common::historical_team_schema(66).await;
+    admin
+        .batch_execute(
+            "INSERT INTO awr_team.tenants(id,name,status)
+               VALUES('name-tenant','Synthetic names','active'),('other-name-tenant','Other','active');
+             INSERT INTO awr_team.actors(tenant_id,id,kind,display_name,status)
+               VALUES('name-tenant','member','human','Synthetic Member','active');
+             INSERT INTO awr_team.projects(tenant_id,id,key,mode,coordinator_epoch,status)
+               VALUES('name-tenant','name-project','names','team','epoch','active');
+             INSERT INTO awr_team.project_memberships(tenant_id,project_id,actor_id,role)
+               VALUES('name-tenant','name-project','member','worker');
+             INSERT INTO awr_team.credentials(tenant_id,id,actor_id,client_id,secret_hash)
+               VALUES('name-tenant','old-credential','member','old-client','hash-a'),
+                     ('name-tenant','scoped-credential','member','old-client','hash-b');
+             UPDATE awr_team.credentials SET project_id='name-project'
+               WHERE tenant_id='name-tenant' AND id='scoped-credential'",
+        )
+        .await
+        .unwrap();
+    let (columns_before, constraints_before) = credentials_shape(&admin).await;
+    assert!(!columns_before.iter().any(|column| column == "client_name"));
+    let old_row: Value = admin
+        .query_one(
+            "SELECT to_jsonb(c) FROM awr_team.credentials c
+             WHERE tenant_id='name-tenant' AND id='old-credential'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let ddl = include_str!("../migrations/20261122000068_credential_client_name.sql");
+    assert!(
+        admin
+            .batch_execute(&ddl.replace(
+                "UPDATE awr_team.schema_state",
+                "SELECT 1/0; UPDATE awr_team.schema_state"
+            ))
+            .await
+            .is_err()
+    );
+    admin.batch_execute("ROLLBACK").await.unwrap();
+    let (columns_rolled_back, constraints_rolled_back) = credentials_shape(&admin).await;
+    assert_eq!(columns_rolled_back, columns_before);
+    assert_eq!(constraints_rolled_back, constraints_before);
+    assert_eq!(
+        admin
+            .query_one("SELECT version FROM awr_team.schema_state", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        66
+    );
+
+    migrate(&admin).await.unwrap();
+    migrate(&admin).await.unwrap();
+    check_schema(&admin).await.unwrap();
+    assert!(EXPECTED_SCHEMA_VERSION >= 68);
+    let mut expected_columns = columns_before.clone();
+    expected_columns.push("client_name".to_owned());
+    let (columns_after, constraints_after) = credentials_shape(&admin).await;
+    assert_eq!(columns_after, expected_columns);
+    let added: Vec<_> = constraints_after
+        .iter()
+        .filter(|name| !constraints_before.contains(name))
+        .collect();
+    assert_eq!(added.len(), 1, "one bound on the new column: {added:?}");
+    let column = admin
+        .query_one(
+            "SELECT is_nullable,data_type,column_default FROM information_schema.columns
+             WHERE table_schema='awr_team' AND table_name='credentials' AND column_name='client_name'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(column.get::<_, String>(0), "YES");
+    assert_eq!(column.get::<_, String>(1), "text");
+    assert_eq!(column.get::<_, Option<String>>(2), None);
+
+    // Credentials that predate the upgrade carry no name, and their row is otherwise unchanged.
+    let old_rows = admin
+        .query(
+            "SELECT id,client_name FROM awr_team.credentials WHERE tenant_id='name-tenant' ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_rows.len(), 2);
+    assert!(
+        old_rows
+            .iter()
+            .all(|row| row.get::<_, Option<String>>(1).is_none())
+    );
+    let mut expected_row = old_row;
+    expected_row["client_name"] = Value::Null;
+    assert_eq!(
+        admin
+            .query_one(
+                "SELECT to_jsonb(c) FROM awr_team.credentials c
+                 WHERE tenant_id='name-tenant' AND id='old-credential'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, Value>(0),
+        expected_row
+    );
+
+    // The column keeps the registered bound: 1..=120 characters and no control character.
+    for (value, accepted) in [
+        ("'Synthetic Client'", true),
+        ("repeat('x',120)", true),
+        ("repeat('客',120)", true),
+        ("E'bad\\nname'", false),
+        ("repeat('x',121)", false),
+        ("''", false),
+    ] {
+        let statement = format!(
+            "UPDATE awr_team.credentials SET client_name={value}
+             WHERE tenant_id='name-tenant' AND id='old-credential'"
+        );
+        assert_eq!(
+            admin.execute(&statement, &[]).await.is_ok(),
+            accepted,
+            "database bound answered {value} differently"
+        );
+        admin
+            .execute(
+                "UPDATE awr_team.credentials SET client_name=NULL
+                 WHERE tenant_id='name-tenant' AND id='old-credential'",
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Tenant isolation and the app role's write path carry over to the new column.
+    awr_team_pg::Bootstrap::grant_app(&admin, "awr_app")
+        .await
+        .unwrap();
+    let app = common::app_client(&db).await;
+    app.batch_execute(
+        "SELECT set_config('awr.tenant_id','other-name-tenant',false),
+                set_config('awr.project_id','name-project',false)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        app.query_one("SELECT count(*) FROM awr_team.credentials", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    app.batch_execute(
+        "SELECT set_config('awr.tenant_id','name-tenant',false),
+                set_config('awr.project_id','name-project',false)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        app.execute(
+            "UPDATE awr_team.credentials SET client_name='App Written'
+             WHERE tenant_id='name-tenant' AND id='scoped-credential'",
+            &[],
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        app.query_one(
+            "SELECT client_name FROM awr_team.credentials
+             WHERE tenant_id='name-tenant' AND id='old-credential'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, Option<String>>(0),
+        None
+    );
+
+    // The established old-binary gate refuses a schema newer than it understands.
+    admin
+        .execute(
+            "UPDATE awr_team.schema_state SET version=$1 WHERE component='awr_team'",
+            &[&(EXPECTED_SCHEMA_VERSION + 1)],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        check_schema(&admin).await,
+        Err(awr_team_pg::PgError::SchemaIncompatible(_))
+    ));
+    assert!(matches!(
+        migrate(&admin).await,
+        Err(awr_team_pg::PgError::SchemaIncompatible(_))
+    ));
+}
+
+#[tokio::test]
+async fn schema64_project_updates_are_atomic_versioned_and_isolated() {
+    let (_guard, admin, db) = common::historical_team_schema(63).await;
+    let ddl = include_str!("../migrations/20261115000064_project_period_updates.sql");
+    assert!(
+        admin
+            .batch_execute(&ddl.replace(
+                "UPDATE awr_team.schema_state",
+                "SELECT 1/0; UPDATE awr_team.schema_state"
+            ))
+            .await
+            .is_err()
+    );
+    admin.batch_execute("ROLLBACK").await.unwrap();
+    let rolled_back = admin
+        .query_one(
+            "SELECT (SELECT version FROM awr_team.schema_state),
+                to_regclass('awr_team.project_period_updates')::text,
+                to_regclass('awr_team.project_period_update_current')::text",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rolled_back.get::<_, i32>(0), 63);
+    assert_eq!(rolled_back.get::<_, Option<String>>(1), None);
+    assert_eq!(rolled_back.get::<_, Option<String>>(2), None);
+
+    migrate(&admin).await.unwrap();
+    migrate(&admin).await.unwrap();
+    check_schema(&admin).await.unwrap();
+    admin.batch_execute("INSERT INTO awr_team.tenants(id,name,status)
+          VALUES('update-tenant','Synthetic updates','active');
+        INSERT INTO awr_team.projects(tenant_id,id,key,mode,coordinator_epoch,status)
+          VALUES('update-tenant','update-project','updates','team','epoch','active');
+        INSERT INTO awr_team.project_period_updates(tenant_id,project_id,id,period_kind,period_key,
+          starts_on,ends_on,status,summary,author_person_id,author_display_name,
+          recorded_by_actor_id,recorded_by_client_id,request_id,version)
+          VALUES('update-tenant','update-project','week-v1','week','2026-W47','2026-11-16',
+            '2026-11-22','risk','First caller sentence','lead','Jordan Lee','agent','client','request-v1',1);
+        INSERT INTO awr_team.project_period_update_current(tenant_id,project_id,period_kind,period_key,update_id)
+          VALUES('update-tenant','update-project','week','2026-W47','week-v1');").await.unwrap();
+    let before: Value = admin
+        .query_one(
+            "SELECT to_jsonb(u) FROM awr_team.project_period_updates u WHERE id='week-v1'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    for statement in [
+        "UPDATE awr_team.project_period_updates SET summary='rewrite' WHERE id='week-v1'",
+        "DELETE FROM awr_team.project_period_updates WHERE id='week-v1'",
+        "INSERT INTO awr_team.project_period_update_current(tenant_id,project_id,period_kind,period_key,update_id)
+          VALUES('update-tenant','update-project','week','2026-W47','week-v1')",
+        "INSERT INTO awr_team.project_period_updates(tenant_id,project_id,id,period_kind,period_key,
+          starts_on,ends_on,status,summary,author_person_id,author_display_name,
+          recorded_by_actor_id,recorded_by_client_id,request_id,version)
+          VALUES('update-tenant','update-project','bad-controls','week','2026-W47','2026-11-16',
+            '2026-11-22','risk',E'bad\\nline','lead','Jordan','agent','client','bad-controls',2)",
+        "INSERT INTO awr_team.project_period_updates(tenant_id,project_id,id,period_kind,period_key,
+          starts_on,ends_on,status,summary,author_person_id,author_display_name,
+          recorded_by_actor_id,recorded_by_client_id,request_id,version)
+          VALUES('update-tenant','update-project','too-long','week','2026-W47','2026-11-16',
+            '2026-11-22','risk',repeat('x',201),'lead','Jordan','agent','client','too-long',2)",
+    ] {
+        assert!(
+            admin.batch_execute(statement).await.is_err(),
+            "database invariant accepted invalid write: {statement}"
+        );
+        admin.batch_execute("ROLLBACK").await.unwrap();
+    }
+    admin.batch_execute("INSERT INTO awr_team.project_period_updates(tenant_id,project_id,id,period_kind,period_key,
+          starts_on,ends_on,status,summary,author_person_id,author_display_name,
+          recorded_by_actor_id,recorded_by_client_id,request_id,version,supersedes_update_id)
+          VALUES('update-tenant','update-project','week-v2','week','2026-W47','2026-11-16',
+            '2026-11-22','off','Second caller sentence','lead','Jordan Lee','agent','client','request-v2',2,'week-v1');
+        UPDATE awr_team.project_period_update_current SET update_id='week-v2'
+          WHERE tenant_id='update-tenant' AND project_id='update-project'
+            AND period_kind='week' AND period_key='2026-W47';").await.unwrap();
+    let after: Value = admin
+        .query_one(
+            "SELECT to_jsonb(u) FROM awr_team.project_period_updates u WHERE id='week-v1'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(after, before);
+    let counts = admin
+        .query_one(
+            "SELECT (SELECT count(*) FROM awr_team.project_period_updates),
+                (SELECT count(*) FROM awr_team.project_period_update_current),
+                (SELECT relrowsecurity FROM pg_class WHERE oid='awr_team.project_period_updates'::regclass),
+                (SELECT relforcerowsecurity FROM pg_class WHERE oid='awr_team.project_period_update_current'::regclass)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts.get::<_, i64>(0), 2);
+    assert_eq!(counts.get::<_, i64>(1), 1);
+    assert!(counts.get::<_, bool>(2) && counts.get::<_, bool>(3));
+
+    // The current pointer cannot name another period's historical row.
+    admin.batch_execute("INSERT INTO awr_team.project_period_updates(tenant_id,project_id,id,period_kind,period_key,
+          starts_on,ends_on,status,summary,author_person_id,author_display_name,
+          recorded_by_actor_id,recorded_by_client_id,request_id,version)
+          VALUES('update-tenant','update-project','month-v1','month','2026-11','2026-11-01',
+            '2026-11-30','ok','Monthly sentence','lead','Jordan Lee','agent','client','month-v1',1)").await.unwrap();
+    assert!(
+        admin.execute("INSERT INTO awr_team.project_period_update_current(tenant_id,project_id,period_kind,period_key,update_id)
+          VALUES('update-tenant','update-project','month','2026-10','month-v1')", &[]).await.is_err()
+    );
+
+    awr_team_pg::Bootstrap::grant_app(&admin, "awr_app")
+        .await
+        .unwrap();
+    let app = common::app_client(&db).await;
+    app.batch_execute(
+        "SELECT set_config('awr.tenant_id','other-tenant',false),
+        set_config('awr.project_id','update-project',false)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        app.query_one("SELECT count(*) FROM awr_team.project_period_updates", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    app.batch_execute(
+        "SELECT set_config('awr.tenant_id','update-tenant',false),
+        set_config('awr.project_id','update-project',false)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        app.query_one("SELECT count(*) FROM awr_team.project_period_updates", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        3
+    );
+
+    // The established old-binary gate refuses a schema newer than it understands.
+    admin
+        .execute(
+            "UPDATE awr_team.schema_state SET version=$1 WHERE component='awr_team'",
+            &[&(EXPECTED_SCHEMA_VERSION + 1)],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        check_schema(&admin).await,
+        Err(awr_team_pg::PgError::SchemaIncompatible(_))
+    ));
+    assert!(matches!(
+        migrate(&admin).await,
+        Err(awr_team_pg::PgError::SchemaIncompatible(_))
+    ));
+}
+
+#[tokio::test]
+async fn schema65_fact_snapshot_upgrade_preserves_legacy_null_and_requires_complete_facts() {
+    let (_guard, admin, _) = common::historical_team_schema(64).await;
+    admin
+        .batch_execute(
+            "INSERT INTO awr_team.tenants(id,name,status)
+               VALUES('fact-tenant','Synthetic facts','active');
+             INSERT INTO awr_team.projects(tenant_id,id,key,mode,coordinator_epoch,status)
+               VALUES('fact-tenant','fact-project','facts','team','epoch','active');
+             INSERT INTO awr_team.project_period_updates(tenant_id,project_id,id,period_kind,
+               period_key,starts_on,ends_on,status,summary,author_person_id,author_display_name,
+               recorded_by_actor_id,recorded_by_client_id,request_id,version)
+               VALUES('fact-tenant','fact-project','legacy','week','2026-W47','2026-11-16',
+                 '2026-11-22','ok','Legacy sentence','lead','Synthetic lead','agent','client','legacy',1)",
+        )
+        .await
+        .unwrap();
+    let ddl = include_str!("../migrations/20261119000065_project_update_fact_snapshots.sql");
+    assert!(
+        admin
+            .batch_execute(&ddl.replace(
+                "UPDATE awr_team.schema_state",
+                "SELECT 1/0; UPDATE awr_team.schema_state",
+            ))
+            .await
+            .is_err()
+    );
+    admin.batch_execute("ROLLBACK").await.unwrap();
+    assert_eq!(
+        admin
+            .query_one("SELECT version FROM awr_team.schema_state", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        64
+    );
+
+    migrate(&admin).await.unwrap();
+    migrate(&admin).await.unwrap();
+    check_schema(&admin).await.unwrap();
+    let legacy = admin
+        .query_one(
+            "SELECT p.settings_json,u.fact_snapshot_ref,u.fact_snapshot_json,
+                u.fact_window_start_unix_ms,u.fact_window_end_unix_ms,u.fact_time_zone,u.summary
+             FROM awr_team.projects p
+             JOIN awr_team.project_period_updates u ON u.tenant_id=p.tenant_id AND u.project_id=p.id
+             WHERE p.tenant_id='fact-tenant' AND p.id='fact-project'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy.get::<_, Value>(0), json!({}));
+    assert_eq!(legacy.get::<_, Option<String>>(1), None);
+    assert_eq!(legacy.get::<_, Option<Value>>(2), None);
+    assert_eq!(legacy.get::<_, Option<i64>>(3), None);
+    assert_eq!(legacy.get::<_, Option<i64>>(4), None);
+    assert_eq!(legacy.get::<_, Option<String>>(5), None);
+    assert_eq!(legacy.get::<_, String>(6), "Legacy sentence");
+
+    assert!(
+        admin
+            .execute(
+                "INSERT INTO awr_team.project_period_updates(tenant_id,project_id,id,period_kind,
+                   period_key,starts_on,ends_on,status,summary,author_person_id,author_display_name,
+                   recorded_by_actor_id,recorded_by_client_id,request_id,version,fact_snapshot_ref)
+                   VALUES('fact-tenant','fact-project','partial','month','2026-11','2026-11-01',
+                     '2026-11-30','ok','Partial facts','lead','Synthetic lead','agent','client','partial',1,
+                     'snapshot-without-facts')",
+                &[],
+            )
+            .await
+            .is_err()
+    );
+    admin.batch_execute("ROLLBACK").await.unwrap();
+    assert!(
+        admin
+            .execute(
+                "INSERT INTO awr_team.projects(tenant_id,id,key,mode,coordinator_epoch,status,settings_json)
+                 VALUES('fact-tenant','bad-settings','bad','team','epoch','active','[]')",
+                &[],
+            )
+            .await
+            .is_err()
+    );
+    admin.batch_execute("ROLLBACK").await.unwrap();
+}
+
 #[tokio::test]
 async fn schema63_planning_rejection_upgrade_is_atomic_and_preserves_earlier_candidates() {
     let (_guard, admin, _) = common::historical_team_schema(62).await;

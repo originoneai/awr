@@ -159,7 +159,11 @@ credential and an explicit current manage grant, not only an admin label.
 Capabilities and member directories expose `business_roles` and the computed
 `membership_action_ceiling`. These are policy metadata; the selected resource
 and current delegation must still authorize each action. All HTTP/MCP/store
-paths use the same calculation. Legacy template names and omitted request
+paths use the same calculation. Since AWR-PPD-061 the capabilities reply also
+publishes `business_role_presets.action_ceilings`, one stable-identifier list
+per duty, taken from the same `BusinessRole::action_ceiling` call the
+enforcement path intersects; `business-duty-actions.md` maps the identifiers to
+the page wording. Legacy template names and omitted request
 serialization remain compatible. Deployments must migrate through the owner
 path before a schema-39 service is started.
 
@@ -187,6 +191,16 @@ become project planning authority by omitting a selector. All replay and
 recovery paths recheck the current action and scope. Provisioning accepts a
 project grant only with matching access to all active workstreams and refuses
 Agent manage, executor-attestation and reconciliation grants.
+
+Project period recording (`update.record`) uses this same `planning.edit_draft`
+action tier and additionally requires an explicit `supervisor` business duty.
+Its MCP tool is project-scoped, not a task-bound `awr_team_command`; one live
+project `edit_planning` delegation is mandatory for an Agent. The sentence is
+caller-supplied; task facts are service-calculated. `updates.list` and
+`update.inspect` use `work.read`; Agents need a current project/workstream read
+delegation and never promote a task-only delegation to project-update visibility.
+Returned fact snapshots are recounted through the same visible workstreams/tasks
+and disclose only the number of hidden tasks, never their IDs.
 
 `work.assign` is an authorization contract; the assignment command and complete
 delivery flow must be advertised separately when those entry points ship.
@@ -273,6 +287,11 @@ Commands still select one covering authorization independently on every request.
 Discovery cursors bind the effective authorization bodies as well as identity,
 access grants and source, so changes invalidate earlier pages. Resume queries
 carry the returned work and workstream selectors to resolve the correct grant.
+
+Project and workstream delegations support reads selected by `session_id` alone;
+the server resolves the session's current internal work binding and selects one
+covering read delegation before narrowing access. An optional `workstream_id`
+must still agree with that binding.
 
 Task delegations also support selector-free `work.next`, limited to exact assigned
 tasks whose current owners are independently readable through credential access.

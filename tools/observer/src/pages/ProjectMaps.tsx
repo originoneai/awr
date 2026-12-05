@@ -1,6 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
 import { Alert, Button, Flex, Spin, Typography, theme } from 'antd';
-import { RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useRef, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import page from 'awr-progress-map/project-map/page.js';
@@ -10,13 +9,18 @@ import zh from 'awr-progress-map/locales/zh-CN.js';
 import 'awr-progress-map/project-map.css';
 import 'awr-progress-map/project-map/interact.css';
 import { ObservationEmpty, ObservationForbidden } from '../components/states';
+import { RefreshCwIcon } from '../components/icons/prototype-icons';
 import { apiGet, isAuthError } from '../lib/api';
+import { useDisplayTimeZone } from '../lib/display-clock';
 import { teamProjectSnapshot, type TeamGraphResponse } from '../lib/project-map';
 import { useRevocation } from '../lib/revocation';
+import { projectLabel } from '../lib/project-label';
+import { projectsQueryOptions } from '../lib/queries';
 
 function MapDrawing({ snapshot }: { snapshot: ReturnType<typeof teamProjectSnapshot> }) {
   const { t, i18n } = useTranslation();
   const { token } = theme.useToken();
+  const displayTimeZone = useDisplayTimeZone();
   const host = useRef<HTMLDivElement>(null);
   const restored = useRef<unknown>(undefined);
   const language = i18n.language.startsWith('zh') ? 'zh-CN' : 'en';
@@ -44,18 +48,19 @@ function MapDrawing({ snapshot }: { snapshot: ReturnType<typeof teamProjectSnaps
       const label = labels[key as keyof typeof labels];
       return label ? t(label, params) : messages(key, params);
     };
-    const rendered = page.renderProjectMap(snapshot, undefined, { t: translate, lang: language, interactive: true, productOnly: true });
+    const timeZone = displayTimeZone ?? undefined;
+    const rendered = page.renderProjectMap(snapshot, undefined, { t: translate, lang: language, interactive: true, productOnly: true, timeZone });
     container.innerHTML = rendered.body;
     const mounted = interaction.mount({
       container, snapshot, model: rendered.model, t: translate, restore: restored.current,
-      productOnly: true,
+      productOnly: true, timeZone,
     });
     return () => {
       restored.current = mounted.state;
       mounted.destroy();
       container.replaceChildren();
     };
-  }, [snapshot, language, t]);
+  }, [snapshot, language, t, displayTimeZone]);
   const variables = {
     '--ink': token.colorText, '--ink-2': token.colorTextSecondary, '--ink-3': token.colorTextTertiary,
     '--surface': token.colorBgContainer, '--surface-2': token.colorFillQuaternary,
@@ -63,17 +68,20 @@ function MapDrawing({ snapshot }: { snapshot: ReturnType<typeof teamProjectSnaps
     '--accent': token.colorPrimary, '--btn-ink': token.colorTextLightSolid,
     '--warn': token.colorWarning, '--crit': token.colorError, '--shadow-1': 'none', '--shadow-2': token.boxShadowSecondary,
   } as CSSProperties;
-  return <div id="view-map" style={variables}><div ref={host} className="pm-scope" data-testid="project-map-drawing" /></div>;
+  return <div id="view-map" style={{ ...variables, position: 'relative', overflow: 'hidden', transform: 'translateZ(0)', minHeight: 560 }}><div ref={host} className="pm-scope" data-testid="project-map-drawing" /></div>;
 }
 
 /** The Team and personal surfaces share rendering, layout and interactions. */
 export function ProjectMaps({ project }: { project: string }) {
   const { t, i18n } = useTranslation();
   const { revoked } = useRevocation();
+  const projects = useQuery(projectsQueryOptions(revoked));
+  const selectedProject = projects.data?.projects.find(entry => entry.key === project);
+  const name = selectedProject ? projectLabel(selectedProject) : project;
   const graph = useQuery({
     queryKey: ['team', 'graph', project],
     queryFn: () => apiGet<TeamGraphResponse>(`/api/team/graph?project=${encodeURIComponent(project)}`),
-    select: useCallback((response: TeamGraphResponse) => ({ response, snapshot: teamProjectSnapshot(response, i18n.language) }), [i18n.language]),
+    select: useCallback((response: TeamGraphResponse) => ({ response, snapshot: teamProjectSnapshot(response, i18n.language, name) }), [i18n.language, name]),
     enabled: Boolean(project) && !revoked,
     retry: false,
     refetchOnWindowFocus: false,
@@ -88,7 +96,7 @@ export function ProjectMaps({ project }: { project: string }) {
     <Flex vertical gap={16} data-testid="project-maps">
       <Flex wrap gap={12} align="center" justify="space-between">
         <Typography.Title level={5} style={{ margin: 0 }}>{t('projectMaps.title')}</Typography.Title>
-        <Button icon={<RefreshCw size={16} strokeWidth={1.5} />} loading={graph.isFetching} onClick={() => void graph.refetch()}>
+        <Button icon={<RefreshCwIcon size={16} strokeWidth={1.5} />} loading={graph.isFetching} onClick={() => void graph.refetch()}>
           {t('projectMaps.refresh')}
         </Button>
       </Flex>

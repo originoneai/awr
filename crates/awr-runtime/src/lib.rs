@@ -155,7 +155,7 @@ pub use fact_snapshot::{
     PreparedFactView, fact_snapshot_from_prepared_view, prepared_view_from_prepare_json,
 };
 pub mod host_adapter;
-pub use claim_policy::{ClaimTtl, resolve_claim_ttl};
+pub use claim_policy::{ClaimTtl, max_active_claims, resolve_claim_ttl};
 pub use host_adapter::{
     AdapterActionOutcome, AdapterForensics, AdapterRegistry, AdapterStatus, ClaudeCodeAdapter,
     CodexCliAdapter, ExecutionHostAdapter, L0ManualAdapter, NativeExecutionHandle,
@@ -321,9 +321,25 @@ impl<'a> Runtime<'a> {
         draft: awr_core::CheckpointDraft,
         agent: Option<&str>,
     ) -> Result<(awr_core::Checkpoint, Event)> {
-        let started =
-            self.store
-                .begin_checkpoint_save_as(self.project, expected, session, draft, agent)?;
+        self.checkpoint_with_interruption(expected, session, draft, agent, None)
+    }
+    /// Record a checkpoint with optional caller declaration and interruption metadata.
+    pub fn checkpoint_with_interruption(
+        &mut self,
+        expected: Revision,
+        session: Id,
+        draft: awr_core::CheckpointDraft,
+        agent: Option<&str>,
+        interruption: Option<awr_core::SessionInterruption>,
+    ) -> Result<(awr_core::Checkpoint, Event)> {
+        let started = self.store.begin_checkpoint_save_with_options(
+            self.project,
+            expected,
+            session,
+            draft,
+            agent,
+            interruption,
+        )?;
         let renewal = crate::claim_policy::renewal_for(&self.store.project(self.project)?.root);
         self.store
             .finish_checkpoint_save_renewing(
@@ -360,12 +376,22 @@ impl<'a> Runtime<'a> {
         store.project(project)?;
         Ok(Self { store, project })
     }
+    fn max_active_claims(&self) -> Result<Option<usize>> {
+        let root = self.store.project(self.project)?.root;
+        Ok(crate::claim_policy::max_active_claims(&root))
+    }
     pub fn start_session(
         &mut self,
         expected: Revision,
         draft: SessionDraft,
     ) -> Result<(SessionStarted, Event)> {
-        self.store.start_session(self.project, expected, draft)
+        let limit = if draft.claim {
+            self.max_active_claims()?
+        } else {
+            None
+        };
+        self.store
+            .start_session_with_limit(self.project, expected, draft, limit)
     }
     /// Start (or reuse) a session bound to a host client/conversation pair,
     /// the same binding surface the MCP channel uses.
@@ -375,8 +401,13 @@ impl<'a> Runtime<'a> {
         draft: SessionDraft,
         binding: awr_core::McpSessionBinding,
     ) -> Result<(SessionStarted, Event)> {
+        let limit = if draft.claim {
+            self.max_active_claims()?
+        } else {
+            None
+        };
         self.store
-            .start_bound_session(self.project, expected, draft, binding)
+            .start_bound_session_with_limit(self.project, expected, draft, binding, limit)
     }
     /// Explicit scope selection, validated against the work when one is supplied.
     pub fn start_session_in_workstream(
@@ -386,8 +417,19 @@ impl<'a> Runtime<'a> {
         binding: Option<awr_core::McpSessionBinding>,
         workstream: Id,
     ) -> Result<(SessionStarted, Event)> {
-        self.store
-            .start_session_in_workstream(self.project, expected, draft, binding, workstream)
+        let limit = if draft.claim {
+            self.max_active_claims()?
+        } else {
+            None
+        };
+        self.store.start_session_in_workstream_with_limit(
+            self.project,
+            expected,
+            draft,
+            binding,
+            workstream,
+            limit,
+        )
     }
     pub fn session_workstream(&self, session: Id) -> Result<awr_core::SessionWorkstream> {
         self.store.session_workstream(self.project, session)
@@ -408,8 +450,9 @@ impl<'a> Runtime<'a> {
         session: Id,
         ttl_ms: Option<u64>,
     ) -> Result<(Claim, Event)> {
+        let limit = self.max_active_claims()?;
         self.store
-            .acquire_claim(self.project, expected, session, ttl_ms)
+            .acquire_claim_with_limit(self.project, expected, session, ttl_ms, limit)
     }
     pub fn release_claim(
         &mut self,
@@ -426,8 +469,23 @@ impl<'a> Runtime<'a> {
         session: Id,
         outcome: SessionOutcome,
     ) -> Result<(Session, Event)> {
-        self.store
-            .end_session(self.project, expected, session, outcome)
+        self.end_session_with_interruption(expected, session, outcome, None)
+    }
+    pub fn end_session_with_interruption(
+        &mut self,
+        expected: Revision,
+        session: Id,
+        outcome: SessionOutcome,
+        interruption: Option<awr_core::SessionInterruption>,
+    ) -> Result<(Session, Event)> {
+        self.store.end_session_with_options(
+            self.project,
+            expected,
+            session,
+            outcome,
+            None,
+            interruption,
+        )
     }
 }
 mod ordinary;

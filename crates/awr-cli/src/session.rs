@@ -11,6 +11,33 @@ pub(crate) fn claim_ttl(root: &Path, ttl_ms: Option<u64>, no_expiry: bool) -> Re
     resolve_claim_ttl(root, ClaimTtl::from_request(ttl_ms, no_expiry)?)
 }
 
+fn parse_interruption(
+    interrupt_reason: Option<&str>,
+    resume_after: Option<&str>,
+) -> Result<Option<SessionInterruption>> {
+    let resume_after = resume_after.map(parse_resume_after).transpose()?;
+    SessionInterruption {
+        interrupt_reason: interrupt_reason.map(str::to_owned),
+        resume_after,
+    }
+    .normalized()
+}
+
+fn format_interruption_line(interruption: &SessionInterruption) -> String {
+    let mut parts = Vec::new();
+    if let Some(reason) = &interruption.interrupt_reason {
+        parts.push(format!("Interrupt reason: {reason}"));
+    }
+    if let Some(ts) = interruption.resume_after {
+        parts.push(format!("Resume after: {}", format_rfc3339_utc(ts)));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", parts.join(" | "))
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct Selection {
     /// Explicit session ID. Required when more than one active candidate matches.
@@ -112,6 +139,12 @@ pub enum SessionCommand {
         #[arg(long)]
         /// Additional caller-reported references; kept separate from observed changes.
         changed_entity: Vec<String>,
+        /// Optional interruption reason (for example usage_limit, rate_limit, host_restart, human_requested, external_wait).
+        #[arg(long)]
+        interrupt_reason: Option<String>,
+        /// Optional earliest resume timestamp (RFC 3339 with timezone or positive Unix milliseconds).
+        #[arg(long)]
+        resume_after: Option<String>,
         /// Expected project revision from session show, not session.revision.
         #[arg(
             long = "expected-project-revision",
@@ -127,6 +160,12 @@ pub enum SessionCommand {
         work: Option<String>,
         #[arg(long, value_enum, default_value_t=Outcome::Ended)]
         outcome: Outcome,
+        /// Optional interruption reason (requires --outcome interrupted; for example usage_limit, rate_limit, host_restart).
+        #[arg(long)]
+        interrupt_reason: Option<String>,
+        /// Optional earliest resume timestamp (requires --outcome interrupted; RFC 3339 with timezone or Unix milliseconds).
+        #[arg(long)]
+        resume_after: Option<String>,
         #[arg(long)]
         expected_revision: Revision,
     },
@@ -282,17 +321,100 @@ impl RuntimeProject {
         Ok(())
     }
     fn selected(&self, selection: &Selection, work: Option<&str>) -> Result<Session> {
-        let work = work
+        self.selected_for(selection, work, false)
+    }
+    fn selected_for_claim(&self, selection: &Selection, work: &str) -> Result<Session> {
+        self.selected_for(selection, Some(work), true)
+    }
+    fn selected_for(
+        &self,
+        selection: &Selection,
+        work: Option<&str>,
+        claim: bool,
+    ) -> Result<Session> {
+        let work_id = work
             .map(|key| self.store.work_identity(self.project.id, key))
             .transpose()?;
-        self.store.select_active_session(
+        match self.store.select_active_session(
             self.project.id,
             selection.session,
-            work,
+            work_id,
             selection.agent.as_deref(),
             self.project.current_branch_id,
-        )
+        ) {
+            Ok(session) => Ok(session),
+            Err(Error::NotFound(_)) => {
+                Err(self.missing_session_error(selection, work, work_id, claim)?)
+            }
+            Err(error) => Err(error),
+        }
     }
+    fn missing_session_error(
+        &self,
+        selection: &Selection,
+        work: Option<&str>,
+        work_id: Option<Id>,
+        claim: bool,
+    ) -> Result<Error> {
+        let has_active_sessions = !self.store.sessions(self.project.id, true, 1)?.is_empty();
+        let message = if !has_active_sessions {
+            "active session (this project has no active sessions)"
+        } else if selection.session.is_some() || selection.agent.is_some() {
+            "active session matching the supplied identity"
+        } else if work.is_some() {
+            "active session for the requested work"
+        } else {
+            "active session on the current branch"
+        };
+        let next_action = if has_active_sessions && (!claim || selection.session.is_some()) {
+            awr_core::cli_next_action(&["awr", "session", "list", "--active"])
+        } else {
+            start_session_next_action(
+                work,
+                work_id,
+                selection.agent.as_deref(),
+                self.project.project_revision,
+                claim,
+            )
+        };
+        Ok(Error::NotFound(message.into()).with_details(json!({"next_action": next_action})))
+    }
+}
+
+fn start_session_next_action(
+    work: Option<&str>,
+    work_id: Option<Id>,
+    agent: Option<&str>,
+    revision: Revision,
+    claim: bool,
+) -> String {
+    let rev = revision.to_string();
+    let build = |work_arg: Option<&str>, agent_arg: &str| {
+        let mut args = vec!["awr", "session", "start"];
+        if let Some(key) = work_arg {
+            args.extend(["--work", key]);
+        }
+        if claim {
+            args.push("--claim");
+        }
+        args.extend([
+            "--agent",
+            agent_arg,
+            "--provider",
+            "<PROVIDER>",
+            "--model",
+            "<MODEL>",
+            "--expected-revision",
+            &rev,
+        ]);
+        awr_core::cli_next_action(&args)
+    };
+    let command = build(work, agent.unwrap_or("<AGENT>"));
+    if command.len() <= 300 && !command.chars().any(char::is_control) {
+        return command;
+    }
+    let fallback_work = work_id.map(|id| id.to_string());
+    build(fallback_work.as_deref(), "<AGENT>")
 }
 
 pub(crate) fn event_brief(event: &Event) -> Value {
@@ -518,6 +640,7 @@ pub fn run(root: &Path, command: &SessionCommand, json_output: bool) -> Result<(
                 .as_ref()
                 .map(|c| db.store.checkpoint_save_metadata(project, c.id))
                 .transpose()?;
+            let interruption = db.store.session_interruption(project, *id)?;
             db.check_revision()?;
             let mut value = db.metadata(db.project.project_revision);
             value["session"] = json!(session);
@@ -532,6 +655,13 @@ pub fn run(root: &Path, command: &SessionCommand, json_output: bool) -> Result<(
             value["inherited_checkpoint_save"] = json!(inherited_save);
             value["context_requires_refresh"] = json!(true);
             value["checkpoint_write_revision"] = json!({"scope":"project","value":db.project.project_revision,"cli_option":"--expected-project-revision"});
+            if let Some(reason) = &interruption.interrupt_reason {
+                value["interrupt_reason"] = json!(reason);
+            }
+            if let Some(resume_after) = interruption.resume_after {
+                value["resume_after"] = json!(resume_after);
+                value["resume_after_utc"] = json!(format_rfc3339_utc(resume_after));
+            }
             let next = checkpoint
                 .as_ref()
                 .or(inherited.as_ref())
@@ -542,10 +672,11 @@ pub fn run(root: &Path, command: &SessionCommand, json_output: bool) -> Result<(
                 .or(inherited.as_ref())
                 .map(|c| c.open_loops.join("; "))
                 .unwrap_or_default();
+            let interruption_line = format_interruption_line(&interruption);
             print(
                 &value,
                 &format!(
-                    "Session: {} ({})\nSession agent label: {} (not caller proof)\nProject revision (checkpoint --expected-project-revision): {}\nNext: {}\nOpen loops: {}\nInherited checkpoint: {}\nIncomplete checkpoint attempts: {}\nSession revision: {}\nCheckpoint caller: {} (unverified)\n{}\nRefresh context before continuing work.",
+                    "Session: {} ({})\nSession agent label: {} (not caller proof)\nProject revision (checkpoint --expected-project-revision): {}\nNext: {}\nOpen loops: {}\nInherited checkpoint: {}\nIncomplete checkpoint attempts: {}\nSession revision: {}\nCheckpoint caller: {} (unverified)\n{}{}\nRefresh context before continuing work.",
                     session.id,
                     session.status,
                     session.agent_id,
@@ -563,6 +694,7 @@ pub fn run(root: &Path, command: &SessionCommand, json_output: bool) -> Result<(
                         .or(inherited_save.as_ref())
                         .and_then(|v| v["actor"]["agent_id"].as_str())
                         .unwrap_or("not declared"),
+                    interruption_line,
                     CHECKPOINT_LIMITATION,
                 ),
                 json_output,
@@ -576,8 +708,13 @@ pub fn run(root: &Path, command: &SessionCommand, json_output: bool) -> Result<(
             next_action,
             open_loop,
             changed_entity,
+            interrupt_reason,
+            resume_after,
             expected_revision,
         } => {
+            let interruption =
+                parse_interruption(interrupt_reason.as_deref(), resume_after.as_deref())
+                    .map_err(Error::for_checkpoint)?;
             // With an explicit session, validate the declaration in the write transaction
             // so a mismatch returns handoff guidance instead of an empty selector result.
             let session = if selection.session.is_some() {
@@ -599,11 +736,12 @@ pub fn run(root: &Path, command: &SessionCommand, json_output: bool) -> Result<(
                 changed_entities: changed_entity.clone(),
             };
             let (checkpoint, event) = Runtime::attach(&mut db.store, project)?
-                .checkpoint_as(
+                .checkpoint_with_interruption(
                     *expected_revision,
                     session.id,
                     draft,
                     selection.agent.as_deref(),
+                    interruption.clone(),
                 )
                 .map_err(Error::for_checkpoint)?;
             let mut value = db.metadata(event.project_revision);
@@ -615,10 +753,23 @@ pub fn run(root: &Path, command: &SessionCommand, json_output: bool) -> Result<(
             value["context_hash_verified"] = json!(false);
             value["context_hash_basis"] = json!("caller_supplied_last_used_context");
             value["save_status"] = json!("completed");
+            if let Some(interruption) = &interruption {
+                if let Some(reason) = &interruption.interrupt_reason {
+                    value["interrupt_reason"] = json!(reason);
+                }
+                if let Some(ts) = interruption.resume_after {
+                    value["resume_after"] = json!(ts);
+                    value["resume_after_utc"] = json!(format_rfc3339_utc(ts));
+                }
+            }
+            let interruption_line = interruption
+                .as_ref()
+                .map(format_interruption_line)
+                .unwrap_or_default();
             print(
                 &value,
                 &format!(
-                    "Checkpoint: {}\nSession: {}\nNext: {}\nOpen loops: {}\nProject revision: {}\nCaller: {} (unverified)\n{}",
+                    "Checkpoint: {}\nSession: {}\nNext: {}\nOpen loops: {}\nProject revision: {}\nCaller: {} (unverified)\n{}{}",
                     checkpoint.id,
                     session.id,
                     checkpoint.next_action,
@@ -627,6 +778,7 @@ pub fn run(root: &Path, command: &SessionCommand, json_output: bool) -> Result<(
                     selection.agent.as_deref().unwrap_or(
                         "not declared; use --agent, or session resume when changing agents"
                     ),
+                    interruption_line,
                     CHECKPOINT_LIMITATION
                 ),
                 json_output,
@@ -636,23 +788,46 @@ pub fn run(root: &Path, command: &SessionCommand, json_output: bool) -> Result<(
             selection,
             work,
             outcome,
+            interrupt_reason,
+            resume_after,
             expected_revision,
         } => {
+            let interruption =
+                parse_interruption(interrupt_reason.as_deref(), resume_after.as_deref())?;
             let session = db.selected(selection, work.as_deref())?;
-            let (session, event) = Runtime::attach(&mut db.store, project)?.end_session(
-                *expected_revision,
-                session.id,
-                (*outcome).into(),
-            )?;
+            let (session, event) = Runtime::attach(&mut db.store, project)?
+                .end_session_with_interruption(
+                    *expected_revision,
+                    session.id,
+                    (*outcome).into(),
+                    interruption.clone(),
+                )?;
             let mut value = db.metadata(event.project_revision);
             value["session"] = json!(session);
             value["closed_claim_ids"] = event.payload["closed_claim_ids"].clone();
             value["event"] = event_brief(&event);
+            if let Some(interruption) = &interruption {
+                if let Some(reason) = &interruption.interrupt_reason {
+                    value["interrupt_reason"] = json!(reason);
+                }
+                if let Some(ts) = interruption.resume_after {
+                    value["resume_after"] = json!(ts);
+                    value["resume_after_utc"] = json!(format_rfc3339_utc(ts));
+                }
+            }
+            let interruption_line = interruption
+                .as_ref()
+                .map(format_interruption_line)
+                .unwrap_or_default();
             print(
                 &value,
                 &format!(
-                    "Session: {} ({})\nClosed claims: {}\nRevision: {}",
-                    session.id, session.status, value["closed_claim_ids"], event.project_revision
+                    "Session: {} ({})\nClosed claims: {}\n{}Revision: {}",
+                    session.id,
+                    session.status,
+                    value["closed_claim_ids"],
+                    interruption_line,
+                    event.project_revision
                 ),
                 json_output,
             )
@@ -665,7 +840,7 @@ pub fn work(root: &Path, command: &WorkCommand, json_output: bool) -> Result<()>
     let project = db.project.id;
     match command {
         WorkCommand::Claim(args) => {
-            let session = db.selected(&args.selection, Some(&args.work))?;
+            let session = db.selected_for_claim(&args.selection, &args.work)?;
             let ttl_ms = claim_ttl(&db.project.root, args.ttl_ms, args.no_expiry)?;
             let (claim, event) = Runtime::attach(&mut db.store, project)?.acquire_claim(
                 args.expected_revision,

@@ -7,7 +7,7 @@
 //! must not downgrade independent delivery-review requirements.
 
 use crate::canonical::contract_hash;
-use crate::contract::ExecutionSettlementPolicy;
+use crate::contract::{ContractExample, ExecutionSettlementPolicy, validate_examples};
 use crate::error::{TeamError, TeamResult};
 use crate::permission::{Action, AuthorityScope, ResourceRef, authorize_action};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ pub const PLANNING_CODEC_V3: &str = "awr-team-planning-v3";
 pub const PLANNING_CODEC_V4: &str = "awr-team-planning-v4";
 pub const PLANNING_CODEC_V5: &str = "awr-team-planning-v5";
 pub const PLANNING_CODEC_V6: &str = "awr-team-planning-v6";
+pub const PLANNING_CODEC_V7: &str = "awr-team-planning-v7";
 
 /// Suggestions never become claimable work and never enlarge the formal work
 /// denominator or mutate live deps/acceptance.
@@ -186,6 +187,14 @@ pub struct TaskDraft {
         deserialize_with = "present_execution_settlement"
     )]
     pub execution_settlement: Option<ExecutionSettlementPolicy>,
+    /// V7 onward. Omission retains existing source examples; a list replaces
+    /// them through the reviewed candidate, including an explicit []. Null is rejected.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::contract::present_examples"
+    )]
+    pub examples: Option<Vec<ContractExample>>,
     pub definition_state: DraftDefinitionState,
     /// Owning workstream external key. Required for CreateTask writeback so
     /// publish prep can bind the new task before authoritative source mutation.
@@ -277,6 +286,12 @@ impl TaskDraft {
                     "dependency_acceptance requires a nonempty map and unique existing required predecessors".into(),
                 ));
             }
+        }
+        if let Some(examples) = &self.examples {
+            validate_examples(examples, &self.acceptance).map_err(|err| match err {
+                TeamError::InvalidContract(msg) => TeamError::InvalidInput(msg),
+                other => other,
+            })?;
         }
         if FORGE_COMPLETION_VIA_STATUS_ALLOWED {
             return Err(TeamError::InvalidInput(
@@ -834,6 +849,17 @@ pub fn build_candidate_diff(
                 review_requirements.insert("execution_contract_review".into());
             }
         }
+        let before_examples = change.before.as_ref().and_then(|b| b.examples.as_ref());
+        let after_examples = change.after.examples.as_ref();
+        if after_examples.is_some() && before_examples != after_examples {
+            field_diffs.push(FieldDiff {
+                work_key: key.clone(),
+                field: "examples".into(),
+                before: before_examples.map(|entries| json!(entries)),
+                after: after_examples.map(|entries| json!(entries)),
+            });
+            review_requirements.insert("acceptance_examples_review".into());
+        }
         review_requirements.insert(change.after.completion_policy.clone());
         if change.after.definition_state == DraftDefinitionState::Cancelled
             || change.after.definition_state == DraftDefinitionState::Archived
@@ -862,15 +888,13 @@ pub fn ensure_independent_review_not_downgraded(
     prior_policy: &str,
     next_policy: &str,
 ) -> TeamResult<()> {
-    let prior = prior_policy.trim().to_ascii_lowercase();
-    let next = next_policy.trim().to_ascii_lowercase();
-    if matches!(
-        prior.as_str(),
-        "independent_review" | "independent-review" | "trusted_execution_and_review"
-    ) && !matches!(
-        next.as_str(),
-        "independent_review" | "independent-review" | "trusted_execution_and_review"
-    ) {
+    let requires_independent_review = |policy: &str| {
+        matches!(
+            policy.trim().to_ascii_lowercase().as_str(),
+            "independent_review" | "independent-review" | "trusted_execution_and_review"
+        ) || policy == ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY
+    };
+    if requires_independent_review(prior_policy) && !requires_independent_review(next_policy) {
         return Err(TeamError::PermissionDenied(
             "independent delivery-review policy must not be downgraded by planning self-approve"
                 .into(),
@@ -1035,6 +1059,10 @@ pub fn edit_candidate(
 /// original digest without a schema migration or a reinterpretation of policy.
 pub fn planning_codec_for_changes(changes: &[DraftChange]) -> &'static str {
     if changes.iter().any(|c| {
+        c.after.examples.is_some() || c.before.as_ref().is_some_and(|b| b.examples.is_some())
+    }) {
+        PLANNING_CODEC_V7
+    } else if changes.iter().any(|c| {
         std::iter::once(&c.after).chain(c.before.as_ref()).any(|d| {
             d.dependency_acceptance.as_ref().is_some_and(|modes| {
                 modes
@@ -1101,6 +1129,7 @@ mod tests {
             hard_rules: None,
             verification_requirements: None,
             execution_settlement: None,
+            examples: None,
             definition_state: DraftDefinitionState::Draft,
             workstream: None,
             split_from: None,
@@ -1409,6 +1438,78 @@ mod tests {
                 .to_string()
                 .contains("downgrade")
         );
+    }
+
+    #[test]
+    fn independent_review_guard_accepts_simulated_member_transitions() {
+        let simulated = ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY;
+        for (before, after) in [
+            ("independent_review", simulated),
+            (simulated, "independent_review"),
+            (simulated, simulated),
+        ] {
+            ensure_independent_review_not_downgraded(before, after).unwrap();
+        }
+    }
+
+    #[test]
+    fn independent_review_guard_rejects_lower_assurance_from_simulated_members() {
+        let simulated = ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY;
+        for next in [
+            "caller_managed_execution_and_agent_review",
+            "author_may_complete",
+            "unrecognized_policy",
+        ] {
+            assert!(ensure_independent_review_not_downgraded(simulated, next).is_err());
+        }
+    }
+
+    #[test]
+    fn independent_review_guard_requires_exact_simulated_policy_token() {
+        let simulated = ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY;
+        for next in [
+            simulated.to_ascii_uppercase(),
+            format!(" {simulated}"),
+            format!("{simulated} "),
+        ] {
+            for prior in ["independent_review", simulated] {
+                assert!(ensure_independent_review_not_downgraded(prior, &next).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn simulated_member_planning_policy_preserves_independent_review() {
+        let simulated = ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY;
+        let policy = OrdinaryPlanningSelfApprovePolicy {
+            allow_self_approve_ordinary: true,
+            delivery_completion_policy: simulated.into(),
+        };
+        policy
+            .validate_no_delivery_downgrade("independent_review")
+            .unwrap();
+        policy.validate_no_delivery_downgrade(simulated).unwrap();
+    }
+
+    #[test]
+    fn candidate_can_select_explicit_simulated_member_review() {
+        let before = draft("A", &[]);
+        let mut after = before.clone();
+        after.completion_policy =
+            ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY.into();
+        after.execution_settlement = Some(ExecutionSettlementPolicy {
+            mode: crate::ExecutionSettlementMode::IndependentWorkspaceV1,
+            workspace_id: "reviewed-workspace".into(),
+        });
+        after.verification_requirements = Some(vec!["Verify the delivered artifact".into()]);
+        let mut candidate = candidate(vec![DraftChange {
+            op: DraftOpKind::EditFields,
+            before: Some(before),
+            after,
+        }]);
+        candidate.codec = planning_codec_for_changes(&candidate.changes).into();
+        assert_eq!(candidate.codec, PLANNING_CODEC_V4);
+        candidate.validate_structure().unwrap();
     }
 
     #[test]

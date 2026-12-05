@@ -1,4 +1,5 @@
 import type { PROJECT_DOCUMENT_STATUSES } from '../core/observation/types';
+import type { OverviewInput, OverviewPart, ReadCoverageReason } from '../core/overview/types';
 import type { PlaneState } from './contract';
 
 /** One freshness plane as the bridge reports it (see observation-contract). */
@@ -21,6 +22,15 @@ export interface TeamProject {
   key: string;
   title?: string | null;
   role?: string | null;
+  leadPersonId?: string | null;
+  groupName?: string | null;
+  takeover?: {
+    resultId: string;
+    recordedAtUnixMs?: number | null;
+    verifiedTasks?: number | null;
+    workstreams?: number | null;
+    questions?: number | null;
+  } | null;
 }
 
 export interface TeamProjectsResponse {
@@ -28,6 +38,19 @@ export interface TeamProjectsResponse {
   projects: TeamProject[];
   session?: { session_id: string; expires_at_ms: number; created_at_ms?: number; last_seen_ms?: number };
   view?: string;
+}
+
+/** The shell's own read: which records this deployment's pages read, the organization's
+ * display name (null when this deployment does not establish it), plus the perspective
+ * facts its directory establishes (null when this deployment does not establish them). */
+export interface TeamShellResponse {
+  ok: boolean;
+  source: 'demo' | 'live';
+  organizationName?: string | null;
+  perspective: import('../lib/perspective/types').PerspectiveFacts | null;
+  /** A display time zone this deployment's pages must format in (canonical demo: UTC).
+   * Null means the viewer's own zone; an unreadable value reads the same as null. */
+  displayTimeZone?: string | null;
 }
 
 export interface CoveragePart {
@@ -85,7 +108,365 @@ export interface TeamOverviewResponse {
   interaction_mode?: string;
 }
 
+export interface OverviewModelCoverageGap {
+  op: string;
+  reason: ReadCoverageReason;
+  work_id?: string;
+  workstream_id?: string;
+  error_code?: string;
+  next_cursor?: string | null;
+}
+
+export interface OverviewModelCoveragePart {
+  status: 'complete' | 'partial' | 'unread';
+  reason?: ReadCoverageReason;
+  missing: OverviewModelCoverageGap[];
+  /** No-runtime works have a known empty review history without an upstream read. */
+  known_empty?: Array<{
+    op: string;
+    work_id: string;
+    workstream_id: string;
+    reason: 'no_runtime';
+  }>;
+  note?: string;
+}
+
+/** One session-scoped composition, directly consumable by deriveOverview. */
+export interface TeamOverviewModelResponse {
+  ok: true;
+  project: string;
+  read_at_unix_ms: number;
+  input: OverviewInput;
+  coverage: Record<OverviewPart, OverviewModelCoveragePart>;
+  freshness: TeamFreshness;
+  ordering?: 'incomparable';
+}
+
+export interface PortfolioDirectoryUnit {
+  id: string;
+  name: string;
+}
+
+export interface PortfolioProjectDirectory {
+  registered: boolean;
+  group: PortfolioDirectoryUnit | null;
+  departments: PortfolioDirectoryUnit[] | null;
+}
+
+export interface PortfolioProjectWorks {
+  total: number;
+  not_started: number;
+  in_progress: number;
+  delivered_unverified: number;
+  verified: number;
+  completed_without_independent_review: number;
+  retired: number;
+  hidden_work_count: number;
+}
+
+export interface PortfolioProjectWaits {
+  decision: number;
+  review: number;
+  dependency: number;
+  oldest_open_unix_ms: number | null;
+  external?: number;
+}
+
+export interface PortfolioLatestUpdate {
+  update_id: string;
+  period_kind: string;
+  period_key: string;
+  starts_on: string;
+  ends_on: string;
+  status: string;
+  summary: string | null;
+  author: {
+    person_id: string;
+    display_name: string | null;
+  } | null;
+  recorded_at_unix_ms: number;
+}
+
+export interface UsageGroupRef {
+  id: string;
+  name: string;
+}
+
+export interface PortfolioProjectUsageSummary {
+  status: 'complete' | 'partial' | 'not_collected';
+  cost_status: 'collected' | 'not_collected';
+  usage_status: 'complete' | 'partial' | 'not_collected';
+  duration_status: 'complete' | 'partial' | 'not_collected';
+  groups: {
+    registered: boolean;
+    collected: UsageGroupRef[];
+    missing: UsageGroupRef[];
+  };
+}
+
+export interface UsageDurationRollup {
+  status: 'collected' | 'partial' | 'not_collected';
+  summed_ms: number | null;
+  wall_clock_ms: number | null;
+  sessions_with_duration: number;
+  sessions_without_duration: number;
+}
+
+export interface UsageTokensRollup {
+  status: 'collected' | 'partial' | 'not_collected';
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cached_input_tokens: number | null;
+  sessions_with_usage: number;
+  sessions_without_usage: number;
+}
+
+export interface UsageCostRollup {
+  status: 'collected' | 'not_collected';
+  amount_micros: number | null;
+  currency: string | null;
+}
+
+export interface UsageRollupSummary {
+  session_count: number;
+  active_session_count: number;
+  duration: UsageDurationRollup;
+  tokens: UsageTokensRollup;
+  cost: UsageCostRollup;
+}
+
+export interface UsageSummaryData {
+  project_id: string;
+  scope: 'project' | 'workstream' | 'work';
+  work_id: string | null;
+  workstream_id: string | null;
+  collection: {
+    personal_ledger_collected: false;
+    billing_collected: false;
+    cost_status: 'not_collected';
+    usage_scope: string;
+    usage_provenance: string;
+    duration_basis: string;
+    is_historical_observation: true;
+    is_not_estimated_remaining_time: true;
+  };
+  project: UsageRollupSummary;
+  by_task: Array<UsageRollupSummary & { work_id: string; workstream_id: string }>;
+  by_member: Array<UsageRollupSummary & {
+    member_id: string;
+    member_kind: 'person' | 'actor';
+    person_id: string | null;
+    actor_ids: string[];
+    display_name: string | null;
+    group_ids: string[];
+  }>;
+  member_scope: 'self' | 'project';
+  member_ordering: 'identifier_asc';
+  personal_comparison_ranking: false;
+  coverage: {
+    status: 'complete' | 'partial' | 'not_collected';
+    cost_status: 'collected' | 'not_collected';
+    usage_status: 'complete' | 'partial' | 'not_collected';
+    duration_status: 'complete' | 'partial' | 'not_collected';
+    hidden_work_count: number;
+    groups: {
+      registered: boolean;
+      collected: UsageGroupRef[];
+      missing: UsageGroupRef[];
+    };
+    members: {
+      scope: 'self' | 'project';
+      collected: Array<{ member_id: string; member_kind: 'person' | 'actor'; person_id: string | null; display_name: string | null; group_ids: string[] }>;
+      missing: Array<{ member_id: string; member_kind: 'person' | 'actor'; person_id: string | null; display_name: string | null; group_ids: string[] }>;
+      hidden_member_count: number;
+    };
+  };
+  as_of: { at_unix_ms: number; source_snapshot_id: string; project_revision: string };
+  execution_authorized: false;
+}
+
+export interface PortfolioProjectComplete {
+  project_id: string;
+  project_key: string;
+  project_status: string;
+  coordinator_epoch: string;
+  project_revision: string;
+  responsible_person: {
+    person_id: string;
+    display_name: string | null;
+  } | null;
+  directory: PortfolioProjectDirectory;
+  works: PortfolioProjectWorks;
+  waits: PortfolioProjectWaits;
+  latest_update: PortfolioLatestUpdate | null;
+  usage?: PortfolioProjectUsageSummary | null;
+  read: { status: 'complete' };
+}
+
+export interface PortfolioProjectNotRead {
+  project_id: string;
+  project_key: string;
+  read: { status: 'not_read'; reason: string };
+}
+
+export type PortfolioProjectItem = PortfolioProjectComplete | PortfolioProjectNotRead;
+
+export interface PortfolioDepartmentUpdate {
+  id: string | null;
+  health: 'ok' | 'risk' | 'off' | 'none';
+  sentence: string;
+  author_person_id: string | null;
+  author_name: string | null;
+  written_at_unix_ms: number;
+}
+
+export interface PortfolioMonthlyVerifiedItem {
+  id: string;
+  title: string;
+  project_key: string;
+  project_title: string | null;
+  owner_name: string | null;
+  verified_at_unix_ms: number | null;
+}
+
+export interface PortfolioCrossGroupWait {
+  id: string;
+  who: string;
+  on: string;
+  what: string;
+  kind: 'review' | 'dependency' | 'decision' | 'external';
+  days: number | null;
+  started_at_unix_ms: number | null;
+  behind: number | null;
+  task_id: string | null;
+  task_title: string | null;
+  project_key: string;
+}
+
+export interface PortfolioPendingItem {
+  id: string;
+  kind: 'decision' | 'answer' | 'assignment' | 'plan-approval' | 'lesson';
+  title: string;
+  description: string | null;
+  from: string | null;
+  since_unix_ms: number | null;
+  days: number | null;
+  project_key: string;
+  project_title: string | null;
+  task_id: string | null;
+  person_id: string | null;
+  copy_text: string | null;
+  agent_guidance: string | null;
+}
+
+export interface PortfolioChainNodeFact {
+  id: string;
+  kind: 'root' | 'task' | 'project' | 'goal';
+  root?: boolean;
+  kicker: string;
+  title: string;
+  meta?: string | null;
+  status?: 'waiting' | 'stalled' | 'running' | 'review' | 'returned' | null;
+  health?: 'ok' | 'risk' | 'off' | 'none' | null;
+  owner_name?: string | null;
+  owner_external?: boolean;
+  queue?: Array<{ title: string; days: number | null }>;
+  foot_note?: string | null;
+  to?: string | null;
+}
+
+export interface PortfolioChainFact {
+  id: string;
+  tab: string;
+  footer: string;
+  cta?: { label: string; to: string } | null;
+  nodes: PortfolioChainNodeFact[];
+}
+
+export interface PortfolioLessonFact {
+  id: string;
+  title: string;
+  stage: 'candidate' | 'project' | 'group';
+  author_name: string | null;
+  why: string;
+  used: number;
+  passed: number;
+  not_applicable: number;
+}
+
+export interface PortfolioUsageFacts {
+  collected_groups: string[];
+  missing_groups: string[];
+  by_project?: Record<string, { display_text: string | null } | null>;
+}
+
+/** Optional recorded department facts carried beside the portfolio read (canonical demo / future reads). */
+export interface PortfolioDepartmentFacts {
+  department_name?: string | null;
+  viewer_person_id?: string | null;
+  department_update?: PortfolioDepartmentUpdate | null;
+  project_titles?: Record<string, string>;
+  project_leads?: Record<string, string>;
+  monthly_verified?: {
+    current: { count: number; items: PortfolioMonthlyVerifiedItem[] };
+    previous: { count: number };
+  } | null;
+  cross_group_waits?: PortfolioCrossGroupWait[] | null;
+  pending?: PortfolioPendingItem[] | null;
+  chains?: PortfolioChainFact[] | null;
+  lessons?: PortfolioLessonFact[] | null;
+  usage?: PortfolioUsageFacts | null;
+}
+
+export interface TeamPortfolioResponse {
+  ok: true;
+  result: {
+    protocol_version: 1;
+    op: 'portfolio.overview';
+    selection_basis: 'member';
+    data: {
+      as_of: { at_unix_ms: number };
+      execution_authorized: false;
+      projects: PortfolioProjectItem[];
+      total_projects: number;
+      truncated: boolean;
+      next_cursor: string | null;
+    };
+  };
+  read_at_unix_ms: number;
+  coverage: {
+    status: 'complete' | 'partial';
+    returned_projects: number;
+    total_projects: number;
+    not_read_projects: number;
+    truncated: boolean;
+    next_cursor: string | null;
+  };
+  freshness: TeamFreshness;
+  ordering?: 'incomparable';
+  department_facts?: PortfolioDepartmentFacts | null;
+}
+
 export type TeamIdentity = NonNullable<TeamOverviewResponse['identity']>;
+
+/** The recorded kind of the actor behind an audit row. */
+export type TeamActivityActorKind = 'agent' | 'human' | 'system';
+
+/** AWR-PPD-055: the audit's own identity disclosure. Absent or null fields mean the
+ *  directory-read gate did not disclose them; older replies carry no object at all.
+ *  AWR-PPD-062: `kind` is the actor's recorded kind and follows the same gate. */
+export interface TeamActivityIdentity {
+  person_id?: string | null;
+  display_name?: string | null;
+  kind?: TeamActivityActorKind | null;
+}
+
+/** AWR-PPD-062: `display_name` is the name the client registered for itself when the
+ *  member approved a connection with the credential behind the row. Self-reported text
+ *  for display only; null when nothing was recorded or the gate withheld it. */
+export interface TeamActivityClient {
+  display_name?: string | null;
+}
 
 export interface TeamActivityItem {
   action: string;
@@ -96,6 +477,8 @@ export interface TeamActivityItem {
   id: string;
   result: unknown;
   work_id: string | null;
+  actor?: TeamActivityIdentity | null;
+  client?: TeamActivityClient | null;
 }
 
 export interface TeamActivityResponse {
@@ -203,6 +586,7 @@ export interface WorkNextItem {
 
 export interface WorkResumeItem {
   work_id: string;
+  title?: string;
   session_id: string;
   session_version: string;
   next_query: WorkQuery;
@@ -374,6 +758,101 @@ export interface ProjectDocumentsData {
   as_of: { at_unix_ms: number; source_snapshot_id: string; project_revision: string };
 }
 
+export interface StructuredWaitItem {
+  waiting_on: {
+    kind: 'person' | 'group' | 'external_party';
+    name: string;
+  };
+  what: string;
+  since_unix_ms: number;
+  release_condition: string;
+}
+
+export interface StructuredWaits {
+  status: 'provided' | 'not_provided' | 'unknown';
+  items: StructuredWaitItem[] | null;
+  provenance?: 'caller_declared';
+  grants_authority?: false;
+  checkpoint_id?: string | null;
+  reported_at_unix_ms?: number | null;
+  contract_matches_current?: boolean | null;
+}
+
+export interface AcceptanceEvidenceCheck {
+  check: string;
+  outcome: 'passed' | 'failed' | 'running' | 'unknown' | 'not_recorded' | string;
+  run_id: string | null;
+}
+
+export interface AcceptanceEvidenceItem {
+  criterion: string;
+  status: 'supported' | 'failed' | 'waiting' | 'no_bound_check' | 'not_started' | string;
+  reason: string;
+  bound_checks: string[];
+  checks: AcceptanceEvidenceCheck[];
+  examples_count: number;
+  positive_examples: number;
+  negative_examples: number;
+}
+
+export interface AcceptanceEvidence {
+  status: 'provided' | 'not_provided';
+  basis: string;
+  candidate_digest: string | null;
+  candidate_current: boolean;
+  review_state: string | null;
+  review_current_candidate: boolean;
+  facts_truncated?: boolean;
+  items: AcceptanceEvidenceItem[] | null;
+}
+
+export interface LessonContent {
+  title: string;
+  original_words: string;
+  when_to_use: string;
+  not_applicable: string;
+  observed_result: string;
+}
+
+export interface LessonItem {
+  lesson_id: string;
+  work_id?: string | null;
+  project_id?: string | null;
+  stage: 'candidate' | 'project' | 'team_rule' | 'group' | string;
+  status?: 'active' | 'revoked' | string;
+  state?: 'active' | 'revoked' | string;
+  lesson_version?: string;
+  content?: LessonContent | null;
+  title?: string;
+  quote?: string;
+  applicable_when?: string;
+  not_applicable_when?: string;
+  result?: string;
+  source_title?: string | null;
+  source_task_id?: string | null;
+  author?: { person_id?: string; display_name?: string | null } | null;
+  author_person_id?: string;
+  disposition?: string | null;
+  recheck_required?: boolean;
+  recheck_reason?: string | null;
+  not_applicable_count?: number;
+  usage_count?: number;
+  passed_count?: number;
+  created_at_unix_ms?: number;
+  updated_at_unix_ms?: number;
+  use_for_personnel_evaluation?: false;
+}
+
+export interface LessonsListData {
+  work_id?: string | null;
+  items: LessonItem[];
+  total?: number;
+  next_cursor: string | null;
+  truncated: boolean;
+  use_for_personnel_evaluation?: false;
+  execution_authorized?: false;
+}
+
 export interface WorkSnapshotData {
   context_complete?: boolean;
   work_id?: string;
@@ -384,6 +863,7 @@ export interface WorkSnapshotData {
     last_activity_at_unix_ms?: number | null;
     observed_at_unix_ms?: number | null;
     progress?: Record<string, unknown> | null;
+    structured_waits?: StructuredWaits | null;
     reporting?: { client_reported_at_unix_ms?: number | null } & Record<string, unknown>;
     client?: { actor_id?: string; actor_name?: string; client_id?: string; capabilities?: Record<string, unknown> };
     runtime?: { state?: string; work_version?: string; selected_completion_id?: string | null };
@@ -393,6 +873,7 @@ export interface WorkSnapshotData {
     execution?: { claim_id?: string; execution_id?: string };
     collaboration?: WorkCollaboration | null;
   };
+  acceptance_evidence?: AcceptanceEvidence | null;
   visible_contract?: WorkContract | null;
   published_contract?: WorkContract | null;
   required_specs?: Array<{
@@ -483,4 +964,92 @@ export interface HandoffListData {
   total: number;
   next_cursor: string | null;
   as_of: { at_unix_ms: number };
+}
+
+export type PeriodUpdateKind = 'week' | 'month';
+export type PeriodUpdateStatus = 'ok' | 'risk' | 'off';
+export type PeriodUpdateWaitKind = 'decision' | 'dependency' | 'review' | 'external' | 'unknown';
+
+export interface PeriodUpdateAuthor {
+  person_id: string;
+  display_name: string;
+}
+
+export interface PeriodUpdateRecord {
+  update_id: string;
+  period_kind: PeriodUpdateKind;
+  period_key: string;
+  starts_on: string;
+  ends_on: string;
+  status: PeriodUpdateStatus;
+  summary: string;
+  author: PeriodUpdateAuthor;
+  recorded_at_unix_ms: number;
+  version: string;
+  supersedes_update_id: string | null;
+  fact_snapshot_ref: string | null;
+  current: boolean;
+}
+
+export interface PeriodUpdateCountedWorkIds {
+  count: number;
+  work_ids: string[];
+}
+
+export interface PeriodUpdateWaitKindCount {
+  kind: PeriodUpdateWaitKind;
+  count: number;
+  work_ids: string[];
+}
+
+export interface PeriodUpdateWaitMetric {
+  count: number;
+  kinds: PeriodUpdateWaitKindCount[];
+}
+
+export interface PeriodUpdateFactSnapshot {
+  verified: PeriodUpdateCountedWorkIds;
+  completed_without_independent_review: PeriodUpdateCountedWorkIds;
+  waits_opened: PeriodUpdateWaitMetric;
+  waits_cleared: PeriodUpdateWaitMetric;
+  review_returned: PeriodUpdateCountedWorkIds;
+  delivered_unverified: PeriodUpdateCountedWorkIds;
+  decisions_made: PeriodUpdateCountedWorkIds;
+}
+
+export interface PeriodUpdateFactSnapshotCoverage {
+  complete: boolean;
+  hidden_work_count: number;
+}
+
+export interface PeriodUpdateAsOf {
+  at_unix_ms: number;
+  source_snapshot_id: string;
+  project_revision: string;
+}
+
+export interface PeriodUpdatesListData {
+  project_id: string;
+  items: PeriodUpdateRecord[];
+  next_cursor: string | null;
+  truncated: boolean;
+  as_of: PeriodUpdateAsOf;
+  execution_authorized: false;
+}
+
+export interface PeriodUpdateInspectData {
+  project_id: string;
+  update: PeriodUpdateRecord;
+  fact_snapshot: PeriodUpdateFactSnapshot | null;
+  fact_snapshot_coverage: PeriodUpdateFactSnapshotCoverage | null;
+  as_of: PeriodUpdateAsOf;
+  execution_authorized: false;
+}
+
+export interface TeamPeriodUpdatesResponse extends TeamReadResponse<PeriodUpdatesListData> {
+  ordering?: 'incomparable';
+}
+
+export interface TeamPeriodUpdateResponse extends TeamReadResponse<PeriodUpdateInspectData> {
+  ordering?: 'incomparable';
 }

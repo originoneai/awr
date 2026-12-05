@@ -246,9 +246,25 @@ fn catalog(dir: &Path) -> Result<Catalog> {
     Ok(value)
 }
 
+const REGISTRY_SNAPSHOT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Read project identity metadata without creating SQLite WAL/SHM sidecars in `.awr/`.
+/// Opening a WAL-mode database directly with `SQLITE_OPEN_READ_ONLY` leaves `-wal` and `-shm`
+/// behind on close because a read-only connection cannot take the exclusive lock that unlinks them.
+/// Capturing a bounded private snapshot keeps `.awr/` untouched, falling back to `open_readonly`
+/// only if the database exceeds the snapshot cap or is actively changing mid-capture.
+fn open_project_metadata_store(db: &Path) -> Result<Store> {
+    match Store::read_snapshot(db, REGISTRY_SNAPSHOT_MAX_BYTES) {
+        Ok(store) => Ok(store),
+        Err(Error::SourceConflict(_) | Error::InvalidInput(_)) => Store::open_readonly(db),
+        Err(error) => Err(error),
+    }
+}
+
 /// Inspect only project identity metadata. A discovered directory receives no invented AWR identity.
+/// Linked Git worktrees resolve to their parent repository checkout so each repository stays one project.
 pub fn inspect(root: &Path) -> Result<LocalProject> {
-    let root = root.canonicalize()?;
+    let root = awr_source::resolve_project_root(root).canonicalize()?;
     if !root.is_dir() {
         return Err(Error::InvalidInput(
             "project root must be a directory".into(),
@@ -279,7 +295,7 @@ pub fn inspect(root: &Path) -> Result<LocalProject> {
         registered: false,
     };
     if entry.root.join(".awr").exists() {
-        match Store::open_readonly(&entry.root.join(".awr/state.db"))
+        match open_project_metadata_store(&entry.root.join(".awr/state.db"))
             .and_then(|store| store.project_by_root(&entry.root))
         {
             Ok(project) => {
@@ -404,12 +420,13 @@ pub fn touch(dir: &Path, root: &Path) -> Result<Option<LocalProject>> {
     if !dir.exists() {
         return Ok(None);
     }
-    let entry = inspect(root)?;
+    let resolved = awr_source::resolve_project_root(root).canonicalize()?;
     let _lock = lock(dir, "projects.lock", Duration::from_secs(2))?;
     let mut catalog = catalog(dir)?;
-    if !catalog.projects.iter().any(|old| old.root == entry.root) {
+    if !catalog.projects.iter().any(|old| old.root == resolved) {
         return Ok(None);
     }
+    let entry = inspect(&resolved)?;
     let project = merge(&mut catalog, entry, true)?;
     write_json(&dir.join("projects.json"), &catalog)?;
     Ok(Some(project))
@@ -469,6 +486,11 @@ pub(crate) fn validate(entry: &LocalProject) -> Result<()> {
             "Temporary agent session directories are excluded from Project Hub.".into(),
         ));
     }
+    if awr_source::is_redundant_linked_worktree(&entry.root) {
+        return Err(Error::SourceConflict(
+            "Linked Git worktrees share their parent repository AWR project.".into(),
+        ));
+    }
     if entry.root.canonicalize()? != entry.root {
         return Err(Error::SourceConflict(
             "registered project directory changed".into(),
@@ -478,7 +500,7 @@ pub(crate) fn validate(entry: &LocalProject) -> Result<()> {
         .project_id
         .as_deref()
         .ok_or_else(|| Error::NotFound("project awaits AWR intake".into()))?;
-    let store = Store::open_readonly(&entry.root.join(".awr/state.db"))?;
+    let store = open_project_metadata_store(&entry.root.join(".awr/state.db"))?;
     if store.project_by_root(&entry.root)?.id.to_string() != expected {
         return Err(Error::SourceConflict(
             "registered project identity changed".into(),
@@ -496,6 +518,7 @@ fn servable(entry: &LocalProject, hidden: &BTreeSet<String>, allow_roots: &[Path
         && entry.state == ProjectState::Connected
         && !hidden.contains(&entry.key)
         && !is_temporary_session_directory(&entry.root)
+        && !awr_source::is_redundant_linked_worktree(&entry.root)
         && (allow_roots.is_empty() || allow_roots.iter().any(|root| entry.root.starts_with(root)))
 }
 
@@ -535,9 +558,8 @@ pub fn resolve(dir: &Path, selector: &str, allow_roots: &[PathBuf]) -> Result<Lo
     }
     let entries = served(dir, allow_roots)?;
     let matches: Vec<&LocalProject> = if Path::new(selector).is_absolute() {
-        let wanted = Path::new(selector)
-            .canonicalize()
-            .unwrap_or_else(|_| PathBuf::from(selector));
+        let wanted = awr_source::resolve_project_root(Path::new(selector));
+        let wanted = wanted.canonicalize().unwrap_or(wanted);
         entries
             .iter()
             .filter(|entry| entry.root == wanted)
@@ -585,7 +607,9 @@ pub fn list(dir: &Path) -> Result<Vec<LocalProject>> {
         (catalog(dir)?.projects, hidden_projects(dir)?)
     };
     entries.retain(|entry| {
-        !hidden.keys.contains(&entry.key) && !is_temporary_session_directory(&entry.root)
+        !hidden.keys.contains(&entry.key)
+            && !is_temporary_session_directory(&entry.root)
+            && !awr_source::is_redundant_linked_worktree(&entry.root)
     });
     entries.retain(|entry| {
         entry.project_id.is_some()
@@ -1042,5 +1066,112 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn linked_git_worktree_resolves_to_main_project_and_never_duplicates_catalog() {
+        let fixture = Fixture::new();
+        let main = fixture.project("main-repo");
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git must be installed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("README.md"), "# main\n").unwrap();
+        run_git(&main, &["add", "README.md"]);
+        run_git(
+            &main,
+            &[
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        let wt = fixture.0.join("wt-branch");
+        run_git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat-1",
+                wt.to_str().unwrap(),
+            ],
+        );
+
+        let main_entry = register(&fixture.dir(), &main).unwrap();
+        let wt_entry = register(&fixture.dir(), &wt).unwrap();
+        assert_eq!(main_entry.key, wt_entry.key);
+        assert_eq!(main_entry.root, wt_entry.root);
+        assert_eq!(list(&fixture.dir()).unwrap().len(), 1);
+
+        // Resolving by linked worktree absolute path returns the main project.
+        let resolved = resolve(&fixture.dir(), wt.to_str().unwrap(), &[]).unwrap();
+        assert_eq!(resolved.key, main_entry.key);
+
+        // Discovery over the parent directory discovers only the main checkout, even if the
+        // worktree had a stale legacy .awr directory.
+        std::fs::create_dir_all(wt.join(".awr")).unwrap();
+        Store::open(&wt.join(".awr/state.db"))
+            .unwrap()
+            .register_project(&wt, "dup-wt", "dup-wt")
+            .unwrap();
+        let scan_dir = fixture.0.join("scan-state");
+        let mut cfg = crate::discovery::DiscoveryConfig::default();
+        cfg.roots = vec![fixture.0.canonicalize().unwrap()];
+        crate::discovery::configure(&scan_dir, cfg).unwrap();
+        let report = crate::discovery::discover(&scan_dir).unwrap();
+        assert_eq!(report.projects_found, 1);
+        let listed = list(&scan_dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].root, main.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn inspect_and_touch_leave_project_runtime_directory_without_wal_sidecars() {
+        let fixture = Fixture::new();
+        let project = fixture.project("clean-read");
+        let runtime_dir = project.join(".awr");
+        let runtime_entries = || -> BTreeSet<String> {
+            std::fs::read_dir(&runtime_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        // Ensure a cleanly closed writer leaves no WAL/SHM sidecars before testing.
+        let before = runtime_entries();
+        assert!(!before.contains("state.db-wal"), "{before:?}");
+        assert!(!before.contains("state.db-shm"), "{before:?}");
+
+        // Touching an unregistered project when the local catalog dir exists must neither open
+        // state.db nor create WAL/SHM sidecars.
+        std::fs::create_dir_all(fixture.dir()).unwrap();
+        assert!(touch(&fixture.dir(), &project).unwrap().is_none());
+        assert_eq!(runtime_entries(), before);
+
+        // Registering, inspecting, validating, and touching a registered project must also leave
+        // `.awr/` free of WAL/SHM sidecars.
+        let entry = register(&fixture.dir(), &project).unwrap();
+        assert_eq!(entry.state, ProjectState::Connected);
+        assert_eq!(runtime_entries(), before);
+        assert!(touch(&fixture.dir(), &project).unwrap().is_some());
+        assert_eq!(runtime_entries(), before);
+        assert!(resolve(&fixture.dir(), &entry.key, &[]).is_ok());
+        assert_eq!(runtime_entries(), before);
     }
 }

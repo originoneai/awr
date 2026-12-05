@@ -36,12 +36,20 @@ describe('human-language visible-text guard', () => {
     expect(findForbiddenVisibleText(defaultVisibleText(document.body)).map((entry) => entry.id)).toContain('long_hex');
   });
 
-  it.each(['/knowledge', '/settings', '/advanced'])('uses human language on the %s placeholder', async (path) => {
+  it.each(['/goals/demo', '/documents/demo'])('uses human language on the %s placeholder', async (path) => {
     stubFetch({ '/api/team/projects': DEMO_PROJECTS });
     renderApp(path);
     expect(await screen.findByTestId('state-not-open')).toBeTruthy();
     expect(defaultVisibleText(document.body)).toContain('该功能尚未开放');
     expect(defaultVisibleText(document.body)).not.toContain('未观察到相关记录');
+    expect(findForbiddenVisibleText(defaultVisibleText(document.body))).toEqual([]);
+  });
+
+  it('uses human language on the real /takeover page', async () => {
+    stubFetch({ '/api/team/projects': DEMO_PROJECTS });
+    renderApp('/takeover');
+    expect(await screen.findByTestId('page-takeover')).toBeTruthy();
+    expect(screen.queryByTestId('state-not-open')).toBeNull();
     expect(findForbiddenVisibleText(defaultVisibleText(document.body))).toEqual([]);
   });
 });

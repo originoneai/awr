@@ -841,3 +841,155 @@ fn background_startup_releases_captured_output_before_the_service_stops() {
         );
     }
 }
+
+#[test]
+fn hub_status_edits_bind_the_source_and_preserve_completion_policy() {
+    let f = Fixture::new();
+    let root = f.root.join("status-project");
+    std::fs::create_dir(&root).unwrap();
+    let source = root.join("work.yaml");
+    let original = concat!(
+        "goals:\n- id: G\n  title: Prepare reading notes\n  status: active\n  summary: Record the article findings.\n",
+        "work_items:\n- id: NOTES\n  title: Review notes\n  status: ready\n",
+        "  goal: G\n  acceptance: [Notes cover the article]\n  next_action: Read the notes\n",
+        "- id: BUILD\n  title: Build the tool\n  status: blocked\n  blocker: Awaiting design\n"
+    );
+    std::fs::write(&source, original).unwrap();
+    std::fs::write(root.join("mapping.toml"), concat!(
+        "[project]\nname='Status fixture'\ncontext_profile='minimal'\n",
+        "[[sources]]\ndomain='ledger'\nrole='primary'\npath='work.yaml'\nadapter='yaml-ledger-v1'\n",
+        "[sources.options.ordinary_work_policy]\nversion=1\npolicy_id='notes'\nauthorized_by='owner'\nauthorized_at=1\n",
+        "reason='The owner can confirm the reading notes'\nwork_items=['NOTES']\n"
+    )).unwrap();
+    f.run(&[
+        "--project",
+        root.to_str().unwrap(),
+        "init",
+        "--manifest",
+        "mapping.toml",
+        "--accept",
+        "--json",
+    ]);
+    let registered = f.register(&root);
+    let base = registered["service"]["url"].as_str().unwrap();
+    let key = registered["projects"][0]["key"].as_str().unwrap();
+    let api = format!("{base}/api/projects/{key}/map");
+    let request = |work: &str, status: &str| {
+        let view = f.get(&format!("{api}/show?key={work}"))["data"].clone();
+        serde_json::json!({
+            "work":work,"status":status,"reason":"Owner reviewed the remaining work",
+            "expected_revision":view["project_revision"],"source_fingerprint":view["source_ref"]["source_fingerprint"],
+            "request_key":awr_core::Id::new().to_string(),"confirmed_at":awr_core::now_millis().unwrap()
+        })
+    };
+    let post = |body: &Value, guarded: bool| {
+        let mut req = ureq::post(format!("{api}/work-status"))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("content-type", "application/json");
+        if guarded {
+            req = req.header("x-awr-project-progress-overview", "1");
+        }
+        let mut res = req.send(body.to_string().as_bytes()).unwrap();
+        (
+            res.status().as_u16(),
+            res.body_mut().read_to_string().unwrap(),
+        )
+    };
+    assert_eq!(
+        f.get(&format!("{api}/config"))["data"]["work_status_edits"],
+        true
+    );
+    let cancel = request("BUILD", "cancelled");
+    assert_eq!(post(&cancel, false).0, 403);
+    let strict = request("BUILD", "completed");
+    assert_eq!(post(&strict, true).0, 409);
+    let mut stale = cancel.clone();
+    stale["expected_revision"] = 0.into();
+    assert!(post(&stale, true).1.contains("RevisionConflict"));
+    std::fs::write(&source, format!("{original}# External edit\n")).unwrap();
+    assert!(post(&cancel, true).1.contains("SourceConflict"));
+    assert_eq!(
+        std::fs::read_to_string(&source).unwrap(),
+        format!("{original}# External edit\n")
+    );
+    std::fs::write(&source, original).unwrap();
+
+    let applied = post(&cancel, true);
+    assert_eq!(applied.0, 200, "{applied:?}");
+    assert_eq!(post(&cancel, true), applied);
+    let cancelled = f.get(&format!("{api}/show?key=BUILD"));
+    assert_eq!(cancelled["data"]["work"]["status"], "cancelled");
+    assert!(cancelled["data"]["work"]["blocker"].is_null());
+    let root_arg = root.to_str().unwrap();
+    let history = f.run(&[
+        "--project",
+        root_arg,
+        "--json",
+        "work",
+        "history",
+        "BUILD",
+        "--event-type",
+        "work.cancelled",
+    ]);
+    assert_eq!(history["events"].as_array().unwrap().len(), 1);
+    let event = &history["events"][0];
+    assert_eq!(event["type"], "work.cancelled");
+    let revision = cancelled["data"]["project_revision"].to_string();
+    let session = f.run(&[
+        "--project",
+        root_arg,
+        "--json",
+        "session",
+        "start",
+        "--work",
+        "NOTES",
+        "--agent",
+        "reader",
+        "--provider",
+        "fixture",
+        "--model",
+        "local",
+        "--claim",
+        "--expected-revision",
+        &revision,
+    ]);
+    let claimed = request("NOTES", "cancelled");
+    assert!(post(&claimed, true).1.contains("ClaimConflict"));
+    f.run(&[
+        "--project",
+        root_arg,
+        "--json",
+        "work",
+        "release",
+        "NOTES",
+        "--session",
+        session["session"]["id"].as_str().unwrap(),
+        "--claim",
+        session["claim"]["id"].as_str().unwrap(),
+        "--expected-revision",
+        &claimed["expected_revision"].to_string(),
+    ]);
+    let complete = request("NOTES", "completed");
+    let applied = post(&complete, true);
+    assert_eq!(applied.0, 200, "{applied:?}");
+    let saved = f.get(&format!("{api}/show?key=NOTES"));
+    assert_eq!(saved["data"]["work"]["status"], "completed");
+    assert_eq!(
+        saved["data"]["work"]["ordinary_completion"]["actor"]["origin"],
+        "human"
+    );
+    let ledger: Value =
+        serde_yaml_ng::from_str(&std::fs::read_to_string(&source).unwrap()).unwrap();
+    let notes = &ledger["work_items"][0];
+    assert_eq!(notes["status"], "completed");
+    assert_eq!(notes["ordinary_completion"]["basis"], complete["reason"]);
+    assert_eq!(ledger["work_items"][1]["status"], "cancelled");
+    std::fs::write(root.join(".awr/team-binding.json"), "{}").unwrap();
+    assert_eq!(
+        f.get(&format!("{api}/config"))["data"]["work_status_edits"],
+        false
+    );
+    assert_eq!(post(&complete, true).0, 409);
+}

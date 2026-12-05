@@ -95,7 +95,14 @@ same input/mapping arguments. Changed sources, mapping semantics, existing manif
 bytes or ignore contents reject the old preview. Existing clients may omit the new
 flag; semantic preflight still applies. A draft file's original inventory fingerprint
 is still checked; editing a draft requires previewing that edited draft before
-acceptance. Multiple source candidates remain an explicit ambiguity.
+acceptance. A draft that maps a document the secret boundary refuses is rejected
+with that document's `RuleViolation` before the fingerprint check. A refused
+document outside the mapping appears in the draft and in `.awr/intake/inventory.json`
+with `sha256: null` and is named in `observations` without its content; the
+`init --json` preview then adds `refused_documents` with `total`, up to ten
+`{path, line, category}` entries and a `meaning`, and omits the key when nothing was
+refused. Redacting such a document changes the fingerprint. Multiple source candidates
+remain an explicit ambiguity.
 
 Repeated initialization keeps the existing manifest, project/work identities,
 events, sessions and checkpoints. Non-Git projects are supported. Preview can read
@@ -143,7 +150,7 @@ its recorded revision; later events do not make its internally consistent facts 
 Context hashes already bind their source and runtime snapshot identities.
 
 `status --cached`, `ready --cached`, `work show <key> --cached`, `work graph --cached`,
-`object list <kind> --cached` and `search --cached` read the last recorded projections
+`goal coverage --cached`, `object list <kind> --cached` and `search --cached` read the last recorded projections
 without opening business files or writing project files. They explicitly return `read_only: true`,
 `source_refresh_performed: false`, `freshness_basis: last_recorded_source_state` and
 `snapshot.source_currentness_verified: false`. Cached facts do not establish current
@@ -583,7 +590,10 @@ receive `continue`, `decision`, `reason` and `context`; their existing
    and JSON on stdin: `session_id`, `cwd`, `hook_event_name` and optional `turn_id`.
    Events are `SessionStart`, `PostCompact`, `PreCompact`, `Stop`, `SessionEnd`,
    `Interrupt`. Start/PostCompact return context; the others persist a checkpoint
-   for bound work. Without `--work`, the receiver recovers the existing binding;
+   for bound work while that session is active. If the conversation is already
+   bound to a session that is no longer active, these hooks exit successfully and
+   report that continuity was not recorded. They leave the binding pinned and do
+   not create a successor. Without `--work`, the receiver recovers the existing binding;
    an unbound start receives up to 1536 bytes of the action view and a binding command.
    Stable repeated callbacks deduplicate against source state and saved progress.
    Changed progress/source facts can legitimately produce a new checkpoint even with
@@ -596,7 +606,9 @@ receive `continue`, `decision`, `reason` and `context`; their existing
    preserve nonzero diagnostics. Investigate unfinished writes and unknown effects.
 6. Explicitly continue with `session resume` at the current project revision, or
    bind a new native conversation with `client bind --from-session <old-id>`.
-   Continuation refreshes sources and compiles new context before work proceeds;
+   That command belongs to the new conversation. The conversation already pinned
+   to the inactive session cannot run it, and its lifecycle hooks do not fail
+   after the session ends. Continuation refreshes sources and compiles new context before work proceeds;
    stale checkpoints do not authorize replay. Repeating a binding keeps its session.
    A raw resume that already created a successor must be inspected, not retried as a
    new continuation. Native resumption remains a separate, client-supported host action.

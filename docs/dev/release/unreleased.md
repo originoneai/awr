@@ -6,6 +6,15 @@ The Team/Observer changes and standalone library work below remain outside the p
 
 ## Added
 
+- Read-only goal coverage aggregation (`awr goal coverage [--cached]` and MCP `awr_goal_coverage`,
+  negotiable via capability `goal.coverage` and listed under `query.coherent_snapshot`): aggregates
+  declared goals, supporting non-archived works with per-status counts, `uncovered_goal` (in-service
+  `active`/`confirmed` goals with no live non-cancelled work), and `orphan_work` (live works
+  referencing a missing, cancelled, or archived goal) at the project's live `project_revision`.
+  Goals with an unrecognized status (for example a typo such as `activ`) stay listed in `goals` and
+  are omitted from both `uncovered_goal` and `orphan_work`. See
+  [CLI / MCP contract](../reference/cli-mcp-contract.md#goal-coverage).
+
 - The generic Team read adapter (`POST /api/team/read`) now serves the real `work.next`
   response. Upstream's identity-scoped navigation read carries only
   `{ data, project_revision, protocol_version }` — no scope/snapshot attribution
@@ -105,6 +114,16 @@ The Team/Observer changes and standalone library work below remain outside the p
 
 ## Changed
 
+- `awr init` and `awr takeover` stop at the secret boundary only for the documents the intake maps (#661):
+  sources found by conventional name or directory, `README.md` and `AGENTS.md`, `--manifest` sources, or
+  the sources of a reviewed draft. A refused document outside the mapping no longer stops the intake: it is
+  listed by path and size with `sha256: null`, is not read as a source, and is named without its content as
+  `path:line (category)` (ten at most, with the exact count) in a draft observation, in `refused_documents`
+  of the `init --json` preview, and in the takeover record and receipt; plain takeover output prints the
+  count. A finding in a mapped document stops as before. A reviewed draft that maps a refused document stops
+  at it, and a takeover then suggests leaving the file out of the reviewed mapping. Projects without findings
+  get the same draft and output as before.
+
 - Follow-ups of the early digest check: `delivery.integration.prepare` now refuses evidence whose declared output digest or
   stored artifact digest differs from the settled execution's reported output with the same 409 `EvidenceInvalid` reasons,
   digest prefixes and repair as `review.open` (stage `prepare`), instead of the generic refusal; the refusal at an approving
@@ -138,6 +157,20 @@ The Team/Observer changes and standalone library work below remain outside the p
   [delivery integration](../integrations/delivery-integration.md#finalize-only-after-the-integration-is-confirmed).
 
 ## Fixed
+
+- Mapped documentation with empty-or-placeholder environment parameter expansions (such as
+  `token: "${CUBEJS_API_TOKEN:-}"`, `${VAR:?}`, and `${env:AWR_ENGINEERING_TOKEN}`) or
+  `Authorization: Bearer`/`Basic` placeholder headers (such as
+  `"Authorization": "Bearer ${env:AWR_ENGINEERING_TOKEN}"`) is no longer rejected as
+  `labelled_value`. Before, `placeholder()` recognized only bare `$VAR` and `${VAR}`, so
+  Docker Compose / POSIX empty-default expansions like `${CUBEJS_API_TOKEN:-}` in a mapped
+  root `README.md` stopped `awr init` (and `ASSIGNMENT` also matched `{CUBEJS_API_TOKEN:` inside
+  the braces). Non-empty fallback defaults (such as `${VAR:-secret}` or `${VAR:-0}`), message-bearing
+  `${VAR:?msg}`, and non-placeholder `Bearer`/`Basic` values remain rejected, and closing
+  delimiters on quoted placeholders now require a valid token boundary so glued suffixes such as
+  `export PASSWORD="${VAR:-}"secret` or `export PASSWORD=""secret` are caught as well.
+  `SECRET_POLICY_VERSION` moves from 11 to 12 and FTS `POLICY_VERSION` moves from 13 to 14 so
+  existing search caches rebuild on first read.
 
 - A command that needs a live claim now says what to do when the claim is no longer live.
   `claim.renew`, `execution.prepare`, `execution.start` and `delivery.candidate.select` still

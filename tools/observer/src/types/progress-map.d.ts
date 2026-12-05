@@ -18,6 +18,7 @@ declare module 'awr-progress-map/project-map/page.js' {
       lang: string;
       interactive: boolean;
       productOnly?: boolean;
+      timeZone?: string;
     }): { body: string; model: unknown };
   };
   export default page;
@@ -34,6 +35,7 @@ declare module 'awr-progress-map/project-map/interact.js' {
       restore?: unknown;
       commandFor?: (key: string) => string;
       productOnly?: boolean;
+      timeZone?: string;
     }): { state: unknown; destroy(): void };
   };
   export default interaction;

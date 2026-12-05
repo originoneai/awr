@@ -168,7 +168,18 @@ fn summarize_selection(
             })
         });
     let sources = store.sources(project.id)?;
-    let runtime = store.inspect_runtime(project.id, now_millis()?)?;
+    let now = now_millis()?;
+    let runtime = store.inspect_runtime(project.id, now)?;
+    let mut interrupted = store.interrupted_sessions(project.id, readiness.branch_id, now)?;
+    if !scope.is_empty() {
+        interrupted
+            .resumable_now
+            .retain(|s| s.work_key.as_deref().is_some_and(|k| keys.contains(k)));
+        interrupted
+            .resumable_later
+            .retain(|s| s.work_key.as_deref().is_some_and(|k| keys.contains(k)));
+        interrupted.total = interrupted.resumable_now.len() + interrupted.resumable_later.len();
+    }
     let pending = runtime
         .findings
         .iter()
@@ -207,8 +218,7 @@ fn summarize_selection(
     } else {
         None
     };
-    Ok(
-        json!({"view":"summary","schema_version":1,"project":project.name,"project_id":project.id,
+    let mut response = json!({"view":"summary","schema_version":1,"project":project.name,"project_id":project.id,
         "branch_id":readiness.branch_id,"scope":scope,"scope_combination":"intersection","total":selected.len(),"counts":counts,
         "count_basis":"source status; acceptance and delivery are not inferred","project_work_total":works.len(),
         "current":current_briefs,"current_total":current.len(),"progress":progress,
@@ -219,6 +229,9 @@ fn summarize_selection(
         "organization":{"project_state":organization.state,"project_gap_total":organization.gap_total,"project_business_execution_ready":organization.business_execution_ready,"selected_gaps":gaps.iter().take(5).map(|g|json!({"code":g.code,"target":g.target})).collect::<Vec<_>>(),"selected_gap_total":gaps.len()},
         "pending_operations":{"basis":"registered runtime mutation and checkpoint findings, project-wide","total":pending.len(),"items":pending.iter().take(5).map(|f|json!({"code":f.code,"kind":f.object_kind,"id":f.object_id})).collect::<Vec<_>>(),"runtime_attention_total":runtime.findings.len()},
         "omissions":{"current":current.len().saturating_sub(5),"blockers":blocked.len().saturating_sub(5),"selected_gaps":gaps.len().saturating_sub(5),"organization_scan_truncated":organization.truncated,"pending_operations":pending.len().saturating_sub(5),"outside_scope":works.len()-selected.len(),"source_details":sources.len(),"not_fresh_sources":sources.iter().filter(|s|s.freshness!=Freshness::Fresh).count().saturating_sub(5),"text_cap_characters":240,
-            "not_evaluated":["host-private or filesystem-only pending receipts","full evidence verification unless source_sha supplied"],"details":["status (full view)","work show KEY","source list","recovery inspect","host status REQUEST"]}}),
-    )
+            "not_evaluated":["host-private or filesystem-only pending receipts","full evidence verification unless source_sha supplied"],"details":["status (full view)","work show KEY","source list","recovery inspect","host status REQUEST"]}});
+    if interrupted.total > 0 {
+        response["interrupted_sessions"] = json!(interrupted);
+    }
+    Ok(response)
 }

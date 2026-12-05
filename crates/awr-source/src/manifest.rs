@@ -9,6 +9,7 @@ use std::{
 pub const SOURCE_ADAPTERS: &[&str] = &[
     "yaml-ledger-v1",
     "yaml-workstream-ledger-v1",
+    "yaml-directory-v1",
     "markdown-ledger-v1",
     "markdown-heading-v1",
     "markdown-rules-v1",
@@ -62,15 +63,32 @@ pub fn team_enabled_override() -> Result<Option<bool>> {
 }
 
 /// Resolves the Team switch for a project: the environment override first,
-/// then `[team] enabled` in `.awr/project.toml`, otherwise off.
+/// then `.awr/team-binding.json` (or `AWR_TEAM_BINDING_FILE`), then `[team] enabled`
+/// in `.awr/project.toml`, otherwise off.
 pub fn team_enabled(root: &Path) -> Result<bool> {
     if let Some(enabled) = team_enabled_override()? {
         return Ok(enabled);
+    }
+    if has_team_binding(root) {
+        return Ok(true);
     }
     if !root.join(".awr/project.toml").is_file() {
         return Ok(false);
     }
     Ok(Manifest::load(root)?.team.enabled)
+}
+
+/// Whether the project has a binding file for a Team authority.
+pub fn has_team_binding(root: &Path) -> bool {
+    if let Ok(override_path) = std::env::var("AWR_TEAM_BINDING_FILE") {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let resolved = if p.is_absolute() { p } else { root.join(p) };
+            return resolved.is_file();
+        }
+    }
+    root.join(".awr/team-binding.json").is_file()
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -272,9 +290,22 @@ impl Manifest {
             }
             if matches!(
                 source.adapter.as_str(),
-                "yaml-ledger-v1" | "yaml-workstream-ledger-v1" | "markdown-ledger-v1"
+                "yaml-ledger-v1"
+                    | "yaml-workstream-ledger-v1"
+                    | "yaml-directory-v1"
+                    | "markdown-ledger-v1"
             ) {
-                let mapping = crate::LedgerMapping::from_spec(source)?;
+                let mut check_spec = source.clone();
+                if source.adapter == "yaml-directory-v1" {
+                    if let Some(val) = check_spec.options.remove("recursive")
+                        && !val.is_bool()
+                    {
+                        return Err(Error::InvalidInput(
+                            "yaml-directory-v1 option 'recursive' must be a boolean".into(),
+                        ));
+                    }
+                }
+                let mapping = crate::LedgerMapping::from_spec(&check_spec)?;
                 if mapping.ordinary_work_policy.is_some()
                     && (source.domain != "ledger"
                         || self.project.context_profile != ContextProfile::Minimal)

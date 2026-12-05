@@ -10,6 +10,11 @@ mod gates;
 pub use gates::{
     CheckGates, GATES_FILE, GatePolicy, HookGates, VerifyGates, WriteGate, hook_work_path_matches,
 };
+mod git_worktree;
+pub use git_worktree::{
+    GitWorktreeResolution, WORKTREE_ISOLATED_ENV, has_awr_runtime, is_redundant_linked_worktree,
+    resolve_git_main_worktree, resolve_project_root, worktree_isolated_override,
+};
 mod indexer;
 mod ledger_mapping;
 mod limits;
@@ -28,6 +33,7 @@ pub use query_snapshot::{
     verify_read_snapshot,
 };
 mod yaml_create;
+mod yaml_directory;
 mod yaml_edit;
 mod yaml_ledger;
 mod yaml_mutation;
@@ -56,11 +62,14 @@ pub use indexer::{
     preview_index_project, scan_project, source_adapter, source_configuration,
 };
 pub use ledger_mapping::LedgerMapping;
-pub use limits::{MARKDOWN_READ_CAP, YAML_READ_CAP, source_read_cap};
+pub use limits::{
+    MARKDOWN_READ_CAP, SERVER_LEDGER_READ_CAP, YAML_READ_CAP, ledger_size_limit_exceeded,
+    source_read_cap,
+};
 pub use locator::{Locator, SourceSnapshot, fingerprint, read_capped, read_source_capped};
 pub use policy::{
-    ClaimPolicy, DEFAULT_CLAIM_TTL_ENV, DefaultTtl, MAX_CLAIM_TTL_MS, MIN_CLAIM_TTL_MS,
-    POLICY_FILE, POLICY_VERSION, SecretsPolicy, parse_default_ttl,
+    ClaimPolicy, DEFAULT_CLAIM_TTL_ENV, DefaultTtl, MAX_ACTIVE_CLAIMS_CAP, MAX_CLAIM_TTL_MS,
+    MIN_CLAIM_TTL_MS, POLICY_FILE, POLICY_VERSION, SecretsPolicy, parse_default_ttl,
 };
 pub use publish_prep::{
     DEFAULT_COMPLETION_POLICY, FieldDiff, PARSER_VERSION, PublishPackageFile, PublishPrepOptions,
@@ -72,8 +81,8 @@ pub use publish_prep::{
 mod safe_fs;
 pub use manifest::{
     ContextProfile, Manifest, ProjectConfig, RESERVED_INTAKE_FILES, SOURCE_ADAPTERS, SourceSpec,
-    TEAM_DISABLED_MESSAGE, TEAM_ENABLED_ENV, TeamConfig, is_runtime_owned_path, minimal_context,
-    team_enabled, team_enabled_override,
+    TEAM_DISABLED_MESSAGE, TEAM_ENABLED_ENV, TeamConfig, has_team_binding, is_runtime_owned_path,
+    minimal_context, team_enabled, team_enabled_override,
 };
 pub use markdown::{
     MarkdownHeadingAdapter, MarkdownRulesAdapter, MarkdownSection, markdown_sections,
@@ -97,6 +106,7 @@ pub use source_concurrency::{
 pub use yaml_create::{
     PreparedWorkCreation, prepare_work_creation, prepare_work_creation_with_fields,
 };
+pub use yaml_directory::YamlDirectoryAdapter;
 pub use yaml_ledger::{YamlLedgerAdapter, YamlWorkstreamLedgerAdapter};
 pub use yaml_mutation::{
     PreparedYamlMutation, parse_mutation_projection, prepare_yaml_mutation,

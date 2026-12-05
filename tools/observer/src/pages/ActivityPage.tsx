@@ -1,39 +1,58 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
-import { Alert, Badge, Button, Card, Col, Descriptions, Row, Select, Space, Table, Tabs, Typography, theme } from 'antd';
-import { useMemo, type HTMLAttributes } from 'react';
+import { Button } from 'antd';
+import { useMemo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link, useSearchParams } from 'react-router';
+import { Link, useNavigate, useSearchParams } from 'react-router';
 
-import { badgeStatusOf } from '../components/ToneBadge';
-import { ObservationEmpty, ObservationForbidden, PartialFailure } from '../components/states';
+import { FreshnessBadge } from '../components/FreshnessBadge';
+import { DataTable, type DataTableRow } from '../components/display/DataTable';
+import { DetailPanel } from '../components/display/DetailPanel';
+import { KeyValueTable } from '../components/display/KeyValueTable';
+import { Notice } from '../components/display/Notice';
+import { PageHeader } from '../components/display/PageHeader';
+import { SegmentedControl } from '../components/display/SegmentedControl';
+import { Section } from '../components/display/Section';
+import { ObservationForbidden } from '../components/states';
 import {
   absoluteTimeText,
-  actorAliases,
-  ageText,
+  compactTimeText,
   describeUnknown,
   foldOperations,
   operationWord,
   statusWord,
   workLabel,
   type OperationEvent,
-  type SemanticTone,
 } from '../core/observation';
+import { readsAsName } from '../core/observation/owner';
+import {
+  ACTIVITY_CATEGORIES,
+  activityCategoryOf,
+  type ActivityCategory,
+} from '../i18n/activity-categories';
 import { activityListQueryOptions, capabilitiesQueryOptions, type ActivityKind } from '../lib/activity';
 import { isAuthError } from '../lib/api';
-import { projectsQueryOptions } from '../lib/queries';
+import { readClockOffsetUnixMs, referenceNowUnixMs, useDisplayTimeZone } from '../lib/display-clock';
+import { overviewModelQueryOptions, projectsQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
-import { craftSelectionStyle } from '../theme';
+import { taskPath } from '../lib/task-path';
+import type { TeamProject } from '../lib/types';
+import { craftTokens } from '../theme';
+import './ActivityPage.css';
 
-type ActivityTab = ActivityKind | 'access';
+type ActivityFilter = ActivityCategory | 'all';
 
-/** The pause after which two records no longer read as one stretch of work (owner decision). */
-const PAUSE_THRESHOLD_MS = 30 * 60 * 1000;
-/** Stand-in value of the first entry of a filter list: no filter. */
-const ALL = '__all__';
+interface ResolvedTask {
+  title: string;
+  href: string;
+}
 
-function tabOf(value: string | null): ActivityTab {
-  return value === 'requests' || value === 'access' ? value : 'development';
+function kindOf(value: string | null): ActivityKind {
+  return value === 'requests' ? 'requests' : 'development';
+}
+
+function categoryOf(value: string | null): ActivityFilter {
+  return (ACTIVITY_CATEGORIES as readonly string[]).includes(value ?? '') ? value as ActivityCategory : 'all';
 }
 
 function limitOf(value: string | null) {
@@ -42,17 +61,29 @@ function limitOf(value: string | null) {
   return Number.isSafeInteger(parsed) ? Math.min(parsed, 100) : 50;
 }
 
-/** Bounded object activity, not the deferred full ops-audit/export surface. */
+function projectName(project: TeamProject, language: string, fallback: string) {
+  const title = typeof project.title === 'string' && project.title.trim() !== project.key ? project.title.trim() : null;
+  if (!title) return fallback;
+  const label = workLabel(title, { language, recordedTitle: true, fallback });
+  return label.kind === 'named' ? label.text : fallback;
+}
+
+function StateMessage({ children, testId }: { children: ReactNode; testId: string }) {
+  return <div className="activity-state" data-testid={testId}>{children}</div>;
+}
+
+/** Prototype activity(): heading, project/category filters, one ledger block and its collection note. */
 export function ActivityPage() {
   const { t, i18n } = useTranslation();
-  const { token } = theme.useToken();
+  const language = i18n.language;
+  const navigate = useNavigate();
   const { revoked } = useRevocation();
   const { projectKey } = useScope();
   const [searchParams, setSearchParams] = useSearchParams();
   const projects = useQuery(projectsQueryOptions(revoked));
   const project = projectKey ?? searchParams.get('project') ?? projects.data?.projects[0]?.key ?? '';
-  const tab = tabOf(searchParams.get('kind'));
-  const kind: ActivityKind = tab === 'requests' ? 'requests' : 'development';
+  const kind = kindOf(searchParams.get('kind'));
+  const category = categoryOf(searchParams.get('category'));
   const limit = limitOf(searchParams.get('limit'));
   const capabilities = useQuery(capabilitiesQueryOptions(project, revoked));
   const identity = capabilities.data?.result.identity;
@@ -68,256 +99,254 @@ export function ActivityPage() {
     ...activityOptions,
     enabled: activityOptions.enabled && !waitingForActorIdentity,
   });
-  const language = i18n.language;
+  // This existing composed read supplies task titles and registered member names. No new bridge route.
+  const context = useQuery({
+    ...overviewModelQueryOptions(project || null, revoked),
+    enabled: Boolean(project) && !revoked,
+  });
+
   const folded = useMemo(() => foldOperations(
     (activity.data?.pages ?? []).flatMap((page) => page.data.items),
-    { language, gapThresholdMs: PAUSE_THRESHOLD_MS },
+    { language, gapThresholdMs: 30 * 60 * 1000 },
   ), [activity.data, language]);
-  const rows = tab === 'access' ? folded.uniqueEvents.filter((item) => item.action === 'access.changed') : folded.uniqueEvents;
+  const events = useMemo(
+    () => folded.uniqueEvents.filter((item) => category === 'all' || activityCategoryOf(item.action) === category),
+    [folded.uniqueEvents, category],
+  );
   const firstPage = activity.data?.pages[0]?.data;
-  const aliases = useMemo(() => actorAliases(
-    folded.uniqueEvents.map((item) => item.actor_id),
-    { language, selfActorId: identity?.actor_id },
-  ), [folded, language, identity?.actor_id]);
-  const workOptions = useMemo(() => {
-    let unnamed = 0;
-    return Array.from(new Set(folded.uniqueEvents.map((item) => item.work_id).filter((id): id is string => Boolean(id))))
-      .map((value) => {
-        const label = workLabel(value, { language });
-        if (label.kind === 'unnamed') unnamed += 1;
-        return { value, label: label.kind === 'unnamed' ? `${label.text} ${unnamed}` : label.text };
-      });
-  }, [folded, language]);
-  const actorOptions = useMemo(() => {
-    const entries = projectAudit
-      ? aliases.entries
-      : aliases.entries.filter((entry) => entry.actorId === identity?.actor_id);
-    return entries.map((entry) => ({ value: entry.actorId, label: entry.label }));
-  }, [aliases, projectAudit, identity?.actor_id]);
+  const contextData = context.data?.project === project ? context.data : undefined;
+  const taskById = useMemo(() => new Map(
+    (contextData?.input.tasks.items ?? []).flatMap((task) => typeof task.id === 'string' && task.id ? [[task.id, task] as const] : []),
+  ), [contextData]);
+  const selectedEvent = folded.uniqueEvents.find((item) => item.id === searchParams.get('event'));
+  // Display clock (AWR-PPO-079): the reference is this page's own overview read's
+  // derivation clock walked forward with real time, and the zone is the deployment's
+  // pinned display zone (canonical demo: UTC; otherwise the viewer's). The browser clock
+  // itself is only the fallback while no read has answered.
+  const nowUnixMs = referenceNowUnixMs(readClockOffsetUnixMs(contextData));
+  const timeZone = useDisplayTimeZone();
 
-  function updateFilter(key: 'work' | 'actor', value?: string) {
+  function changeProject(nextProject: string) {
     const next = new URLSearchParams(searchParams);
-    if (value) next.set(key, value);
-    else next.delete(key);
+    next.set('project', nextProject);
+    next.set('scope', nextProject);
+    for (const key of ['category', 'event', 'work', 'actor']) next.delete(key);
+    setSearchParams(next);
+  }
+
+  function changeCategory(nextCategory: string) {
+    const next = new URLSearchParams(searchParams);
+    if (nextCategory === 'all') next.delete('category');
+    else next.set('category', nextCategory);
     next.delete('event');
     setSearchParams(next);
   }
 
-  const selectedEvent = rows.find((item) => item.id === searchParams.get('event'));
-  function selectEvent(id: string | undefined) {
-    if (!id) return;
-    const next = new URLSearchParams(searchParams);
-    next.set('event', id);
-    setSearchParams(next);
+  function actorText(event: OperationEvent): string {
+    // AWR-PPD-055: the audit record carries its own identity disclosure. The person's
+    // display name is the fact; a machine identifier in that field is never shown as a
+    // name. The client is named only when the record discloses it (AWR-PPD-062: the name
+    // the client registered for itself). The sentence form follows the recorded actor
+    // kind: an Agent's run reads "client (name)", a person acting through a client reads
+    // "name (via client)". Every real request carries a client id, so that id cannot
+    // tell the two apart. Without a recorded kind the record cannot say who acted, so
+    // only the person's name shows.
+    const recordedName = typeof event.actor?.display_name === 'string' ? event.actor.display_name.trim() : '';
+    const placeholder = /\b(?:undefined|null|NaN)\b/i;
+    const name = recordedName && readsAsName(recordedName) && !placeholder.test(recordedName)
+      ? recordedName : t('activity.unregisteredName');
+    const recordedClient = typeof event.client?.display_name === 'string' ? event.client.display_name.trim() : '';
+    if (!recordedClient || !readsAsName(recordedClient) || placeholder.test(recordedClient)) return name;
+    if (event.actor?.kind === 'agent') return t('activity.actorByClient', { client: recordedClient, name });
+    if (event.actor?.kind === 'human') return t('activity.actorViaClient', { client: recordedClient, name });
+    return name;
   }
 
-  if (revoked || isAuthError(projects.error) || isAuthError(activity.error) || isAuthError(capabilities.error)) {
+  function taskFor(workId: string | null): ResolvedTask | null {
+    if (!workId) return null;
+    const task = taskById.get(workId);
+    if (!task) return null;
+    const recorded = typeof task.title === 'string' && task.title.trim() && task.title.trim() !== workId ? task.title.trim() : null;
+    const title = recorded
+      ? workLabel(recorded, { language, recordedTitle: true, fallback: t('activity.unregisteredTask') }).text
+      : t('activity.unregisteredTask');
+    return { title, href: taskPath(project, workId) };
+  }
+
+  if (revoked || isAuthError(projects.error) || isAuthError(activity.error)
+    || isAuthError(capabilities.error) || isAuthError(context.error)) {
     return <ObservationForbidden />;
   }
-  if (actorParam && capabilities.isError) {
-    return (
-      <Card>
-        <div data-testid="activity-identity-error">
-          <Alert
-            type="error"
-            showIcon
-            message={t('activity.identityReadFailed')}
-            action={<Button data-testid="activity-identity-retry" onClick={() => void capabilities.refetch()}>{t('activity.identityRetry')}</Button>}
-          />
-        </div>
-      </Card>
-    );
-  }
-  if (projects.isPending || (project && activity.isPending)) return <Card>{t('common.loading')}</Card>;
-  if (projects.isError) return <PartialFailure errorCode="ActivityProjectsError">{null}</PartialFailure>;
-  if (activity.isError) return <PartialFailure errorCode="ActivityReadError">{null}</PartialFailure>;
 
-  const nowUnixMs = Date.now();
-  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const workLink = (workId: string) => `/projects/${encodeURIComponent(project)}?tab=acceptance&work=${encodeURIComponent(workId)}`;
-  const scopeNote = firstPage?.scope === 'project' ? t('activity.scopeProject')
-    : firstPage?.scope === 'self' ? t('activity.scopeSelf')
-      : t('activity.scopeUnknown');
-  const noChatOrToolIo = firstPage?.chat_text_collected === false && firstPage?.tool_io_collected === false;
-  const retentionCount = firstPage?.request_retention === 'oldest_pruned_soft_capacity' && typeof firstPage?.request_retention_capacity === 'number'
-    ? firstPage.request_retention_capacity : null;
+  const projectOptions = (projects.data?.projects ?? []).map((item) => ({
+    value: item.key,
+    label: projectName(item, language, t('activity.unregisteredProject')),
+  }));
+  const categoryOptions = [
+    { value: 'all', label: t('activity.categories.all') },
+    ...ACTIVITY_CATEGORIES.map((item) => ({ value: item as string, label: t(`activity.categories.${item}`) })),
+  ];
+  const scopeNote = firstPage?.scope === 'self' ? t('activity.scopeSelf')
+    : firstPage?.scope === 'project' || !activity.data ? null : t('activity.scopeUnknown');
+  const retentionCount = kind === 'requests' && firstPage?.request_retention === 'oldest_pruned_soft_capacity'
+    && typeof firstPage.request_retention_capacity === 'number' ? firstPage.request_retention_capacity : null;
   const foldNotes = Array.from(new Map(
     folded.disclosures.filter((item) => item.code !== 'time-gap').map((item) => [item.code, item]),
   ).values());
+  const taskCoverage = contextData?.coverage.tasks.status ?? contextData?.input.tasks.coverage;
+  const memberCoverage = contextData?.coverage.members.status ?? contextData?.input.members.coverage;
+  // The prototype's footnote is one sentence; read problems still get their quiet lines.
+  // A completed, project-scoped read with complete context says nothing more.
+  const coverageNote = context.isError ? t('activity.contextFailed')
+    : !contextData ? null
+      : taskCoverage === 'partial' || memberCoverage === 'partial' ? t('activity.coveragePartial')
+        : taskCoverage !== 'complete' || memberCoverage !== 'complete' ? t('activity.coverageUnread')
+          : null;
+  const FRESHNESS_PLANES = ['report_received', 'authoritative', 'page_read'] as const;
+  const freshnessNeedsNote = contextData != null && FRESHNESS_PLANES
+    .some((plane) => ['stale', 'failed'].includes(contextData.freshness?.[plane]?.status ?? ''));
+  const initialLoading = projects.isPending || waitingForActorIdentity || Boolean(project) && activity.isPending;
+  const initialFailure = !initialLoading && (projects.isError || activity.isError && !activity.data || actorParam && capabilities.isError);
 
-  function renderResult(value: unknown) {
-    const word = statusWord(value, { language, field: 'result' });
-    const tone: SemanticTone = value === 'unknown' ? 'warning' : word.tone;
-    return <Badge status={badgeStatusOf(tone)} text={word.text} />;
-  }
+  const tableRows: DataTableRow[] = events.map((event, index) => {
+    const task = taskFor(event.work_id);
+    const validTime = Number.isFinite(event.created_at_unix_ms);
+    const when = validTime
+      ? compactTimeText(event.created_at_unix_ms, { language, nowUnixMs, timeZone })
+      : t('activity.timeNotRecorded');
+    const exact = validTime ? absoluteTimeText(event.created_at_unix_ms, { language, timeZone }).text : undefined;
+    const actor = actorText(event);
+    const action = operationWord(event.action, { language }).text;
+    const actionText = event.result === 'unknown' ? `${action} · ${t('activity.unknownResult')}` : action;
+    const workText = event.work_id ? task?.title ?? t('activity.unregisteredTask') : t('activity.wholeProject');
+    return {
+      key: event.id || `activity-row-${index}`,
+      onOpen: task ? () => navigate(task.href) : undefined,
+      cells: [
+        <span className="activity-ellipsis activity-time" title={exact}>{when}</span>,
+        <span className="activity-ellipsis activity-actor" title={actor}>{actor}</span>,
+        <span className="activity-ellipsis activity-action" title={actionText}>{actionText}</span>,
+        task ? (
+          <Link className="activity-ellipsis activity-task-link" to={task.href} title={task.title}>{task.title}</Link>
+        ) : <span className="activity-ellipsis activity-task-empty">{workText}</span>,
+      ],
+    };
+  });
 
-  function renderDetail(event: OperationEvent) {
-    const action = operationWord(event.action, { language });
-    const when = ageText(event.created_at_unix_ms, { language, nowUnixMs, timeZone });
-    const exact = absoluteTimeText(event.created_at_unix_ms, { language });
-    const work = workLabel(event.work_id, { language });
+  function detail(event: OperationEvent) {
+    const task = taskFor(event.work_id);
+    const action = operationWord(event.action, { language }).text;
+    const validTime = Number.isFinite(event.created_at_unix_ms);
+    const when = validTime
+      ? compactTimeText(event.created_at_unix_ms, { language, nowUnixMs, timeZone })
+      : t('activity.timeNotRecorded');
+    const exact = validTime ? absoluteTimeText(event.created_at_unix_ms, { language, timeZone }).text : undefined;
+    const result = statusWord(event.result, { language, field: 'result' }).text;
     const unknown = describeUnknown({ result: event.result, unknown_means: firstPage?.unknown_means, language });
     return (
-      <Space direction="vertical" size={12} style={{ width: '100%' }} data-testid="activity-event-detail">
-        <Typography.Title level={5} style={{ margin: 0 }} data-testid="activity-event-action">{action.text}</Typography.Title>
-        <Descriptions
-          size="small"
-          column={1}
-          items={[
-            { key: 'actor', label: t('activity.detailActor'), children: <span data-testid="activity-event-actor">{aliases.labelOf(event.actor_id)}</span> },
-            {
-              key: 'work',
-              label: t('activity.detailWork'),
-              children: <span data-testid="activity-event-work">{work.text}</span>,
-            },
-            { key: 'result', label: t('activity.detailResult'), children: <span data-testid="activity-event-result">{renderResult(event.result)}</span> },
-            { key: 'time', label: t('activity.detailTime'), children: <span data-testid="activity-event-time" title={exact.text}>{when.text}</span> },
-          ]}
-        />
+      <div data-testid="activity-event-detail">
         {unknown.isUnknown ? (
-          <Alert
-            type="warning"
-            showIcon
-            message={t('activity.unknownResult')}
-            description={<span data-testid="activity-unknown-result">{unknown.disclosure}</span>}
-          />
+          <Notice tone="warning" title={t('activity.unknownResult')}>
+            <span data-testid="activity-unknown-result">{unknown.disclosure}</span>
+          </Notice>
         ) : null}
-        {event.work_id ? (
-          <Link data-testid="activity-event-outcome-link" to={workLink(event.work_id)}>{t('activity.openOutcome')} →</Link>
-        ) : null}
-      </Space>
+        <KeyValueTable items={[
+          { key: 'actor', label: t('activity.detailActor'), value: <span data-testid="activity-event-actor">{actorText(event)}</span> },
+          { key: 'action', label: t('activity.action'), value: <span data-testid="activity-event-action">{action}</span> },
+          { key: 'work', label: t('activity.detailWork'), value: <span data-testid="activity-event-work">{event.work_id ? task?.title ?? t('activity.unregisteredTask') : t('activity.wholeProject')}</span> },
+          { key: 'result', label: t('activity.detailResult'), value: <span data-testid="activity-event-result">{result}</span> },
+          { key: 'time', label: t('activity.detailTime'), value: <span data-testid="activity-event-time" title={exact}>{when}</span> },
+        ]} />
+        {task ? <div className="activity-detail-outcome"><Link data-testid="activity-event-outcome-link" to={task.href}>{t('activity.openOutcome')} →</Link></div> : null}
+      </div>
     );
   }
 
-  return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }} data-testid="page-activity">
-      <div>
-        <Typography.Title level={4} style={{ margin: 0 }}>{t('activity.title')}</Typography.Title>
-        <Typography.Text type="secondary">{t('activity.subtitle')}</Typography.Text>
-      </div>
-      <Card size="small">
-        <Tabs
-          activeKey={tab}
-          onChange={(key) => {
-            const next = new URLSearchParams(searchParams);
-            next.set('kind', key);
-            next.delete('event');
-            setSearchParams(next);
-          }}
-          items={[
-            { key: 'development', label: t('activity.development') },
-            { key: 'requests', label: t('activity.requests') },
-            { key: 'access', label: t('activity.access') },
-          ]}
-        />
-        <Space size={12} wrap style={{ marginBottom: 12 }}>
-          <Select
-            aria-label={t('activity.workFilter')}
-            data-testid="activity-work-filter"
-            value={workFilter ?? ALL}
-            style={{ minWidth: 190, maxWidth: 320 }}
-            onChange={(value) => updateFilter('work', value === ALL ? undefined : value)}
-            options={[{ value: ALL, label: t('activity.workFilter') }, ...workOptions]}
-          />
-          <Select
-            aria-label={t('activity.actorFilter')}
-            data-testid="activity-actor-filter"
-            value={actorFilter ?? ALL}
-            style={{ minWidth: 190, maxWidth: 320 }}
-            onChange={(value) => updateFilter('actor', value === ALL ? undefined : value)}
-            options={[{ value: ALL, label: t('activity.actorFilter') }, ...actorOptions]}
-          />
-          {capabilities.isSuccess && actorParam && !actorFilter && !projectAudit ? (
-            <Typography.Text type="warning" data-testid="activity-self-filter-note">{t('activity.selfFilterNote')}</Typography.Text>
-          ) : null}
-        </Space>
-        {tab === 'access' ? (
-          <Typography.Paragraph type="secondary" data-testid="activity-access-note">{t('activity.accessNote')}</Typography.Paragraph>
-        ) : null}
-        {rows.length === 0 ? <ObservationEmpty /> : (
-          <Row gutter={[16, 16]}>
-            <Col xs={24} xl={16}>
-              <Table<OperationEvent>
-                size="small"
-                rowKey={(record, index) => record.id ?? `row-${index}`}
-                pagination={false}
-                scroll={{ x: 640 }}
-                dataSource={rows}
-                onRow={(record) => ({
-                  'data-testid': 'activity-row',
-                  onClick: () => selectEvent(record.id),
-                  style: craftSelectionStyle(token, Boolean(record.id) && record.id === selectedEvent?.id),
-                } as HTMLAttributes<HTMLElement>)}
-                columns={[
-                  {
-                    title: t('activity.time'), dataIndex: 'created_at_unix_ms', width: 150,
-                    render: (value) => ageText(value, { language, nowUnixMs, timeZone }).text,
-                  },
-                  {
-                    title: t('activity.actor'), dataIndex: 'actor_id', width: 120,
-                    render: (value: string) => projectAudit || value === identity?.actor_id ? (
-                      <Button
-                        type="link"
-                        style={{ padding: 0 }}
-                        data-testid={`activity-actor-${value}`}
-                        onClick={(event) => { event.stopPropagation(); updateFilter('actor', value); }}
-                      >
-                        {aliases.labelOf(value)}
-                      </Button>
-                    ) : <Typography.Text>{aliases.labelOf(value)}</Typography.Text>,
-                  },
-                  { title: t('activity.action'), dataIndex: 'action', width: 170, render: (value) => operationWord(value, { language }).text },
-                  {
-                    title: t('activity.work'), dataIndex: 'work_id', width: 170,
-                    render: (value: string | null | undefined, record) => {
-                      const label = workLabel(value, { language });
-                      return value ? (
-                        <Link data-testid={`activity-work-link-${value}`} to={workLink(value)} onClick={(event) => event.stopPropagation()}>
-                          {label.text}
-                        </Link>
-                      ) : <span data-testid={`activity-work-empty-${record.id}`}>{label.text}</span>;
-                    },
-                  },
-                  { title: t('activity.result'), dataIndex: 'result', width: 110, render: (value) => renderResult(value) },
-                ]}
-              />
-            </Col>
-            <Col xs={24} xl={8}>
-              <div style={{ position: 'sticky', top: 16 }}>
-                <Card size="small" title={t('activity.detail')}>
-                  {selectedEvent ? renderDetail(selectedEvent) : <Typography.Text type="secondary">{t('activity.selectEvent')}</Typography.Text>}
-                </Card>
-              </div>
-            </Col>
-          </Row>
-        )}
-        <Space direction="vertical" size={4} style={{ marginTop: 12, width: '100%' }}>
-          <Typography.Text type="secondary" data-testid="activity-count">{t('activity.shown', { count: rows.length })}</Typography.Text>
+  const footer = (
+    <div className="activity-pnote">
+      <div data-testid="activity-collection-limits">{t('activity.collectionNote')}</div>
+      {scopeNote || coverageNote ? (
+        <div className="activity-scope-line">
+          {scopeNote ? <span data-testid="activity-scope">{scopeNote}</span> : null}
+          {scopeNote && coverageNote ? <span aria-hidden>·</span> : null}
+          {coverageNote ? <span data-testid="activity-coverage">{coverageNote}</span> : null}
+        </div>
+      ) : null}
+      {retentionCount != null ? <div className="activity-retention" data-testid="activity-retention">{t('activity.retention', { count: retentionCount })}</div> : null}
+      {capabilities.isSuccess && actorParam && !actorFilter && !projectAudit ? <div className="activity-self-filter-note" data-testid="activity-self-filter-note">{t('activity.selfFilterNote')}</div> : null}
+      {foldNotes.map((note) => <div className="activity-fold-note" key={note.code} data-testid={`activity-note-${note.code}`}>{note.text}</div>)}
+      {activity.hasNextPage || freshnessNeedsNote ? (
+        <div className="activity-footer-controls">
           {activity.hasNextPage ? (
             <Button
+              className="activity-load-earlier"
               data-testid="activity-load-earlier"
               loading={activity.isFetchingNextPage}
-              onClick={() => activity.fetchNextPage()}
-              style={{ alignSelf: 'flex-start' }}
+              onClick={() => void activity.fetchNextPage()}
             >
               {t('activity.loadEarlier')}
             </Button>
           ) : null}
-        </Space>
-      </Card>
-      <Card size="small">
-        <Space direction="vertical" size={4} style={{ width: '100%' }}>
-          <Typography.Text type="secondary" data-testid="activity-scope">{scopeNote}</Typography.Text>
-          {noChatOrToolIo ? <Typography.Text type="secondary" data-testid="activity-collection-limits">{t('activity.noChatOrToolIo')}</Typography.Text> : null}
-          {tab === 'requests' && retentionCount != null ? (
-            <Typography.Text type="secondary" data-testid="activity-retention">{t('activity.retention', { count: retentionCount })}</Typography.Text>
-          ) : null}
-          <Typography.Text type="secondary" data-testid="activity-operators-note">{t('activity.operatorsNote')}</Typography.Text>
-          {foldNotes.map((note) => (
-            <Typography.Text key={note.code} type="secondary" data-testid={`activity-note-${note.code}`}>{note.text}</Typography.Text>
-          ))}
-        </Space>
-      </Card>
-    </Space>
+          {freshnessNeedsNote ? <div className="activity-freshness"><FreshnessBadge freshness={contextData?.freshness} /></div> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+
+  return (
+    <div className="activity-page" data-testid="page-activity">
+      <PageHeader title={t('activity.title')} subtitle={t('activity.subtitle')} />
+      <div className="activity-filters">
+        <SegmentedControl
+          className="activity-segment"
+          optionClassName="activity-segment-option"
+          label={t('activity.project')}
+          value={project}
+          options={projectOptions}
+          onChange={changeProject}
+          testId="activity-project-filter"
+        />
+        <SegmentedControl
+          className="activity-segment"
+          optionClassName="activity-segment-option"
+          label={t('activity.category')}
+          value={category}
+          options={categoryOptions}
+          onChange={changeCategory}
+          testId="activity-category-filter"
+        />
+      </div>
+      {/* The prototype's block-head reads [h2][8px][count][auto]; the count sits beside the
+          title, not inside it, so the measured title stays the h2's own box. */}
+      <Section
+        title={t('activity.sectionTitle')}
+        extra={activity.data ? <span className="obs-section-count activity-section-count">{events.length}</span> : undefined}
+        className="activity-section"
+      >
+        {initialLoading ? <StateMessage testId="activity-loading">{t('activity.readLoading')}</StateMessage>
+          : initialFailure ? (
+            <StateMessage testId="activity-read-error">
+              <Notice
+                tone="warning"
+                title={t('activity.readFailed')}
+                extra={<Button data-testid="activity-retry" onClick={() => void (actorParam && capabilities.isError ? capabilities.refetch() : projects.isError ? projects.refetch() : activity.refetch())}>{t('activity.retry')}</Button>}
+              >{null}</Notice>
+            </StateMessage>
+          ) : (
+            <>
+              {activity.isError && activity.data ? <div className="activity-partial" data-testid="activity-partial"><Notice tone="warning">{t('activity.partialRead')}</Notice></div> : null}
+              {events.length === 0 ? <StateMessage testId="activity-empty">{t('activity.empty')}</StateMessage>
+                : <div className="activity-table"><DataTable columns={[
+                  { key: 'time', title: t('activity.time'), width: craftTokens.activity.columnTime, numeric: true },
+                  { key: 'actor', title: t('activity.actor'), width: craftTokens.activity.columnActor },
+                  { key: 'action', title: t('activity.action') },
+                  { key: 'work', title: t('activity.work'), width: craftTokens.activity.columnTask, hideOnSmall: true },
+                ]} rows={tableRows} /></div>}
+            </>
+          )}
+        {footer}
+      </Section>
+      {selectedEvent ? <DetailPanel tabs={[{ key: 'detail', label: t('activity.detail'), content: detail(selectedEvent) }]} /> : null}
+    </div>
   );
 }

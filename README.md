@@ -85,7 +85,7 @@ version-bound evidence, a [shared HTTP MCP service](docs/dev/reference/mcp-servi
 for multiple clients/projects, and Personal Workspace file exchange.
 
 This release adds **a bundled local Project Hub and Project Progress Overview**,
-with searchable project cards, three progress views, table filters and sorting,
+with searchable project cards, daily action queues, three progress graphs, table filters and sorting,
 offline exports, and one recoverable background service. Optional work definitions
 and governance help keep decomposition, admission and rework tied to the goal.
 Team surfaces are compiled in but **off by default**; see the
@@ -237,8 +237,9 @@ path and provides instructions for your Agent. **Delete** hides a card persisten
 Use **Refresh projects** when needed; the list does not poll every minute.
 
 Opening a project reads its latest recorded SQLite state. **Sync project sources**
-is the explicit action for importing source-file changes. The local workspace is
-an observation surface; your Agent continues to manage work through CLI/MCP.
+is the explicit action for importing source-file changes. On `main`, select **Change task status**
+beside the current status to cancel a task or confirm completion for work covered
+by the project’s ordinary-work policy.
 
 ## Architecture
 

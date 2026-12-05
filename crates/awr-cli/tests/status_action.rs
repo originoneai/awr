@@ -229,7 +229,11 @@ fn daily_queue_keeps_continuation_separate_from_claims_and_historical_noise() {
             .iter()
             .any(|g| g["code"] == "missing_dependency")
     );
-    assert!(!value.to_string().contains("H139"));
+    // Check exact JSON key and title rather than bare substring "H139", which can randomly occur
+    // inside a generated Crockford Base32 ULID (~1 in 2,000 runs).
+    let serialized = value.to_string();
+    assert!(!serialized.contains("\"H139\""));
+    assert!(!serialized.contains("Earlier section 139"));
     assert!(serde_json::to_vec(&value).unwrap().len() < 12_000);
     assert_eq!(f.revision(), revision);
     assert_eq!(fs::read(f.root.join("work.yaml")).unwrap(), before);

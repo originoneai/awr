@@ -608,7 +608,18 @@ fn upsert_projection(
         .optional()
         .map_err(db_error)?;
     value["revision"] = if let Some((id, owner, revision, previous, active)) = existing {
-        if owner.as_deref() != Some(&source.id.to_string()) || value["id"] != json!(id) {
+        if active && (owner.as_deref() != Some(&source.id.to_string()) || value["id"] != json!(id))
+        {
+            return Err(Error::SourceConflict(format!(
+                "{name} {} already has a different source or identity",
+                value["external_key"]
+            )));
+        }
+        if !active && owner.as_deref() != Some(&source.id.to_string()) {
+            // Relocating a retired entity (e.g. ledger archive or shard migration)
+            // preserves its stable ID and transfers source_id cleanly.
+            value["id"] = json!(id);
+        } else if value["id"] != json!(id) {
             return Err(Error::SourceConflict(format!(
                 "{name} {} already has a different source or identity",
                 value["external_key"]

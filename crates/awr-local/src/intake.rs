@@ -19,7 +19,7 @@ pub(crate) fn describe(project: LocalProject) -> Value {
         ProjectState::Discovered => (
             "project_has_no_awr_runtime",
             vec!["init", "--json"],
-            "Preview existing sources. Use the actual user request as the goal when available; retain unknown goals. Review the returned source mapping and accept only its current preview, then inspect readiness.",
+            "Preview existing sources with `awr init --json` (or run `awr takeover --json` for an existing repository without AWR sources). Use the actual user request as the goal when available; retain unknown goals. Review the returned source mapping and accept only its current preview, then inspect readiness.",
         ),
         ProjectState::Attention => (
             "project_runtime_requires_inspection",
@@ -33,12 +33,22 @@ pub(crate) fn describe(project: LocalProject) -> Value {
         root.to_string_lossy().into_owned(),
     ];
     argv.extend(command.into_iter().map(str::to_owned));
+    let alternatives = if matches!(project.state, ProjectState::Discovered) {
+        vec![json!({
+            "when": "existing_repository_without_awr_sources",
+            "argv": ["awr", "--project", root.to_string_lossy(), "takeover", "--json"],
+            "instruction": "Run guarded repository takeover to inspect an existing codebase and draft reviewable goals and work items before initializing."
+        })]
+    } else {
+        vec![]
+    };
     json!({
         "ok":true,"read_only":true,"project":project,
         "guidance":{
             "condition":condition,
             "basis":{"manifest_present":root.join(".awr/project.toml").is_file(),"database_present":root.join(".awr/state.db").is_file(),"goal_inferred":false},
             "next_action":{"argv":argv,"instruction":action},
+            "alternatives":alternatives,
             "recheck":{"trigger":"after initialization, source organization, runtime repair or directory availability changes","argv":["awr","--project",root,"overview","inspect","--json"]}
         }
     })
@@ -57,6 +67,7 @@ mod tests {
         assert!(value["project"]["project_id"].is_null());
         assert_eq!(value["guidance"]["basis"]["goal_inferred"], false);
         assert_eq!(value["guidance"]["next_action"]["argv"][3], "init");
+        assert_eq!(value["guidance"]["alternatives"][0]["argv"][3], "takeover");
         assert!(!root.join(".awr").exists());
         std::fs::create_dir(root.join(".awr")).unwrap();
         let repair = project_intake(&root).unwrap();

@@ -96,7 +96,9 @@ const VALID_QUERIES = {
   'planning.candidates': { workstream_id: 'stream', limit: 5, max_context_bytes: 65536 },
   'sources.inspect': { work_id: 'WORK', workstream_id: 'stream', limit: 5, max_context_bytes: 65536 },
   'documents.list': { work_id: 'WORK', workstream_id: 'stream', search: 'guide', limit: 5, max_context_bytes: 65536 },
+  'document.history': { source_path: 'docs/GOALS.md', work_id: 'WORK', max_context_bytes: 65536 },
   'decisions.list': { work_id: 'WORK', workstream_id: 'stream', decision_id: 'question', decision_state: 'all', limit: 5, max_context_bytes: 65536 },
+  'usage.summary': { work_id: 'WORK', workstream_id: 'stream', max_context_bytes: 65536 },
   'review.rounds': { work_id: 'WORK', workstream_id: 'stream', limit: 5, max_context_bytes: 65536 },
   'handoff.list': { work_id: 'WORK', workstream_id: 'stream', recipient_person_id: 'recipient', handoff_state: 'all', limit: 5, max_context_bytes: 65536 },
   'work.search': { search: 'observation', workstream_id: 'stream', limit: 25, cursor: 'opaque-cursor' },
@@ -172,6 +174,26 @@ test('read adapter forwards every registered read op with its exact selectors, u
         } }));
         return;
       }
+      if (parsed.op === 'document.history') {
+        response.end(JSON.stringify({ ...ENVELOPE,
+          selection_basis: parsed.work_id ? 'work' : 'project',
+          ...(parsed.work_id ? { workstream_id: 'stream', authority_version: '1' } : {}),
+          data: {
+            path: parsed.source_path, work_id: parsed.work_id ?? null,
+            items: [{
+              source_snapshot_id: ENVELOPE.source_snapshot_id,
+              recorded_at_unix_ms: 1793534400000,
+              digest_prefix: 'a'.repeat(12),
+              submitted_by: null,
+            }],
+            total: 1, limit: 20, truncated: false, order: 'newest_first',
+            source_kind: 'registered_source_snapshots', attribution_basis: 'snapshot_submitter',
+            read_only: true, execution_authorized: false,
+            as_of: { at_unix_ms: 1793534400000, source_snapshot_id: ENVELOPE.source_snapshot_id,
+              project_revision: ENVELOPE.project_revision },
+          } }));
+        return;
+      }
       if (parsed.op === 'decisions.list') {
         response.end(JSON.stringify({ ...ENVELOPE, workstream_id: parsed.workstream_id, authority_version: '1',
           selection_basis: parsed.work_id ? 'work' : parsed.workstream_id ? 'explicit' : 'project', data: {
@@ -179,6 +201,38 @@ test('read adapter forwards every registered read op with its exact selectors, u
           items: [], next_cursor: null, truncated: false, execution_authorized: false,
           as_of: { at_unix_ms: 1793534400000, source_snapshot_id: ENVELOPE.source_snapshot_id,
             project_revision: ENVELOPE.project_revision },
+        } }));
+        return;
+      }
+      if (parsed.op === 'usage.summary') {
+        response.end(JSON.stringify({ ...ENVELOPE, selection_basis: parsed.work_id ? 'work' : 'project', data: {
+          project_id: 'demo',
+          scope: parsed.work_id ? 'work' : 'project',
+          work_id: parsed.work_id ?? null,
+          workstream_id: parsed.workstream_id ?? null,
+          collection: {
+            personal_ledger_collected: false, billing_collected: false, cost_status: 'not_collected',
+            usage_scope: 'host_session', usage_provenance: 'caller_declared',
+            duration_basis: 'recorded_session_events',
+            is_historical_observation: true, is_not_estimated_remaining_time: true,
+          },
+          project: {
+            session_count: 0, active_session_count: 0,
+            duration: { status: 'not_collected', summed_ms: null, wall_clock_ms: null, sessions_with_duration: 0, sessions_without_duration: 0 },
+            tokens: { status: 'not_collected', input_tokens: null, output_tokens: null, cached_input_tokens: null, sessions_with_usage: 0, sessions_without_usage: 0 },
+            cost: { status: 'not_collected', amount_micros: null, currency: null },
+          },
+          by_task: [], by_member: [],
+          member_scope: 'self', member_ordering: 'identifier_asc', personal_comparison_ranking: false,
+          coverage: {
+            status: 'not_collected', cost_status: 'not_collected', usage_status: 'not_collected',
+            duration_status: 'not_collected', hidden_work_count: 0,
+            groups: { registered: false, collected: [], missing: [] },
+            members: { scope: 'self', collected: [], missing: [], hidden_member_count: 0 },
+          },
+          as_of: { at_unix_ms: 1793534400000, source_snapshot_id: ENVELOPE.source_snapshot_id,
+            project_revision: ENVELOPE.project_revision },
+          execution_authorized: false,
         } }));
         return;
       }
@@ -534,7 +588,8 @@ test('read adapter registry stays in sync with the service query list (drift gua
   assert.ok(match, 'QUERIES list not found in workstream_read.rs');
   const serviceOps = [...match[1].matchAll(/"([a-z_.]+)"/g)].map((m) => m[1]);
   assert.ok(serviceOps.length > 30, `expected the full service query list, got ${serviceOps.length}`);
-  assert.deepEqual([...READ_DEFERRED_OPS].sort(), ['audit.count', 'audit.export', 'audit.history', 'delivery.routes']);
+  assert.deepEqual([...READ_DEFERRED_OPS].sort(),
+    ['audit.count', 'audit.export', 'audit.history', 'delivery.routes']);
   for (const op of serviceOps) {
     assert.ok(READ_OPS.has(op) || READ_DEFERRED_OPS.has(op),
       `service query ${op} is neither exposed by the read adapter nor explicitly deferred`);
@@ -577,6 +632,80 @@ test('read adapter rejects path escapes and separators in source_path', async ()
       assert.equal(read.json.error.code, 'InvalidInput', JSON.stringify(source_path));
     }
     assert.equal(calls, 0);
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
+});
+
+test('read adapter exposes live lessons.list with strict work attribution and non-evaluation guard', async () => {
+  let payload = null;
+  const upstream = await startMockUpstream((_request, response) => {
+    response.end(JSON.stringify(payload));
+  });
+  const bridge = await startLiveBridge(upstream.base);
+  const validReply = () => ({
+    ...ENVELOPE,
+    selection_basis: 'work',
+    workstream_id: 'WS-1',
+    authority_version: '3',
+    data: {
+      work_id: 'WORK',
+      items: [{
+        lesson_id: 'lesson-1',
+        work_id: 'WORK',
+        author_person_id: 'person-1',
+        source_session_id: 'session-1',
+        stage: 'project',
+        status: 'active',
+        lesson_version: '2',
+        content: {
+          title: 'Bounded retries',
+          original_words: 'Check the first receipt before retrying.',
+          when_to_use: 'After an ambiguous write timeout.',
+          not_applicable: 'Idempotent read requests.',
+          observed_result: 'Avoided duplicate submissions.',
+          scope: { path_prefixes: ['src/service'], task_tags: ['writes'] },
+          dependencies: { documents: [], decision_ids: [] },
+        },
+        created_at_unix_ms: 1700000000000,
+        updated_at_unix_ms: 1700000001000,
+        not_applicable_count: 0,
+        use_for_personnel_evaluation: false,
+        original_words_provenance: 'recorded_by_authors_agent',
+      }],
+      next_cursor: null,
+      truncated: false,
+      use_for_personnel_evaluation: false,
+      execution_authorized: false,
+    },
+  });
+  try {
+    const missingWork = await req(bridge.base, 'POST', '/api/team/read',
+      { body: { project: 'demo', query: { protocol_version: 1, op: 'lessons.list' } } });
+    assert.equal(missingWork.json.ok, false);
+    assert.equal(missingWork.json.error.code, 'InvalidInput');
+
+    payload = validReply();
+    const ok = await req(bridge.base, 'POST', '/api/team/read',
+      { body: { project: 'demo', query: { protocol_version: 1, op: 'lessons.list', work_id: 'WORK' } } });
+    assert.equal(ok.json.ok, true);
+    assert.equal(ok.json.result.data.items.length, 1);
+    assert.equal(ok.json.result.data.items[0].content.title, 'Bounded retries');
+
+    payload = validReply();
+    payload.data.use_for_personnel_evaluation = true;
+    const evalFlag = await req(bridge.base, 'POST', '/api/team/read',
+      { body: { project: 'demo', query: { protocol_version: 1, op: 'lessons.list', work_id: 'WORK' } } });
+    assert.equal(evalFlag.json.ok, false);
+    assert.equal(evalFlag.json.error.code, 'BadGateway');
+
+    payload = validReply();
+    payload.data.work_id = 'OTHER';
+    const wrongWork = await req(bridge.base, 'POST', '/api/team/read',
+      { body: { project: 'demo', query: { protocol_version: 1, op: 'lessons.list', work_id: 'WORK' } } });
+    assert.equal(wrongWork.json.ok, false);
+    assert.equal(wrongWork.json.error.code, 'BadGateway');
   } finally {
     await bridge.close();
     await upstream.close();

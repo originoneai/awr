@@ -2,12 +2,13 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 describe('craft layout rhythm', () => {
-  it('uses the prototype master/detail outcome layout with a dominant status and evidence region', () => {
+  it('uses the prototype delivery table layout with preserved evidence detail on project acceptance', () => {
     const source = readFileSync('src/pages/ProjectAcceptance.tsx', 'utf8');
+    expect(source).toContain('className="acceptance-lead"');
+    expect(source).toContain('className="acceptance-table"');
+    expect(source).toContain('projectAcceptance.independentNote');
     expect(source).toContain('<DeliverySteps');
     expect(source).toContain('testId="acceptance-evidence-chain"');
-    expect(source).toContain('lg={7}');
-    expect(source).toContain('lg={17}');
     expect(source).toContain('acceptance.verificationTitle');
     expect(source).toContain('acceptance.reviewChanges');
     expect(source).toContain('acceptance.requiredWork');
@@ -24,10 +25,12 @@ describe('craft layout rhythm', () => {
     expect(connect).toContain('lg={10}');
   });
 
-  it('keeps workline progress and recent activity as the main overview blocks', () => {
+  it('uses the prototype instrument card and asymmetric two-column layout on project overview', () => {
     const overview = readFileSync('src/pages/ProjectOverview.tsx', 'utf8');
-    expect(overview).toContain('<Col xs={24} lg={16} style={{ minWidth: 0 }}>');
-    expect(overview).toContain('<RecentActivity query={activity} project={project} />');
+    expect(overview).toContain('className="project-inst"');
+    expect(overview).toContain('className="project-inst-body"');
+    expect(overview).toContain('className="project-overview-cols"');
+    expect(overview).toContain('data-testid="project-activity"');
   });
 });
 
@@ -134,15 +137,18 @@ describe('narrow viewport guard', () => {
     expect(violations).toEqual([]);
   });
 
-  it('sizes the mobile navigation entry and drawer rows for touch', () => {
+  it('uses a native mobile page selector and keeps the theme target in the mobile shell token', () => {
     const css = readFileSync('src/global.css', 'utf8');
     const shell = readFileSync('src/components/AppShell.tsx', 'utf8');
     const theme = readFileSync('src/theme.ts', 'utf8');
-    // The entry box comes from the touch-target token as an inline style (antd's icon-only width
-    // would otherwise win over a class rule); the drawer rows raise the menu row height to it.
-    expect(theme).toMatch(/touchTarget:\s*40/);
-    expect(shell).toMatch(/width: craftTokens\.touchTarget, height: craftTokens\.touchTarget/);
-    expect(css).toMatch(/\.shell-drawer \.shell-nav \.ant-menu-item\s*\{[^}]*height: 40px;/s);
-    expect(css).toMatch(/\.shell-drawer \.ant-drawer-close\s*\{[^}]*width: 40px;[^}]*height: 40px;/s);
+    expect(theme).toMatch(/mobileShell:\s*\{[^}]*brandMarkSize[^}]*themeButtonSize:\s*36/);
+    expect(shell).toMatch(/<select[\s\S]*data-testid="page-selector"/);
+    expect(shell).toMatch(/onChange=\{\(event\) => navigate\(`\$\{event\.target\.value\}\$\{scopeSearch\}`\)\}/);
+    // AWR-PPO-081: compact sizing lives in the CSS token (the prototype's 36px mobile
+    // button), and AppShell keeps no inline width/height metrics for it.
+    expect(css).toContain('width: var(--craft-shell-mobile-theme-button-size)');
+    expect(shell).not.toMatch(/width:\s*craftTokens\.touchTarget/);
+    expect(shell).not.toContain('<Drawer');
+    expect(css).not.toContain('.shell-drawer');
   });
 });

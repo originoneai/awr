@@ -24,6 +24,7 @@ use tokio::{
 mod assets {
     include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 }
+mod work_status;
 
 struct Server {
     dir: PathBuf,
@@ -264,9 +265,28 @@ fn argv(route: &str, query: &HashMap<String, String>) -> Result<Vec<String>> {
             "--response-view".into(),
             "action".into(),
         ],
+        "map/assess" => vec![
+            "work".into(),
+            "assess".into(),
+            bounded_key(
+                query.get("key").map(String::as_str).unwrap_or(""),
+                "work key",
+            )?,
+        ],
+        "map/show" => vec![
+            "work".into(),
+            "show".into(),
+            bounded_key(
+                query.get("key").map(String::as_str).unwrap_or(""),
+                "work key",
+            )?,
+        ],
+        "map/status" => vec!["status".into(), "--view".into(), "action".into()],
         _ => return Err(Error::NotFound("progress route".into())),
     };
-    if route == "map/work-graph" && query.get("cached").is_some_and(|v| v == "1") {
+    if (route == "map/work-graph" || route == "map/status")
+        && query.get("cached").is_some_and(|v| v == "1")
+    {
         args.push("--cached".into());
     }
     if route == "map/nav"
@@ -405,7 +425,8 @@ async fn project_api(
     };
     if route == "map/config" {
         return axum::Json(
-            json!({"ok":true,"data":{"config":null,"source":null,"bulk_snapshot":true}}),
+            json!({"ok":true,"data":{"config":null,"source":null,"bulk_snapshot":true,
+                "work_status_edits": !awr_source::has_team_binding(&entry.root)}}),
         )
         .into_response();
     }
@@ -505,6 +526,10 @@ pub fn serve(dir: &Path, executable: &Path) -> Result<()> {
             .route(
                 "/api/projects/intake",
                 post(request_intake).layer(DefaultBodyLimit::max(8192)),
+            )
+            .route(
+                "/api/projects/{key}/map/work-status",
+                post(work_status::save).layer(DefaultBodyLimit::max(16 * 1024)),
             )
             .route(
                 "/api/projects/{key}/{*route}",
@@ -609,6 +634,64 @@ mod tests {
             ["work", "prepare", "WORK", "--response-view", "action"]
         );
         assert!(argv("map/prepare", &empty).is_err());
+        assert_eq!(
+            argv(
+                "map/assess",
+                &HashMap::from([("key".into(), "WORK".into())])
+            )
+            .unwrap(),
+            ["work", "assess", "WORK"]
+        );
+        assert_eq!(
+            argv(
+                "map/assess",
+                &HashMap::from([
+                    ("key".into(), "WORK".into()),
+                    ("explain".into(), "1".into()),
+                ])
+            )
+            .unwrap(),
+            ["work", "assess", "WORK"]
+        );
+        assert!(argv("map/assess", &empty).is_err());
+        assert_eq!(
+            argv("map/show", &HashMap::from([("key".into(), "WORK".into())])).unwrap(),
+            ["work", "show", "WORK"]
+        );
+        assert_eq!(
+            argv(
+                "map/show",
+                &HashMap::from([
+                    ("key".into(), "WORK".into()),
+                    ("cached".into(), "1".into()),
+                    ("source_sha".into(), "abc".into()),
+                    ("branch".into(), "main".into()),
+                ])
+            )
+            .unwrap(),
+            ["work", "show", "WORK"]
+        );
+        assert!(argv("map/show", &empty).is_err());
+        assert_eq!(
+            argv("map/status", &empty).unwrap(),
+            ["status", "--view", "action"]
+        );
+        assert_eq!(
+            argv(
+                "map/status",
+                &HashMap::from([
+                    ("cached".into(), "1".into()),
+                    ("view".into(), "full".into()),
+                    ("branch".into(), "main".into()),
+                    ("source_sha".into(), "abc".into()),
+                    ("queue".into(), "ready".into()),
+                    ("explain".into(), "1".into()),
+                    ("work".into(), "WORK".into()),
+                ])
+            )
+            .unwrap(),
+            ["status", "--view", "action", "--cached"]
+        );
         for invalid in ["", "W1;rm", "not a key", &"x".repeat(201)] {
             assert!(
                 argv(
@@ -617,6 +700,14 @@ mod tests {
                 )
                 .is_err()
             );
+            assert!(
+                argv(
+                    "map/assess",
+                    &HashMap::from([("key".into(), invalid.into())])
+                )
+                .is_err()
+            );
+            assert!(argv("map/show", &HashMap::from([("key".into(), invalid.into())])).is_err());
         }
     }
 

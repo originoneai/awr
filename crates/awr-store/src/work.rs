@@ -341,8 +341,19 @@ impl Store {
     /// unless it is cancelled or archived. References from retired works and
     /// goals with unknown statuses never become orphan reasons.
     pub fn goal_coverage(&self, project: Id) -> Result<GoalCoverage> {
-        self.project(project)?;
-        goal_coverage(&self.conn, project)
+        let tx = self.conn.unchecked_transaction().map_err(db_error)?;
+        let revision = tx
+            .query_row(
+                "SELECT project_revision FROM projects WHERE id=?1",
+                [project.to_string()],
+                |r| revision_at(r, 0),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or_else(|| Error::NotFound(format!("project {project}")))?;
+        let result = goal_coverage(&tx, project, revision)?;
+        tx.commit().map_err(db_error)?;
+        Ok(result)
     }
     /// Source state is shared across branches: archive changes require no active executor.
     pub fn ensure_work_unoccupied(&self, project: Id, work: Id) -> Result<()> {
@@ -608,18 +619,20 @@ fn goal_status_class(status: &str) -> GoalStatusClass {
     }
 }
 
-fn goal_coverage(conn: &Connection, project: Id) -> Result<GoalCoverage> {
+fn goal_coverage(
+    conn: &Connection,
+    project: Id,
+    project_revision: Revision,
+) -> Result<GoalCoverage> {
     use std::collections::BTreeMap;
     let goals = projections::<Goal>(conn, project, EntityKind::Goal, None)?;
     let works = projections::<WorkItem>(conn, project, EntityKind::WorkItem, None)?;
     let links = goal_links(conn, project)?;
-    let mut goal_revision = Revision::default();
     let mut entries: BTreeMap<String, GoalCoverageEntry> = BTreeMap::new();
     let mut in_service: BTreeMap<String, GoalStatusClass> = BTreeMap::new();
     for projected in &goals {
         let goal = &projected.item;
         let key = goal.meta.external_key.clone();
-        goal_revision = goal_revision.max(projected.project_revision);
         let class = goal_status_class(&goal.status);
         in_service.insert(key.clone(), class);
         entries.insert(
@@ -643,7 +656,6 @@ fn goal_coverage(conn: &Connection, project: Id) -> Result<GoalCoverage> {
         if work.archived {
             continue;
         }
-        goal_revision = goal_revision.max(projected.project_revision);
         visible.insert(work.meta.external_key.clone(), work.status);
     }
     for link in &links {
@@ -707,7 +719,7 @@ fn goal_coverage(conn: &Connection, project: Id) -> Result<GoalCoverage> {
         goals: entries.into_values().collect(),
         uncovered_goal,
         orphan_work,
-        project_revision: goal_revision,
+        project_revision,
     })
 }
 

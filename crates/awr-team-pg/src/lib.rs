@@ -2,6 +2,7 @@
 //! Personal SQLite runtime does not depend on this crate.
 mod agent_authorization;
 mod bootstrap;
+mod completion_independence;
 mod connections;
 mod cross_workstream_adoption;
 mod cross_workstream_exports;
@@ -45,7 +46,9 @@ mod workstream_read;
 
 pub use agent_authorization::AuthorizationStore;
 pub use bootstrap::Bootstrap;
-pub use connections::{ConnectionScope, ConnectionStore, ConnectionSubject};
+pub use connections::{
+    ConnectionScope, ConnectionStore, ConnectionSubject, MAX_CLIENT_NAME_CHARS, client_display_name,
+};
 pub use delegation_auth::{
     actor_requires_explicit_delegation, intersect_delegation_with_template,
     tmcp_actions_for_authorized, tmcp_actions_for_authorized_set,
@@ -62,7 +65,7 @@ pub use delivery_sync::{
     ReuseDeliveryRouteTemplate, SelectDeliveryCandidate,
 };
 pub use directory::{DirectoryApplyRequest, DirectoryStore};
-pub use error::{BindingStage, PgError, PgResult};
+pub use error::{BindingStage, PgError, PgResult, SourcePackageLimitKind};
 pub use execution::{
     ExecutionRecord, ExecutionStore, OutboxDelivery, admit_live_fence, exactly_once_supported,
     unknown_effect_retains_resources,
@@ -101,7 +104,9 @@ pub use ops_audit::{
     OpsHistoryFilter, digest_of, record_deny, record_in_tx, redact_summary,
 };
 pub use path::{
-    MAX_FILE_BYTES, MAX_PACKAGE_BYTES, MAX_SOURCE_FILES, validate_package, validate_source_path,
+    GENERATED as GENERATED_SOURCE_PACKAGE_LIMITS, MAX_FILE_BYTES, MAX_PACKAGE_BYTES,
+    MAX_SOURCE_FILES, SourcePackageLimits, UPLOAD as UPLOAD_SOURCE_PACKAGE_LIMITS,
+    validate_package, validate_package_with_limits, validate_source_path,
 };
 pub use pool::{PgClient, PgPool};
 pub use read::{
@@ -130,6 +135,7 @@ pub use source::planning_ops::{
     PlanningSuggestRequest,
 };
 pub use source::writeback::operator::{AbandonRequest, OperatorWriteback};
+pub use source::writeback::unlogged::UnloggedCloseRequest;
 pub use source::writeback::{ActivationImpactGate, WritebackActivateRequest};
 pub use source::{
     CandidateRecord, CurrentSource, CurrentWorkstreamSource, IngestRequest, SOURCE_BINDING_FILE,
@@ -141,8 +147,10 @@ pub use tx::{CommandOutcome, CommandRequest, TeamStore, retry_rolled_back};
 pub use workstream_auth::{
     command_business_action, map_membership_role, query_business_action, workstream_credential_hash,
 };
-pub use workstream_command::{WorkstreamCommand, WorkstreamCommandStore};
-pub use workstream_read::{WorkstreamQuery, WorkstreamReadStore};
+pub use workstream_command::{UpdateRecordRequest, WorkstreamCommand, WorkstreamCommandStore};
+pub use workstream_read::{
+    PORTFOLIO_PAGE_MAX, PortfolioOverviewRequest, WorkstreamQuery, WorkstreamReadStore,
+};
 
 pub const SCHEMA: &str = "awr_team";
 
@@ -159,6 +167,6 @@ mod tests {
     #[test]
     fn schema_contract_is_stable() {
         assert_eq!(SCHEMA, "awr_team");
-        assert_eq!(EXPECTED_SCHEMA_VERSION, 63);
+        assert_eq!(EXPECTED_SCHEMA_VERSION, 70);
     }
 }

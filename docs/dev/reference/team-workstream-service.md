@@ -24,7 +24,7 @@ not a server ACL or confidentiality sandbox.
 ## Start an operator-bound service
 
 Build `awr-server` from this source branch. Migrate the intended database to
-schema 34 explicitly as its owner, and apply application-role grants using the
+schema 65 explicitly as its owner, and apply application-role grants using the
 [PostgreSQL setup](team-postgres.md). `serve` checks the schema without migrating
 it. Run the listener using the application connection, not an owner or superuser
 connection.
@@ -130,7 +130,10 @@ asking anyway is refused as `Unsupported`. The lists name operations of this pro
 | `planning.candidates` | Readable planning candidates and server-computed differences from the current plan; optional `workstream_id`, `limit`, `cursor`, `max_context_bytes` |
 | `sources.inspect` | Required document integrity in the active snapshot; optional `work_id`, `workstream_id`, `limit`, `cursor`, `max_context_bytes`; no document bodies |
 | `documents.list` | Project document discovery across authorized workstreams and exact delegated tasks; optional `work_id`, `workstream_id`, literal case-insensitive `search`, `limit`, `cursor`, `max_context_bytes`; verified display metadata, availability and transaction `as_of` |
+| `document.history` | Registered source change history for one controlled `source_path`, returning up to 20 most recent changes across activated snapshots (time, 12-character digest prefix, source snapshot ID, and determinable snapshot submitter); optional `work_id`, `max_context_bytes` |
 | `decisions.list` | Authorized ordinary questions and recorded answers, with optional `work_id`, `workstream_id`, exact `decision_id`, `decision_state`, `limit`, `cursor`, `max_context_bytes`. Defaults to open questions and includes transaction `as_of`. |
+| `updates.list` | Current project period updates, newest period first; optional `limit`, `cursor`, `max_context_bytes`; no work/session selector. |
+| `update.inspect` | Required `update_id`; one current or retained update with its author, record time, status, exact sentence, fact-snapshot reference and visibility-projected task facts with coverage. |
 | `review.rounds` | Read-only ordered review history for a required work/session selection with bounded `limit`, `cursor`, `max_context_bytes` and transaction `as_of` |
 | `handoff.list` | Read-only authorized handoff discovery with optional `work_id`, `workstream_id`, `recipient_person_id`, `handoff_state`, `limit`, `cursor`, `max_context_bytes` |
 | `dependencies.list` | Read-only authorized dependency edges with required, available, adopted and consumed versions; optional `work_id`, `workstream_id`, `limit`, `cursor`, `max_context_bytes` |
@@ -153,24 +156,34 @@ returns independently timed summaries and host usage snapshots, with explicit
 missing reasons; it never infers token costs or settles execution from progress.
 
 `work.list` and `work.search` add a versioned `summary` to every item. Its
-`owner`, `phase`, `runtime`, `outcome`, `blocker`, `next_action` and `report`
-fields each contain `value`, `as_of_unix_ms` and `reason`. A missing value is
-explicitly null, with a reason such as `unassigned`, `no_session`,
-`client_capability_unknown` or `no_reported_blocker`; it is never guessed from
-the task title. A populated field has an as-of time and a null reason.
+`owner`, `phase`, `runtime`, `execution`, `outcome`, `blocker`, `next_action`
+and `report` fields each contain `value`, `as_of_unix_ms` and `reason`. A
+missing value is explicitly null, with a reason such as `unassigned`,
+`no_session`, `client_capability_unknown` or `no_reported_blocker`; it is
+never guessed from the task title. A populated field has an as-of time and a
+null reason.
 
 The owner includes the recorded `person_id` and `display_name`. Phase and next
 action come from the latest actual progress report, even when a newer ordinary
 checkpoint contains no progress. Their time is the report's receive time.
-Runtime and responsibility are read as of the current transaction. Outcome
+Runtime and responsibility are read as of the current transaction. `execution`
+is the work's liveness fact: the `active`/`ended` state of its session of
+record under the current ownership version and that session's last checkpoint
+time, or an explicit `no_session` when none exists. Selection uses the same
+rule as `work.observe`: a session holding a live claim first, then an active
+session, then the latest checkpoint, then the newer session id. The fact names
+no session, client or actor (see [Agent activity in work.list
+summaries](work-list-agent-activity.md)). Outcome
 retains the reported summary and completed work alongside the selected
 integration's state and `current_binding`. Only a rejection of the current
 selection becomes an integration blocker. Report metadata retains attribution,
 contract currency and staleness; no claim of independent validation is added.
 
 List summaries use the same report and integration selectors as `work.snapshot`
-under the caller's current WorkRead scope. One page performs four batched data
-queries, regardless of its item count, in addition to existing authorization
+under the caller's current WorkRead scope. One page performs a fixed set of
+batched data queries — total count, bounded page selection (including execution
+liveness), retained owners, latest progress reports and integration summaries —
+regardless of its item count, in addition to existing authorization
 and transaction checks. Pagination, search and visibility remain unchanged.
 These fields are read-only observations; they grant no execution or approval.
 
@@ -351,6 +364,35 @@ Shared catalog access is derived from the activated workstream catalog before
 source bytes or availability are inspected. Removing a private workstream from
 stored text, malformed text or missing text cannot reduce that access boundary.
 Authorized readers still receive the appropriate integrity or missing-data state.
+
+`document.history` reads the append-only `source_snapshots` rows activated for
+the project and reports up to the 20 most recent digest changes for one
+controlled relative `source_path`, ordered newest first. Unactivated candidates
+(pending, approved, rejected or superseded) remain excluded. Consecutive
+activated snapshots that preserve the same SHA-256 digest are collapsed to the
+snapshot that introduced that digest, while a later revert to an earlier digest
+records a new change entry. Each item carries `source_snapshot_id`,
+`recorded_at_unix_ms` (from the `source.activated` event time, falling back to
+snapshot creation time), the 12-character lowercase hex `digest_prefix`, and
+`submitted_by`.
+
+History retention covers activated registered source snapshots persisted in
+PostgreSQL; pre-import git commit history and per-file git authorship stay
+outside snapshot storage. `submitted_by` reflects the snapshot submitter when
+resolved to an active project person and disclosed under the `directory.read`
+gate; system actors, unbound agents, departed members, missing records and
+readers without directory disclosure receive `submitted_by: null`.
+
+`document.history` enforces the same referencing-workstream read boundary as
+`source.content`, including optional `work_id` selection for task-delegated
+agents. Unauthorized streams, shared documents with missing stream coverage,
+revoked credentials and cross-project requests return `Forbidden`. Authorized
+registered paths absent from activated snapshots, and unregistered paths read
+by a full-project reader, return `InvalidInput` (`source_path` /
+`registered_source_required`). Partial-stream readers receive `Forbidden` for
+unregistered paths to keep hidden streams private. The Observer bridge exposes
+the operation through both `POST /api/team/read` and `GET /api/team/document-history`
+under the observation contract.
 
 `collection.complete` covers the entire required set before pagination.
 Its `reasons` includes all incomplete conditions; its `recovery` contains
@@ -537,6 +579,108 @@ Dedicated queries:
   `work_id`; metadata-only artifacts are refused.
 
 Capabilities advertise `artifact_content` / `source_content` / `planning_mcp`.
+
+## Project period updates (schema 65)
+
+A supervisor records a project week or month through the dedicated MCP tool
+`awr_team_update_record` (`update.record`). This is deliberately not a generic
+`awr_team_command` operation: that envelope requires a task, contract and
+workstream ownership anchor, while a period update belongs to the project. The
+read operations remain ordinary `awr_team_query` / HTTP query operations.
+
+The caller supplies the complete judgment. The service performs deterministic
+validation, attribution, versioning, task-fact calculation and receipt recovery;
+it does not call a model, generate a sentence, trim the sentence or rewrite it.
+The seven fact rows, exact sources, deduplication and half-open period window are
+defined in [Project period-update fact snapshots](project-update-facts.md).
+The window uses `projects.settings_json.time_zone`, defaulting to UTC when absent.
+
+```json
+{
+  "protocol_version": 1,
+  "request_id": "stable-request-for-this-intent",
+  "period_kind": "week",
+  "period_key": "2026-W47",
+  "starts_on": "2026-11-16",
+  "ends_on": "2026-11-22",
+  "status": "risk",
+  "summary": "The responsible supervisor wrote this exact sentence."
+}
+```
+
+`period_kind` is `week` or `month`. Week keys use `YYYY-Www` (01–53), month keys
+use `YYYY-MM`, and dates are real `YYYY-MM-DD` dates with `ends_on >= starts_on`.
+`status` is `ok` (normal), `risk` (at risk) or `off` (off track). After trimming
+only for the emptiness check, `summary` must be nonempty, at most 200 Unicode
+characters and contain no control characters. The stored and returned sentence
+retains the caller's original leading and trailing whitespace. Unknown fields,
+including a caller-supplied fact snapshot, are refused as `InvalidInput`.
+
+Recording requires all of the following, evaluated again for every call:
+
+- the authenticated member's explicit `business_roles` contains `supervisor`;
+- existing membership and workstream write authority satisfies the same
+  `planning.edit_draft` action tier, including write access to every active
+  workstream for a project-scoped Agent;
+- one live project-scoped `edit_planning` delegation covers the Agent and its
+  active responsible-person binding.
+
+A workstream/task delegation cannot become project authority. A maintainer
+without the explicit supervisor duty, an Agent without the covering project
+delegation, a read-only member and a request through another tenant/project
+binding are all `Forbidden`. Validation and authorization happen before the
+update, operation or event insert; every such refusal leaves all three absent.
+
+The first record for a project/kind/key has version `1`. Recording that period
+again inserts the next version and advances a separate current pointer.
+`project_period_updates` rejects update/delete through its history trigger, so
+an earlier sentence, author, timestamp, version and fact snapshot remain
+unchanged. The current pointer and supersedes reference use composite foreign
+keys to prevent crossing periods. Both tables have forced project/tenant RLS.
+
+An exact `request_id` and payload replay returns the original receipt with
+`replayed=true`, does not recalculate facts and does not insert another version.
+Reusing that ID with changed content returns `IdempotencyConflict`. The receipt
+uses protocol `awr-team-project-update-v1` and includes the update ID, period,
+status, exact summary, author, record time, version, supersedes ID, current
+project revision and non-null `fact_snapshot_ref`. The facts and resolved window
+are inserted in the same immutable history row. Rows recorded by schema 64 retain
+a null reference; they are not backfilled as though they had been observed at the
+time. Changed task data enter facts only through a newly recorded version.
+
+### Read and sample contract
+
+`updates.list` selects the current version of each period in the URL-bound
+project, ordered by `starts_on`, `ends_on`, `period_key` and update ID descending.
+It accepts `limit` (1–100, default 20), a keyset `cursor` and an optional response
+budget. The cursor binds reader identity, live delegation, source catalog and
+grant versions; an authority change returns `CursorExpired` instead of mixing
+scopes. Newer periods cannot displace or duplicate an already returned keyset
+entry. `data.items[]` contains `update_id`, `period_kind`, `period_key`,
+`starts_on`, `ends_on`, `status`, `summary`, `author.person_id`,
+`author.display_name`, `recorded_at_unix_ms`, decimal-string `version`,
+`supersedes_update_id`, `fact_snapshot_ref` and `current=true`.
+
+`update.inspect` requires `update_id` and returns the same record under
+`data.update`; `current` is false for a retained version. It also returns
+`data.fact_snapshot` and `data.fact_snapshot_coverage`. The stored project facts
+are immutable; the returned facts are recounted through the reader's current
+visible workstreams/tasks. `coverage.complete` is false when task IDs were hidden,
+and `hidden_work_count` gives only their number. Unknown or foreign IDs return
+`Forbidden`. Both reads run in the existing repeatable-read transaction, return
+an `as_of` block and never mutate updates, operations or events. For an Agent,
+they require a live project/workstream read delegation in addition to the
+underlying workstream read grant. A task-only delegation cannot disclose a
+project update. Read-only members may read within this boundary but cannot record.
+
+Synthetic verbatim responses emitted by the actual read store are committed at
+`crates/awr-team-pg/tests/samples/updates-list.json` and
+`crates/awr-team-pg/tests/samples/update-inspect.json`. They are response-shape
+fixtures for the later PPD-012 bridge, not hand-written demo shapes and not
+proof of validation on a deployed service. AWR-PPD-090 performs that deployed
+service verification. The recording and read integration tests are
+`crates/awr-team-pg/tests/pg_project_updates.rs` and
+`crates/awr-server/tests/project_updates_mcp.rs`.
 
 ## Ordinary decisions across sessions
 

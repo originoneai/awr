@@ -257,10 +257,21 @@ fn resume_inner(
         claim_ttl_ms: request.claim_ttl_ms,
         prepared_context_hash: hash,
     };
-    let (resumed, event) = if let Some(binding) = binding {
-        store.resume_bound_session(project.id, request.expected_revision, draft, binding)?
+    let max_active = if draft.claim == ResumeClaim::Acquire {
+        crate::claim_policy::max_active_claims(&root)
     } else {
-        store.resume_session(project.id, request.expected_revision, draft)?
+        None
+    };
+    let (resumed, event) = if let Some(binding) = binding {
+        store.resume_bound_session_with_limit(
+            project.id,
+            request.expected_revision,
+            draft,
+            binding,
+            max_active,
+        )?
+    } else {
+        store.resume_session_with_limit(project.id, request.expected_revision, draft, max_active)?
     };
     context_request.session_id = Some(resumed.session.id);
     context_request.detached = false;

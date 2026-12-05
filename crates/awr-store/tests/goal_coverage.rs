@@ -175,3 +175,38 @@ fn normal_coverage_lists_works_counts_and_stays_silent() {
     let work_ref = g1.works.iter().find(|w| w.key == "W2").unwrap();
     assert_eq!(work_ref.status, "blocked");
 }
+
+#[test]
+fn goal_coverage_reports_project_revision_after_runtime_events() {
+    let mut f = Fixture::new();
+    f.commit(ProjectionBatch {
+        goals: vec![goal(&f, "G-1", "active")],
+        work_items: vec![work(&f, "W1", WorkStatus::Planned, false)],
+        edges: vec![supports(&f, "W1", "G-1")],
+        ..Default::default()
+    });
+    let after_commit = f.store.project(f.project.id).unwrap().project_revision;
+    assert_eq!(
+        f.store
+            .goal_coverage(f.project.id)
+            .unwrap()
+            .project_revision,
+        after_commit
+    );
+    f.store
+        .append_event(
+            f.project.id,
+            after_commit,
+            EventDraft::new("work.observed", "Advance project revision"),
+        )
+        .unwrap();
+    let live_revision = f.store.project(f.project.id).unwrap().project_revision;
+    assert!(live_revision > after_commit);
+    assert_eq!(
+        f.store
+            .goal_coverage(f.project.id)
+            .unwrap()
+            .project_revision,
+        live_revision
+    );
+}

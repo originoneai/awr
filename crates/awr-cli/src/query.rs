@@ -251,6 +251,31 @@ pub fn status_with_scope(
         ));
     }
     let root = root.canonicalize()?;
+    if let Some(binding) = crate::team::binding::load_project_binding(&root)? {
+        let companion = awr_store::LocalCompanionStore::summary_if_exists(&root)?;
+        let next_action = "Project uses Team authority; run `awr team status` or `awr team work next` for live Team state, and `awr personal list` for private local items.";
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "authority_mode": "team_connected",
+                    "team_binding": binding.summary_json(),
+                    "local_companion": companion,
+                    "next_action": next_action,
+                }))?
+            );
+        } else {
+            println!(
+                "Project uses Team authority ({}, {}).\nLocal companion: {} active binding(s), {} open personal item(s).\nNext: {next_action}",
+                binding.project_key,
+                binding.mcp_url,
+                companion.active_bindings,
+                companion.open_notes
+            );
+        }
+        return Ok(());
+    }
     let query = match QueryProject::open_read(&root, cached) {
         Ok(query) => query,
         Err(error) => {
@@ -342,6 +367,25 @@ pub fn status_with_scope(
                     );
                     println!("{line}");
                     trusts.push(trust);
+                }
+            }
+            if let Ok(interrupted) = serde_json::from_value::<InterruptedSessionsReport>(
+                value["interrupted_sessions"].clone(),
+            ) {
+                if interrupted.total > 0 {
+                    println!(
+                        "Interrupted ({} resumable now, {} later)",
+                        interrupted.resumable_now.len(),
+                        interrupted.resumable_later.len()
+                    );
+                    crate::recovery::print_interrupted_group(
+                        "  Resumable now",
+                        &interrupted.resumable_now,
+                    );
+                    crate::recovery::print_interrupted_group(
+                        "  Resumable later",
+                        &interrupted.resumable_later,
+                    );
                 }
             }
             if let Some(key) = value["suggested_work"]["key"].as_str() {
@@ -446,6 +490,13 @@ pub fn status_with_scope(
     value["next_action"] = json!(next);
     value["suggested_work"] = focus.map(work_brief).unwrap_or(Value::Null);
     value["organization"] = json!(organization);
+    let interrupted =
+        query
+            .store
+            .interrupted_sessions(query.project.id, branch_id, now_millis()?)?;
+    if interrupted.total > 0 {
+        value["interrupted_sessions"] = json!(interrupted);
+    }
     query.check_revision()?;
     if json_output {
         println!("{}", serde_json::to_string_pretty(&value)?);
@@ -617,9 +668,33 @@ pub fn ready(
     reference: Option<&str>,
     json_output: bool,
     cached: bool,
+    include_resumable: bool,
 ) -> Result<()> {
     if limit == 0 || limit > 100 {
         return Err(Error::InvalidInput("ready limit must be 1..100".into()));
+    }
+    let root_canon = root.canonicalize()?;
+    if let Some(binding) = crate::team::binding::load_project_binding(&root_canon)? {
+        let companion = awr_store::LocalCompanionStore::summary_if_exists(&root_canon)?;
+        let next_action = "Project uses Team authority; run `awr team work next` to list ready Team work, or `awr personal list` for local companion tasks.";
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "authority_mode": "team_connected",
+                    "team_binding": binding.summary_json(),
+                    "local_companion": companion,
+                    "next_action": next_action,
+                }))?
+            );
+        } else {
+            println!(
+                "Project uses Team authority ({}, {}).\nNext: {next_action}",
+                binding.project_key, binding.mcp_url
+            );
+        }
+        return Ok(());
     }
     let query = QueryProject::open_read(root, cached)?;
     let branch_id = branch(&query.store, &query.project, reference)?;
@@ -672,6 +747,18 @@ pub fn ready(
             .map(ready_brief)
             .collect::<Vec<_>>()
     );
+    let resumable = if include_resumable {
+        let interrupted =
+            query
+                .store
+                .interrupted_sessions(query.project.id, branch_id, now_millis()?)?;
+        value["resumable_now"] = json!(interrupted.resumable_now);
+        value["resumable_later"] = json!(interrupted.resumable_later);
+        value["resumable_total"] = json!(interrupted.total);
+        Some(interrupted)
+    } else {
+        None
+    };
     query.check_revision()?;
     if json_output {
         println!("{}", serde_json::to_string_pretty(&value)?);
@@ -696,6 +783,19 @@ pub fn ready(
             );
             println!("{line}");
             trusts.push(trust);
+        }
+        if let Some(interrupted) = &resumable {
+            println!(
+                "Interrupted sessions: {} ({} resumable now, {} resumable later)",
+                interrupted.total,
+                interrupted.resumable_now.len(),
+                interrupted.resumable_later.len()
+            );
+            crate::recovery::print_interrupted_group("Resumable now", &interrupted.resumable_now);
+            crate::recovery::print_interrupted_group(
+                "Resumable later",
+                &interrupted.resumable_later,
+            );
         }
         if report.ready.is_empty() || !organization.business_execution_ready {
             println!("Next: {}", organization.next_action);
