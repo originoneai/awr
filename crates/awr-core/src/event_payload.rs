@@ -203,16 +203,20 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
             "work.handoff" => {
                 "from_session_id to_session_id checkpoint_id closed_claim_ids transferred_claim_id next_action open_loops context_requires_refresh"
             }
-            "session.ended" => "status closed_claim_ids last_checkpoint_id completion_event_id",
+            "session.ended" => {
+                "status closed_claim_ids last_checkpoint_id completion_event_id interrupt_reason resume_after"
+            }
             "session.interrupted" => {
                 "session_id status released_claim_ids expired_claim_ids last_checkpoint_id reconciled_at reason source_revision source_fingerprint note"
             }
             "claim.released" | "claim.expired" => {
                 "claim_id agent_id session_id expired_at reconciled_at reason source_revision source_fingerprint note"
             }
-            "checkpoint.started" => "save_schema base_project_revision draft actor",
+            "checkpoint.started" => {
+                "save_schema base_project_revision draft actor interrupt_reason resume_after"
+            }
             "checkpoint.created" => {
-                "checkpoint_id context_hash checkpoint_project_revision changed_entities next_action attempt_id session_delta workstream_binding actor claim_renewal"
+                "checkpoint_id context_hash checkpoint_project_revision changed_entities next_action attempt_id session_delta workstream_binding actor claim_renewal interrupt_reason resume_after"
             }
             "checkpoint.abandoned" => "attempt_id reason",
             "artifact.recorded" => "artifact_id source_event_id sha256 size locator",
@@ -552,6 +556,14 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
             key if key.ends_with("_revision") => value.as_u64().is_some(),
             "save_schema" | "change_schema" | "size" => value.as_u64().is_some(),
             "expires_at" | "expired_at" | "reconciled_at" => value.as_i64().is_some(),
+            "interrupt_reason" => value.as_str().is_some_and(|s| {
+                !s.trim().is_empty()
+                    && s.len() <= crate::MAX_INTERRUPT_REASON_BYTES
+                    && !s.chars().any(char::is_control)
+            }),
+            "resume_after" => value
+                .as_i64()
+                .is_some_and(|ts| (1..=crate::MAX_RESUME_AFTER_MS).contains(&ts)),
             "context_requires_refresh"
             | "source_write_confirmed"
             | "source_copied"

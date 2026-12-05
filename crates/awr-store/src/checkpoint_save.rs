@@ -189,14 +189,24 @@ impl Store {
             json_extract(payload_json,'$.session_delta.through_revision'),json_array_length(payload_json,'$.session_delta.session_events'),
             json_array_length(payload_json,'$.session_delta.source_observations'),json_array_length(payload_json,'$.session_delta.observed_changed_entities'),
             json_array_length(payload_json,'$.session_delta.reported_changed_entities'),
-            length(CAST(json_extract(payload_json,'$.session_delta') AS BLOB)),json_extract(payload_json,'$.actor') FROM events
+            length(CAST(json_extract(payload_json,'$.session_delta') AS BLOB)),json_extract(payload_json,'$.actor'),
+            json_extract(payload_json,'$.interrupt_reason'),json_extract(payload_json,'$.resume_after') FROM events
             WHERE project_id=?1 AND event_type='checkpoint.created' AND json_extract(payload_json,'$.checkpoint_id')=?2",
-            params![project.to_string(),checkpoint.to_string()],|r|Ok(serde_json::json!({"event_id":id_at(r,0)?,"attempt_id":optional_id(r,1)?,
-                "delta_recorded":r.get::<_,Option<i64>>(2)?==Some(1),"after_revision":r.get::<_,Option<i64>>(3)?,"through_revision":r.get::<_,Option<i64>>(4)?,
-                "session_event_count":r.get::<_,Option<i64>>(5)?,"source_observation_count":r.get::<_,Option<i64>>(6)?,
-                "observed_changed_entity_count":r.get::<_,Option<i64>>(7)?,"reported_changed_entity_count":r.get::<_,Option<i64>>(8)?,"delta_bytes":r.get::<_,Option<i64>>(9)?,
-                "actor":r.get::<_,Option<String>>(10)?.map(|s|serde_json::from_str::<serde_json::Value>(&s)).transpose().map_err(|e|rusqlite::Error::FromSqlConversionFailure(10,rusqlite::types::Type::Text,Box::new(e)))?.unwrap_or_else(||serde_json::json!({"agent_id":null,"origin":"not_recorded","identity_verified":false})),
-                "context_hash_verified":false,"source_work_updated":false,"warning":CHECKPOINT_LIMITATION})))
+            params![project.to_string(),checkpoint.to_string()],|r|{
+                let mut value = serde_json::json!({"event_id":id_at(r,0)?,"attempt_id":optional_id(r,1)?,
+                    "delta_recorded":r.get::<_,Option<i64>>(2)?==Some(1),"after_revision":r.get::<_,Option<i64>>(3)?,"through_revision":r.get::<_,Option<i64>>(4)?,
+                    "session_event_count":r.get::<_,Option<i64>>(5)?,"source_observation_count":r.get::<_,Option<i64>>(6)?,
+                    "observed_changed_entity_count":r.get::<_,Option<i64>>(7)?,"reported_changed_entity_count":r.get::<_,Option<i64>>(8)?,"delta_bytes":r.get::<_,Option<i64>>(9)?,
+                    "actor":r.get::<_,Option<String>>(10)?.map(|s|serde_json::from_str::<serde_json::Value>(&s)).transpose().map_err(|e|rusqlite::Error::FromSqlConversionFailure(10,rusqlite::types::Type::Text,Box::new(e)))?.unwrap_or_else(||serde_json::json!({"agent_id":null,"origin":"not_recorded","identity_verified":false})),
+                    "context_hash_verified":false,"source_work_updated":false,"warning":CHECKPOINT_LIMITATION});
+                if let Some(reason) = r.get::<_, Option<String>>(11)? {
+                    value["interrupt_reason"] = serde_json::json!(reason);
+                }
+                if let Some(resume_after) = r.get::<_, Option<i64>>(12)? {
+                    value["resume_after"] = serde_json::json!(resume_after);
+                }
+                Ok(value)
+            })
             .optional().map_err(db_error)?.ok_or_else(||Error::Storage("checkpoint has no creation receipt".into()))
     }
 
@@ -221,8 +231,24 @@ impl Store {
         draft: CheckpointDraft,
         agent: Option<&str>,
     ) -> Result<Event> {
+        self.begin_checkpoint_save_with_options(project, expected, session, draft, agent, None)
+    }
+
+    pub fn begin_checkpoint_save_with_options(
+        &mut self,
+        project: Id,
+        expected: Revision,
+        session: Id,
+        draft: CheckpointDraft,
+        agent: Option<&str>,
+        interruption: Option<SessionInterruption>,
+    ) -> Result<Event> {
         validate_draft(&draft)?;
         ensure_public_data(&agent)?;
+        let interruption = interruption
+            .map(SessionInterruption::normalized)
+            .transpose()?
+            .flatten();
         if agent.is_some_and(|s| {
             s.trim().is_empty() || s.len() > 256 || s.chars().any(char::is_control)
         }) {
@@ -237,6 +263,14 @@ impl Store {
             require_branch(tx,project,current.branch_id)?;
             event.session_id=Some(session);event.work_item_id=current.work_item_id;event.branch_id=current.branch_id;
             event.payload=serde_json::json!({"save_schema":1,"base_project_revision":expected,"draft":draft,"actor":checkpoint_actor(agent)});
+            if let Some(interruption) = &interruption {
+                if let Some(reason) = &interruption.interrupt_reason {
+                    event.payload["interrupt_reason"] = serde_json::json!(reason);
+                }
+                if let Some(resume_after) = interruption.resume_after {
+                    event.payload["resume_after"] = serde_json::json!(resume_after);
+                }
+            }
             Ok(())
         }).map(|(_,event)|event)
     }
@@ -284,6 +318,12 @@ impl Store {
             event.payload["actor"]=started.payload.get("actor").cloned().unwrap_or_else(||serde_json::json!({"agent_id":null,"origin":"not_recorded","identity_verified":false}));
             event.payload["attempt_id"]=serde_json::json!(attempt);
             event.payload["session_delta"]=serde_json::to_value(delta)?;
+            if let Some(reason) = started.payload.get("interrupt_reason").and_then(|v| v.as_str()) {
+                event.payload["interrupt_reason"] = serde_json::json!(reason);
+            }
+            if let Some(resume_after) = started.payload.get("resume_after").and_then(|v| v.as_i64()) {
+                event.payload["resume_after"] = serde_json::json!(resume_after);
+            }
             if let Some(renewal)=renewal {
                 crate::claim_renewal::renew_session_claims(tx,project,session,renewal,&mut event.payload)?;
             }
