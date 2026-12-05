@@ -99,10 +99,9 @@
     };
   }
 
-  const utc = (ms) => Number.isFinite(ms) ? `${viewsLib.utc(ms)} UTC` : '—';
-
   /** The popup body as HTML (all text escaped). `t` is the language function. */
-  function renderDetail(d, t, gapReason, { productOnly = false } = {}) {
+  function renderDetail(d, t, gapReason, { productOnly = false, timeZone } = {}) {
+    const stamp = (ms) => Number.isFinite(ms) ? viewsLib.formatTime(ms, { timeZone }) : '—';
     const badge = (vis, label) => `<span class="pm-badge" data-vis="${esc(vis)}">${esc(label)}</span>`;
     const jump = (n) => `<li><button type="button" class="pm-link" data-pm-jump="${esc(n.key)}">${productOnly ? '' : `<code>${esc(n.short)}</code> `}<span class="pm-link-title">${esc(n.title)}</span> ${badge(n.vis, t(`map.status.${n.vis}`))}</button></li>`;
     const section = (title, body) => `<section class="pm-d-sec"><h3>${esc(title)}</h3>${body}</section>`;
@@ -117,7 +116,7 @@
     parts.push(`<header class="pm-d-head"><div class="pm-d-key">${productOnly ? '' : `<code>${esc(d.key)}</code> `}${flags.join(' ')}</div><h2 id="pm-drawer-title">${esc(d.title)}</h2></header>`);
 
     const last = Number.isFinite(d.lastEventAt)
-      ? t('map.detail.last_value', { time: utc(d.lastEventAt), days: Math.max(0, Math.round((d.generatedAt - d.lastEventAt) / DAY_MS)) })
+      ? t('map.detail.last_value', { time: stamp(d.lastEventAt), days: Math.max(0, Math.round((d.generatedAt - d.lastEventAt) / DAY_MS)) })
       : t('map.detail.never');
     parts.push(section(t('map.detail.summary'), `<dl class="pm-d-grid">${[
       row(t('map.detail.status'), productOnly ? esc(t(`map.status.${d.vis}`)) : `<code>${esc(d.status)}</code>`),
@@ -147,14 +146,14 @@
         if (productOnly) return `<li>${esc(c.agent)}</li>`;
         let expiry = t('map.detail.unset');
         if (c.expiresAt === null) expiry = t('map.detail.no_expiry');
-        else if (Number.isFinite(c.expiresAt)) expiry = utc(c.expiresAt);
-        return `<li><code>${esc(c.agent)}</code> · <code>${esc(c.session)}</code><br><small>${esc(t('map.detail.acquired'))} ${esc(utc(c.acquiredAt))} · ${esc(t('map.detail.expires'))} ${esc(expiry)}</small></li>`;
+        else if (Number.isFinite(c.expiresAt)) expiry = stamp(c.expiresAt);
+        return `<li><code>${esc(c.agent)}</code> · <code>${esc(c.session)}</code><br><small>${esc(t('map.detail.acquired'))} ${esc(stamp(c.acquiredAt))} · ${esc(t('map.detail.expires'))} ${esc(expiry)}</small></li>`;
       }))
       : none));
     parts.push(section(t('map.detail.needs', { count: d.prerequisites.length }), d.prerequisites.length ? list(d.prerequisites.map(jump)) : none));
     parts.push(section(t('map.detail.unlocks', { count: d.dependents.length }), d.dependents.length ? list(d.dependents.map(jump)) : none));
     if (!productOnly && d.sessions.length) {
-      parts.push(section(t('map.detail.sessions'), list(d.sessions.map((x) => `<li><code>${esc(x.agent)}</code> <code>${esc(x.id)}</code> <span class="pm-badge">${esc(x.status)}</span><br><small>${esc(t('map.detail.started'))} ${esc(utc(x.startedAt))} · ${esc(t('map.detail.last_event'))} ${x.lastEventAt ? esc(utc(x.lastEventAt)) : '—'}</small></li>`))));
+      parts.push(section(t('map.detail.sessions'), list(d.sessions.map((x) => `<li><code>${esc(x.agent)}</code> <code>${esc(x.id)}</code> <span class="pm-badge">${esc(x.status)}</span><br><small>${esc(t('map.detail.started'))} ${esc(stamp(x.startedAt))} · ${esc(t('map.detail.last_event'))} ${x.lastEventAt ? esc(stamp(x.lastEventAt)) : '—'}</small></li>`))));
     }
     if (!productOnly && d.findings.length) {
       parts.push(section(t('map.detail.findings'), list(d.findings.map((f) => `<li><code>${esc(f.code)}</code> <small>${esc(f.severity)}</small> ${esc(f.message)}</li>`))));

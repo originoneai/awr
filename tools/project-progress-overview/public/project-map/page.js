@@ -207,7 +207,7 @@ td.k{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-spac
     return `<script type="application/json" id="pm-data">${data}${end}\n<script>\n${runtime.sources.join('\n')}\n${BOOT}\n${end}`;
   }
 
-  function renderProjectMap(snapshot, userConfig, { t, lang = 'en', interactive = false, runtime = null, productOnly = false, defaultView = 'overview' } = {}) {
+  function renderProjectMap(snapshot, userConfig, { t, lang = 'en', interactive = false, runtime = null, productOnly = false, defaultView = 'overview', timeZone } = {}) {
     const live = interactive || Boolean(runtime);
     const model = modelLib.loadModel(snapshot, userConfig);
     const { nodes, meta, cfg } = model;
@@ -215,7 +215,7 @@ td.k{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-spac
       cfg.overview.lanes.forEach((lane) => { lane.tag = ''; });
       cfg.explore_lanes.forEach((lane) => { lane.tag = ''; });
     }
-    const views = viewsLib.createViews(t, { productOnly });
+    const views = viewsLib.createViews(t, { productOnly, timeZone });
     const kit = kitLib.createKit(t);
     const svgs = [views.renderOverview(model), views.renderMainline(model), views.renderExplore(model)];
     const all = [...nodes.values()];
@@ -247,7 +247,7 @@ td.k{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-spac
       + ['key', 'title', 'status', 'lane', 'milestone', 'owner', 'idle'].filter((column) => !productOnly || column !== 'key').map((c) => `<th scope="col">${esc(t(`map.table.${c}`))}</th>`).join('')
       + `</tr></thead><tbody>${rows.join('')}</tbody></table></div></details>`;
 
-    const time = viewsLib.utc(meta.generated_at);
+    const time = viewsLib.formatTime(meta.generated_at, { timeZone });
     const gaps = meta.unavailable.map((u) => `<li><code>${esc(u.field)}</code><span>${esc(gapReason(t, u))}</span></li>`).join('');
     const observation = snapshot.basis.observation;
     const freshness = observation ? `<p class="pm-fingerprint">${esc(t(observation.source_currentness_verified ? 'map.status.synced' : 'map.status.recorded'))} ${esc(t('map.status.runtime_checks'))}</p>` : '';

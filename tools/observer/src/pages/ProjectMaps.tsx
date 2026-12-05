@@ -11,6 +11,7 @@ import 'awr-progress-map/project-map/interact.css';
 import { ObservationEmpty, ObservationForbidden } from '../components/states';
 import { RefreshCwIcon } from '../components/icons/prototype-icons';
 import { apiGet, isAuthError } from '../lib/api';
+import { useDisplayTimeZone } from '../lib/display-clock';
 import { teamProjectSnapshot, type TeamGraphResponse } from '../lib/project-map';
 import { useRevocation } from '../lib/revocation';
 import { projectLabel } from '../lib/project-label';
@@ -19,6 +20,7 @@ import { projectsQueryOptions } from '../lib/queries';
 function MapDrawing({ snapshot }: { snapshot: ReturnType<typeof teamProjectSnapshot> }) {
   const { t, i18n } = useTranslation();
   const { token } = theme.useToken();
+  const displayTimeZone = useDisplayTimeZone();
   const host = useRef<HTMLDivElement>(null);
   const restored = useRef<unknown>(undefined);
   const language = i18n.language.startsWith('zh') ? 'zh-CN' : 'en';
@@ -46,18 +48,19 @@ function MapDrawing({ snapshot }: { snapshot: ReturnType<typeof teamProjectSnaps
       const label = labels[key as keyof typeof labels];
       return label ? t(label, params) : messages(key, params);
     };
-    const rendered = page.renderProjectMap(snapshot, undefined, { t: translate, lang: language, interactive: true, productOnly: true });
+    const timeZone = displayTimeZone ?? undefined;
+    const rendered = page.renderProjectMap(snapshot, undefined, { t: translate, lang: language, interactive: true, productOnly: true, timeZone });
     container.innerHTML = rendered.body;
     const mounted = interaction.mount({
       container, snapshot, model: rendered.model, t: translate, restore: restored.current,
-      productOnly: true,
+      productOnly: true, timeZone,
     });
     return () => {
       restored.current = mounted.state;
       mounted.destroy();
       container.replaceChildren();
     };
-  }, [snapshot, language, t]);
+  }, [snapshot, language, t, displayTimeZone]);
   const variables = {
     '--ink': token.colorText, '--ink-2': token.colorTextSecondary, '--ink-3': token.colorTextTertiary,
     '--surface': token.colorBgContainer, '--surface-2': token.colorFillQuaternary,

@@ -29,7 +29,7 @@
 #view-map .stats b { display: block; font-size: 17px; }
 #view-map .stats span { color: var(--ink-3); font-size: 11.5px; }
 
-#view-map .tabs > input { position: absolute; opacity: 0; pointer-events: none; }
+#view-map .tabs > input { position: absolute; left: 0; width: 1px; height: 1px; margin: 0; opacity: 0; pointer-events: none; }
 #view-map .tabs > label { display: inline-block; margin: 0 8px 10px 0; padding: 7px 16px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--ink-2); cursor: pointer; font-weight: 600; font-size: 13px; }
 #view-map .tabs > input:checked + label { background: var(--accent); border-color: var(--accent); color: var(--btn-ink); }
 #view-map .tabs > input:focus-visible + label { outline: 2px solid var(--accent); outline-offset: 2px; }
