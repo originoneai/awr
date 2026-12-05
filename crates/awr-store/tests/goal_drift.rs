@@ -1,8 +1,8 @@
-//! Completion and reopening refuse to close a work whose supported goal section
-//! changed after the work was claimed. The fingerprint snapshot is recorded by
-//! the `work.claimed` event; re-claiming refreshes it as the lightweight
-//! re-confirmation path. Works without goal references or without a recorded
-//! snapshot are never blocked.
+//! Completion refuses to close a work whose supported goal section changed
+//! after the work was claimed. The fingerprint snapshot is recorded by the
+//! `work.claimed` / `session.started` event; releasing and re-claiming
+//! refreshes it as the re-confirmation path. Works without goal references or
+//! without a recorded snapshot are never blocked.
 #[allow(dead_code)]
 mod support;
 use awr_core::*;
@@ -197,7 +197,8 @@ fn a_changed_goal_section_is_rejected_with_both_fingerprints() {
         message.contains("fp-1") && message.contains("fp-2"),
         "{message}"
     );
-    assert!(message.contains("reassess"), "{message}");
+    assert!(message.contains("re-claiming"), "{message}");
+    assert!(!message.contains("reassess"), "{message}");
 }
 
 #[test]

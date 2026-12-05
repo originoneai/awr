@@ -39,7 +39,7 @@ pub enum Error {
     /// drifted goal key to its claimed and current section fingerprints (either side
     /// may be null when the fingerprint is unknown or the goal disappeared).
     #[error(
-        "goal drift detected for work {work}: {} re-confirm the current goal by releasing and re-claiming the work, or record `awr work reassess {work} ...`, then retry",
+        "goal drift detected for work {work}: {} re-confirm the current goal by releasing and re-claiming the work, then retry",
         .drifts.iter().map(|(goal, expected, actual)| format!("goal {goal} changed since the work was claimed (claimed fingerprint: {expected}, current fingerprint: {actual});")).collect::<Vec<_>>().join(" ")
     )]
     GoalDrift {

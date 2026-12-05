@@ -333,11 +333,10 @@ impl Store {
         self.project(project)?;
         goal_links(&self.conn, project)
     }
-    /// Reject completion or reopening when a supported goal section changed after
-    /// the work was last claimed. Works without a recorded claim snapshot (never
-    /// claimed, or claimed before the snapshot existed) and works with no goal
-    /// references are never blocked. Re-claiming the work refreshes the snapshot,
-    /// which is the lightweight re-confirmation path.
+    /// Reject completion when a supported goal section changed after the work was
+    /// last claimed. Works without a recorded claim snapshot (never claimed, or
+    /// claimed before the snapshot existed) and works with no goal references are
+    /// never blocked. Releasing and re-claiming the work refreshes the snapshot.
     pub fn check_goal_currency(&self, project: Id, key: &str, branch: Option<Id>) -> Result<()> {
         self.project(project)?;
         let work = self.work_item(project, key)?.item;
@@ -626,22 +625,30 @@ pub(crate) fn goal_links(conn: &Connection, project: Id) -> Result<Vec<Edge>> {
 }
 
 /// Current goal section fingerprints for one work item's declared `supports` edges,
-/// keyed by goal external key. A goal with no projection or no section fingerprint
-/// maps to `None`; the map reuses the existing section fingerprint algorithm.
+/// keyed by goal external key. A missing goal projection or a goal without a section
+/// fingerprint maps to `None`; storage and parse errors propagate.
 pub(crate) fn goal_fingerprints(
     conn: &Connection,
     project: Id,
     work_key: &str,
 ) -> Result<BTreeMap<String, Option<String>>> {
+    let goal_keys: Vec<String> = conn
+        .prepare(
+            "SELECT DISTINCT e.to_key FROM edges e JOIN sources s ON e.source_id=s.id AND e.project_id=s.project_id WHERE e.project_id=?1 AND e.active=1 AND s.active=1 AND e.from_kind='work_item' AND e.from_key=?2 AND e.to_kind='goal' AND e.relation='supports' ORDER BY e.to_key",
+        )
+        .map_err(db_error)?
+        .query_map(params![project.to_string(), work_key], |row| row.get(0))
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db_error)?;
     let mut map = BTreeMap::new();
-    for edge in goal_links(conn, project)? {
-        if edge.from_key != work_key || map.contains_key(&edge.to_key) {
-            continue;
-        }
-        let fingerprint = projection::<Goal>(conn, project, EntityKind::Goal, &edge.to_key)
-            .ok()
-            .and_then(|goal| goal.item.meta.source_ref.section_fingerprint);
-        map.insert(edge.to_key, fingerprint);
+    for goal_key in goal_keys {
+        let fingerprint = match projection::<Goal>(conn, project, EntityKind::Goal, &goal_key) {
+            Ok(goal) => goal.item.meta.source_ref.section_fingerprint,
+            Err(Error::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        map.insert(goal_key, fingerprint);
     }
     Ok(map)
 }

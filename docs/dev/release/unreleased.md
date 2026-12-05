@@ -103,6 +103,16 @@ The Team/Observer changes and standalone library work below remain outside the p
   reauthorizes the caller's own cookie session on every forwarded read. The `awr_team_command` MCP description now
   matches the fixed delivery capability it declares.
 
+- Goal drift guard on work completion (`GoalDrift` error code): claiming a work item (`work.claimed`
+  or `session.started` with `claim: true`) records `goal_fingerprints` for the work's `supports`
+  goal edges. Before committing `work complete` (CLI or MCP `awr_work_transition` with
+  `action=complete`), AWR compares the current goal section fingerprints against the latest claim
+  snapshot and refuses mismatches with `GoalDrift` (`details.work`, `details.drifts`). Releasing and
+  re-claiming the work refreshes the snapshot; `work reopen` is not blocked so closed work can
+  always be reopened after a goal changes. Drift detection relies on goal `section_fingerprint`
+  (produced by Markdown and directory goal sources; `yaml-ledger-v1` goals currently carry no
+  `section_fingerprint`). See [CLI / MCP contract](../reference/cli-mcp-contract.md).
+
 ## Changed
 
 - `awr init` and `awr takeover` stop at the secret boundary only for the documents the intake maps (#661):
