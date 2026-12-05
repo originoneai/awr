@@ -33,7 +33,7 @@
   const FOLD_ATTRS = ['data-lane', 'data-panel', 'data-xlane', 'data-done-lane', 'data-group', 'data-panel-done'];
   const FOLDABLE = FOLD_ATTRS.map((a) => `[${a}]`).join(',');
   const ACTIVATABLE = '.pm-card,.pm-fold,.pm-btn,.pm-agent,tr[data-key],[data-pm-table-sort],[data-pm-table-reset],[data-pm-queue-key]';
-  const TABLE_COLUMNS = ['key', 'title', 'status', 'lane', 'milestone', 'owner', 'idle'];
+  const TABLE_COLUMNS = ['key', 'title', 'status', 'lane', 'milestone', 'priority', 'owner', 'idle'];
   const TABLE_FILTERS = [...TABLE_COLUMNS, 'idle_min', 'idle_max'];
   const PAN_THRESHOLD = 4;
   const { esc, compare } = kitLib;
@@ -50,6 +50,7 @@
       search: '',
       filters: new Set(),
       goalFilters: new Set(),
+      priorityFilters: new Set(),
       table: { open: false, filters: {}, sort: null },
       zoom: { overview: 1, mainline: 1, explore: 1 },
       drawer: null,
@@ -61,14 +62,14 @@
     };
   }
 
-  /** Items matching a search text: key, title, owner, milestone, goal and status, case-insensitive. */
+  /** Items matching a search text: key, title, owner, milestone, priority, goal and status, case-insensitive. */
   function matching(model, text, t) {
     const q = String(text || '').trim().toLowerCase();
     const found = new Set();
     if (!q) return found;
     for (const n of model.nodes.values()) {
       const goalText = (n.goals || []).flatMap((id) => [id, model.meta.goals[id] && model.meta.goals[id].title]);
-      const fields = [n.id, n.title, n.owner, n.milestone, n.status, t(`map.status.${n.vis}`), ...goalText];
+      const fields = [n.id, n.title, n.owner, n.milestone, n.priority, n.status, t(`map.status.${n.vis}`), ...goalText];
       if (fields.some((f) => f && String(f).toLowerCase().includes(q))) found.add(n.id);
     }
     return found;
@@ -102,7 +103,7 @@
       }
       if (!filter) return true;
       if (column === 'key' || column === 'title') return String(value || '').toLowerCase().includes(filter.trim().toLowerCase());
-      if (filter === 'missing') return value === null || value === '';
+      if (filter === 'missing') return value == null || value === '';
       const actual = column === 'status' ? node.vis : column === 'lane' ? node.lane : value;
       return filter === `value:${actual}`;
     }));
@@ -113,8 +114,8 @@
       if (!sort) return lanes.indexOf(a.lane) - lanes.indexOf(b.lane) || compare(a.id, b.id);
       const av = tableValue(a, sort.column, model, t);
       const bv = tableValue(b, sort.column, model, t);
-      const missingA = av === null || av === '';
-      const missingB = bv === null || bv === '';
+      const missingA = av == null || av === '';
+      const missingB = bv == null || bv === '';
       if (missingA || missingB) return Number(missingA) - Number(missingB) || compare(a.id, b.id);
       const order = sort.column === 'idle' ? av - bv : collator.compare(String(av), String(bv));
       return (sort.direction === 'ascending' ? order : -order) || compare(a.id, b.id);
@@ -153,7 +154,8 @@
    * below; default none), `copy(text)` (clipboard; injectable), `timers` and `win` (the window: resize, scrollBy and the
    * clipboard; injectable for tests). `prepare(key)` is the optional live `work prepare --response-view action`
    * read; `assess(key)` is the optional live `work assess` read; `workShow(key)` overlays recorded `priority`
-   * from `work show`. `status()` is the optional live `status --view action` read for the Today board.
+   * from `work show` when the snapshot still lists `node.priority` as unavailable (and feeds the Hub
+   * status editor). `status()` is the optional live `status --view action` read for the Today board.
    * Exported HTML omits these and keeps the snapshot panel only. Query parameters cannot
    * add `--explain`, `--session`, `--cached`, `--source-sha` or `--branch`, or run work manage.
    * The snapshot is not rewritten.
@@ -294,6 +296,12 @@
       return goals.some((id) => state.goalFilters.has(id));
     }
 
+    function priorityMatch(key) {
+      if (!state.priorityFilters.size) return true;
+      const priority = (model.nodes.get(key) || {}).priority;
+      return priority != null && priority !== '' && state.priorityFilters.has(String(priority));
+    }
+
     function applyEmphasis() {
       const focus = focusSet();
       const found = matching(model, state.search, t);
@@ -301,7 +309,7 @@
       const inFocus = (k) => !focus || focus.alone || k === focus.key || focus.up.has(k) || focus.down.has(k);
       for (const card of container.querySelectorAll('.pm-card')) {
         const key = attr(card, 'data-key');
-        const dim = (focus && !inFocus(key)) || (query && !found.has(key)) || (state.filters.size > 0 && !state.filters.has(attr(card, 'data-vis'))) || !goalMatch(key);
+        const dim = (focus && !inFocus(key)) || (query && !found.has(key)) || (state.filters.size > 0 && !state.filters.has(attr(card, 'data-vis'))) || !goalMatch(key) || !priorityMatch(key);
         card.classList.toggle('pm-dim', Boolean(dim));
         card.classList.toggle('pm-self', Boolean(focus && key === focus.key));
         card.classList.toggle('pm-up', Boolean(focus && focus.up.has(key)));
@@ -326,16 +334,16 @@
       for (const row of container.querySelectorAll('tr[data-key]')) {
         const key = attr(row, 'data-key');
         const statusDim = state.filters.size > 0 && !state.filters.has(attr(row, 'data-vis'));
-        const hidden = !tableMatches.has(key) || (query && !found.has(key)) || statusDim || !goalMatch(key);
+        const hidden = !tableMatches.has(key) || (query && !found.has(key)) || statusDim || !goalMatch(key) || !priorityMatch(key);
         row.hidden = hidden;
         row.classList.toggle('pm-selected', key === state.selected);
-        row.classList.toggle('pm-dim', Boolean((query && !found.has(key)) || statusDim || !goalMatch(key)));
+        row.classList.toggle('pm-dim', Boolean((query && !found.has(key)) || statusDim || !goalMatch(key) || !priorityMatch(key)));
       }
       const visibleRows = tableRows.filter((row) => !row.hidden).length;
       const tableCount = container.querySelector('[data-pm-table-count]');
       if (tableCount) tableCount.textContent = t('map.table.count', { count: visibleRows, total: tableRows.length });
       if (tableEmpty) tableEmpty.hidden = visibleRows > 0;
-      container.classList.toggle('pm-focusing', Boolean(focus || query || state.filters.size || state.goalFilters.size));
+      container.classList.toggle('pm-focusing', Boolean(focus || query || state.filters.size || state.goalFilters.size || state.priorityFilters.size));
       syncToolbar(focus, found, query);
     }
 
@@ -439,12 +447,18 @@
         const title = (model.meta.goals[id] && model.meta.goals[id].title) || id;
         return `<button type="button" class="pm-chip" data-pm-goal="${esc(id)}" aria-pressed="false">${esc(title)}</button>`;
       }).join('');
+      const priorityKnown = !model.snapshot.unavailable.some((u) => u.field === 'node.priority');
+      const priorityValues = priorityKnown
+        ? [...new Set(all.map((n) => n.priority).filter((value) => value != null && value !== ''))].sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }))
+        : [];
+      const priorityChips = priorityValues.map((value) => `<button type="button" class="pm-chip" data-pm-priority-filter="${esc(value)}" aria-pressed="false">${esc(value)}</button>`).join('');
       const act = (name, label, extra = '') => `<button type="button" data-pm-action="${name}"${extra}>${esc(label)}</button>`;
       return `<div class="pm-bar" role="toolbar" aria-label="${esc(t('map.ui.toolbar'))}">`
         + `<label class="pm-search"><span class="pm-sr">${esc(t('map.ui.search'))}</span><input type="search" data-pm-search placeholder="${esc(t('map.ui.search_placeholder'))}" autocomplete="off" spellcheck="false"></label>`
         + '<span class="pm-count" data-pm-count role="status" aria-live="polite"></span>'
         + `<span class="pm-group" role="group" aria-label="${esc(t('map.ui.filter'))}">${chips}</span>`
         + (goalChips ? `<span class="pm-group" role="group" aria-label="${esc(t('map.ui.goal_filter'))}">${goalChips}</span>` : '')
+        + (priorityChips ? `<span class="pm-group" role="group" aria-label="${esc(t('map.ui.priority_filter'))}">${priorityChips}</span>` : '')
         + `<span class="pm-group pm-zoom-group" role="group" aria-label="${esc(t('map.ui.zoom'))}">${act('zoom-out', '\u2212', ` aria-label="${esc(t('map.ui.zoom_out'))}"`)}${act('zoom-fit', t('map.ui.zoom_fit'))}${act('zoom-100', t('map.ui.zoom_100'))}${act('zoom-in', '+', ` aria-label="${esc(t('map.ui.zoom_in'))}"`)}</span>`
         + `<span class="pm-group" role="group" aria-label="${esc(t('map.ui.layout'))}">${act('collapse-all', t('map.ui.collapse_all'))}${act('expand-all', t('map.ui.expand_all'))}${act('toggle-done', t('map.ui.show_done'), ' aria-pressed="false" data-pm-done-toggle')}</span>`
         + `${act('clear', t('map.ui.clear'), ' hidden')}</div><p class="pm-note" data-pm-note>${esc(interactionHint)}</p>`;
@@ -477,12 +491,13 @@
       if (!bar) return;
       for (const chip of bar.querySelectorAll('[data-pm-status]')) chip.setAttribute('aria-pressed', String(state.filters.has(attr(chip, 'data-pm-status'))));
       for (const chip of bar.querySelectorAll('[data-pm-goal]')) chip.setAttribute('aria-pressed', String(state.goalFilters.has(attr(chip, 'data-pm-goal'))));
+      for (const chip of bar.querySelectorAll('[data-pm-priority-filter]')) chip.setAttribute('aria-pressed', String(state.priorityFilters.has(attr(chip, 'data-pm-priority-filter'))));
       const count = bar.querySelector('[data-pm-count]');
       if (count) count.textContent = query ? (found.size ? t('map.ui.matches', { count: found.size }) : t('map.ui.no_matches')) : '';
       const note = bar.querySelector('[data-pm-note]');
       if (note) note.textContent = focus ? t('map.ui.highlighting', { key: productOnly ? model.nodes.get(focus.key).title : focus.key, up: focus.up.size, down: focus.down.size }) : interactionHint;
       const clear = bar.querySelector('[data-pm-action="clear"]');
-      if (clear) clear.hidden = !(state.selected || state.search || state.filters.size || state.goalFilters.size);
+      if (clear) clear.hidden = !(state.selected || state.search || state.filters.size || state.goalFilters.size || state.priorityFilters.size);
       const can = foldableNow();
       const graphs = state.view !== 'action';
       setDisabled(bar.querySelector('[data-pm-action="collapse-all"]'), !can.folds);
@@ -622,6 +637,7 @@
       state.search = '';
       state.filters = new Set();
       state.goalFilters = new Set();
+      state.priorityFilters = new Set();
       const input = container.querySelector('[data-pm-search]');
       if (input) input.value = '';
       applyEmphasis();
@@ -763,16 +779,22 @@
     }
 
     async function loadShow(key) {
+      const priorityKnown = !model.snapshot.unavailable.some((u) => u.field === 'node.priority');
+      // Bulk priority lives on the snapshot; skip the overlay unless Hub status editing still needs work show.
+      if (priorityKnown && typeof statusEditor !== 'function') return;
       if (typeof workShow !== 'function') return;
       const seq = ++showSeq;
       const host = drawer() && drawer().querySelector('.pm-drawer-body');
       if (!host) return;
-      const slot = host.ownerDocument.createElement('div');
-      slot.setAttribute('data-pm-priority', '');
-      slot.innerHTML = `<section class="pm-d-sec" data-pm-priority-card><h3>${esc(t('map.show.title'))}</h3><p class="pm-d-none">${esc(t('map.show.loading'))}</p></section>`;
-      const footer = host.querySelector('.pm-d-actions');
-      if (footer) host.insertBefore(slot, footer);
-      else host.appendChild(slot);
+      let slot = null;
+      if (!priorityKnown) {
+        slot = host.ownerDocument.createElement('div');
+        slot.setAttribute('data-pm-priority', '');
+        slot.innerHTML = `<section class="pm-d-sec" data-pm-priority-card><h3>${esc(t('map.show.title'))}</h3><p class="pm-d-none">${esc(t('map.show.loading'))}</p></section>`;
+        const footer = host.querySelector('.pm-d-actions');
+        if (footer) host.insertBefore(slot, footer);
+        else host.appendChild(slot);
+      }
       let envelope;
       try {
         envelope = await workShow(key);
@@ -780,7 +802,7 @@
         envelope = { ok: false, error: { code: 'BridgeError', message: String(error && error.message || error) } };
       }
       if (seq !== showSeq || state.drawer !== key) return;
-      slot.innerHTML = detailLib.renderPriority(envelope, t);
+      if (slot) slot.innerHTML = detailLib.renderPriority(envelope, t);
       if (statusEditor) {
         if (envelope?.ok) {
           statusEditor(host, key, envelope.data);
@@ -880,6 +902,12 @@
       const goal = el.closest('[data-pm-goal]');
       if (goal) {
         toggle(state.goalFilters, attr(goal, 'data-pm-goal'));
+        applyEmphasis();
+        return true;
+      }
+      const priorityChip = el.closest('[data-pm-priority-filter]');
+      if (priorityChip) {
+        toggle(state.priorityFilters, attr(priorityChip, 'data-pm-priority-filter'));
         applyEmphasis();
         return true;
       }
@@ -1050,6 +1078,7 @@
       Object.assign(state.zoom, restore.zoom);
       state.filters = new Set(restore.filters);
       state.goalFilters = new Set(restore.goalFilters || []);
+      state.priorityFilters = new Set(restore.priorityFilters || []);
       state.search = restore.search || '';
       if (restore.view === 'action' || VIEW_IDS.includes(restore.view)) setView(restore.view);
       const input = container.querySelector('[data-pm-search]');

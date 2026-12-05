@@ -324,7 +324,7 @@ pub fn work_graph(store: &Store, root: &Path, request: &WorkGraphRequest) -> Res
             }
         }
         let executable = unfinished && held_by.is_empty();
-        Ok(json!({"key":key,"id":r.work.item.meta.id,"title":r.work.item.title,"status":r.work.item.status,"archived":r.work.item.archived,"goals":goals,"ready":r.ready,"executable":executable,"held_by":held_by,"paths":r.work.item.paths,"diagnostics":r.diagnostics,"active_claims":r.active_claims,"last_event_at":last_event_at,"source_ref":r.work.item.meta.source_ref}))
+        Ok(json!({"key":key,"id":r.work.item.meta.id,"title":r.work.item.title,"status":r.work.item.status,"archived":r.work.item.archived,"goals":goals,"priority":r.work.item.priority,"milestone":r.work.item.milestone,"ready":r.ready,"executable":executable,"held_by":held_by,"paths":r.work.item.paths,"diagnostics":r.diagnostics,"active_claims":r.active_claims,"last_event_at":last_event_at,"source_ref":r.work.item.meta.source_ref}))
     })?;
     let selected_edges: Vec<_> = edges.iter().filter(|e| selected.contains(&e.from_key)).map(|e| json!({"from":e.from_key,"to":e.to_key,"required":e.required,"source_ref":e.source_ref})).collect();
     let missing: BTreeSet<_> = edges

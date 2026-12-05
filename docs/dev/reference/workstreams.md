@@ -211,6 +211,11 @@ The list is observation metadata and stays out of the graph fingerprint. A
 client that still receives nodes without `goals` must keep treating membership
 as unavailable rather than filling an empty list.
 
+Each node also carries source-recorded `priority` and `milestone` (string or
+null). Both are observation metadata and stay out of the graph fingerprint. A
+client that still receives nodes without those fields must keep treating them as
+unavailable rather than inventing values.
+
 ## Verification boundary
 
 ### Team source projection in the development branch

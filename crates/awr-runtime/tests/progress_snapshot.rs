@@ -17,7 +17,7 @@ impl Fixture {
             Self(std::env::temp_dir().join(format!("awr-progress-snapshot-{}", Id::new())));
         fs::create_dir_all(fixture.0.join(".awr")).unwrap();
         fs::write(fixture.0.join("work.yaml"),
-            "goals:\n- id: G\n  title: Deliver a guide\n  status: active\nwork_items:\n- id: A\n  title: First task\n  status: ready\n  goal: G\n  milestone: M1\n  acceptance: [Useful guide]\n  depends_on: [B]\n  next_action: Implement the guide\n- id: B\n  title: Accepted draft\n  status: completed\n  goal: G\n  acceptance: [Reviewed draft]\n- id: C\n  title: Archived draft\n  status: completed\n  archived: true\n  goal: G\n  acceptance: [Retained draft]\n").unwrap();
+            "goals:\n- id: G\n  title: Deliver a guide\n  status: active\nmilestones:\n- id: M1\n  title: First delivery\n  status: active\nwork_items:\n- id: A\n  title: First task\n  status: ready\n  goal: G\n  priority: P1\n  milestone: M1\n  acceptance: [Useful guide]\n  depends_on: [B]\n  next_action: Implement the guide\n- id: B\n  title: Accepted draft\n  status: completed\n  goal: G\n  acceptance: [Reviewed draft]\n- id: C\n  title: Archived draft\n  status: completed\n  archived: true\n  goal: G\n  acceptance: [Retained draft]\n").unwrap();
         fs::write(fixture.0.join(".awr/project.toml"),
             "[project]\nname='Guide'\ncontext_profile='minimal'\n[[sources]]\ndomain='ledger'\nrole='primary'\npath='work.yaml'\nadapter='yaml-ledger-v1'\n").unwrap();
         let mut store = fixture.store();
@@ -77,6 +77,8 @@ fn recorded_snapshot_preserves_facts_and_requires_explicit_source_sync() {
         recorded["work_graph"]["nodes"][0]["goals"],
         serde_json::json!(["G"])
     );
+    assert_eq!(recorded["work_graph"]["nodes"][0]["priority"], "P1");
+    assert_eq!(recorded["work_graph"]["nodes"][0]["milestone"], "M1");
     assert_eq!(recorded["work_graph"]["nodes"][0]["ready"], true);
     assert_eq!(recorded["work_graph"]["edges"][0]["to"], "B");
     assert_eq!(recorded["milestones"]["M1"][0], "A");

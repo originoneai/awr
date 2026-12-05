@@ -43,6 +43,7 @@ pub fn progress_snapshot(root: &Path, refresh: bool) -> Result<Value> {
         .collect();
     for node in graph["nodes"].as_array_mut().expect("work graph nodes") {
         let work = by_key[node["key"].as_str().expect("work key")];
+        node["priority"] = json!(work.priority);
         node["milestone"] = json!(work.milestone);
         node["person_responsibility"] = json!(work.owner);
         node["blocker"] = json!(work.blocker);

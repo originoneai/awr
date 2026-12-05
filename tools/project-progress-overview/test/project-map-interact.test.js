@@ -513,6 +513,36 @@ test('goal chips keep tasks of the selected goals, and search matches a goal tit
   assert.equal(has(ctx.card('DEMO-A-008'), 'pm-dim'), true);
 });
 
+test('priority chips keep tasks of the selected priorities, and cards name the value', () => {
+  const built = demo.buildDemo(h.tFor('en'));
+  const ctx = boot({ snapshot: built.snapshot, cfg: built.config });
+  const chip = (value) => ctx.container.querySelector(`[data-pm-priority-filter="${value}"]`);
+  assert.ok(chip('P0'));
+  assert.ok(chip('P1'));
+  for (const view of ['overview', 'mainline', 'explore']) {
+    assert.match(ctx.card('DEMO-A-004', view).textContent, /Priority: P1/);
+    assert.match(ctx.card('DEMO-A-008', view).textContent, /Priority: P0/);
+  }
+  click(chip('P1'));
+  assert.equal(chip('P1').getAttribute('aria-pressed'), 'true');
+  assert.equal(ctx.action('clear').hidden, false);
+  for (const k of ctx.cards('overview')) {
+    const priority = ctx.app.model.nodes.get(k).priority;
+    assert.equal(has(ctx.card(k, 'overview'), 'pm-dim'), priority !== 'P1', k);
+  }
+  const row = (key) => ctx.container.querySelector(`tr[data-key="${key}"]`);
+  assert.equal(row('DEMO-A-004').hidden, false);
+  assert.equal(row('DEMO-A-008').hidden, true);
+  assert.equal(row('DEMO-A-010').hidden, true);
+  click(ctx.action('clear'));
+  assert.equal(chip('P1').getAttribute('aria-pressed'), 'false');
+  const input = ctx.container.querySelector('[data-pm-search]');
+  input.value = 'P0';
+  dom.fire(input, 'input');
+  assert.equal(has(ctx.card('DEMO-A-008'), 'pm-dim'), false);
+  assert.equal(has(ctx.card('DEMO-A-004'), 'pm-dim'), true);
+});
+
 test('an executor chip shows only that agent\'s work, and pressing it again lets go', () => {
   const ctx = boot();
   const chips = ctx.section('overview').querySelectorAll('.pm-agent');
@@ -579,12 +609,12 @@ const tableFilter = (ctx, column, value) => {
 function numericTableModel() {
   const nodes = [10, 2, 1].map((n) => ({
     id: `WORK-${n}`, title: `Build ${n}`, vis: { 10: 'ready', 2: 'developing', 1: 'blocked' }[n],
-    lane: `lane-${n}`, milestone: `M${n}`, owner: `agent-${n}`, idle: n,
+    lane: `lane-${n}`, milestone: `M${n}`, priority: `P${n}`, owner: `agent-${n}`, idle: n,
   }));
   return { nodes: new Map(nodes.map((node) => [node.id, node])), cfg: { overview: { lanes: [10, 2, 1].map((n) => ({ id: `lane-${n}`, name: `Lane ${n}` })) } } };
 }
 
-test('all seven columns sort by visible values, with natural text ordering and numeric idle days', () => {
+test('all eight columns sort by visible values, with natural text ordering and numeric idle days', () => {
   const model = numericTableModel();
   const original = [...model.nodes.keys()];
   for (const column of interact.TABLE_COLUMNS) {
@@ -603,10 +633,10 @@ test('all seven columns sort by visible values, with natural text ordering and n
 
 test('table filters intersect every column and numeric bounds include their endpoints', () => {
   const model = numericTableModel();
-  const filters = { key: 'work-', title: ' BUILD 2 ', status: 'value:developing', lane: 'value:lane-2', milestone: 'value:M2', owner: 'value:agent-2', idle_min: '2', idle_max: '2' };
+  const filters = { key: 'work-', title: ' BUILD 2 ', status: 'value:developing', lane: 'value:lane-2', milestone: 'value:M2', priority: 'value:P2', owner: 'value:agent-2', idle_min: '2', idle_max: '2' };
   const select = () => interact.selectTable(model, { filters, sort: null }, h.tFor('en')).map((row) => row.id);
   assert.deepEqual(select(), ['WORK-2']);
-  for (const column of ['key', 'title', 'status', 'lane', 'milestone', 'owner', 'idle_min', 'idle_max']) {
+  for (const column of ['key', 'title', 'status', 'lane', 'milestone', 'priority', 'owner', 'idle_min', 'idle_max']) {
     const previous = filters[column];
     filters[column] = column === 'idle_min' ? '3' : column === 'idle_max' ? '1' : 'unmatched';
     assert.deepEqual(select(), [], column);
@@ -632,9 +662,9 @@ test('unknown canonical work status is an explicit graph and table filter', () =
 
 test('missing table values sort last in both directions and missing idle time is distinct from zero', () => {
   const model = numericTableModel();
-  model.nodes.set('WORK-0', { ...model.nodes.get('WORK-1'), id: 'WORK-0', milestone: '', owner: null, idle: null });
+  model.nodes.set('WORK-0', { ...model.nodes.get('WORK-1'), id: 'WORK-0', milestone: '', priority: '', owner: null, idle: null });
   model.nodes.get('WORK-1').idle = 0;
-  for (const column of ['milestone', 'owner', 'idle']) {
+  for (const column of ['milestone', 'priority', 'owner', 'idle']) {
     for (const direction of ['ascending', 'descending']) {
       const rows = interact.selectTable(model, { filters: {}, sort: { column, direction } }, h.tFor('en'));
       assert.equal(rows.at(-1).id, 'WORK-0', `${column} ${direction}`);
@@ -648,8 +678,8 @@ test('missing table values sort last in both directions and missing idle time is
 
 test('column controls combine with graph filters, show real counts and retain row details', () => {
   const ctx = boot();
-  assert.equal(ctx.container.querySelectorAll('[data-pm-table-sort]').length, 7);
-  assert.equal(ctx.container.querySelectorAll('[data-pm-table-filter]').length, 9);
+  assert.equal(ctx.container.querySelectorAll('[data-pm-table-sort]').length, 8);
+  assert.equal(ctx.container.querySelectorAll('[data-pm-table-filter]').length, 10);
   const graph = ctx.section('overview').innerHTML;
   tableFilter(ctx, 'key', 'demo-a-');
   tableFilter(ctx, 'title', '核心功能');

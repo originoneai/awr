@@ -55,6 +55,10 @@ function createFakeCli(snapshot, options = {}) {
         nodes: snapshot.nodes.map((n) => {
           const node = { key: n.key, id: n.id, title: n.title, status: n.status, archived: n.archived, ready: n.ready, paths: [], diagnostics: n.diagnostics, active_claims: n.claims, source_ref };
           if (Array.isArray(n.goals)) node.goals = n.goals;
+          if (Object.prototype.hasOwnProperty.call(n, 'priority')) node.priority = n.priority;
+          // Fixture snapshots already carry display-resolved milestones; only echo them as a
+          // work-graph field when the test opts into the bulk observation contract.
+          if (opts.bulkObservation && Object.prototype.hasOwnProperty.call(n, 'milestone')) node.milestone = n.milestone;
           if (opts.nodeActivity) node.last_event_at = n.last_event_at;
           return node;
         }),
