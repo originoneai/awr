@@ -259,6 +259,7 @@ fn catalog() -> Vec<Capability> {
                 "ready",
                 "work show",
                 "work graph",
+                "goal coverage",
                 "object list",
                 "search",
                 "context compile",
@@ -647,6 +648,16 @@ fn catalog() -> Vec<Capability> {
             &[
                 "complete_dependency_closure",
                 "source_bound_impact",
+                "no_execution_admission",
+            ],
+        ),
+        (
+            "goal.coverage",
+            true,
+            &["goal coverage"],
+            &[
+                "read_only_projection_aggregation",
+                "unknown_goal_status_omitted_from_uncovered_and_orphan",
                 "no_execution_admission",
             ],
         ),

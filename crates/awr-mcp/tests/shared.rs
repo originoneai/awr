@@ -3479,3 +3479,58 @@ async fn team_tools_follow_the_runtime_switch() {
     );
     server.stop().await;
 }
+
+#[tokio::test]
+async fn goal_coverage_is_advertised_and_read_only() {
+    let a = ProjectFixture::new("Write the team guide");
+    let b = ProjectFixture::new("Other project");
+    let mut server = Server::start(&registry(&a, &b)).await;
+    let status = ok(server
+        .call(WRITER, "awr_project_status", json!({"project":"alpha"}))
+        .await);
+    let coverage = ok(server
+        .call(WRITER, "awr_goal_coverage", json!({"project":"alpha"}))
+        .await);
+    let goals = coverage["goals"].as_array().expect("goals array");
+    assert_eq!(goals.len(), 1, "{coverage}");
+    assert_eq!(goals[0]["key"], "GUIDE");
+    assert_eq!(goals[0]["works"].as_array().unwrap().len(), 2);
+    assert_eq!(coverage["uncovered_goal"], json!([]));
+    assert_eq!(coverage["orphan_work"], json!([]));
+    assert_eq!(coverage["project_revision"], status["project_revision"]);
+    let status_after = ok(server
+        .call(WRITER, "awr_project_status", json!({"project":"alpha"}))
+        .await);
+    assert_eq!(status_after["project_revision"], status["project_revision"]);
+    // Advancing projects.project_revision with a runtime event must be reflected by
+    // awr_goal_coverage so MCP callers can reuse project_revision as expected_revision.
+    let expected = status["project_revision"].as_u64().unwrap();
+    ok(server
+        .call(
+            WRITER,
+            "awr_event_append",
+            json!({
+                "project": "alpha",
+                "expected_revision": expected,
+                "request_id": "goal-coverage-rev-check",
+                "event_type": "work.observed",
+                "summary": "Advance project revision without re-projecting goals",
+            }),
+        )
+        .await);
+    let bumped_status = ok(server
+        .call(WRITER, "awr_project_status", json!({"project":"alpha"}))
+        .await);
+    let bumped_coverage = ok(server
+        .call(WRITER, "awr_goal_coverage", json!({"project":"alpha"}))
+        .await);
+    assert!(
+        bumped_status["project_revision"].as_u64().unwrap() > expected,
+        "{bumped_status}"
+    );
+    assert_eq!(
+        bumped_coverage["project_revision"],
+        bumped_status["project_revision"]
+    );
+    server.stop().await;
+}
