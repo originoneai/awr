@@ -275,7 +275,7 @@ command --body` validation/refusal path remains separate from inspection.
 
 核心错误保留 `NotFound`、`SourceUnavailable`、`SourceStale`、`SourceConflict`、`RevisionConflict`、`DependencyBlocked`、`GoalDrift`、`ClaimConflict`、`RuleViolation`、`EvidenceMissing`、`MutationUnsupported`、`MutationConflict`、`WorkspaceConflict`、`WorkspaceContended`、`ContextIncomplete`、`BudgetExceeded`、`InvalidTransition`。`InvalidInput`、`Unsupported`、`Storage`、`Io`、`Json` 表示输入、实现或底层错误。提案 / 恢复错误还可能包括 `proposal_required`、`MutationIncomplete`、`WorkActionIncomplete`、`CheckpointIncomplete`，其中附带的提案或尝试 ID 是恢复入口。
 
-`work complete`（以及 MCP `awr_work_transition` 的 `action=complete`）会在提交前将任务所关联目标的当前 `section_fingerprint` 与最近一次认领（`work.claimed` 或带认领的 `session.started`）记录的 `goal_fingerprints` 比对；若任一支持目标的章节内容变化或目标消失，则以 `GoalDrift` 拒绝（`details.drifts` 列出各目标的认领/当前指纹），释放并重新认领任务可刷新快照并重试。`work reopen` 不受该检查阻塞，重新打开后的下一次认领会记录新的目标指纹。该保护依赖目标源的 `section_fingerprint`：Markdown（`markdown-heading-v1`）与目录目标源会生成章节指纹并触发检测，`yaml-ledger-v1` 内嵌目标当前不产生 `section_fingerprint`，不会触发 `GoalDrift`。
+`work complete`（以及 MCP `awr_work_transition` 的 `action=complete`）会在提交前将任务所关联目标的当前 `section_fingerprint` 与最近一次认领（`work.claimed` 或带认领的 `session.started`）记录的 `goal_fingerprints` 比对；当支持目标的章节内容变化或目标移除时返回 `GoalDrift`（`details.drifts` 列出各目标的认领与当前指纹），释放并重新认领任务即可刷新快照并重试。`work reopen` 保持可直接重新打开，重新打开后的下一次认领会记录最新目标指纹。该检查作用于产出 `section_fingerprint` 的 Markdown（`markdown-heading-v1`）与目录目标源，`yaml-ledger-v1` 内嵌目标当前省略章节指纹，仅由上述文件目标源参与漂移检测。
 
 部分写入或通信中断后，先检查提案、事件、会话与当前版本，再决定下一步。
 
