@@ -1303,17 +1303,24 @@ mod tests {
             sources: vec![],
         };
         assert_eq!(
-            supporting_defaults(&files, &mapping, false),
+            supporting_defaults(&files, &mapping, false, &[]),
             ["README.md", "AGENTS.md"]
         );
-        assert!(supporting_defaults(&files, &mapping, true).is_empty());
         assert_eq!(
-            supporting_defaults(&files[1..], &mapping, false),
+            supporting_defaults(&files, &mapping, false, &["README.md".into()]),
+            ["AGENTS.md"]
+        );
+        assert!(supporting_defaults(&files, &mapping, true, &[]).is_empty());
+        assert_eq!(
+            supporting_defaults(&files[1..], &mapping, false, &[]),
             ["AGENTS.md"]
         );
         mapping
             .sources
             .push(source("plan", "AGENTS.md", "markdown-heading-v1", true));
-        assert_eq!(supporting_defaults(&files, &mapping, false), ["README.md"]);
+        assert_eq!(
+            supporting_defaults(&files, &mapping, false, &[]),
+            ["README.md"]
+        );
     }
 }
