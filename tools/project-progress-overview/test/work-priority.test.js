@@ -1,6 +1,7 @@
 /**
- * Live work-item details run read-only `awr work show` only to overlay priority.
- * The snapshot still lists node.priority as a bulk gap and is not rewritten.
+ * Live work-item details run read-only `awr work show` to overlay priority only when
+ * the snapshot still lists node.priority as unavailable. Bulk snapshots show priority
+ * from the graph and skip the overlay (no N+1 work show).
  *
  * Run: node --test test/work-priority.test.js
  */
@@ -96,6 +97,26 @@ test('demo work show overlays priority without fetching', async () => {
   const text = ctx.container.querySelector('.pm-drawer-body').textContent;
   assert.match(text, /P1/);
   assert.doesNotMatch(text, /awr work manage/);
+});
+
+test('a bulk-priority demo snapshot shows priority without calling work show', async () => {
+  let fetched = 0;
+  const t = h.tFor('en');
+  const built = demo.buildDemo(t);
+  const result = page.renderProjectMap(built.snapshot, built.config, { t, lang: 'en', interactive: true });
+  const { container } = dom.createPage(result.body);
+  const app = interact.mount({
+    container, snapshot: built.snapshot, config: built.config, t, model: result.model,
+    workShow: () => { fetched += 1; return demo.workShow('DEMO-A-004'); },
+  });
+  assert.equal(built.snapshot.unavailable.some((u) => u.field === 'node.priority'), false);
+  assert.equal(app.openDetails('DEMO-A-004'), true);
+  await app.showWait;
+  assert.equal(fetched, 0);
+  const text = container.querySelector('.pm-drawer-body').textContent;
+  assert.match(text, /P1/);
+  assert.equal(container.querySelector('[data-pm-priority]'), null);
+  assert.doesNotMatch(text, /node\.priority/);
 });
 
 test('Unsupported work show keeps the snapshot details visible', async () => {

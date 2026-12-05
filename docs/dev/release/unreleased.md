@@ -6,6 +6,15 @@ The Team/Observer changes and standalone library work below remain outside the p
 
 ## Added
 
+- Read-only goal coverage aggregation (`awr goal coverage [--cached]` and MCP `awr_goal_coverage`,
+  negotiable via capability `goal.coverage` and listed under `query.coherent_snapshot`): aggregates
+  declared goals, supporting non-archived works with per-status counts, `uncovered_goal` (in-service
+  `active`/`confirmed` goals with no live non-cancelled work), and `orphan_work` (live works
+  referencing a missing, cancelled, or archived goal) at the project's live `project_revision`.
+  Goals with an unrecognized status (for example a typo such as `activ`) stay listed in `goals` and
+  are omitted from both `uncovered_goal` and `orphan_work`. See
+  [CLI / MCP contract](../reference/cli-mcp-contract.md#goal-coverage).
+
 - The generic Team read adapter (`POST /api/team/read`) now serves the real `work.next`
   response. Upstream's identity-scoped navigation read carries only
   `{ data, project_revision, protocol_version }` — no scope/snapshot attribution

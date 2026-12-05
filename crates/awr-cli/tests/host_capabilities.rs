@@ -218,6 +218,8 @@ fn capability_modes_advertise_the_finite_writers() {
             assert_eq!(adapter["write_mode"], "lossless_supported_fields");
         } else if adapter["id"] == "markdown-ledger-v1" {
             assert_eq!(adapter["write_mode"], "stable_id_table_or_checklist");
+        } else if adapter["id"] == "github-pr-snapshot-v1" {
+            assert_eq!(adapter["write_mode"], "read_only");
         } else {
             assert_eq!(adapter["write_mode"], "document_body_only");
         }
@@ -267,4 +269,42 @@ fn batch_and_archive_capabilities_are_negotiable() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn goal_coverage_capability_is_negotiable_and_listed_in_coherent_snapshot() {
+    let host = Host::new();
+    let result = host.ok(&[
+        "--json",
+        "capabilities",
+        "--require",
+        "goal.coverage",
+        "--require",
+        "query.coherent_snapshot",
+    ]);
+    let capabilities = result["capabilities"].as_array().unwrap();
+    let goal_cap = capabilities
+        .iter()
+        .find(|c| c["id"] == "goal.coverage")
+        .expect("goal.coverage listed");
+    assert_eq!(goal_cap["available"], true);
+    assert!(
+        goal_cap["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "goal coverage")
+    );
+    let snapshot_cap = capabilities
+        .iter()
+        .find(|c| c["id"] == "query.coherent_snapshot")
+        .expect("query.coherent_snapshot listed");
+    assert!(
+        snapshot_cap["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "goal coverage")
+    );
+    assert_eq!(fs::read_dir(&host.0).unwrap().count(), 0);
 }

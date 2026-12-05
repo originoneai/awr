@@ -148,6 +148,23 @@ test('a snapshot that records goals names them and drops the goal gap', () => {
   assert.doesNotMatch(detail.renderDetail(legacy, t, (g) => g.reason), /<dt>Goal<\/dt>/);
 });
 
+test('a snapshot that records priority names it and drops the priority gap', () => {
+  const t = h.tFor('en');
+  const { snapshot, config: demoConfig } = demo.buildDemo(t);
+  const live = modelLib.loadModel(snapshot, demoConfig);
+  const named = detail.detailData(live, 'DEMO-A-004', t);
+  assert.equal(named.priority, 'P1');
+  assert.equal(named.priorityKnown, true);
+  assert.ok(!named.gaps.some((g) => g.field === 'node.priority' || g.field === 'node.milestone'));
+  assert.match(detail.renderDetail(named, t, (g) => g.reason), /<dt>Priority<\/dt><dd>P1<\/dd>/);
+  const bare = detail.detailData(live, 'DEMO-A-010', t);
+  assert.equal(bare.priority, null);
+  assert.match(detail.renderDetail(bare, t, (g) => g.reason), /<dt>Priority<\/dt><dd><span class="pm-d-none">not set<\/span><\/dd>/);
+  const legacy = detail.detailData(model, 'DEMO-A-004', t);
+  assert.equal(legacy.priorityKnown, false);
+  assert.doesNotMatch(detail.renderDetail(legacy, t, (g) => g.reason), /<dt>Priority<\/dt>/);
+});
+
 test('Team details use product language and retain dependency navigation', () => {
   const t = h.tFor('en');
   const d = detail.detailData(model, 'DEMO-A-004', t);

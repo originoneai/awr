@@ -150,7 +150,7 @@ its recorded revision; later events do not make its internally consistent facts 
 Context hashes already bind their source and runtime snapshot identities.
 
 `status --cached`, `ready --cached`, `work show <key> --cached`, `work graph --cached`,
-`object list <kind> --cached` and `search --cached` read the last recorded projections
+`goal coverage --cached`, `object list <kind> --cached` and `search --cached` read the last recorded projections
 without opening business files or writing project files. They explicitly return `read_only: true`,
 `source_refresh_performed: false`, `freshness_basis: last_recorded_source_state` and
 `snapshot.source_currentness_verified: false`. Cached facts do not establish current

@@ -26,11 +26,12 @@ pub fn source_write_mode(adapter: &str) -> Result<SourceWriteMode> {
     match adapter {
         "yaml-ledger-v1" | "markdown-ledger-v1" => Ok(SourceWriteMode::PrecisePatch),
         "markdown-directory-v1" | "yaml-directory-v1" => Ok(SourceWriteMode::ShardedFiles),
-        "yaml-workstream-ledger-v1" | "markdown-heading-v1" | "markdown-rules-v1" => {
-            Err(Error::MutationUnsupported(format!(
-                "{adapter} is read-only for concurrent source writes; refuse rather than invent a writer"
-            )))
-        }
+        "yaml-workstream-ledger-v1"
+        | "markdown-heading-v1"
+        | "markdown-rules-v1"
+        | "github-pr-snapshot-v1" => Err(Error::MutationUnsupported(format!(
+            "{adapter} is read-only for concurrent source writes; refuse rather than invent a writer"
+        ))),
         other => Err(Error::MutationUnsupported(format!(
             "adapter {other} has no concurrent source-write protocol"
         ))),
@@ -319,6 +320,7 @@ mod tests {
             "yaml-workstream-ledger-v1",
             "markdown-heading-v1",
             "markdown-rules-v1",
+            "github-pr-snapshot-v1",
             "invented-adapter-v9",
         ] {
             let err = source_write_mode(adapter).unwrap_err();

@@ -21,6 +21,7 @@ CLI 示例统一以 `awr --project /absolute/project --json` 为前缀。表中�
 | `awr_project_status` | `status [--branch NAME_OR_ID] [--view action/full/summary]` | 默认 action：当前续接、可领取、等待、实际阻塞及历史汇总；旧完整结构显式传 full；[详细语义与兼容说明](daily-work.md) |
 | `awr_work_ready` | `ready [--limit N] [--branch NAME_OR_ID]` | `limit` 默认 10，范围 1..100；就绪项、诊断、认领与截断提示 |
 | `awr_work_get` | `work show WORK [--branch NAME_OR_ID] [--source-sha SHA]` | `work`、`branch`、`source_sha`；任务、验收、依赖、决策、证据及来源 |
+| `awr_goal_coverage` | `goal coverage [--cached]` | 只读聚合每个目标的关联任务与状态计数、`uncovered_goal`、`orphan_work` 及实时 `project_revision` |
 | `awr_work_prepare` | `work prepare WORK [--session SESSION] [--budget N]` | Read readiness, required context and policy-scoped `check_obligations` with runnable commands. |
 | `awr_work_check` | `work check WORK --session SESSION --phase baseline/acceptance/mutation --expected-revision R` | Write check observations; `examples` maps repeated `--example`, `timeout_seconds` maps `--timeout`, and `require_met` maps `--require-met`. Returns `results`, `met` and inline `completion_input`. |
 | `awr_completion_prepare` | `work prepare-completion WORK --report FILE --evidence-key KEY --source-sha SHA --level LEVEL` | Read report coverage and the same policy-scoped `checks` summary as work inspection. |
@@ -73,6 +74,27 @@ Negotiate the prerequisites with:
 ```sh
 awr capabilities --require definition.example_checks --require gates.checks --require mcp.work_check
 ```
+
+### Goal coverage
+
+`awr goal coverage [--cached]` and MCP `awr_goal_coverage` (exposed under the `awr_work`
+domain and callable by its flat name) aggregate recorded goal projections, non-archived work
+projections and `supports` edges without writing project state or authorizing execution.
+
+- `goals` lists every declared goal with its raw `status`, `source_pointer`, supporting non-archived
+  `works`, and per-status `status_counts`.
+- `uncovered_goal` lists goals whose status is `active` or `confirmed` and that have no live
+  (non-cancelled, non-archived) supporting work.
+- `orphan_work` lists live works whose `supports` edge points to an undeclared goal
+  (`unknown_goal`), a cancelled goal (`cancelled_goal`), or an archived goal (`archived_goal`).
+- Goals with an unrecognized status (anything other than `active`, `confirmed`, `cancelled`, or
+  `archived`, such as a typo like `activ`) are neither uncovered-eligible nor an orphan reason;
+  they stay listed in `goals` with their raw status and drop silently out of `uncovered_goal`
+  and `orphan_work`.
+- `project_revision` reports the project's live `projects.project_revision` across CLI `--json`,
+  CLI text output, and MCP `awr_goal_coverage`.
+
+Negotiate support with `awr capabilities --require goal.coverage`.
 
 ### CLI commit verification
 

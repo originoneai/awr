@@ -191,6 +191,11 @@ enum Command {
         #[command(subcommand)]
         command: query::WorkCommand,
     },
+    /// Read-only goal views: coverage, uncovered goals and orphan references.
+    Goal {
+        #[command(subcommand)]
+        command: query::GoalCommand,
+    },
     /// Start, inspect, checkpoint or end an explicitly identified agent session.
     Session {
         #[command(subcommand)]
@@ -375,6 +380,7 @@ fn run(cli: &Cli) -> cli_failure::CliResult<()> {
         ),
         Some(Command::Assessment { command }) => assessment::run(project, command, cli.json),
         Some(Command::Work { command }) => query::work(project, command, cli.json),
+        Some(Command::Goal { command }) => query::goal(project, command, cli.json),
         Some(Command::Session { command }) => session::run(project, command, cli.json),
         Some(Command::Evidence { command }) => records::evidence(project, command, cli.json),
         Some(Command::Decision { command }) => records::decision(project, command, cli.json),

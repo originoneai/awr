@@ -342,3 +342,24 @@ test('recorded goal keys are copied, and the gap stays unless every node reports
   assert.ok(mixed.nodes.every((n) => !Object.prototype.hasOwnProperty.call(n, 'goals')));
   assert.ok(mixed.unavailable.some((u) => u.field === 'node.goal'));
 });
+
+test('recorded priority and milestone close those gaps when every graph node reports them', async () => {
+  const withFields = source();
+  for (const n of withFields.nodes) {
+    n.priority = n.milestone === 'M2' ? 'P2' : n.milestone === 'M1' ? 'P1' : null;
+  }
+  const got = await extract(createFakeCli(withFields, { bulkObservation: true }));
+  assert.equal(got.nodes.find((n) => n.key === 'DEMO-A-004').priority, 'P1');
+  assert.equal(got.nodes.find((n) => n.key === 'DEMO-A-008').priority, 'P2');
+  assert.equal(got.nodes.find((n) => n.key === 'DEMO-A-010').priority, null);
+  assert.equal(got.nodes.find((n) => n.key === 'DEMO-A-004').milestone, 'M1');
+  assert.ok(!got.unavailable.some((u) => u.field === 'node.priority'));
+  assert.ok(!got.unavailable.some((u) => u.field === 'node.milestone'));
+
+  const partial = source();
+  partial.nodes[0].priority = 'P1';
+  const mixed = await extract(createFakeCli(partial));
+  assert.ok(mixed.nodes.every((n) => !Object.prototype.hasOwnProperty.call(n, 'priority')));
+  assert.ok(mixed.unavailable.some((u) => u.field === 'node.priority'));
+  assert.ok(mixed.unavailable.some((u) => u.field === 'node.milestone'));
+});

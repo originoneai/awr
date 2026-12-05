@@ -441,10 +441,11 @@ fn nodes_say_whether_a_claim_would_be_admitted_as_ready_does() {
         f.0.join("work-ledger.yaml"),
         concat!(
             "goals:\n- id: G\n  title: Ship the feature\n  status: active\n  summary: Deliver the feature\n",
+            "milestones:\n- id: M1\n  title: First delivery\n  status: active\n",
             "work_items:\n",
-            "- id: OK\n  title: Structured work\n  status: planned\n  goal: [G]\n  acceptance: [It works]\n  next_action: Start\n",
+            "- id: OK\n  title: Structured work\n  status: planned\n  goal: [G]\n  priority: P1\n  milestone: M1\n  acceptance: [It works]\n  next_action: Start\n",
             "- id: BARE\n  title: Only a title\n  status: planned\n",
-            "- id: WAIT\n  title: Waits for OK\n  status: planned\n  goal: [G]\n  acceptance: [Done]\n  next_action: Later\n  depends_on: [OK]\n",
+            "- id: WAIT\n  title: Waits for OK\n  status: planned\n  goal: [G]\n  priority: P2\n  acceptance: [Done]\n  next_action: Later\n  depends_on: [OK]\n",
             "- id: DONE\n  title: Finished\n  status: completed\n",
         ),
     )
@@ -489,6 +490,15 @@ fn nodes_say_whether_a_claim_would_be_admitted_as_ready_does() {
     assert_eq!(node("WAIT")["goals"], serde_json::json!(["G"]));
     assert_eq!(node("BARE")["goals"], serde_json::json!([]));
     assert_eq!(node("DONE")["goals"], serde_json::json!([]));
+    // Priority and milestone are source-recorded observation metadata and stay out of the fingerprint.
+    assert_eq!(node("OK")["priority"], "P1");
+    assert_eq!(node("OK")["milestone"], "M1");
+    assert_eq!(node("WAIT")["priority"], "P2");
+    assert_eq!(node("WAIT")["milestone"], serde_json::Value::Null);
+    assert_eq!(node("BARE")["priority"], serde_json::Value::Null);
+    assert_eq!(node("BARE")["milestone"], serde_json::Value::Null);
+    assert_eq!(node("DONE")["priority"], serde_json::Value::Null);
+    assert_eq!(node("DONE")["milestone"], serde_json::Value::Null);
     // `ready` names the same work.
     let ready = f.ok(&["ready"]);
     assert_eq!(
