@@ -177,6 +177,9 @@ enum Command {
         /// Use the last recorded snapshot without refreshing business sources.
         #[arg(long)]
         cached: bool,
+        /// Also include unresumed interrupted sessions grouped by resumable_now / resumable_later.
+        #[arg(long)]
+        include_resumable: bool,
     },
     /// Offline assessment replay, shadow compare, and advice kill-switch.
     Assessment {
@@ -361,7 +364,15 @@ fn run(cli: &Cli) -> cli_failure::CliResult<()> {
             limit,
             branch,
             cached,
-        }) => query::ready(project, *limit, branch.as_deref(), cli.json, *cached),
+            include_resumable,
+        }) => query::ready(
+            project,
+            *limit,
+            branch.as_deref(),
+            cli.json,
+            *cached,
+            *include_resumable,
+        ),
         Some(Command::Assessment { command }) => assessment::run(project, command, cli.json),
         Some(Command::Work { command }) => query::work(project, command, cli.json),
         Some(Command::Session { command }) => session::run(project, command, cli.json),

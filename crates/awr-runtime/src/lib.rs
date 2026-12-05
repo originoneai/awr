@@ -321,9 +321,25 @@ impl<'a> Runtime<'a> {
         draft: awr_core::CheckpointDraft,
         agent: Option<&str>,
     ) -> Result<(awr_core::Checkpoint, Event)> {
-        let started =
-            self.store
-                .begin_checkpoint_save_as(self.project, expected, session, draft, agent)?;
+        self.checkpoint_with_interruption(expected, session, draft, agent, None)
+    }
+    /// Record a checkpoint with optional caller declaration and interruption metadata.
+    pub fn checkpoint_with_interruption(
+        &mut self,
+        expected: Revision,
+        session: Id,
+        draft: awr_core::CheckpointDraft,
+        agent: Option<&str>,
+        interruption: Option<awr_core::SessionInterruption>,
+    ) -> Result<(awr_core::Checkpoint, Event)> {
+        let started = self.store.begin_checkpoint_save_with_options(
+            self.project,
+            expected,
+            session,
+            draft,
+            agent,
+            interruption,
+        )?;
         let renewal = crate::claim_policy::renewal_for(&self.store.project(self.project)?.root);
         self.store
             .finish_checkpoint_save_renewing(
@@ -426,8 +442,23 @@ impl<'a> Runtime<'a> {
         session: Id,
         outcome: SessionOutcome,
     ) -> Result<(Session, Event)> {
-        self.store
-            .end_session(self.project, expected, session, outcome)
+        self.end_session_with_interruption(expected, session, outcome, None)
+    }
+    pub fn end_session_with_interruption(
+        &mut self,
+        expected: Revision,
+        session: Id,
+        outcome: SessionOutcome,
+        interruption: Option<awr_core::SessionInterruption>,
+    ) -> Result<(Session, Event)> {
+        self.store.end_session_with_options(
+            self.project,
+            expected,
+            session,
+            outcome,
+            None,
+            interruption,
+        )
     }
 }
 mod ordinary;

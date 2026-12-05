@@ -163,7 +163,26 @@ pub fn action_status_page(
     } else {
         json!({"when":"No actionable work in this selection","basis":"Current diagnostics and source status; history is not newly verified","next_action":"Inspect the cited current gap or selected completed work and its original evidence","recheck":"Source correction or explicit verification result"})
     };
-    let pending = store.inspect_runtime(project.id, now_millis()?)?;
+    let now = now_millis()?;
+    let pending = store.inspect_runtime(project.id, now)?;
+    let selected_keys: BTreeSet<&str> = selected
+        .iter()
+        .map(|w| w.item.meta.external_key.as_str())
+        .collect();
+    let mut interrupted = store.interrupted_sessions(project.id, readiness.branch_id, now)?;
+    if !scope.is_empty() {
+        interrupted.resumable_now.retain(|s| {
+            s.work_key
+                .as_deref()
+                .is_some_and(|k| selected_keys.contains(k))
+        });
+        interrupted.resumable_later.retain(|s| {
+            s.work_key
+                .as_deref()
+                .is_some_and(|k| selected_keys.contains(k))
+        });
+        interrupted.total = interrupted.resumable_now.len() + interrupted.resumable_later.len();
+    }
     let progress = if selected.len() == 1 {
         Some(crate::work_progress(
             store,
@@ -195,6 +214,9 @@ pub fn action_status_page(
         "omissions":{"current":current.len().saturating_sub(5),"ready":ready.len().saturating_sub(5),"waiting":waiting.len().saturating_sub(5),"blocked":blocked.len().saturating_sub(5),
             "gaps":gaps.len().saturating_sub(5),"organization_scan_truncated":organization.truncated,"pending_operations":pending.findings.len().saturating_sub(5),"outside_scope":works.len()-selected.len(),
             "not_evaluated":["host-private or filesystem-only receipts","live execution probes"],"details":"status --view full; work show KEY; ready remains the claim queue"}});
+    if interrupted.total > 0 {
+        response["interrupted_sessions"] = json!(interrupted);
+    }
     if let Some((queue, offset, limit)) = page {
         response["page"] = queue_page(
             &[
