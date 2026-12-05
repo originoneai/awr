@@ -333,6 +333,43 @@ impl Store {
         self.project(project)?;
         goal_links(&self.conn, project)
     }
+    /// Reject completion when a supported goal section changed after the work was
+    /// last claimed. Works without a recorded claim snapshot (never claimed, or
+    /// claimed before the snapshot existed) and works with no goal references are
+    /// never blocked. Releasing and re-claiming the work refreshes the snapshot.
+    pub fn check_goal_currency(&self, project: Id, key: &str, branch: Option<Id>) -> Result<()> {
+        self.project(project)?;
+        let work = self.work_item(project, key)?.item;
+        let Some(claimed) =
+            latest_claimed_goal_fingerprints(&self.conn, project, work.meta.id, branch)?
+        else {
+            return Ok(());
+        };
+        if claimed.is_empty() {
+            return Ok(());
+        }
+        let current = goal_fingerprints(&self.conn, project, key)?;
+        let keys: BTreeSet<&String> = claimed.keys().chain(current.keys()).collect();
+        let mut drifts = Vec::new();
+        for goal in keys {
+            let expected = claimed.get(goal).cloned().flatten();
+            let actual = current.get(goal).cloned().flatten();
+            if expected != actual {
+                drifts.push((
+                    goal.clone(),
+                    expected.unwrap_or_else(|| "unknown".into()),
+                    actual.unwrap_or_else(|| "unknown".into()),
+                ));
+            }
+        }
+        if !drifts.is_empty() {
+            return Err(Error::GoalDrift {
+                work: key.to_string(),
+                drifts,
+            });
+        }
+        Ok(())
+    }
     /// Read-only goal coverage view: per-goal work sets with status counts,
     /// goals no live work supports and works referencing a missing or retired
     /// goal. Pure aggregation over recorded projections and supports edges;
@@ -607,6 +644,72 @@ pub(crate) fn goal_links(conn: &Connection, project: Id) -> Result<Vec<Edge>> {
                 let source_ref = serde_json::from_str(&row.get::<_, String>(5)?).map_err(|e| rusqlite::Error::FromSqlConversionFailure(5,rusqlite::types::Type::Text,Box::new(e)))?;
                 Ok(Edge { id:id_at(row,0)?, project_id:project, from_kind:EntityKind::WorkItem, from_key:row.get(1)?, relation:"supports".into(), to_kind:EntityKind::Goal, to_key:row.get(2)?, required:row.get(3)?, revision:revision_at(row,4)?, source_ref })
             }).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+}
+
+/// Current goal section fingerprints for one work item's declared `supports` edges,
+/// keyed by goal external key. A missing goal projection or a goal without a section
+/// fingerprint maps to `None`; storage and parse errors propagate.
+pub(crate) fn goal_fingerprints(
+    conn: &Connection,
+    project: Id,
+    work_key: &str,
+) -> Result<BTreeMap<String, Option<String>>> {
+    let goal_keys: Vec<String> = conn
+        .prepare(
+            "SELECT DISTINCT e.to_key FROM edges e JOIN sources s ON e.source_id=s.id AND e.project_id=s.project_id WHERE e.project_id=?1 AND e.active=1 AND s.active=1 AND e.from_kind='work_item' AND e.from_key=?2 AND e.to_kind='goal' AND e.relation='supports' ORDER BY e.to_key",
+        )
+        .map_err(db_error)?
+        .query_map(params![project.to_string(), work_key], |row| row.get(0))
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db_error)?;
+    let mut map = BTreeMap::new();
+    for goal_key in goal_keys {
+        let fingerprint = match projection::<Goal>(conn, project, EntityKind::Goal, &goal_key) {
+            Ok(goal) => goal.item.meta.source_ref.section_fingerprint,
+            Err(Error::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        map.insert(goal_key, fingerprint);
+    }
+    Ok(map)
+}
+
+/// The goal fingerprint map recorded by the latest claim of the work on the
+/// branch, if any. A claim rides either a `work.claimed` event (explicit claim
+/// command) or a `session.started` event (claim on session start). Events that
+/// do not carry the payload key are skipped — a `session.started` written
+/// without a claim must not hide the snapshot of an earlier claim — so claims
+/// recorded before this feature read as `None` and never block the drift check.
+pub(crate) fn latest_claimed_goal_fingerprints(
+    conn: &Connection,
+    project: Id,
+    work_id: Id,
+    branch: Option<Id>,
+) -> Result<Option<BTreeMap<String, Option<String>>>> {
+    let payloads: Vec<String> = conn
+        .prepare(
+            "SELECT payload_json FROM events WHERE project_id=?1 AND work_item_id=?2 AND branch_id IS ?3 AND event_type IN ('work.claimed','session.started') ORDER BY project_revision DESC,id DESC",
+        )
+        .map_err(db_error)?
+        .query_map(
+            params![
+                project.to_string(),
+                work_id.to_string(),
+                branch.map(|id| id.to_string())
+            ],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db_error)?;
+    for payload in payloads {
+        let value: serde_json::Value = serde_json::from_str(&payload)?;
+        if let Some(map) = value.get("goal_fingerprints") {
+            return Ok(Some(serde_json::from_value(map.clone())?));
+        }
+    }
+    Ok(None)
 }
 
 fn goal_status_class(status: &str) -> GoalStatusClass {

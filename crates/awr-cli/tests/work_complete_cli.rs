@@ -1747,3 +1747,227 @@ fn work_prepare_completion_warns_on_non_canonical_reports_without_touching_the_f
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+#[test]
+fn markdown_goal_drift_blocks_work_complete_until_reclaim_and_never_blocks_reopen() {
+    let root = std::env::temp_dir().join(format!("awr-goal-drift-cli-{}", Id::new()));
+    fs::create_dir(&root).unwrap();
+    let run = |args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_awr"))
+            .arg("--project")
+            .arg(&root)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| -> Value {
+        let out = run(args);
+        Fixture::success(&out)
+    };
+    let rev = || -> String { ok(&["proposal", "list"])["project_revision"].to_string() };
+
+    fs::write(
+        root.join("GOALS.md"),
+        "# Deliver the report {#G1 status=active}\n\nDeliver the initial Q1 analysis to the team.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("work.yaml"),
+        WORK.replace(
+            "  title: Deliver the report\n",
+            "  title: Deliver the report\n  goal: GOALS.md#G1\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("deps.yaml"),
+        "work_items:\n- id: D\n  status: completed\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("sources.toml"),
+        "[project]\nname='GoalDrift'\n[[sources]]\ndomain='goal'\nrole='primary'\npath='GOALS.md'\nadapter='markdown-heading-v1'\n[sources.options]\nkey_prefix='GOALS.md'\n[[sources]]\ndomain='ledger'\nrole='primary'\npath='work.yaml'\nadapter='yaml-ledger-v1'\n[[sources]]\ndomain='ledger'\nrole='supporting'\npath='deps.yaml'\nadapter='yaml-ledger-v1'\n",
+    )
+    .unwrap();
+
+    ok(&["init", "--manifest", "sources.toml", "--accept"]);
+    let started = ok(&[
+        "session",
+        "start",
+        "--work",
+        "W",
+        "--agent",
+        "worker-a",
+        "--provider",
+        "fixture",
+        "--model",
+        "local",
+        "--claim",
+        "--expected-revision",
+        &rev(),
+    ]);
+    let session = started["session"]["id"].as_str().unwrap().to_string();
+    let claim = started["claim"]["id"].as_str().unwrap().to_string();
+
+    // Record valid verified completion evidence.
+    let report = json!({
+        "version": 1,
+        "work_item": "W",
+        "source_sha": SHA,
+        "command": "verify report and delivery",
+        "scope": ["W"],
+        "verified_at": now_millis().unwrap(),
+        "checks": [{
+            "name": "content and delivery",
+            "passed": true,
+            "details": "Checked the analysis and delivery receipt",
+            "criteria": [C1, C2]
+        }]
+    });
+    let report_bytes = serde_json::to_vec_pretty(&report).unwrap();
+    let report_name = "report-goal-drift.json";
+    fs::write(root.join(report_name), &report_bytes).unwrap();
+    {
+        let mut store = Store::open_existing(&root.join(".awr/state.db")).unwrap();
+        let pid = store
+            .project_by_root(&root.canonicalize().unwrap())
+            .unwrap()
+            .id;
+        let expected = store.project(pid).unwrap().project_revision;
+        store
+            .record_evidence(
+                pid,
+                expected,
+                EvidenceDraft {
+                    external_key: "E".into(),
+                    work_item_key: Some("W".into()),
+                    evidence_type: "completion_report".into(),
+                    level: EvidenceLevel::LocallyVerified,
+                    summary: "Checked report".into(),
+                    locator: report_name.into(),
+                    sha256: Some(
+                        awr_source::fingerprint(&report_bytes)
+                            .trim_start_matches("sha256:")
+                            .into(),
+                    ),
+                    source_sha: Some(SHA.into()),
+                    command: Some("verify report and delivery".into()),
+                    scope: vec!["W".into()],
+                    branch_id: None,
+                    verified_at: report["verified_at"].as_i64(),
+                },
+            )
+            .unwrap();
+    }
+    let input_path = root.join("completion.json");
+    fs::write(
+        &input_path,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "source_sha": SHA,
+            "acceptance": [
+                {"criterion": C1, "evidence": ["E"]},
+                {"criterion": C2, "evidence": ["E"]}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Edit the Markdown goal section and reindex before attempting completion.
+    fs::write(
+        root.join("GOALS.md"),
+        "# Deliver the report {#G1 status=active}\n\nDeliver the revised Q1 and Q2 analysis with compliance sign-off.\n",
+    )
+    .unwrap();
+    ok(&["source", "reindex"]);
+
+    let rejected = run(&[
+        "work",
+        "complete",
+        "W",
+        "--session",
+        &session,
+        "--reason",
+        "Reviewed the evidence for every acceptance criterion",
+        "--input",
+        input_path.to_str().unwrap(),
+        "--expected-revision",
+        &rev(),
+    ]);
+    assert!(!rejected.status.success());
+    let err: Value = serde_json::from_slice(&rejected.stderr).unwrap();
+    assert_eq!(err["code"], "GoalDrift", "{err}");
+    assert_eq!(err["details"]["work"], "W");
+    let drifts = err["details"]["drifts"].as_array().unwrap();
+    assert_eq!(drifts.len(), 1, "{err}");
+    assert_eq!(drifts[0]["goal"], "GOALS.md#G1");
+    let claimed_fp = drifts[0]["claimed_fingerprint"].as_str().unwrap();
+    let current_fp = drifts[0]["current_fingerprint"].as_str().unwrap();
+    assert!(claimed_fp.starts_with("sha256:"), "{err}");
+    assert!(current_fp.starts_with("sha256:"), "{err}");
+    assert_ne!(claimed_fp, current_fp);
+    assert!(
+        !err["message"].as_str().unwrap().contains("reassess"),
+        "{err}"
+    );
+
+    // Releasing and re-claiming refreshes the snapshot and lets completion succeed.
+    ok(&[
+        "work",
+        "release",
+        "W",
+        "--session",
+        &session,
+        "--claim",
+        &claim,
+        "--expected-revision",
+        &rev(),
+    ]);
+    ok(&[
+        "work",
+        "claim",
+        "W",
+        "--session",
+        &session,
+        "--expected-revision",
+        &rev(),
+    ]);
+    ok(&[
+        "work",
+        "complete",
+        "W",
+        "--session",
+        &session,
+        "--reason",
+        "Re-confirmed updated goal and verified all acceptance criteria",
+        "--input",
+        input_path.to_str().unwrap(),
+        "--expected-revision",
+        &rev(),
+    ]);
+
+    // A later goal change after completion must never block reopening the closed work.
+    fs::write(
+        root.join("GOALS.md"),
+        "# Deliver the report {#G1 status=active}\n\nAdd Q3 follow-up metrics after the initial delivery.\n",
+    )
+    .unwrap();
+    ok(&["source", "reindex"]);
+    ok(&[
+        "work",
+        "reopen",
+        "W",
+        "--session",
+        &session,
+        "--reason",
+        "Reopen to incorporate post-delivery goal update",
+        "--next-action",
+        "Add Q3 follow-up metrics to the report",
+        "--expected-revision",
+        &rev(),
+    ]);
+
+    let _ = fs::remove_dir_all(&root);
+}
