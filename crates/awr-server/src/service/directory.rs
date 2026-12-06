@@ -106,9 +106,10 @@ pub(super) async fn dispatch(
     let Some(token) = bearer(&headers) else {
         return denied();
     };
-    let Some(project) = state.projects.get(&key) else {
+    let Some(project) = state.projects.resolve(&state.store, &key).await else {
         return denied();
     };
+    let project = &project;
     let Some(op) = Operation::parse(&operation) else {
         return error_response(invalid());
     };

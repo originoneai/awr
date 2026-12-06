@@ -29,6 +29,7 @@ mod operator_recovery;
 mod ops_audit;
 mod path;
 mod pool;
+mod project_registry;
 mod read;
 mod responsibility;
 mod review;
@@ -112,6 +113,10 @@ pub use path::{
     validate_package, validate_package_with_limits, validate_source_path,
 };
 pub use pool::{PgClient, PgPool};
+pub use project_registry::{
+    CreateProjectReceipt, CreateProjectRequest, NormalizedCreateProject, ProjectRegistryStore,
+    RegisteredProject, build_initial_catalog, is_valid_project_key,
+};
 pub use read::{
     EventCursor, EventPage, EventRecord, PreparedWork, ReadStore, WorkGraph, capabilities,
     dispatch_query,

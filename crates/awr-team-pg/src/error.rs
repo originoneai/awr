@@ -42,6 +42,8 @@ pub enum PgError {
     SchemaIncompatible(String),
     #[error("idempotency conflict")]
     IdempotencyConflict,
+    #[error("project already exists")]
+    ProjectAlreadyExists,
     #[error("project not available")]
     ProjectNotAvailable,
     #[error("unsafe source path: {0}")]

@@ -14,11 +14,13 @@ pub(super) async fn overview(
 ) -> Result<Value, PgError> {
     let request: PortfolioOverviewRequest =
         serde_json::from_value(args).map_err(|_| PgError::invalid_command_fields())?;
+    state.projects.sync_tenant(&state.store, tenant).await;
     let registered: Vec<String> = state
         .projects
         .values()
+        .into_iter()
         .filter(|registered| registered.tenant_id == tenant)
-        .map(|registered| registered.project_id.clone())
+        .map(|registered| registered.project_id)
         .collect();
     state
         .store

@@ -1,0 +1,23 @@
+.create-project-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-md);
+  padding-top: var(--ant-padding-xs);
+}
+
+.create-project-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-xxs);
+}
+
+.create-project-label {
+  font-size: var(--ant-font-size);
+  font-weight: 500;
+  color: var(--craft-color-ink);
+}
+
+.create-project-hint {
+  font-size: var(--ant-font-size-sm);
+  color: var(--craft-color-muted);
+}

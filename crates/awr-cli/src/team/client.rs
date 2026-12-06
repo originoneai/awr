@@ -90,6 +90,12 @@ impl TeamClient {
         self.post_json(&self.planning_suggest_url, &body)
     }
 
+    pub(super) fn post_raw_url(&self, url: &Url, payload: &Value) -> CliResult<Value> {
+        let body = serde_json::to_vec(payload)
+            .map_err(|e| Error::InvalidInput(format!("invalid request JSON: {e}")))?;
+        self.post_json(url, &body)
+    }
+
     fn post_json(&self, url: &Url, body: &[u8]) -> CliResult<Value> {
         let request = Request::post(url.as_str())
             .header("Authorization", self.authorization.clone())

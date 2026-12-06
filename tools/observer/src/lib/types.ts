@@ -38,6 +38,7 @@ export interface TeamProjectsResponse {
   projects: TeamProject[];
   session?: { session_id: string; expires_at_ms: number; created_at_ms?: number; last_seen_ms?: number };
   view?: string;
+  can_create_project?: boolean;
 }
 
 /** The shell's own read: which records this deployment's pages read, the organization's
