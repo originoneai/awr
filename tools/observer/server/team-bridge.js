@@ -12,6 +12,7 @@ const { createDemoOrganization, DEMO_FUTURE_READ_OPS, canonicalOverviewInput, de
   canonicalPerspectiveFacts, canonicalDepartmentFacts } = require('./demo-organization');
 const { OBSERVATION_STALE_AFTER_MS, READ_TIMEOUT_MS, OVERVIEW_DEADLINE_MS, compareAuthoritative, resolveCurrency } = require('./observation-contract');
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -1812,6 +1813,129 @@ function asObject(body) {
   try { return JSON.parse(body || '{}'); } catch { return null; }
 }
 
+function asPlainObject(value) {
+  const parsed = asObject(value);
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+}
+
+const RAW_BEARER_PATTERN = /awr1\.[A-Za-z0-9_-]{1,128}\.[0-9a-fA-F]{64}/;
+const FORBIDDEN_ACCESS_KEYS = new Set([
+  'actor_id', 'actor', 'client_id', 'client', 'tenant_id', 'tenant', 'project_id',
+  'secret', 'bearer', 'token', 'raw_credential', 'password', 'authorization',
+]);
+const ACCESS_ALLOWED_KEYS = {
+  inspect: new Set(['protocol_version', 'subject_actor_id', 'subject_client_id', 'cursor', 'limit']),
+  preview: new Set(['protocol_version', 'plan']),
+  apply: new Set(['protocol_version', 'request_id', 'expected_state', 'expected_plan', 'plan']),
+  outcome: new Set(['protocol_version', 'request_id']),
+};
+
+function containsForbiddenAccessMaterial(value, depth = 0) {
+  if (depth > 16) return true;
+  if (typeof value === 'string') return RAW_BEARER_PATTERN.test(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => containsForbiddenAccessMaterial(item, depth + 1));
+  }
+  if (!value || typeof value !== 'object') return false;
+  for (const [key, entry] of Object.entries(value)) {
+    if (FORBIDDEN_ACCESS_KEYS.has(key)) return true;
+    if (containsForbiddenAccessMaterial(entry, depth + 1)) return true;
+  }
+  return false;
+}
+
+function redactAccessPlan(plan) {
+  if (!plan || typeof plan !== 'object' || Array.isArray(plan)) return plan;
+  const copy = structuredClone(plan);
+  if (copy.credential && typeof copy.credential === 'object' && !Array.isArray(copy.credential)) {
+    delete copy.credential.secret_hash;
+  }
+  return copy;
+}
+
+function sha256Hex(value) {
+  return crypto.createHash('sha256').update(String(value), 'utf8').digest('hex');
+}
+
+function parseAccessRequest(body, operation) {
+  const allowedKeys = ACCESS_ALLOWED_KEYS[operation];
+  if (!allowedKeys) {
+    return { error: { code: 'InvalidInput', message: 'Invalid access operation' } };
+  }
+  const input = asPlainObject(body);
+  if (!input || typeof input.project !== 'string') {
+    return { error: { code: 'InvalidInput', message: 'Project key required' } };
+  }
+  const project = input.project.trim();
+  if (!isBoundedId(project) || project.includes('/') || project.includes('\\') || project === '.' || project === '..') {
+    return { error: { code: 'InvalidInput', message: 'Invalid project key' } };
+  }
+  let payload;
+  if (Object.hasOwn(input, 'payload')) {
+    if (Object.keys(input).some((key) => key !== 'project' && key !== 'payload')) {
+      return { error: { code: 'InvalidInput', message: 'Unexpected fields alongside access payload' } };
+    }
+    payload = asPlainObject(input.payload);
+  } else {
+    const rest = { ...input };
+    delete rest.project;
+    payload = rest;
+  }
+  if (!payload) {
+    return { error: { code: 'InvalidInput', message: 'Access payload must be a JSON object' } };
+  }
+  if (containsForbiddenAccessMaterial(payload)) {
+    return {
+      error: {
+        code: 'InvalidInput',
+        message: 'Raw bearer credentials or forged authority fields are forbidden in access requests',
+      },
+    };
+  }
+  if (Object.keys(payload).some((key) => !allowedKeys.has(key))) {
+    return { error: { code: 'InvalidInput', message: `Unsupported fields for access/${operation}` } };
+  }
+  if (payload.protocol_version !== 1) {
+    return { error: { code: 'InvalidInput', message: 'Unsupported access protocol version' } };
+  }
+  if (operation === 'inspect') {
+    const hasActor = payload.subject_actor_id != null;
+    const hasClient = payload.subject_client_id != null;
+    if (hasActor !== hasClient) {
+      return { error: { code: 'InvalidInput', message: 'Supply both subject_actor_id and subject_client_id or neither' } };
+    }
+    if (hasActor) {
+      if (!isBoundedId(payload.subject_actor_id) || !isBoundedId(payload.subject_client_id)
+        || payload.cursor != null || payload.limit != null) {
+        return { error: { code: 'InvalidInput', message: 'Invalid subject inspect selectors' } };
+      }
+    } else {
+      if (payload.cursor != null && !isBoundedId(payload.cursor)) {
+        return { error: { code: 'InvalidInput', message: 'Invalid inspect cursor' } };
+      }
+      if (payload.limit != null && (!Number.isInteger(payload.limit) || payload.limit < 1 || payload.limit > 100)) {
+        return { error: { code: 'InvalidInput', message: 'Inspect limit must be between 1 and 100' } };
+      }
+    }
+  } else if (operation === 'preview') {
+    if (!asPlainObject(payload.plan)) {
+      return { error: { code: 'InvalidInput', message: 'Access preview requires a plan object' } };
+    }
+  } else if (operation === 'apply') {
+    if (!asPlainObject(payload.plan)
+      || !isBoundedId(payload.request_id)
+      || typeof payload.expected_state !== 'string' || !/^[0-9a-f]{64}$/.test(payload.expected_state)
+      || typeof payload.expected_plan !== 'string' || !/^[0-9a-f]{64}$/.test(payload.expected_plan)) {
+      return { error: { code: 'InvalidInput', message: 'Access apply requires plan, request_id, expected_state, and expected_plan' } };
+    }
+  } else if (operation === 'outcome') {
+    if (!isBoundedId(payload.request_id)) {
+      return { error: { code: 'InvalidInput', message: 'Access outcome requires request_id' } };
+    }
+  }
+  return { project, payload };
+}
+
 /**
  * Rewrite upstream Set-Cookie Path=/v1/web → Path=/api/team at the proxy
  * boundary (including Max-Age=0 clears). Upstream Path would not be sent to
@@ -2952,6 +3076,193 @@ function createTeamBridge(opts) {
     return routes['POST /api/team/read'](url, { project: url.searchParams.get('project'), query }, req, res);
   }
 
+  function demoAccessWorkstreams(project) {
+    if (TEAM.demoOrganization) {
+      try {
+        const reply = TEAM.demoOrganization.upstream(project, {
+          protocol_version: 1,
+          op: 'workstreams.list',
+          limit: 50,
+        });
+        const items = reply?.status === 200 && Array.isArray(reply?.json?.items) ? reply.json.items : [];
+        if (items.length > 0) {
+          return items.map((item) => ({
+            id: String(item.id || item.workstream_id),
+            external_key: String(item.external_key || item.key || item.id || item.workstream_id),
+            title: String(item.title || item.name || item.external_key || item.id || item.workstream_id),
+            authority_version: String(item.authority_version || '1'),
+            write: true,
+          }));
+        }
+      } catch (_) {
+        // Fall back to synthetic demo workstream metadata when the project is unknown in demo fixtures.
+      }
+    }
+    return [
+      {
+        id: '01DEMO00000000000000000001',
+        external_key: 'main',
+        title: 'Main workstream',
+        authority_version: '1',
+        write: true,
+      },
+    ];
+  }
+
+  function demoAccessResponse(operation, project, payload) {
+    if (operation === 'inspect') {
+      if (payload.subject_actor_id && payload.subject_client_id) {
+        const state = {
+          project_id: project,
+          actor_id: payload.subject_actor_id,
+          client_id: payload.subject_client_id,
+          actor: null,
+          membership: null,
+          grants: [],
+          credentials: [],
+        };
+        return {
+          ok: true,
+          demo: true,
+          persisted: false,
+          data: {
+            demo: true,
+            persisted: false,
+            state_digest: sha256Hex(JSON.stringify({ demo_state: state })),
+            state,
+            credential_delivery: 'demo_simulation_not_issued',
+            raw_secrets_in_response: false,
+            notice: 'Demo mode simulation only — no member or credential is persisted to PostgreSQL.',
+          },
+        };
+      }
+      return {
+        ok: true,
+        demo: true,
+        persisted: false,
+        data: {
+          demo: true,
+          persisted: false,
+          items: [],
+          next_cursor: null,
+          workstreams: demoAccessWorkstreams(project),
+          actor_id: 'demo-admin',
+          raw_secrets_in_response: false,
+          notice: 'Demo mode simulation only — no member or credential is persisted to PostgreSQL.',
+        },
+      };
+    }
+    if (operation === 'preview') {
+      const subjectId = typeof payload.plan.subject?.id === 'string' ? payload.plan.subject.id : '';
+      const clientId = typeof payload.plan.subject_client_id === 'string' ? payload.plan.subject_client_id : '';
+      const stateDigest = sha256Hex(JSON.stringify({ demo_state: project, subject: subjectId, client: clientId }));
+      const planDigest = sha256Hex(JSON.stringify(payload.plan));
+      return {
+        ok: true,
+        demo: true,
+        persisted: false,
+        data: {
+          applied: false,
+          demo: true,
+          persisted: false,
+          state_digest: stateDigest,
+          plan_digest: planDigest,
+          current: { actor: null, membership: null, grants: [], credentials: [] },
+          desired: redactAccessPlan(payload.plan),
+          grant_semantics: 'replace_selected_actor_client_project_grants',
+          membership_scope: 'all_clients_of_actor_in_project',
+          credential_revocation_scope: 'explicit_project_credentials_only',
+          raw_secrets_in_response: false,
+          notice: 'Demo mode simulation only — preview is synthetic and does not write to PostgreSQL.',
+        },
+      };
+    }
+    if (operation === 'apply') {
+      const subjectId = typeof payload.plan.subject?.id === 'string' ? payload.plan.subject.id : '';
+      const clientId = typeof payload.plan.subject_client_id === 'string' ? payload.plan.subject_client_id : '';
+      const expectedState = sha256Hex(JSON.stringify({ demo_state: project, subject: subjectId, client: clientId }));
+      const expectedPlan = sha256Hex(JSON.stringify(payload.plan));
+      if (payload.expected_state !== expectedState || payload.expected_plan !== expectedPlan) {
+        return {
+          ok: false,
+          error: {
+            code: 'PreconditionsChanged',
+            message: 'Preview digests do not match the current demo plan; regenerate preview.',
+          },
+        };
+      }
+      return {
+        ok: true,
+        demo: true,
+        persisted: false,
+        data: {
+          replayed: false,
+          demo: true,
+          persisted: false,
+          receipt: {
+            protocol: 'awr-project-admin-access-demo-v1',
+            request_id: payload.request_id,
+            subject_actor_id: subjectId,
+            subject_client_id: clientId,
+            before_digest: expectedState,
+            after_digest: sha256Hex(`demo-after:${expectedPlan}:${payload.request_id}`),
+            plan_digest: expectedPlan,
+            desired: redactAccessPlan(payload.plan),
+            state_basis: 'demo_simulation_only',
+            execution_authorized: false,
+            credential_delivery: 'demo_simulation_not_issued',
+            raw_secrets_in_response: false,
+          },
+          raw_secrets_in_response: false,
+          notice: 'Demo mode simulation only — no real token was issued and nothing was persisted to PostgreSQL.',
+        },
+      };
+    }
+    return {
+      ok: true,
+      demo: true,
+      persisted: false,
+      data: {
+        outcome: 'unknown',
+        demo: true,
+        persisted: false,
+        notice: 'Demo mode does not persist access receipts to PostgreSQL.',
+      },
+    };
+  }
+
+  async function handleAccessRoute(operation, body, req, res) {
+    const parsed = parseAccessRequest(body, operation);
+    if (parsed.error) return { ok: false, error: parsed.error };
+    const { project, payload } = parsed;
+    if (TEAM.live) {
+      let upstream;
+      try {
+        upstream = await proxyTeam(
+          `/v1/web/projects/${encodeURIComponent(project)}/access/${operation}`,
+          req,
+          payload,
+          'POST',
+        );
+      } catch (_) {
+        return { ok: false, error: { code: 'BadGateway', message: 'live proxy unavailable' } };
+      }
+      if (!upstream) {
+        return { ok: false, error: { code: 'BadGateway', message: 'live proxy unavailable' } };
+      }
+      applyProxiedCookies(res, upstream.setCookie);
+      if (upstream.status >= 400) return liveError(upstream);
+      if (operation === 'apply') {
+        clearOverviewCache(req);
+      }
+      return { ok: true, data: upstream.json };
+    }
+    if (!TEAM.demoMode) {
+      return { ok: false, error: { code: 'DemoDisabled', message: 'fixtures require demo mode' } };
+    }
+    return demoAccessResponse(operation, project, payload);
+  }
+
   const routes = {
     'GET /api/team/portfolio': async (url, _body, req, res) => {
       if (!TEAM.live && !TEAM.demoOrganization) {
@@ -3935,12 +4246,28 @@ function createTeamBridge(opts) {
           !input.payload || typeof input.payload !== 'object' || Array.isArray(input.payload)) {
         return { ok: false, error: { code: 'InvalidInput', message: 'Invalid access operation' } };
       }
+      if (containsForbiddenAccessMaterial(input.payload)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Raw bearer credentials or forged authority fields are forbidden' } };
+      }
       const upstream = await proxyTeam(`/v1/web/projects/${encodeURIComponent(input.project)}/access/${input.operation}`,
         req, input.payload, 'POST');
       if (!upstream || upstream.status >= 400) return liveError(upstream);
       applyProxiedCookies(res, upstream.setCookie);
+      if (input.operation === 'apply') clearOverviewCache(req);
       return { ok: true, data: upstream.json };
     },
+
+    'POST /api/team/access/inspect': async (_url, body, req, res) =>
+      handleAccessRoute('inspect', body, req, res),
+
+    'POST /api/team/access/preview': async (_url, body, req, res) =>
+      handleAccessRoute('preview', body, req, res),
+
+    'POST /api/team/access/apply': async (_url, body, req, res) =>
+      handleAccessRoute('apply', body, req, res),
+
+    'POST /api/team/access/outcome': async (_url, body, req, res) =>
+      handleAccessRoute('outcome', body, req, res),
 
     'GET /api/team/activity': async (url, _body, req, res) => {
       if (!TEAM.live && !TEAM.demoOrganization) return { ok: false, error: { code: 'Unsupported', message: 'Live Team audit required' } };
