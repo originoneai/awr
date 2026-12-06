@@ -8,6 +8,7 @@ import { findHumanLanguageViolations } from '../lib/human-language-guard';
 import { revokeObservationReads } from '../lib/queries';
 import type { ProjectDocument } from '../lib/types';
 import { DEMO_PROJECTS, mockViewport, renderApp } from '../test-utils';
+import { documentDetailPath } from './DocumentDetailPage';
 
 expect.extend(toHaveNoViolations);
 
@@ -120,10 +121,15 @@ const LIVE_HISTORY_RESPONSE = {
 };
 
 interface DocumentMockOptions {
-  documentsList?: Response;
-  documentHistory?: Response;
-  sourceContent?: Response;
-  projects?: Response;
+  documentsList?: Response | (() => Response);
+  documentHistory?: Response | (() => Response);
+  sourceContent?: Response | (() => Response);
+  projects?: Response | (() => Response);
+}
+
+function resolveMock(opt: Response | (() => Response) | undefined, fallback: () => Response): Response {
+  if (!opt) return fallback();
+  return typeof opt === 'function' ? opt() : opt;
 }
 
 function setupDocumentMock(options: DocumentMockOptions = {}) {
@@ -132,20 +138,20 @@ function setupDocumentMock(options: DocumentMockOptions = {}) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes('/api/team/projects')) {
-      return options.projects ?? json(DEMO_PROJECTS);
+      return resolveMock(options.projects, () => json(DEMO_PROJECTS));
     }
     if (url.includes('/api/team/read')) {
       const parsed = init?.body ? (JSON.parse(String(init.body)) as { query?: Record<string, unknown> }) : {};
       const query = parsed.query ?? {};
       calls.push({ op: typeof query.op === 'string' ? query.op : undefined, query });
       if (query.op === 'documents.list') {
-        return options.documentsList ?? json(makeDocumentsList());
+        return resolveMock(options.documentsList, () => json(makeDocumentsList()));
       }
       if (query.op === 'document.history') {
-        return options.documentHistory ?? json(LIVE_HISTORY_RESPONSE);
+        return resolveMock(options.documentHistory, () => json(LIVE_HISTORY_RESPONSE));
       }
       if (query.op === 'source.content') {
-        return options.sourceContent ?? json({
+        return resolveMock(options.sourceContent, () => json({
           ok: true,
           result: {
             protocol_version: 1,
@@ -157,7 +163,7 @@ function setupDocumentMock(options: DocumentMockOptions = {}) {
             },
           },
           freshness: FRESHNESS,
-        });
+        }));
       }
     }
     return json({ ok: false, error: { code: 'NoRoute', message: 'Not stubbed' } });
@@ -204,6 +210,35 @@ describe('DocumentDetailPage', () => {
       expect(router.state.location.pathname).toBe('/projects/demo');
       expect(router.state.location.search).toBe('?tab=knowledge');
     });
+  });
+
+  it('builds extension-free document URLs and resolves /documents/by-path?path=... cleanly on direct load', async () => {
+    expect(documentDetailPath('P-001', { path: 'docs/P-001/DOC-001.md', document_position: 1 }))
+      .toBe('/documents/DOC-001?scope=P-001&path=docs%2FP-001%2FDOC-001.md');
+    expect(documentDetailPath('demo', { path: 'docs/v1.2.spec.md', document_position: 3 }))
+      .toBe('/documents/3?scope=demo&path=docs%2Fv1.2.spec.md');
+    expect(documentDetailPath('demo', { path: 'docs/v1.2.spec.md' }))
+      .toBe('/documents/by-path?scope=demo&path=docs%2Fv1.2.spec.md');
+
+    setupDocumentMock();
+    renderApp('/documents/by-path?scope=demo&path=docs%2Falpha.md');
+    const page = await screen.findByTestId('page-document');
+    await waitFor(() => expect(page.textContent).toContain('订单协作平台的目标'));
+    expect(await screen.findByTestId('document-content-viewer')).toBeTruthy();
+  });
+
+  it('links cleanly from ProjectDocumentLibrary to DocumentDetailPage with an extension-free pathname', async () => {
+    setupDocumentMock({
+      documentsList: () => json(makeDocumentsList([makeDoc({ path: 'docs/P-001/DOC-001.md', document_position: 1 })])),
+    });
+    const user = userEvent.setup();
+    const { router } = renderApp('/projects/demo?tab=knowledge');
+    const openLink = await screen.findByTestId('library-open-document-detail');
+    expect(openLink.getAttribute('href')).toBe('/documents/DOC-001?scope=demo&path=docs%2FP-001%2FDOC-001.md');
+    await user.click(openLink);
+    const page = await screen.findByTestId('page-document');
+    await waitFor(() => expect(page.textContent).toContain('订单协作平台的目标'));
+    expect(router.state.location.pathname).toBe('/documents/DOC-001');
   });
 
   it('handles demo mode cleanly when document.history returns Unsupported and matches by stem', async () => {

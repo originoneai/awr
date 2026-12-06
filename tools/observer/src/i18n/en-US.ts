@@ -1856,6 +1856,7 @@ const enUS: Messages = {
   },
   documentDetail: {
     fallbackTitle: 'Document',
+    openDetail: 'Open document details',
     backToLibrary: 'Back to Project Knowledge',
     backToProjects: 'Back to Projects',
     refresh: 'Refresh',

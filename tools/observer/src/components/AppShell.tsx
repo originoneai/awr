@@ -78,6 +78,7 @@ interface Crumb {
 
 function selectedNavigation(pathname: string): NavigationPath {
   if (matchPath({ path: '/members/*', end: true }, pathname)
+    || matchPath({ path: '/people/*', end: true }, pathname)
     || matchPath({ path: '/account', end: true }, pathname)
     || matchPath({ path: '/agent-connect', end: true }, pathname)) return '/members';
   if (PROJECT_DETAIL_PATHS.some((path) => matchPath({ path, end: true }, pathname))) return '/projects';
@@ -390,7 +391,8 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
     crumbs = [...projectCrumbs, { label: t('nav.document') }];
   } else if (matchPath({ path: '/updates/:update', end: true }, location.pathname)) {
     crumbs = [...projectCrumbs, { label: t('nav.update') }];
-  } else if (matchPath({ path: '/members/:member', end: true }, location.pathname)) {
+  } else if (matchPath({ path: '/members/:member', end: true }, location.pathname)
+    || matchPath({ path: '/people/:id', end: true }, location.pathname)) {
     crumbs = [{ label: t('nav.members'), to: `/members${scopeSearch}` }, { label: t('nav.person') }];
   } else if (matchPath({ path: '/takeover/:result?', end: true }, location.pathname)) {
     crumbs = [...projectCrumbs, { label: t('nav.takeover') }];

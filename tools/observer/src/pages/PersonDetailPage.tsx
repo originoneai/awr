@@ -701,15 +701,19 @@ export function PersonDetailPage() {
     });
   }
 
+  const waitingOnItems = personSummary?.waitingOn.items ?? [];
   const activeCountValue = tasksUnread || !derived
     ? '—'
     : (personSummary?.inProgress.count ?? activeTasks.length);
   const totalAssignedValue = tasksUnread || !derived ? '—' : ownedTasks.length;
-  const pendingUnknown = !derived || (personSummary?.pending.count == null && liveHandoffs.length === 0);
+  const pendingUnknown = !derived && liveHandoffs.length === 0
+    || (Boolean(derived) && personSummary?.pending.count == null && pendingRows.length === 0);
   const pendingCountValue = pendingUnknown ? '—' : pendingRows.length;
-  const waitingCountValue = !derived || personSummary?.waitingOn.count == null
+  const waitingUnknown = !derived
+    || (personSummary?.waitingOn.count == null && waitingOnItems.length === 0);
+  const waitingCountValue = waitingUnknown
     ? '—'
-    : personSummary.waitingOn.count;
+    : (personSummary?.waitingOn.count ?? waitingOnItems.length);
 
   const kpiMetrics: KpiMetric[] = [
     {
@@ -781,7 +785,6 @@ export function PersonDetailPage() {
     ],
   }));
 
-  const waitingOnItems = personSummary?.waitingOn.items ?? [];
   const waitingRows: DataTableRow[] = waitingOnItems.map((wait, index) => {
     const taskTitle = safeTaskTitle(wait.task.title, language, t('personDetail.unnamedTask'));
     const waitProject = wait.task.projectId ?? activeProject;

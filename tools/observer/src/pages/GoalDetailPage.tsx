@@ -39,6 +39,7 @@ import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
 import { taskPath } from '../lib/task-path';
 import type { ProjectDocument, TeamProject, TeamReadResponse } from '../lib/types';
+import { documentDetailPath } from './DocumentDetailPage';
 import './GoalDetailPage.css';
 
 interface GoalTaskRecord {
@@ -370,6 +371,10 @@ function GoalDetailContent({
   });
 
   const inspectUnsupported = goalInspectQuery.error instanceof ApiError && goalInspectQuery.error.code === 'Unsupported';
+  // Demo and privacy-preserving servers may answer Forbidden for an unknown goal_id even when
+  // the viewer can read the project's goals; probe goals.list to separate unknown goal from true denial.
+  const inspectObjectForbidden = goalInspectQuery.error instanceof ApiError && goalInspectQuery.error.code === 'Forbidden';
+  const shouldProbeGoalsList = inspectUnsupported || inspectObjectForbidden;
 
   const goalsListQuery = useQuery({
     queryKey: ['team', 'goals.list', project] as const,
@@ -386,15 +391,22 @@ function GoalDetailContent({
         },
         signal,
       ),
-    enabled: Boolean(project) && validGoalId && inspectUnsupported && !revoked,
+    enabled: Boolean(project) && validGoalId && shouldProbeGoalsList && !revoked,
     meta: { failureScope: 'object' },
     ...readQueryDefaults,
     refetchInterval: SNAPSHOT_POLL_INTERVAL_MS,
     retry: false,
   });
 
+  const inspectSessionExpired = goalInspectQuery.error instanceof ApiError
+    && (goalInspectQuery.error.code === 'Unauthenticated' || goalInspectQuery.error.code === 'SessionExpired');
+  const inspectConfirmedForbidden = inspectObjectForbidden
+    && !goalsListQuery.isPending
+    && !goalsListQuery.isSuccess;
+
   const accessDenied = revoked
-    || isAuthError(goalInspectQuery.error)
+    || inspectSessionExpired
+    || inspectConfirmedForbidden
     || isAuthError(goalsListQuery.error);
 
   const overviewQuery = useQuery({
@@ -572,14 +584,14 @@ function GoalDetailContent({
     && (goalInspectQuery.error.code === 'NotFound' || goalInspectQuery.error.code === 'InvalidInput'))
     || !validGoalId;
 
-  const notFoundFromList = inspectUnsupported
+  const notFoundFromList = shouldProbeGoalsList
     && goalsListQuery.isSuccess
     && !listGoalMatch
     && !listData?.truncated;
 
   const isLoading = projectsPending
     || (Boolean(project) && validGoalId && goalInspectQuery.isPending && !rawGoal)
-    || (inspectUnsupported && goalsListQuery.isPending && !rawGoal);
+    || (shouldProbeGoalsList && goalsListQuery.isPending && !rawGoal);
 
   const noProject = !projectsPending && !project;
   const isNotFound = !isLoading && !noProject && !bothUnsupported && !rawGoal && (notFoundFromError || notFoundFromList);
@@ -678,7 +690,7 @@ function GoalDetailContent({
     ? documentTitle(sourceDoc.name, sourceDoc.path, { language, position: sourceDoc.document_position }).text
     : null;
   const sourceDocHref = sourceDoc?.path
-    ? `/documents/${encodeURIComponent(sourceDoc.path)}?scope=${encodeURIComponent(project)}`
+    ? documentDetailPath(project, sourceDoc)
     : null;
 
   const coverageItems: KeyValueItem[] = [

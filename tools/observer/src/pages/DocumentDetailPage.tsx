@@ -72,6 +72,29 @@ interface DocumentHistoryData {
   };
 }
 
+/**
+ * Build an extension-free detail URL so direct navigation and browser reloads always hit the SPA
+ * instead of triggering static-asset 404 handling for `.md` or other file extensions.
+ */
+export function documentDetailPath(
+  project: string,
+  doc: { path?: string | null; document_position?: number | null },
+): string {
+  const params = new URLSearchParams();
+  if (project) params.set('scope', project);
+  const path = doc.path ?? '';
+  const filename = path.split('/').at(-1) ?? '';
+  const stem = filename.replace(/\.[^.]+$/, '');
+  if (path) params.set('path', path);
+  const slug = stem && !stem.includes('.')
+    ? stem
+    : doc.document_position != null
+      ? String(doc.document_position)
+      : 'by-path';
+  const query = params.toString();
+  return `/documents/${encodeURIComponent(slug)}${query ? `?${query}` : ''}`;
+}
+
 function isControlledPath(value: string | null | undefined): value is string {
   if (typeof value !== 'string' || value.length === 0 || value.length > 512) return false;
   return ![/^\//, /\.\./, /\\/, /:/, /[\x00-\x1f\x7f]/].some((pattern) => pattern.test(value));
@@ -234,7 +257,8 @@ export function DocumentDetailPage() {
   const { projectKey } = useScope();
   const { revoked } = useRevocation();
 
-  const rawParam = docParam ?? '';
+  const pathQueryParam = searchParams.get('path') ?? '';
+  const rawParam = pathQueryParam || (docParam && docParam !== 'by-path' ? docParam : '');
   const projects = useQuery(projectsQueryOptions(revoked));
   const projectList = projects.data?.projects ?? [];
   const defaultProject = projectList[0]?.key ?? '';

@@ -272,6 +272,10 @@ describe('PersonDetailPage', () => {
     expect(page.textContent).not.toContain('W-101');
     expect(findHumanLanguageViolations(page)).toEqual([]);
 
+    // Active sidebar navigation & breadcrumb highlight Members & Agents (not Workbench).
+    expect(document.querySelector('.ant-menu-item-selected')?.textContent).toContain('成员与 Agent');
+    expect(document.querySelector('.ant-breadcrumb')?.textContent).toContain('成员与 Agent');
+
     // Axe accessibility audit on PersonDetailPage before navigating away.
     const results = await axe(container, { rules: { 'color-contrast': { enabled: false } } });
     expect(results).toHaveNoViolations();
@@ -374,6 +378,27 @@ describe('PersonDetailPage', () => {
     renderApp('/people/person-taylor?scope=demo');
     expect(await screen.findByTestId('state-partial')).toBeTruthy();
     expect(screen.getByTestId('page-person').textContent).toContain('林岳');
+  });
+
+  it('displays confirmed numeric KPI counts for pending and blocked items even when another coverage slice is unread', async () => {
+    const partialModel = makeOverviewModel('demo');
+    partialModel.input.approvals = { coverage: 'unread', items: [], reason: 'not-read' } as never;
+    partialModel.input.dependencies = { coverage: 'unread', items: [], reason: 'not-read' } as never;
+    partialModel.coverage.approvals = { status: 'unread', missing: [] };
+    partialModel.coverage.dependencies = { status: 'unread', missing: [] };
+    setupPersonMock({ overviewResponse: json(partialModel) });
+    renderApp('/people/person-taylor?scope=demo');
+
+    const page = await screen.findByTestId('page-person');
+    await waitFor(() => expect(page.textContent).toContain('林岳'));
+    const kpiValues = [...page.querySelectorAll('.obs-kpi')].map((node) => ({
+      label: node.querySelector('.obs-kpi-label')?.textContent?.trim(),
+      value: node.querySelector('.obs-kpi-value')?.textContent?.trim(),
+    }));
+    const pendingKpi = kpiValues.find((item) => item.label === '待处理事项');
+    const waitingKpi = kpiValues.find((item) => item.label === '受阻或待上游');
+    expect(Number(pendingKpi?.value)).toBeGreaterThanOrEqual(2);
+    expect(Number(waitingKpi?.value)).toBeGreaterThanOrEqual(1);
   });
 
   it('supports English i18n and compact mobile viewport cleanly', async () => {

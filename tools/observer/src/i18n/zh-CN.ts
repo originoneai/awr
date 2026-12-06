@@ -1852,6 +1852,7 @@ const zhCN = {
   },
   documentDetail: {
     fallbackTitle: '资料',
+    openDetail: '查看资料详情',
     backToLibrary: '返回项目资料',
     backToProjects: '返回项目列表',
     refresh: '刷新',

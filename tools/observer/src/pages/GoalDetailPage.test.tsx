@@ -258,7 +258,7 @@ describe('GoalDetailPage', () => {
     expect(findHumanLanguageViolations(page)).toEqual([]);
 
     const sourceLink = screen.getByTestId('goal-source-pointer');
-    expect(sourceLink.getAttribute('href')).toBe('/documents/GOALS.md?scope=demo');
+    expect(sourceLink.getAttribute('href')).toBe('/documents/GOALS?scope=demo&path=GOALS.md');
 
     const taskLink = screen.getByTestId('goal-task-link-0');
     expect(taskLink.getAttribute('href')).toBe('/tasks/T-101?scope=demo');
@@ -399,9 +399,36 @@ describe('GoalDetailPage', () => {
     expect(findHumanLanguageViolations(screen.getByTestId('page-goal'))).toEqual([]);
   });
 
+  it('renders honest not-found for /goals/UNKNOWN-999 when goal.inspect returns Forbidden but project goals.list succeeds without it', async () => {
+    setupGoalMock({
+      goalInspect: json({ ok: false, error: { code: 'Forbidden', message: 'access denied' } }, 403),
+      goalsList: json({
+        ok: true,
+        result: {
+          protocol_version: 1,
+          data: {
+            items: [DEMO_GOAL_INSPECT.result.data.goal],
+            total: 1,
+            next_cursor: null,
+            truncated: false,
+            as_of: { at_unix_ms: NOW_MS },
+          },
+        },
+        freshness: FRESHNESS,
+      }),
+    });
+    renderApp('/goals/UNKNOWN-999?scope=P-001');
+    const notFound = await screen.findByTestId('goal-not-found');
+    expect(notFound.textContent).toContain('未找到该目标');
+    expect(notFound.textContent).not.toContain('UNKNOWN-999');
+    expect(screen.queryByTestId('state-forbidden')).toBeNull();
+    expect(findHumanLanguageViolations(screen.getByTestId('page-goal'))).toEqual([]);
+  });
+
   it('renders ObservationForbidden on 401/403 and clears data on session revocation', async () => {
     setupGoalMock({
       goalInspect: json({ ok: false, error: { code: 'Forbidden', message: 'Denied' } }, 403),
+      goalsList: json({ ok: false, error: { code: 'Forbidden', message: 'Denied' } }, 403),
     });
     renderApp('/goals/GOAL-001?scope=demo');
     expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
