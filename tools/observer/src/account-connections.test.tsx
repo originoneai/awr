@@ -285,7 +285,7 @@ describe('agent-connect and account review round 2', () => {
     renderApp('/account?scope=demo');
     await screen.findByTestId('account-session-card');
     expect(document.querySelectorAll('[data-testid="page-account"] .ant-card').length).toBe(2);
-    expect(screen.getByRole('button', { name: '连接我的 Agent' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: '连接我的 Agent' })).toBeTruthy();
     expect(screen.getByLabelText('访问口令')).toBeTruthy();
   });
 

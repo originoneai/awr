@@ -154,7 +154,15 @@ export function AccountPage() {
             <Link to={workbenchHref} className="account-resume-link">
               {t('account.resumeEntry')}
             </Link>
-            <Button type="primary" onClick={() => navigate(connectHref)}>
+            <Button
+              type="primary"
+              href={connectHref}
+              onClick={(event) => {
+                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+                event.preventDefault();
+                navigate(connectHref);
+              }}
+            >
               {t('account.connectSubmit')}
             </Button>
           </div>
