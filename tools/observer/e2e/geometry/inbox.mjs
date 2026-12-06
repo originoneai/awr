@@ -117,9 +117,13 @@ export function checkInboxGeometry(metric, compact) {
   equal(metric.where?.paddingLeft, compact ? 16 : 28, 'where horizontal padding');
   equal(metric.where?.paddingBottom, compact ? 16 : 20, 'where bottom padding');
   equal(metric.whereHead?.fontWeight, 500, 'where heading weight');
-  equal(metric.sayline?.paddingLeft, 12, 'sayline start padding');
-  equal(metric.sayline?.borderRadius, 10, 'sayline radius');
-  equal(metric.hint?.fontSize, 12, 'hint size');
+  if (metric.sayline && metric.sayline.height > 0) {
+    equal(metric.sayline.paddingLeft, 12, 'sayline start padding');
+    equal(metric.sayline.borderRadius, 10, 'sayline radius');
+  }
+  if (metric.hint && metric.hint.height > 0) {
+    equal(metric.hint.fontSize, 12, 'hint size');
+  }
   // The three indicators are one number: queue rows, navigation pill and bell label.
   // Below the compact breakpoint the prototype hides both the bell and the nav count.
   if (compact) {

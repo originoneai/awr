@@ -364,11 +364,33 @@
   text-underline-offset: 3px;
 }
 
+/* action slot inside focus card */
+.inbox-focus-actions {
+  padding: 0 var(--craft-inbox-focus-padding-inline) var(--craft-inbox-where-padding-bottom);
+}
+
 /* .where */
 .inbox-where {
   padding: var(--craft-inbox-where-padding-top) var(--craft-inbox-where-padding-inline) var(--craft-inbox-where-padding-bottom);
   border-top: var(--ant-line-width) solid var(--craft-color-hairline);
   background: color-mix(in srgb, var(--craft-color-raised) 45%, transparent);
+}
+
+.inbox-where-summary {
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  color: var(--craft-color-secondary);
+  transition: color var(--craft-motion-feedback) var(--craft-motion-easing);
+}
+
+.inbox-where-summary::-webkit-details-marker {
+  display: none;
+}
+
+.inbox-where-summary:hover,
+.inbox-where[open] .inbox-where-summary {
+  color: var(--craft-color-ink);
 }
 
 .inbox-where-head {
@@ -512,6 +534,10 @@
 
   .inbox-focus-body {
     padding: var(--craft-inbox-focus-padding-compact);
+  }
+
+  .inbox-focus-actions {
+    padding: 0 var(--craft-inbox-focus-padding-compact) var(--craft-inbox-where-padding-compact);
   }
 
   .inbox-where {

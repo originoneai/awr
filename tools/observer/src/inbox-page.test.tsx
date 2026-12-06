@@ -165,7 +165,10 @@ describe('prototype inbox page', () => {
     expect(within(page).getByTestId('inbox-basis')).toBeTruthy();
     expect(within(page).getByTestId('inbox-impact')).toBeTruthy();
     expect(within(page).getByTestId('inbox-related')).toBeTruthy();
-    expect(within(page).getByTestId('inbox-handback')).toBeTruthy();
+    const handbackEl = within(page).getByTestId('inbox-handback') as HTMLDetailsElement;
+    expect(handbackEl.tagName).toBe('DETAILS');
+    expect(handbackEl.open).toBe(false);
+    expect(page.textContent).not.toMatch(/网页只用来看|这里只列出来|The web is for looking|This page only lists them/);
     expect(within(page).getByTestId('freshness-badge')).toBeTruthy();
     expect(within(page).getByTestId('inbox-coverage')).toBeTruthy();
     // Allowed buttons: queue selection, TGA-004 human action controls, and the copy button.
