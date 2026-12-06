@@ -2,7 +2,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, Button, Card, Col, Input, List, Row, Space, Tag, Typography, theme } from 'antd';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router';
 import { ObservationEmpty, ObservationForbidden } from '../components/states';
+import { documentDetailPath } from './DocumentDetailPage';
 import { documentTitle, judgeContentRead, utf8ByteLength } from '../core/observation';
 import { formatObservationValue } from '../i18n/craft';
 import { ApiError, isAuthError } from '../lib/api';
@@ -196,7 +198,15 @@ export function ProjectDocumentLibrary({ project, unsupportedFallback }: { proje
         </Card>
       </Col>
       {selected ? <Col xs={24} lg={16}>
-        <Card size="small" title={formatObservationValue(name(selected), i18n.language)}>
+        <Card
+          size="small"
+          title={formatObservationValue(name(selected), i18n.language)}
+          extra={selected.path ? (
+            <Link to={documentDetailPath(project, selected)} data-testid="library-open-document-detail">
+              {t('documentDetail.openDetail')}
+            </Link>
+          ) : null}
+        >
           <Space orientation="vertical" size={16} style={{ width: '100%' }}>
             <Typography.Text type="secondary">{t('knowledge.registeredDocument')}</Typography.Text>
             {selected.byte_length !== null ? <Typography.Text type="secondary">

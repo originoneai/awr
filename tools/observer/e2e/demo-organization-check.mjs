@@ -46,10 +46,10 @@ export const fullRoutes = [
   { name: 'lessons', path: '/lessons' },
   { name: 'settings', path: '/settings?scope=P-001' },
   { name: 'task-detail', path: '/tasks/T-101' },
-  { name: 'goal-pending', path: '/goals/GOAL-001', pending: true },
-  { name: 'document-pending', path: '/documents/DOC-001', pending: true },
+  { name: 'goal-detail', path: '/goals/GOAL-001' },
+  { name: 'document-detail', path: '/documents/DOC-001' },
   { name: 'update', path: '/updates/U-001?scope=P-001' },
-  { name: 'person-pending', path: '/members/M-002', pending: true },
+  { name: 'person-detail', path: '/members/M-002' },
   { name: 'takeover', path: '/takeover' },
 ];
 
