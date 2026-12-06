@@ -23,6 +23,7 @@ pub use action_auth::{
     reject_access_management_forgeries, reject_forged_authority_fields,
 };
 pub use oauth::OAuthConfig;
+pub use web::WEB_SESSION_KEY_ENV;
 
 use awr_team_pg::{
     AdminAccessPlan, PgError, PlanningApproveRequest, PlanningDraftRequest, PlanningPublishRequest,
@@ -151,6 +152,14 @@ pub(crate) struct StateData {
     permits: Arc<tokio::sync::Semaphore>,
 }
 
+#[derive(Default)]
+pub struct RouterOptions<'a> {
+    pub web_dist: Option<&'a FilePath>,
+    pub event_webhooks: Option<event_outbox::EventWebhooksConfig>,
+    pub outbox_options: Option<event_outbox::DurableOutboxOptions>,
+    pub web_session_key: Option<String>,
+}
+
 pub fn router(
     config: ServiceConfig,
     actual: SocketAddr,
@@ -165,16 +174,62 @@ pub fn router_with_web_dist(
     store: WorkstreamReadStore,
     web_dist: Option<&FilePath>,
 ) -> Result<Router, String> {
-    let static_root = web_dist.map(web_static::WebStaticRoot::open).transpose()?;
+    let event_webhooks = event_outbox::EventWebhooksConfig::from_environment(&config)?;
+    let web_session_key = std::env::var(web::WEB_SESSION_KEY_ENV)
+        .ok()
+        .filter(|value| !value.is_empty());
+    router_with_options(
+        config,
+        actual,
+        store,
+        RouterOptions {
+            web_dist,
+            event_webhooks,
+            outbox_options: None,
+            web_session_key,
+        },
+        |name| std::env::var(name).ok(),
+    )
+}
+
+pub fn router_with_options<F>(
+    config: ServiceConfig,
+    actual: SocketAddr,
+    store: WorkstreamReadStore,
+    options: RouterOptions<'_>,
+    get_env: F,
+) -> Result<Router, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let static_root = options
+        .web_dist
+        .map(web_static::WebStaticRoot::open)
+        .transpose()?;
     config.validate()?;
+    if let Some(webhooks) = &options.event_webhooks {
+        webhooks.validate(&config)?;
+    }
     let oauth = config
         .oauth
         .as_ref()
         .map(|c| oauth::OAuthRuntime::new(c, &config.projects))
         .transpose()?;
-    let event_webhooks = event_outbox::EventWebhooksConfig::from_environment(&config)?;
-    let event_outbox =
-        event_outbox::EventOutbox::start_with_env(event_webhooks, |name| std::env::var(name).ok())?;
+    let event_outbox = event_outbox::EventOutbox::start_durable_with_options(
+        options.event_webhooks,
+        store.webhook_outbox(),
+        options.outbox_options.unwrap_or_default(),
+        get_env,
+    )?;
+    let web_sessions = match options.web_session_key.as_deref().filter(|k| !k.is_empty()) {
+        Some(key) => Arc::new(web::WebSessionStore::new_postgres(
+            store.web_sessions(),
+            key,
+        )?),
+        None => Arc::new(web::WebSessionStore::new(
+            oauth.as_ref().map(|runtime| runtime.store.clone()),
+        )),
+    };
     let mut hosts = config.allowed_hosts;
     if actual.ip().is_loopback() {
         hosts.push(actual.to_string());
@@ -191,9 +246,7 @@ pub fn router_with_web_dist(
             .collect(),
         hosts,
         web_origins,
-        web_sessions: Arc::new(web::WebSessionStore::new(
-            oauth.as_ref().map(|runtime| runtime.store.clone()),
-        )),
+        web_sessions,
         oauth,
         event_outbox,
         permits: Arc::new(tokio::sync::Semaphore::new(64)),
@@ -420,7 +473,8 @@ pub(crate) async fn dispatch_authorized(
             if write {
                 state
                     .event_outbox
-                    .emit_for_command(project, &action, work.as_deref(), &value);
+                    .emit_for_command(project, &action, work.as_deref(), &value)
+                    .await;
             }
             response(StatusCode::OK, value)
         }

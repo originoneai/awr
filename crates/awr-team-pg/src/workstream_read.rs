@@ -611,6 +611,12 @@ impl WorkstreamQuery {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectEntryIdentity {
+    pub actor_id: String,
+    pub client_id: String,
+}
+
 pub struct WorkstreamReadStore {
     pool: std::sync::Arc<PgPool>,
 }
@@ -1272,6 +1278,14 @@ impl WorkstreamReadStore {
         crate::DirectoryStore::from_pool(self.pool.clone())
     }
 
+    pub fn webhook_outbox(&self) -> crate::WebhookOutboxStore {
+        crate::WebhookOutboxStore::from_pool(self.pool.clone())
+    }
+
+    pub fn web_sessions(&self) -> crate::WebSessionPgStore {
+        crate::WebSessionPgStore::from_pool(self.pool.clone())
+    }
+
     /// Transport admission accepts one live readable scope. Each domain read
     /// and mutation retains its own transaction and authority checks.
     pub async fn authorize_project_entry(
@@ -1280,13 +1294,29 @@ impl WorkstreamReadStore {
         project: &str,
         bearer: &str,
     ) -> PgResult<()> {
+        self.authorize_project_entry_identity(tenant, project, bearer)
+            .await
+            .map(|_| ())
+    }
+
+    /// Authenticate and authorize project entry, returning the resolved
+    /// PostgreSQL actor and client identity for session attribution.
+    pub async fn authorize_project_entry_identity(
+        &self,
+        tenant: &str,
+        project: &str,
+        bearer: &str,
+    ) -> PgResult<ProjectEntryIdentity> {
         let mut client = self.pool.get().await?;
         crate::check_schema(&client).await?;
         let tx = client.transaction().await?;
         let auth = authenticate(&tx, tenant, project, bearer).await?;
         crate::delegation_auth::authorize_project_entry(&tx, &auth, project).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(ProjectEntryIdentity {
+            actor_id: auth.actor_id,
+            client_id: auth.client_id,
+        })
     }
 
     /// Authoritative source / planning domain entry (TMCP-021/022/023).

@@ -44,6 +44,10 @@ pub(crate) struct BrowserSession {
     /// tenant-scoped portfolio read until the member logs in again.
     #[serde(default)]
     pub tenant_id: String,
+    #[serde(default)]
+    pub actor_id: String,
+    #[serde(default)]
+    pub client_id: String,
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
     pub last_seen_ms: u64,
@@ -206,6 +210,8 @@ mod tests {
                         connection_id: public.clone(),
                         bearer: bearer.into(),
                         tenant_id: "reader-tenant".into(),
+                        actor_id: "agent".into(),
+                        client_id: "web".into(),
                         created_at_ms: 1000,
                         expires_at_ms: u64::MAX / 2,
                         last_seen_ms: 1000,

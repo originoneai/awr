@@ -1,22 +1,29 @@
-//! Lightweight signed Event Outbox & Webhook dispatcher (`AWR-TGA-006`).
+//! Signed Event Outbox & Webhook dispatcher (`AWR-TGA-006`, durable PG outbox in schema v71).
 //!
 //! Emits 4 high-signal Team lifecycle events (`review.opened`, `decision.requested`,
-//! `execution.blocked_or_unknown`, `work.completed`) asynchronously after committed Team
-//! commands, signing each HTTP delivery with HMAC-SHA256 (`X-AWR-Signature-256`).
+//! `execution.blocked_or_unknown`, `work.completed`) after committed Team commands,
+//! signing each HTTP delivery with HMAC-SHA256 (`X-AWR-Signature-256`).
+//!
+//! When backed by `WebhookOutboxStore` (production PostgreSQL `serve()`), matching
+//! deliveries are persisted into `awr_team.webhook_outbox` before returning and
+//! dispatched asynchronously via `FOR UPDATE SKIP LOCKED` with leases, exponential
+//! backoff retries, and dead-lettering after `max_attempts`, surviving restarts and
+//! coordinating safely across multiple `awr-server` replicas.
 
 use crate::service::{ProjectBinding, ServiceConfig};
 use awr_core::Id;
+use awr_team_pg::{ClaimedWebhookEvent, NewWebhookOutboxEvent, WebhookOutboxStore};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Read,
     path::Path,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc, watch};
 use url::Url;
 
 pub const EVENT_WEBHOOKS_CONFIG_ENV: &str = "AWR_TEAM_EVENT_WEBHOOKS_CONFIG";
@@ -25,12 +32,41 @@ const OUTBOX_CAPACITY: usize = 256;
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_DELAYS_MS: &[u64] = &[200, 600, 1800];
 
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_LEASE_MS: i64 = 30_000;
+const DEFAULT_MAX_ATTEMPTS: i32 = 5;
+const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 1_000;
+const MAX_RETRY_DELAY_MS: u64 = 300_000;
+const DEFAULT_BATCH_SIZE: i64 = 16;
+const ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub const HIGH_SIGNAL_EVENTS: &[&str] = &[
     "review.opened",
     "decision.requested",
     "execution.blocked_or_unknown",
     "work.completed",
 ];
+
+#[derive(Clone, Debug)]
+pub struct DurableOutboxOptions {
+    pub poll_interval: Duration,
+    pub lease_ms: i64,
+    pub max_attempts: i32,
+    pub retry_base_delay_ms: u64,
+    pub batch_size: i64,
+}
+
+impl Default for DurableOutboxOptions {
+    fn default() -> Self {
+        Self {
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            lease_ms: DEFAULT_LEASE_MS,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            retry_base_delay_ms: DEFAULT_RETRY_BASE_DELAY_MS,
+            batch_size: DEFAULT_BATCH_SIZE,
+        }
+    }
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +96,13 @@ struct ResolvedSubscriber {
     secret: Option<String>,
     projects: BTreeSet<String>,
     events: BTreeSet<String>,
+}
+
+impl ResolvedSubscriber {
+    fn matches(&self, project_key: &str, event_kind: &str) -> bool {
+        (self.projects.is_empty() || self.projects.contains(project_key))
+            && (self.events.is_empty() || self.events.contains(event_kind))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -152,17 +195,74 @@ impl EventWebhooksConfig {
     }
 }
 
+struct DispatcherGuard {
+    stop: watch::Sender<bool>,
+}
+
+impl Drop for DispatcherGuard {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+struct DurableOutboxHandle {
+    store: WebhookOutboxStore,
+    subscribers: Arc<Vec<ResolvedSubscriber>>,
+    notify: Arc<Notify>,
+    _guard: DispatcherGuard,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct EventOutbox {
-    tx: Option<mpsc::Sender<TeamOutboundEvent>>,
+enum OutboxMode {
+    #[default]
+    Disabled,
+    InMemory(mpsc::Sender<TeamOutboundEvent>),
+    Durable(Arc<DurableOutboxHandle>),
+}
+
+#[derive(Clone, Default)]
+pub struct EventOutbox {
+    mode: OutboxMode,
+}
+
+fn resolve_subscribers<F>(
+    config: EventWebhooksConfig,
+    get_env: F,
+) -> Result<Vec<ResolvedSubscriber>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut resolved = Vec::with_capacity(config.subscribers.len());
+    for sub in config.subscribers {
+        let secret = match sub.secret_env {
+            Some(ref env_name) => {
+                let val = get_env(env_name).filter(|s| !s.is_empty()).ok_or_else(|| {
+                    format!("missing webhook signing secret environment variable {env_name}")
+                })?;
+                Some(val)
+            }
+            None => None,
+        };
+        resolved.push(ResolvedSubscriber {
+            id: sub.id,
+            url: sub.url,
+            secret,
+            projects: sub.projects.into_iter().collect(),
+            events: sub.events.into_iter().collect(),
+        });
+    }
+    Ok(resolved)
 }
 
 impl EventOutbox {
-    pub(crate) fn disabled() -> Self {
-        Self { tx: None }
+    pub fn disabled() -> Self {
+        Self {
+            mode: OutboxMode::Disabled,
+        }
     }
 
-    pub(crate) fn start_with_env<F>(
+    /// Lightweight in-memory dispatcher used when no PostgreSQL outbox store is attached.
+    pub fn start_with_env<F>(
         config: Option<EventWebhooksConfig>,
         get_env: F,
     ) -> Result<Self, String>
@@ -175,26 +275,7 @@ impl EventOutbox {
         if config.subscribers.is_empty() {
             return Ok(Self::disabled());
         }
-        let mut resolved = Vec::with_capacity(config.subscribers.len());
-        for sub in config.subscribers {
-            let secret = match sub.secret_env {
-                Some(ref env_name) => {
-                    let val = get_env(env_name).filter(|s| !s.is_empty()).ok_or_else(|| {
-                        format!("missing webhook signing secret environment variable {env_name}")
-                    })?;
-                    Some(val)
-                }
-                None => None,
-            };
-            resolved.push(ResolvedSubscriber {
-                id: sub.id,
-                url: sub.url,
-                secret,
-                projects: sub.projects.into_iter().collect(),
-                events: sub.events.into_iter().collect(),
-            });
-        }
-
+        let resolved = resolve_subscribers(config, get_env)?;
         let (tx, mut rx) = mpsc::channel::<TeamOutboundEvent>(OUTBOX_CAPACITY);
         let subscribers = Arc::new(resolved);
         tokio::spawn(async move {
@@ -205,24 +286,313 @@ impl EventOutbox {
                 });
             }
         });
-        Ok(Self { tx: Some(tx) })
+        Ok(Self {
+            mode: OutboxMode::InMemory(tx),
+        })
     }
 
-    pub(crate) fn emit_for_command(
+    /// Production durable PostgreSQL dispatcher with default polling, leasing, and retry bounds.
+    pub fn start_durable_with_env<F>(
+        config: Option<EventWebhooksConfig>,
+        store: WebhookOutboxStore,
+        get_env: F,
+    ) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::start_durable_with_options(config, store, DurableOutboxOptions::default(), get_env)
+    }
+
+    /// Durable PostgreSQL dispatcher with explicit polling, lease, and retry options.
+    pub fn start_durable_with_options<F>(
+        config: Option<EventWebhooksConfig>,
+        store: WebhookOutboxStore,
+        options: DurableOutboxOptions,
+        get_env: F,
+    ) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let Some(config) = config else {
+            return Ok(Self::disabled());
+        };
+        if config.subscribers.is_empty() {
+            return Ok(Self::disabled());
+        }
+        if options.lease_ms <= 0 || options.max_attempts < 1 || options.batch_size <= 0 {
+            return Err("invalid durable webhook outbox options".into());
+        }
+        let resolved = resolve_subscribers(config, get_env)?;
+        let subscribers = Arc::new(resolved);
+        let notify = Arc::new(Notify::new());
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let bg_store = store.clone();
+        let bg_subs = subscribers.clone();
+        let bg_notify = notify.clone();
+        tokio::spawn(async move {
+            run_durable_dispatcher(bg_store, bg_subs, bg_notify, stop_rx, options).await;
+        });
+
+        Ok(Self {
+            mode: OutboxMode::Durable(Arc::new(DurableOutboxHandle {
+                store,
+                subscribers,
+                notify,
+                _guard: DispatcherGuard { stop: stop_tx },
+            })),
+        })
+    }
+
+    pub async fn emit_for_command(
         &self,
         project: &ProjectBinding,
         op: &str,
         work_id: Option<&str>,
         response_value: &Value,
     ) {
-        let Some(tx) = &self.tx else {
-            return;
-        };
-        let Some(event) = classify_command_event(project, op, work_id, response_value) else {
-            return;
-        };
-        let _ = tx.try_send(event);
+        match &self.mode {
+            OutboxMode::Disabled => {}
+            OutboxMode::InMemory(tx) => {
+                if let Some(event) = classify_command_event(project, op, work_id, response_value) {
+                    let _ = tx.try_send(event);
+                }
+            }
+            OutboxMode::Durable(handle) => {
+                let Some(event) = classify_command_event(project, op, work_id, response_value)
+                else {
+                    return;
+                };
+                let rows = build_outbox_rows(project, &handle.subscribers, &event);
+                if rows.is_empty() {
+                    return;
+                }
+                match tokio::time::timeout(
+                    ENQUEUE_TIMEOUT,
+                    handle.store.enqueue_webhook_events(&rows),
+                )
+                .await
+                {
+                    Ok(Ok(inserted)) if inserted > 0 => handle.notify.notify_one(),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) | Err(_) => {
+                        // Do not turn an already-committed Team command into a retryable error.
+                        eprintln!("awr-server: durable webhook outbox enqueue failed");
+                    }
+                }
+            }
+        }
     }
+
+    /// Wake the durable background dispatcher immediately (useful after restart or manual seed).
+    pub fn wake(&self) {
+        if let OutboxMode::Durable(handle) = &self.mode {
+            handle.notify.notify_one();
+        }
+    }
+}
+
+fn build_outbox_rows(
+    project: &ProjectBinding,
+    subscribers: &[ResolvedSubscriber],
+    event: &TeamOutboundEvent,
+) -> Vec<NewWebhookOutboxEvent> {
+    let mut rows = Vec::new();
+    let created_at_ms = i64::try_from(event.occurred_at_ms).unwrap_or(0);
+    for sub in subscribers {
+        if !sub.matches(&event.project_key, &event.event_kind) {
+            continue;
+        }
+        let mut delivery_event = event.clone();
+        if !rows.is_empty() {
+            delivery_event.event_id = Id::new().to_string();
+        }
+        let Ok(payload_json) = serde_json::to_string(&delivery_event) else {
+            continue;
+        };
+        rows.push(NewWebhookOutboxEvent {
+            event_id: delivery_event.event_id,
+            tenant_id: project.tenant_id.clone(),
+            project_id: project.project_id.clone(),
+            project_key: project.key.clone(),
+            subscriber_id: sub.id.clone(),
+            event_kind: delivery_event.event_kind,
+            payload_json,
+            created_at_ms,
+            next_attempt_at_ms: created_at_ms,
+        });
+    }
+    rows
+}
+
+fn now_ms_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+pub fn retry_backoff_delay_ms(prior_attempts: i32, base_delay_ms: u64) -> u64 {
+    let shift = u32::try_from(prior_attempts.max(0)).unwrap_or(0).min(10);
+    base_delay_ms
+        .saturating_mul(1u64 << shift)
+        .min(MAX_RETRY_DELAY_MS)
+}
+
+async fn run_durable_dispatcher(
+    store: WebhookOutboxStore,
+    subscribers: Arc<Vec<ResolvedSubscriber>>,
+    notify: Arc<Notify>,
+    mut stop: watch::Receiver<bool>,
+    options: DurableOutboxOptions,
+) {
+    let sub_map: Arc<BTreeMap<String, ResolvedSubscriber>> = Arc::new(
+        subscribers
+            .iter()
+            .cloned()
+            .map(|s| (s.id.clone(), s))
+            .collect(),
+    );
+    let subscriber_ids: Vec<String> = subscribers.iter().map(|s| s.id.clone()).collect();
+
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        let claimed = match store
+            .claim_due_webhook_events(
+                Some(&subscriber_ids),
+                now_ms_i64(),
+                options.lease_ms,
+                options.batch_size,
+            )
+            .await
+        {
+            Ok(batch) => batch,
+            Err(_) => {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => break,
+                    _ = tokio::time::sleep(options.poll_interval) => continue,
+                }
+            }
+        };
+
+        if !claimed.is_empty() {
+            let mut tasks = Vec::with_capacity(claimed.len());
+            for row in claimed {
+                let store = store.clone();
+                let sub_map = sub_map.clone();
+                let opts = options.clone();
+                tasks.push(tokio::spawn(async move {
+                    process_claimed_event(&store, &sub_map, &opts, row).await;
+                }));
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
+            // Immediately check for another due batch before sleeping.
+            continue;
+        }
+
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            _ = notify.notified() => {},
+            _ = tokio::time::sleep(options.poll_interval) => {},
+        }
+    }
+}
+
+async fn process_claimed_event(
+    store: &WebhookOutboxStore,
+    sub_map: &BTreeMap<String, ResolvedSubscriber>,
+    options: &DurableOutboxOptions,
+    row: ClaimedWebhookEvent,
+) {
+    let Some(sub) = sub_map.get(&row.subscriber_id) else {
+        let next_at = now_ms_i64()
+            .saturating_add(
+                retry_backoff_delay_ms(row.attempts, options.retry_base_delay_ms) as i64,
+            );
+        let _ = store
+            .mark_webhook_retry_or_dead_letter(
+                &row.event_id,
+                "subscriber not configured",
+                next_at,
+                options.max_attempts,
+            )
+            .await;
+        return;
+    };
+    match deliver_single_http(
+        sub,
+        &row.event_id,
+        &row.event_kind,
+        row.payload_json.as_bytes(),
+    )
+    .await
+    {
+        Ok(()) => {
+            let _ = store
+                .mark_webhook_delivered(&row.event_id, now_ms_i64())
+                .await;
+        }
+        Err(err_summary) => {
+            let delay_ms = retry_backoff_delay_ms(row.attempts, options.retry_base_delay_ms);
+            let next_at = now_ms_i64().saturating_add(delay_ms as i64);
+            let _ = store
+                .mark_webhook_retry_or_dead_letter(
+                    &row.event_id,
+                    &err_summary,
+                    next_at,
+                    options.max_attempts,
+                )
+                .await;
+        }
+    }
+}
+
+async fn deliver_single_http(
+    sub: &ResolvedSubscriber,
+    event_id: &str,
+    event_kind: &str,
+    body: &[u8],
+) -> Result<(), String> {
+    let url = sub.url.clone();
+    let event_id = event_id.to_owned();
+    let event_kind = event_kind.to_owned();
+    let sig = sub.secret.as_deref().map(|s| sign_payload(s, body));
+    let payload = body.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(DELIVERY_TIMEOUT))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut req = agent
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("X-AWR-Event-Id", &event_id)
+            .header("X-AWR-Event-Kind", &event_kind);
+        if let Some(sig) = &sig {
+            req = req.header("X-AWR-Signature-256", sig);
+        }
+        match req.send(payload.as_slice()) {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if (200..300).contains(&code) {
+                    Ok(())
+                } else {
+                    Err(format!("http status {code}"))
+                }
+            }
+            Err(_) => Err("http transport error".into()),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err("delivery task failed".into()))
 }
 
 pub fn classify_command_event(
@@ -349,42 +719,14 @@ async fn deliver_event(subscribers: &[ResolvedSubscriber], event: &TeamOutboundE
         return;
     };
     for sub in subscribers {
-        if !sub.projects.is_empty() && !sub.projects.contains(&event.project_key) {
+        if !sub.matches(&event.project_key, &event.event_kind) {
             continue;
         }
-        if !sub.events.is_empty() && !sub.events.contains(&event.event_kind) {
-            continue;
-        }
-        let signature = sub.secret.as_deref().map(|s| sign_payload(s, &body));
         for attempt in 0..=RETRY_DELAYS_MS.len() {
-            let url = sub.url.clone();
-            let event_id = event.event_id.clone();
-            let event_kind = event.event_kind.clone();
-            let sig = signature.clone();
-            let payload = body.clone();
-            let _sub_id = sub.id.clone();
-            let sent = tokio::task::spawn_blocking(move || {
-                let agent: ureq::Agent = ureq::Agent::config_builder()
-                    .timeout_global(Some(DELIVERY_TIMEOUT))
-                    .http_status_as_error(false)
-                    .build()
-                    .into();
-                let mut req = agent
-                    .post(&url)
-                    .header("Content-Type", "application/json")
-                    .header("X-AWR-Event-Id", &event_id)
-                    .header("X-AWR-Event-Kind", &event_kind);
-                if let Some(sig) = &sig {
-                    req = req.header("X-AWR-Signature-256", sig);
-                }
-                match req.send(payload.as_slice()) {
-                    Ok(resp) => (200..300).contains(&resp.status().as_u16()),
-                    Err(_) => false,
-                }
-            })
-            .await
-            .unwrap_or(false);
-            if sent {
+            if deliver_single_http(sub, &event.event_id, &event.event_kind, &body)
+                .await
+                .is_ok()
+            {
                 break;
             }
             if let Some(delay_ms) = RETRY_DELAYS_MS.get(attempt) {
@@ -453,6 +795,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn retry_backoff_scales_exponentially_and_caps() {
+        assert_eq!(retry_backoff_delay_ms(0, 1_000), 1_000);
+        assert_eq!(retry_backoff_delay_ms(1, 1_000), 2_000);
+        assert_eq!(retry_backoff_delay_ms(2, 1_000), 4_000);
+        assert_eq!(retry_backoff_delay_ms(3, 1_000), 8_000);
+        assert_eq!(retry_backoff_delay_ms(20, 1_000), MAX_RETRY_DELAY_MS);
+    }
+
+    #[test]
+    fn build_outbox_rows_assigns_unique_event_ids_per_matching_subscriber() {
+        let project = sample_project();
+        let event = classify_command_event(
+            &project,
+            "work.complete",
+            Some("W-7"),
+            &json!({"data": {"summary": "done"}}),
+        )
+        .unwrap();
+        let subs = vec![
+            ResolvedSubscriber {
+                id: "sub-a".into(),
+                url: "https://example.invalid/a".into(),
+                secret: None,
+                projects: BTreeSet::from(["awr".into()]),
+                events: BTreeSet::from(["work.completed".into()]),
+            },
+            ResolvedSubscriber {
+                id: "sub-b".into(),
+                url: "https://example.invalid/b".into(),
+                secret: None,
+                projects: BTreeSet::new(),
+                events: BTreeSet::new(),
+            },
+            ResolvedSubscriber {
+                id: "sub-other".into(),
+                url: "https://example.invalid/c".into(),
+                secret: None,
+                projects: BTreeSet::from(["other".into()]),
+                events: BTreeSet::new(),
+            },
+        ];
+        let rows = build_outbox_rows(&project, &subs, &event);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].subscriber_id, "sub-a");
+        assert_eq!(rows[1].subscriber_id, "sub-b");
+        assert_ne!(rows[0].event_id, rows[1].event_id);
+        let parsed0: TeamOutboundEvent = serde_json::from_str(&rows[0].payload_json).unwrap();
+        let parsed1: TeamOutboundEvent = serde_json::from_str(&rows[1].payload_json).unwrap();
+        assert_eq!(parsed0.event_id, rows[0].event_id);
+        assert_eq!(parsed1.event_id, rows[1].event_id);
+    }
+
     #[tokio::test]
     async fn retries_transient_failure_and_delivers_valid_hmac_signature() {
         #[derive(Clone)]
@@ -517,12 +912,14 @@ mod tests {
         })
         .unwrap();
 
-        outbox.emit_for_command(
-            &sample_project(),
-            "delivery.submit_and_request_review",
-            Some("W-42"),
-            &json!({"data": {"reviewer_id": "bob"}}),
-        );
+        outbox
+            .emit_for_command(
+                &sample_project(),
+                "delivery.submit_and_request_review",
+                Some("W-42"),
+                &json!({"data": {"reviewer_id": "bob"}}),
+            )
+            .await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
