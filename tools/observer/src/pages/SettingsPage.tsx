@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Button } from 'antd';
-import type { ReactNode } from 'react';
+import { Button, Tabs } from 'antd';
+import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 
@@ -13,7 +13,6 @@ import {
   HealthTag,
   Notice,
   PageHeader,
-  RowList,
   Section,
   TaskStatusTag,
   type DataTableRow,
@@ -214,6 +213,7 @@ function TableReadState({ children, testId }: { children: ReactNode; testId: str
 export function SettingsPage() {
   const { t, i18n } = useTranslation();
   const { mode: themeMode, toggle: toggleTheme } = useCraftTheme();
+  const [activeTab, setActiveTab] = useState<'overview' | 'status'>('overview');
   const { revoked } = useRevocation();
   const { projectKey } = useScope();
   const queryClient = useQueryClient();
@@ -397,8 +397,6 @@ export function SettingsPage() {
     })),
   ];
 
-  const activeTag = <span className="obs-tag" data-tone="info">{t('settings.inUse')}</span>;
-  const reservedTag = <span className="obs-tag">{t('settings.reserved')}</span>;
   const coverage = state === 'loading' ? t('settings.coverageUnread')
     : state === 'partial' || state === 'failed' || dutyMissing || dutyPartial ? t('settings.coveragePartial')
       : t('settings.coverageComplete');
@@ -409,31 +407,18 @@ export function SettingsPage() {
     ]);
   };
 
-  return (
-    <div className="settings-page" data-testid="page-settings" data-state={state}>
-      <PageHeader title={t('nav.settings')} subtitle={directory ? organizationName : t('settings.organizationUnknown')} />
-      <div data-testid="settings-scope-notice">
-        <Notice className="settings-scope-notice" title={t('settings.noticeTitle')}>
-          {t('settings.noticeBefore')}
-          <Link className="settings-inline-link" aria-label={t('nav.account')} to={connectionPath('account', project)}>{t('settings.noticeAccount')}</Link>
-          {t('settings.noticeListSeparator')}
-          <Link className="settings-inline-link" aria-label={t('nav.agentConnect')} to={connectionPath('agent-connect', project)}>{t('settings.noticeAgent')}</Link>
-          {t('settings.noticeAfter')}
-        </Notice>
-      </div>
-      {state === 'failed' || state === 'partial' || state === 'unknown' ? <ReadNotice state={state} onRetry={retry} /> : null}
-      <Section title={i18n.language.startsWith('zh') ? '界面与显示偏好' : 'Display preferences'} className="settings-preferences" padded>
+  const overviewTabContent = (
+    <div className="settings-tab-body">
+      <Section title={t('settings.preferencesTitle')} className="settings-preferences" padded>
         <div data-testid="settings-preferences" className="settings-preferences-row">
           <div className="settings-preferences-group">
-            <span>{i18n.language.startsWith('zh') ? '外观主题' : 'Theme'}：</span>
+            <span>{t('settings.themeLabel')}</span>
             <Button size="small" onClick={toggleTheme}>
-              {themeMode === 'dark'
-                ? (i18n.language.startsWith('zh') ? '深色（切换为浅色）' : 'Dark (Switch to Light)')
-                : (i18n.language.startsWith('zh') ? '浅色（切换为深色）' : 'Light (Switch to Dark)')}
+              {themeMode === 'dark' ? t('settings.themeDarkAction') : t('settings.themeLightAction')}
             </Button>
           </div>
           <div className="settings-preferences-group">
-            <span>{i18n.language.startsWith('zh') ? '界面语言' : 'Language'}：</span>
+            <span>{t('settings.languageLabel')}</span>
             <Button size="small" type={i18n.language.startsWith('zh') ? 'primary' : 'default'} onClick={() => void i18n.changeLanguage('zh-CN')}>中文</Button>
             <Button size="small" type={!i18n.language.startsWith('zh') ? 'primary' : 'default'} onClick={() => void i18n.changeLanguage('en-US')}>English</Button>
           </div>
@@ -446,17 +431,6 @@ export function SettingsPage() {
               <DataTable columns={dutyColumns} rows={dutyRows} empty={dutyState} />
             </div>
             <div className="settings-pnote settings-duty-note" data-testid="settings-duty-note">{t('settings.dutyNote')}</div>
-          </Section>
-          <Section title={t('settings.statusTitle')} className="settings-status">
-            <div className="settings-status-table" data-testid="settings-status-table">
-              <DataTable
-                columns={[
-                  { key: 'label', title: t('settings.statusLabelHeader'), width: 'var(--settings-status-label-column)' },
-                  { key: 'meaning', title: t('settings.statusMeaningHeader') },
-                ]}
-                rows={statusRows}
-              />
-            </div>
           </Section>
         </div>
         <div className="settings-right" data-testid="settings-right">
@@ -494,28 +468,50 @@ export function SettingsPage() {
                   : t('settings.organizationNote')}
             </div>
           </Section>
-          <div data-testid="settings-vocabulary">
-            <Section title={t('settings.vocabularyTitle')} className="settings-vocabulary">
-              <RowList items={[{
-                key: 'software',
-                title: t('settings.vocabularyName'),
-                meta: t('settings.vocabularyMeta'),
-                trailing: activeTag,
-              }]} />
-              <div className="settings-pnote settings-vocabulary-note" data-testid="settings-vocabulary-note">{t('settings.vocabularyNote')}</div>
-            </Section>
-          </div>
-          <Section title={t('settings.evidenceTitle')} className="settings-evidence">
-            <div data-testid="settings-evidence">
-              <RowList items={[
-                { key: 'tests', title: t('settings.testResults'), meta: t('settings.testResultsMeta'), trailing: activeTag },
-                { key: 'review', title: t('settings.reviewPassed'), meta: t('settings.reviewPassedMeta'), trailing: activeTag },
-                { key: 'document', title: t('settings.humanDocument'), meta: t('settings.humanDocumentMeta'), trailing: reservedTag },
-              ]} />
-            </div>
-          </Section>
         </div>
       </div>
+    </div>
+  );
+
+  const statusTabContent = (
+    <div className="settings-tab-body">
+      <Section title={t('settings.statusTitle')} className="settings-status">
+        <div className="settings-status-table" data-testid="settings-status-table">
+          <DataTable
+            columns={[
+              { key: 'label', title: t('settings.statusLabelHeader'), width: 'var(--settings-status-label-column)' },
+              { key: 'meaning', title: t('settings.statusMeaningHeader') },
+            ]}
+            rows={statusRows}
+          />
+        </div>
+      </Section>
+    </div>
+  );
+
+  return (
+    <div className="settings-page" data-testid="page-settings" data-state={state}>
+      <PageHeader title={t('nav.settings')} subtitle={directory ? organizationName : t('settings.organizationUnknown')} />
+      <div data-testid="settings-scope-notice">
+        <Notice className="settings-scope-notice" title={t('settings.noticeTitle')}>
+          {t('settings.noticeBefore')}
+          <Link className="settings-inline-link" aria-label={t('nav.account')} to={connectionPath('account', project)}>{t('settings.noticeAccount')}</Link>
+          {t('settings.noticeListSeparator')}
+          <Link className="settings-inline-link" aria-label={t('nav.agentConnect')} to={connectionPath('agent-connect', project)}>{t('settings.noticeAgent')}</Link>
+          {t('settings.noticeAfter')}
+        </Notice>
+      </div>
+      {state === 'failed' || state === 'partial' || state === 'unknown' ? <ReadNotice state={state} onRetry={retry} /> : null}
+      <Tabs
+        className="settings-tabs"
+        activeKey={activeTab}
+        animated={false}
+        onChange={(key) => setActiveTab(key as 'overview' | 'status')}
+        items={[
+          { key: 'overview', label: t('settings.tabOverview'), children: overviewTabContent },
+          { key: 'status', label: t('settings.tabStatusGuide'), children: statusTabContent },
+        ]}
+      />
       <div className="settings-read-status">
         <span data-testid="settings-read-coverage">{coverage}</span>
         <FreshnessBadge freshness={model.data?.freshness} />
