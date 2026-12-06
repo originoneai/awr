@@ -34,6 +34,148 @@ async fn credentials_shape(admin: &tokio_postgres::Client) -> (Vec<String>, Vec<
 // 67 on this branch: that version belongs to a change that has not landed, and the
 // migration list applies by version.
 #[tokio::test]
+async fn schema71_durable_outbox_and_web_sessions_are_atomic_granted_and_rls_isolated() {
+    let (_guard, admin, db) = common::historical_team_schema(68).await;
+    // Apply schema 70 to reach the exact pre-v71 schema state.
+    admin
+        .batch_execute(include_str!(
+            "../migrations/20261123000070_review_requested_reviewer.sql"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        admin
+            .query_one("SELECT version FROM awr_team.schema_state", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        70
+    );
+
+    // Fault injection before schema_state update must roll back both new tables cleanly.
+    let ddl = include_str!("../migrations/20261206000071_durable_outbox_web_sessions.sql");
+    assert!(
+        admin
+            .batch_execute(&ddl.replace(
+                "UPDATE awr_team.schema_state",
+                "SELECT 1/0; UPDATE awr_team.schema_state"
+            ))
+            .await
+            .is_err()
+    );
+    admin.batch_execute("ROLLBACK").await.unwrap();
+    let rolled_back = admin
+        .query_one(
+            "SELECT (SELECT version FROM awr_team.schema_state),
+                to_regclass('awr_team.webhook_outbox')::text,
+                to_regclass('awr_team.web_sessions')::text",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rolled_back.get::<_, i32>(0), 70);
+    assert_eq!(rolled_back.get::<_, Option<String>>(1), None);
+    assert_eq!(rolled_back.get::<_, Option<String>>(2), None);
+
+    // Idempotent upgrade to v71.
+    migrate(&admin).await.unwrap();
+    migrate(&admin).await.unwrap();
+    check_schema(&admin).await.unwrap();
+    assert_eq!(EXPECTED_SCHEMA_VERSION, 71);
+    assert_eq!(
+        admin
+            .query_one("SELECT version FROM awr_team.schema_state", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        71
+    );
+
+    // Both tables enforce RLS and FORCE ROW LEVEL SECURITY.
+    for table in ["webhook_outbox", "web_sessions"] {
+        let rls = admin
+            .query_one(
+                "SELECT relrowsecurity, relforcerowsecurity FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = 'awr_team' AND c.relname = $1",
+                &[&table],
+            )
+            .await
+            .unwrap();
+        assert!(
+            rls.get::<_, bool>(0) && rls.get::<_, bool>(1),
+            "expected RLS + FORCE RLS on awr_team.{table}"
+        );
+    }
+
+    // DB constraints reject plaintext awr1.* bearers and invalid fingerprints.
+    for bad_sql in [
+        "INSERT INTO awr_team.web_sessions(session_id,connection_id,tenant_id,actor_id,client_id,bearer_ciphertext,bearer_fingerprint,created_at_ms,expires_at_ms,last_seen_ms)
+         VALUES('ws_bad1','browser_bad1','t1','a1','c1','awr1.reader-a.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hmac256:0000000000000000000000000000000000000000000000000000000000000000',1000,2000,1000)",
+        "INSERT INTO awr_team.web_sessions(session_id,connection_id,tenant_id,actor_id,client_id,bearer_ciphertext,bearer_fingerprint,created_at_ms,expires_at_ms,last_seen_ms)
+         VALUES('ws_bad2','browser_bad2','t1','a1','c1','v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA','not-a-fingerprint',1000,2000,1000)",
+        "INSERT INTO awr_team.webhook_outbox(event_id,tenant_id,project_id,project_key,subscriber_id,event_kind,payload_json,status,attempts,next_attempt_at_ms,created_at_ms)
+         VALUES('evt_bad','t1','p1','k1','sub1','review.opened','{}','invalid_status',0,1000,1000)",
+    ] {
+        assert!(
+            admin.execute(bad_sql, &[]).await.is_err(),
+            "schema v71 constraint unexpectedly accepted: {bad_sql}"
+        );
+    }
+
+    // Bootstrap grants awr_app full CRUD on both v71 tables, subject to RLS.
+    awr_team_pg::Bootstrap::grant_app(&admin, "awr_app")
+        .await
+        .unwrap();
+    let app = common::app_client(&db).await;
+    for table in ["awr_team.webhook_outbox", "awr_team.web_sessions"] {
+        for priv_name in ["SELECT", "INSERT", "UPDATE", "DELETE"] {
+            let allowed: bool = app
+                .query_one(
+                    "SELECT has_table_privilege(current_user, $1, $2)",
+                    &[&table, &priv_name],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert!(allowed, "awr_app missing {priv_name} on {table}");
+        }
+    }
+
+    // Default-deny RLS when no scope GUC is set.
+    admin
+        .execute(
+            "INSERT INTO awr_team.webhook_outbox(event_id,tenant_id,project_id,project_key,subscriber_id,event_kind,payload_json,status,attempts,next_attempt_at_ms,created_at_ms)
+             VALUES('evt_rls','tenant-a','proj-a','key-a','sub1','review.opened','{}','pending',0,1000,1000)",
+            &[],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.web_sessions(session_id,connection_id,tenant_id,actor_id,client_id,bearer_ciphertext,bearer_fingerprint,created_at_ms,expires_at_ms,last_seen_ms)
+             VALUES('ws_rls','browser_rls','tenant-a','alice','web','v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA','hmac256:0000000000000000000000000000000000000000000000000000000000000000',1000,2000,1000)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        app.query_one("SELECT count(*) FROM awr_team.webhook_outbox", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    assert_eq!(
+        app.query_one("SELECT count(*) FROM awr_team.web_sessions", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+}
+
+#[tokio::test]
 async fn schema68_adds_only_a_nullable_client_name_and_keeps_old_credentials_null() {
     let (_guard, admin, db) = common::historical_team_schema(66).await;
     admin

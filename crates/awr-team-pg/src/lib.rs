@@ -40,6 +40,8 @@ mod semantic_layers;
 mod source;
 mod team_handoff;
 mod tx;
+mod web_sessions;
+mod webhook_outbox;
 mod workstream_auth;
 mod workstream_command;
 mod workstream_read;
@@ -47,7 +49,8 @@ mod workstream_read;
 pub use agent_authorization::AuthorizationStore;
 pub use bootstrap::Bootstrap;
 pub use connections::{
-    ConnectionScope, ConnectionStore, ConnectionSubject, MAX_CLIENT_NAME_CHARS, client_display_name,
+    ConnectionScope, ConnectionStore, ConnectionSubject, MAX_CLIENT_NAME_CHARS, PgConnectionEffect,
+    client_display_name,
 };
 pub use delegation_auth::{
     actor_requires_explicit_delegation, intersect_delegation_with_template,
@@ -144,12 +147,19 @@ pub use source::{
 };
 pub use team_handoff::HandoffStore;
 pub use tx::{CommandOutcome, CommandRequest, TeamStore, retry_rolled_back};
+pub use web_sessions::{
+    StoredWebSession, WebSessionPgStore, is_valid_ciphertext, is_valid_fingerprint,
+};
+pub use webhook_outbox::{
+    ClaimedWebhookEvent, NewWebhookOutboxEvent, WebhookOutboxRecord, WebhookOutboxStore,
+};
 pub use workstream_auth::{
     command_business_action, map_membership_role, query_business_action, workstream_credential_hash,
 };
 pub use workstream_command::{UpdateRecordRequest, WorkstreamCommand, WorkstreamCommandStore};
 pub use workstream_read::{
-    PORTFOLIO_PAGE_MAX, PortfolioOverviewRequest, WorkstreamQuery, WorkstreamReadStore,
+    PORTFOLIO_PAGE_MAX, PortfolioOverviewRequest, ProjectEntryIdentity, WorkstreamQuery,
+    WorkstreamReadStore,
 };
 
 pub const SCHEMA: &str = "awr_team";
@@ -167,6 +177,6 @@ mod tests {
     #[test]
     fn schema_contract_is_stable() {
         assert_eq!(SCHEMA, "awr_team");
-        assert_eq!(EXPECTED_SCHEMA_VERSION, 70);
+        assert_eq!(EXPECTED_SCHEMA_VERSION, 71);
     }
 }

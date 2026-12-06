@@ -10,7 +10,7 @@ use super::{
     AccessOp, ProjectBinding, StateData, access_dispatch_authorized, denied, dispatch_authorized,
     error_response, response,
 };
-use awr_team_pg::PgError;
+use awr_team_pg::{PgError, ProjectEntryIdentity, StoredWebSession, WebSessionPgStore};
 use axum::{
     Router,
     body::Bytes,
@@ -19,53 +19,290 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ring::{
+    aead::{self, Aad, LessSafeKey, Nonce, UnboundKey},
+    hkdf, hmac,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    fmt,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+use zeroize::Zeroizing;
 
 pub const COOKIE_NAME: &str = "awr_web_session";
 pub const WEB_GUARD_HEADER: &str = "x-awr-web";
+pub const WEB_SESSION_KEY_ENV: &str = "AWR_WEB_SESSION_KEY";
 const SESSION_TTL_SECS: u64 = 8 * 60 * 60;
 const MAX_SESSIONS: usize = 4096;
+const MIN_SESSION_KEY_BYTES: usize = 32;
+const MAX_SESSION_KEY_BYTES: usize = 4096;
+const CIPHERTEXT_PREFIX: &str = "v1:";
 
 pub(crate) use crate::oauth::BrowserSession as WebSession;
 
-#[derive(Default)]
+struct HkdfKeyLen(usize);
+
+impl hkdf::KeyType for HkdfKeyLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+/// AEAD + HMAC key material derived from `AWR_WEB_SESSION_KEY` via HKDF-SHA256.
+/// Never stores or logs raw keys or plaintext bearer tokens.
+pub(crate) struct WebSessionCipher {
+    aead_key: LessSafeKey,
+    mac_key: hmac::Key,
+}
+
+impl fmt::Debug for WebSessionCipher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WebSessionCipher([REDACTED])")
+    }
+}
+
+impl WebSessionCipher {
+    pub(crate) fn from_key(raw_key: &str) -> Result<Self, String> {
+        if raw_key.len() < MIN_SESSION_KEY_BYTES
+            || raw_key.len() > MAX_SESSION_KEY_BYTES
+            || raw_key.chars().any(char::is_control)
+            || raw_key.trim() != raw_key
+        {
+            return Err(format!(
+                "{WEB_SESSION_KEY_ENV} must be {MIN_SESSION_KEY_BYTES}..={MAX_SESSION_KEY_BYTES} non-control characters without leading/trailing whitespace"
+            ));
+        }
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"awr-team-web-session-key-v1");
+        let prk = salt.extract(raw_key.as_bytes());
+
+        let mut aead_bytes = Zeroizing::new([0u8; 32]);
+        prk.expand(&[b"aes-256-gcm-v1"], HkdfKeyLen(32))
+            .map_err(|_| "failed to derive web session encryption key".to_string())?
+            .fill(aead_bytes.as_mut())
+            .map_err(|_| "failed to materialize web session encryption key".to_string())?;
+        let unbound = UnboundKey::new(&aead::AES_256_GCM, aead_bytes.as_ref())
+            .map_err(|_| "failed to construct web session AEAD key".to_string())?;
+
+        let mut mac_bytes = Zeroizing::new([0u8; 32]);
+        prk.expand(&[b"bearer-fingerprint-hmac-sha256-v1"], HkdfKeyLen(32))
+            .map_err(|_| "failed to derive web session mac key".to_string())?
+            .fill(mac_bytes.as_mut())
+            .map_err(|_| "failed to materialize web session mac key".to_string())?;
+
+        Ok(Self {
+            aead_key: LessSafeKey::new(unbound),
+            mac_key: hmac::Key::new(hmac::HMAC_SHA256, mac_bytes.as_ref()),
+        })
+    }
+
+    fn session_aad(
+        session_id: &str,
+        connection_id: &str,
+        tenant_id: &str,
+        actor_id: &str,
+        client_id: &str,
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            32 + session_id.len()
+                + connection_id.len()
+                + tenant_id.len()
+                + actor_id.len()
+                + client_id.len(),
+        );
+        out.extend_from_slice(b"awr-web-session-v1:");
+        for field in [session_id, connection_id, tenant_id, actor_id, client_id] {
+            out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            out.extend_from_slice(field.as_bytes());
+        }
+        out
+    }
+
+    pub(crate) fn encrypt_bearer(
+        &self,
+        session_id: &str,
+        connection_id: &str,
+        tenant_id: &str,
+        actor_id: &str,
+        client_id: &str,
+        bearer: &str,
+    ) -> Result<String, &'static str> {
+        if bearer.is_empty() || bearer.len() > 4096 {
+            return Err("invalid bearer length");
+        }
+        let mut nonce_bytes = [0u8; 12];
+        getrandom::fill(&mut nonce_bytes).map_err(|_| "randomness unavailable")?;
+        let aad = Self::session_aad(session_id, connection_id, tenant_id, actor_id, client_id);
+        let mut buf = Zeroizing::new(bearer.as_bytes().to_vec());
+        self.aead_key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(&aad),
+                &mut *buf,
+            )
+            .map_err(|_| "failed to encrypt session bearer")?;
+        let mut combined = Zeroizing::new(Vec::with_capacity(12 + buf.len()));
+        combined.extend_from_slice(&nonce_bytes);
+        combined.extend_from_slice(&buf);
+        Ok(format!(
+            "{CIPHERTEXT_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(combined.as_slice())
+        ))
+    }
+
+    pub(crate) fn decrypt_bearer(
+        &self,
+        session_id: &str,
+        connection_id: &str,
+        tenant_id: &str,
+        actor_id: &str,
+        client_id: &str,
+        ciphertext: &str,
+    ) -> Result<Zeroizing<String>, &'static str> {
+        let encoded = ciphertext
+            .strip_prefix(CIPHERTEXT_PREFIX)
+            .ok_or("unsupported session ciphertext version")?;
+        let decoded = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(encoded.as_bytes())
+                .map_err(|_| "invalid session ciphertext encoding")?,
+        );
+        if decoded.len() < 12 + aead::AES_256_GCM.tag_len() + 1 {
+            return Err("truncated session ciphertext");
+        }
+        let nonce_bytes: [u8; 12] = decoded[..12]
+            .try_into()
+            .map_err(|_| "invalid session nonce")?;
+        let mut payload = Zeroizing::new(decoded[12..].to_vec());
+        let aad = Self::session_aad(session_id, connection_id, tenant_id, actor_id, client_id);
+        let plain = self
+            .aead_key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(&aad),
+                &mut *payload,
+            )
+            .map_err(|_| "session decryption failed")?;
+        if plain.is_empty() || plain.len() > 4096 {
+            return Err("invalid decrypted bearer length");
+        }
+        let text = std::str::from_utf8(plain).map_err(|_| "invalid bearer utf8")?;
+        Ok(Zeroizing::new(text.to_owned()))
+    }
+
+    pub(crate) fn bearer_fingerprint(&self, bearer: &str) -> String {
+        let tag = hmac::sign(&self.mac_key, bearer.as_bytes());
+        let mut out = String::with_capacity(8 + tag.as_ref().len() * 2);
+        out.push_str("hmac256:");
+        for b in tag.as_ref() {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+}
+
+enum WebSessionBackend {
+    Memory(std::sync::Mutex<BTreeMap<String, WebSession>>),
+    OAuth(Arc<crate::oauth::OAuthStore>),
+    Postgres {
+        store: WebSessionPgStore,
+        cipher: WebSessionCipher,
+    },
+}
+
 pub struct WebSessionStore {
-    inner: std::sync::Mutex<BTreeMap<String, WebSession>>,
-    shared: Option<Arc<crate::oauth::OAuthStore>>,
+    backend: WebSessionBackend,
+}
+
+impl Default for WebSessionStore {
+    fn default() -> Self {
+        Self {
+            backend: WebSessionBackend::Memory(std::sync::Mutex::new(BTreeMap::new())),
+        }
+    }
 }
 
 impl WebSessionStore {
     pub fn new(shared: Option<Arc<crate::oauth::OAuthStore>>) -> Self {
-        Self {
-            shared,
-            ..Self::default()
+        match shared {
+            Some(store) => Self {
+                backend: WebSessionBackend::OAuth(store),
+            },
+            None => Self::default(),
         }
     }
 
-    fn access<T>(
+    /// Persist Team Web browser sessions in PostgreSQL (`awr_team.web_sessions`)
+    /// with AEAD-encrypted bearer tokens keyed from `AWR_WEB_SESSION_KEY`.
+    pub fn new_postgres(store: WebSessionPgStore, raw_key: &str) -> Result<Self, String> {
+        let cipher = WebSessionCipher::from_key(raw_key)?;
+        Ok(Self {
+            backend: WebSessionBackend::Postgres { store, cipher },
+        })
+    }
+
+    pub fn is_postgres_backed(&self) -> bool {
+        matches!(self.backend, WebSessionBackend::Postgres { .. })
+    }
+
+    fn access_local<T>(
         &self,
         persist: bool,
         operation: impl FnOnce(&mut BTreeMap<String, WebSession>) -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
-        if let Some(shared) = &self.shared {
-            return shared
+        match &self.backend {
+            WebSessionBackend::OAuth(shared) => shared
                 .browser_sessions(persist, |sessions| {
                     operation(sessions).map_err(|_| crate::oauth::OAuthError::Unavailable)
                 })
-                .map_err(|_| "session store unavailable");
+                .map_err(|_| "session store unavailable"),
+            WebSessionBackend::Memory(inner) => {
+                let mut guard = inner.lock().map_err(|_| "session store unavailable")?;
+                operation(&mut guard)
+            }
+            WebSessionBackend::Postgres { .. } => Err("session store unavailable"),
         }
-        let mut guard = self.inner.lock().map_err(|_| "session store unavailable")?;
-        operation(&mut guard)
     }
 
-    pub fn insert(&self, session: WebSession) -> Result<(), &'static str> {
-        self.access(true, |guard| {
+    pub async fn insert(&self, session: WebSession) -> Result<(), &'static str> {
+        if let WebSessionBackend::Postgres { store, cipher } = &self.backend {
+            let ciphertext = cipher.encrypt_bearer(
+                &session.id,
+                &session.connection_id,
+                &session.tenant_id,
+                &session.actor_id,
+                &session.client_id,
+                &session.bearer,
+            )?;
+            let fingerprint = cipher.bearer_fingerprint(&session.bearer);
+            let row = StoredWebSession {
+                session_id: session.id,
+                connection_id: session.connection_id,
+                tenant_id: session.tenant_id,
+                actor_id: session.actor_id,
+                client_id: session.client_id,
+                bearer_ciphertext: ciphertext,
+                bearer_fingerprint: fingerprint,
+                created_at_ms: i64::try_from(session.created_at_ms)
+                    .map_err(|_| "invalid session timestamp")?,
+                expires_at_ms: i64::try_from(session.expires_at_ms)
+                    .map_err(|_| "invalid session timestamp")?,
+                last_seen_ms: i64::try_from(session.last_seen_ms)
+                    .map_err(|_| "invalid session timestamp")?,
+                revoked: session.revoked,
+            };
+            let now = i64::try_from(now_ms()).map_err(|_| "invalid clock")?;
+            return store
+                .insert(&row, MAX_SESSIONS as i64, now)
+                .await
+                .map_err(|_| "too many web sessions");
+        }
+        self.access_local(true, |guard| {
             if guard.len() >= MAX_SESSIONS {
                 let now = now_ms();
                 guard.retain(|_, s| !s.revoked && s.expires_at_ms > now);
@@ -78,8 +315,34 @@ impl WebSessionStore {
         })
     }
 
-    pub fn get_live(&self, id: &str) -> Option<WebSession> {
-        self.access(false, |guard| {
+    pub async fn get_live(&self, id: &str) -> Option<WebSession> {
+        if let WebSessionBackend::Postgres { store, cipher } = &self.backend {
+            let now = i64::try_from(now_ms()).ok()?;
+            let row = store.get_live_and_touch(id, now).await.ok().flatten()?;
+            let bearer = cipher
+                .decrypt_bearer(
+                    &row.session_id,
+                    &row.connection_id,
+                    &row.tenant_id,
+                    &row.actor_id,
+                    &row.client_id,
+                    &row.bearer_ciphertext,
+                )
+                .ok()?;
+            return Some(WebSession {
+                id: row.session_id,
+                connection_id: row.connection_id,
+                bearer: (*bearer).clone(),
+                tenant_id: row.tenant_id,
+                actor_id: row.actor_id,
+                client_id: row.client_id,
+                created_at_ms: u64::try_from(row.created_at_ms).ok()?,
+                expires_at_ms: u64::try_from(row.expires_at_ms).ok()?,
+                last_seen_ms: u64::try_from(row.last_seen_ms).ok()?,
+                revoked: row.revoked,
+            });
+        }
+        self.access_local(false, |guard| {
             let now = now_ms();
             let Some(session) = guard.get_mut(id) else {
                 return Ok(None);
@@ -94,8 +357,14 @@ impl WebSessionStore {
         .flatten()
     }
 
-    pub fn revoke(&self, id: &str) -> Result<bool, &'static str> {
-        self.access(true, |guard| {
+    pub async fn revoke(&self, id: &str) -> Result<bool, &'static str> {
+        if let WebSessionBackend::Postgres { store, .. } = &self.backend {
+            return store
+                .revoke(id)
+                .await
+                .map_err(|_| "session store unavailable");
+        }
+        self.access_local(true, |guard| {
             if let Some(session) = guard.get_mut(id) {
                 session.revoked = true;
                 Ok(true)
@@ -105,8 +374,15 @@ impl WebSessionStore {
         })
     }
 
-    pub fn revoke_bearer_sessions(&self, bearer: &str) -> Result<usize, &'static str> {
-        self.access(true, |guard| {
+    pub async fn revoke_bearer_sessions(&self, bearer: &str) -> Result<usize, &'static str> {
+        if let WebSessionBackend::Postgres { store, cipher } = &self.backend {
+            let fp = cipher.bearer_fingerprint(bearer);
+            return store
+                .revoke_by_fingerprint(&fp)
+                .await
+                .map_err(|_| "session store unavailable");
+        }
+        self.access_local(true, |guard| {
             let mut n = 0;
             for session in guard.values_mut() {
                 if session.bearer == bearer && !session.revoked {
@@ -122,7 +398,7 @@ impl WebSessionStore {
         &self,
         allows: impl Fn(&str) -> bool,
     ) -> Result<Vec<Value>, &'static str> {
-        self.access(false, |sessions| {
+        self.access_local(false, |sessions| {
             let now = now_ms();
             Ok(sessions.values().filter(|s| s.expires_at_ms > now && allows(&s.bearer))
                 .map(|s| json!({"connection_id":s.connection_id,"kind":"browser","created_at_ms":s.created_at_ms,
@@ -136,7 +412,7 @@ impl WebSessionStore {
         connection: &str,
         allows: impl Fn(&str) -> bool,
     ) -> Result<bool, &'static str> {
-        self.access(true, |sessions| {
+        self.access_local(true, |sessions| {
             let now = now_ms();
             let session = sessions.values_mut().find(|s| {
                 s.connection_id == connection && s.expires_at_ms > now && allows(&s.bearer)
@@ -149,6 +425,76 @@ impl WebSessionStore {
                 None => Ok(false),
             }
         })
+    }
+
+    /// Project PostgreSQL `StoredWebSession` rows into public connection entries
+    /// after decrypting and checking live credential authorization in memory.
+    pub(super) fn pg_connections_from_rows(
+        &self,
+        rows: &[StoredWebSession],
+        allows: impl Fn(&str) -> bool,
+    ) -> Result<Vec<Value>, &'static str> {
+        let WebSessionBackend::Postgres { cipher, .. } = &self.backend else {
+            return Err("postgres web sessions not enabled");
+        };
+        let mut out = Vec::new();
+        for row in rows {
+            let Ok(bearer) = cipher.decrypt_bearer(
+                &row.session_id,
+                &row.connection_id,
+                &row.tenant_id,
+                &row.actor_id,
+                &row.client_id,
+                &row.bearer_ciphertext,
+            ) else {
+                continue;
+            };
+            if allows(bearer.as_str()) {
+                out.push(json!({
+                    "connection_id": row.connection_id,
+                    "kind": "browser",
+                    "created_at_ms": row.created_at_ms,
+                    "expires_at_ms": row.expires_at_ms,
+                    "last_seen_ms": row.last_seen_ms,
+                    "state": if row.revoked { "revoked" } else { "active" },
+                    "revocation_scope": "connection"
+                }));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Match a `browser_*` connection reference against PostgreSQL session rows
+    /// loaded with `FOR UPDATE`, returning the authoritative `session_id` to revoke
+    /// only when decryption succeeds and `allows(&bearer)` approves it.
+    pub(super) fn pg_match_revoke_session(
+        &self,
+        rows: &[StoredWebSession],
+        connection: &str,
+        allows: impl Fn(&str) -> bool,
+    ) -> Result<Option<String>, &'static str> {
+        let WebSessionBackend::Postgres { cipher, .. } = &self.backend else {
+            return Err("postgres web sessions not enabled");
+        };
+        for row in rows {
+            if row.connection_id != connection {
+                continue;
+            }
+            let Ok(bearer) = cipher.decrypt_bearer(
+                &row.session_id,
+                &row.connection_id,
+                &row.tenant_id,
+                &row.actor_id,
+                &row.client_id,
+                &row.bearer_ciphertext,
+            ) else {
+                return Ok(None);
+            };
+            if allows(bearer.as_str()) {
+                return Ok(Some(row.session_id.clone()));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -400,16 +746,18 @@ async fn login(State(state): State<Arc<StateData>>, headers: HeaderMap, body: By
         Err(PgError::Forbidden) => return with_cors(denied(), &origin),
         Err(error) => return with_cors(error_response(error), &origin),
     };
-    let tenant_id = authorized[0].tenant_id.clone();
+    let tenant_id = authorized[0].0.tenant_id.clone();
     if authorized
         .iter()
-        .any(|project| project.tenant_id != tenant_id)
+        .any(|(project, _)| project.tenant_id != tenant_id)
     {
         // A member credential is tenant-scoped. Refuse an ambiguous synthetic
         // credential rather than choosing which tenant a cookie represents.
         return with_cors(denied(), &origin);
     }
-    let project_keys: Vec<String> = authorized.iter().map(|p| p.key.clone()).collect();
+    let actor_id = authorized[0].1.actor_id.clone();
+    let client_id = authorized[0].1.client_id.clone();
+    let project_keys: Vec<String> = authorized.iter().map(|(p, _)| p.key.clone()).collect();
     let session_id = match new_session_id() {
         Ok(id) => id,
         Err(r) => return with_cors(r, &origin),
@@ -420,12 +768,14 @@ async fn login(State(state): State<Arc<StateData>>, headers: HeaderMap, body: By
         id: session_id.clone(),
         bearer: parsed.bearer,
         tenant_id,
+        actor_id,
+        client_id,
         created_at_ms: now,
         expires_at_ms: now + SESSION_TTL_SECS * 1000,
         last_seen_ms: now,
         revoked: false,
     };
-    if state.web_sessions.insert(session).is_err() {
+    if state.web_sessions.insert(session).await.is_err() {
         return with_cors(
             response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -470,7 +820,7 @@ async fn logout(State(state): State<Arc<StateData>>, headers: HeaderMap) -> Resp
         return with_cors(r, &origin);
     }
     if let Some(id) = cookie_session_id(&headers) {
-        if state.web_sessions.revoke(&id).is_err() {
+        if state.web_sessions.revoke(&id).await.is_err() {
             return with_cors(super::unavailable(), &origin);
         }
     }
@@ -503,7 +853,7 @@ async fn session_revoke(
     let Some(current_id) = cookie_session_id(&headers) else {
         return with_cors(denied(), &origin);
     };
-    let Some(current) = state.web_sessions.get_live(&current_id) else {
+    let Some(current) = state.web_sessions.get_live(&current_id).await else {
         return with_cors(denied(), &origin);
     };
     let parsed: RevokeBody = match serde_json::from_slice(&body) {
@@ -520,7 +870,11 @@ async fn session_revoke(
     };
     let mut revoked = Vec::new();
     if parsed.all_mine {
-        let n = match state.web_sessions.revoke_bearer_sessions(&current.bearer) {
+        let n = match state
+            .web_sessions
+            .revoke_bearer_sessions(&current.bearer)
+            .await
+        {
             Ok(n) => n,
             Err(_) => return with_cors(super::unavailable(), &origin),
         };
@@ -531,17 +885,17 @@ async fn session_revoke(
             .as_deref()
             .unwrap_or(current_id.as_str())
             .to_string();
-        if let Some(target_session) = state.web_sessions.get_live(&target) {
+        if let Some(target_session) = state.web_sessions.get_live(&target).await {
             if target_session.bearer != current.bearer {
                 return with_cors(denied(), &origin);
             }
-        }
-        let ended = match state.web_sessions.revoke(&target) {
-            Ok(ended) => ended,
-            Err(_) => return with_cors(super::unavailable(), &origin),
-        };
-        if ended {
-            revoked.push(json!({"session_id": target}));
+            let ended = match state.web_sessions.revoke(&target).await {
+                Ok(ended) => ended,
+                Err(_) => return with_cors(super::unavailable(), &origin),
+            };
+            if ended {
+                revoked.push(json!({"session_id": target}));
+            }
         }
     }
     let clear_self = parsed.all_mine
@@ -568,7 +922,7 @@ async fn session_inspect(State(state): State<Arc<StateData>>, headers: HeaderMap
             &origin,
         );
     };
-    let Some(session) = state.web_sessions.get_live(&id) else {
+    let Some(session) = state.web_sessions.get_live(&id).await else {
         return with_cors(
             response(
                 StatusCode::UNAUTHORIZED,
@@ -605,7 +959,7 @@ async fn list_projects(State(state): State<Arc<StateData>>, headers: HeaderMap) 
     let Some(id) = cookie_session_id(&headers) else {
         return with_cors(denied(), &origin);
     };
-    let Some(session) = state.web_sessions.get_live(&id) else {
+    let Some(session) = state.web_sessions.get_live(&id).await else {
         return with_cors(
             response(
                 StatusCode::UNAUTHORIZED,
@@ -617,7 +971,7 @@ async fn list_projects(State(state): State<Arc<StateData>>, headers: HeaderMap) 
     let projects = match authorized_project_bindings(&state, &session.bearer, None).await {
         Ok(list) => list
             .into_iter()
-            .map(|p| {
+            .map(|(p, _)| {
                 json!({
                     "key": p.key,
                     "tenant_id": p.tenant_id,
@@ -665,7 +1019,7 @@ async fn authorized_project_bindings(
     state: &StateData,
     bearer: &str,
     only_key: Option<&str>,
-) -> Result<Vec<ProjectBinding>, PgError> {
+) -> Result<Vec<(ProjectBinding, ProjectEntryIdentity)>, PgError> {
     let candidates: Vec<&ProjectBinding> = if let Some(key) = only_key {
         match state.projects.get(key) {
             Some(p) => vec![p],
@@ -678,10 +1032,10 @@ async fn authorized_project_bindings(
     for project in candidates {
         match state
             .store
-            .authorize_project_entry(&project.tenant_id, &project.project_id, bearer)
+            .authorize_project_entry_identity(&project.tenant_id, &project.project_id, bearer)
             .await
         {
-            Ok(_) => out.push(project.clone()),
+            Ok(identity) => out.push((project.clone(), identity)),
             Err(PgError::Forbidden) => continue,
             Err(error) => return Err(error),
         }
@@ -693,7 +1047,7 @@ async fn authorized_project_keys(state: &StateData, bearer: &str) -> Result<Vec<
     Ok(authorized_project_bindings(state, bearer, None)
         .await?
         .into_iter()
-        .map(|p| p.key)
+        .map(|(p, _)| p.key)
         .collect())
 }
 
@@ -712,7 +1066,7 @@ async fn require_session(
             &origin,
         ));
     };
-    let Some(session) = state.web_sessions.get_live(&session_id) else {
+    let Some(session) = state.web_sessions.get_live(&session_id).await else {
         return Err(with_cors(
             response(
                 StatusCode::UNAUTHORIZED,
@@ -1079,8 +1433,8 @@ async fn web_access(
 mod tests {
     use super::*;
 
-    #[test]
-    fn session_store_expires_and_revokes() {
+    #[tokio::test]
+    async fn session_store_expires_and_revokes() {
         let store = WebSessionStore::default();
         let now = now_ms();
         store
@@ -1089,15 +1443,78 @@ mod tests {
                 id: "ws_a".into(),
                 bearer: "tok".into(),
                 tenant_id: "reader-tenant".into(),
+                actor_id: "alice".into(),
+                client_id: "web".into(),
                 created_at_ms: now,
                 expires_at_ms: now + 60_000,
                 last_seen_ms: now,
                 revoked: false,
             })
+            .await
             .unwrap();
-        assert!(store.get_live("ws_a").is_some());
-        assert!(store.revoke("ws_a").unwrap());
-        assert!(store.get_live("ws_a").is_none());
+        assert!(store.get_live("ws_a").await.is_some());
+        assert!(store.revoke("ws_a").await.unwrap());
+        assert!(store.get_live("ws_a").await.is_none());
+    }
+
+    #[test]
+    fn web_session_cipher_encrypts_with_aad_binding_and_never_exposes_plaintext() {
+        assert!(WebSessionCipher::from_key("too-short").is_err());
+        assert!(WebSessionCipher::from_key(&format!(" {}\n", "k".repeat(40))).is_err());
+        let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let cipher = WebSessionCipher::from_key(key).unwrap();
+        assert_eq!(format!("{cipher:?}"), "WebSessionCipher([REDACTED])");
+
+        let bearer =
+            "awr1.reader-a.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let ct1 = cipher
+            .encrypt_bearer("ws_1", "browser_1", "tenant-a", "alice", "cli-a", bearer)
+            .unwrap();
+        let ct2 = cipher
+            .encrypt_bearer("ws_1", "browser_1", "tenant-a", "alice", "cli-a", bearer)
+            .unwrap();
+        assert!(ct1.starts_with("v1:"));
+        assert_ne!(ct1, ct2, "fresh random nonce per encryption");
+        assert!(!ct1.contains("awr1."));
+        assert!(!ct1.contains(bearer));
+        assert!(awr_team_pg::is_valid_ciphertext(&ct1));
+
+        let fp = cipher.bearer_fingerprint(bearer);
+        assert!(awr_team_pg::is_valid_fingerprint(&fp));
+        assert!(!fp.contains("awr1."));
+        assert!(!fp.contains(bearer));
+        assert_eq!(fp, cipher.bearer_fingerprint(bearer));
+
+        let opened = cipher
+            .decrypt_bearer("ws_1", "browser_1", "tenant-a", "alice", "cli-a", &ct1)
+            .unwrap();
+        assert_eq!(opened.as_str(), bearer);
+
+        // Transplanting ciphertext to another session, tenant, actor, or wrong key fails closed.
+        assert!(
+            cipher
+                .decrypt_bearer("ws_2", "browser_1", "tenant-a", "alice", "cli-a", &ct1)
+                .is_err()
+        );
+        assert!(
+            cipher
+                .decrypt_bearer("ws_1", "browser_1", "tenant-b", "alice", "cli-a", &ct1)
+                .is_err()
+        );
+        assert!(
+            cipher
+                .decrypt_bearer("ws_1", "browser_1", "tenant-a", "bob", "cli-a", &ct1)
+                .is_err()
+        );
+        let other_cipher = WebSessionCipher::from_key(
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        )
+        .unwrap();
+        assert!(
+            other_cipher
+                .decrypt_bearer("ws_1", "browser_1", "tenant-a", "alice", "cli-a", &ct1)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1122,7 +1539,7 @@ mod tests {
 
     // A state that never reaches Postgres: the store points at a closed port, so a request that
     // is refused (or rejected as malformed) before the read never needs it.
-    fn portfolio_state(session_tenant: &str) -> Arc<StateData> {
+    async fn portfolio_state(session_tenant: &str) -> Arc<StateData> {
         let store = awr_team_pg::WorkstreamReadStore::new("host=127.0.0.1 port=1 dbname=unused");
         let web_sessions = Arc::new(WebSessionStore::default());
         let now = now_ms();
@@ -1132,11 +1549,14 @@ mod tests {
                 id: "ws_portfolio".into(),
                 bearer: "synthetic-test-bearer".into(),
                 tenant_id: session_tenant.into(),
+                actor_id: "alice".into(),
+                client_id: "web".into(),
                 created_at_ms: now,
                 expires_at_ms: now + 60_000,
                 last_seen_ms: now,
                 revoked: false,
             })
+            .await
             .unwrap();
         Arc::new(StateData {
             commands: store.commands(),
@@ -1181,18 +1601,19 @@ mod tests {
             json!({"code":"Forbidden","message":"access denied"}),
         );
         assert_eq!(
-            portfolio_call(portfolio_state(""), b"{}").await,
+            portfolio_call(portfolio_state("").await, b"{}").await,
             refused,
             "a legacy session with a valid request"
         );
         assert_eq!(
-            portfolio_call(portfolio_state(""), b"not json").await,
+            portfolio_call(portfolio_state("").await, b"not json").await,
             refused,
             "the refusal comes before the body is parsed"
         );
         // Control: the same session carrying a tenant passes the origin, guard, cookie and tenant
         // checks and only then fails on the malformed body, so the refusal above is the tenant's.
-        let (status, body) = portfolio_call(portfolio_state("reader-tenant"), b"not json").await;
+        let (status, body) =
+            portfolio_call(portfolio_state("reader-tenant").await, b"not json").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["code"], "InvalidInput");
     }

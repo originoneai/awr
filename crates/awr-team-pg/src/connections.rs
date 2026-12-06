@@ -4,6 +4,9 @@
 use crate::{
     PgError, PgResult,
     pool::PgPool,
+    web_sessions::{
+        StoredWebSession, list_for_tenant_in_tx, load_connection_for_update_in_tx, revoke_in_tx,
+    },
     workstream_auth::{
         authenticate, authenticate_writer, credential_reference, workstream_credential_hash,
     },
@@ -72,6 +75,13 @@ impl ConnectionScope {
     }
 }
 
+/// Result returned by a caller-supplied connection adapter when operating on
+/// PostgreSQL-persisted browser sessions inside the live authorization transaction.
+pub enum PgConnectionEffect {
+    Value(Value),
+    RevokeWebSession { session_id: String, response: Value },
+}
+
 pub struct ConnectionStore {
     pool: Arc<PgPool>,
 }
@@ -132,6 +142,53 @@ impl ConnectionStore {
         subject: Option<&ConnectionSubject>,
         revoke: Option<&str>,
         effect: impl FnOnce(&ConnectionScope) -> PgResult<Value>,
+    ) -> PgResult<Value> {
+        self.operate_inner(
+            tenant,
+            project,
+            bearer,
+            subject,
+            revoke,
+            None,
+            |scope, _| effect(scope).map(PgConnectionEffect::Value),
+        )
+        .await
+    }
+
+    /// Execute connection list/revoke while loading (or atomically revoking)
+    /// PostgreSQL-persisted `awr_team.web_sessions` inside the exact same
+    /// authorization transaction and `FOR SHARE` policy locks.
+    pub async fn operate_with_pg_sessions(
+        &self,
+        tenant: &str,
+        project: &str,
+        bearer: &str,
+        subject: Option<&ConnectionSubject>,
+        revoke: Option<&str>,
+        now_ms: i64,
+        effect: impl FnOnce(&ConnectionScope, &[StoredWebSession]) -> PgResult<PgConnectionEffect>,
+    ) -> PgResult<Value> {
+        self.operate_inner(
+            tenant,
+            project,
+            bearer,
+            subject,
+            revoke,
+            Some(now_ms),
+            effect,
+        )
+        .await
+    }
+
+    async fn operate_inner(
+        &self,
+        tenant: &str,
+        project: &str,
+        bearer: &str,
+        subject: Option<&ConnectionSubject>,
+        revoke: Option<&str>,
+        pg_sessions_now_ms: Option<i64>,
+        effect: impl FnOnce(&ConnectionScope, &[StoredWebSession]) -> PgResult<PgConnectionEffect>,
     ) -> PgResult<Value> {
         if subject.is_some_and(|s| {
             [&s.actor_id, &s.client_id]
@@ -255,7 +312,31 @@ impl ConnectionStore {
                 "revocation_scope": if credential.project_scoped {"shared_project_access"} else {"shared_account_access"}
             })
         } else {
-            effect(&scope)?
+            let pg_sessions = match pg_sessions_now_ms {
+                Some(now_ms) => match revoke {
+                    None => list_for_tenant_in_tx(&tx, tenant, now_ms, 4096).await?,
+                    Some(reference) if reference.starts_with("browser_") => {
+                        load_connection_for_update_in_tx(&tx, tenant, reference, now_ms)
+                            .await?
+                            .into_iter()
+                            .collect()
+                    }
+                    Some(_) => Vec::new(),
+                },
+                None => Vec::new(),
+            };
+            match effect(&scope, &pg_sessions)? {
+                PgConnectionEffect::Value(value) => value,
+                PgConnectionEffect::RevokeWebSession {
+                    session_id,
+                    response,
+                } => {
+                    if !revoke_in_tx(&tx, tenant, &session_id).await? {
+                        return Err(PgError::Forbidden);
+                    }
+                    response
+                }
+            }
         };
         tx.commit().await?;
         Ok(result)

@@ -47,6 +47,9 @@ impl Bootstrap {
                  GRANT SELECT, INSERT ON awr_team.planning_activation_receipts TO {ident};
                  GRANT SELECT, INSERT ON awr_team.planning_command_receipts TO {ident};
                  REVOKE UPDATE, DELETE ON awr_team.planning_activation_receipts FROM {ident};
+                 -- Durable webhook outbox and encrypted Team Web sessions (schema v71).
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON awr_team.webhook_outbox TO {ident};
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON awr_team.web_sessions TO {ident};
                  -- The app role must read the schema version (check_schema at
                  -- the command entry) but must never modify it (CR #36 P2-1).
                  GRANT SELECT ON awr_team.schema_state TO {ident};"
