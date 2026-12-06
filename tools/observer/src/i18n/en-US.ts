@@ -926,6 +926,8 @@ const enUS: Messages = {
       lessonsSource: 'Source: {{source}}',
       lessonsAuthor: 'Recorded by: {{name}}',
       lessonsProjectSectionTitle: 'Recorded team lessons',
+      lessonsPageSubtitle: 'Practical lessons and takeaways distilled from project work',
+      lessonsViewKnowledge: 'View project knowledge',
       lessonsProjectEmpty: 'No lessons have been recorded in this project yet.',
       lessonsSelectedFilter: 'Showing the selected lesson record',
       lessonsShowAll: 'Show all lessons',

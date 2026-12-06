@@ -85,7 +85,14 @@ describe('LessonsPage', () => {
 
     await user.click(screen.getByRole('button', { name: '查看全部经验' }));
     expect(await screen.findByText('读多写少的查询接口先加缓存层')).toBeTruthy();
-    expect(findForbiddenVisibleText(defaultVisibleText(section))).toEqual([]);
+    expect(screen.queryByTestId('page-knowledge')).toBeNull();
+    const knowledgeLink = screen.getByRole('link', { name: '查看项目资料' });
+    expect(knowledgeLink.getAttribute('href')).toBe('/projects/demo?tab=knowledge');
+    expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('page-lessons')))).toEqual([]);
+
+    await act(async () => { await i18n.changeLanguage('en-US'); });
+    expect(screen.getByRole('link', { name: 'View project knowledge' }).getAttribute('href')).toBe('/projects/demo?tab=knowledge');
+    expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('page-lessons')))).toEqual([]);
   });
 
   it('aggregates per-work lessons.list in live mode', async () => {
