@@ -28,6 +28,7 @@ import { projectLabel } from '../lib/project-label';
 import { inboxPendingLabel } from '../lib/inbox-model';
 import { useInboxModel } from '../lib/inbox-queries';
 import { overviewQueryOptions, projectsQueryOptions, shellQueryOptions } from '../lib/queries';
+import { useProjectEvents } from '../lib/useProjectEvents';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
 import type { TeamOverviewResponse, TeamShellResponse } from '../lib/types';
@@ -239,6 +240,8 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
   // The source is the bridge's own fact, never guessed from the deployment URL: a failed
   // or incomplete read leaves it unknown and the control says so instead of assuming.
   const { source: shellSource, organizationName, perspective: shellPerspective, displayTimeZone } = shellFactsFrom(shell.data);
+  const activeEventProject = projectKey ?? projects.data?.projects?.[0]?.key ?? null;
+  useProjectEvents(activeEventProject, shellSource === 'live' && !revoked);
   // Shell indicators subscribe to reads the open page already owns; they never add another source.
   const overview = useQuery({ ...overviewQueryOptions(projectKey, revoked), enabled: false });
   // The pending pill, the bell dot and the inbox queue share this one read-model source

@@ -8,6 +8,7 @@ mod directory;
 pub mod event_outbox;
 pub mod github_webhook;
 pub mod github_worker;
+pub(crate) mod live_events;
 pub mod local_git_worker;
 mod mcp;
 mod oauth;
@@ -149,6 +150,7 @@ pub(crate) struct StateData {
     web_sessions: Arc<web::WebSessionStore>,
     oauth: Option<oauth::OAuthRuntime>,
     event_outbox: event_outbox::EventOutbox,
+    live_events: live_events::LiveEventBus,
     permits: Arc<tokio::sync::Semaphore>,
 }
 
@@ -249,6 +251,7 @@ where
         web_sessions,
         oauth,
         event_outbox,
+        live_events: live_events::LiveEventBus::new(),
         permits: Arc::new(tokio::sync::Semaphore::new(64)),
     });
     let mut router = Router::new()
@@ -471,6 +474,9 @@ pub(crate) async fn dispatch_authorized(
     match result {
         Ok(Ok(value)) => {
             if write {
+                state
+                    .live_events
+                    .publish(project, &action, work.as_deref());
                 state
                     .event_outbox
                     .emit_for_command(project, &action, work.as_deref(), &value)
@@ -732,7 +738,12 @@ pub(crate) async fn access_dispatch_authorized(
     )
     .await;
     match result {
-        Ok(Ok(value)) => response(StatusCode::OK, value),
+        Ok(Ok(value)) => {
+            if matches!(op, AccessOp::Apply) {
+                state.live_events.publish(project, "access.apply", None);
+            }
+            response(StatusCode::OK, value)
+        }
         Ok(Err(error)) => error_response(error),
         Err(_) => unavailable(),
     }
@@ -971,7 +982,19 @@ pub(super) async fn planning_dispatch_authorized(
     }))
     .await;
     match result {
-        Ok(Ok(value)) => response(StatusCode::OK, value),
+        Ok(Ok(value)) => {
+            if matches!(
+                op,
+                PlanningOp::Suggest
+                    | PlanningOp::Draft
+                    | PlanningOp::Approve
+                    | PlanningOp::Reject
+                    | PlanningOp::Publish
+            ) {
+                state.live_events.publish(project, action, None);
+            }
+            response(StatusCode::OK, value)
+        }
         Ok(Err(error)) => error_response(error),
         Err(_) => unavailable(),
     }

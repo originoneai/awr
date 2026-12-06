@@ -132,6 +132,9 @@ const VALID_QUERIES = {
   'planning.outcome': { request_id: 'request-1', workstream_id: 'stream' },
   'audit.requests': { work_id: 'WORK', member_actor_id: 'member-1', limit: 50, cursor: 'audit-cursor' },
   'audit.development': { category: 'execution', include_denies: true, limit: 50 },
+  'audit.history': { work_id: 'WORK', member_actor_id: 'member-1', category: 'execution', include_denies: true, limit: 50 },
+  'audit.export': { work_id: 'WORK', change_id: 'CHG-1', include_denies: true, limit: 50 },
+  'audit.count': { work_id: 'WORK', member_actor_id: 'member-1', include_denies: true },
 };
 
 test('read adapter forwards every registered read op with its exact selectors, unchanged', async () => {
@@ -156,6 +159,47 @@ test('read adapter forwards every registered read op with its exact selectors, u
       if (parsed.op === 'claim.inspect') echo.claim_id = parsed.claim_id;
       if (parsed.op === 'artifact.segment') echo.artifact_id = parsed.artifact_id;
       if (parsed.op === 'delivery.integration.inspect') echo.integration_id = parsed.request_id;
+      if (parsed.op === 'audit.history') {
+        response.end(JSON.stringify({
+          protocol: 'awr-ops-audit-v1',
+          scope: 'project',
+          records: [],
+          denies: [],
+          limit: parsed.limit ?? 50,
+          chat_text_collected: false,
+          tool_io_collected: false,
+          token_billing_collected: false,
+          non_repudiation: 'not_claimed_against_db_owner',
+        }));
+        return;
+      }
+      if (parsed.op === 'audit.export') {
+        response.end(JSON.stringify({
+          protocol: 'awr-ops-audit-v1',
+          scope: 'project',
+          records: [],
+          denies: [],
+          limit: parsed.limit ?? 50,
+          export: true,
+          scope_note: 'ops_audit_only_no_chat_tool_io_or_token_billing',
+          chat_text_collected: false,
+          tool_io_collected: false,
+          token_billing_collected: false,
+          non_repudiation: 'not_claimed_against_db_owner',
+        }));
+        return;
+      }
+      if (parsed.op === 'audit.count') {
+        response.end(JSON.stringify({
+          protocol: 'awr-ops-audit-v1',
+          scope: 'project',
+          records: 3,
+          denies: 1,
+          authorized: true,
+          non_repudiation: 'not_claimed_against_db_owner',
+        }));
+        return;
+      }
       if (parsed.op === 'sources.inspect') {
         response.end(JSON.stringify({ ...ENVELOPE, workstream_id: parsed.workstream_id, authority_version: '1', data: {
           work_id: parsed.work_id, items: [], total: 0, next_cursor: null, truncated: false, execution_authorized: false,
@@ -589,7 +633,7 @@ test('read adapter registry stays in sync with the service query list (drift gua
   const serviceOps = [...match[1].matchAll(/"([a-z_.]+)"/g)].map((m) => m[1]);
   assert.ok(serviceOps.length > 30, `expected the full service query list, got ${serviceOps.length}`);
   assert.deepEqual([...READ_DEFERRED_OPS].sort(),
-    ['audit.count', 'audit.export', 'audit.history', 'delivery.routes']);
+    ['delivery.routes']);
   for (const op of serviceOps) {
     assert.ok(READ_OPS.has(op) || READ_DEFERRED_OPS.has(op),
       `service query ${op} is neither exposed by the read adapter nor explicitly deferred`);

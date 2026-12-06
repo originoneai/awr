@@ -134,7 +134,12 @@ pub(super) async fn dispatch(
     )
     .await;
     match result {
-        Ok(Ok(value)) => response(StatusCode::OK, value),
+        Ok(Ok(value)) => {
+            if matches!(op, Operation::Apply) {
+                state.live_events.publish(project, op.action(), None);
+            }
+            response(StatusCode::OK, value)
+        }
         Ok(Err(error)) => error_response(error),
         Err(_) => unavailable(),
     }

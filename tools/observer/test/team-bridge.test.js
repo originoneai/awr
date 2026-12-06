@@ -44,6 +44,7 @@ function startBridge(options = {}) {
     }
     try {
       const json = await handler(url, body, req, res);
+      if (res.writableEnded || res.headersSent) return;
       const cookie = res.getHeader('set-cookie');
       const headers = { 'content-type': 'application/json' };
       if (cookie) headers['set-cookie'] = cookie;
@@ -221,6 +222,7 @@ function startLiveBridge(teamUrl, options = {}) {
     }
     try {
       const json = await handler(url, body, req, res);
+      if (res.writableEnded || res.headersSent) return;
       const cookie = res.getHeader('set-cookie');
       const headers = { 'content-type': 'application/json' };
       if (cookie) headers['set-cookie'] = cookie;
@@ -766,6 +768,50 @@ test('member administration and activity proxies allow only designed operations 
     assert.deepEqual(calls.at(-1).body,{protocol_version:1,op:'audit.requests',limit:50,cursor:'page',member_actor_id:'alex'});
     assert.equal(calls.length,3);
   } finally {await bridge.close();await upstream.close();}
+});
+
+test('live /api/team/events streams upstream SSE frames and rejects unauthenticated requests', async () => {
+  const upstream = await startMockUpstream((request, response) => {
+    if (request.url !== '/v1/web/projects/demo/events') {
+      response.writeHead(404, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ code: 'NotFound' }));
+      return;
+    }
+    if (request.headers['x-awr-web'] !== '1' || request.headers.cookie !== 'awr_web_session=ok') {
+      response.writeHead(401, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ code: 'Unauthenticated', message: 'no web session' }));
+      return;
+    }
+    response.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-store',
+    });
+    response.write('event: ready\ndata: {"project":"demo"}\n\n');
+    setTimeout(() => {
+      response.write('event: change\ndata: {"project":"demo","op":"review.decide","work_id":"W-1","at_ms":1}\n\n');
+      response.end();
+    }, 20);
+  });
+  const bridge = await startLiveBridge(upstream.base);
+  try {
+    const unauth = await req(bridge.base, 'GET', '/api/team/events?project=demo');
+    assert.equal(unauth.status, 401);
+    assert.equal(unauth.json.ok, false);
+    assert.equal(unauth.json.error.code, 'Unauthenticated');
+
+    const streamRes = await fetch(`${bridge.base}/api/team/events?project=demo`, {
+      headers: { cookie: 'awr_web_session=ok' },
+    });
+    assert.equal(streamRes.status, 200);
+    assert.match(streamRes.headers.get('content-type') || '', /text\/event-stream/);
+    const body = await streamRes.text();
+    assert.match(body, /event: ready/);
+    assert.match(body, /event: change/);
+    assert.match(body, /review\.decide/);
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
 });
 
 test('coordination proxies a single scoped page and preserves empty-page cursors and semantic items', async () => {

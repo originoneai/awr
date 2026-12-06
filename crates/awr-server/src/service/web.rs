@@ -543,6 +543,7 @@ pub fn router(state: Arc<StateData>) -> Router {
             post(directory_read),
         )
         .route("/v1/web/projects/{project}/query", post(web_query))
+        .route("/v1/web/projects/{project}/events", get(web_events))
         .route("/v1/web/projects/{project}/command", post(web_command))
         .route(
             "/v1/web/projects/{project}/updates/record",
@@ -1135,6 +1136,52 @@ async fn web_query(
     with_cors(result, &origin)
 }
 
+async fn web_events(
+    State(state): State<Arc<StateData>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(project) = state.projects.get(&key) else {
+        return with_cors(denied(), &origin);
+    };
+    if session.tenant_id.is_empty() || session.tenant_id != project.tenant_id {
+        return with_cors(denied(), &origin);
+    }
+    match state
+        .store
+        .authorize_project_entry_identity(&project.tenant_id, &project.project_id, &session.bearer)
+        .await
+    {
+        Ok(_) => {}
+        Err(PgError::Forbidden) => return with_cors(denied(), &origin),
+        Err(error) => return with_cors(error_response(error), &origin),
+    }
+
+    let stream = super::live_events::build_project_sse_stream(
+        state.web_sessions.clone(),
+        state.live_events.clone(),
+        session.id,
+        project.tenant_id.clone(),
+        project.key.clone(),
+        super::live_events::DEFAULT_SSE_KEEPALIVE,
+    );
+    let mut resp = Response::new(axum::body::Body::from_stream(stream));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    with_cors(resp, &origin)
+}
+
 async fn connections_list(
     State(state): State<Arc<StateData>>,
     Path(key): Path<String>,
@@ -1332,7 +1379,10 @@ async fn web_update_record(
     )
     .await;
     let out = match result {
-        Ok(Ok(value)) => response(StatusCode::OK, value),
+        Ok(Ok(value)) => {
+            state.live_events.publish(project, "update.record", None);
+            response(StatusCode::OK, value)
+        }
         Ok(Err(error)) => error_response(error),
         Err(_) => super::unavailable(),
     };
@@ -1567,6 +1617,7 @@ mod tests {
             web_sessions,
             oauth: None,
             event_outbox: crate::service::event_outbox::EventOutbox::disabled(),
+            live_events: crate::service::live_events::LiveEventBus::new(),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
@@ -1616,5 +1667,47 @@ mod tests {
             portfolio_call(portfolio_state("reader-tenant").await, b"not json").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["code"], "InvalidInput");
+    }
+
+    #[tokio::test]
+    async fn web_events_rejects_unauthenticated_and_unknown_or_cross_tenant_project() {
+        let state = portfolio_state("tenant-a").await;
+
+        // Missing cookie session -> 401 Unauthenticated.
+        let mut unauth_headers = HeaderMap::new();
+        unauth_headers.insert(header::HOST, HeaderValue::from_static("awr.test"));
+        unauth_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://observer.test"),
+        );
+        unauth_headers.insert(WEB_GUARD_HEADER, HeaderValue::from_static("1"));
+        let unauth = web_events(State(state.clone()), Path("demo".into()), unauth_headers).await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated session for unknown project key -> 403 Forbidden.
+        let mut auth_headers = HeaderMap::new();
+        auth_headers.insert(header::HOST, HeaderValue::from_static("awr.test"));
+        auth_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://observer.test"),
+        );
+        auth_headers.insert(WEB_GUARD_HEADER, HeaderValue::from_static("1"));
+        auth_headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("awr_web_session=ws_portfolio"),
+        );
+        let unknown = web_events(
+            State(state.clone()),
+            Path("unknown-proj".into()),
+            auth_headers.clone(),
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::FORBIDDEN);
+
+        // Legacy session with empty tenant_id -> 403 Forbidden before touching PG.
+        let empty_tenant = portfolio_state("").await;
+        let denied_empty =
+            web_events(State(empty_tenant), Path("demo".into()), auth_headers).await;
+        assert_eq!(denied_empty.status(), StatusCode::FORBIDDEN);
     }
 }
