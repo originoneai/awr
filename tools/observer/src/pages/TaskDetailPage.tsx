@@ -408,7 +408,7 @@ export function TaskDetailPage() {
   const fallbackWork: TeamWork | undefined = matchedWork ?? (workId && overview.data?.workstreams[0]
     ? {
       key: workId,
-      title: workId,
+      title: '',
       workstream_id: overview.data.workstreams[0].id,
       status: null,
       owner_person: null,
@@ -459,10 +459,10 @@ export function TaskDetailPage() {
     stalledAfterDays: overviewModel.data?.input?.options?.stalledAfterDays ?? 1,
   });
 
-  const rawTitle = derivedTask?.title ?? fallbackWork?.title ?? workId;
-  const pageTitle = rawTitle
-    ? workLabel(rawTitle, { language: i18n.language, recordedTitle: Boolean(derivedTask?.title || matchedWork?.title) }).text
-    : t('plan.selectWork');
+  const resolvedTitle = derivedTask?.title ?? matchedWork?.title ?? null;
+  const pageTitle = resolvedTitle
+    ? workLabel(resolvedTitle, { language: i18n.language, recordedTitle: true }).text
+    : t('nav.task');
 
   const viewerPersonId = overviewModel.data?.input?.options?.views?.me?.personId ?? inbox.model.viewer?.id ?? null;
   const actionResolution = resolveTaskHumanAction({
