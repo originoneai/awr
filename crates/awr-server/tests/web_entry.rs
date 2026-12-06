@@ -33,6 +33,7 @@ async fn start(store: WorkstreamReadStore, projects: Vec<ProjectBinding>) -> Ser
         allowed_hosts: vec![],
         allowed_web_origins: vec![origin.clone()],
         oauth: None,
+        web_sso: None,
         projects,
     };
     let router = awr_server::service::router(config, address, store).unwrap();

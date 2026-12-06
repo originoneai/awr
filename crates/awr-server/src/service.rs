@@ -14,6 +14,7 @@ mod mcp;
 mod oauth;
 mod portfolio;
 pub(crate) mod project_registry;
+pub(crate) mod sso;
 mod web;
 mod web_static;
 
@@ -73,6 +74,9 @@ pub struct ServiceConfig {
     /// Opt-in browser authorization for MCP; never used by classic HTTP/Web.
     #[serde(default)]
     pub oauth: Option<OAuthConfig>,
+    /// Opt-in official human SSO (OIDC / GitHub OAuth 2.0) for Team Web sign-in.
+    #[serde(default)]
+    pub web_sso: Option<sso::WebSsoConfig>,
     pub projects: Vec<ProjectBinding>,
 }
 
@@ -138,6 +142,11 @@ impl ServiceConfig {
         if let Some(oauth) = &self.oauth {
             oauth.validate(&self.allowed_hosts)?;
         }
+        if let Some(web_sso) = &self.web_sso {
+            let known_tenants: std::collections::BTreeSet<&str> =
+                self.projects.iter().map(|p| p.tenant_id.as_str()).collect();
+            web_sso.validate(&known_tenants)?;
+        }
         Ok(())
     }
 }
@@ -150,6 +159,7 @@ pub(crate) struct StateData {
     web_origins: Vec<String>,
     web_sessions: Arc<web::WebSessionStore>,
     oauth: Option<oauth::OAuthRuntime>,
+    web_sso: Option<sso::SsoRuntime>,
     event_outbox: event_outbox::EventOutbox,
     live_events: live_events::LiveEventBus,
     permits: Arc<tokio::sync::Semaphore>,
@@ -218,11 +228,20 @@ where
         .as_ref()
         .map(|c| oauth::OAuthRuntime::new(c, &config.projects))
         .transpose()?;
+    let known_tenants: std::collections::BTreeSet<&str> = config
+        .projects
+        .iter()
+        .map(|p| p.tenant_id.as_str())
+        .collect();
+    let web_sso = config
+        .web_sso
+        .map(|c| sso::SsoRuntime::from_config(c, &known_tenants, &get_env))
+        .transpose()?;
     let event_outbox = event_outbox::EventOutbox::start_durable_with_options(
         options.event_webhooks,
         store.webhook_outbox(),
         options.outbox_options.unwrap_or_default(),
-        get_env,
+        &get_env,
     )?;
     let web_sessions = match options.web_session_key.as_deref().filter(|k| !k.is_empty()) {
         Some(key) => Arc::new(web::WebSessionStore::new_postgres(
@@ -247,6 +266,7 @@ where
         web_origins,
         web_sessions,
         oauth,
+        web_sso,
         event_outbox,
         live_events: live_events::LiveEventBus::new(),
         permits: Arc::new(tokio::sync::Semaphore::new(64)),

@@ -39,6 +39,7 @@ pub async fn start_with_directory(
             issuer: ISSUER.into(),
             state_directory: directory,
         }),
+        web_sso: None,
         projects: vec![
             ProjectBinding {
                 key: "one".into(),

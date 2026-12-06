@@ -60,6 +60,7 @@ async fn start_service(store: WorkstreamReadStore) -> Server {
         allowed_hosts: vec!["awr.example".into()],
         allowed_web_origins: vec![web::ISSUER.into()],
         oauth: None::<OAuthConfig>,
+        web_sso: None,
         projects: vec![
             ProjectBinding {
                 key: "one".into(),

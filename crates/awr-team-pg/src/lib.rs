@@ -39,6 +39,7 @@ mod scoped_runner;
 mod selective_invalidation;
 mod semantic_layers;
 mod source;
+mod sso_credentials;
 mod team_handoff;
 mod tx;
 mod web_sessions;
@@ -149,6 +150,10 @@ pub use source::{
     CandidateRecord, CurrentSource, CurrentWorkstreamSource, IngestRequest, SOURCE_BINDING_FILE,
     SOURCE_PROVENANCE_FILE, SoleSourceBinding, SoleSourceKind, SourceFile, SourceStore,
     WORKSTREAMS_FILE,
+};
+pub use sso_credentials::{
+    RegisteredSsoCredential, SSO_CREDENTIAL_PREFIX, SsoCredentialStore, hash_sso_bearer,
+    is_valid_sso_credential_id,
 };
 pub use team_handoff::HandoffStore;
 pub use tx::{CommandOutcome, CommandRequest, TeamStore, retry_rolled_back};

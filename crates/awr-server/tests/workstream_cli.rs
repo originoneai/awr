@@ -98,6 +98,7 @@ async fn start(store: awr_team_pg::WorkstreamReadStore) -> Server {
         allowed_hosts: vec![],
         allowed_web_origins: vec![],
         oauth: None,
+        web_sso: None,
         projects: vec![ProjectBinding {
             key: "fixture".into(),
             tenant_id: TENANT.into(),

@@ -1290,6 +1290,10 @@ impl WorkstreamReadStore {
         crate::ProjectRegistryStore::from_pool(self.pool.clone())
     }
 
+    pub fn sso_credentials(&self) -> crate::SsoCredentialStore {
+        crate::SsoCredentialStore::from_pool(self.pool.clone())
+    }
+
     /// Transport admission accepts one live readable scope. Each domain read
     /// and mutation retains its own transaction and authority checks.
     pub async fn authorize_project_entry(

@@ -200,6 +200,7 @@ async fn goals_are_source_backed_scoped_bounded_and_read_only_on_the_real_servic
         allowed_hosts: vec![],
         allowed_web_origins: vec![origin.into()],
         oauth: None,
+        web_sso: None,
         projects: vec![
             ProjectBinding {
                 key: "one".into(),
