@@ -34,6 +34,7 @@ project_id="project"
             issuer: ISSUER.into(),
             state_directory: None,
         }),
+        web_sso: None,
         projects: vec![ProjectBinding {
             key: "one".into(),
             tenant_id: "tenant".into(),

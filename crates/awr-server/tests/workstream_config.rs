@@ -13,6 +13,7 @@ fn service_config_requires_explicit_and_unique_operator_bindings() {
         allowed_hosts: vec![],
         allowed_web_origins: vec![],
         oauth: None,
+        web_sso: None,
         projects: vec![p.clone()],
     };
     c.validate().unwrap();
@@ -40,6 +41,7 @@ fn allowed_web_origins_must_be_exact_http_origins() {
         allowed_hosts: vec![],
         allowed_web_origins: vec!["https://team.example.org".into()],
         oauth: None,
+        web_sso: None,
         projects: vec![p],
     };
     c.validate().unwrap();

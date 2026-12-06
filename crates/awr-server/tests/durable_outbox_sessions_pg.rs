@@ -62,6 +62,7 @@ async fn start_replica(
         allowed_hosts: vec![],
         allowed_web_origins: vec![origin.clone()],
         oauth: None,
+        web_sso: None,
         projects,
     };
     let router = awr_server::service::router_with_options(
@@ -480,6 +481,7 @@ async fn router_rejects_short_web_session_key_and_falls_back_when_unset() {
         allowed_hosts: vec![],
         allowed_web_origins: vec!["http://127.0.0.1:7381".into()],
         oauth: None,
+        web_sso: None,
         projects: vec![ProjectBinding {
             key: "one".into(),
             tenant_id: TENANT.into(),

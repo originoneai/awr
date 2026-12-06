@@ -148,3 +148,25 @@ test('index, a static asset and an API reply are all cache-control: no-store', a
   assert.equal(api.status, 200);
   assert.equal(api.headers.get('cache-control'), 'no-store');
 });
+
+test('SSO callback permits cross-site top-level GET navigation while blocking cross-site fetches', async () => {
+  const nav = await new Promise((resolve, reject) => {
+    const request = http.request(`${base}/api/team/auth/sso/callback/github?code=abc&state=xyz`, {
+      headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate' },
+    }, (incoming) => {
+      incoming.resume();
+      incoming.on('end', () => resolve({ status: incoming.statusCode, location: incoming.headers.location }));
+    });
+    request.on('error', reject);
+    request.end();
+  });
+  assert.equal(nav.status, 302);
+  assert.equal(nav.location, '/account?sso_error=sso_unavailable');
+
+  const corsFetch = await fetch(`${base}/api/team/auth/sso/callback/github?code=abc&state=xyz`, {
+    headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'cors' },
+    redirect: 'manual',
+  });
+  assert.equal(corsFetch.status, 403);
+  assert.equal((await corsFetch.json()).error.code, 'ForbiddenSite');
+});

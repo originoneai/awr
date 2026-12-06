@@ -526,6 +526,9 @@ pub fn router(state: Arc<StateData>) -> Router {
     Router::new()
         .route("/v1/web/login", post(login))
         .route("/v1/web/logout", post(logout))
+        .route("/v1/web/auth/providers", get(auth_providers))
+        .route("/v1/web/auth/sso/{provider}/start", get(sso_start))
+        .route("/v1/web/auth/sso/{provider}/callback", get(sso_callback))
         .route("/v1/web/session", get(session_inspect))
         .route("/v1/web/session/revoke", post(session_revoke))
         .route(
@@ -824,13 +827,178 @@ async fn logout(State(state): State<Arc<StateData>>, headers: HeaderMap) -> Resp
         return with_cors(r, &origin);
     }
     if let Some(id) = cookie_session_id(&headers) {
+        let existing = state.web_sessions.get_live(&id).await;
         if state.web_sessions.revoke(&id).await.is_err() {
             return with_cors(super::unavailable(), &origin);
+        }
+        if let Some(session) = existing {
+            if let Some(cred_id) = super::sso::extract_sso_credential_id(&session.bearer) {
+                let _ = state
+                    .store
+                    .sso_credentials()
+                    .revoke_sso_credential(&session.tenant_id, cred_id)
+                    .await;
+            }
         }
     }
     let mut res = response(StatusCode::OK, json!({"ok": true, "logged_out": true}));
     clear_session_cookie(&mut res, secure_cookie(&state));
     with_cors(res, &origin)
+}
+
+fn query_params(uri: &axum::http::Uri) -> BTreeMap<String, String> {
+    url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+        .into_owned()
+        .collect()
+}
+
+fn redirect_response(location: &str) -> Response {
+    let mut res = StatusCode::FOUND.into_response();
+    if let Ok(val) = HeaderValue::from_str(location) {
+        res.headers_mut().insert(header::LOCATION, val);
+    }
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+async fn auth_providers(State(state): State<Arc<StateData>>, headers: HeaderMap) -> Response {
+    let origin = match require_web_entry(&state, &headers) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_guard(&headers) {
+        return with_cors(r, &origin);
+    }
+    let providers = state
+        .web_sso
+        .as_ref()
+        .map(super::sso::SsoRuntime::public_providers)
+        .unwrap_or_default();
+    with_cors(
+        response(StatusCode::OK, json!({"ok": true, "providers": providers})),
+        &origin,
+    )
+}
+
+async fn sso_start(
+    State(state): State<Arc<StateData>>,
+    Path(provider): Path<String>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    if !web_host_ok(&state, &headers) {
+        return denied();
+    }
+    let Some(sso) = &state.web_sso else {
+        return response(
+            StatusCode::NOT_FOUND,
+            json!({"code":"SsoDisabled","message":"SSO sign-in is not configured"}),
+        );
+    };
+    let params = query_params(&uri);
+    let return_to = params.get("return_to").map(String::as_str);
+    match sso.start_flow(&provider, return_to) {
+        Ok((auth_url, _state)) => redirect_response(&auth_url),
+        Err(err) => redirect_response(&sso.error_redirect_url(err.public_code())),
+    }
+}
+
+async fn sso_callback(
+    State(state): State<Arc<StateData>>,
+    Path(provider): Path<String>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> Response {
+    if !web_host_ok(&state, &headers) {
+        return denied();
+    }
+    let Some(sso) = &state.web_sso else {
+        return response(
+            StatusCode::NOT_FOUND,
+            json!({"code":"SsoDisabled","message":"SSO sign-in is not configured"}),
+        );
+    };
+    let params = query_params(&uri);
+    if params.get("error").is_some_and(|e| !e.is_empty()) {
+        return redirect_response(&sso.error_redirect_url("provider_denied"));
+    }
+    let (Some(code), Some(oauth_state)) = (
+        params.get("code").map(String::as_str),
+        params.get("state").map(String::as_str),
+    ) else {
+        return redirect_response(&sso.error_redirect_url("invalid_state"));
+    };
+    let (mapping, return_to) = match sso.complete_callback(&provider, code, oauth_state).await {
+        Ok(v) => v,
+        Err(err) => return redirect_response(&sso.error_redirect_url(err.public_code())),
+    };
+    let (cred_id, bearer) = match super::sso::generate_sso_bearer() {
+        Ok(v) => v,
+        Err(err) => return redirect_response(&sso.error_redirect_url(err.public_code())),
+    };
+    let secret_hash = match awr_team_pg::hash_sso_bearer(&bearer) {
+        Ok(h) => h,
+        Err(_) => return redirect_response(&sso.error_redirect_url("sso_unavailable")),
+    };
+    let display_name = sso.provider_display_name(&provider).unwrap_or(&provider);
+    let registered = match state
+        .store
+        .sso_credentials()
+        .register_human_web_credential(
+            &mapping.tenant_id,
+            &mapping.actor_id,
+            mapping.client_id.as_deref(),
+            &cred_id,
+            &secret_hash,
+            display_name,
+            SESSION_TTL_SECS as i64,
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return redirect_response(&sso.error_redirect_url("unmapped_account")),
+    };
+    let session_id = match new_session_id() {
+        Ok(id) => id,
+        Err(_) => {
+            let _ = state
+                .store
+                .sso_credentials()
+                .revoke_sso_credential(&registered.tenant_id, &registered.credential_id)
+                .await;
+            return redirect_response(&sso.error_redirect_url("sso_unavailable"));
+        }
+    };
+    let now = now_ms();
+    let session = WebSession {
+        connection_id: WebSession::reference(&session_id),
+        id: session_id.clone(),
+        bearer,
+        tenant_id: registered.tenant_id.clone(),
+        actor_id: registered.actor_id.clone(),
+        client_id: registered.client_id.clone(),
+        created_at_ms: now,
+        expires_at_ms: now + SESSION_TTL_SECS * 1000,
+        last_seen_ms: now,
+        revoked: false,
+    };
+    if state.web_sessions.insert(session).await.is_err() {
+        let _ = state
+            .store
+            .sso_credentials()
+            .revoke_sso_credential(&registered.tenant_id, &registered.credential_id)
+            .await;
+        return redirect_response(&sso.error_redirect_url("sso_unavailable"));
+    }
+    let mut res = redirect_response(&sso.callback_redirect_url(&return_to));
+    set_session_cookie(
+        &mut res,
+        &session_id,
+        SESSION_TTL_SECS,
+        secure_cookie(&state),
+    );
+    res
 }
 
 #[derive(Deserialize)]
@@ -883,6 +1051,13 @@ async fn session_revoke(
             Err(_) => return with_cors(super::unavailable(), &origin),
         };
         revoked.push(json!({"scope":"all_mine","count": n}));
+        if let Some(cred_id) = super::sso::extract_sso_credential_id(&current.bearer) {
+            let _ = state
+                .store
+                .sso_credentials()
+                .revoke_sso_credential(&current.tenant_id, cred_id)
+                .await;
+        }
     } else {
         let target = parsed
             .session_id
@@ -899,6 +1074,14 @@ async fn session_revoke(
             };
             if ended {
                 revoked.push(json!({"session_id": target}));
+                if let Some(cred_id) = super::sso::extract_sso_credential_id(&target_session.bearer)
+                {
+                    let _ = state
+                        .store
+                        .sso_credentials()
+                        .revoke_sso_credential(&target_session.tenant_id, cred_id)
+                        .await;
+                }
             }
         }
     }
@@ -1716,6 +1899,7 @@ mod tests {
             web_origins: vec!["https://observer.test".into()],
             web_sessions,
             oauth: None,
+            web_sso: None,
             event_outbox: crate::service::event_outbox::EventOutbox::disabled(),
             live_events: crate::service::live_events::LiveEventBus::new(),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1851,5 +2035,166 @@ mod tests {
         )
         .await;
         assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn web_sso_routes_enforce_host_and_expose_only_public_provider_metadata() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("awr.test"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://observer.test"),
+        );
+        headers.insert(WEB_GUARD_HEADER, HeaderValue::from_static("1"));
+
+        // Disabled SSO: providers returns empty list; start/callback return 404.
+        let disabled_state = portfolio_state("tenant-a").await;
+        let disabled_providers =
+            auth_providers(State(disabled_state.clone()), headers.clone()).await;
+        assert_eq!(disabled_providers.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(disabled_providers.into_body(), 65536)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["providers"], json!([]));
+
+        let disabled_start = sso_start(
+            State(disabled_state),
+            Path("github".into()),
+            "/v1/web/auth/sso/github/start".parse().unwrap(),
+            headers.clone(),
+        )
+        .await;
+        assert_eq!(disabled_start.status(), StatusCode::NOT_FOUND);
+
+        // Configured SSO: providers lists sanitized metadata without secret or client_id.
+        let tenants = std::collections::BTreeSet::from(["tenant-a"]);
+        let sso = super::super::sso::SsoRuntime::from_config(
+            super::super::sso::WebSsoConfig {
+                callback_base_url: "https://observer.test".into(),
+                providers: vec![super::super::sso::SsoProviderConfig {
+                    id: "github".into(),
+                    kind: super::super::sso::SsoProviderKind::Github,
+                    display_name: "GitHub".into(),
+                    client_id: "super-client-id".into(),
+                    client_secret_env: "GH_SSO_SECRET".into(),
+                    authorization_endpoint: "https://github.com/login/oauth/authorize".into(),
+                    token_endpoint: "https://github.com/login/oauth/access_token".into(),
+                    userinfo_endpoint: "https://api.github.com/user".into(),
+                    github_emails_endpoint: None,
+                    scopes: None,
+                }],
+                identities: vec![],
+            },
+            &tenants,
+            |_| Some("top-secret-value".into()),
+        )
+        .unwrap();
+        let store = awr_team_pg::WorkstreamReadStore::new("host=127.0.0.1 port=1 dbname=unused");
+        let enabled_state = Arc::new(StateData {
+            commands: store.commands(),
+            store,
+            projects: crate::service::project_registry::ProjectRegistry::from_bindings(vec![]),
+            hosts: vec!["awr.test".into()],
+            web_origins: vec!["https://observer.test".into()],
+            web_sessions: Arc::new(WebSessionStore::default()),
+            oauth: None,
+            web_sso: Some(sso),
+            event_outbox: crate::service::event_outbox::EventOutbox::disabled(),
+            live_events: crate::service::live_events::LiveEventBus::new(),
+            permits: Arc::new(tokio::sync::Semaphore::new(1)),
+        });
+
+        let providers_res = auth_providers(State(enabled_state.clone()), headers.clone()).await;
+        assert_eq!(providers_res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(providers_res.into_body(), 65536)
+            .await
+            .unwrap();
+        let raw_text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!raw_text.contains("top-secret-value"));
+        assert!(!raw_text.contains("super-client-id"));
+        let parsed: Value = serde_json::from_str(&raw_text).unwrap();
+        assert_eq!(parsed["providers"][0]["id"], "github");
+        assert_eq!(parsed["providers"][0]["display_name"], "GitHub");
+
+        // Start redirects to GitHub with PKCE S256 and path-based callback URI.
+        let start_res = sso_start(
+            State(enabled_state.clone()),
+            Path("github".into()),
+            "/v1/web/auth/sso/github/start?return_to=%2Fprojects"
+                .parse()
+                .unwrap(),
+            headers.clone(),
+        )
+        .await;
+        assert_eq!(start_res.status(), StatusCode::FOUND);
+        let location = start_res
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(location.starts_with("https://github.com/login/oauth/authorize?"));
+        assert!(location.contains("code_challenge_method=S256"));
+        assert!(location.contains(
+            "redirect_uri=https%3A%2F%2Fobserver.test%2Fapi%2Fteam%2Fauth%2Fsso%2Fcallback%2Fgithub"
+        ));
+
+        // Unknown provider redirects cleanly with error code.
+        let unknown_res = sso_start(
+            State(enabled_state.clone()),
+            Path("unknown".into()),
+            "/v1/web/auth/sso/unknown/start".parse().unwrap(),
+            headers.clone(),
+        )
+        .await;
+        assert_eq!(unknown_res.status(), StatusCode::FOUND);
+        assert_eq!(
+            unknown_res.headers().get(header::LOCATION).unwrap(),
+            "https://observer.test/account?sso_error=unknown_provider"
+        );
+
+        // Bad host fails closed with 403.
+        let mut bad_host = HeaderMap::new();
+        bad_host.insert(header::HOST, HeaderValue::from_static("evil.test"));
+        let denied_res = sso_start(
+            State(enabled_state.clone()),
+            Path("github".into()),
+            "/v1/web/auth/sso/github/start".parse().unwrap(),
+            bad_host,
+        )
+        .await;
+        assert_eq!(denied_res.status(), StatusCode::FORBIDDEN);
+
+        // Callback with provider error or invalid state redirects to /account?sso_error=...
+        let err_cb = sso_callback(
+            State(enabled_state.clone()),
+            Path("github".into()),
+            "/v1/web/auth/sso/github/callback?error=access_denied"
+                .parse()
+                .unwrap(),
+            headers.clone(),
+        )
+        .await;
+        assert_eq!(err_cb.status(), StatusCode::FOUND);
+        assert_eq!(
+            err_cb.headers().get(header::LOCATION).unwrap(),
+            "https://observer.test/account?sso_error=provider_denied"
+        );
+
+        let bad_state_cb = sso_callback(
+            State(enabled_state),
+            Path("github".into()),
+            "/v1/web/auth/sso/github/callback?code=abc&state=forged"
+                .parse()
+                .unwrap(),
+            headers,
+        )
+        .await;
+        assert_eq!(bad_state_cb.status(), StatusCode::FOUND);
+        assert_eq!(
+            bad_state_cb.headers().get(header::LOCATION).unwrap(),
+            "https://observer.test/account?sso_error=invalid_state"
+        );
     }
 }

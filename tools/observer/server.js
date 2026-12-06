@@ -188,11 +188,19 @@ function singleHostHeader(req) {
   return String(req.headers.host || '').toLowerCase();
 }
 
+/** Match the Observer SSO callback route (query or path-segment provider form). */
+function isSsoCallbackPath(pathname) {
+  return (
+    pathname === '/api/team/auth/sso/callback' ||
+    /^\/api\/team\/auth\/sso\/callback\/[a-z0-9][a-z0-9_-]{0,31}$/.test(pathname)
+  );
+}
+
 /**
  * Check whether an /api/* request comes from an allowlisted Observer host.
  * Return null to allow it, or the error to send to the caller.
  */
-function guardRequest(req) {
+function guardRequest(req, pathname = '') {
   // 1) Host blocks DNS rebinding: the attacker-controlled hostname remains in the header.
   const host = singleHostHeader(req);
   if (!allowedHosts().has(host)) {
@@ -207,9 +215,17 @@ function guardRequest(req) {
     }
   }
   // 3) Sec-Fetch-Site cannot be changed by page scripts. Same-origin fetches
-  //    use same-origin; address-bar navigation uses none. Reject the rest.
+  //    use same-origin; address-bar navigation uses none. Reject the rest,
+  //    except top-level GET navigations returning from an external SSO IdP to
+  //    the CSRF-state-protected callback route.
   const site = req.headers['sec-fetch-site'];
-  if (site !== undefined && site !== 'same-origin' && site !== 'none') {
+  const mode = req.headers['sec-fetch-mode'];
+  const allowExternalSsoCallback =
+    req.method === 'GET' &&
+    isSsoCallbackPath(pathname) &&
+    (site === 'cross-site' || site === 'same-site') &&
+    (mode === undefined || mode === 'navigate');
+  if (site !== undefined && site !== 'same-origin' && site !== 'none' && !allowExternalSsoCallback) {
     return { code: 'ForbiddenSite', message: `Rejected Sec-Fetch-Site: ${site}` };
   }
   // 4) Mutations require a custom header that cross-site form POSTs cannot send.
@@ -522,6 +538,7 @@ const server = http.createServer((req, res) => {
     try {
       const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
       if (routes[`${req.method} ${pathname}`]) route = pathname;
+      else if (req.method === 'GET' && isSsoCallbackPath(pathname)) route = '/api/team/auth/sso/callback';
       else if (ARGS.proxyTeamApi && proxyRouteLabel(pathname)) route = proxyRouteLabel(pathname);
     } catch (_) { /* Malformed request targets carry no caller-controlled log fields. */ }
     process.stderr.write(`${JSON.stringify(diagnosticRecord({
@@ -554,7 +571,7 @@ async function handleRequest(req, res) {
   }
 
   if (url.pathname.startsWith('/api/')) {
-    const denial = guardRequest(req);
+    const denial = guardRequest(req, url.pathname);
     if (denial) return sendJson(res, 403, { ok: false, error: denial });
     if (!url.pathname.startsWith('/api/team/')) {
       return sendJson(res, 404, {
@@ -562,7 +579,11 @@ async function handleRequest(req, res) {
         error: { code: 'NoRoute', message: `${req.method} ${url.pathname}` },
       });
     }
-    const handler = routes[`${req.method} ${url.pathname}`];
+    const handler =
+      routes[`${req.method} ${url.pathname}`] ||
+      (req.method === 'GET' && isSsoCallbackPath(url.pathname)
+        ? routes['GET /api/team/auth/sso/callback']
+        : null);
     if (!handler) {
       return sendJson(res, 404, {
         ok: false,

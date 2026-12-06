@@ -1,17 +1,18 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, App, Button, Card, Col, Descriptions, Input, Row, Space, Typography } from 'antd';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link, useNavigate } from 'react-router';
+import { Link, useNavigate, useSearchParams } from 'react-router';
 import { AccountConnections } from '../components/AccountConnections';
 import { PageHeader } from '../components/display';
 import { ObservationForbidden } from '../components/states';
 import { humanText } from '../i18n/human-language';
-import { apiPost } from '../lib/api';
+import { apiGet, apiPost } from '../lib/api';
 import { formatUnixMs } from '../lib/format';
 import { projectsQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
+import type { TeamAuthProvider, TeamAuthProvidersResponse } from '../lib/types';
 import './AccountPage.css';
 
 function ActionError() {
@@ -109,10 +110,38 @@ export function AccountPage() {
   const { t } = useTranslation();
   const { message } = App.useApp();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const { projectKey } = useScope();
   const { revoked, revoke, resume } = useRevocation();
   const [bearer, setBearer] = useState('');
+  const [providers, setProviders] = useState<TeamAuthProvider[]>([]);
+
+  // Public SSO providers are needed before sign-in and after sign-out, so keep
+  // them outside the observation QueryClient that revocation clears.
+  useEffect(() => {
+    let active = true;
+    apiGet<TeamAuthProvidersResponse>('/api/team/auth/providers')
+      .then((res) => {
+        if (!active) return;
+        const next = Array.isArray(res?.providers) ? res.providers : [];
+        if (next.length > 0) setProviders(next);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const ssoErrorCode = searchParams.get('sso_error');
+  const ssoErrorMessage =
+    ssoErrorCode === 'unmapped_account'
+      ? t('account.ssoErrorUnmapped')
+      : ssoErrorCode === 'provider_denied'
+        ? t('account.ssoErrorDenied')
+        : ssoErrorCode
+          ? t('account.ssoErrorExpired')
+          : null;
 
   function showError() {
     message.error({ content: <ActionError /> });
@@ -179,6 +208,39 @@ export function AccountPage() {
               <Typography.Text strong className="account-block-label">
                 {t('account.login')}
               </Typography.Text>
+              {ssoErrorMessage ? (
+                <Alert
+                  type="error"
+                  showIcon
+                  title={ssoErrorMessage}
+                  data-testid="account-sso-error"
+                />
+              ) : null}
+              {providers.length > 0 ? (
+                <>
+                  <div className="account-sso-providers" data-testid="account-sso-providers">
+                    {providers.map((provider) => {
+                      const separator = provider.start_path.includes('?') ? '&' : '?';
+                      const href = `${provider.start_path}${separator}return_to=${encodeURIComponent(workbenchHref)}`;
+                      return (
+                        <Button
+                          key={provider.id}
+                          block
+                          size="large"
+                          href={href}
+                          className="account-sso-button"
+                          data-testid={`account-sso-provider-${provider.id}`}
+                        >
+                          {t('account.ssoLoginWith', { provider: provider.display_name })}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                  <div className="account-login-divider" role="separator">
+                    <span>{t('account.ssoOrPassphrase')}</span>
+                  </div>
+                </>
+              ) : null}
               <Typography.Paragraph type="secondary" className="account-login-hint">
                 {t('account.loginHint')}
               </Typography.Paragraph>

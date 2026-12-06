@@ -16,6 +16,7 @@ fn service() -> ServiceConfig {
         allowed_hosts: vec![],
         allowed_web_origins: vec![],
         oauth: None,
+        web_sso: None,
         projects: vec![ProjectBinding {
             key: "team".into(),
             tenant_id: "example-tenant".into(),

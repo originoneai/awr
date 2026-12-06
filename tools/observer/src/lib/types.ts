@@ -33,6 +33,18 @@ export interface TeamProject {
   } | null;
 }
 
+export interface TeamAuthProvider {
+  id: string;
+  kind: 'oidc' | 'github';
+  display_name: string;
+  start_path: string;
+}
+
+export interface TeamAuthProvidersResponse {
+  ok: boolean;
+  providers: TeamAuthProvider[];
+}
+
 export interface TeamProjectsResponse {
   ok: boolean;
   projects: TeamProject[];

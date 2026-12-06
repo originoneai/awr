@@ -29,7 +29,11 @@ function startBridge(options = {}) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     const key = `${req.method} ${url.pathname}`;
-    const handler = bridge.routes[key];
+    const handler = bridge.routes[key] || (
+      req.method === 'GET' && /^\/api\/team\/auth\/sso\/callback\/[a-z0-9][a-z0-9_-]{0,31}$/.test(url.pathname)
+        ? bridge.routes['GET /api/team/auth/sso/callback']
+        : null
+    );
     if (!handler) {
       res.writeHead(404, { 'content-type': 'application/json' });
       res.end('{}');
@@ -207,7 +211,11 @@ function startLiveBridge(teamUrl, options = {}) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     const key = `${req.method} ${url.pathname}`;
-    const handler = bridge.routes[key];
+    const handler = bridge.routes[key] || (
+      req.method === 'GET' && /^\/api\/team\/auth\/sso\/callback\/[a-z0-9][a-z0-9_-]{0,31}$/.test(url.pathname)
+        ? bridge.routes['GET /api/team/auth/sso/callback']
+        : null
+    );
     if (!handler) {
       res.writeHead(404, { 'content-type': 'application/json' });
       res.end('{}');
@@ -1206,6 +1214,90 @@ test('live /api/team/action compiles human intents into strict WorkstreamCommand
     assert.ok(updCall);
     assert.equal(updCall.body.status, 'risk');
     assert.equal(updCall.body.protocol_version, 1);
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
+});
+
+test('live bridge proxies SSO providers, start redirect, and callback cookie rewrite', async () => {
+  const calls = [];
+  const upstream = await startMockUpstream((request, response) => {
+    calls.push({ method: request.method, url: request.url });
+    if (request.url === '/v1/web/auth/providers') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      return response.end(JSON.stringify({
+        ok: true,
+        providers: [
+          { id: 'github', kind: 'github', display_name: 'GitHub', start_path: 'https://evil.example/hijack' },
+          { id: 'BAD ID', kind: 'oidc', display_name: 'Invalid' },
+        ],
+      }));
+    }
+    if (request.url.startsWith('/v1/web/auth/sso/github/start')) {
+      response.writeHead(302, {
+        location: 'https://github.com/login/oauth/authorize?client_id=cid&state=st1',
+      });
+      return response.end();
+    }
+    if (request.url.startsWith('/v1/web/auth/sso/github/callback')) {
+      response.writeHead(302, {
+        location: 'https://observer.example/projects?scope=demo',
+        'set-cookie': 'awr_web_session=ws_sso_123; HttpOnly; Path=/v1/web; SameSite=Strict; Max-Age=28800',
+      });
+      return response.end();
+    }
+    response.statusCode = 404;
+    response.end(JSON.stringify({ code: 'NotFound' }));
+  });
+  const bridge = await startLiveBridge(upstream.base);
+  try {
+    // 1. Providers list sanitizes start_path and drops malformed IDs.
+    const providersRes = await req(bridge.base, 'GET', '/api/team/auth/providers');
+    assert.equal(providersRes.status, 200);
+    assert.equal(providersRes.json.ok, true);
+    assert.deepEqual(providersRes.json.providers, [
+      {
+        id: 'github',
+        kind: 'github',
+        display_name: 'GitHub',
+        start_path: '/api/team/auth/sso/start?provider=github',
+      },
+    ]);
+
+    // 2. SSO start forwards 302 redirect to the IdP and sanitizes return_to.
+    const startRes = await fetch(
+      `${bridge.base}/api/team/auth/sso/start?provider=github&return_to=${encodeURIComponent('/projects')}`,
+      { headers: GUARD, redirect: 'manual' },
+    );
+    assert.equal(startRes.status, 302);
+    assert.equal(
+      startRes.headers.get('location'),
+      'https://github.com/login/oauth/authorize?client_id=cid&state=st1',
+    );
+    assert.ok(calls.some((c) => c.url === '/v1/web/auth/sso/github/start?return_to=%2Fprojects'));
+
+    // 3. Invalid provider fails closed without calling upstream.
+    const badStart = await fetch(`${bridge.base}/api/team/auth/sso/start?provider=../evil`, {
+      headers: GUARD,
+      redirect: 'manual',
+    });
+    assert.equal(badStart.status, 302);
+    assert.equal(badStart.headers.get('location'), '/account?sso_error=sso_unavailable');
+
+    // 4. Path-segment SSO callback rewrites Set-Cookie Path=/v1/web -> Path=/api/team and returns relative Location.
+    const cbRes = await fetch(`${bridge.base}/api/team/auth/sso/callback/github?code=c1&state=st1`, {
+      headers: GUARD,
+      redirect: 'manual',
+    });
+    assert.equal(cbRes.status, 302);
+    assert.equal(cbRes.headers.get('location'), '/projects?scope=demo');
+    const cookies = typeof cbRes.headers.getSetCookie === 'function' ? cbRes.headers.getSetCookie() : [];
+    assert.equal(cookies.length, 1);
+    assert.match(cookies[0], /^awr_web_session=ws_sso_123;/);
+    assert.match(cookies[0], /Path=\/api\/team(?:;|$)/);
+    assert.doesNotMatch(cookies[0], /Path=\/v1\/web/);
+    assert.ok(calls.some((c) => c.url === '/v1/web/auth/sso/github/callback?code=c1&state=st1'));
   } finally {
     await bridge.close();
     await upstream.close();

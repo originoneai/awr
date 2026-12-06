@@ -106,6 +106,7 @@ async fn start_multi_project(store: WorkstreamReadStore) -> (String, tokio::task
         allowed_hosts: vec!["awr.example".into()],
         allowed_web_origins: vec!["https://awr.example".into()],
         oauth: None::<OAuthConfig>,
+        web_sso: None,
         projects: vec![
             ProjectBinding {
                 key: "one".into(),

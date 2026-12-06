@@ -4559,6 +4559,172 @@ function createTeamBridge(opts) {
       return { ok: true, data: { connection_id: data.connection_id, state: data.state, ends_current: data.ends_current === true } };
     },
 
+    'GET /api/team/auth/providers': async (_url, _body, req, res) => {
+      if (!TEAM.live || TEAM.teamBinding) {
+        return { ok: true, providers: [] };
+      }
+      try {
+        const proxied = await proxyTeam('/v1/web/auth/providers', req, null, 'GET');
+        if (!proxied || proxied.status >= 400 || !Array.isArray(proxied.json?.providers)) {
+          return { ok: true, providers: [] };
+        }
+        applyProxiedCookies(res, proxied.setCookie);
+        const providers = [];
+        for (const entry of proxied.json.providers) {
+          const id = typeof entry?.id === 'string' ? entry.id.trim() : '';
+          const kind = entry?.kind;
+          const displayName = typeof entry?.display_name === 'string' ? entry.display_name.trim() : '';
+          if (
+            !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)
+            || (kind !== 'oidc' && kind !== 'github')
+            || !displayName
+            || displayName.length > 80
+          ) {
+            continue;
+          }
+          providers.push({
+            id,
+            kind,
+            display_name: displayName,
+            start_path: `/api/team/auth/sso/start?provider=${encodeURIComponent(id)}`,
+          });
+        }
+        return { ok: true, providers };
+      } catch {
+        return { ok: true, providers: [] };
+      }
+    },
+
+    'GET /api/team/auth/sso/start': async (url, _body, _req, res) => {
+      const sendRedirect = (location) => {
+        const headers = { location, 'cache-control': 'no-store' };
+        const cookie = res.getHeader('set-cookie');
+        if (cookie) headers['set-cookie'] = cookie;
+        res.writeHead(302, headers);
+        res.end();
+        return null;
+      };
+      const provider = String(url.searchParams.get('provider') || '').trim();
+      if (!TEAM.live || TEAM.teamBinding || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(provider)) {
+        return sendRedirect('/account?sso_error=sso_unavailable');
+      }
+      const rawReturnTo = String(url.searchParams.get('return_to') || '').trim();
+      const safeReturnTo =
+        rawReturnTo.startsWith('/')
+        && !rawReturnTo.startsWith('//')
+        && !rawReturnTo.includes('\\')
+        && rawReturnTo.length <= 256
+        && !/[\x00-\x1f\x7f]/.test(rawReturnTo)
+          ? rawReturnTo
+          : '/workbench';
+      const upstreamUrl =
+        `${String(TEAM.url).replace(/\/$/, '')}/v1/web/auth/sso/${encodeURIComponent(provider)}/start`
+        + `?return_to=${encodeURIComponent(safeReturnTo)}`;
+      try {
+        const upstream = await fetch(upstreamUrl, {
+          method: 'GET',
+          headers: {
+            'x-awr-web': '1',
+            origin: `http://127.0.0.1:${TEAM.port}`,
+          },
+          redirect: 'manual',
+        });
+        const location = upstream.headers.get('location') || '';
+        if (upstream.status >= 300 && upstream.status < 400 && location) {
+          let allowed = false;
+          if (location.startsWith('/') && !location.startsWith('//') && !location.includes('\\')) {
+            allowed = true;
+          } else {
+            try {
+              const parsedLoc = new URL(location);
+              const isLoopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(parsedLoc.hostname);
+              if (parsedLoc.protocol === 'https:' || (parsedLoc.protocol === 'http:' && isLoopback)) {
+                allowed = true;
+              }
+            } catch {
+              allowed = false;
+            }
+          }
+          if (allowed) {
+            return sendRedirect(location);
+          }
+        }
+      } catch {
+        // Fall through to safe error redirect on upstream transport failure.
+      }
+      return sendRedirect('/account?sso_error=sso_unavailable');
+    },
+
+    'GET /api/team/auth/sso/callback': async (url, _body, req, res) => {
+      const sendRedirect = (location) => {
+        const headers = { location, 'cache-control': 'no-store' };
+        const cookie = res.getHeader('set-cookie');
+        if (cookie) headers['set-cookie'] = cookie;
+        res.writeHead(302, headers);
+        res.end();
+        return null;
+      };
+      const pathMatch = /^\/api\/team\/auth\/sso\/callback\/([a-z0-9][a-z0-9_-]{0,31})$/.exec(url.pathname);
+      const provider = pathMatch ? pathMatch[1] : String(url.searchParams.get('provider') || '').trim();
+      if (!TEAM.live || TEAM.teamBinding || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(provider)) {
+        return sendRedirect('/account?sso_error=sso_unavailable');
+      }
+      const upstreamQuery = new URLSearchParams();
+      for (const key of ['code', 'state', 'error', 'error_description']) {
+        const val = url.searchParams.get(key);
+        if (val != null) upstreamQuery.set(key, val);
+      }
+      const querySuffix = upstreamQuery.toString();
+      const upstreamUrl =
+        `${String(TEAM.url).replace(/\/$/, '')}/v1/web/auth/sso/${encodeURIComponent(provider)}/callback`
+        + (querySuffix ? `?${querySuffix}` : '');
+      try {
+        const upstream = await fetch(upstreamUrl, {
+          method: 'GET',
+          headers: {
+            'x-awr-web': '1',
+            origin: `http://127.0.0.1:${TEAM.port}`,
+          },
+          redirect: 'manual',
+        });
+        const setCookie =
+          typeof upstream.headers.getSetCookie === 'function' ? upstream.headers.getSetCookie() : [];
+        if (setCookie.length > 0) {
+          clearOverviewCache(req);
+          applyProxiedCookies(res, setCookie);
+        }
+        const rawLocation = upstream.headers.get('location') || '';
+        let safeTarget = setCookie.length > 0 ? '/workbench' : '/account?sso_error=sso_unavailable';
+        if (upstream.status >= 300 && upstream.status < 400 && rawLocation) {
+          let candidate = '';
+          if (rawLocation.startsWith('/') && !rawLocation.startsWith('//')) {
+            candidate = rawLocation;
+          } else {
+            try {
+              const parsedLoc = new URL(rawLocation);
+              if (parsedLoc.protocol === 'https:' || parsedLoc.protocol === 'http:') {
+                candidate = `${parsedLoc.pathname}${parsedLoc.search}`;
+              }
+            } catch {
+              candidate = '';
+            }
+          }
+          if (
+            candidate.startsWith('/')
+            && !candidate.startsWith('//')
+            && !candidate.includes('\\')
+            && !/[\x00-\x1f\x7f]/.test(candidate)
+            && candidate.length <= 512
+          ) {
+            safeTarget = candidate;
+          }
+        }
+        return sendRedirect(safeTarget);
+      } catch {
+        return sendRedirect('/account?sso_error=sso_unavailable');
+      }
+    },
+
     'POST /api/team/login': async (_url, body, req, res) => {
       if (TEAM.live) {
         const proxied = await proxyTeam('/v1/web/login', req, body, 'POST');

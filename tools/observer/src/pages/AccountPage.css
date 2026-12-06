@@ -79,6 +79,37 @@
   max-width: 420px;
 }
 
+.account-sso-providers {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-xs);
+  width: 100%;
+  max-width: 420px;
+}
+
+.account-sso-button {
+  justify-content: center;
+  font-weight: 500;
+}
+
+.account-login-divider {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-padding-sm);
+  width: 100%;
+  max-width: 420px;
+  color: var(--ant-color-text-secondary);
+  font-size: var(--ant-font-size-sm);
+}
+
+.account-login-divider::before,
+.account-login-divider::after {
+  content: '';
+  flex: 1 1 auto;
+  height: var(--ant-line-width);
+  background: var(--craft-color-hairline);
+}
+
 .account-admin-note {
   font-size: var(--ant-font-size-sm);
 }
