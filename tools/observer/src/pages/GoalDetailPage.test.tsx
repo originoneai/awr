@@ -252,16 +252,24 @@ describe('GoalDetailPage', () => {
     expect(page.textContent).toContain('联调表单提交页');
     expect(page.textContent).toContain('研发部');
 
-    // Never leak internal snapshot ULID or raw goal_id.
+    // Never leak internal snapshot ULID, raw goal_id, project_revision, or healthy noise.
     expect(page.textContent).not.toContain('01M83HQ4JRP4K4VJA9RH4YEXQZ');
     expect(page.textContent).not.toContain('GOAL-001');
+    expect(page.textContent).not.toContain('权限外任务');
+    expect(page.textContent).not.toContain('项目版本');
+    expect(screen.queryByRole('button', { name: '刷新' })).toBeNull();
+    expect(screen.queryByTestId('goal-coverage-footer')).toBeNull();
+    expect(page.querySelector('.obs-kpi-strip')).toBeNull();
     expect(findHumanLanguageViolations(page)).toEqual([]);
 
     const sourceLink = screen.getByTestId('goal-source-pointer');
     expect(sourceLink.getAttribute('href')).toBe('/documents/GOALS?scope=demo&path=GOALS.md');
 
-    const taskLink = screen.getByTestId('goal-task-link-0');
-    expect(taskLink.getAttribute('href')).toBe('/tasks/T-101?scope=demo');
+    // In-progress task (T-102) sorts ahead of verified/completed task (T-101).
+    const firstTaskLink = screen.getByTestId('goal-task-link-0');
+    expect(firstTaskLink.getAttribute('href')).toBe('/tasks/T-102?scope=demo');
+    const secondTaskLink = screen.getByTestId('goal-task-link-1');
+    expect(secondTaskLink.getAttribute('href')).toBe('/tasks/T-101?scope=demo');
 
     const axeResults = await axe(container, { rules: { 'color-contrast': { enabled: false } } });
     expect(axeResults).toHaveNoViolations();
@@ -285,12 +293,12 @@ describe('GoalDetailPage', () => {
     const page = await screen.findByTestId('page-goal');
     await waitFor(() => expect(page.textContent).toContain('Ship reviewed outcome'));
     expect(page.textContent).toContain('Reviewed delivery passes end-to-end checks');
-    expect(page.textContent).toContain('1 additional supporting work items are outside your viewing scope');
-    expect(page.textContent).toContain('Group not registered');
+    expect(page.textContent).toContain('1 additional linked tasks are outside your viewing scope');
+    expect(page.textContent).not.toContain('Group not registered');
     expect(page.textContent).toContain('Visible task');
     expect(findHumanLanguageViolations(page)).toEqual([]);
 
-    await user.click(screen.getByRole('button', { name: /Load more supporting tasks/ }));
+    await user.click(screen.getByRole('button', { name: /Load more tasks/ }));
     await waitFor(() => expect(page.textContent).toContain('Final verification task'));
   });
 
@@ -333,7 +341,7 @@ describe('GoalDetailPage', () => {
     renderApp('/goals/retired?scope=demo');
     const page = await screen.findByTestId('page-goal');
     await waitFor(() => expect(page.textContent).toContain('已取消的旧目标'));
-    expect(page.textContent).toContain('该目标已取消，但仍有 1 项工作指向此目标');
+    expect(page.textContent).toContain('该目标已取消，但仍有 1 项任务指向此目标');
     expect(findHumanLanguageViolations(page)).toEqual([]);
   });
 
@@ -369,7 +377,7 @@ describe('GoalDetailPage', () => {
     renderApp('/goals/ship?scope=demo');
     const page = await screen.findByTestId('page-goal');
     await waitFor(() => expect(page.textContent).toContain('通过目标清单读取到的目标'));
-    expect(page.textContent).toContain('这个目标目前没有任何关联的支持任务');
+    expect(page.textContent).toContain('这个目标目前没有任何关联任务');
   });
 
   it('shows honest unsupported notice when neither goal.inspect nor goals.list is supported', async () => {
@@ -379,7 +387,7 @@ describe('GoalDetailPage', () => {
     });
     renderApp('/goals/ship?scope=demo');
     const unsupported = await screen.findByTestId('goal-unsupported');
-    expect(unsupported.textContent).toContain('当前服务未开放目标详情读取');
+    expect(unsupported.textContent).toContain('当前服务未开放目标详情');
   });
 
   it('shows loading state while pending and honest not-found without leaking raw goal id', async () => {
@@ -452,7 +460,7 @@ describe('GoalDetailPage', () => {
     const user = userEvent.setup();
     const { queryClient } = renderApp('/goals/ship?scope=demo');
     await waitFor(() => expect(screen.getByTestId('page-goal').textContent).toContain('Ship reviewed outcome'));
-    await user.click(screen.getByRole('button', { name: /加载更多支持任务/ }));
+    await user.click(screen.getByRole('button', { name: /加载更多任务/ }));
 
     expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
     expect(screen.queryByText('Visible task')).toBeNull();
@@ -471,7 +479,7 @@ describe('GoalDetailPage', () => {
     const user = userEvent.setup();
     const { queryClient } = renderApp('/goals/ship?scope=demo');
     await waitFor(() => expect(screen.getByTestId('page-goal').textContent).toContain('Ship reviewed outcome'));
-    await user.click(screen.getByRole('button', { name: /加载更多支持任务/ }));
+    await user.click(screen.getByRole('button', { name: /加载更多任务/ }));
 
     expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
     expect(screen.queryByText('Visible task')).toBeNull();
@@ -502,7 +510,7 @@ describe('GoalDetailPage', () => {
     const user = userEvent.setup();
     const { router } = renderApp('/goals/ship?scope=demo');
     await waitFor(() => expect(screen.getByTestId('page-goal').textContent).toContain('Ship reviewed outcome'));
-    await user.click(screen.getByRole('button', { name: /加载更多支持任务/ }));
+    await user.click(screen.getByRole('button', { name: /加载更多任务/ }));
 
     await act(async () => {
       await router.navigate('/goals/GOAL-001?scope=demo');
@@ -528,5 +536,162 @@ describe('GoalDetailPage', () => {
     } finally {
       viewport.restore();
     }
+  });
+
+  it('separates blocked/stalled/returned tasks from in-progress counts and sorts them to the top with wait details', async () => {
+    setupGoalMock({
+      goalInspect: json({
+        ok: true,
+        result: {
+          protocol_version: 1,
+          data: {
+            goal: {
+              goal_id: 'GOAL-001',
+              title: '订单从查询到提交在一个页面完成',
+              status: 'risk',
+              health: 'risk',
+              summary: '卡在一次复核上，已经 2 天',
+              tasks: [
+                { work_id: 'T-101', title: '已完成任务', status: 'verified' },
+                { work_id: 'T-102', title: '正常开发中任务', status: 'in_progress' },
+                { work_id: 'T-103', title: '被复核退回的任务', status: 'returned' },
+              ],
+              hidden_task_count: 0,
+              uncovered: false,
+            },
+            as_of: { at_unix_ms: NOW_MS },
+          },
+        },
+        freshness: FRESHNESS,
+      }),
+      overviewModel: json({
+        ok: true,
+        project: 'demo',
+        read_at_unix_ms: NOW_MS,
+        input: {
+          tasks: {
+            coverage: 'complete',
+            items: [
+              {
+                id: 'T-101',
+                title: '已完成任务',
+                ownerPersonId: 'M-1',
+                started: true,
+                submittedResultAtUnixMs: NOW_MS - 7200_000,
+                acceptance: [{ evidence: [{ passed: true, current: true }] }],
+                integrated: true,
+                verifiedAtUnixMs: NOW_MS - 3600_000,
+                externalWait: null,
+              },
+              {
+                id: 'T-102',
+                title: '正常开发中任务',
+                ownerPersonId: 'M-2',
+                started: true,
+                agentActive: true,
+                submittedResultAtUnixMs: null,
+                externalWait: null,
+              },
+              {
+                id: 'T-103',
+                title: '被复核退回的任务',
+                ownerPersonId: 'M-3',
+                started: true,
+                agentActive: false,
+                submittedResultAtUnixMs: NOW_MS - 2 * 86_400_000,
+                externalWait: null,
+              },
+            ],
+          },
+          dependencies: { coverage: 'complete', items: [] },
+          decisions: {
+            coverage: 'complete',
+            items: [
+              {
+                id: 'D-1',
+                taskId: 'T-103',
+                state: 'open',
+                current: true,
+                question: '确认接口兼容方案',
+                allowedResponderIds: ['M-4'],
+                createdAtUnixMs: NOW_MS - 2 * 86_400_000,
+              },
+            ],
+          },
+          reviewRounds: {
+            coverage: 'complete',
+            items: [
+              {
+                id: 'R-101',
+                taskId: 'T-101',
+                roundIndex: 1,
+                state: 'approved',
+                current: true,
+                independent: true,
+                authorPersonId: 'M-1',
+                reviewerPersonId: 'M-4',
+                openedAtUnixMs: NOW_MS - 7200_000,
+              },
+              {
+                id: 'R-103',
+                taskId: 'T-103',
+                roundIndex: 1,
+                state: 'rejected',
+                current: true,
+                independent: true,
+                authorPersonId: 'M-3',
+                reviewerPersonId: 'M-4',
+                openedAtUnixMs: NOW_MS - 2 * 86_400_000,
+              },
+            ],
+          },
+          handoffs: { coverage: 'complete', items: [] },
+          approvals: { coverage: 'complete', items: [] },
+          members: {
+            coverage: 'complete',
+            items: [
+              { personId: 'M-1', displayName: '林悦' },
+              { personId: 'M-2', displayName: '陈宇' },
+              { personId: 'M-3', displayName: '周宁' },
+              { personId: 'M-4', displayName: '许宁' },
+            ],
+          },
+          activity: {
+            coverage: 'complete',
+            items: [
+              { id: 'ACT-1', taskId: 'T-102', action: 'progress', actorId: 'M-2', atUnixMs: NOW_MS - 600_000 },
+            ],
+          },
+          options: { nowUnixMs: NOW_MS, stalledAfterDays: 7 },
+        },
+        coverage: {
+          tasks: { status: 'complete', missing: [] },
+          dependencies: { status: 'complete', missing: [] },
+          decisions: { status: 'complete', missing: [] },
+          reviewRounds: { status: 'complete', missing: [] },
+          handoffs: { status: 'complete', missing: [] },
+          approvals: { status: 'complete', missing: [] },
+          members: { status: 'complete', missing: [] },
+          activity: { status: 'complete', missing: [] },
+        },
+        freshness: FRESHNESS,
+      }),
+    });
+
+    renderApp('/goals/GOAL-001?scope=demo');
+    const page = await screen.findByTestId('page-goal');
+    await waitFor(() => expect(page.textContent).toContain('被复核退回的任务'));
+
+    expect(screen.getByTestId('goal-fact-verified').textContent).toContain('1 / 3');
+    expect(screen.getByTestId('goal-fact-in-progress').textContent).toContain('1');
+    expect(screen.getByTestId('goal-fact-blocked').textContent).toContain('1');
+
+    // Returned task sorted first, in-progress second, verified last.
+    expect(screen.getByTestId('goal-task-link-0').textContent).toBe('被复核退回的任务');
+    expect(screen.getByTestId('goal-task-link-1').textContent).toBe('正常开发中任务');
+    expect(screen.getByTestId('goal-task-link-2').textContent).toBe('已完成任务');
+    expect(screen.getByTestId('goal-task-wait-0').textContent).toContain('等许宁');
+    expect(screen.getByTestId('goal-task-wait-0').textContent).toContain('2 天');
+    expect(findHumanLanguageViolations(page)).toEqual([]);
   });
 });
