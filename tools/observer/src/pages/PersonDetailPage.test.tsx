@@ -275,9 +275,15 @@ describe('PersonDetailPage', () => {
     expect(directoryBodies.every((body) => body.project === 'demo')).toBe(true);
     expect(page.textContent).toContain('核心研发组');
     expect(page.textContent).toContain('前端负责人');
+    // Defaults to active tasks so historical completed work does not bury current work.
     expect(page.textContent).toContain('实现成员详情页');
-    expect(page.textContent).toContain('补充接口契约测试');
+    expect(screen.queryByText('补充接口契约测试')).toBeNull();
     expect(page.textContent).toContain('Claude Code');
+    // Zero naked KPI strip, zero duplicate profile KV card, zero manual refresh, zero healthy footer.
+    expect(page.querySelector('.obs-kpi-strip')).toBeNull();
+    expect(page.textContent).not.toContain('成员概览');
+    expect(screen.queryByRole('button', { name: '刷新' })).toBeNull();
+    expect(screen.queryByTestId('person-coverage-footer')).toBeNull();
     // Never leak internal person IDs or task IDs into human text.
     expect(page.textContent).not.toContain('person-taylor');
     expect(page.textContent).not.toContain('W-101');
@@ -287,11 +293,18 @@ describe('PersonDetailPage', () => {
     expect(document.querySelector('.ant-menu-item-selected')?.textContent).toContain('成员与 Agent');
     expect(document.querySelector('.ant-breadcrumb')?.textContent).toContain('成员与 Agent');
 
+    // Self-owned wait (DEC-1 on W-101) is deduplicated in Needs Attention rather than listed twice.
+    const attentionRows = page.querySelectorAll('[data-testid^="person-attention-row-"]');
+    const matchingDecisionRows = [...attentionRows].filter((row) => row.textContent?.includes('确认详情页空状态展示文案'));
+    expect(matchingDecisionRows).toHaveLength(1);
+
     // Axe accessibility audit on PersonDetailPage before navigating away.
     const results = await axe(container, { rules: { 'color-contrast': { enabled: false } } });
     expect(results).toHaveNoViolations();
 
-    // Filter tasks to active only.
+    // Switching to All reveals verified historical tasks as well.
+    await user.click(screen.getByRole('button', { name: /全部 \(2\)/ }));
+    expect(page.textContent).toContain('补充接口契约测试');
     await user.click(screen.getByRole('button', { name: /进行中 \(1\)/ }));
     expect(screen.getByTestId('person-task-link-0').textContent).toBe('实现成员详情页');
     expect(screen.queryByText('补充接口契约测试')).toBeNull();
@@ -390,7 +403,7 @@ describe('PersonDetailPage', () => {
     expect(screen.getByTestId('page-person').textContent).toContain('林岳');
   });
 
-  it('displays confirmed numeric KPI counts for pending and blocked items even when another coverage slice is unread', async () => {
+  it('displays confirmed numeric load facts for pending and blocked items even when another coverage slice is unread', async () => {
     const partialModel = makeOverviewModel('demo');
     partialModel.input.approvals = { coverage: 'unread', items: [], reason: 'not-read' } as never;
     partialModel.input.dependencies = { coverage: 'unread', items: [], reason: 'not-read' } as never;
@@ -401,14 +414,26 @@ describe('PersonDetailPage', () => {
 
     const page = await screen.findByTestId('page-person');
     await waitFor(() => expect(page.textContent).toContain('林岳'));
-    const kpiValues = [...page.querySelectorAll('.obs-kpi')].map((node) => ({
-      label: node.querySelector('.obs-kpi-label')?.textContent?.trim(),
-      value: node.querySelector('.obs-kpi-value')?.textContent?.trim(),
-    }));
-    const pendingKpi = kpiValues.find((item) => item.label === '待处理事项');
-    const waitingKpi = kpiValues.find((item) => item.label === '受阻或待上游');
-    expect(Number(pendingKpi?.value)).toBeGreaterThanOrEqual(2);
-    expect(Number(waitingKpi?.value)).toBeGreaterThanOrEqual(1);
+    // Wait-based pending count aligns with MembersPage (2 waits), handoffs surfaced separately (1), blocked (1).
+    expect(screen.getByTestId('person-fact-pending').textContent).toContain('2');
+    expect(screen.getByTestId('person-fact-handoffs').textContent).toContain('1');
+    expect(screen.getByTestId('person-fact-blocked').textContent).toContain('1');
+  });
+
+  it('hides the attention section completely when pending and blocked items are both zero', async () => {
+    const quietModel = makeOverviewModel('demo');
+    quietModel.input.decisions = { coverage: 'complete', items: [] };
+    quietModel.input.reviewRounds = { coverage: 'complete', items: [] };
+    setupPersonMock({
+      overviewResponse: json(quietModel),
+      handoffsResponse: json({ ok: true, result: { protocol_version: 1, data: { items: [], total: 0, next_cursor: null, truncated: false } } }),
+    });
+    renderApp('/people/person-taylor?scope=demo');
+
+    const page = await screen.findByTestId('page-person');
+    await waitFor(() => expect(page.textContent).toContain('林岳'));
+    expect(page.textContent).toContain('当前无待处理或阻塞');
+    expect(page.textContent).not.toContain('需要关注');
   });
 
   it('supports English i18n and compact mobile viewport cleanly', async () => {
@@ -422,7 +447,7 @@ describe('PersonDetailPage', () => {
       const page = await screen.findByTestId('page-person');
       await waitFor(() => expect(page.textContent).toContain('Back to Members & Agents'));
       expect(page.textContent).toContain('Assigned tasks');
-      expect(page.textContent).toContain('Pending handoffs & reviews');
+      expect(page.textContent).toContain('Needs attention');
       expect(findHumanLanguageViolations(page)).toEqual([]);
     } finally {
       viewport.restore();
