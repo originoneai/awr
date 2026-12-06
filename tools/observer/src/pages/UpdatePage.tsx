@@ -4,13 +4,13 @@ import type { TFunction } from 'i18next';
 import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
-import { FreshnessBadge } from '../components/FreshnessBadge';
+import { FreshnessBadge, freshnessIsHealthy } from '../components/FreshnessBadge';
 import { DataTable, type DataTableRow } from '../components/display/DataTable';
 import { Notice } from '../components/display/Notice';
 import { RowList, type RowListItem } from '../components/display/RowList';
 import { Section } from '../components/display/Section';
 import { HealthTag, StatusLamp, healthLampState } from '../components/display/StatusTag';
-import { ArrowLeftIcon, ArrowUpIcon, BuildingIcon } from '../components/icons/prototype-icons';
+import { ArrowLeftIcon } from '../components/icons/prototype-icons';
 import { ObservationForbidden } from '../components/states';
 import {
   buildFactRows,
@@ -849,30 +849,6 @@ export function UpdatePage() {
     );
   }
 
-  // Left block 2: how this sentence rolls up (static non-clickable info rows matching prototype)
-  const rollupItems: RowListItem[] = [
-    {
-      key: 'dept',
-      leading: (
-        <span className="update-ki" aria-hidden="true">
-          <BuildingIcon size={16} />
-        </span>
-      ),
-      title: t('updatePage.rollupDeptTitle'),
-      meta: t('updatePage.rollupDeptDesc'),
-    },
-    {
-      key: 'top',
-      leading: (
-        <span className="update-ki" aria-hidden="true">
-          <ArrowUpIcon size={16} />
-        </span>
-      ),
-      title: t('updatePage.rollupTopTitle'),
-      meta: t('updatePage.rollupTopDesc'),
-    },
-  ];
-
   // Right block 1: previous period
   const previousUpdate = !updatesListQuery.isPending && !updatesListQuery.isError
     ? findPreviousPeriodUpdate(allUpdates, activeRecord)
@@ -1060,12 +1036,6 @@ export function UpdatePage() {
           </div>
 
           {detailPanel}
-
-          <div data-testid="update-rollup">
-            <Section title={t('updatePage.rollupTitle')} className="update-section">
-              <RowList items={rollupItems} />
-            </Section>
-          </div>
         </div>
 
         <div className="update-stackv">
@@ -1087,12 +1057,16 @@ export function UpdatePage() {
         </div>
       </div>
 
-      <footer className="update-coverage-footer" data-testid="update-coverage">
-        {conservativeFreshness ? <FreshnessBadge freshness={conservativeFreshness} /> : null}
-        <div data-testid="update-coverage-summary">
-          {coverageNotes.length > 0 ? coverageNotes.join(' · ') : t('updatePage.coverageComplete')}
-        </div>
-      </footer>
+      {coverageNotes.length > 0 || (conservativeFreshness && !freshnessIsHealthy(conservativeFreshness)) ? (
+        <footer className="update-coverage-footer" data-testid="update-coverage">
+          {conservativeFreshness ? <FreshnessBadge freshness={conservativeFreshness} /> : null}
+          {coverageNotes.length > 0 ? (
+            <div data-testid="update-coverage-summary">
+              {coverageNotes.join(' · ')}
+            </div>
+          ) : null}
+        </footer>
+      ) : null}
     </div>
   );
 }
