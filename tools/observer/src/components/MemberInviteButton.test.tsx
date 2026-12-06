@@ -4,6 +4,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import i18n from '../i18n';
+import { findHumanLanguageViolations } from '../lib/human-language-guard';
 import { RevocationProvider } from '../lib/revocation';
 import { MemberInviteButton } from './MemberInviteButton';
 
@@ -52,6 +53,19 @@ function renderInviteButton(projectKey: string | null = 'alpha') {
   );
 }
 
+function assertDialogHumanLanguageClean(dialog: HTMLElement) {
+  const clone = dialog.cloneNode(true) as HTMLElement;
+  clone.querySelectorAll('[data-invite-command]').forEach((node) => node.remove());
+  expect(findHumanLanguageViolations(clone)).toEqual([]);
+  const text = clone.textContent ?? '';
+  expect(text).not.toContain('PostgreSQL');
+  expect(text).not.toContain('access.manage_project');
+  expect(text).not.toContain('state_digest');
+  expect(text).not.toContain('plan_digest');
+  expect(text).not.toContain('Actor ID');
+  expect(text).not.toContain('Client ID');
+}
+
 afterEach(async () => {
   await act(async () => {
     await i18n.changeLanguage('zh-CN');
@@ -77,7 +91,7 @@ describe('MemberInviteButton', () => {
     expect(calls.some((c) => c.url.includes('/api/team/access'))).toBe(false);
   });
 
-  it('completes the live 2-step preview-and-apply flow, never sends plaintext secrets, reveals real join command once, and clears state on close', async () => {
+  it('completes the live 2-step preview-and-apply flow cleanly with zero protocol leaks and clears secrets on close', async () => {
     const calls: Array<{ url: string; method?: string; headers?: Record<string, string>; rawBody?: string }> = [];
 
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -154,28 +168,35 @@ describe('MemberInviteButton', () => {
     await screen.findByText('Backend stream');
     expect(screen.getByText('Frontend stream')).toBeTruthy();
 
+    const dialog = document.querySelector('dialog.member-invite-dialog') as HTMLElement;
+    assertDialogHumanLanguageClean(dialog);
+
     // Uncheck frontend so only backend is granted.
     await user.click(screen.getByLabelText(/Frontend stream/));
 
-    // Configure member details.
-    await user.type(screen.getByLabelText(/成员 Actor ID/), 'dave');
-    await user.type(screen.getByLabelText(/显示名称/), 'Dave Lin');
-    await user.selectOptions(screen.getByLabelText(/业务角色/), 'developer');
+    // Configure member details with human-first name + optional advanced identifier.
+    await user.type(screen.getByLabelText(/成员姓名/), 'Dave Lin');
+    await user.click(screen.getByTestId('members-invite-advanced-toggle'));
+    await user.type(screen.getByLabelText(/成员账号标识/), 'dave');
+    await user.click(screen.getByTestId('members-invite-role-developer'));
 
     // Step 1 -> Step 2 (preview).
     await user.click(screen.getByTestId('members-invite-preview-btn'));
     const summary = await screen.findByTestId('members-invite-preview-summary');
-    expect(summary.textContent).toContain('Dave Lin (dave)');
-    expect(summary.textContent).toContain('dave-cli');
-    expect(summary.textContent).toContain('developer');
+    assertDialogHumanLanguageClean(dialog);
+    expect(summary.textContent).toContain('Dave Lin');
+    expect(summary.textContent).toContain('开发');
     expect(summary.textContent).toContain('Backend stream');
-    expect(summary.textContent).toContain('11111111…11111111');
-    expect(summary.textContent).toContain('22222222…22222222');
+    expect(summary.textContent).not.toContain('11111111');
+    expect(summary.textContent).not.toContain('22222222');
+    expect(summary.textContent).not.toContain('inv_dave_');
 
     // Step 2 -> Step 3 (apply).
     await user.click(screen.getByTestId('members-invite-confirm-btn'));
     const commandNode = await screen.findByTestId('members-invite-command');
     expect(screen.getByTestId('members-invite-onetime-warning')).toBeTruthy();
+    assertDialogHumanLanguageClean(dialog);
+    expect(dialog.textContent).not.toContain('项目版本');
 
     const commandText = commandNode.textContent || '';
     const match = /^AWR_TEAM_TOKEN=(awr1\.([A-Za-z0-9_-]+)\.([0-9a-f]{64})) awr team join "([^"]+)"$/.exec(commandText);
@@ -240,9 +261,59 @@ describe('MemberInviteButton', () => {
 
     // Reopening starts clean on Step 1 without any leaked command or token.
     await user.click(screen.getByTestId('members-invite-btn'));
-    await screen.findByLabelText(/成员 Actor ID/);
+    await screen.findByLabelText(/成员姓名/);
     expect(screen.queryByTestId('members-invite-command')).toBeNull();
     expect(document.body.textContent ?? '').not.toContain(realBearer);
+  });
+
+  it('derives valid actor_id for CJK names automatically without opening advanced options', async () => {
+    const previewPlans: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/api/team/overview')) return Response.json(LIVE_OVERVIEW);
+      if (url === '/api/team/access/inspect') {
+        return Response.json({
+          ok: true,
+          data: {
+            workstreams: [
+              { id: '01WS0000000000000000000001', external_key: 'backend', authority_version: '1', write: true },
+            ],
+          },
+        });
+      }
+      if (url === '/api/team/access/preview') {
+        const body = JSON.parse(String(init?.body || '{}'));
+        previewPlans.push(body.plan);
+        return Response.json({
+          ok: true,
+          data: {
+            applied: false,
+            state_digest: STATE_DIGEST_1,
+            plan_digest: PLAN_DIGEST_1,
+            current: { actor: null, membership: null, grants: [] },
+            desired: body.plan,
+          },
+        });
+      }
+      return Response.json({ ok: true });
+    }));
+
+    const user = userEvent.setup();
+    renderInviteButton('alpha');
+    await user.click(screen.getByTestId('members-invite-btn'));
+    await screen.findByText(/Backend stream/);
+
+    await user.type(screen.getByLabelText(/成员姓名/), '张伟');
+    await user.click(screen.getByTestId('members-invite-preview-btn'));
+    await screen.findByTestId('members-invite-preview-summary');
+
+    expect(previewPlans[0]).toMatchObject({
+      subject: {
+        id: expect.stringMatching(/^member-[0-9a-f]{6}$/),
+        display_name: '张伟',
+      },
+      subject_client_id: expect.stringMatching(/^member-[0-9a-f]{6}-cli$/),
+    });
   });
 
   it('maps supervisor, observer, and reviewer roles to server-valid AdminAccessPlan fields', async () => {
@@ -280,15 +351,15 @@ describe('MemberInviteButton', () => {
     const user = userEvent.setup();
     renderInviteButton('alpha');
 
-    for (const [actor, role] of [
+    for (const [name, role] of [
       ['sup1', 'supervisor'],
       ['obs1', 'observer'],
       ['rev1', 'reviewer'],
     ] as const) {
       await user.click(screen.getByTestId('members-invite-btn'));
-      await screen.findByText('Backend stream');
-      await user.type(screen.getByLabelText(/成员 Actor ID/), actor);
-      await user.selectOptions(screen.getByLabelText(/业务角色/), role);
+      await screen.findByText(/Backend stream/);
+      await user.type(screen.getByLabelText(/成员姓名/), name);
+      await user.click(screen.getByTestId(`members-invite-role-${role}`));
       await user.click(screen.getByTestId('members-invite-preview-btn'));
       await screen.findByTestId('members-invite-preview-summary');
       await user.click(screen.getByTestId('members-invite-close-btn'));
@@ -315,7 +386,7 @@ describe('MemberInviteButton', () => {
     });
   });
 
-  it('clearly informs non-admin members when Forbidden is returned', async () => {
+  it('clearly informs non-admin members in plain human language when Forbidden is returned', async () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.startsWith('/api/team/overview')) return Response.json(LIVE_OVERVIEW);
@@ -330,7 +401,9 @@ describe('MemberInviteButton', () => {
     await user.click(screen.getByTestId('members-invite-btn'));
 
     const banner = await screen.findByTestId('members-invite-forbidden');
-    expect(banner.textContent).toContain('access.manage_project');
+    expect(banner.textContent).toContain('项目管理员');
+    expect(banner.textContent).not.toContain('access.manage_project');
+    assertDialogHumanLanguageClean(document.querySelector('dialog.member-invite-dialog') as HTMLElement);
     expect(screen.queryByTestId('members-invite-preview-btn')).toBeNull();
   });
 
@@ -339,6 +412,7 @@ describe('MemberInviteButton', () => {
     let previewCount = 0;
     let applyCount = 0;
     const previewVersions: string[] = [];
+    const appliedExpectedStates: string[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.startsWith('/api/team/overview')) return Response.json(LIVE_OVERVIEW);
@@ -370,10 +444,11 @@ describe('MemberInviteButton', () => {
       }
       if (url === '/api/team/access/apply') {
         applyCount += 1;
+        const body = JSON.parse(String(init?.body || '{}'));
+        appliedExpectedStates.push(body.expected_state);
         if (applyCount === 1) {
           return Response.json({ ok: false, error: { code: 'StateMismatch', message: 'state changed' } });
         }
-        const body = JSON.parse(String(init?.body || '{}'));
         return Response.json({
           ok: true,
           data: {
@@ -388,8 +463,8 @@ describe('MemberInviteButton', () => {
     const user = userEvent.setup();
     renderInviteButton('alpha');
     await user.click(screen.getByTestId('members-invite-btn'));
-    await screen.findByText('Backend stream');
-    await user.type(screen.getByLabelText(/成员 Actor ID/), 'eve');
+    await screen.findByText(/Backend stream/);
+    await user.type(screen.getByLabelText(/成员姓名/), 'eve');
     await user.click(screen.getByTestId('members-invite-preview-btn'));
     await screen.findByTestId('members-invite-preview-summary');
 
@@ -398,13 +473,13 @@ describe('MemberInviteButton', () => {
 
     await user.click(screen.getByTestId('members-invite-repreview-btn'));
     await waitFor(() => {
-      expect(screen.getByTestId('members-invite-preview-summary').textContent).toContain('33333333…33333333');
+      expect(previewVersions).toEqual(['1', '2']);
     });
-    expect(previewVersions).toEqual(['1', '2']);
 
     await user.click(screen.getByTestId('members-invite-confirm-btn'));
     const command = await screen.findByTestId('members-invite-command');
     expect(command.textContent).toMatch(/^AWR_TEAM_TOKEN=awr1\./);
+    expect(appliedExpectedStates).toEqual([STATE_DIGEST_1, STATE_DIGEST_2]);
   });
 
   it('recovers an uncertain apply via /api/team/access/outcome', async () => {
@@ -456,8 +531,8 @@ describe('MemberInviteButton', () => {
     const user = userEvent.setup();
     renderInviteButton('alpha');
     await user.click(screen.getByTestId('members-invite-btn'));
-    await screen.findByText('Backend stream');
-    await user.type(screen.getByLabelText(/成员 Actor ID/), 'frank');
+    await screen.findByText(/Backend stream/);
+    await user.type(screen.getByLabelText(/成员姓名/), 'frank');
     await user.click(screen.getByTestId('members-invite-preview-btn'));
     await screen.findByTestId('members-invite-preview-summary');
 
@@ -469,7 +544,7 @@ describe('MemberInviteButton', () => {
     expect(command.textContent).toMatch(/^AWR_TEAM_TOKEN=awr1\./);
   });
 
-  it('shows an honest demo simulation banner and never pretends a real token was issued in demo mode', async () => {
+  it('shows an honest demo simulation banner in both zh-CN and en-US with zero human-language violations', async () => {
     const requests: string[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -525,19 +600,26 @@ describe('MemberInviteButton', () => {
     }));
 
     const user = userEvent.setup();
+    await act(async () => {
+      await i18n.changeLanguage('en-US');
+    });
     renderInviteButton('demo');
     await user.click(screen.getByTestId('members-invite-btn'));
 
     const demoBanner = await screen.findByTestId('members-invite-demo-banner');
-    expect(demoBanner.textContent).toContain('演示模式');
-    expect(demoBanner.textContent).toContain('PostgreSQL');
+    expect(demoBanner.textContent).toContain('Demo mode');
+    expect(demoBanner.textContent).not.toContain('PostgreSQL');
+    const dialog = document.querySelector('dialog.member-invite-dialog') as HTMLElement;
+    assertDialogHumanLanguageClean(dialog);
 
-    await user.type(screen.getByLabelText(/成员 Actor ID/), 'guest');
+    await user.type(screen.getByLabelText(/Member name/), 'Guest User');
     await user.click(screen.getByTestId('members-invite-preview-btn'));
     await screen.findByTestId('members-invite-preview-summary');
+    assertDialogHumanLanguageClean(dialog);
 
     await user.click(screen.getByTestId('members-invite-confirm-btn'));
     const command = await screen.findByTestId('members-invite-command');
+    assertDialogHumanLanguageClean(dialog);
     expect(command.textContent).toContain('AWR_TEAM_TOKEN=<DEMO_ONLY_NOT_ISSUED>');
     expect(command.textContent).not.toContain('awr1.');
     expect(screen.queryByTestId('members-invite-onetime-warning')).toBeNull();

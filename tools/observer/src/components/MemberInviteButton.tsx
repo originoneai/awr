@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Button } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { ApiError, apiPost } from '../lib/api';
 import { overviewQueryOptions, queryKeys } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CircleXIcon,
+  CopyIcon,
+  TriangleAlertIcon,
+  UsersIcon,
+} from './icons/prototype-icons';
+import './MemberInviteButton.css';
 
 type InviteBusinessRole = 'developer' | 'reviewer' | 'supervisor' | 'observer';
 type InviteStep = 'configure' | 'preview' | 'issued';
@@ -143,6 +154,8 @@ interface AccessOutcomeResponse {
   };
 }
 
+const ROLE_ORDER: readonly InviteBusinessRole[] = ['developer', 'reviewer', 'supervisor', 'observer'];
+
 const CONFLICT_CODES = new Set([
   'PreconditionsChanged',
   'RevisionConflict',
@@ -158,74 +171,30 @@ const UNCERTAIN_CODES = new Set([
   'Busy',
 ]);
 
-function IconAlert({ size = 14 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <circle cx="12" cy="12" r="10" />
-      <line x1="12" y1="8" x2="12" y2="12" />
-      <line x1="12" y1="16" x2="12.01" y2="16" />
-    </svg>
-  );
-}
-
-function IconCheck({ size = 12 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <polyline points="20 6 9 17 4 12" />
-    </svg>
-  );
-}
-
-function IconCopy({ size = 12 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-    </svg>
-  );
-}
-
-function IconShield({ size = 14 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-    </svg>
-  );
-}
-
-function IconUserPlus({ size = 14 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-      <circle cx="8.5" cy="7" r="4" />
-      <line x1="20" y1="8" x2="20" y2="14" />
-      <line x1="23" y1="11" x2="17" y2="11" />
-    </svg>
-  );
-}
-
-function IconX({ size = 15 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <line x1="18" y1="6" x2="6" y2="18" />
-      <line x1="6" y1="6" x2="18" y2="18" />
-    </svg>
-  );
-}
-
 function randomHex(byteCount: number): string {
   const bytes = new Uint8Array(byteCount);
   globalThis.crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function sanitizeIdStem(raw: string): string {
-  const cleaned = raw
+function asciiStem(raw: string): string {
+  return raw
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return (cleaned || 'member').slice(0, 24);
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24);
+}
+
+function sanitizeIdStem(raw: string): string {
+  return asciiStem(raw) || 'member';
+}
+
+function deriveActorId(displayName: string, customActorId: string, fallbackSeed: string): string {
+  const explicit = customActorId.trim();
+  if (explicit) return explicit;
+  const stem = asciiStem(displayName);
+  return stem || fallbackSeed;
 }
 
 function defaultClientIdFor(actorId: string): string {
@@ -329,11 +298,6 @@ function buildJoinCommand(params: {
   return `AWR_TEAM_TOKEN=${params.bearerOrPlaceholder} awr team join "${params.mcpUrl}?${query.toString()}"`;
 }
 
-function shortDigest(digest: string | undefined): string {
-  if (!digest) return '—';
-  return digest.length > 16 ? `${digest.slice(0, 8)}…${digest.slice(-8)}` : digest;
-}
-
 function normalizeWorkstreams(
   raw: Array<{
     id?: string;
@@ -382,8 +346,7 @@ export interface MemberInviteButtonProps {
 }
 
 export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
-  const { i18n } = useTranslation();
-  const isEn = i18n.language.toLowerCase().startsWith('en');
+  const { t } = useTranslation();
   const queryClient = useQueryClient();
   const { revoked } = useRevocation();
   const overview = useQuery({
@@ -392,10 +355,10 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
   });
 
   const headingId = useId();
+  const nameFieldId = useId();
+  const nameErrorId = useId();
   const actorFieldId = useId();
   const actorErrorId = useId();
-  const displayNameFieldId = useId();
-  const roleFieldId = useId();
   const clientFieldId = useId();
   const clientErrorId = useId();
   const workstreamsErrorId = useId();
@@ -417,10 +380,13 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
   const [workstreams, setWorkstreams] = useState<ManageableWorkstream[]>([]);
   const [selectedWorkstreamIds, setSelectedWorkstreamIds] = useState<string[]>([]);
 
-  const [actorId, setActorId] = useState('');
   const [displayName, setDisplayName] = useState('');
+  const [customActorId, setCustomActorId] = useState('');
+  const [customClientId, setCustomClientId] = useState('');
+  const [fallbackActorSeed, setFallbackActorSeed] = useState('member-000000');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [role, setRole] = useState<InviteBusinessRole>('developer');
-  const [clientId, setClientId] = useState('');
+  const [touchedName, setTouchedName] = useState(false);
   const [touchedActor, setTouchedActor] = useState(false);
   const [touchedClient, setTouchedClient] = useState(false);
   const [attemptedSubmit, setAttemptedSubmit] = useState(false);
@@ -431,7 +397,6 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
   const [previewData, setPreviewData] = useState<AccessPreviewData | null>(null);
   const [requestId, setRequestId] = useState<string | null>(null);
   const [issuedCommand, setIssuedCommand] = useState<string | null>(null);
-  const [applyReceipt, setApplyReceipt] = useState<AccessApplyReceipt | null>(null);
   const [replayedApply, setReplayedApply] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -441,7 +406,6 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
     setPreviewData(null);
     setRequestId(null);
     setIssuedCommand(null);
-    setApplyReceipt(null);
     setReplayedApply(false);
     setCopied(false);
     if (copyTimerRef.current) {
@@ -463,16 +427,18 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
     setErrorMessage(null);
     setWorkstreams([]);
     setSelectedWorkstreamIds([]);
-    setActorId('');
     setDisplayName('');
+    setCustomActorId('');
+    setCustomClientId('');
+    setFallbackActorSeed(`member-${randomHex(3)}`);
+    setAdvancedOpen(false);
     setRole('developer');
-    setClientId('');
+    setTouchedName(false);
     setTouchedActor(false);
     setTouchedClient(false);
     setAttemptedSubmit(false);
   }, [clearSecretAndPreview]);
 
-  // Clear plaintext token on unmount or session revocation.
   useEffect(() => () => {
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
   }, []);
@@ -498,7 +464,7 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
     }
   }, [open]);
 
-  // Safari fallback for light-dismiss on steps 1 & 2 (disabled on step 3 when showing a live one-time token).
+  // Safari fallback for light-dismiss on steps 1 & 2 (disabled on step 3 when showing a live one-time key).
   useEffect(() => {
     const dialog = dialogRef.current;
     const allowBackdropClose = step !== 'issued' || isDemoMode;
@@ -583,25 +549,17 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
         if (err.code === 'Forbidden') {
           setAccessDenied(true);
           setErrorCode('Forbidden');
-          setErrorMessage(
-            isEn
-              ? 'Your account lacks access.manage_project permission on this project.'
-              : '当前账号缺少项目成员授权管理权限（access.manage_project），仅项目管理员可邀请成员。',
-          );
+          setErrorMessage(t('memberInvite.forbiddenBody'));
         } else if (err.code === 'Unauthenticated' || err.code === 'SessionExpired') {
           setErrorCode(err.code);
-          setErrorMessage(
-            isEn
-              ? 'Your session has expired. Sign in again before inviting members.'
-              : '登录状态已失效，请重新登录后再邀请成员。',
-          );
+          setErrorMessage(t('memberInvite.sessionExpired'));
         } else {
           setErrorCode(err.code);
-          setErrorMessage(err.message);
+          setErrorMessage(t('memberInvite.loadFailed'));
         }
       } else {
         setErrorCode('UnknownError');
-        setErrorMessage(isEn ? 'Failed to load project access permissions.' : '无法读取项目授权上下文。');
+        setErrorMessage(t('memberInvite.loadFailed'));
       }
       return null;
     } finally {
@@ -609,7 +567,7 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
         setInspecting(false);
       }
     }
-  }, [projectKey, overview.data?.workstreams, isEn]);
+  }, [projectKey, overview.data?.workstreams, t]);
 
   const handleOpen = () => {
     resetAllState();
@@ -638,39 +596,42 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
     return `${origin}/v1/projects/${encodeURIComponent(key)}/mcp`;
   }, [overview.data?.mcp_url, projectKey]);
 
-  const trimmedActorId = actorId.trim();
-  const effectiveClientId = clientId.trim() || (trimmedActorId ? defaultClientIdFor(trimmedActorId) : '');
+  const trimmedName = displayName.trim();
+  const trimmedCustomActor = customActorId.trim();
+  const effectiveActorId = deriveActorId(trimmedName, trimmedCustomActor, fallbackActorSeed);
+  const effectiveClientId = customClientId.trim() || defaultClientIdFor(effectiveActorId);
+
+  const nameValidationError = useMemo(() => {
+    if (!touchedName && !attemptedSubmit) return null;
+    if (!trimmedName && !trimmedCustomActor) {
+      return t('memberInvite.nameRequired');
+    }
+    return null;
+  }, [touchedName, attemptedSubmit, trimmedName, trimmedCustomActor, t]);
 
   const actorValidationError = useMemo(() => {
     if (!touchedActor && !attemptedSubmit) return null;
-    if (!trimmedActorId) {
-      return isEn ? 'Actor ID is required.' : '请输入成员 Actor ID。';
-    }
-    if (!isValidIdentifier(trimmedActorId)) {
-      return isEn
-        ? 'Actor ID must be 1–128 characters with no spaces or control characters.'
-        : 'Actor ID 长度需为 1–128 个字符，且不能包含空白或控制字符。';
+    if (trimmedCustomActor && !isValidIdentifier(trimmedCustomActor)) {
+      return t('memberInvite.customActorInvalid');
     }
     return null;
-  }, [touchedActor, attemptedSubmit, trimmedActorId, isEn]);
+  }, [touchedActor, attemptedSubmit, trimmedCustomActor, t]);
 
   const clientValidationError = useMemo(() => {
     if (!touchedClient && !attemptedSubmit) return null;
-    if (clientId.trim() && !isValidIdentifier(clientId)) {
-      return isEn
-        ? 'Client ID must be 1–128 characters with no spaces or control characters.'
-        : 'Client ID 长度需为 1–128 个字符，且不能包含空白或控制字符。';
+    if (customClientId.trim() && !isValidIdentifier(customClientId)) {
+      return t('memberInvite.customClientInvalid');
     }
     return null;
-  }, [touchedClient, attemptedSubmit, clientId, isEn]);
+  }, [touchedClient, attemptedSubmit, customClientId, t]);
 
   const workstreamsValidationError = useMemo(() => {
     if (!attemptedSubmit) return null;
     if (workstreams.length > 0 && selectedWorkstreamIds.length === 0) {
-      return isEn ? 'Select at least one workstream.' : '请至少选择一个授权工作线。';
+      return t('memberInvite.workstreamsRequired');
     }
     return null;
-  }, [attemptedSubmit, workstreams.length, selectedWorkstreamIds.length, isEn]);
+  }, [attemptedSubmit, workstreams.length, selectedWorkstreamIds.length, t]);
 
   const selectedWorkstreams = useMemo(
     () => workstreams.filter((ws) => selectedWorkstreamIds.includes(ws.id)),
@@ -684,11 +645,13 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
     setErrorMessage(null);
 
     try {
-      const { credentialId, bearer, secretHash } = await generateBrowserCredential(trimmedActorId);
-      const nextClientId = clientId.trim() || defaultClientIdFor(trimmedActorId);
+      const nextActorId = deriveActorId(trimmedName, trimmedCustomActor, fallbackActorSeed);
+      const nextDisplayName = trimmedName || nextActorId;
+      const nextClientId = customClientId.trim() || defaultClientIdFor(nextActorId);
+      const { credentialId, bearer, secretHash } = await generateBrowserCredential(nextActorId);
       const plan = buildAdminAccessPlan({
-        actorId: trimmedActorId,
-        displayName: displayName.trim() || trimmedActorId,
+        actorId: nextActorId,
+        displayName: nextDisplayName,
         clientId: nextClientId,
         businessRole: role,
         workstreams: overrideWorkstreams ?? selectedWorkstreams,
@@ -714,36 +677,42 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
       if (err instanceof ApiError) {
         if (err.code === 'Forbidden') {
           setAccessDenied(true);
+          setErrorCode('Forbidden');
+          setErrorMessage(t('memberInvite.forbiddenBody'));
+        } else if (err.code === 'Unauthenticated' || err.code === 'SessionExpired') {
+          setErrorCode(err.code);
+          setErrorMessage(t('memberInvite.sessionExpired'));
+        } else {
+          setErrorCode(err.code);
+          setErrorMessage(t('memberInvite.previewFailed'));
         }
-        setErrorCode(err.code);
-        setErrorMessage(
-          err.code === 'Forbidden'
-            ? (isEn
-                ? 'Your account lacks access.manage_project permission to preview or grant access.'
-                : '当前账号缺少 access.manage_project 权限，无法预览或签发成员凭证。')
-            : err.message,
-        );
       } else {
         setErrorCode('UnknownError');
-        setErrorMessage(isEn ? 'Failed to generate access preview.' : '生成变更预览失败，请稍后重试。');
+        setErrorMessage(t('memberInvite.previewFailed'));
       }
     } finally {
       setSubmitting(false);
     }
-  }, [projectKey, trimmedActorId, clientId, displayName, role, selectedWorkstreams, isEn]);
+  }, [projectKey, trimmedName, trimmedCustomActor, fallbackActorSeed, customClientId, role, selectedWorkstreams, t]);
 
   const handlePreviewSubmit = (event: React.FormEvent) => {
     event.preventDefault();
     setAttemptedSubmit(true);
     if (!projectKey || accessDenied || inspecting || submitting) return;
-    if (!isValidIdentifier(trimmedActorId)) return;
-    if (clientId.trim() && !isValidIdentifier(clientId)) return;
+    if (!trimmedName && !trimmedCustomActor) return;
+    if (trimmedCustomActor && !isValidIdentifier(trimmedCustomActor)) {
+      setAdvancedOpen(true);
+      return;
+    }
+    if (customClientId.trim() && !isValidIdentifier(customClientId)) {
+      setAdvancedOpen(true);
+      return;
+    }
     if (workstreams.length > 0 && selectedWorkstreamIds.length === 0) return;
     void runPreview();
   };
 
   const finalizeIssuedCommand = useCallback((
-    receipt: AccessApplyReceipt | null,
     replayed: boolean,
     demo: boolean,
   ) => {
@@ -757,7 +726,6 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
       workstreamIds: pendingPlan.grants.map((g) => g.workstream_id),
     });
     setIsDemoMode(demo);
-    setApplyReceipt(receipt);
     setReplayedApply(replayed);
     setPendingBearer(null);
     setIssuedCommand(command);
@@ -774,7 +742,7 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
     if (!projectKey || !pendingPlan || !previewData || !requestId || submitting) return;
     if (!isDemoMode && !pendingBearer) {
       setErrorCode('InvalidState');
-      setErrorMessage(isEn ? 'Pending credential was cleared; regenerate preview.' : '待签发密钥已清空，请重新生成预览。');
+      setErrorMessage(t('memberInvite.stateCleared'));
       return;
     }
     setSubmitting(true);
@@ -791,37 +759,29 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
         plan: pendingPlan,
       });
       const demo = response.demo === true || response.data?.demo === true;
-      finalizeIssuedCommand(response.data?.receipt ?? null, response.data?.replayed === true, demo);
+      finalizeIssuedCommand(response.data?.replayed === true, demo);
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.code === 'Forbidden') {
           setAccessDenied(true);
-        }
-        setErrorCode(err.code);
-        if (err.code === 'Forbidden') {
-          setErrorMessage(
-            isEn
-              ? 'Your account lacks access.manage_project permission to apply this access plan.'
-              : '当前账号缺少 access.manage_project 权限，无法提交成员授权变更。',
-          );
+          setErrorCode('Forbidden');
+          setErrorMessage(t('memberInvite.forbiddenBody'));
+        } else if (err.code === 'Unauthenticated' || err.code === 'SessionExpired') {
+          setErrorCode(err.code);
+          setErrorMessage(t('memberInvite.sessionExpired'));
         } else if (CONFLICT_CODES.has(err.code)) {
-          setErrorMessage(
-            isEn
-              ? 'Project access state changed since preview. Regenerate preview before applying.'
-              : '项目权限状态或工作线版本已变化，请重新生成预览后再确认下发。',
-          );
+          setErrorCode(err.code);
+          setErrorMessage(t('memberInvite.conflictMessage'));
         } else if (UNCERTAIN_CODES.has(err.code)) {
-          setErrorMessage(
-            isEn
-              ? 'The apply request outcome is uncertain. Check the recorded outcome or safely retry with the same request.'
-              : '提交结果暂不确定，可先核对服务端提交结果，或使用同一请求安全重试。',
-          );
+          setErrorCode(err.code);
+          setErrorMessage(t('memberInvite.uncertainMessage'));
         } else {
-          setErrorMessage(err.message);
+          setErrorCode(err.code);
+          setErrorMessage(t('memberInvite.applyFailed'));
         }
       } else {
         setErrorCode('UnknownError');
-        setErrorMessage(isEn ? 'Failed to apply member access plan.' : '确认下发成员凭证失败。');
+        setErrorMessage(t('memberInvite.applyFailed'));
       }
     } finally {
       setSubmitting(false);
@@ -841,23 +801,14 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
       });
       const demo = response.demo === true || response.data?.demo === true;
       if (response.data?.outcome === 'committed') {
-        finalizeIssuedCommand(response.data.receipt ?? null, true, demo);
+        finalizeIssuedCommand(true, demo);
       } else {
         setErrorCode('OutcomeUnknown');
-        setErrorMessage(
-          isEn
-            ? 'No committed receipt was found for this request yet. You can safely retry confirmation.'
-            : '服务端尚未记录该请求的提交结果，可以安全重试确认。',
-        );
+        setErrorMessage(t('memberInvite.outcomeNotFound'));
       }
     } catch (err) {
-      if (err instanceof ApiError) {
-        setErrorCode(err.code);
-        setErrorMessage(err.message);
-      } else {
-        setErrorCode('UnknownError');
-        setErrorMessage(isEn ? 'Could not check request outcome.' : '核对提交结果失败。');
-      }
+      setErrorCode(err instanceof ApiError ? err.code : 'UnknownError');
+      setErrorMessage(t('memberInvite.outcomeCheckFailed'));
     } finally {
       setCheckingOutcome(false);
     }
@@ -900,47 +851,24 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
 
   const isConflict = errorCode !== null && CONFLICT_CODES.has(errorCode);
   const isUncertain = errorCode !== null && UNCERTAIN_CODES.has(errorCode);
-  const roleOptions: Array<{ value: InviteBusinessRole; label: string }> = [
-    {
-      value: 'developer',
-      label: isEn
-        ? 'developer (claim, build, submit review, propose plans)'
-        : 'developer（开发：认领、开发、提交评审与规划建议）',
-    },
-    {
-      value: 'reviewer',
-      label: isEn
-        ? 'reviewer (independent review decisions)'
-        : 'reviewer（评审：独立评审裁决）',
-    },
-    {
-      value: 'supervisor',
-      label: isEn
-        ? 'supervisor (assign work and approve plans)'
-        : 'supervisor（主管：任务指派与计划审批）',
-    },
-    {
-      value: 'observer',
-      label: isEn
-        ? 'observer (read-only observation)'
-        : 'observer（观察者：只读观察）',
-    },
-  ];
-
+  const stepNumber = step === 'configure' ? 1 : step === 'preview' ? 2 : 3;
   const dialogClosedBy = step === 'issued' && !isDemoMode ? 'closerequest' : 'any';
+
+  const singleWorkstream = workstreams.length === 1 ? workstreams[0] : null;
+  const pendingRoleKey: InviteBusinessRole = pendingPlan?.business_roles[0] ?? role;
 
   return (
     <>
-      <button
-        type="button"
+      <Button
+        type="primary"
         data-testid="members-invite-btn"
         disabled={revoked}
         onClick={handleOpen}
-        className="lm-press inline-flex h-[32px] items-center gap-1.5 rounded-lg bg-[var(--lm-accent)] px-3 text-[12.5px] font-semibold text-white disabled:opacity-50"
+        className="member-invite-trigger"
+        icon={<UsersIcon size={14} />}
       >
-        <IconUserPlus size={14} />
-        <span>{isEn ? 'Invite member' : '邀请成员'}</span>
-      </button>
+        {t('memberInvite.trigger')}
+      </Button>
 
       {open ? (
         <dialog
@@ -951,67 +879,33 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
             resetAllState();
             setOpen(false);
           }}
-          className="lm-observer-dialog"
+          className="member-invite-dialog"
         >
-          <div className="flex items-start justify-between gap-4 border-b border-[var(--lm-hairline)] px-5 py-4">
-            <div>
-              <h2 id={headingId} className="m-0 text-[15px] font-semibold">
-                {isEn ? 'Invite member & issue access' : '邀请成员并签发访问凭证'}
+          <div className="member-invite-head">
+            <div className="member-invite-head-main">
+              <h2 id={headingId} className="member-invite-title">
+                {t('memberInvite.dialogTitle')}
               </h2>
-              <p className="mt-1 mb-0 text-[12px] text-[var(--craft-color-ink-muted)]">
-                {isEn
-                  ? 'Preview access changes first, then confirm to issue a one-time awr team join command.'
-                  : '先预览并校验权限变更，确认后再签发一次性 awr team join 入组命令。'}
-              </p>
+              <span className="member-invite-step">
+                {t('memberInvite.stepCounter', { current: stepNumber, total: 3 })}
+              </span>
             </div>
             <button
               type="button"
               data-testid="members-invite-close-btn"
               onClick={handleClose}
-              aria-label={isEn ? 'Close dialog' : '关闭弹窗'}
-              className="lm-press inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--craft-color-ink-muted)] hover:bg-black/5"
+              aria-label={t('memberInvite.closeAria')}
+              className="member-invite-close"
             >
-              <IconX size={15} />
+              <CircleXIcon size={16} />
             </button>
           </div>
 
-          <div className="border-b border-[var(--lm-hairline)] px-5 py-2.5">
-            <ol className="m-0 flex list-none items-center gap-2 p-0 text-[11.5px]">
-              {([
-                { key: 'configure', label: isEn ? '1. Configure' : '1. 配置权限' },
-                { key: 'preview', label: isEn ? '2. Review preview' : '2. 校验预览' },
-                { key: 'issued', label: isEn ? '3. One-time command' : '3. 一次性命令' },
-              ] as const).map((item) => {
-                const active = step === item.key;
-                return (
-                  <li
-                    key={item.key}
-                    aria-current={active ? 'step' : undefined}
-                    className={`rounded-full px-2.5 py-0.5 font-medium ${
-                      active
-                        ? 'bg-[var(--lm-accent)] text-white'
-                        : 'bg-black/5 text-[var(--craft-color-ink-muted)] dark:bg-white/10'
-                    }`}
-                  >
-                    {item.label}
-                  </li>
-                );
-              })}
-            </ol>
-          </div>
-
-          <div className="space-y-4 p-5">
+          <div className="member-invite-body">
             {!projectKey ? (
-              <div
-                role="alert"
-                className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-[12.5px]"
-              >
-                <IconAlert size={15} />
-                <span>
-                  {isEn
-                    ? 'Select a project before inviting members.'
-                    : '请先选择一个项目，再邀请成员。'}
-                </span>
+              <div role="alert" className="member-invite-banner member-invite-banner--warning">
+                <TriangleAlertIcon size={15} />
+                <span>{t('memberInvite.selectProjectFirst')}</span>
               </div>
             ) : null}
 
@@ -1019,18 +913,12 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
               <div
                 data-testid="members-invite-demo-banner"
                 role="status"
-                className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-[12px] leading-5"
+                className="member-invite-banner member-invite-banner--warning"
               >
-                <IconAlert size={15} />
+                <TriangleAlertIcon size={15} />
                 <div>
-                  <div className="font-semibold">
-                    {isEn ? 'Demo simulation mode — no real token will be issued' : '演示模式：不会签发真实访问令牌'}
-                  </div>
-                  <div className="mt-0.5 text-[var(--craft-color-ink-muted)]">
-                    {isEn
-                      ? 'This walkthrough runs against local demo fixtures only. No member, role, or credential is written to PostgreSQL.'
-                      : '当前连接的是本地演示数据，以下预览与确认仅用于流程演示，不会生成真实凭证，也不会写入 PostgreSQL 数据库。'}
-                  </div>
+                  <div className="member-invite-banner-title">{t('memberInvite.demoTitle')}</div>
+                  <div className="member-invite-banner-desc">{t('memberInvite.demoBody')}</div>
                 </div>
               </div>
             ) : null}
@@ -1039,14 +927,12 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
               <div
                 data-testid="members-invite-forbidden"
                 role="alert"
-                className="flex items-start gap-2 rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-[12.5px] leading-5"
+                className="member-invite-banner member-invite-banner--error"
               >
-                <IconAlert size={15} />
+                <TriangleAlertIcon size={15} />
                 <div>
-                  <div className="font-semibold">
-                    {isEn ? 'Administrator permission required' : '缺少项目授权管理权限'}
-                  </div>
-                  <div className="mt-0.5">{errorMessage}</div>
+                  <div className="member-invite-banner-title">{t('memberInvite.forbiddenTitle')}</div>
+                  <div className="member-invite-banner-desc">{errorMessage}</div>
                 </div>
               </div>
             ) : null}
@@ -1055,374 +941,341 @@ export function MemberInviteButton({ projectKey }: MemberInviteButtonProps) {
               <div
                 data-testid={isConflict ? 'members-invite-conflict' : 'members-invite-error'}
                 role="alert"
-                className="space-y-2 rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-[12.5px] leading-5"
+                className="member-invite-banner member-invite-banner--error"
               >
-                <div className="flex items-start gap-2">
-                  <IconAlert size={15} />
-                  <span>{errorMessage}</span>
-                </div>
-                {isConflict && step === 'preview' ? (
-                  <button
-                    type="button"
-                    data-testid="members-invite-repreview-btn"
-                    disabled={submitting}
-                    onClick={() => void handleRepreview()}
-                    className="lm-press inline-flex items-center gap-1.5 rounded-lg border border-current px-3 py-1 text-[12px] font-medium"
-                  >
-                    {isEn ? 'Regenerate preview' : '重新生成预览'}
-                  </button>
-                ) : null}
-                {isUncertain && step === 'preview' && requestId ? (
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      data-testid="members-invite-outcome-btn"
-                      disabled={checkingOutcome || submitting}
-                      onClick={() => void handleCheckOutcome()}
-                      className="lm-press inline-flex items-center gap-1.5 rounded-lg border border-current px-3 py-1 text-[12px] font-medium"
-                    >
-                      {checkingOutcome
-                        ? (isEn ? 'Checking outcome…' : '正在核对…')
-                        : (isEn ? 'Check recorded outcome' : '核对提交结果')}
-                    </button>
+                <TriangleAlertIcon size={15} />
+                <div>
+                  <div>{errorMessage}</div>
+                  <div className="member-invite-banner-actions">
+                    {isConflict && step === 'preview' ? (
+                      <Button
+                        size="small"
+                        data-testid="members-invite-repreview-btn"
+                        disabled={submitting}
+                        onClick={() => void handleRepreview()}
+                      >
+                        {t('memberInvite.repreview')}
+                      </Button>
+                    ) : null}
+                    {isUncertain && step === 'preview' && requestId ? (
+                      <Button
+                        size="small"
+                        data-testid="members-invite-outcome-btn"
+                        disabled={checkingOutcome || submitting}
+                        onClick={() => void handleCheckOutcome()}
+                      >
+                        {checkingOutcome ? t('memberInvite.checkingOutcome') : t('memberInvite.checkOutcome')}
+                      </Button>
+                    ) : null}
+                    {step === 'configure' && !inspecting && !accessDenied ? (
+                      <Button size="small" onClick={() => void loadAccessContext()}>
+                        {t('memberInvite.retryLoad')}
+                      </Button>
+                    ) : null}
                   </div>
-                ) : null}
-                {step === 'configure' && !inspecting && !accessDenied ? (
-                  <button
-                    type="button"
-                    onClick={() => void loadAccessContext()}
-                    className="lm-press inline-flex items-center gap-1.5 rounded-lg border border-current px-3 py-1 text-[12px] font-medium"
-                  >
-                    {isEn ? 'Retry loading permissions' : '重试加载权限上下文'}
-                  </button>
-                ) : null}
+                </div>
               </div>
             ) : null}
 
             {step === 'configure' && projectKey && !accessDenied ? (
-              <form onSubmit={handlePreviewSubmit} noValidate className="space-y-4">
+              <form onSubmit={handlePreviewSubmit} noValidate className="member-invite-form">
                 {inspecting ? (
-                  <div
-                    data-testid="members-invite-loading"
-                    className="rounded-xl border border-[var(--lm-hairline)] bg-black/5 px-3 py-2.5 text-[12px] text-[var(--craft-color-ink-muted)] dark:bg-white/5"
-                  >
-                    {isEn ? 'Checking project access permissions and workstreams…' : '正在校验项目授权权限与可用工作线…'}
+                  <div data-testid="members-invite-loading" className="member-invite-loading">
+                    {t('memberInvite.checkingPermissions')}
                   </div>
                 ) : null}
 
-                <div className="space-y-1.5">
-                  <label htmlFor={actorFieldId} className="block text-[12px] font-medium text-[var(--craft-color-ink-muted)]">
-                    {isEn ? 'Actor ID' : '成员 Actor ID'} <span aria-hidden="true">*</span>
+                <div className="member-invite-field">
+                  <label htmlFor={nameFieldId} className="member-invite-label">
+                    {t('memberInvite.nameLabel')}
+                    <span className="member-invite-required" aria-hidden="true">*</span>
                   </label>
                   <input
-                    id={actorFieldId}
+                    id={nameFieldId}
                     type="text"
                     required
                     autoFocus
-                    value={actorId}
-                    aria-invalid={actorValidationError ? true : undefined}
-                    aria-describedby={actorValidationError ? actorErrorId : undefined}
-                    onChange={(e) => setActorId(e.target.value)}
-                    onBlur={() => setTouchedActor(true)}
-                    placeholder={isEn ? 'e.g. dave' : '例如：dave'}
-                    className="w-full rounded-lg border border-[var(--lm-hairline)] bg-transparent px-3 py-2 text-[13px] focus:border-[var(--lm-accent)] focus:outline-none"
+                    value={displayName}
+                    aria-invalid={nameValidationError ? true : undefined}
+                    aria-describedby={nameValidationError ? nameErrorId : undefined}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    onBlur={() => setTouchedName(true)}
+                    placeholder={t('memberInvite.namePlaceholder')}
+                    className="member-invite-input"
                   />
-                  {actorValidationError ? (
-                    <p id={actorErrorId} className="m-0 text-[11.5px] text-red-600 dark:text-red-400">
-                      {actorValidationError}
-                    </p>
+                  {nameValidationError ? (
+                    <p id={nameErrorId} className="member-invite-error-text">{nameValidationError}</p>
                   ) : null}
                 </div>
 
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <label htmlFor={displayNameFieldId} className="block text-[12px] font-medium text-[var(--craft-color-ink-muted)]">
-                      {isEn ? 'Display name (optional)' : '显示名称（可选）'}
-                    </label>
-                    <input
-                      id={displayNameFieldId}
-                      type="text"
-                      value={displayName}
-                      onChange={(e) => setDisplayName(e.target.value)}
-                      placeholder={trimmedActorId || (isEn ? 'Defaults to Actor ID' : '默认使用 Actor ID')}
-                      className="w-full rounded-lg border border-[var(--lm-hairline)] bg-transparent px-3 py-2 text-[13px] focus:border-[var(--lm-accent)] focus:outline-none"
-                    />
+                <div className="member-invite-field">
+                  <span className="member-invite-label">{t('memberInvite.roleLabel')}</span>
+                  <div
+                    role="radiogroup"
+                    aria-label={t('memberInvite.roleLabel')}
+                    className="member-invite-roles"
+                  >
+                    {ROLE_ORDER.map((value) => {
+                      const active = role === value;
+                      return (
+                        <button
+                          key={value}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          data-testid={`members-invite-role-${value}`}
+                          onClick={() => setRole(value)}
+                          className="member-invite-role-option"
+                        >
+                          {t(`memberInvite.roles.${value}.name`)}
+                        </button>
+                      );
+                    })}
                   </div>
+                  <p className="member-invite-role-hint">{t(`memberInvite.roles.${role}.summary`)}</p>
+                </div>
 
-                  <div className="space-y-1.5">
-                    <label htmlFor={clientFieldId} className="block text-[12px] font-medium text-[var(--craft-color-ink-muted)]">
-                      {isEn ? 'Client ID (optional)' : '客户端标识 Client ID（可选）'}
-                    </label>
-                    <input
-                      id={clientFieldId}
-                      type="text"
-                      value={clientId}
-                      aria-invalid={clientValidationError ? true : undefined}
-                      aria-describedby={clientValidationError ? clientErrorId : undefined}
-                      onChange={(e) => setClientId(e.target.value)}
-                      onBlur={() => setTouchedClient(true)}
-                      placeholder={effectiveClientId || 'member-cli'}
-                      className="w-full rounded-lg border border-[var(--lm-hairline)] bg-transparent px-3 py-2 text-[13px] focus:border-[var(--lm-accent)] focus:outline-none"
-                    />
-                    {clientValidationError ? (
-                      <p id={clientErrorId} className="m-0 text-[11.5px] text-red-600 dark:text-red-400">
-                        {clientValidationError}
+                {workstreams.length >= 2 ? (
+                  <fieldset
+                    className="member-invite-workstreams"
+                    aria-describedby={workstreamsValidationError ? workstreamsErrorId : undefined}
+                  >
+                    <legend className="member-invite-workstreams-legend">
+                      {t('memberInvite.workstreamsLabel')}
+                    </legend>
+                    {workstreams.map((ws) => {
+                      const checked = selectedWorkstreamIds.includes(ws.id);
+                      const grantWrite = role !== 'observer' && ws.write !== false;
+                      return (
+                        <label key={ws.id} className="member-invite-workstream-row">
+                          <span className="member-invite-workstream-left">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleWorkstream(ws.id)}
+                            />
+                            <span>{ws.title || ws.external_key}</span>
+                          </span>
+                          <span className="member-invite-workstream-access">
+                            {grantWrite ? t('memberInvite.accessReadWrite') : t('memberInvite.accessReadOnly')}
+                          </span>
+                        </label>
+                      );
+                    })}
+                    {workstreamsValidationError ? (
+                      <p id={workstreamsErrorId} className="member-invite-error-text">
+                        {workstreamsValidationError}
                       </p>
                     ) : null}
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label htmlFor={roleFieldId} className="block text-[12px] font-medium text-[var(--craft-color-ink-muted)]">
-                    {isEn ? 'Business role' : '业务角色'}
-                  </label>
-                  <select
-                    id={roleFieldId}
-                    value={role}
-                    onChange={(e) => setRole(e.target.value as InviteBusinessRole)}
-                    className="w-full rounded-lg border border-[var(--lm-hairline)] bg-[var(--craft-color-surface)] px-3 py-2 text-[13px] focus:border-[var(--lm-accent)] focus:outline-none"
-                  >
-                    {roleOptions.map((opt) => (
-                      <option key={opt.value} value={opt.value}>{opt.label}</option>
-                    ))}
-                  </select>
-                </div>
-
-                <fieldset
-                  className="m-0 space-y-2 rounded-xl border border-[var(--lm-hairline)] p-3"
-                  aria-describedby={workstreamsValidationError ? workstreamsErrorId : undefined}
-                >
-                  <legend className="px-1 text-[12px] font-medium text-[var(--craft-color-ink-muted)]">
-                    {isEn ? 'Workstream grants' : '授权工作线'}
-                  </legend>
-                  {workstreams.length > 0 ? (
-                    <div className="space-y-1.5">
-                      {workstreams.map((ws) => {
-                        const checked = selectedWorkstreamIds.includes(ws.id);
-                        const grantWrite = role !== 'observer' && ws.write !== false;
-                        return (
-                          <label
-                            key={ws.id}
-                            className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-[12.5px] hover:bg-black/5 dark:hover:bg-white/5"
-                          >
-                            <span className="inline-flex items-center gap-2">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() => toggleWorkstream(ws.id)}
-                              />
-                              <span className="font-medium">{ws.title || ws.external_key}</span>
-                              {ws.title && ws.title !== ws.external_key ? (
-                                <span className="text-[11px] text-[var(--craft-color-ink-muted)]">
-                                  ({ws.external_key})
-                                </span>
-                              ) : null}
-                            </span>
-                            <span className="text-[11px] text-[var(--craft-color-ink-muted)]">
-                              {grantWrite ? (isEn ? 'read + write' : '读 + 写') : (isEn ? 'read only' : '只读')}
-                            </span>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <p className="m-0 text-[12px] text-[var(--craft-color-ink-muted)]">
-                      {inspecting
-                        ? (isEn ? 'Loading workstreams…' : '正在加载工作线…')
-                        : (isEn ? 'No manageable workstreams returned for this project.' : '当前项目暂无可分配的工作线。')}
-                    </p>
-                  )}
-                  {workstreamsValidationError ? (
-                    <p id={workstreamsErrorId} className="m-0 text-[11.5px] text-red-600 dark:text-red-400">
-                      {workstreamsValidationError}
-                    </p>
-                  ) : null}
-                </fieldset>
+                  </fieldset>
+                ) : singleWorkstream ? (
+                  <p className="member-invite-quiet-note">
+                    {t('memberInvite.singleWorkstreamNote', {
+                      name: singleWorkstream.title || singleWorkstream.external_key,
+                      access: role !== 'observer' && singleWorkstream.write !== false
+                        ? t('memberInvite.accessReadWrite')
+                        : t('memberInvite.accessReadOnly'),
+                    })}
+                  </p>
+                ) : !inspecting ? (
+                  <p className="member-invite-quiet-note">{t('memberInvite.workstreamsEmpty')}</p>
+                ) : null}
 
                 <button
-                  type="submit"
-                  data-testid="members-invite-preview-btn"
-                  disabled={inspecting || submitting || !projectKey}
-                  className="lm-press inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--lm-accent)] px-4 py-2 text-[13px] font-semibold text-white disabled:opacity-50"
+                  type="button"
+                  data-testid="members-invite-advanced-toggle"
+                  aria-expanded={advancedOpen}
+                  onClick={() => setAdvancedOpen((prev) => !prev)}
+                  className="member-invite-advanced-toggle"
                 >
-                  <IconShield size={14} />
-                  <span>
-                    {submitting
-                      ? (isEn ? 'Generating preview…' : '正在生成预览并校验…')
-                      : (isEn ? 'Generate preview & validate' : '生成预览 / 校验变更')}
-                  </span>
+                  {advancedOpen ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
+                  <span>{t('memberInvite.advancedToggle')}</span>
                 </button>
+
+                {advancedOpen ? (
+                  <div className="member-invite-advanced-panel">
+                    <div className="member-invite-field">
+                      <label htmlFor={actorFieldId} className="member-invite-label">
+                        {t('memberInvite.customActorLabel')}
+                      </label>
+                      <input
+                        id={actorFieldId}
+                        type="text"
+                        value={customActorId}
+                        aria-invalid={actorValidationError ? true : undefined}
+                        aria-describedby={actorValidationError ? actorErrorId : undefined}
+                        onChange={(e) => setCustomActorId(e.target.value)}
+                        onBlur={() => setTouchedActor(true)}
+                        placeholder={t('memberInvite.customActorPlaceholder')}
+                        className="member-invite-input"
+                      />
+                      {actorValidationError ? (
+                        <p id={actorErrorId} className="member-invite-error-text">{actorValidationError}</p>
+                      ) : null}
+                    </div>
+
+                    <div className="member-invite-field">
+                      <label htmlFor={clientFieldId} className="member-invite-label">
+                        {t('memberInvite.customClientLabel')}
+                      </label>
+                      <input
+                        id={clientFieldId}
+                        type="text"
+                        value={customClientId}
+                        aria-invalid={clientValidationError ? true : undefined}
+                        aria-describedby={clientValidationError ? clientErrorId : undefined}
+                        onChange={(e) => setCustomClientId(e.target.value)}
+                        onBlur={() => setTouchedClient(true)}
+                        placeholder={effectiveClientId || t('memberInvite.customClientPlaceholder')}
+                        className="member-invite-input"
+                      />
+                      {clientValidationError ? (
+                        <p id={clientErrorId} className="member-invite-error-text">{clientValidationError}</p>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="member-invite-footer member-invite-footer--full">
+                  <Button
+                    type="primary"
+                    htmlType="submit"
+                    data-testid="members-invite-preview-btn"
+                    disabled={inspecting || submitting || !projectKey}
+                    loading={submitting}
+                  >
+                    {submitting ? t('memberInvite.generatingPreview') : t('memberInvite.nextPreview')}
+                  </Button>
+                </div>
               </form>
             ) : null}
 
             {step === 'preview' && previewData && pendingPlan ? (
-              <div data-testid="members-invite-preview-summary" className="space-y-4">
-                <div className="space-y-2.5 rounded-xl border border-[var(--lm-hairline)] bg-black/5 p-3.5 text-[12.5px] dark:bg-white/5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold">
-                      {previewData.current?.membership
-                        ? (isEn ? 'Update existing member & issue credential' : '更新已有成员并签发新凭证')
-                        : (isEn ? 'Add new member & issue credential' : '新增成员并签发凭证')}
-                    </span>
-                    <span className="rounded-full bg-black/10 px-2 py-0.5 text-[11px] font-medium dark:bg-white/10">
-                      {pendingPlan.business_roles.join(', ')} ({pendingPlan.role})
-                    </span>
-                  </div>
-
-                  <dl className="m-0 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-[12px]">
-                    <dt className="text-[var(--craft-color-ink-muted)]">{isEn ? 'Actor' : '成员'}</dt>
-                    <dd className="m-0 font-mono">
-                      {pendingPlan.subject.display_name} ({pendingPlan.subject.id})
+              <div data-testid="members-invite-preview-summary" className="member-invite-form">
+                <div className="member-invite-summary-card">
+                  <p className="member-invite-summary-title">
+                    {previewData.current?.membership
+                      ? t('memberInvite.actionUpdate')
+                      : t('memberInvite.actionAdd')}
+                  </p>
+                  <dl className="member-invite-summary-dl">
+                    <dt>{t('memberInvite.summaryMember')}</dt>
+                    <dd>{pendingPlan.subject.display_name}</dd>
+                    <dt>{t('memberInvite.summaryRole')}</dt>
+                    <dd>
+                      {t(`memberInvite.roles.${pendingRoleKey}.name`)}
+                      {' · '}
+                      {t(`memberInvite.roles.${pendingRoleKey}.summary`)}
                     </dd>
-                    <dt className="text-[var(--craft-color-ink-muted)]">{isEn ? 'Client' : '客户端'}</dt>
-                    <dd className="m-0 font-mono">{pendingPlan.subject_client_id}</dd>
-                    <dt className="text-[var(--craft-color-ink-muted)]">{isEn ? 'Credential ID' : '凭证 ID'}</dt>
-                    <dd className="m-0 font-mono">
-                      {pendingPlan.credential.id}
-                      <span className="ml-1.5 text-[11px] text-[var(--craft-color-ink-muted)]">
-                        ({isEn ? 'project-scoped' : '限本项目'})
-                      </span>
-                    </dd>
-                    <dt className="text-[var(--craft-color-ink-muted)]">{isEn ? 'Workstreams' : '工作线授权'}</dt>
-                    <dd className="m-0">
+                    <dt>{t('memberInvite.summaryWorkstreams')}</dt>
+                    <dd>
                       {pendingPlan.grants.length > 0 ? (
-                        <ul className="m-0 list-none space-y-0.5 p-0">
+                        <ul className="member-invite-summary-list">
                           {pendingPlan.grants.map((grant) => {
                             const ws = workstreams.find((item) => item.id === grant.workstream_id);
                             return (
-                              <li key={grant.workstream_id} className="font-mono text-[11.5px]">
-                                {ws?.title || ws?.external_key || grant.workstream_id} —{' '}
-                                {grant.write ? (isEn ? 'read/write' : '读/写') : (isEn ? 'read-only' : '只读')}
+                              <li key={grant.workstream_id}>
+                                {ws?.title || ws?.external_key || grant.workstream_id}
+                                {'（'}
+                                {grant.write ? t('memberInvite.accessReadWrite') : t('memberInvite.accessReadOnly')}
+                                {'）'}
                               </li>
                             );
                           })}
                         </ul>
                       ) : (
-                        <span className="text-[var(--craft-color-ink-muted)]">
-                          {isEn ? 'None' : '无'}
-                        </span>
+                        t('memberInvite.summaryNone')
                       )}
                     </dd>
-                    <dt className="text-[var(--craft-color-ink-muted)]">state_digest</dt>
-                    <dd className="m-0 font-mono text-[11.5px]" title={previewData.state_digest}>
-                      {shortDigest(previewData.state_digest)}
-                    </dd>
-                    <dt className="text-[var(--craft-color-ink-muted)]">plan_digest</dt>
-                    <dd className="m-0 font-mono text-[11.5px]" title={previewData.plan_digest}>
-                      {shortDigest(previewData.plan_digest)}
-                    </dd>
+                    <dt>{t('memberInvite.summaryScope')}</dt>
+                    <dd>{t('memberInvite.scopeCurrentProject')}</dd>
                   </dl>
                 </div>
 
-                <p className="m-0 text-[11.5px] leading-5 text-[var(--craft-color-ink-muted)]">
-                  {isEn
-                    ? 'The bearer secret was generated locally in your browser; only its SHA-256 hash was sent to the server.'
-                    : '访问令牌仅在当前浏览器本地随机生成，服务端预览与提交全程只接收 SHA-256 哈希，从不传输明文密钥。'}
-                </p>
+                <p className="member-invite-quiet-note">{t('memberInvite.localKeyNote')}</p>
 
-                <div className="flex items-center justify-end gap-2">
-                  <button
-                    type="button"
+                <div className="member-invite-footer">
+                  <Button
                     data-testid="members-invite-back-btn"
                     disabled={submitting}
                     onClick={handleBackToConfigure}
-                    className="lm-press inline-flex items-center rounded-lg border border-[var(--lm-hairline)] px-3.5 py-2 text-[12.5px] font-medium"
                   >
-                    {isEn ? 'Back to edit' : '返回修改'}
-                  </button>
-                  <button
-                    type="button"
+                    {t('memberInvite.backToEdit')}
+                  </Button>
+                  <Button
+                    type="primary"
                     data-testid="members-invite-confirm-btn"
                     disabled={submitting || accessDenied}
+                    loading={submitting}
                     onClick={() => void handleConfirmApply()}
-                    className="lm-press inline-flex items-center gap-1.5 rounded-lg bg-[var(--lm-accent)] px-4 py-2 text-[12.5px] font-semibold text-white disabled:opacity-50"
+                    icon={<CheckIcon size={14} />}
                   >
-                    <IconCheck size={13} />
-                    <span>
-                      {submitting
-                        ? (isEn ? 'Applying…' : '正在提交确认…')
-                        : isDemoMode
-                          ? (isEn ? 'Run demo simulation' : '运行演示模拟')
-                          : (isEn ? 'Confirm & issue token' : '确认变更并签发凭证')}
-                    </span>
-                  </button>
+                    {submitting
+                      ? t('memberInvite.applying')
+                      : isDemoMode
+                        ? t('memberInvite.confirmDemo')
+                        : t('memberInvite.confirmIssue')}
+                  </Button>
                 </div>
               </div>
             ) : null}
 
             {step === 'issued' && issuedCommand ? (
-              <div className="space-y-4">
+              <div className="member-invite-form">
                 {!isDemoMode ? (
                   <div
                     data-testid="members-invite-onetime-warning"
                     role="alert"
-                    className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-[12px] leading-5"
+                    className="member-invite-banner member-invite-banner--warning"
                   >
-                    <IconAlert size={15} />
+                    <TriangleAlertIcon size={15} />
                     <div>
-                      <div className="font-semibold">
-                        {isEn ? 'Shown once only — copy before closing' : '此令牌仅显示一次，无法再次找回'}
-                      </div>
-                      <div className="mt-0.5 text-[var(--craft-color-ink-muted)]">
-                        {isEn
-                          ? 'Closing this dialog immediately wipes the plaintext token from browser memory.'
-                          : '关闭本弹窗后，明文令牌将立即从浏览器内存清除；请现在复制并通过安全渠道发给成员。'}
-                      </div>
+                      <div className="member-invite-banner-title">{t('memberInvite.oneTimeTitle')}</div>
+                      <div className="member-invite-banner-desc">{t('memberInvite.oneTimeBody')}</div>
                     </div>
                   </div>
                 ) : null}
 
-                <div className="rounded-xl border border-[var(--lm-hairline)] bg-black/5 p-3 dark:bg-white/5">
-                  <div className="flex items-center justify-between text-[11px] font-medium text-[var(--craft-color-ink-muted)]">
+                <div className="member-invite-command-card">
+                  <div className="member-invite-command-bar">
                     <span>
                       {isDemoMode
-                        ? (isEn ? 'Simulated command format (no token issued)' : '演示命令示例（未签发真实令牌）')
-                        : (isEn ? 'Send to the member to run in project root' : '发给成员在项目根目录执行')}
+                        ? t('memberInvite.commandHeadingDemo')
+                        : t('memberInvite.commandHeadingLive')}
                     </span>
                     <button
                       type="button"
                       data-testid="members-invite-copy-btn"
                       onClick={() => void handleCopy()}
-                      className="lm-press inline-flex items-center gap-1 text-[var(--lm-accent)]"
+                      className="member-invite-copy-btn"
                     >
-                      {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                      <span>{copied ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy' : '复制')}</span>
+                      {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                      <span>{copied ? t('memberInvite.copied') : t('memberInvite.copy')}</span>
                     </button>
                   </div>
                   <pre
                     data-testid="members-invite-command"
-                    className="mt-1.5 mb-0 whitespace-pre-wrap break-all font-mono text-[11.5px] leading-5"
+                    data-invite-command=""
+                    className="member-invite-command-pre"
                   >
                     {issuedCommand}
                   </pre>
                 </div>
 
-                {applyReceipt ? (
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[var(--craft-color-ink-muted)]">
-                    {applyReceipt.project_revision ? (
-                      <span>
-                        {isEn ? `Project revision: ${applyReceipt.project_revision}` : `项目版本：${applyReceipt.project_revision}`}
-                      </span>
-                    ) : null}
-                    {replayedApply ? (
-                      <span>
-                        {isEn ? 'Idempotent replay confirmed' : '已确认幂等重放结果'}
-                      </span>
-                    ) : null}
-                  </div>
+                <p className="member-invite-quiet-note">{t('memberInvite.onboardingHint')}</p>
+
+                {replayedApply ? (
+                  <p className="member-invite-quiet-note">{t('memberInvite.replayedNote')}</p>
                 ) : null}
 
-                <div className="flex justify-end">
-                  <button
-                    type="button"
+                <div className="member-invite-footer">
+                  <Button
+                    type="primary"
                     data-testid="members-invite-done-btn"
                     onClick={handleClose}
-                    className="lm-press inline-flex items-center rounded-lg bg-[var(--lm-accent)] px-4 py-2 text-[12.5px] font-semibold text-white"
                   >
-                    {isDemoMode
-                      ? (isEn ? 'Close' : '关闭')
-                      : (isEn ? 'I copied it — close & clear token' : '我已复制，关闭并清除令牌')}
-                  </button>
+                    {isDemoMode ? t('memberInvite.doneDemo') : t('memberInvite.doneLive')}
+                  </Button>
                 </div>
               </div>
             ) : null}
