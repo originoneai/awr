@@ -1615,6 +1615,9 @@ const enUS: Messages = {
     unknownTitle: 'Some task outcomes cannot be confirmed yet',
     unknownDescription: 'Some records could not be ordered or lack facts needed to confirm status; unconfirmed counts show —.',
     emptyDescription: 'No active tasks are recorded for this project yet.',
+    searchPlaceholder: 'Search tasks by name or ID…',
+    diagnosticsSummary: 'Plan changes & document readiness',
+    diagnosticsPendingBadge: '{{count}} pending proposals',
   },
   updatePage: {
     back: 'Back',

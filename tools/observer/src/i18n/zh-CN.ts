@@ -1611,6 +1611,9 @@ const zhCN = {
     unknownTitle: '部分任务状态还不能确定',
     unknownDescription: '这次读取中有状态或时间对齐信息未能确认，未确认的计数显示为 —。',
     emptyDescription: '这个项目还没有已生效的任务。',
+    searchPlaceholder: '搜索任务名称或编号…',
+    diagnosticsSummary: '计划变更与资料核对',
+    diagnosticsPendingBadge: '{{count}} 项待处理提案',
   },
   updatePage: {
     back: '返回',

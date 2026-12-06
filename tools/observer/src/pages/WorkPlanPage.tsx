@@ -11,7 +11,7 @@ import { DataTable, type DataTableRow } from '../components/display/DataTable';
 import { Notice } from '../components/display/Notice';
 import { Section } from '../components/display/Section';
 import { TaskStatusTag } from '../components/display/StatusTag';
-import { SplitIcon } from '../components/icons/prototype-icons';
+import { ChevronDownIcon, ChevronRightIcon, SplitIcon } from '../components/icons/prototype-icons';
 import type { ProjectListModel } from '../components/projects/project-list-model';
 import { mergeProjectFreshness } from '../components/projects/project-overview-model';
 import {
@@ -106,7 +106,7 @@ export function WorkPlanPage({ project }: { project: string }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const [groupPages, setGroupPages] = useState<Record<string, number>>({});
   const [searchText, setSearchText] = useState('');
-  const [focusMode, setFocusMode] = useState<'attention' | 'planned' | 'all'>('attention');
+  const [diagnosticsExpanded, setDiagnosticsExpanded] = useState<boolean | null>(null);
   const displayTimeZone = useDisplayTimeZone();
 
   const streamParam = searchParams.get('stream');
@@ -270,24 +270,12 @@ export function WorkPlanPage({ project }: { project: string }) {
       const STATUS_PRIORITY: Record<string, number> = {
         returned: 0, review: 1, waiting: 2, stalled: 3, running: 4, ready: 5, planned: 6, claimed: 7, verified: 8, unknown: 9,
       };
-      const ATTENTION_STATUSES = new Set(['returned', 'review', 'waiting', 'stalled', 'running']);
-      const PLANNED_STATUSES = new Set(['ready', 'planned']);
-      const attentionCount = group.visibleTasks.filter((task) => ATTENTION_STATUSES.has(task.status)).length;
-      const plannedCount = group.visibleTasks.filter((task) => PLANNED_STATUSES.has(task.status)).length;
-      const effectiveFocus = !isLargeGroup || activeFilter !== 'all' || searchText.trim() !== ''
-        ? 'all'
-        : (focusMode === 'attention' && attentionCount === 0 ? 'all' : focusMode);
       const queryLower = searchText.trim().toLocaleLowerCase();
-      const filteredTasks = group.visibleTasks
-        .filter((task) => {
-          if (effectiveFocus === 'attention' && !ATTENTION_STATUSES.has(task.status)) return false;
-          if (effectiveFocus === 'planned' && !PLANNED_STATUSES.has(task.status)) return false;
-          if (queryLower) {
-            const title = (task.title ?? '').toLocaleLowerCase();
-            return title.includes(queryLower) || task.id.toLocaleLowerCase().includes(queryLower);
-          }
-          return true;
-        });
+      const filteredTasks = group.visibleTasks.filter((task) => {
+        if (!queryLower) return true;
+        const title = (task.title ?? '').toLocaleLowerCase();
+        return title.includes(queryLower) || task.id.toLocaleLowerCase().includes(queryLower);
+      });
       const orderedTasks = isLargeGroup
         ? [...filteredTasks].sort((a, b) => (STATUS_PRIORITY[a.status] ?? 9) - (STATUS_PRIORITY[b.status] ?? 9))
         : filteredTasks;
@@ -345,7 +333,6 @@ export function WorkPlanPage({ project }: { project: string }) {
           cells,
         };
       });
-      const isZh = language.startsWith('zh');
       const tableColumns = [
         { key: 'task', width: showOwnerCol || showNextCol ? '42%' : undefined },
         { key: 'status', width: 164 },
@@ -392,45 +379,14 @@ export function WorkPlanPage({ project }: { project: string }) {
           </div>
           <div className="work-plan-table">
             {isLargeGroup ? (
-              <div
-                className="work-plan-focus-bar"
-                data-testid="work-plan-focus-bar"
-                style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between', padding: '10px 16px', borderBottom: '1px solid var(--craft-color-hairline)' }}
-              >
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-                  {activeFilter === 'all' && attentionCount > 0 ? (
-                    <>
-                      <Button
-                        size="small"
-                        type={effectiveFocus === 'attention' ? 'primary' : 'default'}
-                        onClick={() => { setFocusMode('attention'); setGroupPages((p) => ({ ...p, [group.id]: 1 })); }}
-                      >
-                        {isZh ? `当前需关注 ${attentionCount}` : `Needs attention ${attentionCount}`}
-                      </Button>
-                      <Button
-                        size="small"
-                        type={effectiveFocus === 'planned' ? 'primary' : 'default'}
-                        onClick={() => { setFocusMode('planned'); setGroupPages((p) => ({ ...p, [group.id]: 1 })); }}
-                      >
-                        {isZh ? `待开始 ${plannedCount}` : `Planned ${plannedCount}`}
-                      </Button>
-                      <Button
-                        size="small"
-                        type={effectiveFocus === 'all' ? 'primary' : 'default'}
-                        onClick={() => { setFocusMode('all'); setGroupPages((p) => ({ ...p, [group.id]: 1 })); }}
-                      >
-                        {isZh ? `含历史已完成 (${group.visibleTasks.length})` : `All incl. completed (${group.visibleTasks.length})`}
-                      </Button>
-                    </>
-                  ) : null}
-                </div>
+              <div className="work-plan-search-bar" data-testid="work-plan-search-bar">
                 <Input
                   size="small"
                   allowClear
                   value={searchText}
                   onChange={(e) => { setSearchText(e.target.value); setGroupPages((p) => ({ ...p, [group.id]: 1 })); }}
-                  placeholder={isZh ? '搜索任务名称或编号…' : 'Search tasks…'}
-                  style={{ width: 220 }}
+                  placeholder={t('workPlan.searchPlaceholder')}
+                  className="work-plan-search-input"
                 />
               </div>
             ) : null}
@@ -441,7 +397,7 @@ export function WorkPlanPage({ project }: { project: string }) {
               stickyNavigation={false}
             />
             {isLargeGroup && orderedTasks.length > PLAN_PAGE_SIZE ? (
-              <div className="work-plan-pagination" style={{ display: 'flex', justifyContent: 'flex-end', padding: '12px 16px' }}>
+              <div className="work-plan-pagination">
                 <Pagination
                   size="small"
                   current={currentPage}
@@ -567,10 +523,42 @@ export function WorkPlanPage({ project }: { project: string }) {
         </Section>
       </div>
 
-      <div className="work-plan-observations" data-testid="work-plan-observations">
-        <PlanningChanges key={`changes:${project}:${streamParam ?? ''}`} project={project} stream={streamParam} />
-        <SourceReadiness key={`materials:${project}:${streamParam ?? ''}`} project={project} stream={streamParam} workId={null} />
-      </div>
+      {(() => {
+        const pendingProposals = (planningQuery.data?.result.data?.items ?? []).filter((item) =>
+          item.state === 'awaiting_review' || item.state === 'rejected' || item.state === 'submitted' || item.state === 'pending',
+        ).length;
+        const hasPendingDiagnostics = pendingProposals > 0 || pendingBreakdown !== null;
+        const isOpen = diagnosticsExpanded ?? hasPendingDiagnostics;
+        return (
+          <section className="work-plan-diagnostics" data-testid="work-plan-observations">
+            <button
+              type="button"
+              className="work-plan-diagnostics-summary"
+              data-testid="work-plan-diagnostics-toggle"
+              aria-expanded={isOpen}
+              onClick={() => setDiagnosticsExpanded(!isOpen)}
+            >
+              <span className="work-plan-diagnostics-label">
+                {isOpen
+                  ? <ChevronDownIcon size={14} strokeWidth={1.6} aria-hidden="true" />
+                  : <ChevronRightIcon size={14} strokeWidth={1.6} aria-hidden="true" />}
+                <span>{t('workPlan.diagnosticsSummary')}</span>
+              </span>
+              {pendingProposals > 0 ? (
+                <span className="work-plan-diagnostics-badge" data-testid="work-plan-diagnostics-badge">
+                  {t('workPlan.diagnosticsPendingBadge', { count: pendingProposals })}
+                </span>
+              ) : null}
+            </button>
+            {isOpen ? (
+              <div className="work-plan-observations">
+                <PlanningChanges key={`changes:${project}:${streamParam ?? ''}`} project={project} stream={streamParam} />
+                <SourceReadiness key={`materials:${project}:${streamParam ?? ''}`} project={project} stream={streamParam} workId={null} />
+              </div>
+            ) : null}
+          </section>
+        );
+      })()}
 
       <footer className="work-plan-coverage-footer" data-testid="work-plan-coverage">
         {freshness ? <FreshnessBadge freshness={freshness} /> : null}

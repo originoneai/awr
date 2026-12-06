@@ -307,13 +307,82 @@
   font-size: var(--craft-text-small);
 }
 
-/* Preserved plan changes + document readiness observation panels below the main block */
+/* Single search bar for large workstreams (>30 tasks) */
+.work-plan-search-bar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 10px 16px;
+  border-bottom: var(--ant-line-width) solid var(--craft-color-hairline);
+}
+
+.work-plan-search-input {
+  width: 240px;
+  max-width: 100%;
+}
+
+.work-plan-pagination {
+  display: flex;
+  justify-content: flex-end;
+  padding: 12px 16px;
+}
+
+/* Collapsible plan changes + document readiness diagnostics below the main block */
+.work-plan-diagnostics {
+  margin-top: var(--ant-padding-lg);
+  border: var(--ant-line-width) solid var(--craft-color-hairline);
+  border-radius: var(--craft-radius-panel);
+  background: var(--craft-color-surface);
+}
+
+.work-plan-diagnostics-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 12px 16px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--craft-color-secondary);
+  cursor: pointer;
+  user-select: none;
+  transition: color var(--craft-motion-feedback) var(--craft-motion-easing);
+}
+
+.work-plan-diagnostics-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.work-plan-diagnostics-summary:hover,
+.work-plan-diagnostics-summary[aria-expanded='true'] {
+  color: var(--craft-color-ink);
+}
+
+.work-plan-diagnostics-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: var(--craft-radius-tag);
+  background: var(--craft-color-warning-soft);
+  color: var(--craft-color-warning);
+  font-size: 12px;
+  font-weight: 500;
+}
+
 .work-plan-observations {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: var(--ant-padding-lg);
   align-items: start;
-  margin-top: var(--ant-padding-lg);
+  padding: 0 16px 16px;
+  border-top: var(--ant-line-width) solid var(--craft-color-hairline);
+  padding-top: 16px;
 }
 
 .work-plan-obs-card {
