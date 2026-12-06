@@ -72,8 +72,9 @@ describe('ProjectShell', () => {
     expect(visible).toContain('负责人');
     expect(visible).toContain('周宁');
     expect(visible).toContain('应用小组');
-    expect(visible).toMatch(/\d+\s*件任务/);
-    expect(visible).toMatch(/\d+\s*条工作线/);
+    // Overview tab omits duplicated task/workstream counts already rendered in the KPI strip below.
+    expect(visible).not.toMatch(/\d+\s*件任务/);
+    expect(visible).not.toMatch(/\d+\s*条工作线/);
     expect(visible).not.toMatch(/项目键|demo|M-001/);
     expect(document.querySelector('[data-testid="technical-details"]')).toBeNull();
     expect(screen.queryByTestId('technical-project-key')).toBeNull();
@@ -82,6 +83,16 @@ describe('ProjectShell', () => {
     expect(screen.getByTestId('project-back').textContent).toContain('全部项目');
     await user.click(screen.getByTestId('project-lead-link'));
     expect(router.state.location.pathname).toBe('/people/M-001');
+  });
+
+  it('shows task and workstream counts in the shell header on non-overview tabs', async () => {
+    setup('/projects/demo?tab=plan');
+    await waitFor(() => expect(screen.getByTestId('project-title').textContent).toBe('Team mainline'));
+    await waitFor(() => {
+      const headerText = defaultVisibleText(screen.getByTestId('project-header'));
+      expect(headerText).toMatch(/\d+\s*件任务/);
+      expect(headerText).toMatch(/\d+\s*条工作线/);
+    });
   });
 
   it('renders the five tabs in exact order', async () => {
