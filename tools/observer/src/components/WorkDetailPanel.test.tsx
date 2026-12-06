@@ -179,14 +179,24 @@ describe('WorkDetailPanel structured waits, acceptance evidence, and lessons', (
     expect(evidenceSection.textContent).toContain('绑定检查通过且复核已批准');
     expect(evidenceSection.textContent).not.toContain('latency_bench');
     expect(evidenceSection.textContent).not.toContain('bound_checks_passed_and_review_approved');
+    // Merged criterion should appear once (not duplicated between contract list and evidence list).
+    expect(evidenceSection.textContent?.match(/Search stays under 200 ms/g)?.length).toBe(1);
+    // Consolidated 3 tabs and removed duplicate source-state card.
+    expect(screen.getAllByRole('tab').map((tab) => tab.textContent?.trim())).toEqual([
+      '进展与验收',
+      '协作与依赖',
+      '评审与记录',
+    ]);
+    expect(screen.queryByTestId('source-state-card')).toBeNull();
     expect(calls).not.toContain('lessons.list');
     expect(findForbiddenVisibleText(defaultVisibleText(document.body))).toEqual([]);
 
-    await user.click(screen.getByRole('tab', { name: '经验' }));
+    await user.click(screen.getByRole('tab', { name: '评审与记录' }));
     const lessonsPanel = await screen.findByTestId('work-lessons');
     expect(lessonsPanel.textContent).toContain('高频查询先加缓存层');
     expect(lessonsPanel.textContent).toContain('响应时间降到 168 毫秒');
     expect(lessonsPanel.textContent).toContain('已撤回的经验记录');
+    expect(document.body.textContent).not.toContain('交付详情尚未开放');
     expect(calls).toContain('lessons.list');
     expect(findForbiddenVisibleText(defaultVisibleText(document.body))).toEqual([]);
   });
