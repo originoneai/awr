@@ -1,29 +1,25 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Button, Tag } from 'antd';
+import { Button } from 'antd';
 import type { TFunction } from 'i18next';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
-import { FreshnessBadge } from '../components/FreshnessBadge';
+import { FreshnessBadge, freshnessIsHealthy } from '../components/FreshnessBadge';
 import { AcceptanceList, type AcceptanceItem, type AcceptanceItemStatus } from '../components/display/AcceptanceList';
 import { CompletionBar, type CompletionCounts } from '../components/display/CompletionBar';
 import { DataTable, type DataTableRow } from '../components/display/DataTable';
 import { EmptyState } from '../components/display/EmptyState';
-import { KeyValueTable, type KeyValueItem } from '../components/display/KeyValueTable';
-import { KpiStrip, type KpiMetric } from '../components/display/KpiStrip';
 import { Notice } from '../components/display/Notice';
 import { PageHeader } from '../components/display/PageHeader';
 import { Section } from '../components/display/Section';
 import { HealthTag, TaskStatusTag, type HealthStatus } from '../components/display/StatusTag';
-import { RefreshCwIcon } from '../components/icons/prototype-icons';
 import { ObservationForbidden, PartialFailure } from '../components/states';
-import { absoluteTimeText, documentTitle, readableNarrative, workLabel } from '../core/observation';
+import { documentTitle, readableNarrative, workLabel } from '../core/observation';
 import { readsAsName } from '../core/observation/owner';
 import { hasObservationValue } from '../core/observation/values';
-import { deriveOverview, type DerivedTask, type DerivedTaskStatus } from '../core/overview';
+import { deriveOverview, type DerivedTask, type DerivedTaskStatus, type DerivedWait } from '../core/overview';
 import { humanText } from '../i18n/human-language';
 import { ApiError, apiPost, isAuthError } from '../lib/api';
-import { useDisplayTimeZone } from '../lib/display-clock';
 import { projectLabel } from '../lib/project-label';
 import { projectPath } from '../lib/project-path';
 import {
@@ -155,6 +151,25 @@ function mapRawTaskStatus(status: string | null | undefined): DerivedTaskStatus 
   }
 }
 
+function isBlockedTaskStatus(status: DerivedTaskStatus): boolean {
+  return status === 'returned' || status === 'stalled' || status === 'waiting';
+}
+
+function riskOrderOf(status: DerivedTaskStatus): number {
+  switch (status) {
+    case 'returned': return 0;
+    case 'stalled': return 1;
+    case 'waiting': return 2;
+    case 'review': return 3;
+    case 'claimed': return 4;
+    case 'running': return 5;
+    case 'ready': return 6;
+    case 'planned': return 7;
+    case 'unknown': return 8;
+    case 'verified': return 9;
+  }
+}
+
 function mapCriterionState(state: string | undefined): AcceptanceItemStatus {
   switch ((state ?? '').toLowerCase()) {
     case 'ok':
@@ -182,25 +197,6 @@ function normalizeHealth(value: string | undefined): HealthStatus | null {
   return null;
 }
 
-function goalStatusTone(status: string): 'success' | 'warning' | 'error' | 'processing' | 'default' {
-  switch (status.toLowerCase()) {
-    case 'confirmed':
-    case 'ok':
-      return 'success';
-    case 'active':
-      return 'processing';
-    case 'risk':
-    case 'proposed':
-    case 'not_updated':
-      return 'warning';
-    case 'cancelled':
-    case 'off':
-      return 'error';
-    default:
-      return 'default';
-  }
-}
-
 type GoalStatusKey =
   | 'active'
   | 'confirmed'
@@ -225,6 +221,25 @@ function goalStatusText(status: string, t: TFunction): string {
   return t('goalDetail.statusLabels.unknown');
 }
 
+function goalLifecycleHealth(status: string): HealthStatus {
+  switch (status.toLowerCase()) {
+    case 'confirmed':
+    case 'ok':
+      return 'ok';
+    case 'active':
+      return 'info';
+    case 'risk':
+    case 'proposed':
+    case 'not_updated':
+      return 'risk';
+    case 'cancelled':
+    case 'off':
+      return 'off';
+    default:
+      return 'none';
+  }
+}
+
 function findGoalSourceDocument(documents: readonly ProjectDocument[]): ProjectDocument | null {
   if (documents.length === 0) return null;
   const byPath = documents.find((doc) => typeof doc.path === 'string' && /(?:^|\/)goals\.md$/i.test(doc.path));
@@ -240,6 +255,29 @@ function safeDisplayText(value: string | null | undefined, language: string, fal
   if (!value) return fallback;
   return readableNarrative(value, language)
     ?? (hasObservationValue(value) ? humanText('contentUnavailable', language) : fallback);
+}
+
+function formatTaskWaitSummary(wait: DerivedWait, language: string, t: TFunction): string | null {
+  const parts: string[] = [];
+  const kindKey = wait.kind === 'review' || wait.kind === 'decision' || wait.kind === 'dependency' || wait.kind === 'external'
+    ? wait.kind
+    : null;
+  const namedWaiters = wait.waitingOn
+    .map((person) => person.displayName)
+    .filter((name): name is string => Boolean(name && readsAsName(name)));
+  if (namedWaiters.length > 0) {
+    parts.push(t('goalDetail.waitingOn', { names: namedWaiters.join(t('common.listSeparator')) }));
+  } else if (kindKey) {
+    parts.push(t(`goalDetail.waitKinds.${kindKey}`));
+  }
+  if (wait.what) {
+    const cleanWhat = readableNarrative(wait.what, language);
+    if (cleanWhat) parts.push(cleanWhat);
+  }
+  if (typeof wait.durationDays === 'number' && Number.isFinite(wait.durationDays) && wait.durationDays > 0) {
+    parts.push(t('goalDetail.waitDays', { count: wait.durationDays }));
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
 }
 
 export function GoalDetailPage() {
@@ -328,7 +366,6 @@ function GoalDetailContent({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { revoked } = useRevocation();
-  const displayTimeZone = useDisplayTimeZone();
 
   const validGoalId = isBoundedSelector(goalId);
   const activeScopeRef = useRef(scopeKey);
@@ -450,21 +487,30 @@ function GoalDetailContent({
   const nextCursor = pageCursor !== null ? pageCursor : (inspectData?.next_cursor ?? null);
   const truncated = Boolean(nextCursor);
 
-  const overviewTasksById = useMemo(() => {
-    const map = new Map<string, DerivedTask>();
+  const { overviewTasksById, waitsByTaskId } = useMemo(() => {
+    const tasksMap = new Map<string, DerivedTask>();
+    const waitsMap = new Map<string, DerivedWait>();
     const data = !isAuthError(overviewQuery.error) && overviewQuery.data?.project === project && overviewQuery.data.input
       ? overviewQuery.data
       : undefined;
-    if (!data) return map;
+    if (!data) return { overviewTasksById: tasksMap, waitsByTaskId: waitsMap };
     try {
       const derived = deriveOverview(data.input);
       for (const task of derived.tasks) {
-        if (task.id) map.set(task.id, task);
+        if (task.id) tasksMap.set(task.id, task);
+      }
+      for (const wait of derived.waits) {
+        const taskId = wait.task.id;
+        if (!taskId) continue;
+        const existing = waitsMap.get(taskId);
+        if (!existing || (wait.durationDays ?? -1) > (existing.durationDays ?? -1)) {
+          waitsMap.set(taskId, wait);
+        }
       }
     } catch {
       // Ignore malformed optional overview enrichment; goal.inspect remains primary.
     }
-    return map;
+    return { overviewTasksById: tasksMap, waitsByTaskId: waitsMap };
   }, [overviewQuery.data, overviewQuery.error, project]);
 
   const supportingTasks = useMemo(() => {
@@ -536,7 +582,7 @@ function GoalDetailContent({
     }
   }
 
-  const refreshAll = () => {
+  const retryLoad = () => {
     loadMoreEpochRef.current += 1;
     setExtraTasks([]);
     setPageCursor(null);
@@ -548,19 +594,6 @@ function GoalDetailContent({
       documentsQuery.refetch(),
     ]);
   };
-
-  const headerActions = (
-    <div className="goal-detail-actions">
-      <Button
-        icon={<RefreshCwIcon size={16} strokeWidth={1.5} />}
-        aria-label={t('goalDetail.refresh')}
-        loading={goalInspectQuery.isFetching || goalsListQuery.isFetching}
-        onClick={refreshAll}
-      >
-        {t('goalDetail.refresh')}
-      </Button>
-    </div>
-  );
 
   if (accessDenied) {
     return (
@@ -604,19 +637,31 @@ function GoalDetailContent({
 
   const health = normalizeHealth(rawGoal?.health);
   const statusTag = rawGoal ? (
-    <span className="goal-detail-header-badges" data-testid="goal-status-badge">
-      {health ? <HealthTag status={health} /> : null}
-      {!health || rawGoal.status.toLowerCase() !== health ? (
-        <Tag color={goalStatusTone(rawGoal.status)}>
-          {goalStatusText(rawGoal.status, t)}
-        </Tag>
-      ) : null}
+    <span data-testid="goal-status-badge">
+      {health ? (
+        <HealthTag status={health} />
+      ) : (
+        <HealthTag status={goalLifecycleHealth(rawGoal.status)} label={goalStatusText(rawGoal.status, t)} />
+      )}
     </span>
   ) : undefined;
 
-  const taskRows: DataTableRow[] = supportingTasks.map((item, index) => {
+  const enrichedTasks = supportingTasks.map((item, originalIndex) => {
     const derivedTask = overviewTasksById.get(item.work_id);
     const derivedStatus = derivedTask?.status ?? mapRawTaskStatus(item.status);
+    const wait = waitsByTaskId.get(item.work_id);
+    return { item, originalIndex, derivedTask, derivedStatus, wait };
+  });
+
+  const sortedTasks = [...enrichedTasks].sort((a, b) => {
+    const byRisk = riskOrderOf(a.derivedStatus) - riskOrderOf(b.derivedStatus);
+    if (byRisk !== 0) return byRisk;
+    const waitDiff = (b.wait?.durationDays ?? -1) - (a.wait?.durationDays ?? -1);
+    if (waitDiff !== 0) return waitDiff;
+    return a.originalIndex - b.originalIndex;
+  });
+
+  const taskRows: DataTableRow[] = sortedTasks.map(({ item, derivedTask, derivedStatus, wait }, index) => {
     const title = workLabel(item.title, {
       language,
       recordedTitle: true,
@@ -626,42 +671,51 @@ function GoalDetailContent({
     const ownerName = derivedTask?.owner?.displayName && readsAsName(derivedTask.owner.displayName)
       ? derivedTask.owner.displayName
       : null;
+    const waitNote = wait ? formatTaskWaitSummary(wait, language, t) : null;
 
     return {
       key: item.work_id,
       testId: `goal-task-row-${index}`,
       onOpen: () => navigate(href),
       cells: [
-        <Link className="goal-detail-link" to={href} title={title} data-testid={`goal-task-link-${index}`}>
-          {title}
-        </Link>,
+        <div className="goal-detail-task-cell">
+          <Link className="goal-detail-link" to={href} title={title} data-testid={`goal-task-link-${index}`}>
+            {title}
+          </Link>
+          {waitNote ? (
+            <span className="goal-detail-task-wait" data-testid={`goal-task-wait-${index}`}>
+              {waitNote}
+            </span>
+          ) : null}
+        </div>,
         <TaskStatusTag status={derivedStatus} live={derivedTask?.agentActive === true} />,
-        <span className="goal-detail-muted">{ownerName ?? t('goalDetail.unassignedOwner')}</span>,
+        <span className="goal-detail-muted">{ownerName ?? '—'}</span>,
       ],
     };
   });
 
-  const counts: CompletionCounts = supportingTasks.reduce<CompletionCounts>(
-    (acc, item) => {
-      const status = overviewTasksById.get(item.work_id)?.status ?? mapRawTaskStatus(item.status);
-      if (status === 'verified') acc.verified += 1;
-      else if (status === 'review' || status === 'claimed') acc.reported += 1;
-      else if (status === 'running' || status === 'stalled' || status === 'returned' || status === 'waiting') acc.inProgress += 1;
-      else acc.notStarted += 1;
-      return acc;
-    },
-    { verified: 0, reported: 0, inProgress: 0, notStarted: 0 },
-  );
+  const counts: CompletionCounts = { verified: 0, reported: 0, inProgress: 0, notStarted: 0 };
+  let activeMovingCount = 0;
+  let blockedCount = 0;
+  for (const { derivedStatus } of enrichedTasks) {
+    if (derivedStatus === 'verified') {
+      counts.verified += 1;
+    } else if (derivedStatus === 'review' || derivedStatus === 'claimed') {
+      counts.reported += 1;
+      activeMovingCount += 1;
+    } else if (isBlockedTaskStatus(derivedStatus)) {
+      counts.inProgress += 1;
+      blockedCount += 1;
+    } else if (derivedStatus === 'running') {
+      counts.inProgress += 1;
+      activeMovingCount += 1;
+    } else {
+      counts.notStarted += 1;
+    }
+  }
 
   const visibleTaskTotal = inspectData?.total ?? rawGoal?.task_total ?? supportingTasks.length;
   const hiddenTaskCount = rawGoal?.hidden_task_count ?? 0;
-
-  const kpiMetrics: KpiMetric[] = [
-    { key: 'total', label: t('goalDetail.kpi.totalTasks'), value: String(visibleTaskTotal), emphasized: visibleTaskTotal > 0 },
-    { key: 'verified', label: t('goalDetail.kpi.verifiedTasks'), value: String(counts.verified) },
-    { key: 'progress', label: t('goalDetail.kpi.inProgressTasks'), value: String(counts.inProgress + counts.reported) },
-    { key: 'hidden', label: t('goalDetail.kpi.hiddenTasks'), value: String(hiddenTaskCount) },
-  ];
 
   const structuredCriteria: AcceptanceItem[] = (rawGoal?.criteria ?? []).map((item, index) => ({
     key: item.criterion_id ?? `criterion-${index}`,
@@ -674,16 +728,17 @@ function GoalDetailContent({
     .map((line) => safeDisplayText(line, language, ''))
     .filter(Boolean);
 
+  const hasCriteria = structuredCriteria.length > 0 || plainCriteria.length > 0;
+
   const departmentDisplay = (() => {
     if (rawGoal?.department?.name) {
-      return safeDisplayText(rawGoal.department.name, language, t('goalDetail.departmentNotRegistered'));
+      return safeDisplayText(rawGoal.department.name, language, '') || null;
     }
     const list = (rawGoal?.departments ?? [])
       .map((entry) => typeof entry === 'string' ? entry : entry.name ?? '')
       .map((name) => safeDisplayText(name, language, ''))
       .filter(Boolean);
-    if (list.length > 0) return list.join(' · ');
-    return t('goalDetail.departmentNotRegistered');
+    return list.length > 0 ? list.join(' · ') : null;
   })();
 
   const sourceDocTitle = sourceDoc
@@ -692,57 +747,6 @@ function GoalDetailContent({
   const sourceDocHref = sourceDoc?.path
     ? documentDetailPath(project, sourceDoc)
     : null;
-
-  const coverageItems: KeyValueItem[] = [
-    {
-      key: 'project',
-      label: t('goalDetail.fields.project'),
-      value: project ? (
-        <Link className="goal-detail-link" to={projectPath(project)}>
-          {currentProjectLabel ?? t('members.currentProject')}
-        </Link>
-      ) : t('common.notProvided'),
-    },
-    {
-      key: 'status',
-      label: t('goalDetail.fields.status'),
-      value: rawGoal ? goalStatusText(rawGoal.status, t) : t('common.notProvided'),
-    },
-    {
-      key: 'department',
-      label: t('goalDetail.fields.department'),
-      value: departmentDisplay,
-    },
-    {
-      key: 'sourcePointer',
-      label: t('goalDetail.fields.sourcePointer'),
-      value: sourceDocHref && sourceDocTitle ? (
-        <Link className="goal-detail-link" to={sourceDocHref} data-testid="goal-source-pointer">
-          {sourceDocTitle}
-        </Link>
-      ) : (
-        <span className="goal-detail-muted">{t('goalDetail.sourcePointerNotFound')}</span>
-      ),
-    },
-    {
-      key: 'recordedAt',
-      label: t('goalDetail.fields.recordedAt'),
-      value: (
-        <span className="goal-detail-tabular">
-          {asOf?.at_unix_ms != null
-            ? absoluteTimeText(asOf.at_unix_ms, { language, timeZone: displayTimeZone }).text
-            : t('common.notProvided')}
-        </span>
-      ),
-    },
-  ];
-  if (asOf?.project_revision) {
-    coverageItems.push({
-      key: 'revision',
-      label: t('goalDetail.fields.revision'),
-      value: <span className="goal-detail-tabular">{asOf.project_revision}</span>,
-    });
-  }
 
   const hasPartialFailure = Boolean(rawGoal && overviewQuery.isError);
   const orphanReason = orphanWork[0]?.reason;
@@ -755,95 +759,133 @@ function GoalDetailContent({
   const summaryText = rawGoal?.summary ? safeDisplayText(rawGoal.summary, language, '') : '';
   const trendLabel = rawGoal?.trend?.label ? safeDisplayText(rawGoal.trend.label, language, '') : '';
 
+  const priorityNotice = orphanWork.length > 0
+    ? t(orphanNoticeKey, { count: orphanWork.length })
+    : rawGoal?.uncovered
+      ? t('goalDetail.uncoveredNotice')
+      : null;
+
+  const showFooter = hasPartialFailure || truncated || Boolean(freshness && !freshnessIsHealthy(freshness));
+
   const goalBody = (
     <>
-      <KpiStrip items={kpiMetrics} />
+      <div className="goal-detail-lead" data-testid="goal-lead-strip">
+        {summaryText ? (
+          <p className="goal-detail-summary-row" data-testid="goal-summary">
+            {summaryText}
+            {trendLabel ? <span className="goal-detail-trend">{` · ${trendLabel}`}</span> : null}
+          </p>
+        ) : trendLabel ? (
+          <p className="goal-detail-summary-row">
+            <span className="goal-detail-trend">{trendLabel}</span>
+          </p>
+        ) : null}
 
-      <div className="goal-detail-grid">
-        <Section title={t('goalDetail.summaryTitle')} padded>
-          {summaryText ? (
-            <p className="goal-detail-summary-text" data-testid="goal-summary">{summaryText}</p>
-          ) : (
-            <span className="goal-detail-muted">{t('goalDetail.summaryEmpty')}</span>
-          )}
-          {trendLabel ? <div className="goal-detail-trend">{trendLabel}</div> : null}
+        <div className="goal-detail-facts" data-testid="goal-facts-strip">
+          {supportingTasks.length > 0 ? (
+            <div className="goal-detail-bar-wrap">
+              <CompletionBar counts={counts} showSummary={false} />
+            </div>
+          ) : null}
+          <span className="goal-detail-fact" data-testid="goal-fact-verified">
+            {t('goalDetail.facts.verified', { verified: counts.verified, total: visibleTaskTotal })}
+          </span>
+          {activeMovingCount > 0 ? (
+            <>
+              <span className="goal-detail-fact-sep" aria-hidden="true">·</span>
+              <span className="goal-detail-fact" data-testid="goal-fact-in-progress">
+                {t('goalDetail.facts.inProgress', { count: activeMovingCount })}
+              </span>
+            </>
+          ) : null}
+          {blockedCount > 0 ? (
+            <>
+              <span className="goal-detail-fact-sep" aria-hidden="true">·</span>
+              <span className="goal-detail-fact goal-detail-fact--blocked" data-testid="goal-fact-blocked">
+                {t('goalDetail.facts.blocked', { count: blockedCount })}
+              </span>
+            </>
+          ) : null}
+          {departmentDisplay ? (
+            <>
+              <span className="goal-detail-fact-sep" aria-hidden="true">·</span>
+              <span className="goal-detail-fact">{departmentDisplay}</span>
+            </>
+          ) : null}
+          {sourceDocHref && sourceDocTitle ? (
+            <>
+              <span className="goal-detail-fact-sep" aria-hidden="true">·</span>
+              <Link className="goal-detail-source-link" to={sourceDocHref} data-testid="goal-source-pointer">
+                {t('goalDetail.facts.sourceDocument', { title: sourceDocTitle })}
+              </Link>
+            </>
+          ) : null}
+        </div>
+      </div>
 
-          <div style={{ marginTop: 16 }}>
-            <h3 style={{ margin: '0 0 8px', fontSize: 14, fontWeight: 500 }}>{t('goalDetail.criteriaTitle')}</h3>
+      {priorityNotice ? (
+        <Notice tone="warning">{priorityNotice}</Notice>
+      ) : null}
+
+      <div className={hasCriteria ? 'goal-detail-body' : 'goal-detail-body goal-detail-body--single'}>
+        <Section
+          title={t('goalDetail.tasksTitle')}
+          count={visibleTaskTotal}
+        >
+          <DataTable
+            columns={[
+              { key: 'title', title: t('goalDetail.taskColumns.title') },
+              { key: 'status', title: t('goalDetail.taskColumns.status'), width: 140 },
+              { key: 'owner', title: t('goalDetail.taskColumns.owner'), width: 140, hideOnSmall: true },
+            ]}
+            rows={taskRows}
+            empty={<EmptyState title={t('goalDetail.tasksEmpty')} />}
+          />
+
+          {hiddenTaskCount > 0 ? (
+            <div className="goal-detail-table-note" data-testid="goal-hidden-tasks-note">
+              {t('goalDetail.hiddenTasksNotice', { count: hiddenTaskCount })}
+            </div>
+          ) : null}
+
+          {truncated ? (
+            <div className="goal-detail-table-note">{t('goalDetail.truncatedNotice')}</div>
+          ) : null}
+
+          {nextCursor ? (
+            <div className="goal-detail-load-more">
+              <Button loading={loadingMore} onClick={() => void loadMoreTasks()}>
+                {loadingMore ? t('goalDetail.loadingMoreTasks') : t('goalDetail.loadMoreTasks')}
+              </Button>
+            </div>
+          ) : null}
+        </Section>
+
+        {hasCriteria ? (
+          <Section title={t('goalDetail.criteriaTitle')}>
             {structuredCriteria.length > 0 ? (
               <AcceptanceList items={structuredCriteria} />
-            ) : plainCriteria.length > 0 ? (
+            ) : (
               <ul className="goal-detail-criteria-list" data-testid="goal-success-criteria">
                 {plainCriteria.map((criterion, index) => (
                   <li key={index} className="goal-detail-criteria-item">{criterion}</li>
                 ))}
               </ul>
-            ) : (
-              <EmptyState title={t('goalDetail.criteriaEmpty')} />
             )}
-          </div>
-        </Section>
-
-        <Section title={t('goalDetail.coverageTitle')} padded>
-          {supportingTasks.length > 0 ? (
-            <div className="goal-detail-coverage-bar">
-              <CompletionBar counts={counts} />
-            </div>
-          ) : null}
-          <KeyValueTable items={coverageItems} />
-        </Section>
+          </Section>
+        ) : null}
       </div>
 
-      <Section
-        title={t('goalDetail.tasksTitle')}
-        count={visibleTaskTotal}
-      >
-        {(rawGoal?.uncovered || hiddenTaskCount > 0 || orphanWork.length > 0 || truncated) ? (
-          <div className="goal-detail-notices">
-            {rawGoal?.uncovered ? (
-              <Notice tone="warning">{t('goalDetail.uncoveredNotice')}</Notice>
-            ) : null}
-            {orphanWork.length > 0 ? (
-              <Notice tone="warning">{t(orphanNoticeKey, { count: orphanWork.length })}</Notice>
-            ) : null}
-            {hiddenTaskCount > 0 ? (
-              <Notice tone="info">{t('goalDetail.hiddenTasksNotice', { count: hiddenTaskCount })}</Notice>
-            ) : null}
-            {truncated ? (
-              <Notice tone="info">{t('goalDetail.truncatedNotice')}</Notice>
-            ) : null}
-          </div>
-        ) : null}
-
-        <DataTable
-          columns={[
-            { key: 'title', title: t('goalDetail.taskColumns.title') },
-            { key: 'status', title: t('goalDetail.taskColumns.status'), width: 140 },
-            { key: 'owner', title: t('goalDetail.taskColumns.owner'), width: 160, hideOnSmall: true },
-          ]}
-          rows={taskRows}
-          empty={<EmptyState title={t('goalDetail.tasksEmpty')} />}
-        />
-
-        {nextCursor ? (
-          <div className="goal-detail-load-more">
-            <Button loading={loadingMore} onClick={() => void loadMoreTasks()}>
-              {loadingMore ? t('goalDetail.loadingMoreTasks') : t('goalDetail.loadMoreTasks')}
-            </Button>
-          </div>
-        ) : null}
-      </Section>
-
-      <footer className="goal-detail-footer" data-testid="goal-coverage-footer">
-        <div data-testid="goal-coverage-text">
-          {t(hasPartialFailure
-            ? 'goalDetail.coveragePartial'
-            : truncated
-              ? 'goalDetail.coverageTruncated'
-              : 'goalDetail.coverageComplete')}
-        </div>
-        {freshness ? <FreshnessBadge freshness={freshness} /> : null}
-      </footer>
+      {showFooter ? (
+        <footer className="goal-detail-footer" data-testid="goal-coverage-footer">
+          {hasPartialFailure ? (
+            <div data-testid="goal-coverage-text">{t('goalDetail.coveragePartial')}</div>
+          ) : truncated ? (
+            <div data-testid="goal-coverage-text">{t('goalDetail.coverageTruncated')}</div>
+          ) : null}
+          {freshness && !freshnessIsHealthy(freshness) ? <FreshnessBadge freshness={freshness} /> : null}
+        </footer>
+      ) : null}
     </>
   );
 
@@ -853,7 +895,6 @@ function GoalDetailContent({
         variant="detail"
         title={goalTitle}
         meta={statusTag}
-        actions={headerActions}
         onBack={() => navigate(backHref)}
         backLabel={backLabel}
       />
@@ -889,7 +930,7 @@ function GoalDetailContent({
         <div className="goal-detail-state-card" data-testid="goal-error">
           <Notice
             tone="warning"
-            extra={<Button onClick={refreshAll}>{t('goalDetail.retry')}</Button>}
+            extra={<Button onClick={retryLoad}>{t('goalDetail.retry')}</Button>}
           >
             {t('goalDetail.readFailed')}
           </Notice>
