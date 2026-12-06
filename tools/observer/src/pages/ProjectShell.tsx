@@ -127,7 +127,9 @@ export function ProjectShell() {
               <span data-testid="project-lead-unknown">{t('project.leadUnknown')}</span>
             )}
             <span data-testid="project-facts-meta">
-              {`${groupText} · ${taskCountText} · ${workstreamCountText}`}
+              {activeTab === 'overview'
+                ? groupText
+                : `${groupText} · ${taskCountText} · ${workstreamCountText}`}
             </span>
           </div>
         </div>

@@ -252,10 +252,9 @@ describe('ProjectOverview prototype structure and interactions', () => {
     expect(updateButtons).toHaveLength(3);
     expect(updatesBlock.textContent).not.toContain('更早一期不应显示在概览最近三条');
 
-    // Reconciliation shows "还没有对账" with zero example numbers
-    const recon = screen.getByTestId('project-reconciliation');
-    expect(screen.getByTestId('project-reconciliation-status').textContent).toBe('还没有对账');
-    expect(recon.textContent).not.toMatch(/\d/);
+    // Dead static reconciliation placeholder card is removed
+    expect(screen.queryByTestId('project-reconciliation')).toBeNull();
+    expect(document.body.textContent).not.toContain('还没有对账');
 
     // Read-only: zero write requests issued
     const methods = fetchMock.mock.calls.map(([, init]) => (init?.method ?? 'GET').toUpperCase());
