@@ -1,27 +1,25 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Button, Select, Tag } from 'antd';
+import { Button, Select } from 'antd';
 import type { TFunction } from 'i18next';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
-import { FreshnessBadge } from '../components/FreshnessBadge';
+import { FreshnessBadge, freshnessIsHealthy } from '../components/FreshnessBadge';
 import { DataTable, type DataTableRow } from '../components/display/DataTable';
 import { EmptyState } from '../components/display/EmptyState';
-import { KeyValueTable, type KeyValueItem } from '../components/display/KeyValueTable';
-import { KpiStrip, type KpiMetric } from '../components/display/KpiStrip';
 import { Notice } from '../components/display/Notice';
 import { PageHeader } from '../components/display/PageHeader';
 import { Section } from '../components/display/Section';
 import { SegmentedControl } from '../components/display/SegmentedControl';
 import { StatusLamp, TaskStatusTag } from '../components/display/StatusTag';
-import { RefreshCwIcon } from '../components/icons/prototype-icons';
 import { ObservationForbidden, PartialFailure } from '../components/states';
-import { absoluteTimeText, readableNarrative, workLabel } from '../core/observation';
+import { readableNarrative, workLabel } from '../core/observation';
 import { readsAsName } from '../core/observation/owner';
 import { hasObservationValue } from '../core/observation/values';
 import {
   deriveOverview,
   type DerivedTask,
+  type DerivedTaskStatus,
   type DerivedWait,
   type OverviewDerivation,
   type PersonPendingItem,
@@ -29,7 +27,6 @@ import {
 } from '../core/overview';
 import { FORBIDDEN_VISIBLE_PATTERNS, humanText } from '../i18n/human-language';
 import { ApiError, apiPost, isAuthError } from '../lib/api';
-import { useDisplayTimeZone } from '../lib/display-clock';
 import { projectLabel } from '../lib/project-label';
 import { projectPath } from '../lib/project-path';
 import {
@@ -108,7 +105,9 @@ interface PersonHandoffsListData {
   as_of?: { at_unix_ms: number };
 }
 
-type TaskFilter = 'all' | 'active' | 'verified';
+type TaskFilter = 'active' | 'all' | 'verified';
+
+const DAY_MS = 86_400_000;
 
 function isBoundedSelector(value: string): boolean {
   return value.length > 0 && value.length <= 128 && !/[\x00-\x1f\x7f]/.test(value);
@@ -152,6 +151,21 @@ function isActiveTask(task: DerivedTask): boolean {
   return !['verified', 'planned', 'unknown'].includes(task.status);
 }
 
+function taskRiskOrder(status: DerivedTaskStatus): number {
+  switch (status) {
+    case 'returned': return 0;
+    case 'stalled': return 1;
+    case 'waiting': return 2;
+    case 'review': return 3;
+    case 'claimed': return 4;
+    case 'running': return 5;
+    case 'ready': return 6;
+    case 'planned': return 7;
+    case 'unknown': return 8;
+    case 'verified': return 9;
+  }
+}
+
 function pendingKindLabel(item: PersonPendingItem, t: TFunction): string {
   if (item.kind === 'approval') return t('personDetail.pendingKinds.approval');
   if (item.kind === 'handoff') return t('personDetail.pendingKinds.handoff');
@@ -177,6 +191,30 @@ function waitKindLabel(wait: DerivedWait, t: TFunction): string {
 function safeNarrativeText(value: string | null | undefined, language: string, fallback: string): string {
   if (!value) return fallback;
   return readableNarrative(value, language) ?? (hasObservationValue(value) ? humanText('contentUnavailable', language) : fallback);
+}
+
+function elapsedWaitDays(
+  explicitDays: number | null | undefined,
+  sinceUnixMs: number | null | undefined,
+  nowUnixMs: number | null | undefined,
+): number | null {
+  if (typeof explicitDays === 'number' && Number.isFinite(explicitDays) && explicitDays >= 0) {
+    return Math.floor(explicitDays);
+  }
+  if (
+    typeof sinceUnixMs === 'number' && Number.isFinite(sinceUnixMs)
+    && typeof nowUnixMs === 'number' && Number.isFinite(nowUnixMs)
+    && nowUnixMs >= sinceUnixMs
+  ) {
+    return Math.floor((nowUnixMs - sinceUnixMs) / DAY_MS);
+  }
+  return null;
+}
+
+function formatWaitDuration(days: number | null, t: TFunction): string {
+  if (days === null) return '—';
+  if (days === 0) return t('personDetail.waitToday');
+  return t('personDetail.waitDays', { count: days });
 }
 
 export function PersonDetailPage() {
@@ -277,9 +315,12 @@ function PersonDetailContent({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { revoked } = useRevocation();
-  const displayTimeZone = useDisplayTimeZone();
 
-  const [taskFilter, setTaskFilter] = useState<TaskFilter>('all');
+  const [explicitFilter, setExplicitFilter] = useState<TaskFilter | null>(null);
+
+  useEffect(() => {
+    setExplicitFilter(null);
+  }, [activeProject, personId]);
 
   const directoryQuery = useQuery({
     queryKey: ['team', 'directory', activeProject],
@@ -389,6 +430,8 @@ function PersonDetailContent({
     }
   }, [overviewData]);
 
+  const nowUnixMs = overviewData?.input.options.nowUnixMs ?? overviewData?.read_at_unix_ms ?? null;
+
   const projectNames = useMemo(() => {
     const map = new Map<string, string>();
     projectList.forEach((entry: TeamProject, index: number) => {
@@ -409,10 +452,10 @@ function PersonDetailContent({
     () => (derived?.people ?? []).find((item) => item.person.id === personId) ?? null,
     [derived, personId],
   );
-  const ownedTasks: DerivedTask[] = useMemo(
-    () => (derived?.tasks ?? []).filter((task) => task.owner?.id === personId),
-    [derived, personId],
-  );
+  const ownedTasks: DerivedTask[] = useMemo(() => {
+    const raw = (derived?.tasks ?? []).filter((task) => task.owner?.id === personId);
+    return [...raw].sort((a, b) => taskRiskOrder(a.status) - taskRiskOrder(b.status));
+  }, [derived, personId]);
 
   const personFound = Boolean(directoryMember || overviewMember || personSummary || ownedTasks.length > 0);
   const resolvedIdentity = safePersonName(
@@ -439,13 +482,15 @@ function PersonDetailContent({
 
   const personDepartments = useMemo(() => {
     if (directoryMember && directoryMember.departments.length > 0) {
-      return directoryMember.departments.map((d) => departmentLabels.get(d.key) ?? t('personDetail.noDepartment'));
+      return directoryMember.departments
+        .map((d) => departmentLabels.get(d.key))
+        .filter((name): name is string => Boolean(name));
     }
     if (overviewMember?.groupId && departmentLabels.has(overviewMember.groupId)) {
       return [departmentLabels.get(overviewMember.groupId)!];
     }
     return [];
-  }, [departmentLabels, directoryMember, overviewMember, t]);
+  }, [departmentLabels, directoryMember, overviewMember]);
 
   const personAgents = useMemo(() => {
     const genericName = t('connections.agent');
@@ -487,22 +532,40 @@ function PersonDetailContent({
     return Array.isArray(items) ? items.filter((item) => item.pending) : [];
   }, [handoffsQuery.data, handoffsQuery.isError]);
 
-  interface CombinedPendingRow {
+  interface AttentionRowItem {
     key: string;
+    category: 'action' | 'blocked';
     kindLabel: string;
     title: string;
     detail: string;
-    updatedAt: string;
+    waitDays: number | null;
     href: string | null;
   }
 
-  const pendingRows = useMemo<CombinedPendingRow[]>(() => {
-    const rows: CombinedPendingRow[] = [];
+  // Align wait-based pending count with MembersPage.waitPending() so cross-page numbers never disagree.
+  const waitPendingItems = useMemo(
+    () => (personSummary?.pending.items ?? []).filter((item) => item.kind === 'wait'),
+    [personSummary],
+  );
+  const waitPendingUnknown = useMemo(() => {
+    if (!derived) return true;
+    const unknown = (personSummary?.pending.unknownItems ?? [])
+      .filter((issue) => issue.part !== 'handoffs' && issue.part !== 'approvals');
+    return unknown.length > 0 && waitPendingItems.length === 0;
+  }, [derived, personSummary, waitPendingItems.length]);
+
+  const waitingOnItems = personSummary?.waitingOn.items ?? [];
+
+  const { attentionRows, extraActionCount } = useMemo(() => {
+    const rows: AttentionRowItem[] = [];
     const seenHandoffIds = new Set<string>();
     const seenKeys = new Set<string>();
+    const seenWaitKeys = new Set<string>();
+    let extraCount = 0;
 
     for (const item of liveHandoffs) {
       seenHandoffIds.add(item.handoff_id);
+      extraCount += 1;
       const sender = item.from_display_name && readsAsName(item.from_display_name)
         ? t('personDetail.handoffFrom', { name: item.from_display_name })
         : t('personDetail.handoffUnknownSender');
@@ -511,10 +574,11 @@ function PersonDetailContent({
         : t('personDetail.handoffKindResponsibility');
       rows.push({
         key: `handoff-live-${item.handoff_id}`,
+        category: 'action',
         kindLabel: t('personDetail.pendingKinds.handoff'),
         title: safeTaskTitle(item.work_title, language, t('personDetail.unnamedTask')),
         detail: `${kindSub} · ${sender}`,
-        updatedAt: absoluteTimeText(item.updated_at_unix_ms, { language, timeZone: displayTimeZone }).text,
+        waitDays: elapsedWaitDays(null, item.updated_at_unix_ms, nowUnixMs),
         href: taskPath(activeProject, item.work_id),
       });
     }
@@ -526,6 +590,10 @@ function PersonDetailContent({
       const dedupeKey = `${item.kind}:${item.wait?.sourceId ?? item.handoff?.id ?? item.approval?.id ?? item.task?.id ?? index}`;
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
+      if (item.wait) {
+        seenWaitKeys.add(item.wait.sourceId ?? `${item.wait.kind}:${item.wait.task.id ?? index}`);
+      }
+      if (item.kind !== 'wait') extraCount += 1;
 
       const itemProject = item.task?.projectId ?? item.approval?.projectId ?? activeProject;
       const title = item.task
@@ -537,9 +605,6 @@ function PersonDetailContent({
           ? (item.handoff?.kind === 'execution' ? t('personDetail.handoffKindExecution') : t('personDetail.handoffKindResponsibility'))
           : '—';
       const timestamp = item.wait?.startedAtUnixMs ?? item.handoff?.updatedAtUnixMs ?? item.approval?.sinceUnixMs ?? null;
-      const updatedAt = timestamp != null
-        ? absoluteTimeText(timestamp, { language, timeZone: displayTimeZone }).text
-        : t('common.notProvided');
       const href = item.task?.id
         ? taskPath(itemProject, item.task.id)
         : item.kind === 'approval'
@@ -548,25 +613,58 @@ function PersonDetailContent({
 
       rows.push({
         key: `pending-${dedupeKey}`,
+        category: 'action',
         kindLabel: pendingKindLabel(item, t),
         title,
         detail: detailText,
-        updatedAt,
+        waitDays: elapsedWaitDays(item.wait?.durationDays, timestamp, nowUnixMs),
         href,
       });
     }
-    return rows;
-  }, [activeProject, displayTimeZone, language, liveHandoffs, personSummary, t]);
+
+    for (const [index, wait] of waitingOnItems.entries()) {
+      const waitKey = wait.sourceId ?? `${wait.kind}:${wait.task.id ?? index}`;
+      if (seenWaitKeys.has(waitKey)) continue;
+      seenWaitKeys.add(waitKey);
+      const taskTitle = safeTaskTitle(wait.task.title, language, t('personDetail.unnamedTask'));
+      const waitProject = wait.task.projectId ?? activeProject;
+      const href = wait.task.id ? taskPath(waitProject, wait.task.id) : null;
+      const reason = wait.what
+        ? safeNarrativeText(wait.what, language, '—')
+        : wait.providerTask?.title
+          ? safeTaskTitle(wait.providerTask.title, language, t('personDetail.unnamedTask'))
+          : '—';
+      rows.push({
+        key: `wait-${wait.sourceId ?? wait.task.id ?? index}`,
+        category: 'blocked',
+        kindLabel: waitKindLabel(wait, t),
+        title: taskTitle,
+        detail: reason,
+        waitDays: elapsedWaitDays(wait.durationDays, wait.startedAtUnixMs, nowUnixMs),
+        href,
+      });
+    }
+
+    rows.sort((a, b) => {
+      const waitDiff = (b.waitDays ?? -1) - (a.waitDays ?? -1);
+      if (waitDiff !== 0) return waitDiff;
+      if (a.category !== b.category) return a.category === 'action' ? -1 : 1;
+      return 0;
+    });
+
+    return { attentionRows: rows, extraActionCount: extraCount };
+  }, [activeProject, language, liveHandoffs, nowUnixMs, personSummary, t, waitingOnItems]);
 
   const activeTasks = useMemo(() => ownedTasks.filter(isActiveTask), [ownedTasks]);
   const verifiedTasks = useMemo(() => ownedTasks.filter((task) => task.status === 'verified'), [ownedTasks]);
-  const filteredTasks = taskFilter === 'active'
+  const effectiveTaskFilter: TaskFilter = explicitFilter ?? (activeTasks.length > 0 ? 'active' : 'all');
+  const filteredTasks = effectiveTaskFilter === 'active'
     ? activeTasks
-    : taskFilter === 'verified'
+    : effectiveTaskFilter === 'verified'
       ? verifiedTasks
       : ownedTasks;
 
-  const refreshAll = () => {
+  const retryAll = () => {
     if (!activeProject) {
       onRefreshProjects();
       return;
@@ -591,21 +689,7 @@ function PersonDetailContent({
         label: projectLabel(entry, index + 1),
       }))}
     />
-  ) : null;
-
-  const headerActions = (
-    <div className="person-detail-actions">
-      {projectChooserControl}
-      <Button
-        icon={<RefreshCwIcon size={16} strokeWidth={1.5} />}
-        aria-label={t('personDetail.refresh')}
-        loading={directoryQuery.isFetching || overviewQuery.isFetching || handoffsQuery.isFetching}
-        onClick={refreshAll}
-      >
-        {t('personDetail.refresh')}
-      </Button>
-    </div>
-  );
+  ) : undefined;
 
   if (accessDenied) {
     return (
@@ -654,113 +738,28 @@ function PersonDetailContent({
     && !projectsError
     && projectList.length === 0;
 
-  const subtitleParts: string[] = [];
-  if (personFound) {
-    if (personDepartments.length > 0) subtitleParts.push(personDepartments.join(' · '));
-    const dutyText = directoryMember?.duty
-      ? readableNarrative(directoryMember.duty, language)
-      : null;
-    if (dutyText) subtitleParts.push(dutyText);
-  }
+  const safeDuty = directoryMember?.duty ? readableNarrative(directoryMember.duty, language) : null;
+  const memberProjects: DirectoryProject[] = directoryMember?.projects ?? [];
+  const showMultiProjects = memberProjects.length >= 2;
 
-  const profileItems: KeyValueItem[] = [];
-  if (personFound) {
-    profileItems.push({
-      key: 'availability',
-      label: t('personDetail.fields.availability'),
-      value: directoryMember
-        ? (
-          <Tag color={directoryMember.available ? 'success' : 'default'}>
-            {directoryMember.available ? t('personDetail.available') : t('personDetail.unavailable')}
-          </Tag>
-        )
-        : t('common.notProvided'),
-    });
-    profileItems.push({
-      key: 'departments',
-      label: t('personDetail.fields.departments'),
-      value: personDepartments.length > 0 ? personDepartments.join(' · ') : t('personDetail.noDepartment'),
-    });
-    const safeDuty = directoryMember?.duty ? readableNarrative(directoryMember.duty, language) : null;
-    profileItems.push({
-      key: 'role',
-      label: t('personDetail.fields.role'),
-      value: safeDuty ?? t('personDetail.roleNotProvided'),
-    });
-
-    const memberProjects: DirectoryProject[] = directoryMember?.projects
-      ?? (activeProject
-        ? [{ key: activeProject, name: projectNames.get(activeProject) ?? t('members.currentProject') }]
-        : []);
-    profileItems.push({
-      key: 'projects',
-      label: t('personDetail.fields.projects'),
-      value: memberProjects.length > 0 ? (
-        <span className="person-detail-links">
-          {memberProjects.map((entry, index) => (
-            <span key={entry.key}>
-              {index > 0 ? t('common.listSeparator') : ''}
-              <Link className="person-detail-link" to={projectPath(entry.key)}>
-                {readableNarrative(entry.name, language) ?? projectNames.get(entry.key) ?? t('members.currentProject')}
-              </Link>
-            </span>
-          ))}
-        </span>
-      ) : t('common.notProvided'),
-    });
-
-    profileItems.push({
-      key: 'agents',
-      label: t('personDetail.fields.agents'),
-      value: personAgents.length > 0 ? (
-        <div className="person-detail-chips" data-testid="person-agents">
-          {personAgents.map((agent, index) => {
-            const stateText = t(`personDetail.agentStates.${agent.state}`);
-            const lampState = agent.state === 'active' ? 'running' : agent.state === 'inactive' ? 'ready' : 'waiting';
-            return (
-              <span
-                key={`${agent.name}-${index}`}
-                className="person-detail-chip"
-                title={`${agent.name} · ${stateText}`}
-                aria-label={`${agent.name} · ${stateText}`}
-              >
-                <StatusLamp lamp={lampState} live={agent.state === 'active'} />
-                <span>{agent.name}</span>
-              </span>
-            );
-          })}
-        </div>
-      ) : <span className="person-detail-muted">{t('personDetail.noAgents')}</span>,
-    });
-  }
-
-  const waitingOnItems = personSummary?.waitingOn.items ?? [];
   const activeCountValue = tasksUnread || !derived
     ? '—'
     : (personSummary?.inProgress.count ?? activeTasks.length);
-  const totalAssignedValue = tasksUnread || !derived ? '—' : ownedTasks.length;
-  const pendingUnknown = !derived && liveHandoffs.length === 0
-    || (Boolean(derived) && personSummary?.pending.count == null && pendingRows.length === 0);
-  const pendingCountValue = pendingUnknown ? '—' : pendingRows.length;
+  const waitPendingValue = waitPendingUnknown ? '—' : waitPendingItems.length;
   const waitingUnknown = !derived
     || (personSummary?.waitingOn.count == null && waitingOnItems.length === 0);
-  const waitingCountValue = waitingUnknown
+  const blockedCountValue = waitingUnknown
     ? '—'
     : (personSummary?.waitingOn.count ?? waitingOnItems.length);
 
-  const kpiMetrics: KpiMetric[] = [
-    {
-      key: 'active',
-      label: t('personDetail.kpi.activeTasks'),
-      value: String(activeCountValue),
-      emphasized: typeof activeCountValue === 'number' && activeCountValue > 0,
-    },
-    { key: 'assigned', label: t('personDetail.kpi.assignedTasks'), value: String(totalAssignedValue) },
-    { key: 'pending', label: t('personDetail.kpi.pendingItems'), value: String(pendingCountValue) },
-    { key: 'waiting', label: t('personDetail.kpi.waitingTasks'), value: String(waitingCountValue) },
-  ];
+  const allClear = !waitPendingUnknown && !waitingUnknown
+    && waitPendingItems.length === 0
+    && extraActionCount === 0
+    && waitingOnItems.length === 0;
 
   const multiProject = activeProject === null;
+  const anyTaskHasAgent = filteredTasks.some((task) => Boolean(task.agentName));
+
   const taskRows: DataTableRow[] = filteredTasks.map((task, index) => {
     const title = safeTaskTitle(task.title, language, t('personDetail.unnamedTask'));
     const taskProject = task.projectId ?? activeProject;
@@ -770,7 +769,7 @@ function PersonDetailContent({
       : null;
     const projDisplay = taskProject
       ? (projectNames.get(taskProject) ?? t('members.currentProject'))
-      : t('common.notProvided');
+      : '—';
 
     const cells = [
       href ? (
@@ -782,14 +781,18 @@ function PersonDetailContent({
       ),
       <TaskStatusTag status={task.status} live={task.agentActive === true} />,
       ...(multiProject ? [<span className="person-detail-muted">{projDisplay}</span>] : []),
-      agentDisplay ? (
-        <span className="person-detail-chip">
-          <StatusLamp lamp={task.agentActive === true ? 'running' : task.agentActive === false ? 'ready' : 'waiting'} live={task.agentActive === true} />
-          <span>{agentDisplay}</span>
-        </span>
-      ) : (
-        <span className="person-detail-muted">{t('personDetail.noAgentAssigned')}</span>
-      ),
+      ...(anyTaskHasAgent
+        ? [
+            agentDisplay ? (
+              <span className="person-detail-chip">
+                <StatusLamp lamp={task.agentActive === true ? 'running' : task.agentActive === false ? 'ready' : 'waiting'} live={task.agentActive === true} />
+                <span>{agentDisplay}</span>
+              </span>
+            ) : (
+              <span className="person-detail-muted">—</span>
+            ),
+          ]
+        : []),
     ];
 
     return {
@@ -800,49 +803,29 @@ function PersonDetailContent({
     };
   });
 
-  const pendingTableRows: DataTableRow[] = pendingRows.map((item, index) => ({
-    key: item.key,
-    testId: `person-pending-row-${index}`,
-    onOpen: item.href ? () => navigate(item.href!) : undefined,
-    cells: [
-      <span className="person-detail-kind-pill">{item.kindLabel}</span>,
-      item.href ? (
-        <Link className="person-detail-link" to={item.href} title={item.title}>
-          {item.title}
-        </Link>
-      ) : (
-        <span title={item.title}>{item.title}</span>
-      ),
-      <span className="person-detail-muted">{item.detail}</span>,
-      <span className="person-detail-tabular">{item.updatedAt}</span>,
-    ],
-  }));
-
-  const waitingRows: DataTableRow[] = waitingOnItems.map((wait, index) => {
-    const taskTitle = safeTaskTitle(wait.task.title, language, t('personDetail.unnamedTask'));
-    const waitProject = wait.task.projectId ?? activeProject;
-    const href = wait.task.id ? taskPath(waitProject, wait.task.id) : null;
-    const reason = wait.what
-      ? safeNarrativeText(wait.what, language, '—')
-      : wait.providerTask?.title
-        ? safeTaskTitle(wait.providerTask.title, language, t('personDetail.unnamedTask'))
-        : '—';
-    const since = wait.startedAtUnixMs != null
-      ? absoluteTimeText(wait.startedAtUnixMs, { language, timeZone: displayTimeZone }).text
-      : t('common.notProvided');
-
-    return {
-      key: `wait-${wait.sourceId ?? wait.task.id ?? index}`,
-      testId: `person-waiting-row-${index}`,
-      onOpen: href ? () => navigate(href) : undefined,
+  const attentionTableRows: DataTableRow[] = attentionRows.map((item, index) => (
+    {
+      key: item.key,
+      testId: `person-attention-row-${index}`,
+      onOpen: item.href ? () => navigate(item.href!) : undefined,
       cells: [
-        <span className="person-detail-kind-pill">{waitKindLabel(wait, t)}</span>,
-        href ? <Link className="person-detail-link" to={href}>{taskTitle}</Link> : <span>{taskTitle}</span>,
-        <span className="person-detail-muted">{reason}</span>,
-        <span className="person-detail-tabular">{since}</span>,
+        <span className={item.category === 'blocked' ? 'person-detail-kind-pill person-detail-kind-pill--blocked' : 'person-detail-kind-pill'}>
+          {item.kindLabel}
+        </span>,
+        item.href ? (
+          <Link className="person-detail-link" to={item.href} title={item.title}>
+            {item.title}
+          </Link>
+        ) : (
+          <span title={item.title}>{item.title}</span>
+        ),
+        <span className="person-detail-muted">{item.detail}</span>,
+        <span className={item.waitDays !== null && item.waitDays >= 3 ? 'person-detail-age person-detail-age--overdue' : 'person-detail-age'}>
+          {formatWaitDuration(item.waitDays, t)}
+        </span>,
       ],
-    };
-  });
+    }
+  ));
 
   const headerTitle = personFound ? (
     <span className="person-detail-title-wrap">
@@ -850,39 +833,170 @@ function PersonDetailContent({
         {Array.from(resolvedIdentity.name)[0] ?? ''}
       </span>
       <span>{resolvedIdentity.name}</span>
-      {isViewer ? <Tag color="processing">{t('personDetail.viewerTag')}</Tag> : null}
+      {isViewer ? (
+        <span className="obs-tag" data-tone="info">{t('personDetail.viewerTag')}</span>
+      ) : null}
     </span>
   ) : t('personDetail.fallbackTitle');
 
   const freshness = overviewData?.freshness ?? handoffsQuery.data?.freshness;
   const confirmedAtUnixMs = overviewData?.read_at_unix_ms ?? directory?.updated_at_ms ?? undefined;
+  const showAttentionSection = attentionRows.length > 0 || handoffForbidden || (waitPendingUnknown && attentionRows.length === 0);
+  const showFooter = partialFailure || hasUnreadCoverage || Boolean(freshness && !freshnessIsHealthy(freshness));
 
   const mainContent = (
     <>
-      <KpiStrip items={kpiMetrics} />
+      <div className="person-detail-lead" data-testid="person-lead-strip">
+        <div className="person-detail-meta-row">
+          {directoryMember ? (
+            <span className="person-detail-availability">
+              <StatusLamp lamp={directoryMember.available ? 'done' : 'none'} />
+              <span>{directoryMember.available ? t('personDetail.available') : t('personDetail.unavailable')}</span>
+            </span>
+          ) : null}
+          {personDepartments.length > 0 ? (
+            <>
+              {directoryMember ? <span className="person-detail-sep" aria-hidden="true">·</span> : null}
+              <span>{personDepartments.join(' · ')}</span>
+            </>
+          ) : null}
+          {safeDuty ? (
+            <>
+              {(directoryMember || personDepartments.length > 0) ? <span className="person-detail-sep" aria-hidden="true">·</span> : null}
+              <span>{safeDuty}</span>
+            </>
+          ) : null}
+          {showMultiProjects ? (
+            <>
+              <span className="person-detail-sep" aria-hidden="true">·</span>
+              <span className="person-detail-links">
+                {memberProjects.map((entry, index) => (
+                  <span key={entry.key}>
+                    {index > 0 ? t('common.listSeparator') : ''}
+                    <Link className="person-detail-link" to={projectPath(entry.key)}>
+                      {readableNarrative(entry.name, language) ?? projectNames.get(entry.key) ?? t('members.currentProject')}
+                    </Link>
+                  </span>
+                ))}
+              </span>
+            </>
+          ) : null}
+          {personAgents.length > 0 ? (
+            <>
+              <span className="person-detail-sep" aria-hidden="true">·</span>
+              <div className="person-detail-chips" data-testid="person-agents">
+                {personAgents.map((agent, index) => {
+                  const stateText = t(`personDetail.agentStates.${agent.state}`);
+                  const lampState = agent.state === 'active' ? 'running' : agent.state === 'inactive' ? 'ready' : 'waiting';
+                  return (
+                    <span
+                      key={`${agent.name}-${index}`}
+                      className="person-detail-chip"
+                      title={`${agent.name} · ${stateText}`}
+                      aria-label={`${agent.name} · ${stateText}`}
+                    >
+                      <StatusLamp lamp={lampState} live={agent.state === 'active'} />
+                      <span>{agent.name}</span>
+                    </span>
+                  );
+                })}
+              </div>
+            </>
+          ) : null}
+        </div>
 
-      <Section title={t('personDetail.profileTitle')} padded>
-        <KeyValueTable items={profileItems} />
-      </Section>
+        <div className="person-detail-facts" data-testid="person-facts-strip">
+          <span data-testid="person-fact-active">
+            {t('personDetail.facts.active', { count: activeCountValue as unknown as number })}
+          </span>
+          {allClear ? (
+            <>
+              <span className="person-detail-sep" aria-hidden="true">·</span>
+              <span className="person-detail-muted">{t('personDetail.facts.allClear')}</span>
+            </>
+          ) : (
+            <>
+              {(waitPendingUnknown || waitPendingItems.length > 0) ? (
+                <>
+                  <span className="person-detail-sep" aria-hidden="true">·</span>
+                  <span
+                    className={waitPendingItems.length > 0 ? 'person-detail-fact--warn' : undefined}
+                    data-testid="person-fact-pending"
+                  >
+                    {t('personDetail.facts.waitingOnPerson', { count: waitPendingValue as unknown as number })}
+                  </span>
+                </>
+              ) : null}
+              {extraActionCount > 0 ? (
+                <>
+                  <span className="person-detail-sep" aria-hidden="true">·</span>
+                  <span className="person-detail-fact--warn" data-testid="person-fact-handoffs">
+                    {t('personDetail.facts.handoffsAndApprovals', { count: extraActionCount })}
+                  </span>
+                </>
+              ) : null}
+              {(waitingUnknown || waitingOnItems.length > 0) ? (
+                <>
+                  <span className="person-detail-sep" aria-hidden="true">·</span>
+                  <span
+                    className={waitingOnItems.length > 0 ? 'person-detail-fact--warn' : undefined}
+                    data-testid="person-fact-blocked"
+                  >
+                    {t('personDetail.facts.blocked', { count: blockedCountValue as unknown as number })}
+                  </span>
+                </>
+              ) : null}
+            </>
+          )}
+        </div>
+      </div>
+
+      {showAttentionSection ? (
+        <Section
+          title={t('personDetail.attentionTitle')}
+          count={attentionRows.length > 0 ? attentionRows.length : undefined}
+        >
+          {handoffForbidden ? (
+            <div className="person-detail-inline-notice">
+              <Notice tone="info">{t('personDetail.attentionRestricted')}</Notice>
+            </div>
+          ) : null}
+          {waitPendingUnknown && attentionRows.length === 0 ? (
+            <div className="person-detail-inline-notice" data-testid="person-pending-unread">
+              <Notice tone="info">{t('personDetail.attentionUnread')}</Notice>
+            </div>
+          ) : (
+            <DataTable
+              columns={[
+                { key: 'kind', title: t('personDetail.attentionColumns.kind'), width: 112 },
+                { key: 'item', title: t('personDetail.attentionColumns.item') },
+                { key: 'reason', title: t('personDetail.attentionColumns.reason'), hideOnSmall: true },
+                { key: 'waited', title: t('personDetail.attentionColumns.waited'), width: 88, align: 'right' },
+              ]}
+              rows={attentionTableRows}
+            />
+          )}
+        </Section>
+      ) : null}
 
       <Section
         title={t('personDetail.tasksTitle')}
-        count={typeof totalAssignedValue === 'number' ? filteredTasks.length : undefined}
+        count={!tasksUnread && derived ? filteredTasks.length : undefined}
         extra={
           <SegmentedControl
             label={t('personDetail.tasksTitle')}
-            value={taskFilter}
-            onChange={(next) => setTaskFilter(next)}
+            value={effectiveTaskFilter}
+            onChange={(next) => setExplicitFilter(next)}
             options={[
-              { value: 'all', label: `${t('personDetail.tasksFilterAll')} (${ownedTasks.length})` },
               { value: 'active', label: `${t('personDetail.tasksFilterActive')} (${activeTasks.length})` },
+              { value: 'all', label: `${t('personDetail.tasksFilterAll')} (${ownedTasks.length})` },
               { value: 'verified', label: `${t('personDetail.tasksFilterVerified')} (${verifiedTasks.length})` },
             ]}
           />
         }
       >
         {tasksUnread ? (
-          <div className="person-detail-state-card" data-testid="person-tasks-unread">
+          <div className="person-detail-inline-notice" data-testid="person-tasks-unread">
             <Notice tone="info">{t('personDetail.tasksUnread')}</Notice>
           </div>
         ) : (
@@ -891,70 +1005,28 @@ function PersonDetailContent({
               { key: 'title', title: t('personDetail.taskColumns.title') },
               { key: 'status', title: t('personDetail.taskColumns.status'), width: 132 },
               ...(multiProject ? [{ key: 'project', title: t('personDetail.taskColumns.project'), width: 160, hideOnSmall: true }] : []),
-              { key: 'agent', title: t('personDetail.taskColumns.agent'), width: 160, hideOnSmall: true },
+              ...(anyTaskHasAgent ? [{ key: 'agent', title: t('personDetail.taskColumns.agent'), width: 152, hideOnSmall: true }] : []),
             ]}
             rows={taskRows}
             empty={
               <EmptyState
-                title={taskFilter === 'all' ? t('personDetail.tasksEmpty') : t('personDetail.tasksEmptyFiltered')}
+                title={effectiveTaskFilter === 'all' ? t('personDetail.tasksEmpty') : t('personDetail.tasksEmptyFiltered')}
               />
             }
           />
         )}
       </Section>
 
-      <Section
-        title={t('personDetail.pendingTitle')}
-        count={typeof pendingCountValue === 'number' ? pendingCountValue : undefined}
-      >
-        {handoffForbidden ? (
-          <div style={{ padding: '12px 16px 0' }}>
-            <Notice tone="info">{t('personDetail.pendingRestricted')}</Notice>
-          </div>
-        ) : null}
-        {pendingUnknown && pendingRows.length === 0 ? (
-          <div className="person-detail-state-card" data-testid="person-pending-unread">
-            <Notice tone="info">{t('personDetail.pendingUnread')}</Notice>
-          </div>
-        ) : (
-          <DataTable
-            columns={[
-              { key: 'kind', title: t('personDetail.pendingColumns.kind'), width: 120 },
-              { key: 'item', title: t('personDetail.pendingColumns.item') },
-              { key: 'source', title: t('personDetail.pendingColumns.source'), hideOnSmall: true },
-              { key: 'updatedAt', title: t('personDetail.pendingColumns.updatedAt'), width: 168, hideOnSmall: true },
-            ]}
-            rows={pendingTableRows}
-            empty={<EmptyState title={t('personDetail.pendingEmpty')} />}
-          />
-        )}
-      </Section>
-
-      {waitingRows.length > 0 ? (
-        <Section title={t('personDetail.waitingOnTitle')} count={waitingRows.length}>
-          <DataTable
-            columns={[
-              { key: 'kind', title: t('personDetail.pendingColumns.kind'), width: 120 },
-              { key: 'task', title: t('personDetail.taskColumns.title') },
-              { key: 'reason', title: t('personDetail.pendingColumns.source'), hideOnSmall: true },
-              { key: 'since', title: t('personDetail.pendingColumns.updatedAt'), width: 168, hideOnSmall: true },
-            ]}
-            rows={waitingRows}
-            empty={<EmptyState title={t('personDetail.waitingOnEmpty')} />}
-          />
-        </Section>
+      {showFooter ? (
+        <footer className="person-detail-footer" data-testid="person-coverage-footer">
+          {partialFailure ? (
+            <div data-testid="person-coverage-text">{t('personDetail.coveragePartial')}</div>
+          ) : hasUnreadCoverage ? (
+            <div data-testid="person-coverage-text">{t('personDetail.coverageUnknown')}</div>
+          ) : null}
+          {freshness && !freshnessIsHealthy(freshness) ? <FreshnessBadge freshness={freshness} /> : null}
+        </footer>
       ) : null}
-
-      <footer className="person-detail-footer" data-testid="person-coverage-footer">
-        <div data-testid="person-coverage-text">
-          {t(partialFailure
-            ? 'personDetail.coveragePartial'
-            : hasUnreadCoverage
-              ? 'personDetail.coverageUnknown'
-              : 'personDetail.coverageComplete')}
-        </div>
-        {freshness ? <FreshnessBadge freshness={freshness} /> : null}
-      </footer>
     </>
   );
 
@@ -963,8 +1035,7 @@ function PersonDetailContent({
       <PageHeader
         variant="detail"
         title={headerTitle}
-        subtitle={subtitleParts.length > 0 ? subtitleParts.join(' · ') : undefined}
-        actions={headerActions}
+        actions={projectChooserControl}
         onBack={() => navigate(backHref)}
         backLabel={t('personDetail.backToMembers')}
       />
@@ -981,7 +1052,7 @@ function PersonDetailContent({
         <div className="person-detail-state-card" data-testid="person-error">
           <Notice
             tone="warning"
-            extra={<Button onClick={refreshAll}>{t('personDetail.retry')}</Button>}
+            extra={<Button onClick={retryAll}>{t('personDetail.retry')}</Button>}
           >
             {t('personDetail.readFailed')}
           </Notice>
