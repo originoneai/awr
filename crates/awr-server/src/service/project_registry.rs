@@ -85,14 +85,36 @@ impl ProjectRegistry {
     }
 
     pub(crate) fn insert_registered(&self, project: &RegisteredProject) {
-        self.insert(
-            ProjectBinding {
-                key: project.key.clone(),
-                tenant_id: project.tenant_id.clone(),
-                project_id: project.project_id.clone(),
-            },
-            project.title.clone(),
-        );
+        let mut existing_key: Option<String> = None;
+        if let Ok(mut map) = self.bindings.write() {
+            if let Some((key, _)) = map.iter().find(|(_, b)| {
+                b.tenant_id == project.tenant_id && b.project_id == project.project_id
+            }) {
+                existing_key = Some(key.clone());
+            } else {
+                map.insert(
+                    project.key.clone(),
+                    ProjectBinding {
+                        key: project.key.clone(),
+                        tenant_id: project.tenant_id.clone(),
+                        project_id: project.project_id.clone(),
+                    },
+                );
+            }
+        }
+        let title_key = existing_key.unwrap_or_else(|| project.key.clone());
+        if let Some(title) = project.title.as_ref().filter(|t| !t.is_empty()) {
+            if let Ok(mut titles) = self.titles.write() {
+                titles.entry(title_key).or_insert_with(|| title.clone());
+            }
+        }
+    }
+
+    fn contains_project_id(&self, tenant_id: &str, project_id: &str) -> bool {
+        self.bindings.read().ok().is_some_and(|map| {
+            map.values()
+                .any(|b| b.tenant_id == tenant_id && b.project_id == project_id)
+        })
     }
 
     /// Fast cache lookup with lazy PostgreSQL discovery across configured tenants.
@@ -110,6 +132,9 @@ impl ProjectRegistry {
         let registry = store.project_registry();
         for tenant_id in self.known_tenants.iter() {
             if let Ok(Some(found)) = registry.lookup_by_key(tenant_id, key).await {
+                if self.contains_project_id(&found.tenant_id, &found.project_id) {
+                    continue;
+                }
                 self.insert_registered(&found);
                 return Some(ProjectBinding {
                     key: found.key,
@@ -180,5 +205,24 @@ mod tests {
         ]);
         assert_eq!(reg.primary_tenant(), None);
         assert_eq!(reg.known_tenants(), &["tenant-a", "tenant-b"]);
+    }
+
+    #[test]
+    fn insert_registered_does_not_duplicate_aliased_static_project_id() {
+        let reg = ProjectRegistry::from_bindings(vec![ProjectBinding {
+            key: "zzz".into(),
+            tenant_id: "reader-tenant".into(),
+            project_id: "reader-project".into(),
+        }]);
+        reg.insert_registered(&RegisteredProject {
+            key: "p".into(),
+            tenant_id: "reader-tenant".into(),
+            project_id: "reader-project".into(),
+            title: Some("Reader Project".into()),
+        });
+        assert_eq!(reg.values().len(), 1);
+        assert!(reg.contains_key("zzz"));
+        assert!(!reg.contains_key("p"));
+        assert_eq!(reg.title_for("zzz").as_deref(), Some("Reader Project"));
     }
 }
