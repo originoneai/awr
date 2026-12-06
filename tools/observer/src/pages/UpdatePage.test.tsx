@@ -269,9 +269,9 @@ describe('UpdatePage — acceptance criteria 1, 2, 3, 5 (data state and clickabl
     expect(screen.getByTestId('update-summary').textContent).toContain('接口第 3 版的复核拖了两天，页面联调在等。');
     expect(screen.getByTestId('update-meta').textContent).toContain('有风险');
     expect(screen.getByTestId('update-range').textContent).toContain('11 月 16 日到 22 日');
-    expect(screen.getByTestId('update-author').textContent).toContain('周宁 今天 09:30 在自己的 Agent 里写的');
+    expect(screen.getByTestId('update-author').textContent).toContain('周宁 · 今天 09:30');
 
-    // Acceptance #2: left column facts table + rollup block; right column previous + all updates
+    // Acceptance #2: left column facts table; right column previous + all updates (static rollup explainer removed)
     const factsSection = screen.getByTestId('update-facts');
     expect(factsSection.textContent).toContain('这一期的事实');
     expect(within(factsSection).getByText('5')).toBeTruthy();
@@ -288,15 +288,12 @@ describe('UpdatePage — acceptance criteria 1, 2, 3, 5 (data state and clickabl
     expect(screen.getByTestId('update-fact-row-review_returned').textContent).toContain('登录异常处理');
     expect(screen.getByTestId('update-fact-row-delivered_unverified').textContent).toContain('错误提示文案');
 
-    // Acceptance #3: program counts vs lead sentence in Agent, platform does not write sentences
+    // Acceptance #3: program counts vs lead sentence without read-only contradiction, and no static rollup explainer
     expect(screen.getByTestId('update-facts-note').textContent).toContain(
-      '这些数是程序数的。上面那句话，是负责人看着这些数，在自己的 Agent 里写好再记进来的。平台自己不写句子。',
+      '以上数字由系统统计；上方结论由项目负责人结合当期事实填写，平台不代写结论。',
     );
-
-    const rollup = screen.getByTestId('update-rollup');
-    expect(rollup.textContent).toContain('这句话往上怎么用');
-    expect(rollup.textContent).toContain('部门那一页');
-    expect(rollup.textContent).toContain('最高层那一页');
+    expect(screen.queryByTestId('update-rollup')).toBeNull();
+    expect(screen.getByTestId('page-update').textContent).not.toMatch(/网页只用来看|This page is read-only/);
 
     const prevBlock = screen.getByTestId('update-previous');
     expect(prevBlock.textContent).toContain('上一期');
@@ -308,9 +305,8 @@ describe('UpdatePage — acceptance criteria 1, 2, 3, 5 (data state and clickabl
     expect(within(allBlock).getAllByRole('button')).toHaveLength(3);
     expect(within(allBlock).getAllByRole('button')[0].getAttribute('aria-current')).toBe('true');
 
-    // Freshness badge & coverage preserved
-    expect(screen.getByTestId('freshness-badge')).toBeTruthy();
-    expect(screen.getByTestId('update-coverage-summary').textContent).toContain('已读取本期更新与全部更新记录');
+    // Healthy state silences the redundant coverage footer
+    expect(screen.queryByTestId('update-coverage')).toBeNull();
 
     // Product language clean: no internal ids or forbidden strings
     expect(findHumanLanguageViolations(screen.getByTestId('page-update'))).toEqual([]);
@@ -457,11 +453,11 @@ describe('UpdatePage — acceptance criterion 4 & 6 (all 7 states in zh-CN and e
     if (lang === 'zh-CN') {
       expect(empty.textContent).toContain('这个项目还没有更新');
       expect(empty.textContent).toContain('负责人');
-      expect(empty.textContent).toContain('Agent');
+      expect(empty.textContent).not.toContain('网页只用来看');
     } else {
       expect(empty.textContent).toContain('This project has no updates yet');
       expect(empty.textContent).toContain('project lead');
-      expect(empty.textContent).toContain('Agent');
+      expect(empty.textContent).not.toContain('This page is read-only');
     }
     expect(screen.getByTestId('freshness-badge')).toBeTruthy();
     expect(findHumanLanguageViolations(screen.getByTestId('page-update'))).toEqual([]);
