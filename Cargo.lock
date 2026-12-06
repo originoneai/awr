@@ -297,6 +297,7 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tokio-postgres",
+ "tokio-stream",
  "toml",
  "ureq",
  "url",

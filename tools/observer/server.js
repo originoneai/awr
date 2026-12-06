@@ -582,7 +582,9 @@ async function handleRequest(req, res) {
         body = read.body;
         if (url.pathname === '/api/team/read') res.observationOperation = body?.query?.op;
       }
-      return sendJson(res, 200, await handler(url, body, req, res));
+      const result = await handler(url, body, req, res);
+      if (res.writableEnded || res.headersSent) return;
+      return sendJson(res, 200, result);
     } catch (err) {
       return sendJson(res, 200, {
         ok: false,

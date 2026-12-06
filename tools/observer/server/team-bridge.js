@@ -14,6 +14,8 @@ const { OBSERVATION_STALE_AFTER_MS, READ_TIMEOUT_MS, OVERVIEW_DEADLINE_MS, compa
 
 const crypto = require('crypto');
 const fs = require('fs');
+const http = require('http');
+const https = require('https');
 const path = require('path');
 
 /** Owned Observer path so browsers attach the session to /api/team/* routes. */
@@ -32,12 +34,12 @@ const INBOX_READ_OPS = new Set(['work.prepare', 'work.observe', 'work.recovery',
  * error; the upstream service reauthorizes the caller's own cookie session on
  * every forwarded read. Selector values are never echoed in errors.
  */
-// Full ops audit is deferred (W13). Route setup belongs to the Agent workflow,
-// not this observation surface. The drift guard pins this explicit boundary.
-const READ_DEFERRED_OPS = new Set(['audit.history', 'audit.export', 'audit.count', 'delivery.routes']);
+// Route setup belongs to the Agent workflow, not this observation surface.
+// The drift guard pins this explicit boundary.
+const READ_DEFERRED_OPS = new Set(['delivery.routes']);
 const READ_PROJECT_WIDE = new Set(['capabilities', 'workstreams.list', 'work.inbox', 'updates.list', 'update.inspect']);
 const READ_WORK_LIST = new Set(['work.list', 'work.graph', 'work.search', 'planning.outcome', 'planning.candidates']);
-const READ_AUDIT = new Set(['audit.requests', 'audit.development']);
+const READ_AUDIT = new Set(['audit.requests', 'audit.development', 'audit.history', 'audit.export', 'audit.count']);
 const READ_EXACT_WORK = new Set(['task.assignees', 'delivery.neutral.inspect',
   'delivery.submission.describe', 'delivery.neutral.outcome', 'delivery.source.status',
   'delivery.integration.inspect']);
@@ -379,9 +381,26 @@ function validLessons(reply) {
   });
 }
 
+function validOpsAuditResponse(reply, op) {
+  if (!isPlainObject(reply) || reply.protocol !== 'awr-ops-audit-v1') return false;
+  if (!['project', 'self'].includes(reply.scope)) return false;
+  if (reply.execution_authorized === true) return false;
+  if (op === 'audit.count') {
+    return typeof reply.records === 'number' && Number.isFinite(reply.records) && reply.records >= 0
+      && typeof reply.denies === 'number' && Number.isFinite(reply.denies) && reply.denies >= 0;
+  }
+  if (!Array.isArray(reply.records) || !Array.isArray(reply.denies)) return false;
+  if (op === 'audit.export' && reply.export !== true) return false;
+  return true;
+}
+
 function validReadResponse(reply, op, demoFuture = false) {
   // workstreams.list is a flat catalog page without a protocol/data envelope.
   if (op === 'workstreams.list') return validWorkstreamList(reply);
+  // Ops audit queries return flat awr-ops-audit-v1 responses without a data wrapper.
+  if (op === 'audit.history' || op === 'audit.export' || op === 'audit.count') {
+    return validOpsAuditResponse(reply, op);
+  }
   if (!reply || reply.protocol_version !== 1) return false;
   // capabilities is flat discovery; the remaining reads carry data.
   if (op === 'capabilities') return reply.protocol === 'awr-team-workstream';
@@ -1164,6 +1183,15 @@ function readAttributionError(query, result, { strictWorkstream, project, demoFu
   // freshness plane stays not_measured (readFreshness requires the full
   // triple), never a borrowed clock. The response must still be well formed
   // and must never grant execution.
+  if (query.op === 'audit.history' || query.op === 'audit.export' || query.op === 'audit.count') {
+    if (result && result.execution_authorized === true) {
+      return { code: 'BadGateway', message: 'A Team read response never authorizes execution' };
+    }
+    if (!validOpsAuditResponse(result, query.op)) {
+      return { code: 'BadGateway', message: 'Invalid Team read response' };
+    }
+    return null;
+  }
   if (query.op === 'work.next' || query.op === 'audit.development') {
     if (!result || result.protocol_version !== 1) {
       return { code: 'BadGateway', message: 'Invalid Team read response' };
@@ -4268,6 +4296,122 @@ function createTeamBridge(opts) {
 
     'POST /api/team/access/outcome': async (_url, body, req, res) =>
       handleAccessRoute('outcome', body, req, res),
+
+    'GET /api/team/events': async (url, _body, req, res) => {
+      const project = url.searchParams.get('project');
+      if (!isBoundedId(project)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Project required' } };
+      }
+      if (!TEAM.live || TEAM.teamBinding) {
+        return { ok: false, error: { code: 'Unsupported', message: 'Live Team web session required for event streaming' } };
+      }
+      const target = new URL(
+        `${String(TEAM.url).replace(/\/$/, '')}/v1/web/projects/${encodeURIComponent(project)}/events`,
+      );
+      const transport = target.protocol === 'https:' ? https : http;
+      const upstreamHeaders = {
+        accept: 'text/event-stream',
+        'x-awr-web': '1',
+        origin: `http://127.0.0.1:${TEAM.port}`,
+      };
+      if (req.headers && req.headers.cookie) upstreamHeaders.cookie = req.headers.cookie;
+
+      await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+
+        const upstreamReq = transport.request(
+          target,
+          { method: 'GET', headers: upstreamHeaders },
+          (upstreamRes) => {
+            const status = upstreamRes.statusCode || 502;
+            if (status >= 400) {
+              const chunks = [];
+              let total = 0;
+              upstreamRes.on('data', (chunk) => {
+                total += chunk.length;
+                if (total <= 16384) chunks.push(chunk);
+              });
+              upstreamRes.on('end', () => {
+                let json = null;
+                try {
+                  json = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                } catch {
+                  json = null;
+                }
+                if (status === 401 || status === 403) clearOverviewCache(req);
+                if (!res.headersSent) {
+                  res.writeHead(status, {
+                    'content-type': 'application/json; charset=utf-8',
+                    'cache-control': 'no-store',
+                  });
+                }
+                if (!res.writableEnded) {
+                  res.end(JSON.stringify(liveError({ status, json })));
+                }
+                finish();
+              });
+              upstreamRes.on('error', () => {
+                if (!res.writableEnded) res.end();
+                finish();
+              });
+              return;
+            }
+
+            if (!res.headersSent) {
+              res.writeHead(200, {
+                'content-type': 'text/event-stream; charset=utf-8',
+                'cache-control': 'no-store',
+                'x-accel-buffering': 'no',
+                connection: 'keep-alive',
+              });
+              if (typeof res.flushHeaders === 'function') res.flushHeaders();
+            }
+
+            upstreamRes.on('data', (chunk) => {
+              const text = chunk.toString('utf8');
+              if (text.includes('event: change') || text.includes('event: revoked')) {
+                clearOverviewCache(req);
+              }
+              if (!res.writableEnded) res.write(chunk);
+            });
+            upstreamRes.on('end', () => {
+              if (!res.writableEnded) res.end();
+              finish();
+            });
+            upstreamRes.on('error', () => {
+              if (!res.writableEnded) res.end();
+              finish();
+            });
+          },
+        );
+
+        upstreamReq.on('error', () => {
+          if (!res.headersSent) {
+            res.writeHead(502, {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+            });
+            res.end(JSON.stringify({ ok: false, error: { code: 'BadGateway', message: 'Live event stream unavailable' } }));
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+          finish();
+        });
+
+        req.on('close', () => {
+          upstreamReq.destroy();
+          finish();
+        });
+
+        upstreamReq.end();
+      });
+      return null;
+    },
 
     'GET /api/team/activity': async (url, _body, req, res) => {
       if (!TEAM.live && !TEAM.demoOrganization) return { ok: false, error: { code: 'Unsupported', message: 'Live Team audit required' } };
