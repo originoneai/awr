@@ -34,22 +34,66 @@ not those placeholders.
    built from it). Record the full source SHA and Cargo
    `workspace.package.version` from the selected checkout. A Team bundle records
    its release version together with each component's actual version in its manifest.
-2. Build the server with PostgreSQL TLS support when the DB URL will use
-   `sslmode=require`:
+2. Build a reproducible, verified Team release bundle containing `awr-server`
+   (with PostgreSQL TLS support for `sslmode=require`), built Observer assets,
+   `manifest.json`, and `SHA256SUMS.txt`:
 
 ```sh
+./scripts/team-deploy/build-team-release.sh
+# or build only the Rust binary:
 cargo build --locked -p awr-server --release --features tls
 ```
 
 3. Record the binary digest and the expected Team schema version
-   (`awr_team_pg::EXPECTED_SCHEMA_VERSION` in the selected source). Verify the
-   actual database with the matching server's `check` command.
-4. Deploy **that** binary. Do not hot-swap an unreviewed develop checkout onto
-   the runtime host. Candidate updates are verified first, then
+   (`awr_team_pg::EXPECTED_SCHEMA_VERSION` in the selected source, schema 70+ on
+   current `main`). Verify the actual database with the matching server's
+   `awr-server check` command (or `./scripts/team-deploy/version-check.sh`).
+4. Deploy **that** reviewed bundle. Candidate updates are verified first, then
    [directed-replaced](team-publish-entrypoint.md#runtime-vs-develop-versions) with a
    matching rollback basis.
 
 ## Topology
+
+### Single-port Team + Observer topology (recommended)
+
+Observer's browser application sends all workspace requests to `/api/team/*`,
+which is served by `tools/observer/server.js` and `tools/observer/server/team-bridge.js`.
+`awr-server` serves `/v1/*`, `/oauth/*`, `/.well-known/*`, and `/webhooks/*`.
+Run Observer with `--proxy-team-api` in front of `awr-server` so browser users
+and Coding Agent MCP clients share one entry port while database credentials
+stay isolated inside `awr-server`:
+
+```text
+[Browser & Coding Agents] --HTTPS--> [Caddy / Nginx] --HTTP loopback--> [observer (:7390, --proxy-team-api)]
+                                                                            | /api/team/* -> /v1/web/*
+                                                                            | /v1/projects/*, /oauth/*,
+                                                                            | /.well-known/*, /webhooks/*
+                                                                            v
+                                                                      [awr-server (:9908, internal)]
+                                                                            | app-role PG URL
+                                                                            v
+                                                                      [PostgreSQL private net]
+```
+
+Containerized single-port stack:
+
+- Multi-target build: [`docker/Dockerfile.team`](../../../docker/Dockerfile.team)
+  (`target: awr-server` for the Rust binary with `--features tls`; `target: observer`
+  for the Node 24 Observer BFF + Team API proxy).
+- Compose topology: [`docker/team-single-topology.yml`](../../../docker/team-single-topology.yml)
+  starts `postgres`, internal-only `awr-server`, and loopback-bound `observer`
+  (`127.0.0.1:${AWR_TEAM_PORT:-7390}:7390`).
+- Compose service config template:
+  [`examples/team-mcp-deploy/team-service.compose.toml.example`](../../../examples/team-mcp-deploy/team-service.compose.toml.example).
+- Optional HTTPS reverse proxy template: [`docker/Caddyfile.team`](../../../docker/Caddyfile.team).
+
+```sh
+export AWR_PG_PASSWORD="replace-with-strong-password"
+export AWR_TEAM_SERVICE_CONFIG="./team-service.compose.toml"
+docker compose -f docker/team-single-topology.yml up -d --build
+```
+
+### Direct MCP-only topology
 
 ```text
 [Coding Agent clients] --HTTPS--> [reverse proxy] --HTTP loopback--> [awr-server serve]
@@ -63,26 +107,53 @@ cargo build --locked -p awr-server --release --features tls
   explicit `allowed_hosts` and operator TLS termination
   ([team-workstream-service.md](team-workstream-service.md)).
 - PostgreSQL may share the host on a **private** address / Unix socket, or sit
-  on a separate intranet instance. Do **not** publish PG to `0.0.0.0` with
-  fixed credentials. The compose file under `docker/team-postgres.yml` binds
-  `127.0.0.1` only and is a local verification aid, not production.
-- Members never receive the database URL, owner role, or ledger-directory write
-  access. See [member handoff](team-member-handoff.md).
+  on a separate intranet instance. Keep PostgreSQL off public interfaces. The
+  compose file under `docker/team-postgres.yml` binds `127.0.0.1` only for local
+  verification.
+- Members receive only the HTTPS MCP URL, personal credential claim path, and
+  repository details. See [member handoff](team-member-handoff.md).
 
 ## Observer deployment
 
 Observer requires Node.js 24 or later. Build its production assets from the same
 reviewed source as the Team service and retain its package lockfile and dependency
-licenses. Start `tools/observer/server.js` with `--team-url`, `--team-public-url`
-and an explicit loopback `--port`. Configure the Team service's
-`allowed_web_origins` with that Observer loopback origin.
+licenses (automated by [`scripts/team-deploy/build-team-release.sh`](../../../scripts/team-deploy/build-team-release.sh)).
 
-A public reverse proxy must validate the exact public Origin and
-`Sec-Fetch-Site` before translating the upstream Host and Origin to the loopback
-Observer address. Preserve the Observer mutation header and mark the session
-cookie Secure, HttpOnly and SameSite=Strict at the HTTPS boundary. Verify the
-production HTML, JavaScript, CSS and authenticated reads through the public URL.
-See the [Observer guide](../../../tools/observer/README.md).
+By default, `tools/observer/server.js` binds `127.0.0.1:7390` and accepts only
+loopback `Host` and `Origin` authorities. For containerized or reverse-proxied
+single-port deployments, opt in explicitly:
+
+- `--host <addr>` (`AWR_OBSERVER_HOST`): container bind address (for example
+  `0.0.0.0` behind Compose loopback port publishing).
+- `--allowed-host <host[:port]>` (`AWR_OBSERVER_ALLOWED_HOSTS`, repeatable or
+  comma-separated): exact public or loopback `Host` authorities allowed in
+  addition to local loopback.
+- `--team-url <url>` and `--team-public-url <url>`
+  (`AWR_OBSERVER_TEAM_PUBLIC_URL`): upstream `awr-server` address and public
+  HTTPS base URL shown in member MCP setup.
+- `--proxy-team-api` (`AWR_OBSERVER_PROXY_TEAM_API=1`): forwards `/v1/*`
+  (excluding internal `/v1/web/*`), `/oauth/*`, `/.well-known/*`, and
+  `/webhooks/*` directly to `--team-url` while keeping `/api/team/*` on
+  `team-bridge.js` and SPA routes on `dist/`.
+
+Security boundaries remain strict across both paths:
+
+- `/api/team/*` enforces the `Host` allowlist, `Origin` allowlist,
+  `Sec-Fetch-Site` check, and `x-awr-observer: 1` guard header on mutations.
+- Proxied `/v1/projects/*`, `/.well-known/*`, and `/webhooks/*` enforce the
+  `Host` allowlist, preserve `Authorization`, `Host`, and streaming MCP SSE or
+  chunked responses, strip browser cookies, and emit zero added CORS headers.
+- Configure `awr-server`'s `allowed_web_origins` with Observer's internal
+  loopback origin (`http://127.0.0.1:7390`), and include both the internal
+  upstream authority (`awr-server:9908` in Compose) and every client-sent entry
+  host in `awr-server`'s `allowed_hosts`.
+
+Terminate TLS at a reverse proxy (see [`docker/Caddyfile.team`](../../../docker/Caddyfile.team))
+that preserves the exact public `Host` header, flushes streamed MCP responses,
+and marks `awr_web_session` cookies `Secure` at the HTTPS boundary. Verify the
+production HTML, JavaScript, CSS, `/api/team/*` authenticated reads, and
+`/v1/projects/<alias>/mcp` calls through the public URL. See the
+[Observer guide](../../../tools/observer/README.md).
 
 ## Connection identities
 

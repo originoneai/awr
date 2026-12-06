@@ -1,0 +1,33 @@
+# Production HTTPS reverse proxy template for AWR Team single-port deployments.
+#
+# Terminates TLS in front of the Observer BFF + Team API proxy container
+# (docker/team-single-topology.yml), serving both Observer UI (/ and /api/team/*)
+# and Agent MCP/OAuth (/v1/projects/*/mcp, /oauth/*, /.well-known/*, /webhooks/*)
+# through one public HTTPS origin.
+#
+# Environment variables:
+#   AWR_TEAM_PUBLIC_HOST  Exact public hostname (example: team.example)
+#   AWR_TEAM_UPSTREAM     Loopback or private Observer target (default: 127.0.0.1:7390)
+#
+# Matching configuration:
+#   - observer:   AWR_OBSERVER_ALLOWED_HOSTS="${AWR_TEAM_PUBLIC_HOST}"
+#                 AWR_TEAM_PUBLIC_URL="https://${AWR_TEAM_PUBLIC_HOST}"
+#   - awr-server: include "${AWR_TEAM_PUBLIC_HOST}" in allowed_hosts
+#                 (and set oauth.issuer = "https://${AWR_TEAM_PUBLIC_HOST}" if OAuth is enabled)
+
+{$AWR_TEAM_PUBLIC_HOST} {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+
+	reverse_proxy {$AWR_TEAM_UPSTREAM:127.0.0.1:7390} {
+		# Preserve the exact public Host so Observer and awr-server enforce allowlists end-to-end.
+		header_up Host {host}
+		# Flush streamed MCP SSE and chunked responses immediately.
+		flush_interval -1
+		# Mark the Observer web session cookie Secure at the HTTPS boundary.
+		header_down Set-Cookie "^(awr_web_session=.*)$" "$1; Secure"
+	}
+}

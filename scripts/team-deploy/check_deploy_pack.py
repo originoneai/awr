@@ -20,6 +20,7 @@ REQUIRED_DOCS = [
 REQUIRED_EXAMPLES = [
     "examples/team-mcp-deploy/README.md",
     "examples/team-mcp-deploy/team-service.toml.example",
+    "examples/team-mcp-deploy/team-service.compose.toml.example",
     "examples/team-mcp-deploy/member-handoff.example.md",
     "examples/team-mcp-deploy/env/owner.env.example",
     "examples/team-mcp-deploy/env/app.env.example",
@@ -32,7 +33,14 @@ REQUIRED_SCRIPTS = [
     "scripts/team-deploy/first-admin.sh",
     "scripts/team-deploy/backup.sh",
     "scripts/team-deploy/version-check.sh",
+    "scripts/team-deploy/build-team-release.sh",
     "scripts/team-deploy/check_deploy_pack.py",
+]
+
+REQUIRED_DOCKER = [
+    "docker/Dockerfile.team",
+    "docker/team-single-topology.yml",
+    "docker/Caddyfile.team",
 ]
 
 MEMBER_DOCS = [
@@ -90,7 +98,11 @@ def fail(msg: str) -> None:
 
 
 def main() -> int:
-    missing = [p for p in REQUIRED_DOCS + REQUIRED_EXAMPLES + REQUIRED_SCRIPTS if not (ROOT / p).is_file()]
+    missing = [
+        p
+        for p in REQUIRED_DOCS + REQUIRED_EXAMPLES + REQUIRED_SCRIPTS + REQUIRED_DOCKER
+        if not (ROOT / p).is_file()
+    ]
     if missing:
         fail("missing artifacts:\n  " + "\n  ".join(missing))
 
@@ -169,10 +181,65 @@ def main() -> int:
     if 'tls = ["awr-team-pg/tls"]' not in cargo:
         fail("awr-server must expose tls feature passthrough for DB TLS builds")
 
+    # Single-topology Docker & Compose invariants (Observer BFF + single-port Team API proxy)
+    dockerfile = (ROOT / "docker/Dockerfile.team").read_text()
+    for marker in (
+        "AS observer-builder",
+        "AS observer",
+        "AS awr-server",
+        "tools/project-progress-overview/public",
+        "--features tls",
+        "--proxy-team-api",
+    ):
+        if marker not in dockerfile:
+            fail(f"docker/Dockerfile.team missing required single-topology marker: {marker}")
+    if "--web-dist" in dockerfile:
+        fail("docker/Dockerfile.team must not serve Observer via awr-server --web-dist without Observer BFF")
+
+    compose = (ROOT / "docker/team-single-topology.yml").read_text()
+    for marker in (
+        "target: awr-server",
+        "target: observer",
+        "http://awr-server:9908",
+        "--proxy-team-api",
+        "AWR_OBSERVER_ALLOWED_HOSTS",
+        "127.0.0.1:${AWR_TEAM_PORT:-7390}:7390",
+    ):
+        if marker not in compose:
+            fail(f"docker/team-single-topology.yml missing required single-topology marker: {marker}")
+    if "AWR_WEB_DIST" in compose or "--web-dist" in compose:
+        fail("docker/team-single-topology.yml must route Observer through observer service, not AWR_WEB_DIST")
+    observer_section = compose.split("\n  observer:", 1)[1]
+    if "AWR_TEAM_DATABASE_URL" in observer_section:
+        fail("docker/team-single-topology.yml observer service must not receive AWR_TEAM_DATABASE_URL")
+
+    caddy = (ROOT / "docker/Caddyfile.team").read_text()
+    for marker in ("header_up Host {host}", "flush_interval -1", "awr_web_session"):
+        if marker not in caddy:
+            fail(f"docker/Caddyfile.team missing required marker: {marker}")
+
+    compose_toml = (ROOT / "examples/team-mcp-deploy/team-service.compose.toml.example").read_text()
+    for marker in ('listen = "0.0.0.0:9908"', '"awr-server:9908"', "allowed_web_origins", '"http://127.0.0.1:7390"'):
+        if marker not in compose_toml:
+            fail(f"team-service.compose.toml.example missing required marker: {marker}")
+
+    observer_server = (ROOT / "tools/observer/server.js").read_text()
+    for flag in ("--host", "--allowed-host", "--proxy-team-api", "AWR_OBSERVER_ALLOWED_HOSTS"):
+        if flag not in observer_server:
+            fail(f"tools/observer/server.js missing required topology flag: {flag}")
+
+    release_script = ROOT / "scripts/team-deploy/build-team-release.sh"
+    if not (release_script.stat().st_mode & 0o111):
+        fail("scripts/team-deploy/build-team-release.sh must be executable")
+
     print("TMCP-041 deploy pack OK:")
-    print(f"  docs={len(REQUIRED_DOCS)} examples={len(REQUIRED_EXAMPLES)} scripts={len(REQUIRED_SCRIPTS)}")
+    print(
+        f"  docs={len(REQUIRED_DOCS)} examples={len(REQUIRED_EXAMPLES)} "
+        f"scripts={len(REQUIRED_SCRIPTS)} docker={len(REQUIRED_DOCKER)}"
+    )
     print("  client_configs=2 (codex_cli, claude_code)")
     print("  member_docs_free_of_db_creds=true")
+    print("  single_topology_bff=ok")
     print("  workflow_markers=ok")
     return 0
 

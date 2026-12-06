@@ -23,11 +23,14 @@ not a server ACL or confidentiality sandbox.
 
 ## Start an operator-bound service
 
-Build `awr-server` from this source branch. Migrate the intended database to
-schema 65 explicitly as its owner, and apply application-role grants using the
-[PostgreSQL setup](team-postgres.md). `serve` checks the schema without migrating
-it. Run the listener using the application connection, not an owner or superuser
-connection.
+Build `awr-server` from this source branch (or build a verified bundle with
+[`scripts/team-deploy/build-team-release.sh`](../../../scripts/team-deploy/build-team-release.sh)).
+Migrate the intended database to the binary's current expected Team schema
+(`awr_team_pg::EXPECTED_SCHEMA_VERSION`, schema 70+ on current `main`) explicitly
+as its owner, apply application-role grants using the
+[PostgreSQL setup](team-postgres.md), and verify readiness with `awr-server check`.
+`serve` checks the schema without migrating it. Run the listener using the
+application connection rather than an owner or superuser connection.
 
 ```toml
 version = 1
@@ -57,7 +60,10 @@ TLS: remote use requires operator-provided HTTPS termination and a protected
 connection to the backend. Classic `/v1/projects/*` and MCP reject all browser `Origin` headers and have
 no cookie login. WS-044 adds an explicit `/v1/web/*` entry gated by
 `allowed_web_origins` with HttpOnly session cookies; see
-[Team Web entry](../integrations/team-web-entry.md).
+[Team Web entry](../integrations/team-web-entry.md). For single-port browser +
+MCP deployments, front `awr-server` with Observer (`tools/observer/server.js --proxy-team-api`)
+or [`docker/team-single-topology.yml`](../../../docker/team-single-topology.yml)
+as documented in [Team MCP deploy pack](team-deploy-pack.md#single-port-team--observer-topology-recommended).
 
 The project must have an explicitly approved and activated
 [`workstreams.json` source bundle](workstreams.md#team-source-projection-in-the-development-branch).

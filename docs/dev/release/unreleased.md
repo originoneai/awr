@@ -168,6 +168,20 @@ The Team/Observer changes and standalone library work below remain outside the p
 
 ## Fixed
 
+- Single-port Team deployment (`docker/Dockerfile.team`, `docker/team-single-topology.yml`,
+  `docker/Caddyfile.team`, `examples/team-mcp-deploy/team-service.compose.toml.example`) now runs
+  dedicated `awr-server` and Node 24 `observer` targets so browser Observer API calls
+  (`/api/team/*`) route through `tools/observer/server/team-bridge.js` instead of returning `404`
+  from `awr-server --web-dist`. `tools/observer/server.js` keeps its default `127.0.0.1` loopback
+  binding and origin guards intact while adding explicit opt-in `--host` (`AWR_OBSERVER_HOST`),
+  `--allowed-host` (`AWR_OBSERVER_ALLOWED_HOSTS`), `AWR_OBSERVER_TEAM_PUBLIC_URL`, and
+  `--proxy-team-api` (`AWR_OBSERVER_PROXY_TEAM_API=1`) flags to forward `/v1/*` (excluding internal
+  `/v1/web/*`), `/oauth/*`, `/.well-known/*`, and `/webhooks/*` transparently to `--team-url` with
+  strict `Host` enforcement, streaming MCP SSE passthrough, and browser cookie isolation. Added
+  `scripts/team-deploy/build-team-release.sh` to build and checksum-verify version-pinned
+  `awr-server --features tls` + Observer release bundles and updated deploy-pack validation and
+  schema guidance (`awr-server check` / schema 70+).
+
 - Mapped documentation with empty-or-placeholder environment parameter expansions (such as
   `token: "${CUBEJS_API_TOKEN:-}"`, `${VAR:?}`, and `${env:AWR_ENGINEERING_TOKEN}`) or
   `Authorization: Bearer`/`Basic` placeholder headers (such as

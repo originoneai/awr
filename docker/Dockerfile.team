@@ -1,12 +1,34 @@
-# Multi-stage single-topology image for AWR Team (awr-server + built Observer static bundle).
-# No Node.js runtime is required in the final production container.
+# Multi-target production Dockerfile for AWR Team single-topology deployments.
+#
+# Targets:
+#   - awr-server: Rust HTTP/MCP/OAuth service with PostgreSQL TLS support (no Node.js runtime).
+#   - observer:   Node 24 Observer BFF (/api/team/* + SPA) + single-port Team API proxy
+#                 (/v1/*, /oauth/*, /.well-known/*, /webhooks/* -> awr-server) with no DB credentials.
+#
+# Used by docker/team-single-topology.yml so both targets build from the exact same reviewed source.
 
 FROM node:24-alpine AS observer-builder
 WORKDIR /src/tools/observer
 COPY tools/observer/package.json tools/observer/package-lock.json ./
 RUN npm ci
 COPY tools/observer/ ./
-RUN npm run build
+COPY tools/project-progress-overview/public /src/tools/project-progress-overview/public
+RUN npm run build && npm prune --omit=dev
+
+FROM node:24-alpine AS observer
+RUN addgroup -S -g 10002 observer && adduser -S -u 10002 -G observer -h /srv/observer observer
+WORKDIR /srv/observer
+COPY --from=observer-builder /src/tools/observer/package.json ./package.json
+COPY --from=observer-builder /src/tools/observer/package-lock.json ./package-lock.json
+COPY --from=observer-builder /src/tools/observer/node_modules ./node_modules
+COPY --from=observer-builder /src/tools/observer/dist ./dist
+COPY --from=observer-builder /src/tools/observer/server.js ./server.js
+COPY --from=observer-builder /src/tools/observer/server ./server
+COPY --from=observer-builder /src/tools/observer/fixtures ./fixtures
+USER observer
+EXPOSE 7390
+ENTRYPOINT ["node", "/srv/observer/server.js"]
+CMD ["--host", "0.0.0.0", "--port", "7390", "--team-url", "http://awr-server:9908", "--proxy-team-api"]
 
 FROM rust:1.93-slim-bookworm AS server-builder
 WORKDIR /src
@@ -16,13 +38,12 @@ COPY crates ./crates
 COPY vendor ./vendor
 RUN cargo build --release --locked -p awr-server --features tls
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim AS awr-server
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --home /srv/awr awr
 WORKDIR /srv/awr
 COPY --from=server-builder /src/target/release/awr-server /usr/local/bin/awr-server
-COPY --from=observer-builder /src/tools/observer/dist /srv/awr/web-dist
 USER awr
 EXPOSE 9908
 ENTRYPOINT ["/usr/local/bin/awr-server"]
-CMD ["serve", "--config", "/etc/awr/service.toml", "--web-dist", "/srv/awr/web-dist"]
+CMD ["serve", "--config", "/etc/awr/service.toml"]

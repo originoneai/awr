@@ -1,0 +1,22 @@
+# Copy to a private operator path and set AWR_TEAM_SERVICE_CONFIG when running
+# docker/team-single-topology.yml (PostgreSQL + awr-server + Observer single-port entrypoint).
+version = 1
+# Internal Compose network listener (not published to the host).
+listen = "0.0.0.0:9908"
+# Include awr-server:9908 for Observer BFF calls plus every Host authority clients send to
+# Observer's single entry port (add your public HTTPS hostname, e.g. "team.example", when
+# terminating TLS with docker/Caddyfile.team).
+allowed_hosts = [
+  "awr-server:9908",
+  "127.0.0.1:7390",
+  "localhost:7390",
+]
+# Matches the Origin header sent by Observer's team-bridge.js (http://127.0.0.1:<observer-port>).
+allowed_web_origins = [
+  "http://127.0.0.1:7390",
+]
+
+[[projects]]
+key = "example"
+tenant_id = "tenant-a"
+project_id = "project-a"

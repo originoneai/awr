@@ -13,7 +13,8 @@
  * header on mutations).
  *
  * Usage:
- *   node server.js [--port 7390] [--demo] [--team-url <url>] [--team-fixture-dir <dir>]
+ *   node server.js [--port 7390] [--host 127.0.0.1] [--allowed-host <host[:port]>]
+ *                  [--demo] [--team-url <url>] [--proxy-team-api] [--team-fixture-dir <dir>]
  *
  * Demo mode (fixture data, no live upstream) is the default unless --team-url
  * is given. Build the app first: npx vite build.
@@ -22,23 +23,73 @@
 'use strict';
 
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { diagnosticRecord } = require('./server/diagnostics');
 
+const PROXY_TEAM_API_PREFIXES = ['/v1/', '/oauth/', '/.well-known/', '/webhooks/'];
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailers',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+function parseAllowedHostList(value) {
+  const hosts = [];
+  for (const part of String(value || '').split(',')) {
+    const host = part.trim().toLowerCase();
+    if (!host) continue;
+    if (
+      host.length > 255 ||
+      /[\s/*@\\]/.test(host) ||
+      /[\x00-\x1f\x7f]/.test(host) ||
+      host.includes('://')
+    ) {
+      throw new Error(`Invalid allowed host authority: ${part.trim()}`);
+    }
+    hosts.push(host);
+  }
+  return hosts;
+}
+
+function parseBindHost(value) {
+  const host = String(value || '').trim();
+  if (!host || host.length > 255 || /[\s/\\]/.test(host) || /[\x00-\x1f\x7f]/.test(host)) {
+    throw new Error(`Invalid bind host: ${value}`);
+  }
+  return host;
+}
+
+function parseBoolEnv(value) {
+  const normalized = String(value || '').trim().toLowerCase();
+  return normalized === '1' || normalized === 'true' || normalized === 'yes';
+}
+
 // Arguments
 
-function parseArgs(argv) {
+function parseArgs(argv, env = process.env) {
+  const envPort = env.AWR_OBSERVER_PORT !== undefined && env.AWR_OBSERVER_PORT !== ''
+    ? Number(env.AWR_OBSERVER_PORT)
+    : null;
   const out = {
-    port: 7390,
+    port: Number.isInteger(envPort) && envPort >= 0 && envPort <= 65535 ? envPort : 7390,
+    host: parseBindHost(env.AWR_OBSERVER_HOST || '127.0.0.1'),
+    allowedHosts: parseAllowedHostList(env.AWR_OBSERVER_ALLOWED_HOSTS),
+    proxyTeamApi: parseBoolEnv(env.AWR_OBSERVER_PROXY_TEAM_API),
     demo: null, // resolved after parsing: on unless --team-url
     teamUrl: null,
-    teamPublicUrl: null,
+    teamPublicUrl: env.AWR_OBSERVER_TEAM_PUBLIC_URL || null,
     teamBinding: null,
     teamTokenFile: null,
     teamFixtureDir: null,
-    demoVariant: process.env.AWR_OBSERVER_DEMO_VARIANT || 'full',
+    demoVariant: env.AWR_OBSERVER_DEMO_VARIANT || 'full',
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -46,6 +97,14 @@ function parseArgs(argv) {
       const n = Number(argv[++i]);
       if (Number.isInteger(n) && n >= 0 && n <= 65535) out.port = n;
     }
+    else if (a === '--host') out.host = parseBindHost(argv[++i] || '');
+    else if (a === '--allowed-host') {
+      const raw = argv[++i];
+      const parsed = parseAllowedHostList(raw || '');
+      if (parsed.length === 0) throw new Error('--allowed-host requires a host authority');
+      out.allowedHosts.push(...parsed);
+    }
+    else if (a === '--proxy-team-api') out.proxyTeamApi = true;
     else if (a === '--demo') out.demo = true;
     else if (a === '--demo-variant') out.demoVariant = argv[++i] || 'full';
     else if (a === '--team-url') out.teamUrl = argv[++i] || null;
@@ -57,17 +116,34 @@ function parseArgs(argv) {
       console.log([
         'Usage: node server.js [options]',
         '',
-        '  --port <port>         Listening port (default: 7390; 0 picks a free port)',
-        '  --demo                Serve fixture data (default when --team-url is absent)',
-        '  --demo-variant <name> full, empty, single, restricted, partial or canonical',
-        '  --team-url <url>      Proxy Team Web to awr-server /v1/web entry',
-        '  --team-public-url <url> Public Team service base URL for member MCP setup',
-        '  --team-fixture-dir    Use on-disk team-web-loop fixtures (demo/tests)',
+        '  --port <port>              Listening port (default: 7390; 0 picks a free port)',
+        '  --host <addr>              Bind address (default: 127.0.0.1; env: AWR_OBSERVER_HOST)',
+        '  --allowed-host <host>      Additional allowed Host authority, repeatable or comma-separated',
+        '                             (env: AWR_OBSERVER_ALLOWED_HOSTS)',
+        '  --proxy-team-api           Forward /v1/* (excluding /v1/web/*), /oauth/*, /.well-known/*,',
+        '                             and /webhooks/* to --team-url for single-port Team deployments',
+        '                             (env: AWR_OBSERVER_PROXY_TEAM_API=1)',
+        '  --demo                     Serve fixture data (default when --team-url is absent)',
+        '  --demo-variant <name>      full, empty, single, restricted, partial or canonical',
+        '  --team-url <url>           Proxy Team Web to awr-server /v1/web entry',
+        '  --team-public-url <url>    Public Team service base URL for member MCP setup',
+        '                             (env: AWR_OBSERVER_TEAM_PUBLIC_URL)',
+        '  --team-fixture-dir <dir>   Use on-disk team-web-loop fixtures (demo/tests)',
       ].join('\n'));
       process.exit(0);
     }
   }
+  out.allowedHosts = [...new Set(out.allowedHosts)];
   if (out.demo == null) out.demo = !out.teamUrl && !out.teamBinding;
+  if (out.proxyTeamApi && !out.teamUrl) {
+    throw new Error('--proxy-team-api requires --team-url');
+  }
+  if (out.teamUrl) {
+    const parsed = new URL(out.teamUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('--team-url must use http:// or https://');
+    }
+  }
   return out;
 }
 
@@ -94,23 +170,41 @@ const GUARD_HEADER = 'x-awr-observer';
 
 function allowedHosts() {
   const port = server.address() ? server.address().port : ARGS.port;
-  return new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
+  const set = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
+  for (const host of ARGS.allowedHosts || []) {
+    set.add(host);
+  }
+  return set;
+}
+
+function singleHostHeader(req) {
+  if (Array.isArray(req.rawHeaders)) {
+    let count = 0;
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      if (String(req.rawHeaders[i]).toLowerCase() === 'host') count += 1;
+    }
+    if (count !== 1) return '';
+  }
+  return String(req.headers.host || '').toLowerCase();
 }
 
 /**
- * Check whether an /api/* request comes from this local page.
+ * Check whether an /api/* request comes from an allowlisted Observer host.
  * Return null to allow it, or the error to send to the caller.
  */
 function guardRequest(req) {
   // 1) Host blocks DNS rebinding: the attacker-controlled hostname remains in the header.
-  const host = String(req.headers.host || '').toLowerCase();
+  const host = singleHostHeader(req);
   if (!allowedHosts().has(host)) {
     return { code: 'ForbiddenHost', message: `Rejected Host: ${host || '(empty)'}` };
   }
-  // 2) Origin, when supplied, must match this server.
+  // 2) Origin, when supplied, must match an allowlisted authority.
   const origin = req.headers.origin;
-  if (origin !== undefined && !allowedHosts().has(String(origin).replace(/^https?:\/\//, ''))) {
-    return { code: 'ForbiddenOrigin', message: `Rejected Origin: ${origin}` };
+  if (origin !== undefined) {
+    const match = /^https?:\/\/([^/?#]+)$/i.exec(String(origin));
+    if (!match || !allowedHosts().has(match[1].toLowerCase())) {
+      return { code: 'ForbiddenOrigin', message: `Rejected Origin: ${origin}` };
+    }
   }
   // 3) Sec-Fetch-Site cannot be changed by page scripts. Same-origin fetches
   //    use same-origin; address-bar navigation uses none. Reject the rest.
@@ -126,6 +220,168 @@ function guardRequest(req) {
     };
   }
   return null;
+}
+
+function proxyRouteLabel(pathname) {
+  for (const prefix of PROXY_TEAM_API_PREFIXES) {
+    if (pathname.startsWith(prefix)) return `${prefix}*`;
+  }
+  return null;
+}
+
+function hopByHopSet(headers) {
+  const set = new Set(HOP_BY_HOP_HEADERS);
+  const conn = headers && headers.connection;
+  if (conn) {
+    for (const token of String(conn).split(',')) {
+      const name = token.trim().toLowerCase();
+      if (name) set.add(name);
+    }
+  }
+  return set;
+}
+
+function filterOAuthCookieHeader(rawCookie) {
+  if (!rawCookie) return null;
+  const kept = String(rawCookie)
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part && !part.toLowerCase().startsWith('awr_web_session='));
+  return kept.length > 0 ? kept.join('; ') : null;
+}
+
+function filterProxyRequestHeaders(reqHeaders, isOAuthPath) {
+  const hop = hopByHopSet(reqHeaders);
+  const out = {};
+  for (const [name, value] of Object.entries(reqHeaders || {})) {
+    const key = name.toLowerCase();
+    if (value === undefined || hop.has(key)) continue;
+    if (key === 'cookie') {
+      if (!isOAuthPath) continue;
+      const filtered = filterOAuthCookieHeader(value);
+      if (filtered) out.cookie = filtered;
+      continue;
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+function filterProxyResponseHeaders(resHeaders, isOAuthPath) {
+  const hop = hopByHopSet(resHeaders);
+  const out = {};
+  for (const [name, value] of Object.entries(resHeaders || {})) {
+    const key = name.toLowerCase();
+    if (value === undefined || hop.has(key)) continue;
+    if (key === 'set-cookie' && !isOAuthPath) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function proxyTeamApiRequest(req, res, url) {
+  const rawPathname = String(req.url || '').split('?')[0];
+  if (/(?:^|\/)(?:\.\.|%2e%2e|%2e\.|\.%2e)(?:\/|$)/i.test(rawPathname) || /%5c|\\/i.test(rawPathname)) {
+    return sendJson(res, 400, {
+      ok: false,
+      error: { code: 'BadRequestTarget', message: 'Path traversal segments are not allowed.' },
+    });
+  }
+  let decodedPath;
+  try {
+    decodedPath = decodeURIComponent(url.pathname);
+  } catch (_) {
+    return sendJson(res, 400, {
+      ok: false,
+      error: { code: 'BadRequestTarget', message: 'The request target could not be decoded.' },
+    });
+  }
+  if (decodedPath.includes('..') || decodedPath.includes('\\')) {
+    return sendJson(res, 400, {
+      ok: false,
+      error: { code: 'BadRequestTarget', message: 'Path traversal segments are not allowed.' },
+    });
+  }
+  // /v1/web/* stays internal to team-bridge.js (/api/team/*) so browser guards
+  // and read-adapter checks cannot be bypassed through the raw Team API proxy.
+  const lowerDecoded = decodedPath.toLowerCase();
+  if (lowerDecoded === '/v1/web' || lowerDecoded.startsWith('/v1/web/')) {
+    return sendJson(res, 404, {
+      ok: false,
+      error: { code: 'NoRoute', message: `${req.method} ${url.pathname}` },
+    });
+  }
+
+  const host = singleHostHeader(req);
+  if (!allowedHosts().has(host)) {
+    return sendJson(res, 403, {
+      ok: false,
+      error: { code: 'ForbiddenHost', message: `Rejected Host: ${host || '(empty)'}` },
+    });
+  }
+
+  const upstreamBase = new URL(ARGS.teamUrl);
+  const client = upstreamBase.protocol === 'https:' ? https : http;
+  const basePath = upstreamBase.pathname.replace(/\/$/, '');
+  const targetPath = `${basePath}${url.pathname}${url.search}`;
+  const isOAuthPath = decodedPath.startsWith('/oauth/');
+  const forwardHeaders = filterProxyRequestHeaders(req.headers, isOAuthPath);
+  forwardHeaders.host = req.headers.host;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    const upstreamReq = client.request(
+      {
+        protocol: upstreamBase.protocol,
+        hostname: upstreamBase.hostname,
+        port: upstreamBase.port || (upstreamBase.protocol === 'https:' ? 443 : 80),
+        method: req.method,
+        path: targetPath,
+        headers: forwardHeaders,
+      },
+      (upstreamRes) => {
+        const responseHeaders = filterProxyResponseHeaders(upstreamRes.headers, isOAuthPath);
+        res.writeHead(upstreamRes.statusCode || 502, responseHeaders);
+        if (typeof res.flushHeaders === 'function') res.flushHeaders();
+        upstreamRes.on('error', () => {
+          if (!res.writableEnded) res.destroy();
+          done();
+        });
+        res.once('finish', done);
+        res.once('close', done);
+        upstreamRes.pipe(res);
+      },
+    );
+    upstreamReq.on('error', () => {
+      if (!res.headersSent) {
+        sendJson(res, 502, {
+          ok: false,
+          error: { code: 'BadGateway', message: 'Upstream Team service unavailable.' },
+        });
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+      done();
+    });
+    req.on('aborted', () => {
+      upstreamReq.destroy();
+      done();
+    });
+    res.on('close', () => {
+      if (!res.writableEnded) upstreamReq.destroy();
+    });
+    if (req.readableEnded) {
+      upstreamReq.end();
+    } else {
+      req.pipe(upstreamReq);
+    }
+  });
 }
 
 // sirv owns asset lookup, MIME handling and traversal containment. The only
@@ -266,6 +522,7 @@ const server = http.createServer((req, res) => {
     try {
       const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
       if (routes[`${req.method} ${pathname}`]) route = pathname;
+      else if (ARGS.proxyTeamApi && proxyRouteLabel(pathname)) route = proxyRouteLabel(pathname);
     } catch (_) { /* Malformed request targets carry no caller-controlled log fields. */ }
     process.stderr.write(`${JSON.stringify(diagnosticRecord({
       requestId, route, method: ['GET', 'POST'].includes(req.method) ? req.method : 'OTHER',
@@ -334,6 +591,10 @@ async function handleRequest(req, res) {
     }
   }
 
+  if (ARGS.proxyTeamApi && proxyRouteLabel(url.pathname)) {
+    return proxyTeamApiRequest(req, res, url);
+  }
+
   if (url.pathname === '/') return serveIndex(res);
   serveStatic(req, res, url.pathname);
 }
@@ -343,7 +604,12 @@ async function handleRequest(req, res) {
 function start() {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(ARGS.port, '127.0.0.1', () => resolve(server));
+    server.listen(ARGS.port, ARGS.host || '127.0.0.1', () => {
+      if (teamBridge.TEAM && (!teamBridge.TEAM.port || teamBridge.TEAM.port === 0)) {
+        teamBridge.TEAM.port = server.address().port;
+      }
+      resolve(server);
+    });
   });
 }
 
@@ -354,12 +620,17 @@ if (require.main === module) {
   }
   start().then(
     () => {
-      const addr = `http://127.0.0.1:${server.address().port}`;
+      const bindHost = ARGS.host || '127.0.0.1';
+      const displayHost = bindHost.includes(':') ? `[${bindHost}]` : bindHost;
+      const addr = `http://${displayHost}:${server.address().port}`;
       console.log('');
       console.log('  AWR Observer started');
       console.log('  ─────────────────────────────────────────');
       console.log(`  URL     ${addr}`);
       console.log(`  Mode    ${teamBridge.TEAM.live ? `Live (${ARGS.teamUrl})` : 'Demo (fixtures)'}`);
+      if (ARGS.proxyTeamApi) {
+        console.log('  Proxy   Team API (/v1/*, /oauth/*, /.well-known/*, /webhooks/*)');
+      }
       console.log('  ─────────────────────────────────────────');
       console.log('  Press Ctrl+C to stop');
       console.log('');
@@ -375,4 +646,4 @@ if (require.main === module) {
   );
 }
 
-module.exports = { server, start, ARGS, GUARD_HEADER };
+module.exports = { server, start, ARGS, GUARD_HEADER, parseArgs };
