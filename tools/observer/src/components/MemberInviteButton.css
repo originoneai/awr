@@ -1,0 +1,426 @@
+/* Member invite dialog — strictly uses Observer --craft-* semantic tokens (light & dark). */
+
+.member-invite-trigger {
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+dialog.member-invite-dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--craft-color-hairline);
+  border-radius: var(--craft-radius-panel);
+  background: var(--craft-color-surface);
+  color: var(--craft-color-ink);
+  box-shadow: var(--craft-shadow-floating);
+  max-width: min(480px, calc(100vw - 24px));
+  width: 100%;
+}
+
+dialog.member-invite-dialog::backdrop {
+  background: color-mix(in srgb, var(--craft-color-ink) 45%, transparent);
+  backdrop-filter: blur(4px);
+}
+
+.member-invite-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--craft-color-hairline);
+}
+
+.member-invite-head-main {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.member-invite-title {
+  margin: 0;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
+  color: var(--craft-color-ink);
+}
+
+.member-invite-step {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--craft-color-muted);
+  white-space: nowrap;
+}
+
+.member-invite-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--craft-radius-control);
+  background: transparent;
+  color: var(--craft-color-muted);
+  cursor: pointer;
+}
+
+.member-invite-close:hover {
+  background: var(--craft-color-raised);
+  color: var(--craft-color-ink);
+}
+
+.member-invite-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 18px 20px 20px;
+}
+
+.member-invite-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--craft-radius-nested);
+  border: 1px solid var(--craft-color-hairline);
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--craft-color-ink);
+}
+
+.member-invite-banner--warning {
+  background: var(--craft-color-warning-soft);
+  border-color: color-mix(in srgb, var(--craft-color-warning) 35%, transparent);
+}
+
+.member-invite-banner--warning svg {
+  color: var(--craft-color-warning);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.member-invite-banner--error {
+  background: var(--craft-color-negative-soft);
+  border-color: color-mix(in srgb, var(--craft-color-negative) 35%, transparent);
+}
+
+.member-invite-banner--error svg {
+  color: var(--craft-color-negative);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.member-invite-banner-title {
+  font-weight: 600;
+}
+
+.member-invite-banner-desc {
+  margin-top: 2px;
+  color: var(--craft-color-secondary);
+}
+
+.member-invite-banner-actions {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.member-invite-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.member-invite-loading {
+  padding: 10px 12px;
+  border-radius: var(--craft-radius-nested);
+  border: 1px solid var(--craft-color-hairline);
+  background: var(--craft-color-raised);
+  font-size: 12.5px;
+  color: var(--craft-color-muted);
+}
+
+.member-invite-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.member-invite-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--craft-color-secondary);
+}
+
+.member-invite-required {
+  color: var(--craft-color-negative);
+  margin-inline-start: 2px;
+}
+
+.member-invite-input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: var(--craft-radius-control);
+  border: 1px solid var(--craft-color-hairline-strong);
+  background: var(--craft-color-surface);
+  color: var(--craft-color-ink);
+  font-size: 13px;
+  outline: none;
+}
+
+.member-invite-input::placeholder {
+  color: var(--craft-color-muted);
+}
+
+.member-invite-input:focus {
+  border-color: var(--craft-color-accent);
+  box-shadow: 0 0 0 2px var(--craft-color-accent-soft);
+}
+
+.member-invite-error-text {
+  margin: 0;
+  font-size: 12px;
+  color: var(--craft-color-negative);
+}
+
+.member-invite-roles {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 440px) {
+  .member-invite-roles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.member-invite-role-option {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: var(--craft-radius-control);
+  border: 1px solid var(--craft-color-hairline-strong);
+  background: var(--craft-color-surface);
+  color: var(--craft-color-ink);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.member-invite-role-option:hover {
+  background: var(--craft-color-raised);
+}
+
+.member-invite-role-option[aria-checked="true"] {
+  border-color: var(--craft-color-accent);
+  background: var(--craft-color-accent-soft);
+  color: var(--craft-color-accent);
+}
+
+.member-invite-role-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--craft-color-muted);
+}
+
+.member-invite-workstreams {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--craft-radius-nested);
+  border: 1px solid var(--craft-color-hairline);
+  background: var(--craft-color-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.member-invite-workstreams-legend {
+  padding: 0 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--craft-color-secondary);
+}
+
+.member-invite-workstream-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--craft-radius-control);
+  font-size: 13px;
+  color: var(--craft-color-ink);
+  cursor: pointer;
+}
+
+.member-invite-workstream-row:hover {
+  background: var(--craft-color-surface);
+}
+
+.member-invite-workstream-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.member-invite-workstream-access {
+  font-size: 12px;
+  color: var(--craft-color-muted);
+  white-space: nowrap;
+}
+
+.member-invite-quiet-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--craft-color-muted);
+}
+
+.member-invite-advanced-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--craft-color-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+  align-self: flex-start;
+}
+
+.member-invite-advanced-toggle:hover {
+  color: var(--craft-color-ink);
+}
+
+.member-invite-advanced-panel {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--craft-radius-nested);
+  border: 1px solid var(--craft-color-hairline);
+  background: var(--craft-color-raised);
+}
+
+@media (max-width: 480px) {
+  .member-invite-advanced-panel {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.member-invite-summary-card {
+  padding: 14px 16px;
+  border-radius: var(--craft-radius-nested);
+  border: 1px solid var(--craft-color-hairline);
+  background: var(--craft-color-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.member-invite-summary-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--craft-color-ink);
+}
+
+.member-invite-summary-dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px 16px;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.member-invite-summary-dl dt {
+  color: var(--craft-color-muted);
+  white-space: nowrap;
+}
+
+.member-invite-summary-dl dd {
+  margin: 0;
+  color: var(--craft-color-ink);
+  word-break: break-word;
+}
+
+.member-invite-summary-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.member-invite-command-card {
+  padding: 12px 14px;
+  border-radius: var(--craft-radius-nested);
+  border: 1px solid var(--craft-color-hairline);
+  background: var(--craft-color-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.member-invite-command-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--craft-color-secondary);
+}
+
+.member-invite-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--craft-radius-control);
+  border: 1px solid var(--craft-color-hairline-strong);
+  background: var(--craft-color-surface);
+  color: var(--craft-color-accent);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.member-invite-copy-btn:hover {
+  background: var(--craft-color-accent-soft);
+}
+
+.member-invite-command-pre {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 18px;
+  color: var(--craft-color-ink);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.member-invite-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.member-invite-footer--full > button {
+  width: 100%;
+}
