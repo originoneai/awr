@@ -4,7 +4,7 @@ import type { TFunction } from 'i18next';
 import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useSearchParams } from 'react-router';
-import { FreshnessBadge } from '../components/FreshnessBadge';
+import { FreshnessBadge, freshnessIsHealthy } from '../components/FreshnessBadge';
 import { CompletionBar, CompletionLegend } from '../components/display/CompletionBar';
 import { DataTable, type DataTableRow } from '../components/display/DataTable';
 import { DisplayIcon } from '../components/display/DisplayIcon';
@@ -919,74 +919,70 @@ export function ProjectOverview({ project }: { project: string }) {
               )}
             </Section>
           </div>
-
-          <div data-testid="project-reconciliation">
-            <Section
-              title={t('projectOverview.reconciliationTitle')}
-              padded
-              className="project-overview-section"
-            >
-              <p data-testid="project-reconciliation-status">{t('projectOverview.reconciliationNone')}</p>
-              <p className="project-overview-dim">{t('projectOverview.reconciliationNote')}</p>
-            </Section>
-          </div>
         </div>
       </div>
 
-      <footer className="project-coverage-footer" data-testid="project-coverage">
-        {freshness ? <FreshnessBadge freshness={freshness} /> : null}
-        {overviewCoverage ? (
-          <div data-testid="coverage-summary">
-            {overviewCoverage.works_total == null
-              ? t('projectOverview.coverage.readUnknownTotal', { enumerated: overviewCoverage.works_enumerated })
-              : t('projectOverview.coverage.readOfTotal', {
-                enumerated: overviewCoverage.works_enumerated,
-                total: overviewCoverage.works_total,
-                count: overviewCoverage.works_enumerated,
-              })}
-          </div>
-        ) : null}
-        {failedStreams.length > 0 ? (
-          <div data-testid="coverage-failed-summary">
-            {t('projectOverview.coverage.failedSummary', { count: failedStreams.length })}
-          </div>
-        ) : null}
-        {failedStreams.map((stream) => {
-          const streamName = stream.workstream_id && overviewNames[stream.workstream_id]
-            ? workLabel(overviewNames[stream.workstream_id], {
-              language,
-              recordedTitle: true,
-              fallback: t('projectOverview.coverage.someWorkstream'),
-            }).text
-            : t('projectOverview.coverage.someWorkstream');
-          return (
-            <div key={stream.workstream_id} className="project-coverage-stream" data-testid={`coverage-stream-${stream.workstream_id}`}>
-              <span>{streamName}</span>
-              <Tag color="error">{t('coverage.scope.failed')}</Tag>
-              <span>
-                {stream.read_at_unix_ms == null
-                  ? freshnessWord(t, 'not_measured')
-                  : formatUnixMs(stream.read_at_unix_ms, language)}
-              </span>
+      {failedStreams.length > 0
+        || truncated
+        || derived.coverage.modelPartialParts.length > 0
+        || derived.coverage.modelUnreadParts.length > 0
+        || (overviewCoverage && overviewCoverage.works_total == null)
+        || (freshness && !freshnessIsHealthy(freshness)) ? (
+        <footer className="project-coverage-footer" data-testid="project-coverage">
+          {freshness ? <FreshnessBadge freshness={freshness} /> : null}
+          {overviewCoverage ? (
+            <div data-testid="coverage-summary">
+              {overviewCoverage.works_total == null
+                ? t('projectOverview.coverage.readUnknownTotal', { enumerated: overviewCoverage.works_enumerated })
+                : t('projectOverview.coverage.readOfTotal', {
+                  enumerated: overviewCoverage.works_enumerated,
+                  total: overviewCoverage.works_total,
+                  count: overviewCoverage.works_enumerated,
+                })}
             </div>
-          );
-        })}
-        {truncated ? (
-          <div data-testid="project-coverage-unread">
-            {t('projectOverview.coverage.unread')}
-          </div>
-        ) : null}
-        {derived.coverage.modelPartialParts.length > 0 ? (
-          <div data-testid="project-coverage-model-partial">
-            {t('projectOverview.modelCoveragePartial', { parts: partNames(derived.coverage.modelPartialParts, t) })}
-          </div>
-        ) : null}
-        {derived.coverage.modelUnreadParts.length > 0 ? (
-          <div data-testid="project-coverage-model-unread">
-            {t('projectOverview.modelCoverageUnread', { parts: partNames(derived.coverage.modelUnreadParts, t) })}
-          </div>
-        ) : null}
-      </footer>
+          ) : null}
+          {failedStreams.length > 0 ? (
+            <div data-testid="coverage-failed-summary">
+              {t('projectOverview.coverage.failedSummary', { count: failedStreams.length })}
+            </div>
+          ) : null}
+          {failedStreams.map((stream) => {
+            const streamName = stream.workstream_id && overviewNames[stream.workstream_id]
+              ? workLabel(overviewNames[stream.workstream_id], {
+                language,
+                recordedTitle: true,
+                fallback: t('projectOverview.coverage.someWorkstream'),
+              }).text
+              : t('projectOverview.coverage.someWorkstream');
+            return (
+              <div key={stream.workstream_id} className="project-coverage-stream" data-testid={`coverage-stream-${stream.workstream_id}`}>
+                <span>{streamName}</span>
+                <Tag color="error">{t('coverage.scope.failed')}</Tag>
+                <span>
+                  {stream.read_at_unix_ms == null
+                    ? freshnessWord(t, 'not_measured')
+                    : formatUnixMs(stream.read_at_unix_ms, language)}
+                </span>
+              </div>
+            );
+          })}
+          {truncated ? (
+            <div data-testid="project-coverage-unread">
+              {t('projectOverview.coverage.unread')}
+            </div>
+          ) : null}
+          {derived.coverage.modelPartialParts.length > 0 ? (
+            <div data-testid="project-coverage-model-partial">
+              {t('projectOverview.modelCoveragePartial', { parts: partNames(derived.coverage.modelPartialParts, t) })}
+            </div>
+          ) : null}
+          {derived.coverage.modelUnreadParts.length > 0 ? (
+            <div data-testid="project-coverage-model-unread">
+              {t('projectOverview.modelCoverageUnread', { parts: partNames(derived.coverage.modelUnreadParts, t) })}
+            </div>
+          ) : null}
+        </footer>
+      ) : null}
     </div>
   );
 }

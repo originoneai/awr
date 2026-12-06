@@ -33,7 +33,6 @@
     ["waiting rail count", ".rail-head .n", "[data-testid=\"project-waiting-answers-count\"]", ["BOX", "TEXT", "background-color"], {"skip": ["__x", "__y"]}],
     ["waiting rail card", ".rail .todo.min:nth-of-type(1)", "[data-testid=\"project-waiting-answer-item\"]:nth-of-type(1)", ["BOX", "PAINT", "TEXT"], {"skip": ["__x", "__y", "__w", "__h"]}],
     ["activity block", ".cols2 > .stackv:first-child .block", "[data-testid=\"project-activity\"] .obs-section", ["BOX", "PAINT"], {"skip": ["__y", "__w", "__h"]}],
-    ["updates block", ".cols2 > .stackv:last-child .block:nth-child(1)", "[data-testid=\"project-updates\"] .obs-section", ["BOX", "PAINT"], {"skip": ["__x", "__y", "__w", "__h"]}],
-    ["reconciliation block", ".cols2 > .stackv:last-child .block:nth-child(2)", "[data-testid=\"project-reconciliation\"] .obs-section", ["BOX", "PAINT"], {"skip": ["__x", "__y", "__w", "__h"]}]
+    ["updates block", ".cols2 > .stackv:last-child .block:nth-child(1)", "[data-testid=\"project-updates\"] .obs-section", ["BOX", "PAINT"], {"skip": ["__x", "__y", "__w", "__h"]}]
   ]
 }

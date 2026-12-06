@@ -49,10 +49,6 @@
     ["activity all link", ".cols2 > .stackv:first-child .block-head .link", "[data-testid=\"project-activity-all\"]", ["TEXT"], {"skip": ["__x", "__y"]}],
     ["updates block", ".cols2 > .stackv:last-child .block:nth-child(1)", "[data-testid=\"project-updates\"] .obs-section", ["BOX", "PAINT"], {"skip": ["__x", "__y", "__w", "__h"]}],
     ["updates block head", ".cols2 > .stackv:last-child .block:nth-child(1) .block-head", "[data-testid=\"project-updates\"] .ant-card-head", ["BOX", "border-bottom-color"], {"skip": ["__x", "__y", "__w"]}],
-    ["updates block title", ".cols2 > .stackv:last-child .block:nth-child(1) .block-head h2", "[data-testid=\"project-updates\"] .obs-section-title", ["TEXT"], {"skip": ["__x", "__y"]}],
-    ["reconciliation block", ".cols2 > .stackv:last-child .block:nth-child(2)", "[data-testid=\"project-reconciliation\"] .obs-section", ["BOX", "PAINT"], {"skip": ["__x", "__y", "__w", "__h"]}],
-    ["reconciliation block head", ".cols2 > .stackv:last-child .block:nth-child(2) .block-head", "[data-testid=\"project-reconciliation\"] .ant-card-head", ["BOX", "border-bottom-color"], {"skip": ["__x", "__y", "__w"]}],
-    ["reconciliation block title", ".cols2 > .stackv:last-child .block:nth-child(2) .block-head h2", "[data-testid=\"project-reconciliation\"] .obs-section-title", ["TEXT"], {"skip": ["__x", "__y"]}],
-    ["reconciliation body", ".cols2 > .stackv:last-child .block:nth-child(2) .block-body", "[data-testid=\"project-reconciliation\"] .obs-section-content", ["BOX", "TEXT"], {"skip": ["__x", "__y", "__w", "__h"]}]
+    ["updates block title", ".cols2 > .stackv:last-child .block:nth-child(1) .block-head h2", "[data-testid=\"project-updates\"] .obs-section-title", ["TEXT"], {"skip": ["__x", "__y"]}]
   ]
 }
