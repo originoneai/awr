@@ -1,0 +1,93 @@
+.account-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-lg);
+  width: 100%;
+  min-width: 0;
+}
+
+.account-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ant-padding-md);
+}
+
+.account-resume-link {
+  color: var(--craft-color-accent);
+  font-size: var(--ant-font-size);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.account-resume-link:hover,
+.account-resume-link:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: var(--ant-padding-xxs);
+}
+
+.account-access-card {
+  width: 100%;
+  min-width: 0;
+}
+
+.account-session-column {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-md);
+  min-width: 0;
+}
+
+.account-session-block,
+.account-signout-block,
+.account-login-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-sm);
+  min-width: 0;
+}
+
+.account-signout-block {
+  padding-top: var(--ant-padding-md);
+  border-top: var(--ant-line-width) solid var(--craft-color-hairline);
+}
+
+.account-signout-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ant-padding-xs);
+}
+
+.account-block-label {
+  font-size: var(--ant-font-size);
+  line-height: var(--craft-leading-tight);
+}
+
+.account-login-block {
+  height: 100%;
+  padding-left: var(--ant-padding-lg);
+  border-left: var(--ant-line-width) solid var(--craft-color-hairline);
+}
+
+.account-login-hint.ant-typography {
+  margin-bottom: 0;
+}
+
+.account-login-input {
+  width: 100%;
+  max-width: 420px;
+}
+
+.account-admin-note {
+  font-size: var(--ant-font-size-sm);
+}
+
+@media (max-width: 991px) {
+  .account-login-block {
+    padding-left: 0;
+    padding-top: var(--ant-padding-md);
+    border-left: 0;
+    border-top: var(--ant-line-width) solid var(--craft-color-hairline);
+  }
+}

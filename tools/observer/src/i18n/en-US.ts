@@ -1414,6 +1414,8 @@ const enUS: Messages = {
     selfReportedName: 'Client-reported agent name',
     selfReportedNote: 'self-reported, not an authenticated identity',
     sessionTitle: 'Current sign-in',
+    accessSectionTitle: 'Sign-in & access',
+    loginHint: 'Enter a team access passphrase to sign in or switch accounts',
     sessionCreated: 'Signed in',
     sessionExpires: 'Expires',
     sessionLastSeen: 'Last used',

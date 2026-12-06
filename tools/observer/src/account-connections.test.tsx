@@ -111,16 +111,19 @@ describe('agent-connect page (AWR-OBS-008)', () => {
     expect(document.body.textContent).not.toContain(FULL_SESSION_ID);
   });
 
-  it('the copy button copies exactly the MCP address', async () => {
+  it('the copy button copies exactly the MCP address without duplicate copy controls or dead tabs', async () => {
     setupAccount();
     const user = userEvent.setup();
     const written: string[] = [];
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { written.push(text); } } });
     renderApp('/agent-connect?scope=demo');
-    await user.click(await screen.findByRole('button', { name: '复制完整连接说明' }));
-    await waitFor(() => expect(written.length).toBeGreaterThan(0));
-    expect(written[0]).toBe('MCP: http://127.0.0.1:9000/v1/projects/demo/mcp');
+    await user.click(await screen.findByRole('button', { name: /^复\s*制$/ }));
+    await waitFor(() => expect(written.length).toBe(1));
+    expect(written[0]).toBe('http://127.0.0.1:9000/v1/projects/demo/mcp');
     expect(written[0]).not.toContain(FULL_SESSION_ID);
+    expect(screen.queryByRole('button', { name: '复制完整连接说明' })).toBeNull();
+    expect(screen.queryByRole('tab', { name: '连接记录' })).toBeNull();
+    expect(document.body.textContent).not.toContain('暂时无法读取连接记录');
   });
 
   it('links to connection management without putting account actions into the connect guide', async () => {
@@ -277,15 +280,13 @@ describe('agent-connect and account review round 2', () => {
     await act(() => i18n.changeLanguage('zh-CN'));
   });
 
-  it('the first copy button copies exactly the MCP address too', async () => {
+  it('consolidates account sign-in and connections into two cards while preserving sign-in when revoked', async () => {
     setupAccount();
-    const user = userEvent.setup();
-    const written: string[] = [];
-    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { written.push(text); } } });
-    renderApp('/agent-connect?scope=demo');
-    await user.click(await screen.findByRole('button', { name: /^复\s*制$/ }));
-    await waitFor(() => expect(written.length).toBe(1));
-    expect(written[0]).toBe('http://127.0.0.1:9000/v1/projects/demo/mcp');
+    renderApp('/account?scope=demo');
+    await screen.findByTestId('account-session-card');
+    expect(document.querySelectorAll('[data-testid="page-account"] .ant-card').length).toBe(2);
+    expect(screen.getByRole('button', { name: '连接我的 Agent' })).toBeTruthy();
+    expect(screen.getByLabelText('访问口令')).toBeTruthy();
   });
 
   it('a revoked session shows the forbidden state on /agent-connect and silences reads', async () => {
