@@ -218,9 +218,21 @@ mod tests {
         assert!(first_text.contains("\"project\":\"demo\""));
 
         // Different tenant and different project must never leak onto this stream.
-        bus.publish(&sample_binding("demo", "tenant-b"), "claim.acquire", Some("W-9"));
-        bus.publish(&sample_binding("other", "tenant-a"), "claim.acquire", Some("W-8"));
-        bus.publish(&sample_binding("demo", "tenant-a"), "review.decide", Some("W-1"));
+        bus.publish(
+            &sample_binding("demo", "tenant-b"),
+            "claim.acquire",
+            Some("W-9"),
+        );
+        bus.publish(
+            &sample_binding("other", "tenant-a"),
+            "claim.acquire",
+            Some("W-8"),
+        );
+        bus.publish(
+            &sample_binding("demo", "tenant-a"),
+            "review.decide",
+            Some("W-1"),
+        );
 
         let second = stream.next().await.unwrap().unwrap();
         let second_text = std::str::from_utf8(&second).unwrap();
@@ -240,7 +252,10 @@ mod tests {
                 break;
             }
         }
-        assert!(saw_revoked, "revoked session must emit event: revoked and terminate");
+        assert!(
+            saw_revoked,
+            "revoked session must emit event: revoked and terminate"
+        );
         assert!(stream.next().await.is_none());
     }
 }

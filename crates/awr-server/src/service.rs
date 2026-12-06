@@ -474,9 +474,7 @@ pub(crate) async fn dispatch_authorized(
     match result {
         Ok(Ok(value)) => {
             if write {
-                state
-                    .live_events
-                    .publish(project, &action, work.as_deref());
+                state.live_events.publish(project, &action, work.as_deref());
                 state
                     .event_outbox
                     .emit_for_command(project, &action, work.as_deref(), &value)

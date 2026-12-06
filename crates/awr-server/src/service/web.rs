@@ -1706,8 +1706,7 @@ mod tests {
 
         // Legacy session with empty tenant_id -> 403 Forbidden before touching PG.
         let empty_tenant = portfolio_state("").await;
-        let denied_empty =
-            web_events(State(empty_tenant), Path("demo".into()), auth_headers).await;
+        let denied_empty = web_events(State(empty_tenant), Path("demo".into()), auth_headers).await;
         assert_eq!(denied_empty.status(), StatusCode::FORBIDDEN);
     }
 }
