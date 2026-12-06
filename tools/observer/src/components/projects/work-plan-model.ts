@@ -33,6 +33,7 @@ export interface ProjectGoalEntry {
   title: string;
   status?: string | null;
   health?: string | null;
+  tasks?: Array<{ work_id?: string; key?: string }>;
 }
 
 export interface ProjectGoalsData {
