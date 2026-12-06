@@ -13,6 +13,7 @@ pub mod local_git_worker;
 mod mcp;
 mod oauth;
 mod portfolio;
+pub(crate) mod project_registry;
 mod web;
 mod web_static;
 
@@ -144,7 +145,7 @@ impl ServiceConfig {
 pub(crate) struct StateData {
     store: WorkstreamReadStore,
     commands: WorkstreamCommandStore,
-    projects: BTreeMap<String, ProjectBinding>,
+    projects: project_registry::ProjectRegistry,
     hosts: Vec<String>,
     web_origins: Vec<String>,
     web_sessions: Arc<web::WebSessionStore>,
@@ -241,11 +242,7 @@ where
     let state = Arc::new(StateData {
         commands: store.commands(),
         store,
-        projects: config
-            .projects
-            .into_iter()
-            .map(|p| (p.key.clone(), p))
-            .collect(),
+        projects: project_registry::ProjectRegistry::from_bindings(config.projects),
         hosts,
         web_origins,
         web_sessions,
@@ -255,6 +252,7 @@ where
         permits: Arc::new(tokio::sync::Semaphore::new(64)),
     });
     let mut router = Router::new()
+        .route("/v1/projects", post(create_project))
         .route("/v1/projects/{project}/query", post(query))
         .route("/v1/projects/{project}/command", post(command))
         .route(
@@ -390,6 +388,80 @@ async fn dispatch(
 }
 
 /// Shared query/command path used by classic bearer transport and the Web entry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MachineCreateProjectBody {
+    protocol_version: u32,
+    #[serde(default)]
+    tenant_id: Option<String>,
+    key: String,
+    title: String,
+    #[serde(default)]
+    workstream_key: Option<String>,
+    #[serde(default)]
+    workstream_title: Option<String>,
+    #[serde(default)]
+    time_zone: Option<String>,
+}
+
+async fn create_project(
+    State(state): State<Arc<StateData>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !allowed_request(&state, &headers) {
+        return denied();
+    }
+    let Some(token) = bearer(&headers) else {
+        return denied();
+    };
+    let parsed: MachineCreateProjectBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return error_response(PgError::invalid_command_fields()),
+    };
+    let tenant_id = match parsed.tenant_id.as_deref() {
+        Some(t) if state.projects.known_tenants().iter().any(|k| k == t) => t,
+        Some(_) => return denied(),
+        None => match state.projects.primary_tenant() {
+            Some(t) => t,
+            None => return error_response(PgError::invalid_command_fields()),
+        },
+    };
+    let request = awr_team_pg::CreateProjectRequest {
+        protocol_version: parsed.protocol_version,
+        key: parsed.key,
+        title: parsed.title,
+        workstream_key: parsed.workstream_key,
+        workstream_title: parsed.workstream_title,
+        time_zone: parsed.time_zone,
+    };
+    if request.validate().is_err() {
+        return error_response(PgError::invalid_command_fields());
+    }
+    let Ok(_permit) = state.permits.try_acquire() else {
+        return response(StatusCode::SERVICE_UNAVAILABLE, json!({"code":"Busy"}));
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        state
+            .store
+            .project_registry()
+            .create_project(tenant_id, token, &request),
+    )
+    .await;
+    match result {
+        Ok(Ok(receipt)) => {
+            state.projects.insert_registered(&receipt.project);
+            response(
+                StatusCode::OK,
+                serde_json::to_value(receipt).expect("create project receipt serializes"),
+            )
+        }
+        Ok(Err(error)) => error_response(error),
+        Err(_) => unavailable(),
+    }
+}
+
 pub(crate) async fn dispatch_authorized(
     state: Arc<StateData>,
     key: String,
@@ -397,9 +469,10 @@ pub(crate) async fn dispatch_authorized(
     body: Bytes,
     write: bool,
 ) -> Response {
-    let Some(project) = state.projects.get(&key) else {
+    let Some(project) = state.projects.resolve(&state.store, &key).await else {
         return denied();
     };
+    let project = &project;
     enum Request {
         Query(WorkstreamQuery),
         Command(WorkstreamCommand),
@@ -656,9 +729,10 @@ pub(crate) async fn access_dispatch_authorized(
     body: Bytes,
     op: AccessOp,
 ) -> Response {
-    let Some(project) = state.projects.get(&key) else {
+    let Some(project) = state.projects.resolve(&state.store, &key).await else {
         return denied();
     };
+    let project = &project;
     if let Ok(raw) = serde_json::from_slice::<Value>(&body) {
         if reject_access_management_forgeries(&raw).is_err() {
             return denied();
@@ -879,9 +953,10 @@ pub(super) async fn planning_dispatch_authorized(
     body: Bytes,
     op: PlanningOp,
 ) -> Response {
-    let Some(project) = state.projects.get(&key) else {
+    let Some(project) = state.projects.resolve(&state.store, &key).await else {
         return denied();
     };
+    let project = &project;
     if let Ok(raw) = serde_json::from_slice::<Value>(&body) {
         if reject_forged_authority_fields(&raw).is_err() {
             return denied();
@@ -1206,6 +1281,10 @@ fn public_error(error: PgError) -> (StatusCode, Value) {
         PgError::Forbidden => (
             StatusCode::FORBIDDEN,
             json!({"code":"Forbidden","message":"access denied"}),
+        ),
+        PgError::ProjectAlreadyExists => (
+            StatusCode::CONFLICT,
+            json!({"code":"ProjectAlreadyExists","message":"a project with this key already exists"}),
         ),
         PgError::Workstream(e) => match e.code() {
             "WorkstreamAccessDenied" | "WorkstreamUnavailable" => public_error(PgError::Forbidden),

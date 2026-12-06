@@ -534,6 +534,7 @@ async fn consent(State(state): State<Arc<StateData>>, headers: HeaderMap, body: 
     let project = state
         .projects
         .values()
+        .into_iter()
         .find(|p| oauth.resource(&p.key) == view.request.resource)
         .expect("registered project resource");
     if let Err(error) = state
@@ -632,6 +633,7 @@ async fn token(State(state): State<Arc<StateData>>, headers: HeaderMap, body: By
         let Some(project) = state
             .projects
             .values()
+            .into_iter()
             .find(|p| oauth.resource(&p.key) == access.resource)
         else {
             return oauth_error(OAuthError::InvalidGrant);

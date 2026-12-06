@@ -3543,6 +3543,43 @@ function createTeamBridge(opts) {
       return { ok: true, projects: data.projects, session, view: data.view };
     },
 
+    'POST /api/team/projects/create': async (_url, body, req, res) => {
+      const parsed = asObject(body);
+      const allowedKeys = new Set(['key', 'title', 'workstream_title']);
+      if (!parsed || Object.keys(parsed).some((field) => !allowedKeys.has(field))) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Valid project fields required' } };
+      }
+      const key = typeof parsed.key === 'string' ? parsed.key.trim() : '';
+      const title = typeof parsed.title === 'string' ? parsed.title.trim() : '';
+      const workstreamTitle = typeof parsed.workstream_title === 'string' ? parsed.workstream_title.trim() : '';
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(key)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Invalid project key' } };
+      }
+      if (!title || Buffer.byteLength(title, 'utf8') > 120 || /[\x00-\x1f\x7f]/.test(title)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Invalid project title' } };
+      }
+      if (workstreamTitle && (Buffer.byteLength(workstreamTitle, 'utf8') > 120 || /[\x00-\x1f\x7f]/.test(workstreamTitle))) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Invalid workstream title' } };
+      }
+      if (!TEAM.live || TEAM.teamBinding) {
+        return { ok: false, error: { code: 'Unsupported', message: 'Live Team web session required to create projects' } };
+      }
+      const payload = {
+        protocol_version: 1,
+        key,
+        title,
+        ...(workstreamTitle ? { workstream_title: workstreamTitle } : {}),
+      };
+      const proxied = await proxyTeam('/v1/web/projects', req, payload, 'POST');
+      if (!proxied) {
+        return { ok: false, error: { code: 'BadGateway', message: 'live proxy unavailable' } };
+      }
+      applyProxiedCookies(res, proxied.setCookie);
+      if (proxied.status >= 400) return liveError(proxied);
+      clearOverviewCache(req);
+      return { ok: true, ...proxied.json };
+    },
+
     'GET /api/team/overview': async (url, _body, req, res) => {
       if (TEAM.live || TEAM.demoOrganization) {
         const project = url.searchParams.get('project');

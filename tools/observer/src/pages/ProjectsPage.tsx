@@ -33,7 +33,8 @@ import {
   takeoverResultPath,
   type ProjectDetailFilter,
 } from '../lib/project-path';
-import { overviewModelQueryOptions, projectsQueryOptions } from '../lib/queries';
+import { overviewModelQueryOptions, projectsQueryOptions, shellQueryOptions } from '../lib/queries';
+import { CreateProjectModal } from '../components/projects/CreateProjectModal';
 import { useRevocation } from '../lib/revocation';
 import type { TeamFreshness, TeamOverviewModelResponse } from '../lib/types';
 import './ProjectsPage.css';
@@ -144,6 +145,7 @@ export function ProjectsPage() {
   const { revoked } = useRevocation();
   const [searchParams] = useSearchParams();
   const detail = normalizeProjectDetail(searchParams.get('detail'));
+  const shell = useQuery(shellQueryOptions(revoked));
   const projects = useQuery(projectsQueryOptions(revoked));
   const entries: ProjectListEntry[] = revoked ? [] : (projects.data?.projects ?? []);
   const modelQueries = useQueries({
@@ -281,9 +283,15 @@ export function ProjectsPage() {
       : readyCount === 0 ? t('projects.coverageNone')
         : t('projects.coveragePartial', { projects: entries.length, ready: readyCount });
 
+  const canCreateProject = shell.data?.source === 'live' && projects.data?.can_create_project === true && !revoked;
+
   return (
     <div className="projects-page" data-testid="page-projects">
-      <PageHeader title={t('projects.title')} subtitle={t('projects.visibleCount', { count: summary.all.count ?? '—' })} />
+      <PageHeader
+        title={t('projects.title')}
+        subtitle={t('projects.visibleCount', { count: summary.all.count ?? '—' })}
+        actions={canCreateProject ? <CreateProjectModal /> : undefined}
+      />
       <p className="projects-lead" data-testid="projects-lead">
         <SummaryCount detail="all" count={summary.all.count} label={t('projects.summary.total', { count: summary.all.count ?? '—' })} />
         <span className="projects-lead-rest">

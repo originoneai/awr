@@ -537,7 +537,10 @@ pub fn router(state: Arc<StateData>) -> Router {
             post(connections_revoke),
         )
         .route("/v1/web/portfolio/overview", post(portfolio_overview))
-        .route("/v1/web/projects", get(list_projects))
+        .route(
+            "/v1/web/projects",
+            get(list_projects).post(web_create_project),
+        )
         .route(
             "/v1/web/projects/{project}/directory/read",
             post(directory_read),
@@ -969,27 +972,120 @@ async fn list_projects(State(state): State<Arc<StateData>>, headers: HeaderMap) 
             &origin,
         );
     };
+    if !session.tenant_id.is_empty() {
+        state
+            .projects
+            .sync_tenant(&state.store, &session.tenant_id)
+            .await;
+    }
     let projects = match authorized_project_bindings(&state, &session.bearer, None).await {
         Ok(list) => list
             .into_iter()
             .map(|(p, _)| {
-                json!({
+                let mut entry = json!({
                     "key": p.key,
                     "tenant_id": p.tenant_id,
                     "project_id": p.project_id,
-                })
+                });
+                if let Some(title) = state.projects.title_for(&p.key) {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("title".into(), Value::String(title));
+                    }
+                }
+                entry
             })
             .collect::<Vec<Value>>(),
         Err(PgError::Forbidden) => Vec::new(),
         Err(error) => return with_cors(error_response(error), &origin),
     };
+    let can_create_project = if session.tenant_id.is_empty() {
+        false
+    } else {
+        state
+            .store
+            .project_registry()
+            .can_create_project(&session.tenant_id, &session.bearer)
+            .await
+            .unwrap_or(false)
+    };
     with_cors(
         response(
             StatusCode::OK,
-            json!({"ok": true, "projects": projects, "view": "my_projects"}),
+            json!({
+                "ok": true,
+                "projects": projects,
+                "view": "my_projects",
+                "can_create_project": can_create_project,
+            }),
         ),
         &origin,
     )
+}
+
+async fn web_create_project(
+    State(state): State<Arc<StateData>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    if session.tenant_id.is_empty() {
+        return with_cors(denied(), &origin);
+    }
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+        }
+    };
+    if super::reject_forged_authority_fields(&raw).is_err() {
+        return with_cors(denied(), &origin);
+    }
+    let req: awr_team_pg::CreateProjectRequest = match serde_json::from_value(raw) {
+        Ok(v) => v,
+        Err(_) => {
+            return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+        }
+    };
+    if req.validate().is_err() {
+        return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+    }
+    let Ok(_permit) = state.permits.try_acquire() else {
+        return with_cors(
+            response(StatusCode::SERVICE_UNAVAILABLE, json!({"code":"Busy"})),
+            &origin,
+        );
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        state
+            .store
+            .project_registry()
+            .create_project(&session.tenant_id, &session.bearer, &req),
+    )
+    .await;
+    let out = match result {
+        Ok(Ok(receipt)) => {
+            state.projects.insert_registered(&receipt.project);
+            response(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "project": receipt.project,
+                    "workstream_id": receipt.workstream_id,
+                    "workstream_key": receipt.workstream_key,
+                    "workstream_title": receipt.workstream_title,
+                    "snapshot_id": receipt.snapshot_id,
+                    "coordinator_epoch": receipt.coordinator_epoch,
+                }),
+            )
+        }
+        Ok(Err(error)) => error_response(error),
+        Err(_) => super::unavailable(),
+    };
+    with_cors(out, &origin)
 }
 
 async fn preflight(State(state): State<Arc<StateData>>, headers: HeaderMap) -> Response {
@@ -1021,13 +1117,13 @@ async fn authorized_project_bindings(
     bearer: &str,
     only_key: Option<&str>,
 ) -> Result<Vec<(ProjectBinding, ProjectEntryIdentity)>, PgError> {
-    let candidates: Vec<&ProjectBinding> = if let Some(key) = only_key {
-        match state.projects.get(key) {
+    let candidates: Vec<ProjectBinding> = if let Some(key) = only_key {
+        match state.projects.resolve(&state.store, key).await {
             Some(p) => vec![p],
             None => return Ok(Vec::new()),
         }
     } else {
-        state.projects.values().collect()
+        state.projects.values()
     };
     let mut out = Vec::new();
     for project in candidates {
@@ -1036,7 +1132,7 @@ async fn authorized_project_bindings(
             .authorize_project_entry_identity(&project.tenant_id, &project.project_id, bearer)
             .await
         {
-            Ok(identity) => out.push((project.clone(), identity)),
+            Ok(identity) => out.push((project, identity)),
             Err(PgError::Forbidden) => continue,
             Err(error) => return Err(error),
         }
@@ -1145,9 +1241,10 @@ async fn web_events(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let Some(project) = state.projects.get(&key) else {
+    let Some(project) = state.projects.resolve(&state.store, &key).await else {
         return with_cors(denied(), &origin);
     };
+    let project = &project;
     if session.tenant_id.is_empty() || session.tenant_id != project.tenant_id {
         return with_cors(denied(), &origin);
     }
@@ -1211,9 +1308,10 @@ async fn connections_dispatch(
         Ok(value) => value,
         Err(error) => return error,
     };
-    let Some(project) = state.projects.get(&key) else {
+    let Some(project) = state.projects.resolve(&state.store, &key).await else {
         return with_cors(denied(), &origin);
     };
+    let project = &project;
     let request = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(_) => {
@@ -1272,9 +1370,10 @@ async fn directory_read(
         Ok(value) => value,
         Err(error) => return error,
     };
-    let Some(project) = state.projects.get(&key) else {
+    let Some(project) = state.projects.resolve(&state.store, &key).await else {
         return with_cors(denied(), &origin);
     };
+    let project = &project;
     let request: Value = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(_) => {
@@ -1340,9 +1439,10 @@ async fn web_update_record(
         Ok(v) => v,
         Err(r) => return r,
     };
-    let Some(project) = state.projects.get(&key) else {
+    let Some(project) = state.projects.resolve(&state.store, &key).await else {
         return with_cors(denied(), &origin);
     };
+    let project = &project;
     let raw: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => {
@@ -1611,7 +1711,7 @@ mod tests {
         Arc::new(StateData {
             commands: store.commands(),
             store,
-            projects: BTreeMap::new(),
+            projects: crate::service::project_registry::ProjectRegistry::from_bindings(vec![]),
             hosts: vec!["awr.test".into()],
             web_origins: vec!["https://observer.test".into()],
             web_sessions,
@@ -1708,5 +1808,48 @@ mod tests {
         let empty_tenant = portfolio_state("").await;
         let denied_empty = web_events(State(empty_tenant), Path("demo".into()), auth_headers).await;
         assert_eq!(denied_empty.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn web_create_project_rejects_empty_tenant_and_invalid_payloads_before_pg() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("awr.test"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://observer.test"),
+        );
+        headers.insert(WEB_GUARD_HEADER, HeaderValue::from_static("1"));
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("awr_web_session=ws_portfolio"),
+        );
+
+        let empty_tenant = portfolio_state("").await;
+        let denied = web_create_project(
+            State(empty_tenant),
+            headers.clone(),
+            Bytes::from_static(br#"{"protocol_version":1,"key":"payments","title":"Payments"}"#),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+        let state = portfolio_state("tenant-a").await;
+        let bad_key = web_create_project(
+            State(state.clone()),
+            headers.clone(),
+            Bytes::from_static(br#"{"protocol_version":1,"key":"../bad","title":"Bad"}"#),
+        )
+        .await;
+        assert_eq!(bad_key.status(), StatusCode::BAD_REQUEST);
+
+        let forged = web_create_project(
+            State(state),
+            headers,
+            Bytes::from_static(
+                br#"{"protocol_version":1,"key":"ok","title":"Ok","actor_id":"admin"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(forged.status(), StatusCode::FORBIDDEN);
     }
 }

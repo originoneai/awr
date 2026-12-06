@@ -814,6 +814,59 @@ test('live /api/team/events streams upstream SSE frames and rejects unauthentica
   }
 });
 
+test('live POST /api/team/projects/create forwards bounded fields and surfaces duplicate conflicts', async () => {
+  const seen = [];
+  const upstream = await startMockUpstream((request, response) => {
+    const chunks = [];
+    request.on('data', (c) => chunks.push(c));
+    request.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      seen.push({ path: request.url, body });
+      response.setHeader('content-type', 'application/json');
+      if (body.key === 'taken') {
+        response.writeHead(409);
+        response.end(JSON.stringify({ code: 'ProjectAlreadyExists', message: 'already exists' }));
+        return;
+      }
+      response.end(JSON.stringify({
+        ok: true,
+        project: { key: body.key, tenant_id: 't1', project_id: 'p2', title: body.title },
+        workstream_id: '01JWS',
+      }));
+    });
+  });
+  const bridge = await startLiveBridge(upstream.base);
+  try {
+    const forged = await req(bridge.base, 'POST', '/api/team/projects/create', {
+      cookie: 'awr_web_session=admin',
+      body: { key: 'alpha', title: 'Alpha', tenant_id: 'evil' },
+    });
+    assert.equal(forged.json.ok, false);
+    assert.equal(forged.json.error.code, 'InvalidInput');
+
+    const created = await req(bridge.base, 'POST', '/api/team/projects/create', {
+      cookie: 'awr_web_session=admin',
+      body: { key: 'payments-v2', title: 'Payments', workstream_title: 'Core' },
+    });
+    assert.equal(created.json.ok, true);
+    assert.equal(created.json.project.key, 'payments-v2');
+    assert.deepEqual(seen[0], {
+      path: '/v1/web/projects',
+      body: { protocol_version: 1, key: 'payments-v2', title: 'Payments', workstream_title: 'Core' },
+    });
+
+    const dup = await req(bridge.base, 'POST', '/api/team/projects/create', {
+      cookie: 'awr_web_session=admin',
+      body: { key: 'taken', title: 'Taken' },
+    });
+    assert.equal(dup.json.ok, false);
+    assert.equal(dup.json.error.code, 'ProjectAlreadyExists');
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
+});
+
 test('coordination proxies a single scoped page and preserves empty-page cursors and semantic items', async () => {
   const calls = [];
   const item = coordinationItem();
