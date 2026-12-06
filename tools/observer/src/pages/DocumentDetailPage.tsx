@@ -1,17 +1,14 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Button, Tag } from 'antd';
-import type { TFunction } from 'i18next';
+import { Button, Drawer } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
-import { FreshnessBadge } from '../components/FreshnessBadge';
+import { FreshnessBadge, freshnessIsHealthy } from '../components/FreshnessBadge';
 import { EmptyState } from '../components/display/EmptyState';
-import { KeyValueTable, type KeyValueItem } from '../components/display/KeyValueTable';
 import { Notice } from '../components/display/Notice';
 import { PageHeader } from '../components/display/PageHeader';
-import { Section } from '../components/display/Section';
 import { Timeline, type TimelineItem } from '../components/display/Timeline';
-import { RefreshCwIcon, StampIcon } from '../components/icons/prototype-icons';
+import { ClockIcon, StampIcon } from '../components/icons/prototype-icons';
 import { ObservationForbidden, PartialFailure } from '../components/states';
 import {
   absoluteTimeText,
@@ -24,7 +21,6 @@ import { readsAsName } from '../core/observation/owner';
 import { FORBIDDEN_VISIBLE_PATTERNS } from '../i18n/human-language';
 import { ApiError, apiPost, isAuthError } from '../lib/api';
 import { useDisplayTimeZone } from '../lib/display-clock';
-import { projectLabel } from '../lib/project-label';
 import { projectPath } from '../lib/project-path';
 import {
   projectDocumentsQueryOptions,
@@ -37,8 +33,9 @@ import {
 } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
+import { taskPath } from '../lib/task-path';
 import { useTextDigest } from '../lib/text-digest';
-import type { ProjectDocument, TeamProject, TeamReadResponse } from '../lib/types';
+import type { ProjectDocument, TeamReadResponse } from '../lib/types';
 import './DocumentDetailPage.css';
 
 interface DocumentHistorySubmitter {
@@ -142,25 +139,14 @@ function humanDocumentLocation(path: string | null | undefined, language: string
   return safeSegments.length > 0 ? safeSegments.join(' / ') : null;
 }
 
-function formatDocumentSize(bytes: number | null, language: string, t: TFunction): string {
-  if (bytes === null || !Number.isFinite(bytes) || bytes < 0) return t('common.notProvided');
-  if (bytes < 1024) return t('documentDetail.sizeBytes', { count: bytes });
-  return new Intl.NumberFormat(language, {
-    style: 'unit',
-    unit: 'kilobyte',
-    maximumFractionDigits: 1,
-  }).format(bytes / 1024);
-}
-
-function statusTagColor(status: ProjectDocument['status']): 'success' | 'warning' | 'error' | 'default' {
+function abnormalStatusTone(status: ProjectDocument['status']): 'risk' | 'off' | undefined {
   switch (status) {
-    case 'available': return 'success';
     case 'too_large':
     case 'changed':
-    case 'unverified': return 'warning';
+    case 'unverified': return 'risk';
     case 'missing':
-    case 'restricted': return 'error';
-    default: return 'default';
+    case 'restricted': return 'off';
+    default: return undefined;
   }
 }
 
@@ -231,9 +217,9 @@ function DocumentContentBody({ content }: { content: string }) {
   return (
     <div className="document-detail-viewer" data-testid="document-content-viewer">
       {blocks.map((block, idx) => {
-        if (block.kind === 'h1') return <h3 key={idx} className="document-detail-h1">{block.text}</h3>;
-        if (block.kind === 'h2') return <h4 key={idx} className="document-detail-h2">{block.text}</h4>;
-        if (block.kind === 'h3') return <h5 key={idx} className="document-detail-h3">{block.text}</h5>;
+        if (block.kind === 'h1') return <h2 key={idx} className="document-detail-h1">{block.text}</h2>;
+        if (block.kind === 'h2') return <h3 key={idx} className="document-detail-h2">{block.text}</h3>;
+        if (block.kind === 'h3') return <h4 key={idx} className="document-detail-h3">{block.text}</h4>;
         if (block.kind === 'code') return <pre key={idx} className="document-detail-code">{block.text}</pre>;
         if (block.kind === 'ul') {
           return (
@@ -298,7 +284,6 @@ export function DocumentDetailPage() {
     <DocumentDetailContent
       project={project}
       rawParam={rawParam}
-      projectList={projectList}
       projectsPending={projects.isPending}
       onDenied={() => setDeniedScope(scopeKey)}
     />
@@ -308,13 +293,11 @@ export function DocumentDetailPage() {
 function DocumentDetailContent({
   project,
   rawParam,
-  projectList,
   projectsPending,
   onDenied,
 }: {
   project: string;
   rawParam: string;
-  projectList: readonly TeamProject[];
   projectsPending: boolean;
   onDenied: () => void;
 }) {
@@ -325,9 +308,9 @@ function DocumentDetailContent({
   const { revoked } = useRevocation();
   const displayTimeZone = useDisplayTimeZone();
 
-  const [selectedHistoryKey, setSelectedHistoryKey] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
   useEffect(() => {
-    setSelectedHistoryKey(null);
+    setHistoryOpen(false);
   }, [project, rawParam]);
 
   const catalogQuery = useQuery({
@@ -462,13 +445,10 @@ function DocumentDetailContent({
   const historyData = !historyQuery.isError ? historyQuery.data?.result?.data : undefined;
   const historyEntries = historyData?.items ?? [];
 
-  const projectEntryIndex = projectList.findIndex((entry: TeamProject) => entry.key === project);
-  const projectEntry = projectEntryIndex >= 0 ? projectList[projectEntryIndex] : undefined;
-  const currentProjectLabel = projectEntry ? projectLabel(projectEntry, projectEntryIndex + 1) : null;
   const backHref = project ? `${projectPath(project)}?tab=knowledge` : '/projects';
   const backLabel = project ? t('documentDetail.backToLibrary') : t('documentDetail.backToProjects');
 
-  const refreshAll = () => {
+  const retryAll = () => {
     void Promise.all([
       catalogQuery.refetch(),
       needsSearchFallback ? searchQuery.refetch() : Promise.resolve(),
@@ -513,18 +493,7 @@ function DocumentDetailContent({
       ? documentTitle(null, historyData?.path, { language, position: 1 }).text
       : t('documentDetail.fallbackTitle');
 
-  const safeLocation = humanDocumentLocation(matchedDoc?.path ?? historyData?.path, language)
-    ?? t('documentDetail.locationRegistered');
-
-  const integritySummary = (() => {
-    if (!matchedDoc) return t('documentDetail.integrityNotLoaded');
-    if (!matchedDoc.readable) return t(unavailableNoticeKey(matchedDoc.status));
-    if (contentQuery.isPending || digestVerdict === 'pending') return t('documentDetail.integrityChecking');
-    if (contentQuery.isError || rawContentText === null) return t('documentDetail.integrityNotLoaded');
-    if (digestVerdict === 'mismatch') return t('documentDetail.integrityMismatch');
-    if (digestVerdict === 'verified' && contentJudgment === 'complete') return t('documentDetail.integrityVerified');
-    return t('documentDetail.integrityUnverified');
-  })();
+  const safeLocation = humanDocumentLocation(matchedDoc?.path ?? historyData?.path, language);
 
   const verifiedSeal = Boolean(
     matchedDoc?.readable
@@ -533,75 +502,24 @@ function DocumentDetailContent({
     && contentJudgment === 'complete',
   );
 
-  const metadataItems: KeyValueItem[] = [
-    {
-      key: 'project',
-      label: t('documentDetail.fields.project'),
-      value: project ? (
-        <Link className="document-detail-link" to={projectPath(project)}>
-          {currentProjectLabel ?? t('members.currentProject')}
-        </Link>
-      ) : t('common.notProvided'),
-    },
-    {
-      key: 'location',
-      label: t('documentDetail.fields.location'),
-      value: safeLocation,
-    },
-    {
-      key: 'availability',
-      label: t('documentDetail.fields.availability'),
-      value: matchedDoc ? (
-        <Tag color={statusTagColor(matchedDoc.status)}>
-          {t(`knowledge.documentStatus.${matchedDoc.status}`)}
-        </Tag>
-      ) : t('common.notProvided'),
-    },
-    {
-      key: 'integrity',
-      label: t('documentDetail.fields.integrity'),
-      value: verifiedSeal ? (
-        <span className="document-detail-seal" data-testid="document-integrity-verified">
-          <StampIcon size={16} strokeWidth={1.5} aria-hidden="true" />
-          <span>{integritySummary}</span>
-        </span>
-      ) : (
-        <span className="document-detail-muted">{integritySummary}</span>
-      ),
-    },
-    {
-      key: 'size',
-      label: t('documentDetail.fields.size'),
-      value: (
-        <span className="document-detail-tabular">
-          {formatDocumentSize(matchedDoc?.byte_length ?? null, language, t)}
-        </span>
-      ),
-    },
-    {
-      key: 'sourceKind',
-      label: t('documentDetail.fields.sourceKind'),
-      value: t('knowledge.registeredDocument'),
-    },
-    {
-      key: 'recordedAt',
-      label: t('documentDetail.fields.recordedAt'),
-      value: (
-        <span className="document-detail-tabular">
-          {(catalogData?.as_of?.at_unix_ms ?? historyData?.as_of?.at_unix_ms) != null
-            ? absoluteTimeText(
-              (catalogData?.as_of?.at_unix_ms ?? historyData?.as_of?.at_unix_ms)!,
-              { language, timeZone: displayTimeZone },
-            ).text
-            : t('common.notProvided')}
-        </span>
-      ),
-    },
-  ];
+  const latestEntry = historyEntries[0] ?? null;
+  const latestUpdateLine = latestEntry
+    ? (() => {
+        const timeText = absoluteTimeText(latestEntry.recorded_at_unix_ms, {
+          language,
+          timeZone: displayTimeZone,
+        }).text;
+        const submitter = latestEntry.submitted_by && readsAsName(latestEntry.submitted_by.display_name)
+          ? latestEntry.submitted_by.display_name
+          : null;
+        return submitter
+          ? t('documentDetail.latestUpdatedBy', { time: timeText, name: submitter })
+          : t('documentDetail.latestUpdated', { time: timeText });
+      })()
+    : null;
 
   const timelineItems: TimelineItem[] = historyEntries.map((entry, index) => {
     const itemKey = `${entry.recorded_at_unix_ms}-${index}`;
-    const isSelected = selectedHistoryKey === itemKey;
     const isCurrent = index === 0;
     const timeLabel = absoluteTimeText(entry.recorded_at_unix_ms, {
       language,
@@ -612,28 +530,13 @@ function DocumentDetailContent({
       : t('documentDetail.historyEarlierVersion', { index: historyEntries.length - index });
     const submitterLabel = entry.submitted_by && readsAsName(entry.submitted_by.display_name)
       ? t('documentDetail.historySubmittedBy', { name: entry.submitted_by.display_name })
-      : t('documentDetail.historySystemSubmitter');
+      : undefined;
 
     return {
       key: itemKey,
       time: <span className="document-detail-tabular">{timeLabel}</span>,
-      title: (
-        <button
-          type="button"
-          className="document-detail-history-btn"
-          aria-pressed={isSelected}
-          data-testid={`document-history-entry-${index}`}
-          onClick={() => setSelectedHistoryKey(isSelected ? null : itemKey)}
-        >
-          {versionLabel}
-        </button>
-      ),
-      detail: (
-        <span>
-          {submitterLabel}
-          {isSelected ? ` · ${t('documentDetail.historySelectedNote')}` : ''}
-        </span>
-      ),
+      title: <span data-testid={`document-history-entry-${index}`}>{versionLabel}</span>,
+      detail: submitterLabel,
       tone: isCurrent ? 'current' : 'default',
     };
   });
@@ -652,39 +555,33 @@ function DocumentDetailContent({
     && !contentBudgetExceeded
     && !contentSessionExpired;
   const hasPartialFailure = resolved && (historyTransientError || contentTransientError);
-
   const freshness = catalogQuery.data?.freshness ?? historyQuery.data?.freshness ?? contentQuery.data?.freshness;
 
-  const headerMeta = matchedDoc ? (
-    <span className="document-detail-header-meta">
-      <Tag color={statusTagColor(matchedDoc.status)}>
-        {t(`knowledge.documentStatus.${matchedDoc.status}`)}
-      </Tag>
-      {verifiedSeal ? (
-        <span className="document-detail-seal">
-          <StampIcon size={16} strokeWidth={1.5} aria-hidden="true" />
-          <span>{t('documentDetail.integrityVerified')}</span>
-        </span>
-      ) : null}
+  const showHistoryButton = historyEntries.length > 0 || historyForbidden || historyTransientError;
+
+  const headerMeta = matchedDoc && matchedDoc.status !== 'available' ? (
+    <span className="obs-tag" data-tone={abnormalStatusTone(matchedDoc.status)}>
+      {t(`knowledge.documentStatus.${matchedDoc.status}`)}
     </span>
   ) : undefined;
 
-  const headerActions = (
-    <div className="document-detail-actions">
-      <Button
-        icon={<RefreshCwIcon size={16} strokeWidth={1.5} />}
-        aria-label={t('documentDetail.refresh')}
-        loading={catalogQuery.isFetching || historyQuery.isFetching || contentQuery.isFetching}
-        onClick={refreshAll}
-      >
-        {t('documentDetail.refresh')}
-      </Button>
-    </div>
+  const bodyReady = Boolean(
+    matchedDoc?.readable
+    && readableSourceRef(matchedDoc.path, matchedDoc.sha256)
+    && !contentForbidden
+    && !contentBudgetExceeded
+    && !contentQuery.isError
+    && !contentQuery.isPending
+    && digestVerdict !== 'pending'
+    && rawContentText !== null
+    && digestVerdict !== 'mismatch'
+    && contentJudgment !== 'partial'
+    && rawContentText.trim().length > 0,
   );
 
-  const renderContentSection = () => {
+  const renderContentBody = () => {
     if (!matchedDoc) {
-      return <EmptyState title={t('documentDetail.integrityNotLoaded')} />;
+      return <EmptyState title={t('documentDetail.contentEmpty')} />;
     }
     if (!matchedDoc.readable) {
       return (
@@ -752,18 +649,12 @@ function DocumentDetailContent({
     return <DocumentContentBody content={rawContentText} />;
   };
 
-  const renderHistorySection = () => {
+  const renderHistoryDrawerContent = () => {
     if (historyQuery.isPending && isControlledPath(resolvedSourcePath)) {
       return <span className="document-detail-state-text">{t('documentDetail.historyLoading')}</span>;
     }
-    if (historyUnsupported) {
-      return <EmptyState title={t('documentDetail.historyUnsupported')} />;
-    }
     if (historyForbidden) {
       return <Notice tone="info">{t('documentDetail.historyForbidden')}</Notice>;
-    }
-    if (historyNotFound) {
-      return <EmptyState title={t('documentDetail.historyEmpty')} />;
     }
     if (historyQuery.isError) {
       return (
@@ -795,37 +686,82 @@ function DocumentDetailContent({
     );
   };
 
+  const showByline = Boolean(safeLocation || latestUpdateLine || verifiedSeal || showHistoryButton);
+  const showFooter = hasPartialFailure || Boolean(freshness && !freshnessIsHealthy(freshness));
+  const relatedTaskHref = matchedDoc?.content_work_id && project
+    ? taskPath(project, matchedDoc.content_work_id)
+    : null;
+
   const mainContent = (
     <>
-      <div className="document-detail-grid">
-        <Section title={t('documentDetail.contentTitle')} padded>
-          {safeSummary ? (
-            <p className="document-detail-excerpt" data-testid="document-excerpt">{safeSummary}</p>
+      {showByline ? (
+        <div className="document-detail-byline" data-testid="document-byline">
+          <div className="document-detail-byline-facts">
+            {safeLocation ? <span>{safeLocation}</span> : null}
+            {safeLocation && latestUpdateLine ? (
+              <span className="document-detail-byline-sep" aria-hidden="true">·</span>
+            ) : null}
+            {latestUpdateLine ? <span className="document-detail-tabular">{latestUpdateLine}</span> : null}
+            {verifiedSeal ? (
+              <span
+                role="img"
+                className="document-detail-seal-icon"
+                data-testid="document-integrity-verified"
+                title={t('documentDetail.integrityVerified')}
+                aria-label={t('documentDetail.integrityVerified')}
+              >
+                <StampIcon size={14} strokeWidth={1.5} aria-hidden="true" />
+              </span>
+            ) : null}
+          </div>
+
+          {showHistoryButton ? (
+            <Button
+              type="text"
+              size="small"
+              data-testid="document-history-toggle"
+              icon={<ClockIcon size={14} strokeWidth={1.5} />}
+              onClick={() => setHistoryOpen(true)}
+            >
+              {historyData
+                ? t('documentDetail.historyButton', { count: historyData.total })
+                : t('documentDetail.historyButtonFallback')}
+            </Button>
           ) : null}
-          {renderContentSection()}
-        </Section>
-
-        <div className="document-detail-side">
-          <Section title={t('documentDetail.metadataTitle')} padded>
-            <KeyValueTable items={metadataItems} />
-          </Section>
-
-          <Section
-            title={t('documentDetail.historyTitle')}
-            count={historyData ? historyData.total : undefined}
-            padded
-          >
-            {renderHistorySection()}
-          </Section>
         </div>
-      </div>
+      ) : null}
 
-      <footer className="document-detail-footer" data-testid="document-coverage-footer">
-        <div data-testid="document-coverage-text">
-          {t(hasPartialFailure ? 'documentDetail.coveragePartial' : 'documentDetail.coverageComplete')}
-        </div>
-        {freshness ? <FreshnessBadge freshness={freshness} /> : null}
-      </footer>
+      <article className="document-detail-paper">
+        {!bodyReady && safeSummary ? (
+          <p className="document-detail-excerpt" data-testid="document-excerpt">{safeSummary}</p>
+        ) : null}
+        {renderContentBody()}
+        {relatedTaskHref ? (
+          <div className="document-detail-related">
+            <Link className="document-detail-link" to={relatedTaskHref} data-testid="document-related-task">
+              {t('documentDetail.relatedTaskLink')}
+            </Link>
+          </div>
+        ) : null}
+      </article>
+
+      {showFooter ? (
+        <footer className="document-detail-footer" data-testid="document-coverage-footer">
+          {hasPartialFailure ? (
+            <div data-testid="document-coverage-text">{t('documentDetail.coveragePartial')}</div>
+          ) : null}
+          {freshness && !freshnessIsHealthy(freshness) ? <FreshnessBadge freshness={freshness} /> : null}
+        </footer>
+      ) : null}
+
+      <Drawer
+        title={t('documentDetail.historyTitle')}
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        size="default"
+      >
+        {renderHistoryDrawerContent()}
+      </Drawer>
     </>
   );
 
@@ -835,7 +771,6 @@ function DocumentDetailContent({
         variant="detail"
         title={titleText}
         meta={headerMeta}
-        actions={headerActions}
         onBack={() => navigate(backHref)}
         backLabel={backLabel}
       />
@@ -871,7 +806,7 @@ function DocumentDetailContent({
         <div className="document-detail-state-card" data-testid="document-error">
           <Notice
             tone="warning"
-            extra={<Button onClick={refreshAll}>{t('documentDetail.retry')}</Button>}
+            extra={<Button onClick={retryAll}>{t('documentDetail.retry')}</Button>}
           >
             {t('documentDetail.readFailed')}
           </Notice>

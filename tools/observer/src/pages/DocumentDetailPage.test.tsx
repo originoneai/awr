@@ -180,31 +180,42 @@ afterEach(async () => {
 });
 
 describe('DocumentDetailPage', () => {
-  it('renders live document metadata, verified content viewer, clickable change history timeline, and back link with zero axe/language violations', async () => {
+  it('renders single-column document reader, quiet verified stamp, on-demand read-only history drawer, and back link with zero axe/language violations', async () => {
     setupDocumentMock();
     const user = userEvent.setup();
     const { container, router } = renderApp('/documents/docs%2Falpha.md?scope=demo');
 
     const page = await screen.findByTestId('page-document');
     await waitFor(() => expect(page.textContent).toContain('订单协作平台的目标'));
-    expect(await screen.findByTestId('document-integrity-verified')).toBeTruthy();
+    const seal = await screen.findByTestId('document-integrity-verified');
+    expect(seal.getAttribute('aria-label')).toBe('内容未被改动');
     const viewer = await screen.findByTestId('document-content-viewer');
     expect(viewer.textContent).toContain('查询订单不离开当前页');
 
-    // History timeline shows submitter and clickable entries without leaking ULIDs or sha256.
-    const secondEntry = await screen.findByTestId('document-history-entry-1');
-    expect(page.textContent).toContain('提交人：Lin Yue');
-    await user.click(secondEntry);
-    expect(secondEntry.getAttribute('aria-pressed')).toBe('true');
+    // Zero right-hand metadata dump, zero "(只读)" theater, zero manual refresh, zero healthy footer.
+    expect(page.textContent).not.toContain('资料信息与完整性');
+    expect(page.textContent).not.toContain('已登记项目资料');
+    expect(page.textContent).not.toContain('资料正文（只读）');
+    expect(screen.queryByRole('button', { name: '刷新' })).toBeNull();
+    expect(screen.queryByTestId('document-coverage-footer')).toBeNull();
 
-    expect(page.textContent).not.toContain(DOC_SHA);
-    expect(page.textContent).not.toContain('01M83KPBQDF72XYXVVPW3A13XF');
+    // Open on-demand history drawer and confirm read-only timeline without fake clickable buttons or ULID/sha256 leaks.
+    const historyBtn = await screen.findByTestId('document-history-toggle');
+    expect(historyBtn.textContent).toContain('历史记录 (2)');
+    await user.click(historyBtn);
+    const secondEntry = await screen.findByTestId('document-history-entry-1');
+    expect(secondEntry.tagName).toBe('SPAN');
+    expect(document.body.textContent).toContain('提交人：Lin Yue');
+
+    expect(document.body.textContent).not.toContain(DOC_SHA);
+    expect(document.body.textContent).not.toContain('01M83KPBQDF72XYXVVPW3A13XF');
     expect(page.textContent).not.toContain('docs/alpha.md');
     expect(findHumanLanguageViolations(page)).toEqual([]);
 
     const axeResults = await axe(container, { rules: { 'color-contrast': { enabled: false } } });
     expect(axeResults).toHaveNoViolations();
 
+    await user.keyboard('{Escape}');
     await user.click(screen.getByRole('button', { name: /返回项目资料/ }));
     await waitFor(() => {
       expect(router.state.location.pathname).toBe('/projects/demo');
@@ -251,7 +262,8 @@ describe('DocumentDetailPage', () => {
     const page = await screen.findByTestId('page-document');
     await waitFor(() => expect(page.textContent).toContain('订单协作平台的目标'));
     expect(await screen.findByTestId('document-content-viewer')).toBeTruthy();
-    expect(page.textContent).toContain('当前服务未提供这份资料的变更历史记录');
+    // When document.history is unsupported, the history button stays quietly hidden instead of showing noise.
+    expect(screen.queryByTestId('document-history-toggle')).toBeNull();
     expect(findHumanLanguageViolations(page)).toEqual([]);
   });
 
@@ -371,13 +383,14 @@ describe('DocumentDetailPage', () => {
       return json({ ok: false, error: { code: 'NoRoute', message: 'Not stubbed' } });
     }));
 
-    const user = userEvent.setup();
     const { queryClient } = renderApp('/documents/docs%2Falpha.md?scope=demo');
     await screen.findByTestId('document-content-viewer');
     expect(queryClient.getQueriesData({ queryKey: ['team', 'source.content', 'demo'] }).length).toBeGreaterThan(0);
 
     deny = true;
-    await user.click(screen.getByRole('button', { name: '刷新' }));
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['team', 'documents.list', 'demo'] });
+    });
     expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
     await waitFor(() => {
       expect(queryClient.getQueriesData({ queryKey: ['team', 'source.content', 'demo'] })).toEqual([]);
@@ -403,7 +416,7 @@ describe('DocumentDetailPage', () => {
       expect(await screen.findByTestId('document-content-viewer')).toBeTruthy();
       const page = screen.getByTestId('page-document');
       expect(page.textContent).toContain('Back to Project Knowledge');
-      expect(page.textContent).toContain('Availability & integrity');
+      expect(page.textContent).not.toContain('Availability & integrity');
       expect(findHumanLanguageViolations(page)).toEqual([]);
     } finally {
       viewport.restore();
