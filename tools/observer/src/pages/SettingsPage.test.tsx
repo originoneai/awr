@@ -153,30 +153,26 @@ describe('settings prototype structure and exact static copy', () => {
     expect(within(page).getByRole('heading', { name: '管理设置', level: 1 })).toBeTruthy();
     expect(page.querySelector('.obs-page-subtitle')?.textContent).toBe('示例组织');
     const notice = within(page).getByTestId('settings-scope-notice');
-    expect(normalized(notice.textContent)).toBe('这个网页管什么：看，是全部。能改的只有账号、Agent 连接、成员和职责这几样。任务上的事——接任务、回答、复核、改计划——都由各人在自己的 Agent 里做，网页不提交。');
+    expect(normalized(notice.textContent)).not.toContain('网页不提交');
     expect(within(notice).getByRole('link', { name: '账户与连接' }).getAttribute('href')).toBe('/account?scope=demo');
     expect(within(notice).getByRole('link', { name: '连接我的 Agent' }).getAttribute('href')).toBe('/agent-connect?scope=demo');
-    expect(sectionTitles(within(page).getByTestId('settings-left') as HTMLElement)).toEqual(['六种职责和各自能做的事', '状态怎么读']);
-    expect(sectionTitles(within(page).getByTestId('settings-right') as HTMLElement)).toEqual(['组织和部门', '页面用词', '什么算依据']);
+    expect(sectionTitles(within(page).getByTestId('settings-left') as HTMLElement)).toEqual(['六种职责和各自能做的事']);
+    expect(sectionTitles(within(page).getByTestId('settings-right') as HTMLElement)).toEqual(['组织和部门']);
     expect(within(page).getByTestId('settings-duty-note').textContent).toBe('一个人可以有多个职责。提交的人不能复核自己的成果，这一条由服务端把关，不靠页面。');
     expect(within(page).getByTestId('settings-organization-note').textContent).toBe('现在的成员目录里，部门是平铺的一层。“小组属于哪个部门”还没有，部门和最高层那两页的汇总要靠它。');
-    expect(within(page).getByTestId('settings-vocabulary-note').textContent).toBe('其他行业只留了这个位置：换一套词，页面结构不变。现在不做。');
-    expect(within(page).getByTestId('settings-vocabulary').textContent).toContain('软件研发');
-    expect(within(page).getByTestId('settings-vocabulary').textContent).toContain('任务、完成标准、复核、工作线');
-    expect(within(page).getByTestId('settings-evidence').textContent).toContain('测试结果');
-    expect(within(page).getByTestId('settings-evidence').textContent).toContain('绑定到代码版本');
-    expect(within(page).getByTestId('settings-evidence').textContent).toContain('复核通过');
-    expect(within(page).getByTestId('settings-evidence').textContent).toContain('复核人不是提交人');
-    expect(within(page).getByTestId('settings-evidence').textContent).toContain('人审通过一份文件');
-    expect(within(page).getByTestId('settings-evidence').textContent).toContain('给不写代码的工作用');
-    expect(within(page).getAllByText('在用')).toHaveLength(3);
-    expect(within(page).getByText('预留')).toBeTruthy();
+    // Developer memo placeholders ("现在不做" / "预留") are removed, and status dictionary lives on the secondary tab.
+    expect(within(page).queryByTestId('settings-vocabulary')).toBeNull();
+    expect(within(page).queryByTestId('settings-evidence')).toBeNull();
+    expect(within(page).queryByTestId('settings-status-table')).toBeNull();
+    expect(page.textContent).not.toMatch(/现在不做|预留/);
     expect(within(page).getByTestId('freshness-badge')).toBeTruthy();
   });
 
-  it('renders every prototype task and health status with its exact meaning', async () => {
+  it('renders every prototype task and health status with its exact meaning on the secondary status tab', async () => {
+    const user = userEvent.setup();
     setupSettings();
     renderApp('/settings?scope=demo');
+    await user.click(await screen.findByRole('tab', { name: '状态说明' }));
     const table = (await screen.findByTestId('settings-status-table')).querySelector('table') as HTMLTableElement;
     const rows = [...table.querySelectorAll('tbody tr')].map((row) => [...row.querySelectorAll('td')].map((cell) => cell.textContent));
     expect(rows).toEqual([
@@ -736,6 +732,7 @@ describe('settings vocabulary and source craft guards', () => {
   });
 
   it.each(['zh-CN', 'en-US'])('keeps visible copy, titles and accessibility labels in product language in %s', async (language) => {
+    const user = userEvent.setup();
     await changeLanguage(language);
     const liveCapabilities = JSON.parse(readFileSync('../../crates/awr-server/tests/samples/capabilities-web-read.json', 'utf8'));
     setupSettings({
@@ -746,11 +743,16 @@ describe('settings vocabulary and source craft guards', () => {
     await screen.findByTestId('settings-organization-tree');
     await screen.findByTestId('settings-duty-row-readWork');
     const visible = defaultVisibleText(document.body);
-    expect(visible).toContain(language === 'zh-CN' ? '绑定到代码版本' : 'reported completion');
     expect(visible).toContain(i18n.t('settings.duties.abilities.readWork'));
     expect(visible).toContain(i18n.t('settings.organizationHierarchyNote'));
     expect(findHumanLanguageViolations(document.body)).toEqual([]);
     expect(visible).not.toMatch(/\b(?:undefined|null|NaN|business_role_presets|action_ceilings|membership_action_ceiling|protocol_version|parent_id|project_id|work\.read|review\.decide|delivery\.finalize|audit\.read_project)\b/);
+
+    await user.click(screen.getByRole('tab', { name: i18n.t('settings.tabStatusGuide') }));
+    await screen.findByTestId('settings-status-table');
+    const statusVisible = defaultVisibleText(document.body);
+    expect(statusVisible).toContain(language === 'zh-CN' ? '已核验' : 'reported completion');
+    expect(findHumanLanguageViolations(document.body)).toEqual([]);
   });
 
   it('keeps inline styles, raw colors and non-token dimensions out of production source', () => {

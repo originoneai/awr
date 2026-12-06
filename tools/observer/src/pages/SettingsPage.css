@@ -15,6 +15,7 @@
 .settings-page {
   --settings-rail-width: 368px;
   --settings-duty-column: 72px;
+  --settings-duty-min-width: 600px;
   --settings-status-label-column: 176px;
   --settings-large-icon: 18px;
   --settings-org-indent: 24px;
@@ -52,6 +53,16 @@
   color: inherit;
   text-decoration: underline;
   text-underline-offset: var(--ant-padding-xxs);
+}
+
+.settings-tabs {
+  margin-top: var(--ant-padding-sm);
+}
+
+.settings-tab-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-lg);
 }
 
 .settings-columns {
@@ -99,6 +110,10 @@
 
 .settings-page .obs-data-table .ant-table-tbody > tr:last-child > td {
   border-bottom: 0;
+}
+
+.settings-duty-table .ant-table-content {
+  overflow-x: auto;
 }
 
 .settings-duty-table .ant-table-cell:first-child {
@@ -181,5 +196,11 @@
 @media (max-width: 1100px) {
   .settings-columns {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 860px) {
+  .settings-duty-table table {
+    min-width: var(--settings-duty-min-width);
   }
 }
