@@ -416,6 +416,79 @@ describe('GoalDetailPage', () => {
     expect(screen.queryByText('订单从查询到提交在一个页面完成')).toBeNull();
   });
 
+  it('handles 403 Forbidden during loadMoreTasks by rendering ObservationForbidden and evicting cached goal queries', async () => {
+    setupGoalMock({
+      goalInspect: (query) => (query.cursor === 'cursor-page-2'
+        ? json({ ok: false, error: { code: 'Forbidden', message: 'Access revoked for page 2' } }, 403)
+        : json(LIVE_GOAL_INSPECT)),
+    });
+    const user = userEvent.setup();
+    const { queryClient } = renderApp('/goals/ship?scope=demo');
+    await waitFor(() => expect(screen.getByTestId('page-goal').textContent).toContain('Ship reviewed outcome'));
+    await user.click(screen.getByRole('button', { name: /加载更多支持任务/ }));
+
+    expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
+    expect(screen.queryByText('Visible task')).toBeNull();
+    await waitFor(() => {
+      expect(queryClient.getQueriesData({ queryKey: ['team', 'goal.inspect', 'demo'] })).toEqual([]);
+      expect(queryClient.getQueriesData({ queryKey: ['team', 'documents.list', 'demo'] })).toEqual([]);
+    });
+  });
+
+  it('handles 401 Unauthenticated during loadMoreTasks by revoking session reads and clearing cached rows', async () => {
+    setupGoalMock({
+      goalInspect: (query) => (query.cursor === 'cursor-page-2'
+        ? json({ ok: false, error: { code: 'Unauthenticated', message: 'Session expired' } }, 401)
+        : json(LIVE_GOAL_INSPECT)),
+    });
+    const user = userEvent.setup();
+    const { queryClient } = renderApp('/goals/ship?scope=demo');
+    await waitFor(() => expect(screen.getByTestId('page-goal').textContent).toContain('Ship reviewed outcome'));
+    await user.click(screen.getByRole('button', { name: /加载更多支持任务/ }));
+
+    expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
+    expect(screen.queryByText('Visible task')).toBeNull();
+    expect(queryClient.getQueriesData({ queryKey: ['team', 'goal.inspect', 'demo'] })).toEqual([]);
+  });
+
+  it('ignores stale loadMoreTasks response after navigating to another goal', async () => {
+    let resolvePage2: (response: Response) => void = () => {};
+    const page2Pending = new Promise<Response>((resolve) => { resolvePage2 = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/team/projects')) return json(DEMO_PROJECTS);
+      if (url.includes('/api/team/overview-model')) {
+        return json({ ok: false, error: { code: 'Unsupported', message: 'Skip overview' } });
+      }
+      if (url.includes('/api/team/read')) {
+        const query = (JSON.parse(String(init?.body)) as { query?: Record<string, unknown> }).query ?? {};
+        if (query.op === 'documents.list') return json(DOCUMENTS_LIST_RESPONSE);
+        if (query.op === 'goal.inspect') {
+          if (query.goal_id === 'ship' && query.cursor === 'cursor-page-2') return page2Pending;
+          if (query.goal_id === 'ship') return json(LIVE_GOAL_INSPECT);
+          return json(DEMO_GOAL_INSPECT);
+        }
+      }
+      return json({ ok: false, error: { code: 'NoRoute', message: 'Not stubbed' } });
+    }));
+
+    const user = userEvent.setup();
+    const { router } = renderApp('/goals/ship?scope=demo');
+    await waitFor(() => expect(screen.getByTestId('page-goal').textContent).toContain('Ship reviewed outcome'));
+    await user.click(screen.getByRole('button', { name: /加载更多支持任务/ }));
+
+    await act(async () => {
+      await router.navigate('/goals/GOAL-001?scope=demo');
+    });
+    await waitFor(() => expect(screen.getByTestId('page-goal').textContent).toContain('订单从查询到提交在一个页面完成'));
+
+    await act(async () => {
+      resolvePage2(json(LIVE_GOAL_INSPECT_PAGE_2));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(screen.getByTestId('page-goal').textContent).not.toContain('Final verification task');
+  });
+
   it('renders PartialFailure when optional overview fails while goal.inspect succeeds, and works on mobile viewport', async () => {
     const viewport = mockViewport(375);
     try {

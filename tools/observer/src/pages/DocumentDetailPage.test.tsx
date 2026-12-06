@@ -306,6 +306,54 @@ describe('DocumentDetailPage', () => {
     expect(screen.queryByTestId('document-content-viewer')).toBeNull();
   });
 
+  it('evicts cached source.content, document.history, and documents.list entries on object-scoped 403 Forbidden without refetch looping', async () => {
+    vi.stubGlobal('crypto', webcrypto);
+    let deny = false;
+    let catalogCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/team/projects')) return json(DEMO_PROJECTS);
+      if (url.includes('/api/team/read')) {
+        const query = (JSON.parse(String(init?.body)) as { query?: Record<string, unknown> }).query ?? {};
+        if (query.op === 'documents.list') {
+          catalogCalls += 1;
+          return deny
+            ? json({ ok: false, error: { code: 'Forbidden', message: 'Access narrowed' } }, 403)
+            : json(makeDocumentsList());
+        }
+        if (query.op === 'document.history') return json(LIVE_HISTORY_RESPONSE);
+        if (query.op === 'source.content') {
+          return json({
+            ok: true,
+            result: {
+              protocol_version: 1,
+              data: { path: 'docs/alpha.md', sha256: DOC_SHA, byte_length: DOC_BYTES, text: DOC_TEXT },
+            },
+            freshness: FRESHNESS,
+          });
+        }
+      }
+      return json({ ok: false, error: { code: 'NoRoute', message: 'Not stubbed' } });
+    }));
+
+    const user = userEvent.setup();
+    const { queryClient } = renderApp('/documents/docs%2Falpha.md?scope=demo');
+    await screen.findByTestId('document-content-viewer');
+    expect(queryClient.getQueriesData({ queryKey: ['team', 'source.content', 'demo'] }).length).toBeGreaterThan(0);
+
+    deny = true;
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+    expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
+    await waitFor(() => {
+      expect(queryClient.getQueriesData({ queryKey: ['team', 'source.content', 'demo'] })).toEqual([]);
+      expect(queryClient.getQueriesData({ queryKey: ['team', 'document.history', 'demo'] })).toEqual([]);
+      expect(queryClient.getQueriesData({ queryKey: ['team', 'documents.list', 'demo'] })).toEqual([]);
+    });
+    const callsAfterDeny = catalogCalls;
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+    expect(catalogCalls).toBe(callsAfterDeny);
+  });
+
   it('renders PartialFailure on transient history read failure and works cleanly in English on 375px mobile viewport', async () => {
     await act(async () => {
       await i18n.changeLanguage('en-US');

@@ -194,9 +194,12 @@ export function PersonDetailPage() {
   const explicitProject = projectKey || searchParams.get('scope') || null;
   const [fallbackProject, setFallbackProject] = useState<string | null>(null);
   const [taskFilter, setTaskFilter] = useState<TaskFilter>('all');
+  const [deniedScope, setDeniedScope] = useState<string | null>(null);
 
   const projects = useQuery(projectsQueryOptions(revoked));
   const projectList = projects.data?.projects ?? [];
+  const probeScopeKey = `${explicitProject ?? ''}\0${personId}`;
+  const probeDenied = deniedScope === probeScopeKey;
 
   // Probe organization-scoped directory when no project scope is selected (demo mode supports it).
   const orgDirectoryProbe = useQuery({
@@ -209,7 +212,7 @@ export function PersonDetailPage() {
         throw error;
       }
     },
-    enabled: explicitProject === null && !revoked,
+    enabled: explicitProject === null && !revoked && !probeDenied,
     meta: { failureScope: 'object' },
     gcTime: 0,
     refetchOnMount: 'always',
@@ -230,6 +233,8 @@ export function PersonDetailPage() {
   }, [fallbackProject, orgUnsupported, projectList]);
 
   const activeProject: string | null = explicitProject ?? (orgUnsupported ? fallbackProject : null);
+  const scopeKey = `${activeProject ?? ''}\0${personId}`;
+  const localDenied = deniedScope === scopeKey;
 
   const projectDirectoryQuery = useQuery({
     queryKey: ['team', 'directory', activeProject],
@@ -241,7 +246,7 @@ export function PersonDetailPage() {
         throw error;
       }
     },
-    enabled: activeProject !== null && !revoked,
+    enabled: activeProject !== null && !revoked && !localDenied,
     meta: { failureScope: 'object' },
     gcTime: 0,
     refetchOnMount: 'always',
@@ -251,7 +256,7 @@ export function PersonDetailPage() {
   });
 
   const directoryQuery = activeProject !== null ? projectDirectoryQuery : orgDirectoryProbe;
-  const directoryDenied = isAuthError(directoryQuery.error);
+  const directoryDenied = localDenied || isAuthError(directoryQuery.error);
   const organizationReadable = activeProject !== null || orgDirectoryProbe.isSuccess;
 
   const overviewQuery = useQuery({
@@ -313,6 +318,7 @@ export function PersonDetailPage() {
     && (handoffsQuery.error.code === 'Unsupported' || handoffsQuery.error.code === 'InvalidInput');
 
   const accessDenied = revoked
+    || localDenied
     || isAuthError(projects.error)
     || directoryDenied
     || isAuthError(overviewQuery.error)
@@ -321,11 +327,17 @@ export function PersonDetailPage() {
 
   useEffect(() => {
     if (!accessDenied) return;
-    queryClient.setQueryData(queryKeys.overviewModel(activeProject), undefined);
-    queryClient.setQueryData(['team', 'directory', activeProject], null);
-    queryClient.setQueryData(['team', 'connections', 'person-detail', activeProject], undefined);
-    queryClient.setQueryData(['team', 'handoff.list', activeProject, personId], undefined);
-  }, [accessDenied, activeProject, personId, queryClient]);
+    if (!revoked && deniedScope !== scopeKey) setDeniedScope(scopeKey);
+    for (const queryKey of [
+      queryKeys.overviewModel(activeProject),
+      ['team', 'directory', activeProject],
+      ['team', 'connections', 'person-detail', activeProject],
+      ['team', 'handoff.list', activeProject],
+    ]) {
+      void queryClient.cancelQueries({ queryKey });
+      queryClient.removeQueries({ queryKey });
+    }
+  }, [accessDenied, activeProject, deniedScope, queryClient, revoked, scopeKey]);
 
   const directory = directoryQuery.isFetchedAfterMount && !isAuthError(directoryQuery.error)
     ? directoryQuery.data?.data

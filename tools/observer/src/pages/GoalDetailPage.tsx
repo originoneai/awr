@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Button, Tag } from 'antd';
 import type { TFunction } from 'i18next';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { FreshnessBadge } from '../components/FreshnessBadge';
@@ -30,7 +30,9 @@ import {
   overviewModelQueryOptions,
   projectDocumentsQueryOptions,
   projectsQueryOptions,
+  queryKeys,
   readQueryDefaults,
+  revokeObservationReads,
   SNAPSHOT_POLL_INTERVAL_MS,
 } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
@@ -240,32 +242,108 @@ function safeDisplayText(value: string | null | undefined, language: string, fal
 }
 
 export function GoalDetailPage() {
-  const { t, i18n } = useTranslation();
-  const language = i18n.language;
+  const { t } = useTranslation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { goal } = useParams();
   const [searchParams] = useSearchParams();
   const { projectKey } = useScope();
   const { revoked } = useRevocation();
-  const displayTimeZone = useDisplayTimeZone();
 
   const goalId = goal ?? '';
-  const validGoalId = isBoundedSelector(goalId);
   const projects = useQuery(projectsQueryOptions(revoked));
   const projectList = projects.data?.projects ?? [];
   const defaultProject = projectList[0]?.key ?? '';
   const project = projectKey || searchParams.get('scope') || defaultProject || '';
+
+  const scopeKey = `${project}\0${goalId}`;
+  const [deniedScope, setDeniedScope] = useState<string | null>(null);
+  const denied = revoked || isAuthError(projects.error) || deniedScope === scopeKey;
+
+  useEffect(() => {
+    if (!denied) return;
+    for (const queryKey of [
+      ['team', 'goal.inspect', project],
+      ['team', 'goals.list', project],
+      ['team', 'documents.list', project],
+      queryKeys.overviewModel(project || null),
+    ]) {
+      void queryClient.cancelQueries({ queryKey });
+      queryClient.removeQueries({ queryKey });
+    }
+  }, [denied, project, queryClient]);
+
+  const projectEntryIndex = projectList.findIndex((entry: TeamProject) => entry.key === project);
+  const projectEntry = projectEntryIndex >= 0 ? projectList[projectEntryIndex] : undefined;
+  const currentProjectLabel = projectEntry ? projectLabel(projectEntry, projectEntryIndex + 1) : null;
+  const backHref = project ? projectPath(project) : '/projects';
+  const backLabel = currentProjectLabel
+    ? t('goalDetail.backToProject', { project: currentProjectLabel })
+    : t('goalDetail.backToProjects');
+
+  if (denied) {
+    return (
+      <div className="goal-detail-page" data-testid="page-goal">
+        <PageHeader
+          variant="detail"
+          title={t('goalDetail.fallbackTitle')}
+          onBack={() => navigate(backHref)}
+          backLabel={backLabel}
+        />
+        <ObservationForbidden />
+      </div>
+    );
+  }
+
+  return (
+    <GoalDetailContent
+      project={project}
+      goalId={goalId}
+      scopeKey={scopeKey}
+      projectList={projectList}
+      projectsPending={projects.isPending}
+      onDenied={() => setDeniedScope(scopeKey)}
+    />
+  );
+}
+
+function GoalDetailContent({
+  project,
+  goalId,
+  scopeKey,
+  projectList,
+  projectsPending,
+  onDenied,
+}: {
+  project: string;
+  goalId: string;
+  scopeKey: string;
+  projectList: readonly TeamProject[];
+  projectsPending: boolean;
+  onDenied: () => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const language = i18n.language;
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { revoked } = useRevocation();
+  const displayTimeZone = useDisplayTimeZone();
+
+  const validGoalId = isBoundedSelector(goalId);
+  const activeScopeRef = useRef(scopeKey);
+  const loadMoreEpochRef = useRef(0);
 
   const [extraTasks, setExtraTasks] = useState<GoalTaskRecord[]>([]);
   const [pageCursor, setPageCursor] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
 
   useEffect(() => {
+    activeScopeRef.current = scopeKey;
+    loadMoreEpochRef.current += 1;
     setExtraTasks([]);
     setPageCursor(null);
     setLoadingMore(false);
-  }, [goalId, project]);
+  }, [scopeKey]);
 
   const goalInspectQuery = useQuery({
     queryKey: ['team', 'goal.inspect', project, goalId] as const,
@@ -316,7 +394,6 @@ export function GoalDetailPage() {
   });
 
   const accessDenied = revoked
-    || isAuthError(projects.error)
     || isAuthError(goalInspectQuery.error)
     || isAuthError(goalsListQuery.error);
 
@@ -334,9 +411,12 @@ export function GoalDetailPage() {
 
   useEffect(() => {
     if (!accessDenied) return;
-    queryClient.setQueryData(['team', 'goal.inspect', project, goalId], undefined);
-    queryClient.setQueryData(['team', 'goals.list', project], undefined);
-  }, [accessDenied, goalId, project, queryClient]);
+    loadMoreEpochRef.current += 1;
+    setExtraTasks([]);
+    setPageCursor(null);
+    setLoadingMore(false);
+    onDenied();
+  }, [accessDenied, onDenied]);
 
   const inspectData = !goalInspectQuery.isError ? goalInspectQuery.data?.result?.data : undefined;
   const listData = !goalsListQuery.isError ? goalsListQuery.data?.result?.data : undefined;
@@ -403,7 +483,9 @@ export function GoalDetailPage() {
     : t('goalDetail.backToProjects');
 
   async function loadMoreTasks() {
-    if (!project || !validGoalId || !nextCursor || loadingMore) return;
+    if (!project || !validGoalId || !nextCursor || loadingMore || accessDenied) return;
+    const requestScope = scopeKey;
+    const requestEpoch = loadMoreEpochRef.current;
     setLoadingMore(true);
     try {
       const response = await apiPost<TeamReadResponse<GoalInspectData>>(
@@ -419,19 +501,34 @@ export function GoalDetailPage() {
           },
         },
       );
+      if (activeScopeRef.current !== requestScope || loadMoreEpochRef.current !== requestEpoch) return;
       const more = response.result?.data?.goal?.tasks ?? [];
       setExtraTasks((current) => [...current, ...more]);
       setPageCursor(response.result?.data?.next_cursor ?? null);
-    } catch {
-      // Keep already-loaded rows visible; user can retry.
+    } catch (error) {
+      if (activeScopeRef.current !== requestScope || loadMoreEpochRef.current !== requestEpoch) return;
+      if (isAuthError(error)) {
+        setExtraTasks([]);
+        setPageCursor(null);
+        if (error instanceof ApiError && (error.code === 'Unauthenticated' || error.code === 'SessionExpired')) {
+          revokeObservationReads(queryClient);
+        }
+        onDenied();
+        return;
+      }
+      // Keep already-loaded rows visible for transient read failures so the user can retry.
     } finally {
-      setLoadingMore(false);
+      if (activeScopeRef.current === requestScope && loadMoreEpochRef.current === requestEpoch) {
+        setLoadingMore(false);
+      }
     }
   }
 
   const refreshAll = () => {
+    loadMoreEpochRef.current += 1;
     setExtraTasks([]);
     setPageCursor(null);
+    setLoadingMore(false);
     void Promise.all([
       goalInspectQuery.refetch(),
       inspectUnsupported ? goalsListQuery.refetch() : Promise.resolve(),
@@ -480,11 +577,11 @@ export function GoalDetailPage() {
     && !listGoalMatch
     && !listData?.truncated;
 
-  const isLoading = projects.isPending
+  const isLoading = projectsPending
     || (Boolean(project) && validGoalId && goalInspectQuery.isPending && !rawGoal)
     || (inspectUnsupported && goalsListQuery.isPending && !rawGoal);
 
-  const noProject = !projects.isPending && !project;
+  const noProject = !projectsPending && !project;
   const isNotFound = !isLoading && !noProject && !bothUnsupported && !rawGoal && (notFoundFromError || notFoundFromList);
   const isReadError = !isLoading && !noProject && !bothUnsupported && !isNotFound && !rawGoal
     && (goalInspectQuery.isError || goalsListQuery.isError);

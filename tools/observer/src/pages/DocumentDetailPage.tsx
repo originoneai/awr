@@ -31,6 +31,7 @@ import {
   projectsQueryOptions,
   readableSourceRef,
   readQueryDefaults,
+  revokeObservationReads,
   SNAPSHOT_POLL_INTERVAL_MS,
   sourceContentQueryOptions,
 } from '../lib/queries';
@@ -225,21 +226,80 @@ function DocumentContentBody({ content }: { content: string }) {
 }
 
 export function DocumentDetailPage() {
-  const { t, i18n } = useTranslation();
-  const language = i18n.language;
+  const { t } = useTranslation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { document: docParam } = useParams();
   const [searchParams] = useSearchParams();
   const { projectKey } = useScope();
   const { revoked } = useRevocation();
-  const displayTimeZone = useDisplayTimeZone();
 
   const rawParam = docParam ?? '';
   const projects = useQuery(projectsQueryOptions(revoked));
   const projectList = projects.data?.projects ?? [];
   const defaultProject = projectList[0]?.key ?? '';
   const project = projectKey || searchParams.get('scope') || defaultProject || '';
+
+  const scopeKey = `${project}\0${rawParam}`;
+  const [deniedScope, setDeniedScope] = useState<string | null>(null);
+  const denied = revoked || isAuthError(projects.error) || deniedScope === scopeKey;
+
+  useEffect(() => {
+    if (!denied) return;
+    for (const resource of ['documents.list', 'document.history', 'source.content'] as const) {
+      const queryKey = ['team', resource, project];
+      void queryClient.cancelQueries({ queryKey });
+      queryClient.removeQueries({ queryKey });
+    }
+  }, [denied, project, queryClient]);
+
+  const backHref = project ? `${projectPath(project)}?tab=knowledge` : '/projects';
+  const backLabel = project ? t('documentDetail.backToLibrary') : t('documentDetail.backToProjects');
+
+  if (denied) {
+    return (
+      <div className="document-detail-page" data-testid="page-document">
+        <PageHeader
+          variant="detail"
+          title={t('documentDetail.fallbackTitle')}
+          onBack={() => navigate(backHref)}
+          backLabel={backLabel}
+        />
+        <ObservationForbidden />
+      </div>
+    );
+  }
+
+  return (
+    <DocumentDetailContent
+      project={project}
+      rawParam={rawParam}
+      projectList={projectList}
+      projectsPending={projects.isPending}
+      onDenied={() => setDeniedScope(scopeKey)}
+    />
+  );
+}
+
+function DocumentDetailContent({
+  project,
+  rawParam,
+  projectList,
+  projectsPending,
+  onDenied,
+}: {
+  project: string;
+  rawParam: string;
+  projectList: readonly TeamProject[];
+  projectsPending: boolean;
+  onDenied: () => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const language = i18n.language;
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { revoked } = useRevocation();
+  const displayTimeZone = useDisplayTimeZone();
 
   const [selectedHistoryKey, setSelectedHistoryKey] = useState<string | null>(null);
   useEffect(() => {
@@ -286,7 +346,6 @@ export function DocumentDetailPage() {
   const resolvedSourcePath = matchedDoc?.path ?? (catalogUnsupported && isControlledPath(rawParam) ? rawParam : null);
 
   const accessDenied = revoked
-    || isAuthError(projects.error)
     || isAuthError(catalogQuery.error)
     || isAuthError(searchQuery.error);
 
@@ -351,10 +410,18 @@ export function DocumentDetailPage() {
 
   useEffect(() => {
     if (!effectiveAccessDenied) return;
-    queryClient.setQueryData(['team', 'documents.list', project], undefined);
-    queryClient.setQueryData(['team', 'document.history', project], undefined);
-    queryClient.setQueryData(['team', 'source.content', project], undefined);
-  }, [effectiveAccessDenied, project, queryClient]);
+    if (historySessionExpired || contentSessionExpired) {
+      revokeObservationReads(queryClient);
+    }
+    onDenied();
+  }, [contentSessionExpired, effectiveAccessDenied, historySessionExpired, onDenied, queryClient]);
+
+  useEffect(() => {
+    if (!contentForbidden) return;
+    const queryKey = ['team', 'source.content', project];
+    void queryClient.cancelQueries({ queryKey });
+    queryClient.removeQueries({ queryKey });
+  }, [contentForbidden, project, queryClient]);
 
   const contentData = !contentQuery.isError ? contentQuery.data?.result?.data : undefined;
   const rawContentText = typeof contentData?.text === 'string' ? contentData.text : null;
@@ -403,12 +470,12 @@ export function DocumentDetailPage() {
   const hasHistoryFallback = catalogUnsupported && Boolean(historyData);
   const resolved = Boolean(matchedDoc || hasHistoryFallback);
 
-  const isLoading = projects.isPending
+  const isLoading = projectsPending
     || (Boolean(project) && catalogQuery.isPending && !catalogData && !catalogQuery.isError)
     || (needsSearchFallback && searchQuery.isPending && !searchData)
     || (catalogUnsupported && isControlledPath(rawParam) && historyQuery.isPending && !historyData);
 
-  const noProject = !projects.isPending && !project;
+  const noProject = !projectsPending && !project;
   const isUnsupported = !isLoading && !noProject && catalogUnsupported && !hasHistoryFallback
     && (!isControlledPath(rawParam) || historyUnsupported);
   const isNotFound = !isLoading && !noProject && !isUnsupported && !resolved
