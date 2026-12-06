@@ -1,0 +1,51 @@
+.agent-connect-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-lg);
+  width: 100%;
+  min-width: 0;
+}
+
+.agent-connect-instructions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-sm);
+  min-width: 0;
+}
+
+.agent-connect-address-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ant-padding-xs);
+  min-width: 0;
+}
+
+.agent-connect-address {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.agent-connect-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--ant-padding-xs);
+  margin-top: var(--ant-padding-xs);
+  padding-top: var(--ant-padding-sm);
+  border-top: var(--ant-line-width) solid var(--craft-color-hairline);
+}
+
+.agent-connect-account-link {
+  color: var(--craft-color-accent);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.agent-connect-account-link:hover,
+.agent-connect-account-link:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: var(--ant-padding-xxs);
+}

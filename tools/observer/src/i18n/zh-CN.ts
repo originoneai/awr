@@ -1410,6 +1410,8 @@ const zhCN = {
     selfReportedName: '客户端自报 Agent 名称',
     selfReportedNote: '自报字段，不是认证身份',
     sessionTitle: '当前登录状态',
+    accessSectionTitle: '登录与访问',
+    loginHint: '输入团队访问口令即可登录或切换当前账号',
     sessionCreated: '登录时间',
     sessionExpires: '到期时间',
     sessionLastSeen: '最近使用',

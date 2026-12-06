@@ -1,17 +1,17 @@
 import { useQuery } from '@tanstack/react-query';
-import { Button, Card, Col, Descriptions, Row, Space, Tabs, Typography } from 'antd';
+import { Button, Card, Col, Descriptions, Row, Typography } from 'antd';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
-import { ObservationForbidden } from '../components/states';
+import { PageHeader } from '../components/display';
 import { ObservationValue } from '../components/ObservationValue';
-
+import { ObservationForbidden } from '../components/states';
 import { actionWords } from '../core/observation';
 import { humanText } from '../i18n/human-language';
-
 import { overviewQueryOptions, projectsQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
+import './AgentConnectPage.css';
 
 function humanOther(count: number, language: string): string {
   return humanText('actionsOther', language).replace('{{count}}', String(count));
@@ -52,105 +52,74 @@ export function AgentConnectPage() {
 
   if (revoked) return <ObservationForbidden />;
 
+  const accountHref = project ? `/account?scope=${encodeURIComponent(project)}` : '/account';
+
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }} data-testid="page-agent-connect">
-      <Typography.Title level={4} style={{ margin: 0 }}>
-        {t('nav.agentConnect')}
-      </Typography.Title>
-      <Tabs
-        items={[
-          {
-            key: 'mine',
-            label: t('agentConnect.myConnections'),
-            children: (
-              <Row gutter={[16, 16]}>
-                <Col xs={24} lg={14}>
-                <Card title={t('agentConnect.instructions')} data-testid="connect-instructions">
-                  <Space direction="vertical" size={12}>
-                    <Typography.Text strong>{t('agentConnect.serviceAddress')}</Typography.Text>
-                    <Typography.Text code data-agent-connection-address>{mcpUrl ?? t('common.notProvided')}</Typography.Text>
-                    <Space>
-                      <Button size="small" onClick={async () => {
-                        if (!mcpUrl) return;
-                        try {
-                          await navigator.clipboard.writeText(mcpUrl);
-                          setCopied(true);
-                        } catch {
-                          setCopied(false);
-                        }
-                      }}>
-                        {copied ? t('account.copied') : t('account.copy')}
-                      </Button>
-                      <Button size="small" onClick={async () => {
-                        if (!mcpUrl) return;
-                        try {
-                          // The full instructions contain the address only,
-                          // never a credential value (AWR-OBS-008).
-                          await navigator.clipboard.writeText(`MCP: ${mcpUrl}`);
-                        } catch {
-                          // Clipboard can be denied; do not leave an unhandled rejection.
-                        }
-                      }}>
-                        {t('agentConnect.copyInstructions')}
-                      </Button>
-                    </Space>
-                    <Typography.Text type="secondary" data-testid="credential-row">
-                      {t('agentConnect.credentialRow')}
-                    </Typography.Text>
-                  </Space>
-                </Card>
-                </Col>
-                <Col xs={24} lg={10}>
-                <Card title={t('agentConnect.capabilities')} data-testid="connect-capabilities">
-                  <Descriptions
-                    size="small"
-                    column={1}
-                    items={[
-                      { key: 'project', label: t('agentConnect.project'), children: projectTitle ?? <ObservationValue value={project} /> },
-                      { key: 'role', label: t('account.role'), children: <ObservationValue value={identity?.role} field="role" /> },
-                      {
-                        key: 'roles',
-                        label: t('agentConnect.businessRoles'),
-                        children: <ObservationValue value={identity?.business_roles} field="business_roles" />,
-                      },
-                      { key: 'allowed', label: t('agentConnect.allowedActions'), children: <span data-testid="connect-allowed">{allowedText}</span> },
-                      ...(notIncluded.shown.length > 0
-                        ? [{ key: 'missing', label: t('agentConnect.notIncluded'), children: <span data-testid="connect-not-included">{notIncluded.shown.join(t('common.listSeparator'))}</span> }]
-                        : []),
-                    ]}
-                  />
-                </Card>
-                </Col>
-                <Col span={24}>
-                <Card title={t('agentConnect.existing')} data-testid="connect-existing">
-                  <Space direction="vertical" size={8}>
-                    <Typography.Text type="secondary">
-                      {mcpUrl
-                        ? (i18n.language.startsWith('zh')
-                          ? '当前已连接远端 Team 服务，可直接使用左侧 MCP 地址接入本地 Agent；如需管理个人会话或令牌，请前往账户与连接。'
-                          : 'Connected to the remote Team service. Use the MCP address on the left to connect your local Agent, or manage sessions in Account.')
-                        : t('agentConnect.existingLater')}
-                    </Typography.Text>
-                    <Link to={project ? `/account?scope=${encodeURIComponent(project)}` : '/account'}>
-                      {t('members.viewConnections')}
-                    </Link>
-                  </Space>
-                </Card>
-                </Col>
-                <Col span={24}>
-                  <Typography.Text type="secondary" data-testid="connect-revocation-note">{t('agentConnect.revocationNote')}</Typography.Text>
-                  <Link to={`/account${project ? `?scope=${encodeURIComponent(project)}` : ''}`} style={{ marginLeft: 8 }}>{t('account.title')}</Link>
-                </Col>
-              </Row>
-            ),
-          },
-          {
-            key: 'records',
-            label: t('agentConnect.records'),
-            children: <Typography.Text type="secondary">{t('agentConnect.recordsLater')}</Typography.Text>,
-          },
-        ]}
-      />
-    </Space>
+    <div className="agent-connect-page" data-testid="page-agent-connect">
+      <PageHeader title={t('nav.agentConnect')} />
+      <Row gutter={[16, 16]}>
+        <Col xs={24} lg={14}>
+          <Card title={t('agentConnect.instructions')} data-testid="connect-instructions">
+            <div className="agent-connect-instructions">
+              <Typography.Text strong>{t('agentConnect.serviceAddress')}</Typography.Text>
+              <div className="agent-connect-address-row">
+                <Typography.Text code className="agent-connect-address" data-agent-connection-address>
+                  {mcpUrl ?? t('common.notProvided')}
+                </Typography.Text>
+                <Button
+                  type="primary"
+                  size="small"
+                  disabled={!mcpUrl}
+                  onClick={async () => {
+                    if (!mcpUrl) return;
+                    try {
+                      // Copies the service address only, never any credential value (AWR-OBS-008).
+                      await navigator.clipboard.writeText(mcpUrl);
+                      setCopied(true);
+                    } catch {
+                      setCopied(false);
+                    }
+                  }}
+                >
+                  {copied ? t('account.copied') : t('account.copy')}
+                </Button>
+              </div>
+              <Typography.Text type="secondary" data-testid="credential-row">
+                {t('agentConnect.credentialRow')}
+              </Typography.Text>
+              <div className="agent-connect-footer">
+                <Typography.Text type="secondary" data-testid="connect-revocation-note">
+                  {t('agentConnect.revocationNote')}
+                </Typography.Text>
+                <Link to={accountHref} className="agent-connect-account-link">
+                  {t('account.title')}
+                </Link>
+              </div>
+            </div>
+          </Card>
+        </Col>
+        <Col xs={24} lg={10}>
+          <Card title={t('agentConnect.capabilities')} data-testid="connect-capabilities">
+            <Descriptions
+              size="small"
+              column={1}
+              items={[
+                { key: 'project', label: t('agentConnect.project'), children: projectTitle ?? <ObservationValue value={project} /> },
+                { key: 'role', label: t('account.role'), children: <ObservationValue value={identity?.role} field="role" /> },
+                {
+                  key: 'roles',
+                  label: t('agentConnect.businessRoles'),
+                  children: <ObservationValue value={identity?.business_roles} field="business_roles" />,
+                },
+                { key: 'allowed', label: t('agentConnect.allowedActions'), children: <span data-testid="connect-allowed">{allowedText}</span> },
+                ...(notIncluded.shown.length > 0
+                  ? [{ key: 'missing', label: t('agentConnect.notIncluded'), children: <span data-testid="connect-not-included">{notIncluded.shown.join(t('common.listSeparator'))}</span> }]
+                  : []),
+              ]}
+            />
+          </Card>
+        </Col>
+      </Row>
+    </div>
   );
 }

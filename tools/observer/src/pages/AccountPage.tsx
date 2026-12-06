@@ -2,83 +2,21 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, App, Button, Card, Col, Descriptions, Input, Row, Space, Typography } from 'antd';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link } from 'react-router';
+import { Link, useNavigate } from 'react-router';
+import { AccountConnections } from '../components/AccountConnections';
+import { PageHeader } from '../components/display';
+import { ObservationForbidden } from '../components/states';
+import { humanText } from '../i18n/human-language';
 import { apiPost } from '../lib/api';
 import { formatUnixMs } from '../lib/format';
 import { projectsQueryOptions } from '../lib/queries';
-import { ObservationForbidden } from '../components/states';
-import { humanText } from '../i18n/human-language';
 import { useRevocation } from '../lib/revocation';
-import { AccountConnections } from '../components/AccountConnections';
+import { useScope } from '../lib/scope';
+import './AccountPage.css';
 
 function ActionError() {
   const { t } = useTranslation();
   return <Typography.Text>{t('account.failed')}</Typography.Text>;
-}
-
-/** Read-only observation cards for the account area (AWR-OBS-008). */
-function AccountObservationCards() {
-  const { t, i18n } = useTranslation();
-  const { revoked } = useRevocation();
-  const projects = useQuery(projectsQueryOptions(revoked));
-  const session = projects.data?.session;
-
-  if (revoked) {
-    // A revoked session clears the observation cards; the login entry below
-    // stays available for signing in again (AWR-OBS-008).
-    return <ObservationForbidden />;
-  }
-  return (
-    <Row gutter={[16, 16]}>
-      <Col xs={24} lg={10}>
-        <Card title={t('account.sessionTitle')} data-testid="account-session-card">
-          <Descriptions
-            size="small"
-            column={1}
-            items={[
-              {
-                key: 'created',
-                label: t('account.sessionCreated'),
-                children: session?.created_at_ms != null
-                  ? formatUnixMs(session.created_at_ms, i18n.language)
-                  : t('common.notProvided'),
-              },
-              {
-                key: 'expires',
-                label: t('account.sessionExpires'),
-                children: session?.expires_at_ms != null
-                  ? formatUnixMs(session.expires_at_ms, i18n.language)
-                  : t('common.notProvided'),
-              },
-              {
-                key: 'lastSeen',
-                label: t('account.sessionLastSeen'),
-                children: session?.last_seen_ms != null
-                  ? formatUnixMs(session.last_seen_ms, i18n.language)
-                  : t('common.notProvided'),
-              },
-            ]}
-          />
-        </Card>
-      </Col>
-      <Col xs={24} lg={14}>
-        <Card title={t('account.revokeAllMineTitle')} data-testid="account-revoke-all-mine">
-          <Space direction="vertical" size={12}>
-            <RevokeAllMineButton />
-            <Alert type="info" showIcon title={humanText('revokeLocal', i18n.language)} />
-          </Space>
-        </Card>
-      </Col>
-      <Col span={24}>
-        <Card title={t('account.resumeTitle')}>
-          <Link to="/workbench">{t('account.resumeEntry')}</Link>
-          <Typography.Paragraph type="secondary" style={{ marginTop: 8, marginBottom: 0 }}>
-            {t('account.adminNote')}
-          </Typography.Paragraph>
-        </Card>
-      </Col>
-    </Row>
-  );
 }
 
 function RevokeAllMineButton() {
@@ -102,12 +40,78 @@ function RevokeAllMineButton() {
   );
 }
 
+/** Read-only sign-in observation and sign-out actions (AWR-OBS-008). */
+function AccountSessionColumn({ onLogout, loggingOut }: { onLogout: () => void; loggingOut: boolean }) {
+  const { t, i18n } = useTranslation();
+  const { revoked } = useRevocation();
+  const projects = useQuery(projectsQueryOptions(revoked));
+  const session = projects.data?.session;
+
+  if (revoked) {
+    // A revoked session clears observation details while keeping the sign-in
+    // form beside it available for signing in again (AWR-OBS-008).
+    return <ObservationForbidden />;
+  }
+
+  return (
+    <div className="account-session-column">
+      <div className="account-session-block" data-testid="account-session-card">
+        <Typography.Text strong className="account-block-label">
+          {t('account.sessionTitle')}
+        </Typography.Text>
+        <Descriptions
+          size="small"
+          column={1}
+          items={[
+            {
+              key: 'created',
+              label: t('account.sessionCreated'),
+              children: session?.created_at_ms != null
+                ? formatUnixMs(session.created_at_ms, i18n.language)
+                : t('common.notProvided'),
+            },
+            {
+              key: 'expires',
+              label: t('account.sessionExpires'),
+              children: session?.expires_at_ms != null
+                ? formatUnixMs(session.expires_at_ms, i18n.language)
+                : t('common.notProvided'),
+            },
+            {
+              key: 'lastSeen',
+              label: t('account.sessionLastSeen'),
+              children: session?.last_seen_ms != null
+                ? formatUnixMs(session.last_seen_ms, i18n.language)
+                : t('common.notProvided'),
+            },
+          ]}
+        />
+      </div>
+
+      <div className="account-signout-block" data-testid="account-revoke-all-mine">
+        <div className="account-signout-actions">
+          <Button loading={loggingOut} onClick={onLogout}>
+            {t('account.logoutSubmit')}
+          </Button>
+          <RevokeAllMineButton />
+        </div>
+        <Alert type="info" showIcon title={humanText('revokeLocal', i18n.language)} />
+        <Typography.Text type="secondary" className="account-admin-note">
+          {t('account.adminNote')}
+        </Typography.Text>
+      </div>
+    </div>
+  );
+}
+
 /** Account and connection entries stay separate from business observation pages. */
 export function AccountPage() {
   const { t } = useTranslation();
   const { message } = App.useApp();
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { revoke, resume } = useRevocation();
+  const { projectKey } = useScope();
+  const { revoked, revoke, resume } = useRevocation();
   const [bearer, setBearer] = useState('');
 
   function showError() {
@@ -134,48 +138,74 @@ export function AccountPage() {
     onError: showError,
   });
 
+  const connectHref = projectKey
+    ? `/agent-connect?scope=${encodeURIComponent(projectKey)}`
+    : '/agent-connect';
+  const workbenchHref = projectKey
+    ? `/workbench?scope=${encodeURIComponent(projectKey)}`
+    : '/workbench';
+
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }} data-testid="page-account">
-      <Typography.Title level={4} style={{ margin: 0 }}>
-        {t('account.title')}
-      </Typography.Title>
-      <AccountObservationCards />
+    <div className="account-page" data-testid="page-account">
+      <PageHeader
+        title={t('account.title')}
+        actions={!revoked ? (
+          <div className="account-header-actions">
+            <Link to={workbenchHref} className="account-resume-link">
+              {t('account.resumeEntry')}
+            </Link>
+            <Button
+              type="primary"
+              href={connectHref}
+              onClick={(event) => {
+                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+                event.preventDefault();
+                navigate(connectHref);
+              }}
+            >
+              {t('account.connectSubmit')}
+            </Button>
+          </div>
+        ) : undefined}
+      />
+
+      <Card title={t('account.accessSectionTitle')} className="account-access-card">
+        <Row gutter={[16, 16]}>
+          <Col xs={24} lg={14}>
+            <AccountSessionColumn onLogout={() => logout.mutate()} loggingOut={logout.isPending} />
+          </Col>
+          <Col xs={24} lg={10}>
+            <div className="account-login-block">
+              <Typography.Text strong className="account-block-label">
+                {t('account.login')}
+              </Typography.Text>
+              <Typography.Paragraph type="secondary" className="account-login-hint">
+                {t('account.loginHint')}
+              </Typography.Paragraph>
+              <Space.Compact className="account-login-input">
+                <Input.Password
+                  placeholder={t('account.loginBearer')}
+                  value={bearer}
+                  onChange={(e) => setBearer(e.target.value)}
+                  onPressEnter={() => {
+                    if (bearer.trim() && !login.isPending) login.mutate();
+                  }}
+                  aria-label={t('account.loginBearer')}
+                />
+                <Button
+                  type="primary"
+                  loading={login.isPending}
+                  onClick={() => login.mutate()}
+                >
+                  {t('account.loginSubmit')}
+                </Button>
+              </Space.Compact>
+            </div>
+          </Col>
+        </Row>
+      </Card>
+
       <AccountConnections />
-      <Row gutter={[16, 16]}>
-        <Col xs={24} lg={14}>
-          <Card title={t('account.login')}>
-            <Space.Compact style={{ maxWidth: 420, width: '100%' }}>
-              <Input.Password
-                placeholder={t('account.loginBearer')}
-                value={bearer}
-                onChange={(e) => setBearer(e.target.value)}
-                aria-label={t('account.loginBearer')}
-              />
-              <Button
-                type="primary"
-                loading={login.isPending}
-                onClick={() => login.mutate()}
-              >
-                {t('account.loginSubmit')}
-              </Button>
-            </Space.Compact>
-          </Card>
-        </Col>
-        <Col xs={24} lg={10}>
-          <Space direction="vertical" size={16} style={{ width: '100%' }}>
-            <Card title={t('account.logout')}>
-              <Button loading={logout.isPending} onClick={() => logout.mutate()}>
-                {t('account.logoutSubmit')}
-              </Button>
-            </Card>
-            <Card title={t('account.connect')}>
-              <Button type="primary" href="/agent-connect">
-                {t('account.connectSubmit')}
-              </Button>
-            </Card>
-          </Space>
-        </Col>
-      </Row>
-    </Space>
+    </div>
   );
 }
