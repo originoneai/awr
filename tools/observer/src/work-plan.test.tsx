@@ -517,6 +517,9 @@ describe('WorkPlanPage (AWR-PPO-042)', () => {
       planning: readEnvelope(makePlanningCandidates([])),
     });
     expect(await screen.findByTestId('work-plan-empty')).toBeTruthy();
+    const emptyDiagnosticsToggle = screen.getByTestId('work-plan-diagnostics-toggle');
+    expect(emptyDiagnosticsToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('work-plan-focus-bar')).toBeNull();
     expect(screen.getByTestId('freshness-badge')).toBeTruthy();
     expect(emptyView.container.textContent).not.toMatch(/\b(undefined|null|NaN)\b/);
     emptyView.unmount();
