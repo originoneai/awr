@@ -284,67 +284,6 @@
         "background-color",
         "border-top-color"
       ]
-    ],
-    [
-      "where heading",
-      ".where-h",
-      ".inbox-where-head",
-      [
-        "BOX",
-        "TEXT"
-      ]
-    ],
-    [
-      "where text",
-      ".where p",
-      ".inbox-where p",
-      [
-        "TEXT",
-        "margin-top"
-      ]
-    ],
-    [
-      "sayline",
-      ".sayline",
-      ".inbox-sayline",
-      [
-        "BOX",
-        "background-color",
-        "border-top-color"
-      ]
-    ],
-    [
-      "sayline text",
-      ".sayline .q",
-      ".inbox-sayline-text",
-      [
-        "TEXT",
-        "font-family",
-        "overflow-wrap"
-      ]
-    ],
-    [
-      "copy button",
-      ".sayline .btn",
-      ".inbox-copy",
-      [
-        "height",
-        "min-height",
-        "padding-left",
-        "border-top-left-radius",
-        "font-size",
-        "color",
-        "background-color"
-      ]
-    ],
-    [
-      "hint",
-      ".where .hint",
-      ".inbox-hint",
-      [
-        "TEXT",
-        "margin-top"
-      ]
     ]
   ]
 }

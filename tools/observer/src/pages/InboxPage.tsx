@@ -370,13 +370,17 @@ export function InboxPage() {
                   ) : null}
                 </div>
               </div>
-              {selected.mine ? <InboxHumanActions key={selected.key} entry={selected} /> : null}
+              {selected.mine ? (
+                <div className="inbox-focus-actions">
+                  <InboxHumanActions key={selected.key} entry={selected} standalone />
+                </div>
+              ) : null}
               {selected.mine && handback ? (
-                <div className="inbox-where" data-testid="inbox-handback">
-                  <div className="inbox-where-head">
+                <details key={selected.key} className="inbox-where inbox-where--collapsible" data-testid="inbox-handback">
+                  <summary className="inbox-where-head inbox-where-summary">
                     <span className="inbox-where-icon" aria-hidden><TerminalIcon size={16} strokeWidth={1.5} /></span>
-                    {t('inbox.page.handbackTitle')}
-                  </div>
+                    <span>{t('inbox.page.handbackToggle')}</span>
+                  </summary>
                   <p>{handbackWhere}</p>
                   <div className="inbox-sayline">
                     <span className="inbox-sayline-text" data-testid="inbox-handback-line">{handback.sentence}</span>
@@ -391,7 +395,7 @@ export function InboxPage() {
                     </span>
                   ) : null}
                   <div className="inbox-hint">{t('inbox.page.hint')}</div>
-                </div>
+                </details>
               ) : (
                 <div className="inbox-where" data-testid="inbox-not-mine">
                   <div className="inbox-where-head">
