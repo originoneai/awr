@@ -175,6 +175,30 @@ pagination; `resume_truncated` remains visible. A `next_query` may name an
 operation outside the fourteen CLI reads; use MCP for unsupported operations.
 Snapshot uses one service transaction, rather than combining separate reads.
 
+## Personal to Team migration
+
+Preview or submit a provenance-preserving Personal AWR migration into an authenticated
+Team project without mutating `.awr/state.db` or forging Team completion receipts or claims:
+
+```sh
+export AWR_TEAM_ENABLED=1
+# Default read-only preview (computes dependency closure & SHA-256 provenance digests)
+awr --project /path/to/personal-project --json team migrate --work W-2
+
+# Export a deterministic read-only provenance bundle without touching Team
+awr --project /path/to/personal-project team migrate --export-bundle ./migration-bundle
+
+# Apply idempotently via reviewable Team planning suggestions
+awr --project /path/to/personal-project --json team migrate \
+  --remote team-dev --workstream main --apply
+```
+
+Dry-run is the default when `--apply` is omitted. Authoritative source files (`GOALS.md`,
+`work-ledger.yaml`, and configured sources) are indexed in memory, and `.awr/state.db` is
+opened strictly read-only to capture local evidence and checkpoint SHA-256 provenance
+digests. Imported Personal records stay labeled as unverified Personal provenance and gain
+no Team completion receipt, lease, or claim authority until reviewed through Team.
+
 ## Failures and verification
 
 Domain/transport failures exit 1; usage errors exit 2. In JSON mode errors are

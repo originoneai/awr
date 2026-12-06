@@ -12,6 +12,7 @@ use crate::remote::{load_profile, remote_name, team_err};
 pub mod binding;
 mod client;
 pub mod join;
+pub mod migrate;
 mod output;
 pub mod project;
 pub mod workflow;
@@ -87,6 +88,8 @@ pub enum TeamCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Preview or migrate a Personal AWR project into Team with SHA-256 provenance.
+    Migrate(migrate::MigrateArgs),
     /// Show local capabilities, or authenticated service capabilities with --remote or .awr/team-binding.json.
     Capabilities {
         #[arg(long, value_parser = remote_name)]
@@ -451,6 +454,7 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
                 json,
             );
         }
+        TeamCommand::Migrate(args) => return migrate::run(project, args, json),
         TeamCommand::Capabilities { remote: None } => {
             if let Some(binding) = binding::load_project_binding(project)? {
                 let client = client::TeamClient::from_binding(project, &binding)?;

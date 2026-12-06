@@ -304,6 +304,7 @@ static TEAM_GROUPS: &[Group] = &[
                 "promote",
                 "Promote a private personal item into a Team suggestion",
             ),
+            ("migrate", "Preview or migrate a Personal project to Team"),
             ("command", "Submit or validate a Team command envelope"),
         ],
     },
@@ -341,6 +342,7 @@ static TEAM_COMMAND_PATHS: &[&str] = &[
     "recover",
     "publish-checkpoint",
     "promote",
+    "migrate",
 ];
 
 fn rows(group: &Group) -> String {
