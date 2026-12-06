@@ -86,6 +86,26 @@ describe('FreshnessBadge (four-state vocabulary from observation-contract)', () 
     expect(badge.textContent).not.toContain(String(new Date(1761840000000).getFullYear()));
   });
 
+  it('stays quiet when authoritative and page_read are measured and report_received is healthy or absent', () => {
+    for (const reportStatus of ['measured', 'not_measured'] as const) {
+      const { container, unmount } = render(<FreshnessBadge freshness={{
+        report_received: reportStatus === 'measured'
+          ? { status: 'measured', at_unix_ms: 1761840000000 }
+          : { status: 'not_measured' },
+        authoritative: { status: 'measured', at_unix_ms: 1761845000000 },
+        page_read: { status: 'measured', at_unix_ms: 1761850000000 },
+      }} />);
+      const badge = screen.getByTestId('freshness-badge');
+      expect(badge.textContent).toContain('最近一次读取：');
+      expect(badge.textContent).toContain(formatUnixMs(1761850000000, 'zh-CN'));
+      expect(container.querySelector('.ant-tag')).toBeNull();
+      expect(screen.queryByTestId('freshness-report_received')).toBeNull();
+      expect(screen.queryByTestId('freshness-authoritative')).toBeNull();
+      expect(screen.queryByTestId('freshness-page_read')).toBeNull();
+      unmount();
+    }
+  });
+
   it('uses human latest-read copy bilingually', async () => {
     render(<FreshnessBadge freshness={freshness()} />);
     await i18n.changeLanguage('en-US');

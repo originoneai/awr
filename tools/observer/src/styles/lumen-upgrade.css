@@ -12,7 +12,7 @@
   --lm-accent: var(--craft-color-accent);
   --lm-accent-soft: var(--craft-color-accent-soft);
   --lm-shadow-card: var(--craft-shadow-small);
-  --lm-shadow-float: var(--craft-shadow-medium);
+  --lm-shadow-float: var(--craft-shadow-floating);
 }
 
 /* Crisp tabular numerals across KPIs, counters, timestamps, and tables */

@@ -36,9 +36,19 @@ function PlaneView({ planeKey, plane }: { planeKey: (typeof PLANE_KEYS)[number];
   );
 }
 
+export function freshnessIsHealthy(freshness?: TeamFreshness): boolean {
+  const report = planeStatus(freshness?.report_received);
+  const authoritative = planeStatus(freshness?.authoritative);
+  const pageRead = planeStatus(freshness?.page_read);
+  return authoritative === 'measured'
+    && pageRead === 'measured'
+    && (report === 'measured' || report === 'not_measured');
+}
+
 /**
- * The three freshness planes keep their contractual states. The interface names each
- * freshness plane and its latest confirmed read.
+ * The three freshness planes keep their contractual states. When every plane is
+ * measured and healthy, the badge stays quiet (single muted timestamp without
+ * noisy green tags); any stale, failed, or unmeasured plane surfaces explicitly.
  */
 export function FreshnessBadge({ freshness }: { freshness?: TeamFreshness }) {
   const { t, i18n } = useTranslation();
@@ -52,8 +62,17 @@ export function FreshnessBadge({ freshness }: { freshness?: TeamFreshness }) {
     return latest;
   }, null);
   const time = latestAt == null ? freshnessWord(t, 'not_measured') : formatUnixMs(latestAt, i18n.language);
+  if (freshnessIsHealthy(freshness)) {
+    return (
+      <span data-testid="freshness-badge" className="freshness-badge freshness-badge--quiet">
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          {t('freshness.recentRead', { time })}
+        </Typography.Text>
+      </span>
+    );
+  }
   return (
-    <Space size={[16, 4]} wrap data-testid="freshness-badge">
+    <Space size={[16, 4]} wrap data-testid="freshness-badge" className="freshness-badge freshness-badge--degraded">
       <Typography.Text type="secondary">{t('freshness.recentRead', { time })}</Typography.Text>
       {PLANE_KEYS.map((key) => (
         <PlaneView key={key} planeKey={key} plane={freshness?.[key]} />
