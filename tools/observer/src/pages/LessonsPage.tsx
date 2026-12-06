@@ -1,7 +1,7 @@
 import { useQueries, useQuery } from '@tanstack/react-query';
 import { Button, Card, Empty, Flex, Spin, Tag, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
-import { useSearchParams } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import { EmptyState, PageHeader } from '../components/display';
 import { LessonCardList } from '../components/LessonCardList';
 import { ObservationForbidden, PartialFailure } from '../components/states';
@@ -15,7 +15,7 @@ import {
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
 import type { LessonItem } from '../lib/types';
-import { ProjectKnowledge } from './ProjectKnowledge';
+import './LessonsPage.css';
 
 const LIVE_LESSON_WORK_LIMIT = 12;
 
@@ -41,7 +41,7 @@ function ProjectLessonsSection({ project, revoked }: { project: string; revoked:
   if (shell.isPending) {
     return (
       <Card data-testid="lessons-list-section" title={t('plan.detail.lessonsProjectSectionTitle')}>
-        <div style={{ padding: 16, textAlign: 'center' }}><Spin /></div>
+        <div className="lessons-loading"><Spin /></div>
       </Card>
     );
   }
@@ -106,7 +106,7 @@ function ProjectLessonsSection({ project, revoked }: { project: string; revoked:
       ) : null}
     >
       {isPending ? (
-        <div style={{ padding: 16, textAlign: 'center' }}><Spin /></div>
+        <div className="lessons-loading"><Spin /></div>
       ) : allUnsupported ? (
         <Empty data-testid="lessons-list-unavailable" description={t('plan.detail.lessonsUnavailable')} />
       ) : firstErrorCode ? (
@@ -128,7 +128,7 @@ function ProjectLessonsSection({ project, revoked }: { project: string; revoked:
 }
 
 export function LessonsPage() {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const { projectKey } = useScope();
   const { revoked } = useRevocation();
   const projects = useQuery(projectsQueryOptions(revoked));
@@ -138,21 +138,25 @@ export function LessonsPage() {
   }
 
   const effectiveProject = projectKey || projects.data?.projects?.[0]?.key || null;
-  const isZh = i18n.language.startsWith('zh');
 
   return (
-    <div className="lessons-page" data-testid="page-lessons" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+    <div className="lessons-page" data-testid="page-lessons">
       <PageHeader
         title={t('nav.lessons')}
-        subtitle={isZh ? '项目规范文档、已确认记录与沉淀知识' : 'Project specifications, confirmed records, and team knowledge'}
+        subtitle={t('plan.detail.lessonsPageSubtitle')}
+        actions={effectiveProject ? (
+          <Link
+            to={`/projects/${encodeURIComponent(effectiveProject)}?tab=knowledge`}
+            className="lessons-knowledge-link"
+          >
+            {t('plan.detail.lessonsViewKnowledge')}
+          </Link>
+        ) : undefined}
       />
       {projects.isPending ? (
-        <div style={{ padding: 32, textAlign: 'center' }}><Spin /></div>
+        <div className="lessons-loading"><Spin /></div>
       ) : effectiveProject ? (
-        <>
-          <ProjectLessonsSection project={effectiveProject} revoked={revoked} />
-          <ProjectKnowledge project={effectiveProject} />
-        </>
+        <ProjectLessonsSection project={effectiveProject} revoked={revoked} />
       ) : (
         <EmptyState />
       )}

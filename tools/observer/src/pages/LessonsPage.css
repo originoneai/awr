@@ -1,0 +1,25 @@
+.lessons-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-lg);
+  width: 100%;
+  min-width: 0;
+}
+
+.lessons-loading {
+  padding: var(--ant-padding-lg);
+  text-align: center;
+}
+
+.lessons-knowledge-link {
+  color: var(--craft-color-accent);
+  font-size: var(--ant-font-size);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.lessons-knowledge-link:hover,
+.lessons-knowledge-link:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: var(--ant-padding-xxs);
+}

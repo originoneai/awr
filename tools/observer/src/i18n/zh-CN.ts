@@ -922,6 +922,8 @@ const zhCN = {
       lessonsSource: '来源：{{source}}',
       lessonsAuthor: '记录人：{{name}}',
       lessonsProjectSectionTitle: '已沉淀经验',
+      lessonsPageSubtitle: '项目实践沉淀的经验与复盘建议',
+      lessonsViewKnowledge: '查看项目资料',
       lessonsProjectEmpty: '该项目目前还没有已记录的经验。',
       lessonsSelectedFilter: '已定位到所选经验记录',
       lessonsShowAll: '查看全部经验',
