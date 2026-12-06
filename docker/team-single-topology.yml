@@ -1,10 +1,26 @@
-# Single-topology AWR Team deployment (PostgreSQL 17 + awr-server hosting Observer static assets).
+# Single-entrypoint AWR Team deployment (PostgreSQL 17 + awr-server + Observer BFF/proxy).
+#
+# Architecture:
+#   Browser & Agent MCP clients
+#     -> observer (:7390, single published loopback port)
+#          - / and /assets/*      -> built Observer SPA
+#          - /api/team/*          -> Observer BFF (team-bridge.js -> awr-server /v1/web/*)
+#          - /v1/*, /oauth/*,
+#            /.well-known/*,
+#            /webhooks/*          -> transparent proxy to awr-server (:9908)
+#     -> awr-server (:9908, internal Compose network only; holds DB URL)
+#     -> postgres (:5432, internal Compose network only)
+#
 # Provide secrets via environment variables or a private .env file; never commit credentials.
+# Start from examples/team-mcp-deploy/team-service.compose.toml.example for service.toml.
 #
 # Quick start:
 #   export AWR_PG_PASSWORD="replace-with-strong-password"
-#   export AWR_TEAM_SERVICE_CONFIG="./service.toml"
+#   export AWR_TEAM_SERVICE_CONFIG="./service.compose.toml"
 #   docker compose -f docker/team-single-topology.yml up -d --build
+#
+# Optional HTTPS termination in front of 127.0.0.1:${AWR_TEAM_PORT:-7390}:
+#   See docker/Caddyfile.team and set AWR_OBSERVER_ALLOWED_HOSTS + AWR_TEAM_PUBLIC_URL.
 
 services:
   postgres:
@@ -26,18 +42,54 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile.team
+      target: awr-server
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       AWR_TEAM_DATABASE_URL: ${AWR_TEAM_DATABASE_URL:-postgres://${AWR_PG_USER:-awr}:${AWR_PG_PASSWORD:?Set AWR_PG_PASSWORD}@postgres:5432/${AWR_PG_DB:-awr_team}}
-      AWR_WEB_DIST: /srv/awr/web-dist
     volumes:
       - ${AWR_TEAM_SERVICE_CONFIG:?Set AWR_TEAM_SERVICE_CONFIG to your service.toml}:/etc/awr/service.toml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9908'"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  observer:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.team
+      target: observer
+    restart: unless-stopped
+    depends_on:
+      awr-server:
+        condition: service_healthy
+    environment:
+      AWR_OBSERVER_HOST: "0.0.0.0"
+      AWR_OBSERVER_PORT: "7390"
+      AWR_OBSERVER_PROXY_TEAM_API: "1"
+      AWR_OBSERVER_ALLOWED_HOSTS: ${AWR_OBSERVER_ALLOWED_HOSTS:-127.0.0.1:${AWR_TEAM_PORT:-7390},localhost:${AWR_TEAM_PORT:-7390}}
+      AWR_OBSERVER_TEAM_PUBLIC_URL: ${AWR_TEAM_PUBLIC_URL:-}
+    command:
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "7390"
+      - "--team-url"
+      - "http://awr-server:9908"
+      - "--proxy-team-api"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:7390/').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
     ports:
-      # Bind loopback by default; terminate TLS via Caddy or Nginx in front of this port.
-      - "127.0.0.1:${AWR_TEAM_PORT:-9908}:9908"
+      # Bind loopback by default; terminate HTTPS via Caddy (docker/Caddyfile.team) or Nginx in front of this port.
+      - "127.0.0.1:${AWR_TEAM_PORT:-7390}:7390"
 
 volumes:
   awr_team_pgdata:

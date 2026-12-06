@@ -1,9 +1,13 @@
 # Copy to an operator-controlled path, e.g. /etc/awr/team-service.toml.
 # Bind loopback and terminate HTTPS at the reverse proxy (TMCP-041).
+# For docker/team-single-topology.yml, use team-service.compose.toml.example instead.
 version = 1
 listen = "127.0.0.1:9908"
-# Non-empty only when listen is non-loopback; include host:port clients send.
+# Non-empty when listen is non-loopback or when fronting with Observer --proxy-team-api.
+# Include every Host authority clients send (e.g. "127.0.0.1:7390", "localhost:7390", "team.example").
 allowed_hosts = []
+# Enable Observer BFF (/api/team/*) by allowlisting Observer's internal loopback origin:
+# allowed_web_origins = ["http://127.0.0.1:7390"]
 
 [[projects]]
 key = "example"
