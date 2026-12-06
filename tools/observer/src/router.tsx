@@ -1,26 +1,21 @@
 import { createBrowserRouter, Navigate, useLocation, type RouteObject } from 'react-router';
 import { AccountPage } from './pages/AccountPage';
 import { ActivityPage } from './pages/ActivityPage';
-import { SettingsPage } from './pages/SettingsPage';
+import { AgentConnectPage } from './pages/AgentConnectPage';
+import { DocumentDetailPage } from './pages/DocumentDetailPage';
+import { GoalDetailPage } from './pages/GoalDetailPage';
 import { InboxPage } from './pages/InboxPage';
 import { LessonsPage } from './pages/LessonsPage';
 import { MembersPage, PERSON_ROUTE_BASE } from './pages/MembersPage';
-import { PlaceholderPage, type PlaceholderPageKey } from './pages/PlaceholderPage';
-import { AgentConnectPage } from './pages/AgentConnectPage';
+import { PersonDetailPage } from './pages/PersonDetailPage';
 import { ProjectsPage } from './pages/ProjectsPage';
 import { ProjectShell } from './pages/ProjectShell';
+import { SettingsPage } from './pages/SettingsPage';
 import { TakeoverPage } from './pages/TakeoverPage';
 import { TaskDetailPage } from './pages/TaskDetailPage';
 import { UpdatePage } from './pages/UpdatePage';
 import { WorkbenchPage } from './pages/WorkbenchPage';
 import { RootLayout } from './RootLayout';
-
-type NewPlaceholderKey = 'lessons' | 'task' | 'person' | 'goal' | 'document';
-
-/** The shared placeholder resolves nav labels at runtime; this adapter adds only keys declared above. */
-function placeholder(pageKey: NewPlaceholderKey) {
-  return <PlaceholderPage pageKey={pageKey as PlaceholderPageKey} />;
-}
 
 function LegacyRedirect({ to }: { to: string }) {
   const location = useLocation();
@@ -38,11 +33,11 @@ export const routes: RouteObject[] = [
       // ProjectShell routes all five project pages: overview, plan, dependencies, acceptance and knowledge.
       { path: 'projects/:project', element: <ProjectShell /> },
       { path: 'tasks/:task', element: <TaskDetailPage /> },
-      { path: `${PERSON_ROUTE_BASE}/:id`, element: placeholder('person') },
+      { path: `${PERSON_ROUTE_BASE}/:id`, element: <PersonDetailPage /> },
       // Keep previously shared member links working while new rows use the designed person route.
-      { path: 'members/:member', element: placeholder('person') },
-      { path: 'goals/:goal', element: placeholder('goal') },
-      { path: 'documents/:document', element: placeholder('document') },
+      { path: 'members/:member', element: <PersonDetailPage /> },
+      { path: 'goals/:goal', element: <GoalDetailPage /> },
+      { path: 'documents/:document', element: <DocumentDetailPage /> },
       { path: 'updates', element: <UpdatePage /> },
       { path: 'updates/:update', element: <UpdatePage /> },
       { path: 'inbox', element: <InboxPage /> },

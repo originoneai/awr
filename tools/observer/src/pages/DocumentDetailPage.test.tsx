@@ -1,0 +1,329 @@
+import { createHash, webcrypto } from 'node:crypto';
+import { act, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { axe, toHaveNoViolations } from 'jest-axe';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import i18n from '../i18n';
+import { findHumanLanguageViolations } from '../lib/human-language-guard';
+import { revokeObservationReads } from '../lib/queries';
+import type { ProjectDocument } from '../lib/types';
+import { DEMO_PROJECTS, mockViewport, renderApp } from '../test-utils';
+
+expect.extend(toHaveNoViolations);
+
+const NOW_MS = 1795417648960;
+const DOC_TEXT = '# 订单协作平台目标\n\n订单从查询到提交在一个页面完成。\n\n- 查询订单不离开当前页\n- 提交失败保留表单内容';
+const DOC_SHA = createHash('sha256').update(DOC_TEXT, 'utf8').digest('hex');
+const DOC_BYTES = Buffer.byteLength(DOC_TEXT, 'utf8');
+
+function json(payload: unknown, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+const FRESHNESS = {
+  report_received: { status: 'not_measured' },
+  authoritative: { status: 'measured', at_unix_ms: NOW_MS },
+  page_read: { status: 'measured', at_unix_ms: NOW_MS },
+};
+
+function makeDoc(overrides: Partial<ProjectDocument> = {}): ProjectDocument {
+  return {
+    document_position: 1,
+    path: 'docs/alpha.md',
+    name: '订单协作平台的目标',
+    summary: '目标与成功标准',
+    summary_kind: 'source_excerpt',
+    sha256: DOC_SHA,
+    byte_length: DOC_BYTES,
+    source_kind: 'registered_source',
+    readable: true,
+    status: 'available',
+    reason: null,
+    ...overrides,
+  };
+}
+
+function makeDocumentsList(items: ProjectDocument[] = [makeDoc()], truncated = false) {
+  return {
+    ok: true,
+    result: {
+      protocol_version: 1,
+      data: {
+        work_id: null,
+        items,
+        total: items.length,
+        next_cursor: truncated ? 'cursor-2' : null,
+        truncated,
+        read_only: true,
+        execution_authorized: false,
+        scope: 'authorized_workstreams',
+        content_read_limit_bytes: 262144,
+        as_of: {
+          at_unix_ms: NOW_MS,
+          project_revision: '5',
+          source_snapshot_id: '01M83KPBQDF72XYXVVPW3A13XF',
+        },
+      },
+    },
+    freshness: FRESHNESS,
+  };
+}
+
+const LIVE_HISTORY_RESPONSE = {
+  ok: true,
+  result: {
+    protocol_version: 1,
+    project_revision: '5',
+    project_status: 'active',
+    scope_id: 'main',
+    selection_basis: 'project',
+    source_snapshot_id: '01M83KPBQDF72XYXVVPW3A13XF',
+    data: {
+      path: 'docs/alpha.md',
+      work_id: null,
+      items: [
+        {
+          source_snapshot_id: '01M83KPBQDF72XYXVVPW3A13XF',
+          recorded_at_unix_ms: 1795417648896,
+          digest_prefix: '74e74c1518fb',
+          submitted_by: null,
+        },
+        {
+          source_snapshot_id: '01M83KPBMM3Y20H5BTHR5VP7P1',
+          recorded_at_unix_ms: 1795417648821,
+          digest_prefix: '9f86c5231c06',
+          submitted_by: {
+            person_id: 'agent',
+            display_name: 'Lin Yue',
+          },
+        },
+      ],
+      total: 2,
+      limit: 20,
+      truncated: false,
+      order: 'newest_first',
+      source_kind: 'registered_source_snapshots',
+      attribution_basis: 'snapshot_submitter',
+      read_only: true,
+      execution_authorized: false,
+      as_of: {
+        at_unix_ms: NOW_MS,
+        project_revision: '5',
+        source_snapshot_id: '01M83KPBQDF72XYXVVPW3A13XF',
+      },
+    },
+  },
+  freshness: FRESHNESS,
+};
+
+interface DocumentMockOptions {
+  documentsList?: Response;
+  documentHistory?: Response;
+  sourceContent?: Response;
+  projects?: Response;
+}
+
+function setupDocumentMock(options: DocumentMockOptions = {}) {
+  vi.stubGlobal('crypto', webcrypto);
+  const calls: Array<{ op?: string; query?: Record<string, unknown> }> = [];
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('/api/team/projects')) {
+      return options.projects ?? json(DEMO_PROJECTS);
+    }
+    if (url.includes('/api/team/read')) {
+      const parsed = init?.body ? (JSON.parse(String(init.body)) as { query?: Record<string, unknown> }) : {};
+      const query = parsed.query ?? {};
+      calls.push({ op: typeof query.op === 'string' ? query.op : undefined, query });
+      if (query.op === 'documents.list') {
+        return options.documentsList ?? json(makeDocumentsList());
+      }
+      if (query.op === 'document.history') {
+        return options.documentHistory ?? json(LIVE_HISTORY_RESPONSE);
+      }
+      if (query.op === 'source.content') {
+        return options.sourceContent ?? json({
+          ok: true,
+          result: {
+            protocol_version: 1,
+            data: {
+              path: 'docs/alpha.md',
+              sha256: DOC_SHA,
+              byte_length: DOC_BYTES,
+              text: DOC_TEXT,
+            },
+          },
+          freshness: FRESHNESS,
+        });
+      }
+    }
+    return json({ ok: false, error: { code: 'NoRoute', message: 'Not stubbed' } });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  return { fetchMock, calls };
+}
+
+afterEach(async () => {
+  vi.unstubAllGlobals();
+  await act(async () => {
+    await i18n.changeLanguage('zh-CN');
+  });
+});
+
+describe('DocumentDetailPage', () => {
+  it('renders live document metadata, verified content viewer, clickable change history timeline, and back link with zero axe/language violations', async () => {
+    setupDocumentMock();
+    const user = userEvent.setup();
+    const { container, router } = renderApp('/documents/docs%2Falpha.md?scope=demo');
+
+    const page = await screen.findByTestId('page-document');
+    await waitFor(() => expect(page.textContent).toContain('订单协作平台的目标'));
+    expect(await screen.findByTestId('document-integrity-verified')).toBeTruthy();
+    const viewer = await screen.findByTestId('document-content-viewer');
+    expect(viewer.textContent).toContain('查询订单不离开当前页');
+
+    // History timeline shows submitter and clickable entries without leaking ULIDs or sha256.
+    const secondEntry = await screen.findByTestId('document-history-entry-1');
+    expect(page.textContent).toContain('提交人：Lin Yue');
+    await user.click(secondEntry);
+    expect(secondEntry.getAttribute('aria-pressed')).toBe('true');
+
+    expect(page.textContent).not.toContain(DOC_SHA);
+    expect(page.textContent).not.toContain('01M83KPBQDF72XYXVVPW3A13XF');
+    expect(page.textContent).not.toContain('docs/alpha.md');
+    expect(findHumanLanguageViolations(page)).toEqual([]);
+
+    const axeResults = await axe(container, { rules: { 'color-contrast': { enabled: false } } });
+    expect(axeResults).toHaveNoViolations();
+
+    await user.click(screen.getByRole('button', { name: /返回项目资料/ }));
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe('/projects/demo');
+      expect(router.state.location.search).toBe('?tab=knowledge');
+    });
+  });
+
+  it('handles demo mode cleanly when document.history returns Unsupported and matches by stem', async () => {
+    setupDocumentMock({
+      documentsList: json(makeDocumentsList([makeDoc({ path: 'docs/P-001/DOC-001.md' })])),
+      documentHistory: json({ ok: false, error: { code: 'Unsupported', message: 'Not supported in demo' } }),
+    });
+    renderApp('/documents/DOC-001?scope=demo');
+
+    const page = await screen.findByTestId('page-document');
+    await waitFor(() => expect(page.textContent).toContain('订单协作平台的目标'));
+    expect(await screen.findByTestId('document-content-viewer')).toBeTruthy();
+    expect(page.textContent).toContain('当前服务未提供这份资料的变更历史记录');
+    expect(findHumanLanguageViolations(page)).toEqual([]);
+  });
+
+  it('omits content read and displays explicit notice when document is too_large or restricted', async () => {
+    const { calls } = setupDocumentMock({
+      documentsList: json(makeDocumentsList([
+        makeDoc({
+          readable: false,
+          status: 'too_large',
+          reason: 'content_exceeds_read_budget',
+          byte_length: 300000,
+        }),
+      ])),
+    });
+    renderApp('/documents/docs%2Falpha.md?scope=demo');
+
+    const unavailable = await screen.findByTestId('document-content-unavailable');
+    expect(unavailable.textContent).toContain('256 KB');
+    expect(calls.some((entry) => entry.op === 'source.content')).toBe(false);
+    expect(findHumanLanguageViolations(screen.getByTestId('page-document'))).toEqual([]);
+  });
+
+  it('withholds tampered content when sha256 verification mismatches', async () => {
+    setupDocumentMock({
+      sourceContent: json({
+        ok: true,
+        result: {
+          protocol_version: 1,
+          data: {
+            path: 'docs/alpha.md',
+            sha256: DOC_SHA,
+            byte_length: DOC_BYTES,
+            text: 'Tampered unverified body that must never display',
+          },
+        },
+        freshness: FRESHNESS,
+      }),
+    });
+    renderApp('/documents/docs%2Falpha.md?scope=demo');
+
+    const mismatch = await screen.findByTestId('document-content-mismatch');
+    expect(mismatch.textContent).toContain('内容对不上');
+    expect(screen.queryByTestId('document-content-viewer')).toBeNull();
+    expect(screen.getByTestId('page-document').textContent).not.toContain('Tampered unverified body');
+  });
+
+  it('shows explicit forbidden or truncated notices on content read failures without hiding metadata', async () => {
+    setupDocumentMock({
+      sourceContent: json({ ok: false, error: { code: 'Forbidden', message: 'No body access' } }, 403),
+    });
+    renderApp('/documents/docs%2Falpha.md?scope=demo');
+
+    const forbidden = await screen.findByTestId('document-content-forbidden');
+    expect(forbidden.textContent).toContain('当前账号没有读取这份资料正文的权限');
+    expect(screen.getByTestId('page-document').textContent).toContain('订单协作平台的目标');
+  });
+
+  it('shows explicit loading state while pending', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => {})));
+    renderApp('/documents/docs%2Falpha.md?scope=demo');
+    expect(await screen.findByTestId('document-loading')).toBeTruthy();
+  });
+
+  it('shows honest not-found state without leaking raw route parameter', async () => {
+    setupDocumentMock();
+    renderApp('/documents/01JABCDEFGHJKMNPQRSTVWXYZ1?scope=demo');
+    const notFound = await screen.findByTestId('document-not-found');
+    expect(notFound.textContent).toContain('未找到该资料');
+    expect(notFound.textContent).not.toContain('01JABCDEFGHJKMNPQRSTVWXYZ1');
+    expect(findHumanLanguageViolations(screen.getByTestId('page-document'))).toEqual([]);
+  });
+
+  it('renders ObservationForbidden on 401/403 catalog reads and clears content on revocation', async () => {
+    setupDocumentMock({
+      documentsList: json({ ok: false, error: { code: 'Forbidden', message: 'Denied' } }, 403),
+    });
+    renderApp('/documents/docs%2Falpha.md?scope=demo');
+    expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
+  });
+
+  it('clears rendered document content immediately after live session revocation', async () => {
+    setupDocumentMock();
+    const { queryClient } = renderApp('/documents/docs%2Falpha.md?scope=demo');
+    await screen.findByTestId('document-content-viewer');
+    act(() => revokeObservationReads(queryClient));
+    expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
+    expect(screen.queryByTestId('document-content-viewer')).toBeNull();
+  });
+
+  it('renders PartialFailure on transient history read failure and works cleanly in English on 375px mobile viewport', async () => {
+    await act(async () => {
+      await i18n.changeLanguage('en-US');
+    });
+    const viewport = mockViewport(375);
+    try {
+      setupDocumentMock({
+        documentHistory: json({ ok: false, error: { code: 'ReadTimeout', message: 'History timed out' } }),
+      });
+      renderApp('/documents/docs%2Falpha.md?scope=demo');
+      expect(await screen.findByTestId('state-partial')).toBeTruthy();
+      expect(await screen.findByTestId('document-content-viewer')).toBeTruthy();
+      const page = screen.getByTestId('page-document');
+      expect(page.textContent).toContain('Back to Project Knowledge');
+      expect(page.textContent).toContain('Availability & integrity');
+      expect(findHumanLanguageViolations(page)).toEqual([]);
+    } finally {
+      viewport.restore();
+    }
+  });
+});

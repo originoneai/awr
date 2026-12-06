@@ -453,7 +453,7 @@ describe('members and Agents panorama', () => {
     const row = screen.getByTestId('member-row-person-taylor');
     fireEvent.keyDown(row, { key: 'Enter' });
     await waitFor(() => expect(router.state.location.pathname).toBe('/people/person-taylor'));
-    expect(await screen.findByTestId('state-not-open')).toBeTruthy();
+    expect(await screen.findByTestId('page-person')).toBeTruthy();
   });
 
   it('encodes task links and lets long titles wrap in the inline doing cell', async () => {
