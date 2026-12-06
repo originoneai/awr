@@ -180,63 +180,108 @@ function safeNarrativeText(value: string | null | undefined, language: string, f
 }
 
 export function PersonDetailPage() {
-  const { t, i18n } = useTranslation();
-  const language = i18n.language;
+  const { t } = useTranslation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { id, member } = useParams();
   const [searchParams] = useSearchParams();
   const { projectKey } = useScope();
   const { revoked } = useRevocation();
-  const displayTimeZone = useDisplayTimeZone();
 
   const personId = id ?? member ?? '';
   const explicitProject = projectKey || searchParams.get('scope') || null;
-  const [fallbackProject, setFallbackProject] = useState<string | null>(null);
-  const [taskFilter, setTaskFilter] = useState<TaskFilter>('all');
+  const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [deniedScope, setDeniedScope] = useState<string | null>(null);
 
   const projects = useQuery(projectsQueryOptions(revoked));
   const projectList = projects.data?.projects ?? [];
-  const probeScopeKey = `${explicitProject ?? ''}\0${personId}`;
-  const probeDenied = deniedScope === probeScopeKey;
+  const defaultProject = projectList[0]?.key ?? null;
+  const validSelected = selectedProject && projectList.some((entry) => entry.key === selectedProject)
+    ? selectedProject
+    : null;
+  const activeProject: string | null = explicitProject ?? validSelected ?? defaultProject;
 
-  // Probe organization-scoped directory when no project scope is selected (demo mode supports it).
-  const orgDirectoryProbe = useQuery({
-    queryKey: ['team', 'directory', null],
-    queryFn: async ({ signal }) => {
-      try {
-        return await apiPost<{ data: Directory }>('/api/team/directory', {}, signal);
-      } catch (error) {
-        if (isAuthError(error)) queryClient.setQueryData(['team', 'directory', null], null);
-        throw error;
-      }
-    },
-    enabled: explicitProject === null && !revoked && !probeDenied,
-    meta: { failureScope: 'object' },
-    gcTime: 0,
-    refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
-    refetchInterval: false,
-    retry: false,
-  });
-
-  const orgUnsupported = explicitProject === null
-    && orgDirectoryProbe.isFetchedAfterMount
-    && orgDirectoryProbe.error instanceof ApiError
-    && orgDirectoryProbe.error.code === 'Unsupported';
+  const scopeKey = `${activeProject ?? ''}\0${personId}`;
+  const denied = revoked || isAuthError(projects.error) || deniedScope === scopeKey;
 
   useEffect(() => {
-    if (!orgUnsupported) return;
-    if (fallbackProject && projectList.some((p) => p.key === fallbackProject)) return;
-    if (projectList.length > 0) setFallbackProject(projectList[0].key);
-  }, [fallbackProject, orgUnsupported, projectList]);
+    if (!denied) return;
+    for (const queryKey of [
+      queryKeys.overviewModel(activeProject),
+      ['team', 'directory', activeProject],
+      ['team', 'connections', 'person-detail', activeProject],
+      ['team', 'handoff.list', activeProject],
+    ]) {
+      void queryClient.cancelQueries({ queryKey });
+      queryClient.removeQueries({ queryKey });
+    }
+  }, [activeProject, denied, queryClient]);
 
-  const activeProject: string | null = explicitProject ?? (orgUnsupported ? fallbackProject : null);
-  const scopeKey = `${activeProject ?? ''}\0${personId}`;
-  const localDenied = deniedScope === scopeKey;
+  const backHref = explicitProject ? `/members?scope=${encodeURIComponent(explicitProject)}` : '/members';
 
-  const projectDirectoryQuery = useQuery({
+  if (denied) {
+    return (
+      <div className="person-detail-page" data-testid="page-person">
+        <PageHeader
+          variant="detail"
+          title={t('personDetail.fallbackTitle')}
+          onBack={() => navigate(backHref)}
+          backLabel={t('personDetail.backToMembers')}
+        />
+        <ObservationForbidden />
+      </div>
+    );
+  }
+
+  return (
+    <PersonDetailContent
+      personId={personId}
+      explicitProject={explicitProject}
+      activeProject={activeProject}
+      backHref={backHref}
+      projectList={projectList}
+      projectsPending={projects.isPending}
+      projectsError={projects.isError}
+      onRefreshProjects={() => void projects.refetch()}
+      onSelectProject={setSelectedProject}
+      onDenied={() => setDeniedScope(scopeKey)}
+    />
+  );
+}
+
+function PersonDetailContent({
+  personId,
+  explicitProject,
+  activeProject,
+  backHref,
+  projectList,
+  projectsPending,
+  projectsError,
+  onRefreshProjects,
+  onSelectProject,
+  onDenied,
+}: {
+  personId: string;
+  explicitProject: string | null;
+  activeProject: string | null;
+  backHref: string;
+  projectList: readonly TeamProject[];
+  projectsPending: boolean;
+  projectsError: boolean;
+  onRefreshProjects: () => void;
+  onSelectProject: (project: string) => void;
+  onDenied: () => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const language = i18n.language;
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { revoked } = useRevocation();
+  const displayTimeZone = useDisplayTimeZone();
+
+  const [taskFilter, setTaskFilter] = useState<TaskFilter>('all');
+
+  const directoryQuery = useQuery({
     queryKey: ['team', 'directory', activeProject],
     queryFn: async ({ signal }) => {
       try {
@@ -246,7 +291,7 @@ export function PersonDetailPage() {
         throw error;
       }
     },
-    enabled: activeProject !== null && !revoked && !localDenied,
+    enabled: activeProject !== null && !revoked,
     meta: { failureScope: 'object' },
     gcTime: 0,
     refetchOnMount: 'always',
@@ -255,13 +300,11 @@ export function PersonDetailPage() {
     retry: false,
   });
 
-  const directoryQuery = activeProject !== null ? projectDirectoryQuery : orgDirectoryProbe;
-  const directoryDenied = localDenied || isAuthError(directoryQuery.error);
-  const organizationReadable = activeProject !== null || orgDirectoryProbe.isSuccess;
+  const directoryDenied = isAuthError(directoryQuery.error);
 
   const overviewQuery = useQuery({
     ...overviewModelQueryOptions(activeProject, revoked),
-    enabled: !revoked && !directoryDenied && organizationReadable,
+    enabled: activeProject !== null && !revoked && !directoryDenied,
     meta: { failureScope: 'object' },
   });
 
@@ -270,7 +313,7 @@ export function PersonDetailPage() {
     queryFn: async ({ signal }) => {
       const response = await apiPost<ConnectionsResponse>(
         '/api/team/connections/list',
-        activeProject ? { project: activeProject, limit: 50 } : { limit: 50 },
+        { project: activeProject, limit: 50 },
         signal,
       );
       if (!Array.isArray(response.data?.items) || response.data.items.length > 50) {
@@ -278,7 +321,7 @@ export function PersonDetailPage() {
       }
       return response;
     },
-    enabled: !revoked && !directoryDenied && organizationReadable && !isAuthError(overviewQuery.error),
+    enabled: activeProject !== null && !revoked && !directoryDenied && !isAuthError(overviewQuery.error),
     meta: { failureScope: 'object' },
     gcTime: 0,
     refetchOnMount: 'always',
@@ -318,26 +361,14 @@ export function PersonDetailPage() {
     && (handoffsQuery.error.code === 'Unsupported' || handoffsQuery.error.code === 'InvalidInput');
 
   const accessDenied = revoked
-    || localDenied
-    || isAuthError(projects.error)
     || directoryDenied
     || isAuthError(overviewQuery.error)
     || isAuthError(connectionsQuery.error)
     || handoffSessionExpired;
 
   useEffect(() => {
-    if (!accessDenied) return;
-    if (!revoked && deniedScope !== scopeKey) setDeniedScope(scopeKey);
-    for (const queryKey of [
-      queryKeys.overviewModel(activeProject),
-      ['team', 'directory', activeProject],
-      ['team', 'connections', 'person-detail', activeProject],
-      ['team', 'handoff.list', activeProject],
-    ]) {
-      void queryClient.cancelQueries({ queryKey });
-      queryClient.removeQueries({ queryKey });
-    }
-  }, [accessDenied, activeProject, deniedScope, queryClient, revoked, scopeKey]);
+    if (accessDenied) onDenied();
+  }, [accessDenied, onDenied]);
 
   const directory = directoryQuery.isFetchedAfterMount && !isAuthError(directoryQuery.error)
     ? directoryQuery.data?.data
@@ -535,24 +566,26 @@ export function PersonDetailPage() {
       ? verifiedTasks
       : ownedTasks;
 
-  const backHref = explicitProject ? `/members?scope=${encodeURIComponent(explicitProject)}` : '/members';
-
   const refreshAll = () => {
+    if (!activeProject) {
+      onRefreshProjects();
+      return;
+    }
     void Promise.all([
       directoryQuery.refetch(),
       overviewQuery.refetch(),
       connectionsQuery.refetch(),
-      activeProject ? handoffsQuery.refetch() : Promise.resolve(),
+      handoffsQuery.refetch(),
     ]);
   };
 
-  const projectChooserControl = orgUnsupported && projectList.length > 1 ? (
+  const projectChooserControl = explicitProject === null && projectList.length > 1 ? (
     <Select
       className="person-detail-project-select"
       aria-label={t('personDetail.chooseProjectPlaceholder')}
       placeholder={t('personDetail.chooseProjectPlaceholder')}
       value={activeProject ?? undefined}
-      onChange={(value) => setFallbackProject(value)}
+      onChange={(value) => onSelectProject(value)}
       options={projectList.map((entry, index) => ({
         value: entry.key,
         label: projectLabel(entry, index + 1),
@@ -588,10 +621,9 @@ export function PersonDetailPage() {
     );
   }
 
-  const waitingForOrgFallback = orgUnsupported && projects.isPending;
-  const initialLoading = waitingForOrgFallback
-    || (directoryQuery.isPending && !directory)
-    || (overviewQuery.isPending && !overviewData && !directoryMember && !directoryQuery.isError);
+  const initialLoading = (!explicitProject && projectsPending)
+    || (activeProject !== null && directoryQuery.isPending && !directory)
+    || (activeProject !== null && overviewQuery.isPending && !overviewData && !directoryMember && !directoryQuery.isError);
 
   const coverageStates = Object.values(overviewData?.coverage ?? {}).map((part) => part.status);
   const hasPartialCoverage = coverageStates.includes('partial')
@@ -609,16 +641,17 @@ export function PersonDetailPage() {
 
   const initialFailure = !initialLoading
     && !personFound
-    && ((directoryQuery.isError && !orgUnsupported) || (overviewQuery.isError && !directory));
+    && ((!explicitProject && projectsError) || directoryQuery.isError || (overviewQuery.isError && !directory));
 
   const directoryUnconfigured = !initialLoading
     && !initialFailure
     && !personFound
     && directory?.configured === false;
 
-  const noProjectsForOrgFallback = !initialLoading
-    && orgUnsupported
-    && !projects.isPending
+  const noProjectsAvailable = !initialLoading
+    && !explicitProject
+    && !projectsPending
+    && !projectsError
     && projectList.length === 0;
 
   const subtitleParts: string[] = [];
@@ -940,7 +973,7 @@ export function PersonDetailPage() {
         <div className="person-detail-state-card" data-testid="person-loading">
           <span className="person-detail-state-text">{t('personDetail.loading')}</span>
         </div>
-      ) : noProjectsForOrgFallback ? (
+      ) : noProjectsAvailable ? (
         <div className="person-detail-state-card" data-testid="person-empty">
           <EmptyState title={t('personDetail.noProjects')} />
         </div>

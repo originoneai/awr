@@ -255,13 +255,24 @@ afterEach(async () => {
 });
 
 describe('PersonDetailPage', () => {
-  it('renders person profile, active/assigned tasks, pending reviews/handoffs, and links to tasks and members in demo org mode', async () => {
-    setupPersonMock();
+  it('renders person profile, active/assigned tasks, pending reviews/handoffs, and links to tasks and members without unscoped directory probes', async () => {
+    const directoryBodies: Array<Record<string, unknown>> = [];
+    setupPersonMock({
+      directoryResponse: (body) => {
+        directoryBodies.push(body);
+        if (!body.project) {
+          return json({ ok: false, error: { code: 'Unsupported', message: 'Org directory unavailable' } });
+        }
+        return json({ ok: true, data: DEMO_DIRECTORY });
+      },
+    });
     const user = userEvent.setup();
     const { container, router } = renderApp('/people/person-taylor');
 
     const page = await screen.findByTestId('page-person');
     await waitFor(() => expect(page.textContent).toContain('林岳'));
+    expect(directoryBodies.length).toBeGreaterThan(0);
+    expect(directoryBodies.every((body) => body.project === 'demo')).toBe(true);
     expect(page.textContent).toContain('核心研发组');
     expect(page.textContent).toContain('前端负责人');
     expect(page.textContent).toContain('实现成员详情页');
@@ -314,19 +325,18 @@ describe('PersonDetailPage', () => {
     expect(findHumanLanguageViolations(page)).toEqual([]);
   });
 
-  it('falls back cleanly to the first accessible project when live org directory is unsupported and no scope is in URL', async () => {
+  it('renders an honest empty state with zero unscoped directory probes when no projects exist', async () => {
+    const directoryBodies: Array<Record<string, unknown>> = [];
     setupPersonMock({
+      projectsResponse: json({ ...DEMO_PROJECTS, projects: [] }),
       directoryResponse: (body) => {
-        if (!body.project) {
-          return json({ ok: false, error: { code: 'Unsupported', message: 'No org directory' } });
-        }
-        return json({ ok: true, data: DEMO_DIRECTORY });
+        directoryBodies.push(body);
+        return json({ ok: false, error: { code: 'Unsupported', message: 'No org directory' } });
       },
     });
     renderApp('/people/person-taylor');
-    const page = await screen.findByTestId('page-person');
-    await waitFor(() => expect(page.textContent).toContain('林岳'));
-    expect(page.textContent).toContain('实现成员详情页');
+    expect(await screen.findByTestId('person-empty')).toBeTruthy();
+    expect(directoryBodies).toEqual([]);
   });
 
   it('renders an honest loading state while reads are pending', async () => {

@@ -781,7 +781,7 @@ function createDemoOrganization({ variant = 'full',
 
   function guard(projectId, query) {
     if (variant === 'restricted') {
-      if (projectId === 'P-003' || ['documents.list', 'sources.inspect', 'audit.development', 'audit.requests'].includes(query.op)) {
+      if (projectId === 'P-003' || ['documents.list', 'document.history', 'sources.inspect', 'audit.development', 'audit.requests'].includes(query.op)) {
         throw new DemoReadError('Forbidden', 'access denied', 403);
       }
     }
@@ -1262,6 +1262,42 @@ function createDemoOrganization({ variant = 'full',
       execution_authorized: false,
       scope: query.work_id ? 'work' : 'authorized_workstreams',
       content_read_limit_bytes: 262144,
+      as_of: asOf(projectId),
+    });
+  }
+
+  function documentHistory(projectId, query) {
+    const document = data.documents.find((item) => item.project_id === projectId && item.path === query.source_path);
+    if (!document) {
+      throw new DemoReadError('InvalidInput', 'document not found', 400);
+    }
+    if (query.work_id && !documentsForTask(task(query.work_id, projectId)).includes(document)) {
+      throw new DemoReadError('Forbidden', 'access denied', 403);
+    }
+    const submitter = document.author_person_id ? person(document.author_person_id) : null;
+    const submittedBy = submitter && typeof submitter.display_name === 'string' && submitter.display_name.length > 0
+      ? { person_id: submitter.person_id, display_name: submitter.display_name }
+      : null;
+    const recordedAt = Number.isSafeInteger(document.recorded_at_unix_ms) && document.recorded_at_unix_ms >= 0
+      ? document.recorded_at_unix_ms
+      : data.now_unix_ms;
+    return reply(projectId, query, {
+      path: document.path,
+      work_id: query.work_id ?? null,
+      items: [{
+        source_snapshot_id: sourceSnapshot(projectId),
+        recorded_at_unix_ms: recordedAt,
+        digest_prefix: document.sha256.slice(0, 12),
+        submitted_by: submittedBy,
+      }],
+      total: 1,
+      limit: 20,
+      truncated: false,
+      order: 'newest_first',
+      source_kind: 'registered_source_snapshots',
+      attribution_basis: 'snapshot_submitter',
+      read_only: true,
+      execution_authorized: false,
       as_of: asOf(projectId),
     });
   }
@@ -2048,7 +2084,7 @@ function createDemoOrganization({ variant = 'full',
           membership_action_ceiling: ['work.read'] },
         queries: ['capabilities', 'workstreams.list', 'work.list', 'work.graph', 'work.search', 'work.next', 'work.inbox',
           'work.prepare', 'work.snapshot', 'work.observe', 'work.admission', 'work.recovery', 'events.list',
-          'sources.inspect', 'source.content', 'documents.list', 'decisions.list', 'review.rounds', 'review.inspect',
+          'sources.inspect', 'source.content', 'documents.list', 'document.history', 'decisions.list', 'review.rounds', 'review.inspect',
           'handoff.list', 'handoff.inspect', 'dependencies.list', 'planning.candidates', 'planning.outcome',
           'evidence.inspect', 'execution.inspect', 'claim.inspect', 'completion.inspect', 'delivery.inspect',
           'delivery.neutral.inspect', 'delivery.submission.describe', 'delivery.integration.inspect',
@@ -2090,6 +2126,7 @@ function createDemoOrganization({ variant = 'full',
         }] : [],
       });
       case 'documents.list': return documentsList(projectId, query);
+      case 'document.history': return documentHistory(projectId, query);
       case 'source.content': return sourceContent(projectId, query);
       case 'sources.inspect': return sourcesInspect(projectId, query);
       case 'decisions.list': return decisionsList(projectId, query);
