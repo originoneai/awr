@@ -15,6 +15,7 @@ import { HealthTag, StatusLamp } from '../components/display/StatusTag';
 import { ObservationForbidden } from '../components/states';
 import {
   deriveProjectListItem,
+  mergePeriodUpdatesModel,
   projectListFreshness,
   summarizeProjects,
   type ProjectListEntry,
@@ -33,7 +34,12 @@ import {
   takeoverResultPath,
   type ProjectDetailFilter,
 } from '../lib/project-path';
-import { overviewModelQueryOptions, projectsQueryOptions, shellQueryOptions } from '../lib/queries';
+import {
+  overviewModelQueryOptions,
+  periodUpdatesQueryOptions,
+  projectsQueryOptions,
+  shellQueryOptions,
+} from '../lib/queries';
 import { CreateProjectModal } from '../components/projects/CreateProjectModal';
 import { useRevocation } from '../lib/revocation';
 import type { TeamFreshness, TeamOverviewModelResponse } from '../lib/types';
@@ -154,6 +160,20 @@ export function ProjectsPage() {
       return { ...options, enabled: options.enabled && !entry.takeover };
     }),
   }) as ModelQuery[];
+  const periodUpdateQueries = useQueries({
+    queries: entries.map((entry, index) => {
+      const options = periodUpdatesQueryOptions(entry.key, null, revoked);
+      const model = matchingModel(entry, modelQueries[index]);
+      return {
+        ...options,
+        enabled: options.enabled && !entry.takeover && model !== undefined && model.periodUpdates === undefined,
+      };
+    }),
+  });
+  const effectiveModels = entries.map((entry, index) => mergePeriodUpdatesModel(
+    matchingModel(entry, modelQueries[index]),
+    periodUpdateQueries[index]?.data,
+  ));
   const relevant = entries.flatMap((entry, index) => entry.takeover ? [] : [{ entry, query: modelQueries[index] }]);
   // Display clock and zone (AWR-PPO-079): each project's own model read carries its
   // derivation clock, walked forward with real time; the zone is the deployment's pinned
@@ -162,9 +182,9 @@ export function ProjectsPage() {
   const displayTimeZone = useDisplayTimeZone();
   const items = entries.map((entry, index) => deriveProjectListItem(
     entry,
-    matchingModel(entry, modelQueries[index]),
+    effectiveModels[index],
     displayTimeZone,
-    referenceNowUnixMs(readClockOffsetUnixMs(matchingModel(entry, modelQueries[index]))),
+    referenceNowUnixMs(readClockOffsetUnixMs(effectiveModels[index])),
   ));
   const summary = summarizeProjects(items);
   const visibleItems = detail === 'all' ? items
@@ -191,7 +211,12 @@ export function ProjectsPage() {
   const hasFailure = projectFailure || factsFailure || partialRead;
   const freshness = models.length > 0 ? projectListFreshness(models) : hasFailure ? FAILED_FRESHNESS : undefined;
 
-  if (revoked || isAuthError(projects.error) || relevant.some(({ query }) => isAuthError(query?.error))) {
+  if (
+    revoked
+    || isAuthError(projects.error)
+    || relevant.some(({ query }) => isAuthError(query?.error))
+    || periodUpdateQueries.some((query) => isAuthError(query?.error))
+  ) {
     return <ObservationForbidden />;
   }
 

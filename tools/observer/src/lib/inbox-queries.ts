@@ -1,6 +1,6 @@
 import { useQueries, useQuery, type UseQueryResult } from '@tanstack/react-query';
 import { useMemo } from 'react';
-import { ApiError, apiGet, isAuthError } from './api';
+import { ApiError, apiGet, apiPost, isAuthError } from './api';
 import {
   aggregateInboxFreshness,
   buildInboxModel,
@@ -10,7 +10,8 @@ import {
 } from './inbox-model';
 import { POLL_INTERVAL_MS, isObservationReadRevoked, projectsQueryOptions, readQueryDefaults } from './queries';
 import { useRevocation } from './revocation';
-import type { TeamOverviewModelResponse } from './types';
+import type { OverviewApproval } from '../core/overview';
+import type { PlanningCandidatesData, TeamOverviewModelResponse, TeamReadResponse } from './types';
 
 /**
  * One project's composed overview model, read for the inbox. The shell and the inbox
@@ -69,6 +70,29 @@ export interface InboxRead {
   reads: UseQueryResult<InboxProjectRead>[];
 }
 
+function inboxPlanningCandidatesQueryOptions(project: string, enabled: boolean) {
+  return {
+    queryKey: ['team', 'planning.candidates-inbox', project] as const,
+    queryFn: async ({ signal }: { signal: AbortSignal }): Promise<PlanningCandidatesData | null> => {
+      try {
+        const res = await apiPost<TeamReadResponse<PlanningCandidatesData>>(
+          '/api/team/read',
+          { project, query: { protocol_version: 1, op: 'planning.candidates', limit: 20, max_context_bytes: 262144 } },
+          signal,
+        );
+        return res?.result?.data ?? null;
+      } catch {
+        // Optional live enrichment; preserve overview-model's own approvals slice if unsupported.
+        return null;
+      }
+    },
+    enabled: Boolean(project) && enabled,
+    ...readQueryDefaults,
+    retry: false,
+    refetchInterval: POLL_INTERVAL_MS,
+  };
+}
+
 /** The one inbox source shared by the shell indicators and the inbox page. */
 export function useInboxModel(): InboxRead {
   const { revoked } = useRevocation();
@@ -80,9 +104,55 @@ export function useInboxModel(): InboxRead {
   const reads = useQueries({
     queries: projectKeys.map((key) => inboxProjectReadQueryOptions(key, revoked)),
   });
+  const planningReads = useQueries({
+    queries: projectKeys.map((key, index) => {
+      const read = reads[index]?.data;
+      const needsPlanning = Boolean(
+        !revoked
+        && read
+        && read.ok === true
+        && isUsableInboxModel(read)
+        && read.input.approvals.coverage === 'unread'
+        && typeof read.input.options.views?.me?.personId === 'string'
+        && read.input.options.views.me.personId.length > 0,
+      );
+      return inboxPlanningCandidatesQueryOptions(key, needsPlanning);
+    }),
+  });
 
   return useMemo(() => {
-    const usable = reads.flatMap((read) => (read.data && read.data.ok === true && isUsableInboxModel(read.data) ? [read.data] : []));
+    const planningByProject = new Map<string, PlanningCandidatesData>();
+    projectKeys.forEach((key, index) => {
+      const data = planningReads[index]?.data;
+      if (data && Array.isArray(data.items)) planningByProject.set(key, data);
+    });
+    const usable = reads.flatMap((read) => {
+      if (!read.data || read.data.ok !== true || !isUsableInboxModel(read.data)) return [];
+      const model = read.data;
+      const viewerId = model.input.options.views?.me?.personId;
+      const planning = model.input.approvals.coverage === 'unread' && viewerId
+        ? planningByProject.get(model.project)
+        : undefined;
+      if (!planning) return [model];
+      const pendingApprovals: OverviewApproval[] = planning.items
+        .filter((item) => item.state === 'drafting' && item.baseline?.matches_current === true && !item.approval?.value)
+        .map((item) => ({
+          id: item.candidate_id,
+          kind: 'plan-approval',
+          recipientPersonId: viewerId,
+          projectId: model.project,
+          title: item.current_diff?.items?.[0]?.title ?? null,
+          sinceUnixMs: typeof item.updated_at_unix_ms === 'number' ? item.updated_at_unix_ms : null,
+        }));
+      if (pendingApprovals.length === 0) return [model];
+      return [{
+        ...model,
+        input: {
+          ...model.input,
+          approvals: { coverage: 'complete' as const, items: pendingApprovals },
+        },
+      }];
+    });
     const models = usable;
     const projectRefs: InboxProjectRef[] = (projects.data?.projects ?? []).map((project) => ({
       key: project.key,
@@ -105,5 +175,5 @@ export function useInboxModel(): InboxRead {
       freshness: aggregateInboxFreshness(models),
       reads,
     };
-  }, [reads, projects.data, projects.isPending, projects.isError, projects.error, revoked]);
+  }, [reads, planningReads, projectKeys, projects.data, projects.isPending, projects.isError, projects.error, revoked]);
 }

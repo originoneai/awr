@@ -615,7 +615,10 @@ async fn client_may_continue(
                   AND result_json->>'work_id'=$5 AND result_json->'data'->>'status'='accepted'
                   AND result_json->'data'->>'responsibility_version'=$6)",
                 &[&tenant,&project,&auth.actor_id,&auth.client_id,&task.work_item_id,&task.version.to_string()]).await?.get(0);
-            if r.get::<_,String>(2) != "handed_off" || !accepted { return Ok(false); }
+            let prior_state: String = r.get(2);
+            if !accepted || !matches!(prior_state.as_str(), "handed_off" | "released" | "expired") {
+                return Ok(false);
+            }
         }
     }
     Ok(true)

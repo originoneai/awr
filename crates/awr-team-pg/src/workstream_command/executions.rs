@@ -695,6 +695,8 @@ pub(crate) async fn inspect(
         "owned_by_client":owned,"attestation_authority":authority.attest && owned && epoch_matches && recovery_cause::grant_matches(&r,auth,&stream_id),
         "reconciliation_authority":authority.reconcile,"reconciliation_coverage":reconciliation_coverage,
         "receipt_details_available":receipt_visible,
+        "input_digest":if receipt_visible { r.get::<_,Option<String>>("input_digest") } else { None },
+        "environment_digest":if receipt_visible { r.get::<_,Option<String>>("environment_digest") } else { None },
         "previous_epoch_review_required":!epoch_matches,
         "previous_epoch_recovery_available":!epoch_matches && authority.reconcile && r.get::<_,Option<String>>("coordinator_epoch").is_some(),
         "latest_receipt":visible_latest,

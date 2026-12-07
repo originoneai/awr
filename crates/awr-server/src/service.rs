@@ -28,6 +28,8 @@ pub use action_auth::{
 pub use oauth::OAuthConfig;
 pub use web::WEB_SESSION_KEY_ENV;
 
+pub const MANAGED_SOURCES_DIR_ENV: &str = "AWR_MANAGED_SOURCES_DIR";
+
 use awr_team_pg::{
     AdminAccessPlan, PgError, PlanningApproveRequest, PlanningDraftRequest, PlanningPublishRequest,
     PlanningRejectRequest, PlanningSuggestRequest, WorkstreamCommand, WorkstreamCommandStore,
@@ -162,6 +164,7 @@ pub(crate) struct StateData {
     web_sso: Option<sso::SsoRuntime>,
     event_outbox: event_outbox::EventOutbox,
     live_events: live_events::LiveEventBus,
+    managed_sources_dir: Option<std::path::PathBuf>,
     permits: Arc<tokio::sync::Semaphore>,
 }
 
@@ -171,6 +174,7 @@ pub struct RouterOptions<'a> {
     pub event_webhooks: Option<event_outbox::EventWebhooksConfig>,
     pub outbox_options: Option<event_outbox::DurableOutboxOptions>,
     pub web_session_key: Option<String>,
+    pub managed_sources_dir: Option<&'a FilePath>,
 }
 
 pub fn router(
@@ -191,6 +195,9 @@ pub fn router_with_web_dist(
     let web_session_key = std::env::var(web::WEB_SESSION_KEY_ENV)
         .ok()
         .filter(|value| !value.is_empty());
+    let managed_sources_dir = std::env::var_os(MANAGED_SOURCES_DIR_ENV)
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
     router_with_options(
         config,
         actual,
@@ -200,6 +207,7 @@ pub fn router_with_web_dist(
             event_webhooks,
             outbox_options: None,
             web_session_key,
+            managed_sources_dir: managed_sources_dir.as_deref(),
         },
         |name| std::env::var(name).ok(),
     )
@@ -258,6 +266,22 @@ where
         hosts.push(format!("localhost:{}", actual.port()));
     }
     let web_origins = config.allowed_web_origins;
+    let managed_sources_dir = match options.managed_sources_dir {
+        Some(dir) => {
+            if !dir.is_absolute()
+                || dir.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir | std::path::Component::CurDir
+                    )
+                })
+            {
+                return Err("managed_sources_dir must be a clean absolute path".into());
+            }
+            Some(dir.to_path_buf())
+        }
+        None => None,
+    };
     let state = Arc::new(StateData {
         commands: store.commands(),
         store,
@@ -269,6 +293,7 @@ where
         web_sso,
         event_outbox,
         live_events: live_events::LiveEventBus::new(),
+        managed_sources_dir,
         permits: Arc::new(tokio::sync::Semaphore::new(64)),
     });
     let mut router = Router::new()
@@ -322,9 +347,7 @@ where
         )
         .layer(DefaultBodyLimit::max(65536))
         .with_state(state.clone());
-    for project in state.projects.values() {
-        router = router.merge(mcp::router(state.clone(), project.clone()));
-    }
+    router = router.merge(mcp::router(state.clone()));
     router = router.merge(web::router(state.clone()));
     if state.oauth.is_some() {
         router = router.merge(oauth::router(state));
@@ -466,7 +489,12 @@ async fn create_project(
         state
             .store
             .project_registry()
-            .create_project(tenant_id, token, &request),
+            .create_project_with_source_dir(
+                tenant_id,
+                token,
+                &request,
+                state.managed_sources_dir.as_deref(),
+            ),
     )
     .await;
     match result {
@@ -1671,12 +1699,26 @@ pub(crate) fn session_end_rejection(action: &str, error: &PgError) -> Option<Val
 
 pub async fn serve(path: &FilePath) -> Result<(), String> {
     let web_dist = std::env::var_os("AWR_WEB_DIST").map(std::path::PathBuf::from);
-    serve_with_web_dist(path, web_dist.as_deref()).await
+    let managed_sources_dir = std::env::var_os(MANAGED_SOURCES_DIR_ENV)
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    serve_with_options(path, web_dist.as_deref(), managed_sources_dir.as_deref()).await
 }
 
 pub async fn serve_with_web_dist(
     path: &FilePath,
     web_dist: Option<&FilePath>,
+) -> Result<(), String> {
+    let managed_sources_dir = std::env::var_os(MANAGED_SOURCES_DIR_ENV)
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    serve_with_options(path, web_dist, managed_sources_dir.as_deref()).await
+}
+
+pub async fn serve_with_options(
+    path: &FilePath,
+    web_dist: Option<&FilePath>,
+    managed_sources_dir: Option<&FilePath>,
 ) -> Result<(), String> {
     let config = ServiceConfig::read(path)?;
     let workers = crate::config::DeliveryWorkerConfig::from_environment(&config)?;
@@ -1708,8 +1750,24 @@ pub async fn serve_with_web_dist(
         github_workers.as_ref(),
         |name| std::env::var(name).ok(),
     )?;
-    let router =
-        router_with_web_dist(config.clone(), actual, store, web_dist)?.merge(hooks.router());
+    let event_webhooks = event_outbox::EventWebhooksConfig::from_environment(&config)?;
+    let web_session_key = std::env::var(web::WEB_SESSION_KEY_ENV)
+        .ok()
+        .filter(|value| !value.is_empty());
+    let router = router_with_options(
+        config.clone(),
+        actual,
+        store,
+        RouterOptions {
+            web_dist,
+            event_webhooks,
+            outbox_options: None,
+            web_session_key,
+            managed_sources_dir,
+        },
+        |name| std::env::var(name).ok(),
+    )?
+    .merge(hooks.router());
     let workers = delivery_workers::DeliveryWorkers::start_with_github(
         &config,
         workers,
@@ -1726,7 +1784,8 @@ pub async fn serve_with_web_dist(
             "service": "awr-team-workstream",
             "listen": actual.to_string(),
             "protocol_version": 1,
-            "web_dist_enabled": web_dist.is_some()
+            "web_dist_enabled": web_dist.is_some(),
+            "managed_sources_enabled": managed_sources_dir.is_some()
         })
     );
     serve_router_with_delivery_workers(listener, router, workers, shutdown_signal()).await

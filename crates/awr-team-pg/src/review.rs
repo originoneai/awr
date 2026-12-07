@@ -2294,7 +2294,9 @@ pub(crate) async fn resolve_person_id(
     if resolved.bindings.is_empty() && resolved.kind == "human" {
         tx.execute(
             "INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status)
-             VALUES ($1,$2,$3,$3,'active')
+             SELECT $1,$2,a.id,COALESCE(NULLIF(trim(a.display_name), ''), a.id),'active'
+             FROM awr_team.actors a
+             WHERE a.tenant_id=$1 AND a.id=$3
              ON CONFLICT (tenant_id, project_id, id) DO NOTHING",
             &[&tenant_id, &project_id, &actor_id],
         )

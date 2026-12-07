@@ -232,6 +232,50 @@ pub fn prepare_publish_from_server_directory(
     prepare_publish_from_ledger_bytes(&location, root, &bytes, project_id, options)
 }
 
+/// Render a canonical initial YAML workstream ledger for a freshly provisioned
+/// Team project (`work_items: []`, `goals: {}`) that preserves the project's
+/// initial workstream catalog (including `legacy_default`) and is immediately
+/// compatible with `YamlWorkstreamLedgerAdapter`, `apply_planning_changes_to_ledger`,
+/// and `prepare_publish_from_ledger_bytes`.
+pub fn render_initial_workstream_ledger(catalog: &WorkstreamCatalog) -> Result<Vec<u8>> {
+    catalog
+        .validate()
+        .map_err(|e| Error::InvalidInput(e.to_string()))?;
+    let definitions: Vec<Value> = catalog
+        .workstreams
+        .iter()
+        .map(|ws| {
+            serde_json::json!({
+                "id": ws.id.to_string(),
+                "external_key": ws.external_key,
+                "title": ws.title,
+                "state": match ws.state {
+                    WorkstreamState::Active => "active",
+                    WorkstreamState::Paused => "paused",
+                    WorkstreamState::Archived => "archived",
+                },
+                "authority_version": ws.authority_version,
+                "goal_keys": ws.goal_keys,
+                "acceptance_contracts": ws.acceptance_contracts,
+            })
+        })
+        .collect();
+    let mut ws_obj = serde_json::Map::new();
+    ws_obj.insert("version".into(), Value::from(catalog.version));
+    if let Some(legacy) = catalog.legacy_default {
+        ws_obj.insert("legacy_default".into(), Value::String(legacy.to_string()));
+    }
+    ws_obj.insert("definitions".into(), Value::Array(definitions));
+    let doc = serde_json::json!({
+        "workstreams": Value::Object(ws_obj),
+        "goals": {},
+        "work_items": [],
+    });
+    let yaml = serde_yaml_ng::to_string(&doc)
+        .map_err(|e| Error::InvalidInput(format!("failed to render workstream ledger: {e}")))?;
+    Ok(yaml.into_bytes())
+}
+
 /// Prepare a candidate from already-loaded ledger bytes under a bound root
 /// (server directory or materialized private management repo checkout).
 pub fn prepare_publish_from_ledger_bytes(
@@ -1981,5 +2025,68 @@ mod tests {
             2
         );
         assert_eq!(pkg.preview.examples_diffs.len(), 1);
+    }
+
+    #[test]
+    fn initial_workstream_ledger_round_trips_through_planning_writeback_and_publish() {
+        let ws_id = Id::new();
+        let catalog = WorkstreamCatalog {
+            version: WORKSTREAM_CATALOG_VERSION,
+            project_id: "proj-init".into(),
+            legacy_default: Some(ws_id),
+            workstreams: vec![Workstream {
+                id: ws_id,
+                project_id: "proj-init".into(),
+                external_key: "main".into(),
+                title: "Main Stream".into(),
+                state: WorkstreamState::Active,
+                authority_version: 1,
+                goal_keys: vec![],
+                acceptance_contracts: vec![],
+            }],
+        };
+        let bytes = render_initial_workstream_ledger(&catalog).unwrap();
+        let change = awr_team::DraftChange {
+            op: awr_team::DraftOpKind::CreateTask,
+            before: None,
+            after: awr_team::TaskDraft {
+                work_id: "T-1".into(),
+                external_key: "T-1".into(),
+                title: "Initial task".into(),
+                goals: vec![],
+                scope_paths: vec!["src/".into()],
+                acceptance: vec!["passes unit tests".into()],
+                required_dependencies: vec![],
+                completion_policy: "independent_review".into(),
+                dependency_acceptance: None,
+                hard_rules: None,
+                verification_requirements: None,
+                execution_settlement: None,
+                examples: None,
+                definition_state: awr_team::DraftDefinitionState::Enabled,
+                workstream: Some("main".into()),
+                split_from: None,
+                split_children: vec![],
+            },
+        };
+        let patch = crate::apply_planning_changes_to_ledger(&bytes, &[change]).unwrap();
+        let root = std::env::temp_dir().join(format!("awr-init-ledger-{}", Id::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        let loc = SoleSourceLocation::server_directory(&root, "ledger.yaml").unwrap();
+        let pkg = prepare_publish_from_ledger_bytes(
+            &loc,
+            &root,
+            &patch.after_bytes,
+            "proj-init",
+            &PublishPrepOptions::default(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let bundle = pkg.bundle().unwrap();
+        assert_eq!(bundle.catalog.legacy_default, Some(ws_id));
+        assert_eq!(bundle.catalog.workstreams.len(), 1);
+        assert_eq!(bundle.catalog.workstreams[0].id, ws_id);
+        assert_eq!(bundle.contracts.len(), 1);
+        assert_eq!(bundle.contracts[0].contract.external_key, "T-1");
     }
 }

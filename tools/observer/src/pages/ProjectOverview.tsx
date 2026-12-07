@@ -14,7 +14,11 @@ import { RowList, type RowListItem } from '../components/display/RowList';
 import { Section } from '../components/display/Section';
 import { StatusLamp, TaskStatusTag, healthLampState } from '../components/display/StatusTag';
 import { ArrowLeftIcon, ArrowRightIcon } from '../components/icons/prototype-icons';
-import type { ProjectListEntry, ProjectListModel } from '../components/projects/project-list-model';
+import {
+  mergePeriodUpdatesModel,
+  type ProjectListEntry,
+  type ProjectListModel,
+} from '../components/projects/project-list-model';
 import {
   deriveProjectOverview,
   isoWeekNumber,
@@ -46,6 +50,7 @@ import {
   activityQueryOptions,
   overviewModelQueryOptions,
   overviewQueryOptions,
+  periodUpdatesQueryOptions,
   projectsQueryOptions,
 } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
@@ -196,9 +201,18 @@ export function ProjectOverview({ project }: { project: string }) {
   const displayTimeZone = useDisplayTimeZone();
   const projectEntries = projects.data?.projects as ProjectListEntry[] | undefined;
   const projectEntry = projectEntries?.find((item) => item.key === project);
-  const modelData = modelQuery.data?.project === project && modelQuery.data.input && modelQuery.data.input.options
+  const rawModelData = modelQuery.data?.project === project && modelQuery.data.input && modelQuery.data.input.options
     ? (modelQuery.data as ProjectListModel)
     : undefined;
+  const periodUpdatesBase = periodUpdatesQueryOptions(project || null, null, revoked);
+  const periodUpdatesQuery = useQuery({
+    ...periodUpdatesBase,
+    enabled: periodUpdatesBase.enabled && rawModelData !== undefined && rawModelData.periodUpdates === undefined,
+  });
+  const modelData = useMemo(
+    () => mergePeriodUpdatesModel(rawModelData, periodUpdatesQuery.data),
+    [rawModelData, periodUpdatesQuery.data],
+  );
   const nowUnixMs = referenceNowUnixMs(readClockOffsetUnixMs(modelData));
 
   const derived = useMemo(() => deriveProjectOverview({
@@ -240,6 +254,7 @@ export function ProjectOverview({ project }: { project: string }) {
     || isAuthError(projects.error)
     || isAuthError(overview.error)
     || isAuthError(modelQuery.error)
+    || isAuthError(periodUpdatesQuery.error)
     || isAuthError(activity.error)
   ) {
     return <ObservationForbidden />;
@@ -323,6 +338,7 @@ export function ProjectOverview({ project }: { project: string }) {
   function retryFailed() {
     if (overview.isError) void overview.refetch();
     if (modelQuery.isError) void modelQuery.refetch();
+    if (periodUpdatesQuery.isError) void periodUpdatesQuery.refetch();
     if (activity.isError) void activity.refetch();
   }
 

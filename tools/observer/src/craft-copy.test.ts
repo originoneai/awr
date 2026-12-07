@@ -48,6 +48,19 @@ describe('craft copy vocabulary', () => {
       expect(zh).not.toMatch(/[A-Za-z]/);
       expect(en).not.toMatch(/[\u4e00-\u9fff]/);
     }
+    for (const liveKey of [
+      'administrator',
+      'supervisor',
+      'deliverer',
+      'human_independent_review',
+      'team_independent',
+      'trusted_executor',
+      'not_run',
+    ]) {
+      expect(STATUS_LABELS[liveKey]).toBeTruthy();
+      expect(statusLabel(liveKey, 'zh-CN', 'state')).not.toBe('未识别状态');
+      expect(statusLabel(liveKey, 'en-US', 'state')).not.toBe('Unrecognized state');
+    }
   });
 
   it('formats metrics, booleans and missing facts consistently', () => {

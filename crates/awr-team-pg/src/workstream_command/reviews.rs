@@ -1257,16 +1257,21 @@ async fn open(
             Err(_) => {
                 tx.execute(
                     "INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status)
-                 VALUES ($1,$2,$3,$3,'active') ON CONFLICT DO NOTHING",
+                 SELECT $1,$2,a.id,COALESCE(NULLIF(trim(a.display_name), ''), a.id),'active'
+                 FROM awr_team.actors a
+                 WHERE a.tenant_id=$1 AND a.id=$3
+                 ON CONFLICT (tenant_id, project_id, id) DO NOTHING",
                     &[&tenant, &project, &auth.actor_id],
                 )
                 .await?;
-                tx.execute(
-                "INSERT INTO awr_team.person_agent_bindings(tenant_id,project_id,id,person_id,agent_id,status)
-                 VALUES ($1,$2,$3,$4,$4,'active') ON CONFLICT DO NOTHING",
-                &[&tenant, &project, &crate::tx::new_id(), &auth.actor_id],
-            )
-            .await?;
+                if auth.actor_kind == "agent" {
+                    tx.execute(
+                        "INSERT INTO awr_team.person_agent_bindings(tenant_id,project_id,id,person_id,agent_id,status)
+                     VALUES ($1,$2,$3,$4,$4,'active') ON CONFLICT DO NOTHING",
+                        &[&tenant, &project, &crate::tx::new_id(), &auth.actor_id],
+                    )
+                    .await?;
+                }
                 auth.actor_id.clone()
             }
         }

@@ -6,13 +6,22 @@ import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { DisplayIcon } from '../components/display/DisplayIcon';
 import { HealthTag, StatusLamp } from '../components/display/StatusTag';
 import { ArrowLeftIcon } from '../components/icons/prototype-icons';
-import type { ProjectListEntry, ProjectListModel } from '../components/projects/project-list-model';
+import {
+  mergePeriodUpdatesModel,
+  type ProjectListEntry,
+  type ProjectListModel,
+} from '../components/projects/project-list-model';
 import { deriveProjectOverview } from '../components/projects/project-overview-model';
 import { ObservationForbidden } from '../components/states';
 import { isAuthError } from '../lib/api';
 import { readClockOffsetUnixMs, referenceNowUnixMs, useDisplayTimeZone } from '../lib/display-clock';
 import { projectLabel } from '../lib/project-label';
-import { overviewModelQueryOptions, overviewQueryOptions, projectsQueryOptions } from '../lib/queries';
+import {
+  overviewModelQueryOptions,
+  overviewQueryOptions,
+  periodUpdatesQueryOptions,
+  projectsQueryOptions,
+} from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import { PERSON_ROUTE_BASE } from './MembersPage';
 import { ProjectAcceptance } from './ProjectAcceptance';
@@ -47,9 +56,18 @@ export function ProjectShell() {
   const meta = metaIndex >= 0 && projectEntries ? projectEntries[metaIndex] : undefined;
   const activeTab = asTab(searchParams.get('tab'));
 
-  const modelData = modelQuery.data?.project === project && modelQuery.data.input && modelQuery.data.input.options
+  const rawModelData = modelQuery.data?.project === project && modelQuery.data.input && modelQuery.data.input.options
     ? (modelQuery.data as ProjectListModel)
     : undefined;
+  const periodUpdatesBase = periodUpdatesQueryOptions(project || null, null, revoked);
+  const periodUpdatesQuery = useQuery({
+    ...periodUpdatesBase,
+    enabled: periodUpdatesBase.enabled && rawModelData !== undefined && rawModelData.periodUpdates === undefined,
+  });
+  const modelData = useMemo(
+    () => mergePeriodUpdatesModel(rawModelData, periodUpdatesQuery.data),
+    [rawModelData, periodUpdatesQuery.data],
+  );
   const referenceUnixMs = referenceNowUnixMs(readClockOffsetUnixMs(modelData));
   const headerFacts = useMemo(() => deriveProjectOverview({
     projectKey: project,
@@ -60,7 +78,13 @@ export function ProjectShell() {
     referenceUnixMs,
   }), [project, meta, overview.data, modelData, displayTimeZone, referenceUnixMs]);
 
-  if (revoked || isAuthError(projects.error) || isAuthError(overview.error) || isAuthError(modelQuery.error)) {
+  if (
+    revoked
+    || isAuthError(projects.error)
+    || isAuthError(overview.error)
+    || isAuthError(modelQuery.error)
+    || isAuthError(periodUpdatesQuery.error)
+  ) {
     return <ObservationForbidden />;
   }
 

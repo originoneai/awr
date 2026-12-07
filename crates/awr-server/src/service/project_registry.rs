@@ -39,6 +39,7 @@ impl ProjectRegistry {
             .and_then(|map| map.get(key).cloned())
     }
 
+    #[cfg(test)]
     pub(crate) fn contains_key(&self, key: &str) -> bool {
         self.bindings
             .read()
@@ -70,17 +71,6 @@ impl ProjectRegistry {
             Some(self.known_tenants[0].as_str())
         } else {
             None
-        }
-    }
-
-    pub(crate) fn insert(&self, binding: ProjectBinding, title: Option<String>) {
-        if let Ok(mut map) = self.bindings.write() {
-            map.insert(binding.key.clone(), binding.clone());
-        }
-        if let Some(title) = title.filter(|t| !t.is_empty()) {
-            if let Ok(mut titles) = self.titles.write() {
-                titles.insert(binding.key, title);
-            }
         }
     }
 

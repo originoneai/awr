@@ -1246,7 +1246,12 @@ async fn web_create_project(
         state
             .store
             .project_registry()
-            .create_project(&session.tenant_id, &session.bearer, &req),
+            .create_project_with_source_dir(
+                &session.tenant_id,
+                &session.bearer,
+                &req,
+                state.managed_sources_dir.as_deref(),
+            ),
     )
     .await;
     let out = match result {
@@ -1902,6 +1907,7 @@ mod tests {
             web_sso: None,
             event_outbox: crate::service::event_outbox::EventOutbox::disabled(),
             live_events: crate::service::live_events::LiveEventBus::new(),
+            managed_sources_dir: None,
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
@@ -2102,6 +2108,7 @@ mod tests {
             web_sso: Some(sso),
             event_outbox: crate::service::event_outbox::EventOutbox::disabled(),
             live_events: crate::service::live_events::LiveEventBus::new(),
+            managed_sources_dir: None,
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
         });
 

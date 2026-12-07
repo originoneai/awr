@@ -454,23 +454,29 @@ function ReviewOutcomes({
           {t('plan.detail.historicalReviewSelected')}
         </Typography.Paragraph>
       ) : null}
-      <List
-        size="small"
-        dataSource={review.decisions}
-        rowKey="decision_id"
-        renderItem={(decision) => (
-          <List.Item>
-            <Space wrap data-testid={`review-decision-${decision.decision_id}`}>
-              <ObservationValue testId="review-decision-code" value={decision.decision} field="decision" />
-              <ObservationValue value={decision.approval_basis} field="approval_basis" />
-              <ObservationValue value={decision.independence_kind} field="independence_kind" />
-              <Typography.Text type="secondary">
-                <FieldLabel field="human_approval" />: <ObservationValue value={decision.human_approval} />
-              </Typography.Text>
-            </Space>
-          </List.Item>
-        )}
-      />
+      {review.decisions.length > 0 ? (
+        <List
+          size="small"
+          dataSource={review.decisions}
+          rowKey="decision_id"
+          renderItem={(decision) => (
+            <List.Item>
+              <Space wrap data-testid={`review-decision-${decision.decision_id}`}>
+                <ObservationValue testId="review-decision-code" value={decision.decision} field="decision" />
+                <ObservationValue value={decision.approval_basis} field="approval_basis" />
+                <ObservationValue value={decision.independence_kind} field="independence_kind" />
+                <Typography.Text type="secondary">
+                  <FieldLabel field="human_approval" />: <ObservationValue value={decision.human_approval} />
+                </Typography.Text>
+              </Space>
+            </List.Item>
+          )}
+        />
+      ) : (
+        <Space wrap data-testid="review-round-open">
+          <ObservationValue testId="review-round-state" value={review.state} field="state" />
+        </Space>
+      )}
     </div>
   );
 }

@@ -10,9 +10,13 @@
 //!   isolation policy enforces strict tenant + project scoping.
 
 use std::collections::BTreeSet;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use awr_core::{Id, WORKSTREAM_CATALOG_VERSION, Workstream, WorkstreamCatalog, WorkstreamState};
+use awr_source::{
+    SOURCE_BINDING_FILE, SoleSourceLocation, read_source_capped, render_initial_workstream_ledger,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -306,13 +310,27 @@ impl ProjectRegistryStore {
         bearer: &str,
         request: &CreateProjectRequest,
     ) -> PgResult<CreateProjectReceipt> {
+        self.create_project_with_source_dir(tenant_id, bearer, request, None)
+            .await
+    }
+
+    /// Same as [`Self::create_project`], optionally materializing an authoritative
+    /// `server_directory` YAML ledger under `managed_sources_dir/<tenant_id>/<project_id>/ledger.yaml`
+    /// so MCP planning activation, `goals.list`, and delivery source sync work immediately.
+    pub async fn create_project_with_source_dir(
+        &self,
+        tenant_id: &str,
+        bearer: &str,
+        request: &CreateProjectRequest,
+        managed_sources_dir: Option<&Path>,
+    ) -> PgResult<CreateProjectReceipt> {
         let normalized = request.validate()?;
         let reference = credential_reference(bearer)?;
         let mut client = self.pool.get().await?;
         crate::check_schema(&client).await?;
 
         // Phase 1: fail-closed tenant admin authentication + duplicate key pre-check.
-        let (actor_id, client_id) = {
+        let (actor_id, client_id, actor_kind) = {
             let tx = client.transaction().await?;
             tx.execute(
                 "SELECT set_config('awr.tenant_id', $1, true),
@@ -384,7 +402,7 @@ impl ProjectRegistryStore {
                 return Err(PgError::ProjectAlreadyExists);
             }
             tx.commit().await?;
-            (actor_id, client_id)
+            (actor_id, client_id, actor_kind)
         };
 
         // Phase 2: atomic creation under single-project RLS pin.
@@ -412,122 +430,161 @@ impl ProjectRegistryStore {
         }
         let settings_json = Value::Object(settings);
 
-        let tx = client.transaction().await?;
-        crate::tx::bind_workstream_scope(&tx, tenant_id, &project_id).await?;
+        let mut created_source_dir: Option<PathBuf> = None;
+        let source_ref = if let Some(root) = managed_sources_dir {
+            let (dir, source_ref) =
+                provision_managed_source_dir(root, tenant_id, &project_id, &catalog, &normalized)?;
+            created_source_dir = Some(dir);
+            source_ref
+        } else {
+            json!({
+                "kind": "dynamic_project_bootstrap",
+                "workstream_id": workstream_id,
+                "workstream_key": normalized.workstream_key,
+                "title": normalized.title,
+            })
+        };
 
-        let insert_res = tx
-            .execute(
-                "INSERT INTO awr_team.projects(
-                     tenant_id, id, key, mode, coordinator_epoch, authority_epoch,
-                     active_snapshot_id, project_revision, status, settings_json
+        let tx_result: PgResult<()> = async {
+            let tx = client.transaction().await?;
+            crate::tx::bind_workstream_scope(&tx, tenant_id, &project_id).await?;
+
+            let insert_res = tx
+                .execute(
+                    "INSERT INTO awr_team.projects(
+                         tenant_id, id, key, mode, coordinator_epoch, authority_epoch,
+                         active_snapshot_id, project_revision, status, settings_json
+                     )
+                     VALUES($1, $2, $3, 'team', $4, 0, NULL, 1, 'active', $5)",
+                    &[
+                        &tenant_id,
+                        &project_id,
+                        &normalized.key,
+                        &coordinator_epoch,
+                        &settings_json,
+                    ],
+                )
+                .await;
+            if let Err(err) = insert_res {
+                if err.code().map(|c| c.code()) == Some("23505") {
+                    return Err(PgError::ProjectAlreadyExists);
+                }
+                return Err(PgError::from(err));
+            }
+
+            tx.execute(
+                "INSERT INTO awr_team.work_scopes(tenant_id, project_id, id, name, status)
+                 VALUES($1, $2, 'main', 'main', 'active')",
+                &[&tenant_id, &project_id],
+            )
+            .await?;
+
+            tx.execute(
+                "INSERT INTO awr_team.source_snapshots(
+                     tenant_id, project_id, id, manifest_digest, source_ref_json,
+                     artifact_id, parser_version, created_by
                  )
-                 VALUES($1, $2, $3, 'team', $4, 0, NULL, 1, 'active', $5)",
+                 VALUES($1, $2, $3, $4, $5, NULL, 'awr-dynamic-project-v1', $6)",
                 &[
                     &tenant_id,
                     &project_id,
-                    &normalized.key,
-                    &coordinator_epoch,
-                    &settings_json,
+                    &snapshot_id,
+                    &digest,
+                    &source_ref,
+                    &actor_id,
                 ],
             )
-            .await;
-        if let Err(err) = insert_res {
-            if err.code().map(|c| c.code()) == Some("23505") {
-                return Err(PgError::ProjectAlreadyExists);
+            .await?;
+
+            tx.execute(
+                "INSERT INTO awr_team.workstream_catalogs(
+                     tenant_id, project_id, snapshot_id, catalog_json, projection_hash
+                 )
+                 VALUES($1, $2, $3, $4, $5)",
+                &[
+                    &tenant_id,
+                    &project_id,
+                    &snapshot_id,
+                    &catalog_json,
+                    &digest,
+                ],
+            )
+            .await?;
+
+            tx.execute(
+                "UPDATE awr_team.projects
+                 SET active_snapshot_id = $3, authority_epoch = 1
+                 WHERE tenant_id = $1 AND id = $2",
+                &[&tenant_id, &project_id, &snapshot_id],
+            )
+            .await?;
+
+            tx.execute(
+                "UPDATE awr_team.workstream_modes
+                 SET enabled = TRUE
+                 WHERE tenant_id = $1 AND project_id = $2",
+                &[&tenant_id, &project_id],
+            )
+            .await?;
+
+            let creator_roles = json!([
+                "administrator",
+                "supervisor",
+                "developer",
+                "reviewer",
+                "deliverer"
+            ]);
+            tx.execute(
+                "INSERT INTO awr_team.project_memberships(
+                     tenant_id, project_id, actor_id, role, membership_version,
+                     independent_review, agent_review, business_roles, assignment_grant
+                 )
+                 VALUES($1, $2, $3, 'admin', 1, TRUE, FALSE, $4, TRUE)",
+                &[&tenant_id, &project_id, &actor_id, &creator_roles],
+            )
+            .await?;
+
+            let creator_can_reconcile = matches!(actor_kind.as_str(), "human" | "system");
+            tx.execute(
+                "INSERT INTO awr_team.workstream_grants(
+                     tenant_id, project_id, actor_id, client_id, workstream_id,
+                     authority_version, can_read, can_write, can_manage,
+                     can_attest_execution, can_reconcile_execution
+                 )
+                 VALUES($1, $2, $3, $4, $5, 1, TRUE, TRUE, TRUE, FALSE, $6)",
+                &[
+                    &tenant_id,
+                    &project_id,
+                    &actor_id,
+                    &client_id,
+                    &workstream_id,
+                    &creator_can_reconcile,
+                ],
+            )
+            .await?;
+
+            if actor_kind == "human" {
+                tx.execute(
+                    "INSERT INTO awr_team.persons(tenant_id, project_id, id, display_name, status)
+                     SELECT $1, $2, a.id, COALESCE(NULLIF(trim(a.display_name), ''), a.id), 'active'
+                     FROM awr_team.actors a
+                     WHERE a.tenant_id = $1 AND a.id = $3
+                     ON CONFLICT (tenant_id, project_id, id) DO NOTHING",
+                    &[&tenant_id, &project_id, &actor_id],
+                )
+                .await?;
             }
-            return Err(PgError::from(err));
+
+            tx.commit().await?;
+            Ok(())
         }
-
-        tx.execute(
-            "INSERT INTO awr_team.work_scopes(tenant_id, project_id, id, name, status)
-             VALUES($1, $2, 'main', 'main', 'active')",
-            &[&tenant_id, &project_id],
-        )
-        .await?;
-
-        let source_ref = json!({
-            "kind": "dynamic_project_bootstrap",
-            "workstream_id": workstream_id,
-            "workstream_key": normalized.workstream_key,
-            "title": normalized.title,
-        });
-        tx.execute(
-            "INSERT INTO awr_team.source_snapshots(
-                 tenant_id, project_id, id, manifest_digest, source_ref_json,
-                 artifact_id, parser_version, created_by
-             )
-             VALUES($1, $2, $3, $4, $5, NULL, 'awr-dynamic-project-v1', $6)",
-            &[
-                &tenant_id,
-                &project_id,
-                &snapshot_id,
-                &digest,
-                &source_ref,
-                &actor_id,
-            ],
-        )
-        .await?;
-
-        tx.execute(
-            "INSERT INTO awr_team.workstream_catalogs(
-                 tenant_id, project_id, snapshot_id, catalog_json, projection_hash
-             )
-             VALUES($1, $2, $3, $4, $5)",
-            &[
-                &tenant_id,
-                &project_id,
-                &snapshot_id,
-                &catalog_json,
-                &digest,
-            ],
-        )
-        .await?;
-
-        tx.execute(
-            "UPDATE awr_team.projects
-             SET active_snapshot_id = $3, authority_epoch = 1
-             WHERE tenant_id = $1 AND id = $2",
-            &[&tenant_id, &project_id, &snapshot_id],
-        )
-        .await?;
-
-        tx.execute(
-            "UPDATE awr_team.workstream_modes
-             SET enabled = TRUE
-             WHERE tenant_id = $1 AND project_id = $2",
-            &[&tenant_id, &project_id],
-        )
-        .await?;
-
-        let creator_roles = json!(["administrator", "supervisor", "developer", "reviewer"]);
-        tx.execute(
-            "INSERT INTO awr_team.project_memberships(
-                 tenant_id, project_id, actor_id, role, membership_version,
-                 independent_review, agent_review, business_roles, assignment_grant
-             )
-             VALUES($1, $2, $3, 'admin', 1, TRUE, FALSE, $4, TRUE)",
-            &[&tenant_id, &project_id, &actor_id, &creator_roles],
-        )
-        .await?;
-
-        tx.execute(
-            "INSERT INTO awr_team.workstream_grants(
-                 tenant_id, project_id, actor_id, client_id, workstream_id,
-                 authority_version, can_read, can_write, can_manage,
-                 can_attest_execution, can_reconcile_execution
-             )
-             VALUES($1, $2, $3, $4, $5, 1, TRUE, TRUE, TRUE, FALSE, FALSE)",
-            &[
-                &tenant_id,
-                &project_id,
-                &actor_id,
-                &client_id,
-                &workstream_id,
-            ],
-        )
-        .await?;
-
-        tx.commit().await?;
+        .await;
+        if let Err(err) = tx_result {
+            if let Some(dir) = created_source_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            return Err(err);
+        }
 
         Ok(CreateProjectReceipt {
             protocol_version: 1,
@@ -569,6 +626,309 @@ pub fn build_initial_catalog(
     };
     catalog.validate()?;
     Ok(catalog)
+}
+
+fn validate_managed_sources_root(root: &Path) -> PgResult<()> {
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(PgError::Protocol(
+            "managed_sources_dir must be a clean absolute path".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_path_segment(value: &str, label: &str) -> PgResult<()> {
+    if value.is_empty()
+        || value.len() > 128
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('\0')
+    {
+        return Err(PgError::Protocol(format!(
+            "invalid {label} for source path"
+        )));
+    }
+    Ok(())
+}
+
+fn write_ledger_file_atomic(dir: &Path, relative: &str, bytes: &[u8]) -> PgResult<()> {
+    let target = dir.join(relative);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| PgError::Protocol(format!("cannot create managed source dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp_path = target.with_extension("yaml.tmp");
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| PgError::Protocol(format!("cannot write managed ledger: {e}")))?;
+        f.write_all(bytes)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| PgError::Protocol(format!("cannot flush managed ledger: {e}")))?;
+    }
+    std::fs::rename(&tmp_path, &target)
+        .map_err(|e| PgError::Protocol(format!("cannot finalize managed ledger: {e}")))?;
+    Ok(())
+}
+
+fn build_bootstrap_source_files(
+    location: &SoleSourceLocation,
+    ledger_relative_path: &str,
+    ledger_bytes: &[u8],
+) -> PgResult<(Value, Vec<Value>)> {
+    let binding_bytes = serde_json::to_vec_pretty(location)
+        .map_err(|e| PgError::Protocol(format!("cannot serialize source binding: {e}")))?;
+    let sole_source = serde_json::to_value(location)
+        .map_err(|e| PgError::Protocol(format!("cannot encode source binding: {e}")))?;
+    let ledger_text = std::str::from_utf8(ledger_bytes)
+        .map_err(|_| PgError::Protocol("ledger must be valid UTF-8".into()))?;
+    let files = vec![
+        json!({
+            "path": SOURCE_BINDING_FILE,
+            "sha256": crate::source::sha256_hex(&binding_bytes),
+            "bytes": binding_bytes.len() as u64,
+            "text": String::from_utf8_lossy(&binding_bytes),
+        }),
+        json!({
+            "path": ledger_relative_path,
+            "sha256": crate::source::sha256_hex(ledger_bytes),
+            "bytes": ledger_bytes.len() as u64,
+            "text": ledger_text,
+        }),
+    ];
+    // Verify the exact same reader used by `goals.list` accepts these files.
+    crate::source::registered_goal_ledger(&files)?;
+    Ok((sole_source, files))
+}
+
+fn provision_managed_source_dir(
+    root: &Path,
+    tenant_id: &str,
+    project_id: &str,
+    catalog: &WorkstreamCatalog,
+    normalized: &NormalizedCreateProject,
+) -> PgResult<(PathBuf, Value)> {
+    validate_managed_sources_root(root)?;
+    validate_path_segment(tenant_id, "tenant_id")?;
+    validate_path_segment(project_id, "project_id")?;
+    std::fs::create_dir_all(root)
+        .map_err(|e| PgError::Protocol(format!("cannot create managed_sources_dir: {e}")))?;
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|e| PgError::Protocol(format!("cannot canonicalize managed_sources_dir: {e}")))?;
+    let dir = canonical_root.join(tenant_id).join(project_id);
+    let ledger_relative = "ledger.yaml";
+    let ledger_bytes =
+        render_initial_workstream_ledger(catalog).map_err(|e| PgError::Protocol(e.to_string()))?;
+    let location = SoleSourceLocation::server_directory(&dir, ledger_relative)
+        .map_err(|e| PgError::Protocol(e.to_string()))?;
+    write_ledger_file_atomic(&dir, ledger_relative, &ledger_bytes)?;
+    let (sole_source, files) =
+        build_bootstrap_source_files(&location, ledger_relative, &ledger_bytes)?;
+    let ws_id = catalog
+        .workstreams
+        .first()
+        .map(|w| w.id.to_string())
+        .unwrap_or_default();
+    let source_ref = json!({
+        "kind": "dynamic_project_bootstrap",
+        "workstream_id": ws_id,
+        "workstream_key": normalized.workstream_key,
+        "title": normalized.title,
+        "sole_source": sole_source,
+        "files": files,
+    });
+    Ok((dir, source_ref))
+}
+
+/// Operator-only bootstrap binding of a `server_directory` YAML ledger onto an
+/// existing Team project that currently has zero active work contracts.
+///
+/// If `init_if_missing` is true and `<source_dir>/<ledger_relative_path>` does
+/// not exist, initializes it from the project's active `WorkstreamCatalog`.
+/// Never bypasses independent review for existing work contracts.
+pub async fn bind_server_directory_source(
+    client: &mut tokio_postgres::Client,
+    tenant_id: &str,
+    project_id: &str,
+    actor_id: &str,
+    source_dir: &Path,
+    ledger_relative_path: &str,
+    init_if_missing: bool,
+) -> PgResult<Value> {
+    crate::check_schema(client).await?;
+    validate_managed_sources_root(source_dir)?;
+    if init_if_missing {
+        std::fs::create_dir_all(source_dir)
+            .map_err(|e| PgError::Protocol(format!("cannot create source_dir: {e}")))?;
+    }
+    let canonical_dir = std::fs::canonicalize(source_dir)
+        .map_err(|e| PgError::Protocol(format!("cannot canonicalize source_dir: {e}")))?;
+    let source_dir = canonical_dir.as_path();
+    if !ledger_relative_path.ends_with(".yaml") && !ledger_relative_path.ends_with(".yml") {
+        return Err(PgError::Protocol(
+            "ledger_relative_path must be a .yaml or .yml file".into(),
+        ));
+    }
+    let location = SoleSourceLocation::server_directory(source_dir, ledger_relative_path)
+        .map_err(|e| PgError::Protocol(e.to_string()))?;
+    let tx = client.transaction().await?;
+    crate::tx::bind_workstream_scope(&tx, tenant_id, project_id).await?;
+    crate::tx::lock_active_project(&tx, tenant_id, project_id).await?;
+
+    let proj = tx
+        .query_opt(
+            "SELECT active_snapshot_id, authority_epoch, project_revision
+             FROM awr_team.projects
+             WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+            &[&tenant_id, &project_id],
+        )
+        .await?
+        .ok_or(PgError::ProjectNotAvailable)?;
+    let active_snapshot_id: Option<String> = proj.get(0);
+    let authority_epoch: i64 = proj.get(1);
+    let project_revision: i64 = proj.get(2);
+
+    if let Some(prev_snap) = &active_snapshot_id {
+        let existing_contracts: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM awr_team.work_contracts
+                 WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3",
+                &[&tenant_id, &project_id, prev_snap],
+            )
+            .await?
+            .get(0);
+        if existing_contracts > 0 {
+            return Err(PgError::Unsupported(
+                "project already has active work contracts; use reviewed planning publish or source activation instead".into(),
+            ));
+        }
+    }
+
+    let catalog_row = match &active_snapshot_id {
+        Some(prev_snap) => {
+            tx.query_opt(
+                "SELECT catalog_json, projection_hash
+                 FROM awr_team.workstream_catalogs
+                 WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3",
+                &[&tenant_id, &project_id, prev_snap],
+            )
+            .await?
+        }
+        None => None,
+    }
+    .ok_or_else(|| PgError::Protocol("project has no active workstream catalog to bind".into()))?;
+    let catalog_json: Value = catalog_row.get(0);
+    let projection_hash: String = catalog_row.get(1);
+    let catalog: WorkstreamCatalog = serde_json::from_value(catalog_json.clone())
+        .map_err(|e| PgError::Protocol(format!("invalid active workstream catalog: {e}")))?;
+
+    let ledger_path = source_dir.join(ledger_relative_path);
+    let initialized = if !ledger_path.exists() {
+        if !init_if_missing {
+            return Err(PgError::Protocol(
+                "ledger file does not exist; pass --init-if-missing to initialize from active catalog".into(),
+            ));
+        }
+        let bytes = render_initial_workstream_ledger(&catalog)
+            .map_err(|e| PgError::Protocol(e.to_string()))?;
+        write_ledger_file_atomic(source_dir, ledger_relative_path, &bytes)?;
+        true
+    } else {
+        false
+    };
+
+    let ledger_bytes = read_source_capped(&ledger_path, awr_source::SERVER_LEDGER_READ_CAP)
+        .map_err(|e| PgError::Protocol(format!("cannot read ledger: {e}")))?;
+    let (sole_source, files) =
+        build_bootstrap_source_files(&location, ledger_relative_path, &ledger_bytes)?;
+    let goals = crate::source::registered_goal_ledger(&files)?;
+
+    let snapshot_id = format!("snap-{}", ulid::Ulid::new());
+    let manifest_digest = sha256_hex(&ledger_bytes);
+    let source_ref = json!({
+        "kind": "server_directory_bootstrap",
+        "sole_source": sole_source,
+        "files": files,
+    });
+
+    tx.execute(
+        "INSERT INTO awr_team.source_snapshots(
+             tenant_id, project_id, id, manifest_digest, source_ref_json,
+             artifact_id, parser_version, created_by
+         )
+         VALUES($1, $2, $3, $4, $5, NULL, 'awr-dynamic-project-v1', $6)",
+        &[
+            &tenant_id,
+            &project_id,
+            &snapshot_id,
+            &manifest_digest,
+            &source_ref,
+            &actor_id,
+        ],
+    )
+    .await?;
+
+    tx.execute(
+        "INSERT INTO awr_team.workstream_catalogs(
+             tenant_id, project_id, snapshot_id, catalog_json, projection_hash
+         )
+         VALUES($1, $2, $3, $4, $5)",
+        &[
+            &tenant_id,
+            &project_id,
+            &snapshot_id,
+            &catalog_json,
+            &projection_hash,
+        ],
+    )
+    .await?;
+
+    let next_epoch = authority_epoch + 1;
+    let next_revision = project_revision + 1;
+    tx.execute(
+        "UPDATE awr_team.projects
+         SET active_snapshot_id = $3, authority_epoch = $4, project_revision = $5
+         WHERE tenant_id = $1 AND id = $2",
+        &[
+            &tenant_id,
+            &project_id,
+            &snapshot_id,
+            &next_epoch,
+            &next_revision,
+        ],
+    )
+    .await?;
+
+    tx.commit().await?;
+    Ok(json!({
+        "tenant_id": tenant_id,
+        "project_id": project_id,
+        "snapshot_id": snapshot_id,
+        "authority_epoch": next_epoch.to_string(),
+        "project_revision": next_revision.to_string(),
+        "sole_source": location,
+        "ledger_initialized": initialized,
+        "registered_goals": goals.len(),
+    }))
 }
 
 #[cfg(test)]
@@ -647,5 +1007,46 @@ mod tests {
             time_zone: Some("Asia/Shanghai; DROP TABLE".into()),
         };
         assert!(bad_tz.validate().is_err());
+    }
+
+    #[test]
+    fn provision_managed_source_dir_writes_valid_ledger_and_files() {
+        let root = std::env::temp_dir().join(format!("awr-managed-src-{}", Id::new()));
+        let req = CreateProjectRequest {
+            protocol_version: 1,
+            key: "acme-billing".into(),
+            title: "Acme Billing".into(),
+            workstream_key: None,
+            workstream_title: None,
+            time_zone: None,
+        };
+        let norm = req.validate().unwrap();
+        let ws_id = Id::new();
+        let catalog =
+            build_initial_catalog("01ARZ3NDEKTSV4RRFFQ69G5FAX", ws_id, "main", "Main").unwrap();
+        let (dir, source_ref) = provision_managed_source_dir(
+            &root,
+            "acme",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+            &catalog,
+            &norm,
+        )
+        .unwrap();
+        assert!(dir.join("ledger.yaml").exists());
+        assert_eq!(source_ref["sole_source"]["kind"], "server_directory");
+        let files = source_ref["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        let goals = crate::source::registered_goal_ledger(files).unwrap();
+        assert!(goals.is_empty());
+
+        // Also test a ledger with a registered goal and empty work_items.
+        let yaml_with_goal = b"workstreams:\n  version: 1\n  definitions:\n    - id: 01ARZ3NDEKTSV4RRFFQ69G5FAV\n      external_key: main\n      title: Main Delivery\n      state: active\n      authority_version: 1\n      goal_keys: [G-1]\n      acceptance_contracts: []\ngoals:\n  G-1:\n    title: Ship Acme Billing Core Engine v1\n    status: active\n    success_criteria:\n      - Tax calculator passes unit tests\nwork_items: []\n";
+        let loc = SoleSourceLocation::server_directory(&dir, "ledger.yaml").unwrap();
+        let (_, goal_files) =
+            build_bootstrap_source_files(&loc, "ledger.yaml", yaml_with_goal).unwrap();
+        let parsed = crate::source::registered_goal_ledger(&goal_files).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].meta.external_key, "G-1");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

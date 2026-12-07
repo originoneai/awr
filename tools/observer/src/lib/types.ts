@@ -921,6 +921,7 @@ export interface ReviewDecision {
 
 export interface ReviewData {
   review: {
+    state?: string | null;
     decisions: ReviewDecision[];
     author_actor_id: string;
     author_person_id: string;

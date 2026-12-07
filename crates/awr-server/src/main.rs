@@ -34,6 +34,10 @@ enum Command {
         /// Optional built Observer Web directory to serve same-origin static assets (or AWR_WEB_DIST).
         #[arg(long)]
         web_dist: Option<std::path::PathBuf>,
+        /// Optional directory where dynamically created projects materialize their
+        /// authoritative server_directory YAML ledger (or AWR_MANAGED_SOURCES_DIR).
+        #[arg(long)]
+        managed_sources_dir: Option<std::path::PathBuf>,
     },
     /// Apply owner migrations, then refuse to start if schema is incompatible.
     Migrate {
@@ -124,12 +128,22 @@ async fn run(args: Args) -> ExitCode {
             }
             Err((code, message)) => fail(code, message),
         },
-        Command::Serve { config, web_dist } => {
+        Command::Serve {
+            config,
+            web_dist,
+            managed_sources_dir,
+        } => {
             let web_dist =
                 web_dist.or_else(|| std::env::var_os("AWR_WEB_DIST").map(std::path::PathBuf::from));
-            match Box::pin(awr_server::service::serve_with_web_dist(
+            let managed_sources_dir = managed_sources_dir.or_else(|| {
+                std::env::var_os(awr_server::service::MANAGED_SOURCES_DIR_ENV)
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+            });
+            match Box::pin(awr_server::service::serve_with_options(
                 &config,
                 web_dist.as_deref(),
+                managed_sources_dir.as_deref(),
             ))
             .await
             {

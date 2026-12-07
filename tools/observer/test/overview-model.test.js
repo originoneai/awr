@@ -654,3 +654,84 @@ test('production queue samples feed review chains and the same per-person queue 
   assert.ok(person.pending.items.some((item) => item.task?.id === 'c'), JSON.stringify(person));
   }
 });
+
+test('overview-model preserves authoritative freshness when live audit.development omits protocol_version and as_of and projects verified completed tasks', async (t) => {
+  const { call } = await modelFixture(t, (query, state) => {
+    if (query.op === 'audit.development') {
+      const reply = activityReply(state);
+      delete reply.protocol_version;
+      delete reply.coordinator_epoch;
+      delete reply.source_snapshot_id;
+      delete reply.project_revision;
+      delete reply.data.as_of;
+      return { body: reply };
+    }
+    if (query.op === 'work.list') {
+      const item = realWorkListItem();
+      item.summary.runtime = field('completed', AT);
+      return {
+        body: {
+          ...envelope(state, query),
+          data: {
+            items: [item],
+            total: 1,
+            next_cursor: null,
+            truncated: false,
+            execution_authorized: false,
+            as_of: asOf(state),
+          },
+        },
+      };
+    }
+    if (query.op === 'review.rounds') {
+      return {
+        body: {
+          ...envelope(state, query),
+          data: {
+            work_id: query.work_id,
+            items: [{
+              round_id: 'round-1',
+              round_index: 1,
+              round_position: 1,
+              readable: true,
+              reason: null,
+              state: 'approved',
+              bundle_hash: 'a'.repeat(64),
+              contract_hash: 'b'.repeat(64),
+              contract_matches_current: true,
+              artifact_digest: 'c'.repeat(64),
+              reviewer_role: 'independent_reviewer',
+              role_basis: 'recorded_approval_basis',
+              reviewer_actor_id: 'reviewer-actor',
+              reviewer_person_id: 'reviewer',
+              decision: 'approve',
+              decided_at_unix_ms: AT,
+              opened_at_unix_ms: AT - 1000,
+              reason_first_line: 'Approved independently',
+              missing: Object.fromEntries([
+                'state', 'bundle_hash', 'contract_hash', 'contract_matches_current', 'artifact_digest',
+                'reviewer_role', 'role_basis', 'reviewer_actor_id', 'reviewer_person_id', 'decision',
+                'decided_at_unix_ms', 'reason_first_line',
+              ].map((key) => [key, null])),
+            }],
+            total: 1,
+            next_cursor: null,
+            truncated: false,
+            execution_authorized: false,
+            as_of: asOf(state, { rounds_revision: 'c'.repeat(32) }),
+          },
+        },
+      };
+    }
+    return undefined;
+  });
+  const result = await call();
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.freshness.authoritative.status, 'measured', JSON.stringify(result.freshness));
+  const task = result.input.tasks.items[0];
+  assert.equal(task.integrated, true);
+  assert.equal(task.acceptance?.[0]?.evidence?.[0]?.passed, true);
+  const round = result.input.reviewRounds.items[0];
+  assert.equal(round.independent, true);
+  assert.ok(round.authorPersonId && round.authorPersonId !== round.reviewerPersonId);
+});

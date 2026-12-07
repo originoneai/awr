@@ -2667,11 +2667,11 @@ fn safe_relative_source_path(path: &str) -> PgResult<()> {
     Ok(())
 }
 
-async fn active_source_files(
+async fn active_source_ref(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,
-) -> PgResult<Vec<Value>> {
+) -> PgResult<Option<Value>> {
     let row = tx
         .query_opt(
             "SELECT s.source_ref_json
@@ -2682,10 +2682,17 @@ async fn active_source_files(
             &[&tenant, &project],
         )
         .await?;
-    let Some(row) = row else {
+    Ok(row.map(|r| r.get(0)))
+}
+
+async fn active_source_files(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+) -> PgResult<Vec<Value>> {
+    let Some(source_ref) = active_source_ref(tx, tenant, project).await? else {
         return Ok(Vec::new());
     };
-    let source_ref: Value = row.get(0);
     Ok(source_ref
         .get("files")
         .and_then(|v| v.as_array())

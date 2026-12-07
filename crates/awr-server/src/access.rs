@@ -294,6 +294,25 @@ pub enum AccessCommand {
         #[arg(long)]
         reason: String,
     },
+    /// Bind an authoritative server_directory YAML ledger onto a freshly
+    /// bootstrapped Team project (owner only, zero existing work contracts).
+    SourceBind {
+        #[arg(long)]
+        tenant_id: String,
+        #[arg(long)]
+        project_id: String,
+        #[arg(long)]
+        actor_id: String,
+        /// Absolute directory on the server holding the YAML ledger.
+        #[arg(long)]
+        source_dir: PathBuf,
+        /// Ledger filename relative to source_dir (default: ledger.yaml).
+        #[arg(long, default_value = "ledger.yaml")]
+        ledger: String,
+        /// Initialize the ledger file from the active workstream catalog if absent.
+        #[arg(long)]
+        init_if_missing: bool,
+    },
 
     /// Preview explicit execution attribution with reviewed executor_client_id (owner only; no writes).
     ExecutionAttributionPreview {
@@ -855,6 +874,25 @@ pub async fn run(command: AccessCommand) -> Result<Value, Error> {
                     expected_request_hash,
                     reason,
                 },
+            )
+            .await
+        }
+        AccessCommand::SourceBind {
+            tenant_id,
+            project_id,
+            actor_id,
+            source_dir,
+            ledger,
+            init_if_missing,
+        } => {
+            awr_team_pg::bind_server_directory_source(
+                &mut client,
+                &tenant_id,
+                &project_id,
+                &actor_id,
+                &source_dir,
+                &ledger,
+                init_if_missing,
             )
             .await
         }

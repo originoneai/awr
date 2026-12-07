@@ -46,12 +46,14 @@ async fn derive_inner(
         .await?;
         return Ok(candidate.hashes.keys().cloned().collect());
     };
-    tx.query_opt(
-        "SELECT id FROM awr_team.source_snapshots WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
-        &[&tenant, &project, &snapshot],
-    )
-    .await?
-    .ok_or(PgError::SourceDivergence)?;
+    let previous_row = tx
+        .query_opt(
+            "SELECT id, source_ref_json FROM awr_team.source_snapshots WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            &[&tenant, &project, &snapshot],
+        )
+        .await?
+        .ok_or(PgError::SourceDivergence)?;
+    let previous_source_ref: Value = previous_row.get(1);
     let catalog: Option<WorkstreamCatalog> = tx
         .query_opt(
             "SELECT catalog_json FROM awr_team.workstream_catalogs WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3",
@@ -79,7 +81,16 @@ async fn derive_inner(
         &[&tenant,&project,&snapshot],
     ).await?;
     if rows.is_empty() {
-        return Err(PgError::SourceDivergence);
+        let is_bootstrap = matches!(
+            previous_source_ref.get("kind").and_then(Value::as_str),
+            Some("dynamic_project_bootstrap" | "server_directory_bootstrap")
+        );
+        if !is_bootstrap {
+            return Err(PgError::SourceDivergence);
+        }
+        let added: Vec<String> = candidate.hashes.keys().cloned().collect();
+        require_known_effects(tx, tenant, project, &added, candidate.bundle.is_some()).await?;
+        return Ok(candidate.hashes.keys().cloned().collect());
     }
     let mut contracts = BTreeMap::new();
     let mut affected = BTreeSet::new();

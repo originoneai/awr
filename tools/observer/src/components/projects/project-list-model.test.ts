@@ -12,6 +12,7 @@ import {
 import type { TeamOverviewModelResponse } from '../../lib/types';
 import {
   deriveProjectListItem,
+  mergePeriodUpdatesModel,
   projectListFreshness,
   summarizeProjects,
   type ProjectListEntry,
@@ -295,5 +296,103 @@ describe('identity, freshness and unknown results', () => {
     expect(projectListFreshness([model({ authoritative: 'failed' })]).authoritative.status).toBe('failed');
     expect(projectListFreshness([model({ authoritative: 'not_measured' })]).authoritative.status).toBe('not_measured');
     expect(projectListFreshness([model(), model({ authoritative: 'not_measured' })]).authoritative.status).toBe('not_measured');
+  });
+
+  it('merges live period updates onto an overview model without overriding existing slices', () => {
+    const base = model();
+    expect(mergePeriodUpdatesModel(base, undefined)).toBe(base);
+
+    const existing = model({ periodUpdates: { coverage: 'complete', items: [update({ status: 'risk' })] } });
+    const response = {
+      ok: true as const,
+      project: 'project-a',
+      result: {
+        data: {
+          project_id: 'project-a',
+          items: [
+            {
+              update_id: 'u-week',
+              period_kind: 'week' as const,
+              period_key: '2026-W47',
+              starts_on: '2026-11-16',
+              ends_on: '2026-11-22',
+              status: 'ok' as const,
+              summary: 'Week 47 healthy',
+              author: { person_id: 'person-a', display_name: 'Owner One' },
+              recorded_at_unix_ms: RECORDED,
+              version: '2',
+              supersedes_update_id: 'u-old',
+              fact_snapshot_ref: 'snap-1',
+              current: true,
+            },
+            {
+              update_id: 'u-old',
+              period_kind: 'week' as const,
+              period_key: '2026-W47',
+              starts_on: '2026-11-16',
+              ends_on: '2026-11-22',
+              status: 'risk' as const,
+              summary: 'Superseded draft',
+              author: { person_id: 'person-a', display_name: 'Owner One' },
+              recorded_at_unix_ms: RECORDED - 1000,
+              version: '1',
+              supersedes_update_id: null,
+              fact_snapshot_ref: 'snap-0',
+              current: false,
+            },
+            {
+              update_id: 'u-month',
+              period_kind: 'month' as const,
+              period_key: '2026-11',
+              starts_on: '2026-11-01',
+              ends_on: '2026-11-30',
+              status: 'ok' as const,
+              summary: 'November summary',
+              author: { person_id: 'person-a', display_name: 'Owner One' },
+              recorded_at_unix_ms: RECORDED - 2000,
+              version: '1',
+              supersedes_update_id: null,
+              fact_snapshot_ref: 'snap-m',
+              current: true,
+            },
+          ],
+          next_cursor: null,
+          truncated: false,
+          as_of: { at_unix_ms: RECORDED, source_snapshot_id: 's1', project_revision: '10' },
+          execution_authorized: false as const,
+        },
+      },
+      freshness: base.freshness,
+    };
+    expect(mergePeriodUpdatesModel(existing, response)).toBe(existing);
+
+    const merged = mergePeriodUpdatesModel(base, response);
+    expect(merged?.periodUpdates).toEqual({
+      coverage: 'complete',
+      items: [
+        {
+          id: 'u-week',
+          periodLabel: null,
+          startsOn: '2026-11-16',
+          endsOn: '2026-11-22',
+          status: 'ok',
+          summary: 'Week 47 healthy',
+          authorPersonId: 'person-a',
+          authorName: 'Owner One',
+          recordedAtUnixMs: RECORDED,
+        },
+        {
+          id: 'u-month',
+          periodLabel: '2026-11',
+          startsOn: '2026-11-01',
+          endsOn: '2026-11-30',
+          status: 'ok',
+          summary: 'November summary',
+          authorPersonId: 'person-a',
+          authorName: 'Owner One',
+          recordedAtUnixMs: RECORDED - 2000,
+        },
+      ],
+    });
   });
 });

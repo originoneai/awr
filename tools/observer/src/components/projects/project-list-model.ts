@@ -8,7 +8,13 @@ import {
   type OverviewInput,
   type ReadSlice,
 } from '../../core/overview';
-import type { PlaneFreshness, TeamFreshness, TeamOverviewModelResponse, TeamProject } from '../../lib/types';
+import type {
+  PlaneFreshness,
+  TeamFreshness,
+  TeamOverviewModelResponse,
+  TeamPeriodUpdatesResponse,
+  TeamProject,
+} from '../../lib/types';
 
 const DAY_MS = 86_400_000;
 const UPDATE_LATE_AFTER_DAYS = 7;
@@ -286,5 +292,35 @@ export function projectListFreshness(models: readonly ProjectListModel[]): TeamF
     report_received: plane('report_received'),
     authoritative: plane('authoritative'),
     page_read: plane('page_read'),
+  };
+}
+
+/** Merge live `updates.list` records onto an overview model when the model did not carry
+ * inline `periodUpdates` (live bridges serve period updates via `/api/team/updates`). */
+export function mergePeriodUpdatesModel(
+  model: ProjectListModel | undefined,
+  response: TeamPeriodUpdatesResponse | undefined,
+): ProjectListModel | undefined {
+  if (!model || model.periodUpdates !== undefined) return model;
+  const data = response?.result?.data;
+  if (!data || !Array.isArray(data.items)) return model;
+  const items: ProjectPeriodUpdate[] = data.items
+    .filter((item) => item.current)
+    .map((item) => ({
+      id: item.update_id,
+      periodLabel: item.period_kind === 'week' ? null : item.period_key,
+      startsOn: item.starts_on,
+      endsOn: item.ends_on,
+      status: item.status,
+      summary: item.summary,
+      authorPersonId: item.author?.person_id ?? null,
+      authorName: item.author?.display_name ?? null,
+      recordedAtUnixMs: item.recorded_at_unix_ms,
+    }));
+  return {
+    ...model,
+    periodUpdates: data.truncated
+      ? { coverage: 'partial', items, reason: 'truncated' }
+      : { coverage: 'complete', items },
   };
 }
