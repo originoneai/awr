@@ -79,8 +79,22 @@ pub(super) async fn read(
         })
         .flat_map(|stream| stream.goal_keys.clone())
         .collect();
-    let files = active_source_files(tx, tenant, project).await?;
-    let goals = crate::source::registered_goal_ledger(&files)?;
+    let source_ref = active_source_ref(tx, tenant, project).await?;
+    let files = source_ref
+        .as_ref()
+        .and_then(|v| v.get("files"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let is_unpopulated_bootstrap = source_ref.as_ref().is_some_and(|v| {
+        v.get("files").is_none()
+            && v.get("kind").and_then(Value::as_str) == Some("dynamic_project_bootstrap")
+    });
+    let goals = if is_unpopulated_bootstrap {
+        Vec::new()
+    } else {
+        crate::source::registered_goal_ledger(&files)?
+    };
     let by_key: BTreeMap<_, _> = goals
         .iter()
         .map(|goal| (goal.meta.external_key.as_str(), goal))

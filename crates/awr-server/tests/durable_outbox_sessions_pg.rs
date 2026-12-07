@@ -74,6 +74,7 @@ async fn start_replica(
             event_webhooks: None,
             outbox_options: None,
             web_session_key: web_session_key.map(str::to_owned),
+            ..RouterOptions::default()
         },
         |_| None,
     )

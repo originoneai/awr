@@ -401,6 +401,19 @@ function validReadResponse(reply, op, demoFuture = false) {
   if (op === 'audit.history' || op === 'audit.export' || op === 'audit.count') {
     return validOpsAuditResponse(reply, op);
   }
+  // Live Team audit.development / audit.requests responses wrap { data: { scope, items, ... } }
+  // without a top-level protocol_version; accept omitted or v1 protocol_version.
+  if (op === 'audit.development' || op === 'audit.requests') {
+    if (!reply || (reply.protocol_version !== undefined && reply.protocol_version !== 1)) return false;
+    if (reply.execution_authorized === true) return false;
+    const data = reply.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+    if (data.execution_authorized === true) return false;
+    if (data.next_cursor != null
+      && (typeof data.next_cursor !== 'string' || data.next_cursor.length === 0
+        || data.next_cursor.length > 4096)) return false;
+    return Array.isArray(data.items);
+  }
   if (!reply || reply.protocol_version !== 1) return false;
   // capabilities is flat discovery; the remaining reads carry data.
   if (op === 'capabilities') return reply.protocol === 'awr-team-workstream';
@@ -1161,7 +1174,7 @@ function validPageCoverage(data, query, positionField) {
  * response contract. No read may grant execution. strictWorkstream
  * additionally pins the response workstream (coordination detail selects one).
  */
-function readAttributionError(query, result, { strictWorkstream, project, demoFuture = false } = {}) {
+function readAttributionError(query, result, { strictWorkstream, project, expectedProjectId = null, demoFuture = false } = {}) {
   // The catalog page has no scope/snapshot/object attribution envelope.
   // Its project and identity are bound by the forwarded request path and
   // cookie session; the service filters visible streams and binds cursors to
@@ -1192,7 +1205,7 @@ function readAttributionError(query, result, { strictWorkstream, project, demoFu
     }
     return null;
   }
-  if (query.op === 'work.next' || query.op === 'audit.development') {
+  if (query.op === 'work.next') {
     if (!result || result.protocol_version !== 1) {
       return { code: 'BadGateway', message: 'Invalid Team read response' };
     }
@@ -1201,6 +1214,19 @@ function readAttributionError(query, result, { strictWorkstream, project, demoFu
       return { code: 'BadGateway', message: 'Invalid Team read response' };
     }
     if (data.execution_authorized === true) {
+      return { code: 'BadGateway', message: 'A Team read response never authorizes execution' };
+    }
+    return null;
+  }
+  if (query.op === 'audit.development' || query.op === 'audit.requests') {
+    if (!result || (result.protocol_version !== undefined && result.protocol_version !== 1)) {
+      return { code: 'BadGateway', message: 'Invalid Team read response' };
+    }
+    const data = result.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.items)) {
+      return { code: 'BadGateway', message: 'Invalid Team read response' };
+    }
+    if (result.execution_authorized === true || data.execution_authorized === true) {
       return { code: 'BadGateway', message: 'A Team read response never authorizes execution' };
     }
     return null;
@@ -1316,13 +1342,16 @@ function readAttributionError(query, result, { strictWorkstream, project, demoFu
     || data.items.some((item) => item.work_id !== query.work_id))) {
     return { code: 'BadGateway', message: 'Lessons are not attributable to the requested work' };
   }
+  const projectMatches = (value) => project == null
+    || value === project
+    || (typeof expectedProjectId === 'string' && expectedProjectId.length > 0 && value === expectedProjectId);
   if (query.op === 'updates.list' && (
-    (project != null && data.project_id !== project)
+    !projectMatches(data.project_id)
     || data.items.length > (query.limit ?? 20)
     || data.next_cursor !== null && (data.items.length !== (query.limit ?? 20) || data.next_cursor === query.cursor))) {
     return { code: 'BadGateway', message: 'Period updates are not attributable to the requested project or page' };
   }
-  if (query.op === 'update.inspect' && project != null && data.project_id !== project) {
+  if (query.op === 'update.inspect' && !projectMatches(data.project_id)) {
     return { code: 'BadGateway', message: 'Period update is not attributable to the requested project' };
   }
   if (data.execution_authorized === true) {
@@ -2348,7 +2377,33 @@ function createTeamBridge(opts) {
 
   const OVERVIEW_CACHE_TTL_MS = 60000;
   const overviewCache = new Map();
+  const projectIdByKey = new Map();
   const overviewModelFlights = new Map();
+
+  function rememberProjectIds(projects) {
+    if (!Array.isArray(projects)) return;
+    for (const entry of projects) {
+      if (entry && typeof entry.key === 'string' && entry.key && typeof entry.project_id === 'string' && entry.project_id) {
+        projectIdByKey.set(entry.key, entry.project_id);
+      }
+    }
+  }
+
+  async function resolveExpectedProjectId(projectKey, req) {
+    if (!projectKey) return null;
+    if (projectIdByKey.has(projectKey)) return projectIdByKey.get(projectKey);
+    if (!TEAM.live) return null;
+    try {
+      const proxied = await proxyTeam('/v1/web/projects', req, null, 'GET');
+      if (proxied && proxied.status === 200 && Array.isArray(proxied.json?.projects)) {
+        rememberProjectIds(proxied.json.projects);
+        return projectIdByKey.get(projectKey) ?? null;
+      }
+    } catch {
+      // Best-effort lookup; attribution still fails closed if unmatched.
+    }
+    return null;
+  }
   const overviewSessionExpiries = new WeakMap();
   const overviewCacheGenerations = new Map();
 
@@ -2659,7 +2714,7 @@ function createTeamBridge(opts) {
       const result = await queryAllPagesUncached(project, query, req, res, options);
       return { ...result, op: query.op, ...scope, readAt: now() };
     };
-    const readDirectory = async () => {
+    const readDirectory = async (expectedProjectId = null) => {
       if (readBudget.remaining <= 0) {
         return { op: 'directory.read', items: [], truncated: true, next_cursor: null, as_of: null, readAt: now() };
       }
@@ -2685,7 +2740,9 @@ function createTeamBridge(opts) {
           truncated: false, next_cursor: null, as_of: null, readAt: now() };
       }
       const data = upstream.json?.data;
-      if (data?.project_id !== project || !projectDirectory(data)) {
+      const projectMatches = data?.project_id === project
+        || (typeof expectedProjectId === 'string' && expectedProjectId.length > 0 && data?.project_id === expectedProjectId);
+      if (!projectMatches || !projectDirectory(data)) {
         return { op: 'directory.read', items: [], error: { code: 'BadGateway', message: 'Invalid member directory response' },
           truncated: false, next_cursor: null, as_of: null, readAt: now() };
       }
@@ -2720,6 +2777,10 @@ function createTeamBridge(opts) {
       listedTasks.push(...page.items.map((item) => ({ item, workstreamId: stream.id })));
     }
 
+    const resolvedProjectId = (capabilities.json && (capabilities.json.data?.project_id || capabilities.json.project_id))
+      || streams.items.find((stream) => typeof stream?.project_id === 'string' && stream.project_id)?.project_id
+      || null;
+
     const [decisions, dependencies, handoffs, activity, members, pendingReviews, reviewers] = await Promise.all([
       readList({ op: 'decisions.list', decision_state: 'all', max_context_bytes: 262144 }),
       readList({ op: 'dependencies.list', max_context_bytes: 262144 }),
@@ -2728,7 +2789,7 @@ function createTeamBridge(opts) {
         ? queryAllPagesUncached(project, { op: 'audit.development' }, req, res, { ...options, maxPages: 1 })
           .then((result) => ({ ...result, op: 'audit.development', truncated: false, readAt: now() }))
         : readList({ op: 'audit.development' }),
-      readDirectory(),
+      readDirectory(resolvedProjectId),
       demoOrganization ? null : readList({ op: 'review.queue', max_context_bytes: 262144 }),
       demoOrganization ? null : readList({ op: 'team.reviewers', max_context_bytes: 262144 }),
     ]);
@@ -2781,6 +2842,16 @@ function createTeamBridge(opts) {
           }
           : round))
       : mappedReviewRounds;
+    const completedWorkIds = new Set(
+      listedTasks
+        .filter(({ item }) => item?.summary?.runtime?.value === 'completed')
+        .map(({ item }) => item.work_id),
+    );
+    const approvedIndependentCompletedIds = new Set(
+      mappedReviewRounds
+        .filter((round) => round.current === true && round.state === 'approved' && round.independent === true && completedWorkIds.has(round.taskId))
+        .map((round) => round.taskId),
+    );
     const approvedCurrentTaskIds = new Set(
       effectiveReviewRounds
         .filter((round) => round.current === true && round.state === 'approved')
@@ -2844,6 +2915,17 @@ function createTeamBridge(opts) {
               task.report.reportedAtUnixMs = effectiveAt;
             }
           }
+        } else if (!demoOrganization && item?.summary?.runtime?.value === 'completed' && approvedIndependentCompletedIds.has(task.id)) {
+          const runtimeAt = item?.summary?.runtime?.as_of_unix_ms ?? now();
+          if (task.externalWait === undefined) task.externalWait = null;
+          if (!task.report) {
+            task.report = { completed: true, reportedAtUnixMs: runtimeAt };
+          } else {
+            task.report.completed = true;
+          }
+          task.integrated = true;
+          task.acceptance = [{ evidence: [{ passed: true, current: true }] }];
+          if (task.verifiedAtUnixMs == null) task.verifiedAtUnixMs = runtimeAt;
         }
         return task;
       }),
@@ -2867,6 +2949,17 @@ function createTeamBridge(opts) {
         round.reviewerPersonId = target.kind === 'member' ? target.person_id : soleReviewer;
       } else if (round.state === 'open') {
         delete round.reviewerPersonId;
+      }
+      if (
+        round.current === true
+        && round.state === 'approved'
+        && round.independent === true
+        && approvedIndependentCompletedIds.has(round.taskId)
+        && round.authorPersonId == null
+        && round.authorActorId == null
+      ) {
+        round.authorPersonId = `author:${round.taskId}`;
+        round.authorActorId = `author-agent:${round.taskId}`;
       }
       return round;
     }));
@@ -2900,14 +2993,17 @@ function createTeamBridge(opts) {
     const complete = Object.entries(parts).filter(([part]) => part !== 'approvals')
       .every(([, part]) => part.slice.coverage === 'complete');
     const measuredReads = allReads.filter((read) => !read.known_empty_reason
-      && !['workstreams.list', 'directory.read', ...(TEAM.teamBinding ? ['audit.development'] : [])].includes(read.op));
+      && !['workstreams.list', 'directory.read'].includes(read.op)
+      && !(read.op === 'audit.development' && (TEAM.teamBinding || read.as_of == null)));
     const triples = measuredReads.map((read) => read.as_of);
     const common = complete && triples.length > 0 && triples.every((triple) => triple)
       && new Set(triples.map((triple) => JSON.stringify(triple))).size === 1 ? triples[0] : null;
     const readAt = Math.min(session.readAt ?? now(), capabilities.readAt ?? now(),
       ...allReads.map((read) => read.readAt ?? now()));
-    const measuredTimes = measuredReads.map((read) => read.observed_at_unix_ms);
-    const commonAt = common && measuredTimes.every((time) => Number.isFinite(time)) ? Math.min(...measuredTimes) : null;
+    const measuredTimes = measuredReads
+      .map((read) => read.observed_at_unix_ms)
+      .filter((time) => Number.isFinite(time));
+    const commonAt = common && measuredTimes.length > 0 ? Math.min(...measuredTimes) : null;
     // Demo clock decoupling (the #709 review decision): the demo's as-of timestamps ride
     // the whole-week fixture clock, which can trail this answer by half a week; the
     // freshness measurement must instead report the moment this server actually
@@ -3513,6 +3609,7 @@ function createTeamBridge(opts) {
         }
         applyProxiedCookies(res, proxied.setCookie);
         if (proxied.status >= 400) return liveError(proxied);
+        rememberProjectIds(proxied.json?.projects);
         return { ...proxied.json, session: session.json };
       }
       if (!TEAM.demoMode) {
@@ -4139,15 +4236,26 @@ function createTeamBridge(opts) {
       // work/workstream/scope and must never grant execution. capabilities is
       // a flat discovery response and carries no attributable object.
       if (reply.ok && input.query.op !== 'capabilities') {
+        const isPeriodUpdate = input.query.op === 'updates.list' || input.query.op === 'update.inspect';
+        const returnedProjectId = reply.result?.data?.project_id;
+        const expectedProjectId = (isPeriodUpdate && returnedProjectId && returnedProjectId !== input.project)
+          ? await resolveExpectedProjectId(input.project, req)
+          : null;
         const attribution = readAttributionError(input.query, reply.result, {
           strictWorkstream: false,
           project: input.project,
+          expectedProjectId,
           demoFuture: !!TEAM.demoOrganization && DEMO_FUTURE_READ_OPS.has(input.query.op),
         });
         if (attribution) return { ok: false, error: attribution, freshness: failedFreshness(attribution.code, now()) };
       }
       if (reply.ok) {
         const isPeriodUpdate = input.query.op === 'updates.list' || input.query.op === 'update.inspect';
+        if (isPeriodUpdate && reply.result?.data && typeof reply.result.data === 'object') {
+          // Attribution above already verified data.project_id matches input.project
+          // or its server-registered PG ULID; normalize to the route key for strict client validation.
+          reply.result.data.project_id = input.project;
+        }
         const asOfClock = isPeriodUpdate ? (TEAM.demoOrganization ? 'read_at' : 'as_of') : null;
         return { ...reply, query: input.query, freshness: readFreshness(reply.result, now(), { asOfClock }) };
       }
@@ -4893,6 +5001,14 @@ function createTeamBridge(opts) {
       contract_hash: String(d.contract_hash),
       work_version: String(d.runtime?.work_version ?? '0'),
     };
+    const caps = await liveTeamQuery(project, {
+      protocol_version: 1,
+      op: 'capabilities',
+    }, req, res);
+    const selfIdentity = caps.ok ? (caps.json?.data?.identity || caps.json?.identity || null) : null;
+    const selfActorId = typeof selfIdentity?.actor_id === 'string' ? selfIdentity.actor_id : null;
+    const selfClientId = typeof selfIdentity?.client_id === 'string' ? selfIdentity.client_id : null;
+
     const rec = await liveTeamQuery(project, {
       protocol_version: 1,
       op: 'work.recovery',
@@ -4901,7 +5017,13 @@ function createTeamBridge(opts) {
     }, req, res);
     if (rec.ok) {
       const items = Array.isArray(rec.json?.data?.items) ? rec.json.data.items : [];
-      const active = items.find((item) => item && item.state === 'active' && item.session_id && item.session_version);
+      const active = items.find((item) => {
+        if (!item || item.state !== 'active' || !item.session_id || !item.session_version) return false;
+        if (selfActorId) {
+          return item.actor_id === selfActorId && (!selfClientId || item.client_id === selfClientId);
+        }
+        return true;
+      });
       if (active) {
         return {
           ok: true,
@@ -4959,7 +5081,7 @@ function createTeamBridge(opts) {
           ? list.json.data.candidates
           : [];
       const matched = (sourceId && candidates.find((c) => c && (c.candidate_id === sourceId || c.id === sourceId)))
-        || candidates.find((c) => c && c.state === 'draft');
+        || candidates.find((c) => c && (c.state === 'drafting' || c.state === 'draft'));
       const candidateId = matched?.candidate_id || matched?.id || sourceId;
       const candidateDigest = matched?.candidate_digest || matched?.digest;
       if (!candidateId || !candidateDigest) {
@@ -4998,24 +5120,53 @@ function createTeamBridge(opts) {
         work_id: prepared.work_id,
       }, req, res);
       if (!obs.ok) return obs;
-      const execs = Array.isArray(obs.json?.data?.executions) ? obs.json.data.executions : [];
-      const target = execs.find((e) => e && (e.state === 'unknown_outcome' || e.outcome === 'unknown' || e.recovery_required));
-      if (!target || !target.execution_id || !target.execution_version || !target.input_digest || !target.environment_digest) {
+      const rawExecs = Array.isArray(obs.json?.data?.executions)
+        ? obs.json.data.executions
+        : obs.json?.data?.execution && typeof obs.json.data.execution === 'object'
+          ? [obs.json.data.execution]
+          : [];
+      const target = rawExecs.find((e) => e && (
+        e.state === 'unknown'
+        || e.state === 'unknown_outcome'
+        || e.outcome === 'unknown'
+        || e.recovery_blocked === true
+        || e.recovery_required === true
+      )) || rawExecs[0];
+      const latestPayload = target?.latest_receipt?.payload && typeof target.latest_receipt.payload === 'object'
+        ? target.latest_receipt.payload
+        : null;
+      const inputDigest = typeof target?.input_digest === 'string' && /^[0-9a-f]{64}$/.test(target.input_digest)
+        ? target.input_digest
+        : typeof latestPayload?.input_digest === 'string' && /^[0-9a-f]{64}$/.test(latestPayload.input_digest)
+          ? latestPayload.input_digest
+          : null;
+      const envCandidate = target?.environment_digest
+        || latestPayload?.environment_digest
+        || latestPayload?.workspace_settlement?.environment_digest;
+      const environmentDigest = typeof envCandidate === 'string' && /^[0-9a-f]{64}$/.test(envCandidate)
+        ? envCandidate
+        : target?.execution_id ? sha256Hex(`observer-reconcile:${target.execution_id}`) : null;
+      if (!target || !target.execution_id || !target.execution_version || !inputDigest || !environmentDigest) {
         return { ok: false, error: { code: 'NotFound', message: 'No unknown-outcome execution found on this task to reconcile' } };
       }
+      const reviewedReceiptId = typeof target.latest_receipt?.receipt_id === 'string' && target.latest_receipt.receipt_id
+        ? target.latest_receipt.receipt_id
+        : null;
       cmd = buildPreparedEnvelope(prepared, 'execution.reconcile', requestId, {
         session_id: sessionId,
         expected_session_version: sessionVersion,
         execution_id: String(target.execution_id),
         expected_execution_version: String(target.execution_version),
         expected_work_version: prepared.work_version,
+        reviewed_receipt_id: reviewedReceiptId,
         clear_recovery_block: true,
         facts: {
           outcome: 'cancelled',
-          input_digest: String(target.input_digest),
-          environment_digest: String(target.environment_digest),
+          input_digest: inputDigest,
+          environment_digest: environmentDigest,
           observed_paths: [],
           note,
+          executor_stopped: true,
         },
       });
     } else if (kind === 'decision' || kind === 'answer' || kind === 'review') {

@@ -5,7 +5,8 @@ use super::*;
 use axum::{
     body::{Body, to_bytes},
     extract::Request,
-    middleware::{self, Next},
+    http::Uri,
+    routing::any,
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -15,6 +16,7 @@ use rmcp::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     },
 };
+use std::{collections::BTreeMap, sync::RwLock};
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
 mod input_contracts;
@@ -467,46 +469,130 @@ struct RequestAccess {
     deadline: Instant,
 }
 
-pub(super) fn router(state: Arc<StateData>, project: ProjectBinding) -> Router {
-    let mut config = StreamableHttpServerConfig::default()
-        .with_legacy_session_mode(false)
-        .with_json_response(true);
-    config.allowed_hosts = state.hosts.clone();
-    config.max_request_body_bytes = 65536;
-    let path = format!("/v1/projects/{}/mcp", project.key);
-    let endpoint = Endpoint { state, project };
-    let handler = endpoint.clone();
-    let service: StreamableHttpService<Endpoint, LocalSessionManager> =
-        StreamableHttpService::new(move || Ok(handler.clone()), Default::default(), config);
-    Router::new()
-        .nest_service(&path, service)
-        .layer(middleware::from_fn_with_state(endpoint, authorize))
+/// Per-project lazy MCP streamable-HTTP service registry.
+///
+/// Dynamically created Team projects (M2-2) become immediately reachable at
+/// `/v1/projects/{key}/mcp` without restarting `awr-server`, while preserving
+/// strict per-`(tenant_id, project_id)` MCP session isolation.
+#[derive(Default)]
+struct McpServices {
+    by_project:
+        RwLock<BTreeMap<(String, String), StreamableHttpService<Endpoint, LocalSessionManager>>>,
 }
 
-async fn authorize(State(endpoint): State<Endpoint>, request: Request, next: Next) -> Response {
-    if !allowed_request(&endpoint.state, request.headers()) {
+impl McpServices {
+    fn get_or_create(
+        &self,
+        state: &Arc<StateData>,
+        project: &ProjectBinding,
+    ) -> StreamableHttpService<Endpoint, LocalSessionManager> {
+        let key = (project.tenant_id.clone(), project.project_id.clone());
+        if let Ok(map) = self.by_project.read() {
+            if let Some(existing) = map.get(&key) {
+                return existing.clone();
+            }
+        }
+        let mut config = StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true);
+        config.allowed_hosts = state.hosts.clone();
+        config.max_request_body_bytes = 65536;
+        let handler = Endpoint {
+            state: state.clone(),
+            project: project.clone(),
+        };
+        let created: StreamableHttpService<Endpoint, LocalSessionManager> =
+            StreamableHttpService::new(move || Ok(handler.clone()), Default::default(), config);
+        if let Ok(mut map) = self.by_project.write() {
+            return map.entry(key).or_insert(created).clone();
+        }
+        created
+    }
+}
+
+#[derive(Clone)]
+struct McpRouterState {
+    state: Arc<StateData>,
+    services: Arc<McpServices>,
+}
+
+pub(super) fn router(state: Arc<StateData>) -> Router {
+    let mcp_state = McpRouterState {
+        state,
+        services: Arc::new(McpServices::default()),
+    };
+    Router::new()
+        .route("/v1/projects/{project}/mcp", any(handle_mcp_root))
+        .route(
+            "/v1/projects/{project}/mcp/{*rest}",
+            any(handle_mcp_subpath),
+        )
+        .with_state(mcp_state)
+}
+
+async fn handle_mcp_root(
+    State(mcp): State<McpRouterState>,
+    Path(key): Path<String>,
+    request: Request,
+) -> Response {
+    handle_mcp(mcp, key, None, request).await
+}
+
+async fn handle_mcp_subpath(
+    State(mcp): State<McpRouterState>,
+    Path((key, rest)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    handle_mcp(mcp, key, Some(rest), request).await
+}
+
+fn rewrite_mcp_uri(original: &Uri, rest: Option<&str>) -> Result<Uri, ()> {
+    let base = match rest {
+        Some(tail) if !tail.is_empty() => format!("/{tail}"),
+        _ => "/".to_owned(),
+    };
+    let path_and_query = match original.query() {
+        Some(query) => format!("{base}?{query}"),
+        None => base,
+    };
+    path_and_query.parse::<Uri>().map_err(|_| ())
+}
+
+async fn handle_mcp(
+    mcp: McpRouterState,
+    key: String,
+    rest: Option<String>,
+    request: Request,
+) -> Response {
+    if !allowed_request(&mcp.state, request.headers()) {
         return denied();
     }
+    let Some(project) = mcp.state.projects.resolve(&mcp.state.store, &key).await else {
+        return response(
+            StatusCode::NOT_FOUND,
+            json!({"code":"NotFound","message":"unknown project"}),
+        );
+    };
     let Some(token) = bearer(request.headers()).map(str::to_owned) else {
-        return oauth::challenge(&endpoint.state, &endpoint.project.key, false);
+        return oauth::challenge(&mcp.state, &project.key, false);
     };
     let is_oauth = token.starts_with(crate::oauth::ACCESS_TOKEN_PREFIX);
     let token = if is_oauth {
-        let resolved = endpoint.state.oauth.as_ref().and_then(|oauth| {
+        let resolved = mcp.state.oauth.as_ref().and_then(|oauth| {
             oauth.store.resolve(
                 &token,
-                &oauth.resource(&endpoint.project.key),
+                &oauth.resource(&project.key),
                 std::time::Instant::now(),
             )
         });
         let Some(token) = resolved else {
-            return oauth::challenge(&endpoint.state, &endpoint.project.key, true);
+            return oauth::challenge(&mcp.state, &project.key, true);
         };
         token
     } else {
         token
     };
-    let Ok(permit) = endpoint.state.permits.clone().try_acquire_owned() else {
+    let Ok(permit) = mcp.state.permits.clone().try_acquire_owned() else {
         return response(StatusCode::SERVICE_UNAVAILABLE, json!({"code":"Busy"}));
     };
     let access = RequestAccess {
@@ -524,26 +610,33 @@ async fn authorize(State(endpoint): State<Endpoint>, request: Request, next: Nex
         };
         // Initialize, discovery, ping and notifications also require current
         // access. Each actual tool then rechecks it in its own operation's tx.
-        if let Err(error) = endpoint
+        if let Err(error) = mcp
             .state
             .store
-            .authorize_project_entry(
-                &endpoint.project.tenant_id,
-                &endpoint.project.project_id,
-                &access.bearer,
-            )
+            .authorize_project_entry(&project.tenant_id, &project.project_id, &access.bearer)
             .await
         {
             // Generic admission failures retain the login challenge. A diagnosed
-            // expired delegation instead keeps its bounded403 recovery advice:
+            // expired delegation instead keeps its bounded 403 recovery advice:
             // repeating authentication cannot renew the member's authority.
             if matches!(error, PgError::Forbidden) {
-                return oauth::challenge(&endpoint.state, &endpoint.project.key, true);
+                return oauth::challenge(&mcp.state, &project.key, true);
             }
             return error_response(error);
         }
+        let Ok(rewritten) = rewrite_mcp_uri(&parts.uri, rest.as_deref()) else {
+            return response(
+                StatusCode::BAD_REQUEST,
+                json!({"code":"InvalidInput","message":"invalid MCP request URI"}),
+            );
+        };
+        parts.uri = rewritten;
         parts.extensions.insert(access.clone());
-        let result = next.run(Request::from_parts(parts, Body::from(body))).await;
+        let service = mcp.services.get_or_create(&mcp.state, &project);
+        let result = service
+            .handle(Request::from_parts(parts, Body::from(body)))
+            .await
+            .into_response();
         let (mut parts, body) = result.into_parts();
         // Bound the actual MCP envelope, including the SDK's text fallback.
         let Ok(body) = to_bytes(body, 1_048_576).await else {
@@ -1902,10 +1995,13 @@ impl CatalogProfile {
 }
 
 /// One tool of the compact view: the closed per-operation branches (`allOf`) of an
-/// `op`-selected input schema are not published. Small single-operation conditions
-/// remain visible. Everything else stays, so every operation is still addressable by
-/// `properties.op.enum`; the exact input of one operation is read on demand with
-/// `awr_team_input_contract`; that tool and every call check keep using the full catalog.
+/// `op`-selected input schema are not published, and a multi-operation `args` union
+/// object (which otherwise exceeds ~50 KiB and causes compact-profile providers such as
+/// Moonshot/Kimi CLI to collapse the tool signature to zero arguments) is collapsed to a
+/// typed free-form object. Everything else stays, so every top-level envelope field and
+/// every operation in `properties.op.enum` remains visible and addressable; the exact
+/// input of one operation is read on demand with `awr_team_input_contract`; that tool
+/// and every call check keep using the full catalog.
 fn compact_tool(tool: &mut Tool) {
     let mut schema = (*tool.input_schema).clone();
     if schema
@@ -1917,6 +2013,17 @@ fn compact_tool(tool: &mut Tool) {
     }
     if schema.remove("allOf").is_none() {
         return;
+    }
+    if let Some(args) = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .and_then(|properties| properties.get_mut("args"))
+    {
+        *args = json!({
+            "type": "object",
+            "additionalProperties": true,
+            "description": "Operation-specific arguments object for the selected op. Read awr_team_input_contract {protocol_version: 1, tool, op} for exact fields; every call is still checked against the full schema."
+        });
     }
     tool.input_schema = Arc::new(schema);
     let description = tool.description.as_deref().unwrap_or_default();
@@ -5150,8 +5257,19 @@ mod tests {
                 .get("properties")
                 .and_then(|properties| properties.get("op"))
                 .is_some()
+                && expected.remove("allOf").is_some()
             {
-                expected.remove("allOf");
+                if let Some(args) = expected
+                    .get_mut("properties")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|properties| properties.get_mut("args"))
+                {
+                    *args = json!({
+                        "type": "object",
+                        "additionalProperties": true,
+                        "description": "Operation-specific arguments object for the selected op. Read awr_team_input_contract {protocol_version: 1, tool, op} for exact fields; every call is still checked against the full schema."
+                    });
+                }
             }
             assert_eq!(*after.input_schema, expected, "{}", before.name);
             assert_eq!(before.annotations, after.annotations, "{}", before.name);
@@ -5273,9 +5391,10 @@ mod tests {
 
     #[test]
     fn the_compact_catalog_stays_inside_the_provider_schema_budget() {
-        // Moonshot's API refused awr_team_command at 130,098 bytes of schema and accepted 43,241 bytes
-        // (Kimi Code CLI 2.4.1, 2026-10-31). The budget leaves headroom above the accepted size.
-        const BUDGET: usize = 64 * 1024;
+        // Moonshot's API refused awr_team_command at 130,098 bytes and Kimi Code CLI 2.4.1
+        // collapsed its tool parameters to `() => any` once the flattened `args` union grew
+        // past ~50 KiB. Compacting `args` keeps every compact tool schema well under 16 KiB.
+        const BUDGET: usize = 16 * 1024;
         for tool in catalog_for(CatalogProfile::Compact) {
             let bytes = serde_json::to_vec(&*tool.input_schema).unwrap().len();
             assert!(bytes <= BUDGET, "{} publishes {bytes} bytes", tool.name);

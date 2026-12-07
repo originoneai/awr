@@ -79,7 +79,8 @@ pub use publish_prep::{
     PublishPreview, ReferencedSpec, SOURCE_BINDING_FILE, SOURCE_PROVENANCE_FILE,
     SUPPORTED_LEDGER_ADAPTER, SoleSourceKind, SoleSourceLocation, SourceProvenance,
     SourceStatusNote, TeamPublishPackage, WORKSTREAMS_FILE, prepare_publish_from_ledger_bytes,
-    prepare_publish_from_server_directory, source_status_notes_are_completion_receipts,
+    prepare_publish_from_server_directory, render_initial_workstream_ledger,
+    source_status_notes_are_completion_receipts,
 };
 mod safe_fs;
 pub use manifest::{

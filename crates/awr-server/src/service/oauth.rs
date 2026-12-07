@@ -221,7 +221,7 @@ async fn resource_metadata(
     State(state): State<Arc<StateData>>,
     Path(key): Path<String>,
 ) -> Response {
-    if !state.projects.contains_key(&key) {
+    if state.projects.resolve(&state.store, &key).await.is_none() {
         return response(StatusCode::NOT_FOUND, json!({"error":"invalid_target"}));
     }
     let oauth = state.oauth.as_ref().expect("enabled OAuth routes");

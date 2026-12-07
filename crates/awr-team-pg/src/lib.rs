@@ -116,7 +116,7 @@ pub use path::{
 pub use pool::{PgClient, PgPool};
 pub use project_registry::{
     CreateProjectReceipt, CreateProjectRequest, NormalizedCreateProject, ProjectRegistryStore,
-    RegisteredProject, build_initial_catalog, is_valid_project_key,
+    RegisteredProject, bind_server_directory_source, build_initial_catalog, is_valid_project_key,
 };
 pub use read::{
     EventCursor, EventPage, EventRecord, PreparedWork, ReadStore, WorkGraph, capabilities,
