@@ -76,6 +76,8 @@
       milestone: node.milestone,
       priority: node.priority,
       priorityKnown: !model.snapshot.unavailable.some((u) => u.field === 'node.priority'),
+      prIdentity: node.prIdentity || null,
+      prStatus: node.prStatus || null,
       goalTitles: (node.goals || []).map((id) => (meta.goals[id] && meta.goals[id].title) || id),
       goalKnown: !model.snapshot.unavailable.some((u) => u.field === 'node.goal'),
       owner: node.owner,
@@ -113,6 +115,12 @@
 
     const parts = [];
     const flags = [badge(d.vis, t(`map.status.${d.vis}`))];
+    if (d.prIdentity) {
+      const prLabel = d.prStatus
+        ? t('map.detail.github_pr_badge', { identity: d.prIdentity, status: t(`map.pr_status.${d.prStatus}`) })
+        : d.prIdentity;
+      flags.push(`<span class="pm-badge" data-pm-github-pr="${esc(d.prIdentity)}">${esc(prLabel)}</span>`);
+    }
     if (d.stuck) flags.push(`<span class="pm-badge pm-warn">${esc(t('map.detail.stuck'))}</span>`);
     if (d.archived) flags.push(`<span class="pm-badge">${esc(t('map.detail.archived'))}</span>`);
     parts.push(`<header class="pm-d-head"><div class="pm-d-key">${productOnly ? '' : `<code>${esc(d.key)}</code> `}${flags.join(' ')}</div><h2 id="pm-drawer-title">${esc(d.title)}</h2></header>`);
@@ -122,6 +130,10 @@
       : t('map.detail.never');
     parts.push(section(t('map.detail.summary'), `<dl class="pm-d-grid">${[
       row(t('map.detail.status'), productOnly ? esc(t(`map.status.${d.vis}`)) : `<code>${esc(d.status)}</code>`),
+      ...(d.prIdentity ? [
+        row(t('map.detail.github_pr'), `<code>${esc(d.prIdentity)}</code>`),
+        row(t('map.detail.github_pr_status'), d.prStatus ? esc(t(`map.pr_status.${d.prStatus}`)) : `<span class="pm-d-none">${esc(t('map.detail.unset'))}</span>`),
+      ] : []),
       row(t('map.detail.ready'), esc(t(typeof d.ready === 'boolean' ? (d.ready ? 'map.detail.ready_yes' : 'map.detail.ready_no') : 'map.detail.unset'))),
       row(t('map.detail.lane'), esc(d.lane)),
       row(t('map.detail.milestone'), d.milestone ? esc(d.milestone) : `<span class="pm-d-none">${esc(t('map.detail.unset'))}</span>`),

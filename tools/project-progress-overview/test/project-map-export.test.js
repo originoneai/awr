@@ -151,7 +151,7 @@ test('the exported file works by itself: its own script makes the parsed page in
   dom.fire(head.querySelector('text'), 'click');
   assert.equal(root.querySelector('#s-overview [data-lane="ALPHA"]').getAttribute('aria-expanded'), 'false');
   assert.ok(root.querySelectorAll('#s-overview .pm-card').every((c) => !c.getAttribute('data-key').startsWith('DEMO-A-')));
-  assert.deepEqual(Object.keys(sandbox.AWR_PROJECT_MAP).sort(), ['detail', 'interact', 'layout', 'model', 'page', 'snapshot', 'svgkit', 'views']);
+  assert.deepEqual(Object.keys(sandbox.AWR_PROJECT_MAP).sort(), ['detail', 'githubPr', 'interact', 'layout', 'model', 'page', 'snapshot', 'svgkit', 'views']);
 });
 
 test('a saved snapshot renders to the same bytes without touching awr', async () => {
