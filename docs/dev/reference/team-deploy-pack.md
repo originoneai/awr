@@ -77,6 +77,10 @@ stay isolated inside `awr-server`:
 
 Containerized single-port stack:
 
+- Prebuilt multi-arch images (`linux/amd64` + `linux/arm64`) on Docker Hub:
+  `originoneai/awr-server` and `originoneai/awr-observer` (default tag pinned in
+  [`docker/team-single-topology.yml`](../../../docker/team-single-topology.yml)
+  via `AWR_TEAM_IMAGE_TAG`).
 - Multi-target build: [`docker/Dockerfile.team`](../../../docker/Dockerfile.team)
   (`target: awr-server` for the Rust binary with `--features tls`; `target: observer`
   for the Node 24 Observer BFF + Team API proxy).
@@ -90,6 +94,9 @@ Containerized single-port stack:
 ```sh
 export AWR_PG_PASSWORD="replace-with-strong-password"
 export AWR_TEAM_SERVICE_CONFIG="./team-service.compose.toml"
+# Pull prebuilt multi-arch images from Docker Hub:
+docker compose -f docker/team-single-topology.yml up -d
+# Or build locally from the reviewed source tree:
 docker compose -f docker/team-single-topology.yml up -d --build
 ```
 

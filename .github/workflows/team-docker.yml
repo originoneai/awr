@@ -1,0 +1,256 @@
+name: Team Docker images
+
+on:
+  pull_request:
+    paths:
+      - '.dockerignore'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'vendor/**'
+      - 'docker/**'
+      - 'tools/observer/**'
+      - 'tools/project-progress-overview/public/**'
+      - 'scripts/team-deploy/check_deploy_pack.py'
+      - '.github/workflows/team-docker.yml'
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image version tag to publish (e.g. 1.0.0-rc.1 or 1.0.0)
+        type: string
+        required: true
+        default: '1.0.0-rc.1'
+      publish:
+        description: Push multi-arch images to Docker Hub (originoneai/awr-server & originoneai/awr-observer)
+        type: boolean
+        default: false
+      also_latest:
+        description: Also move the latest tag (normally automatic only for stable X.Y.Z tags)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-build-pr:
+    name: Validate deploy pack & Docker build
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.publish)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk space on Ubuntu runner
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune --all --force || true
+      - name: Validate public tree, deploy pack, and Compose syntax
+        run: |
+          python3 scripts/check_public_tree.py
+          python3 scripts/team-deploy/check_deploy_pack.py
+          AWR_PG_PASSWORD=example AWR_TEAM_SERVICE_CONFIG=./examples/team-mcp-deploy/team-service.compose.toml.example \
+            docker compose -f docker/team-single-topology.yml config >/dev/null
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build observer image (verify only)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.team
+          target: observer
+          platforms: linux/amd64
+          push: false
+          provenance: false
+          sbom: false
+          build-args: |
+            AWR_VERSION=pr-${{ github.run_number }}
+            AWR_REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=awr-observer-amd64
+          cache-to: type=gha,mode=max,scope=awr-observer-amd64
+      - name: Build awr-server image (verify only)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.team
+          target: awr-server
+          platforms: linux/amd64
+          push: false
+          provenance: false
+          sbom: false
+          build-args: |
+            AWR_VERSION=pr-${{ github.run_number }}
+            AWR_REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=awr-server-amd64
+          cache-to: type=gha,mode=max,scope=awr-server-amd64
+
+  build-push-arch:
+    name: Build & push (${{ matrix.arch }})
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk space on Ubuntu runner
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune --all --force || true
+      - name: Validate deploy pack before build
+        run: |
+          python3 scripts/check_public_tree.py
+          python3 scripts/team-deploy/check_deploy_pack.py
+      - name: Resolve image version tag
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            RAW_TAG="${GITHUB_REF_NAME#v}"
+          else
+            RAW_TAG="${{ inputs.tag }}"
+            RAW_TAG="${RAW_TAG#v}"
+          fi
+          if ! [[ "$RAW_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid image version tag: $RAW_TAG" >&2
+            exit 1
+          fi
+          echo "version=$RAW_TAG" >> "$GITHUB_OUTPUT"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build and push observer digest (${{ matrix.arch }})
+        id: build_observer
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.team
+          target: observer
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          sbom: false
+          build-args: |
+            AWR_VERSION=${{ steps.meta.outputs.version }}
+            AWR_REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=awr-observer-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=awr-observer-${{ matrix.arch }}
+          outputs: type=image,name=docker.io/originoneai/awr-observer,push-by-digest=true,name-canonical=true,push=true
+      - name: Build and push awr-server digest (${{ matrix.arch }})
+        id: build_server
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.team
+          target: awr-server
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          sbom: false
+          build-args: |
+            AWR_VERSION=${{ steps.meta.outputs.version }}
+            AWR_REVISION=${{ github.sha }}
+          cache-from: type=gha,scope=awr-server-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=awr-server-${{ matrix.arch }}
+          outputs: type=image,name=docker.io/originoneai/awr-server,push-by-digest=true,name-canonical=true,push=true
+      - name: Export arch digests
+        run: |
+          mkdir -p /tmp/digests
+          printf '%s\n' '${{ steps.build_observer.outputs.digest }}' > "/tmp/digests/observer-${{ matrix.arch }}.digest"
+          printf '%s\n' '${{ steps.build_server.outputs.digest }}' > "/tmp/digests/server-${{ matrix.arch }}.digest"
+      - name: Upload arch digests
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: docker-digests-${{ matrix.arch }}-${{ github.sha }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-manifest:
+    name: Assemble & publish multi-arch manifests
+    needs: build-push-arch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download arch digests
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          pattern: docker-digests-*-${{ github.sha }}
+          path: /tmp/digests
+          merge-multiple: true
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Create and inspect multi-arch OCI manifests
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME#v}"
+          else
+            TAG="${{ inputs.tag }}"
+            TAG="${TAG#v}"
+          fi
+          SHORT_SHA="${GITHUB_SHA:0:12}"
+
+          OBSERVER_AMD64="$(tr -d '[:space:]' < /tmp/digests/observer-amd64.digest)"
+          OBSERVER_ARM64="$(tr -d '[:space:]' < /tmp/digests/observer-arm64.digest)"
+          SERVER_AMD64="$(tr -d '[:space:]' < /tmp/digests/server-amd64.digest)"
+          SERVER_ARM64="$(tr -d '[:space:]' < /tmp/digests/server-arm64.digest)"
+
+          EXTRA_TAGS=("sha-${SHORT_SHA}")
+          if [[ "$TAG" == *"-rc"* ]]; then
+            EXTRA_TAGS+=("rc")
+          elif [[ "$TAG" == *"-beta"* ]]; then
+            EXTRA_TAGS+=("beta")
+          elif [[ "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            EXTRA_TAGS+=("latest")
+          fi
+          if [ "${{ inputs.also_latest }}" = "true" ]; then
+            EXTRA_TAGS+=("latest")
+          fi
+
+          for repo in originoneai/awr-server originoneai/awr-observer; do
+            TAG_ARGS=(-t "docker.io/${repo}:${TAG}")
+            for extra in "${EXTRA_TAGS[@]}"; do
+              TAG_ARGS+=(-t "docker.io/${repo}:${extra}")
+            done
+            if [ "$repo" = "originoneai/awr-server" ]; then
+              D1="$SERVER_AMD64"
+              D2="$SERVER_ARM64"
+            else
+              D1="$OBSERVER_AMD64"
+              D2="$OBSERVER_ARM64"
+            fi
+            docker buildx imagetools create "${TAG_ARGS[@]}" \
+              "docker.io/${repo}@${D1}" \
+              "docker.io/${repo}@${D2}"
+            echo "### ${repo}:${TAG}" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            docker buildx imagetools inspect "docker.io/${repo}:${TAG}" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          done

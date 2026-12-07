@@ -14,9 +14,12 @@
 # Provide secrets via environment variables or a private .env file; never commit credentials.
 # Start from examples/team-mcp-deploy/team-service.compose.toml.example for service.toml.
 #
-# Quick start:
+# Quick start (pulls prebuilt multi-arch images from Docker Hub by default):
 #   export AWR_PG_PASSWORD="replace-with-strong-password"
 #   export AWR_TEAM_SERVICE_CONFIG="./service.compose.toml"
+#   docker compose -f docker/team-single-topology.yml up -d
+#
+# To build from local source instead, add `--build`:
 #   docker compose -f docker/team-single-topology.yml up -d --build
 #
 # Optional HTTPS termination in front of 127.0.0.1:${AWR_TEAM_PORT:-7390}:
@@ -39,6 +42,8 @@ services:
       retries: 12
 
   awr-server:
+    image: ${AWR_TEAM_SERVER_IMAGE:-originoneai/awr-server:${AWR_TEAM_IMAGE_TAG:-1.0.0-rc.1}}
+    pull_policy: ${AWR_TEAM_PULL_POLICY:-missing}
     build:
       context: ..
       dockerfile: docker/Dockerfile.team
@@ -59,6 +64,8 @@ services:
       start_period: 10s
 
   observer:
+    image: ${AWR_TEAM_OBSERVER_IMAGE:-originoneai/awr-observer:${AWR_TEAM_IMAGE_TAG:-1.0.0-rc.1}}
+    pull_policy: ${AWR_TEAM_PULL_POLICY:-missing}
     build:
       context: ..
       dockerfile: docker/Dockerfile.team
