@@ -7,7 +7,7 @@
 #
 # Used by docker/team-single-topology.yml so both targets build from the exact same reviewed source.
 
-FROM node:24-alpine AS observer-builder
+FROM --platform=$BUILDPLATFORM node:24-alpine AS observer-builder
 WORKDIR /src/tools/observer
 COPY tools/observer/package.json tools/observer/package-lock.json ./
 RUN npm ci
@@ -16,11 +16,22 @@ COPY tools/project-progress-overview/public /src/tools/project-progress-overview
 RUN npm run build && npm prune --omit=dev
 
 FROM node:24-alpine AS observer
+ARG AWR_VERSION=dev
+ARG AWR_REVISION=unknown
+LABEL org.opencontainers.image.title="AWR Team Observer" \
+      org.opencontainers.image.description="AWR Team web observation workspace, BFF, and single-port Team API proxy." \
+      org.opencontainers.image.source="https://github.com/originoneai/awr" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${AWR_VERSION}" \
+      org.opencontainers.image.revision="${AWR_REVISION}"
 RUN addgroup -S -g 10002 observer && adduser -S -u 10002 -G observer -h /srv/observer observer
 WORKDIR /srv/observer
 COPY --from=observer-builder /src/tools/observer/package.json ./package.json
 COPY --from=observer-builder /src/tools/observer/package-lock.json ./package-lock.json
-COPY --from=observer-builder /src/tools/observer/node_modules ./node_modules
+COPY --from=observer-builder /src/tools/observer/node_modules/sirv ./node_modules/sirv
+COPY --from=observer-builder /src/tools/observer/node_modules/@polka ./node_modules/@polka
+COPY --from=observer-builder /src/tools/observer/node_modules/mrmime ./node_modules/mrmime
+COPY --from=observer-builder /src/tools/observer/node_modules/totalist ./node_modules/totalist
 COPY --from=observer-builder /src/tools/observer/dist ./dist
 COPY --from=observer-builder /src/tools/observer/server.js ./server.js
 COPY --from=observer-builder /src/tools/observer/server ./server
@@ -30,19 +41,57 @@ EXPOSE 7390
 ENTRYPOINT ["node", "/srv/observer/server.js"]
 CMD ["--host", "0.0.0.0", "--port", "7390", "--team-url", "http://awr-server:9908", "--proxy-team-api"]
 
-FROM rust:1.93-slim-bookworm AS server-builder
+FROM --platform=$BUILDPLATFORM rust:1.93-slim-bookworm AS server-builder
+ARG TARGETARCH
 WORKDIR /src
-RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    HOST_ARCH="$(dpkg --print-architecture)"; \
+    apt-get update; \
+    if [ "$TARGETARCH" = "amd64" ] && [ "$HOST_ARCH" != "amd64" ]; then \
+      apt-get install -y --no-install-recommends pkg-config ca-certificates gcc-x86-64-linux-gnu libc6-dev-amd64-cross; \
+      rustup target add x86_64-unknown-linux-gnu; \
+    elif [ "$TARGETARCH" = "arm64" ] && [ "$HOST_ARCH" != "arm64" ]; then \
+      apt-get install -y --no-install-recommends pkg-config ca-certificates gcc-aarch64-linux-gnu libc6-dev-arm64-cross; \
+      rustup target add aarch64-unknown-linux-gnu; \
+    else \
+      apt-get install -y --no-install-recommends pkg-config ca-certificates; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY vendor ./vendor
-RUN cargo build --release --locked -p awr-server --features tls
+RUN set -eux; \
+    HOST_ARCH="$(dpkg --print-architecture)"; \
+    if [ "$TARGETARCH" = "amd64" ] && [ "$HOST_ARCH" != "amd64" ]; then \
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+      CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+      AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
+      cargo build --release --locked --target x86_64-unknown-linux-gnu -p awr-server --features tls; \
+      cp /src/target/x86_64-unknown-linux-gnu/release/awr-server /src/awr-server-bin; \
+    elif [ "$TARGETARCH" = "arm64" ] && [ "$HOST_ARCH" != "arm64" ]; then \
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+      CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+      AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+      cargo build --release --locked --target aarch64-unknown-linux-gnu -p awr-server --features tls; \
+      cp /src/target/aarch64-unknown-linux-gnu/release/awr-server /src/awr-server-bin; \
+    else \
+      cargo build --release --locked -p awr-server --features tls; \
+      cp /src/target/release/awr-server /src/awr-server-bin; \
+    fi
 
 FROM debian:bookworm-slim AS awr-server
+ARG AWR_VERSION=dev
+ARG AWR_REVISION=unknown
+LABEL org.opencontainers.image.title="AWR Team Server" \
+      org.opencontainers.image.description="AWR Team HTTP/MCP/OAuth coordinator with PostgreSQL TLS support." \
+      org.opencontainers.image.source="https://github.com/originoneai/awr" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${AWR_VERSION}" \
+      org.opencontainers.image.revision="${AWR_REVISION}"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --home /srv/awr awr
 WORKDIR /srv/awr
-COPY --from=server-builder /src/target/release/awr-server /usr/local/bin/awr-server
+COPY --from=server-builder /src/awr-server-bin /usr/local/bin/awr-server
 USER awr
 EXPOSE 9908
 ENTRYPOINT ["/usr/local/bin/awr-server"]
