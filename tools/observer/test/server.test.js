@@ -46,6 +46,16 @@ test('HTML responses carry distinct nonces in both CSP and served markup', async
   assert.notEqual(firstNonce, secondNonce);
 });
 
+test('HTML responses inject window.__AWR_AUTH_MODE__ without corrupting the property name', async () => {
+  const res = await fetch(`${base}/`);
+  const html = await res.text();
+  assert.equal(res.status, 200);
+  assert.match(html, /window\.__AWR_AUTH_MODE__ = "(?:live|demo)"/);
+  assert.ok(!html.includes('__AWR_AUTH_MODE_VALUE__'));
+  assert.ok(!html.includes('window.live ='));
+  assert.ok(!html.includes('window.demo ='));
+});
+
 test('owner brand images and root icons are same-origin static assets allowed by CSP', async () => {
   const index = await fetch(`${base}/`);
   const html = await index.text();

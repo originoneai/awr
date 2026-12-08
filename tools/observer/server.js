@@ -407,7 +407,7 @@ const sirv = require('sirv');
 /** The built index.html carries these tokens; each response gets a fresh nonce. */
 const NONCE_ATTR_TOKEN = '__CSP_NONCE_ATTR__';
 const NONCE_VALUE_TOKEN = '__CSP_NONCE_VALUE__';
-const AUTH_MODE_TOKEN = '__AWR_AUTH_MODE__';
+const AUTH_MODE_VALUE_TOKEN = '__AWR_AUTH_MODE_VALUE__';
 
 function cspHeader(nonce) {
   return [
@@ -459,7 +459,7 @@ function serveIndex(res) {
       .join(nonce)
       .split(NONCE_VALUE_TOKEN)
       .join(nonce)
-      .split(AUTH_MODE_TOKEN)
+      .split(AUTH_MODE_VALUE_TOKEN)
       .join(authMode);
     res.writeHead(200, {
       'content-type': 'text/html; charset=utf-8',
