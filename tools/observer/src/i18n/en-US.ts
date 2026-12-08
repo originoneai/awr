@@ -1299,6 +1299,9 @@ const enUS: Messages = {
       pendingFrom: 'Waiting for {{name}}', pendingFromUnknown: 'Source not provided', pendingAgeDays: 'Waiting {{count}} days', pendingAgeToday: 'today', pendingAgeDaysAgo: '{{count}} days ago',
       taskOpenFallback: 'Open the related task', memberUnknownTitle: 'Current member unknown', memberUnknownDescription: 'Your member identity was not read, so the page does not guess which tasks belong to you.',
       notOpenTitle: 'This perspective is not open yet', notOpenDescription: 'My work and Department projects are available now. Use the perspective switcher to change views.',
+      quickActionsPlan: 'Open project work plan', quickActionsPlanWithCount: 'View project tasks ({{count}})',
+      quickActionsConnectAgent: 'Connect my Agent', quickActionsAllProjects: 'Browse all projects',
+      selectProjectOpen: 'Open workbench',
     },
     department: {
       heading: 'Department projects',

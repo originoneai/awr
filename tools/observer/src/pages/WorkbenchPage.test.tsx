@@ -304,8 +304,26 @@ describe('project scope selection', () => {
     });
     renderWorkbench();
     expect(await screen.findByTestId('workbench-select-project')).toBeTruthy();
+    expect(screen.getAllByTestId('workbench-project-choice').length).toBe(2);
     expect(screen.getByRole('link', { name: '去选择项目' })).toBeTruthy();
     expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).includes('/api/team/overview-model'))).toBe(false);
+  });
+
+  it('shows quick navigation actions in calm state when no items are waiting for the viewer', async () => {
+    const base = myWorkInput();
+    stubModel({
+      ...base,
+      decisions: { coverage: 'complete', items: [] },
+      reviewRounds: { coverage: 'complete', items: [] },
+      handoffs: { coverage: 'complete', items: [] },
+      approvals: { coverage: 'complete', items: [] },
+    });
+    renderWorkbench();
+    expect(await screen.findByTestId('workbench-frame')).toBeTruthy();
+    const actions = screen.getByTestId('workbench-quick-actions');
+    expect(actions.textContent).toContain('查看项目任务');
+    expect(actions.textContent).toContain('接入我的 Agent');
+    expect(actions.textContent).toContain('浏览全部项目');
   });
 
 });

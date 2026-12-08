@@ -146,13 +146,184 @@ pub(super) async fn read(
     )
 }
 
+const PROJECT_ROUNDS: &str = "WITH rounds AS (
+    SELECT r.id,r.work_id,r.round_index,r.state,r.bundle_hash,r.contract_hash,r.artifact_digest,
+        COALESCE(r.requested_reviewer, jsonb_build_object('kind','role','role','reviewer')) AS requested_reviewer,
+        (extract(epoch FROM r.created_at)*1000)::bigint AS opened_at_unix_ms,
+        row_number() OVER (PARTITION BY r.work_id ORDER BY r.round_index,r.id) AS position,
+        r.evidence_id IS NULL OR e.id IS NOT NULL AS readable,
+        r.contract_hash=c.contract_hash AS contract_matches_current,
+        d.id AS decision_id,d.decision,d.reviewer_actor_id,d.reviewer_person_id,
+        d.approval_basis,d.reason,(extract(epoch FROM d.created_at)*1000)::bigint AS decided_at
+    FROM awr_team.review_rounds r
+    JOIN awr_team.work_contracts c ON c.tenant_id=r.tenant_id AND c.project_id=r.project_id
+      AND c.snapshot_id=$3 AND c.scope_id='main' AND c.work_id=r.work_id
+    JOIN awr_team.workstream_snapshot_ownership o ON o.tenant_id=c.tenant_id AND o.project_id=c.project_id
+      AND o.snapshot_id=c.snapshot_id AND o.scope_id=c.scope_id AND o.work_id=c.work_id
+    LEFT JOIN awr_team.evidence e ON e.tenant_id=r.tenant_id AND e.project_id=r.project_id
+      AND e.id=r.evidence_id AND e.work_id=r.work_id
+    LEFT JOIN LATERAL (
+      SELECT d.* FROM awr_team.review_decisions d
+      WHERE d.tenant_id=r.tenant_id AND d.project_id=r.project_id AND d.review_round_id=r.id
+        AND d.work_id=r.work_id AND d.bundle_hash=r.bundle_hash
+      ORDER BY d.created_at DESC,d.id DESC LIMIT 1
+    ) d ON true
+    WHERE r.tenant_id=$1 AND r.project_id=$2
+      AND (o.workstream_id=ANY($4) OR EXISTS (
+        SELECT 1 FROM unnest($5::text[],$6::text[]) allowed(work_id,workstream_id)
+        WHERE allowed.work_id=r.work_id AND allowed.workstream_id=o.workstream_id))
+      AND ($7::text IS NULL OR r.work_id=$7)
+      AND ($8::text IS NULL OR o.workstream_id=$8)
+)";
+
+/// Project-wide paginated review rounds across all authorized workstreams (avoids N+1 per-work reads).
+pub(super) async fn list_project(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    q: &WorkstreamQuery,
+) -> PgResult<Value> {
+    let bound = if let Some(work) = &q.work_id {
+        let (binding, _) = work_binding(tx, tenant, project, auth, work).await?;
+        if q.workstream_id
+            .is_some_and(|id| id != binding.workstream_id)
+        {
+            return Err(PgError::Forbidden);
+        }
+        Some(binding.workstream_id)
+    } else {
+        q.workstream_id
+    };
+    if let Some(stream) = bound {
+        auth.access
+            .authorize(&auth.catalog, stream, WorkstreamAction::Read)
+            .map_err(|_| PgError::Forbidden)?;
+    }
+    let (streams, tasks, task_streams) = navigation::visible_work_scope(auth);
+    let stream = bound.map(|id| id.to_string());
+    let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
+        &tenant,
+        &project,
+        &auth.snapshot,
+        &streams,
+        &tasks,
+        &task_streams,
+        &q.work_id,
+        &stream,
+    ];
+    let stamp = tx
+        .query_one(
+            &format!(
+                "{PROJECT_ROUNDS} SELECT count(*),
+                md5(COALESCE(string_agg(jsonb_build_array(work_id,id,round_index,readable,
+                  CASE WHEN readable THEN jsonb_build_array(state,bundle_hash,contract_hash,artifact_digest,
+                    contract_matches_current,requested_reviewer,opened_at_unix_ms,decision_id,decision,
+                    reviewer_actor_id,reviewer_person_id,approval_basis,md5(reason),decided_at)
+                  ELSE NULL END)::text,E'\\n' ORDER BY work_id,round_index,id),'')),
+                (extract(epoch FROM transaction_timestamp())*1000)::bigint FROM rounds"
+            ),
+            params,
+        )
+        .await?;
+    let revision: String = stamp.get(1);
+    let binding = hash(&json!({
+        "domain": "awr-review-rounds-list-v1",
+        "reader": auth.binding,
+        "snapshot": auth.snapshot,
+        "epoch": auth.epoch,
+        "grants": auth.grant_versions,
+        "scope": auth.navigation_read_scope,
+        "work": q.work_id,
+        "stream": stream,
+        "revision": revision,
+    }))?;
+    let c = cursor(q, &binding)?;
+    if !c.key.is_empty() || c.index < -1 {
+        return Err(PgError::CursorExpired);
+    }
+    let offset = i64::from(c.index) + 1;
+    let total: i64 = stamp.get(0);
+    if offset > total {
+        return Err(PgError::CursorExpired);
+    }
+    let limit = i64::from(q.limit.unwrap_or(50));
+    let page_limit = limit + 1;
+    let mut page_params = params.to_vec();
+    page_params.extend([
+        &offset as &(dyn tokio_postgres::types::ToSql + Sync),
+        &page_limit,
+    ]);
+    let rows = tx
+        .query(
+            &format!(
+                "{PROJECT_ROUNDS} SELECT * FROM rounds ORDER BY work_id,round_index,id OFFSET $9 LIMIT $10"
+            ),
+            &page_params,
+        )
+        .await?;
+    let more = rows.len() > limit as usize;
+    let items: Vec<Value> = rows
+        .iter()
+        .take(limit as usize)
+        .map(|row| {
+            let mut item = summary(row);
+            item["work_id"] = json!(row.get::<_, String>("work_id"));
+            item
+        })
+        .collect();
+    let next = if more {
+        next_cursor(
+            &binding,
+            "",
+            0,
+            i32::try_from(offset + limit - 1).map_err(|_| PgError::ResponseTooLarge)?,
+        )
+    } else {
+        Value::Null
+    };
+    let response = json!({
+        "protocol_version": 1,
+        "scope_id": "main",
+        "selection_basis": "project",
+        "coordinator_epoch": auth.epoch,
+        "project_status": auth.project_status,
+        "source_snapshot_id": auth.snapshot,
+        "project_revision": auth.revision.to_string(),
+        "data": {
+            "work_id": q.work_id,
+            "workstream_id": stream,
+            "items": items,
+            "total": total,
+            "next_cursor": next,
+            "truncated": more,
+            "count_scope": "authorized_matches",
+            "execution_authorized": false,
+            "as_of": {
+                "at_unix_ms": stamp.get::<_, i64>(2),
+                "source_snapshot_id": auth.snapshot,
+                "project_revision": auth.revision.to_string(),
+                "rounds_revision": revision,
+            }
+        }
+    });
+    if serde_json::to_vec(&response)
+        .map_err(|_| PgError::SourceDivergence)?
+        .len()
+        > q.max_context_bytes.unwrap_or(262144)
+    {
+        return Err(PgError::ResponseTooLarge);
+    }
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn queue_query_selectors_are_bounded_and_operation_specific() {
-        for op in ["review.queue", "team.reviewers"] {
+        for op in ["review.queue", "team.reviewers", "review.rounds.list"] {
             let q: WorkstreamQuery = serde_json::from_value(
                 json!({"protocol_version":1,"op":op,"limit":10,"max_context_bytes":65536}),
             )

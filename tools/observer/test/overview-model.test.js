@@ -735,3 +735,119 @@ test('overview-model preserves authoritative freshness when live audit.developme
   assert.equal(round.independent, true);
   assert.ok(round.authorPersonId && round.authorPersonId !== round.reviewerPersonId);
 });
+
+test('overview-model uses single project-wide review.rounds.list and approvals.list when advertised in capabilities', async (t) => {
+  const manyTasks = Array.from({ length: 60 }, (_, idx) => ({
+    ...realWorkListItem(),
+    work_id: `W-${String(idx + 1).padStart(3, '0')}`,
+    title: `Task ${idx + 1}`,
+  }));
+  const { call, state } = await modelFixture(t, (query, st) => {
+    if (query.op === 'capabilities') {
+      return {
+        body: {
+          ...CAPABILITIES_SAMPLE,
+          queries: ['workstreams.list', 'work.list', 'review.rounds.list', 'approvals.list'],
+        },
+      };
+    }
+    if (query.op === 'work.list') {
+      return {
+        body: {
+          ...envelope(st, query),
+          data: {
+            items: manyTasks,
+            total: manyTasks.length,
+            next_cursor: null,
+            truncated: false,
+            execution_authorized: false,
+            as_of: asOf(st),
+          },
+        },
+      };
+    }
+    if (query.op === 'review.rounds.list') {
+      return {
+        body: {
+          ...envelope(st, query),
+          data: {
+            work_id: null,
+            workstream_id: null,
+            items: [{
+              work_id: 'W-001',
+              round_id: 'round-proj-1',
+              round_index: 1,
+              round_position: 1,
+              readable: true,
+              reason: null,
+              state: 'approved',
+              bundle_hash: 'a'.repeat(64),
+              contract_hash: 'b'.repeat(64),
+              contract_matches_current: true,
+              artifact_digest: 'c'.repeat(64),
+              reviewer_role: 'independent_reviewer',
+              role_basis: 'recorded_approval_basis',
+              reviewer_actor_id: 'reviewer-actor',
+              reviewer_person_id: 'reviewer',
+              decision: 'approve',
+              decided_at_unix_ms: AT,
+              opened_at_unix_ms: AT - 1000,
+              reason_first_line: 'Approved',
+              missing: Object.fromEntries([
+                'state', 'bundle_hash', 'contract_hash', 'contract_matches_current', 'artifact_digest',
+                'reviewer_role', 'role_basis', 'reviewer_actor_id', 'reviewer_person_id', 'decision',
+                'decided_at_unix_ms', 'reason_first_line',
+              ].map((key) => [key, null])),
+            }],
+            total: 1,
+            next_cursor: null,
+            truncated: false,
+            count_scope: 'authorized_matches',
+            execution_authorized: false,
+            as_of: asOf(st, { rounds_revision: 'd'.repeat(32) }),
+          },
+        },
+      };
+    }
+    if (query.op === 'approvals.list') {
+      return {
+        body: {
+          ...envelope(st, query),
+          data: {
+            workstream_id: null,
+            items: [{
+              approval_id: 'lesson:L-1',
+              source_id: 'L-1',
+              kind: 'lesson-confirmation',
+              recipient_person_id: CAPABILITIES_SAMPLE.identity.person_id,
+              title: 'Cache invalidation lesson',
+              since_unix_ms: AT - 5000,
+            }],
+            total: 1,
+            next_cursor: null,
+            truncated: false,
+            count_scope: 'authorized_matches',
+            execution_authorized: false,
+            as_of: asOf(st, { approvals_revision: 'e'.repeat(64) }),
+          },
+        },
+      };
+    }
+    return undefined;
+  });
+
+  const result = await call();
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.freshness.authoritative.status, 'measured', JSON.stringify(result.freshness));
+  assert.equal(result.input.reviewRounds.coverage, 'complete');
+  assert.equal(result.input.reviewRounds.items.length, 1);
+  assert.equal(result.input.reviewRounds.items[0].taskId, 'W-001');
+  assert.equal(result.input.approvals.coverage, 'complete');
+  assert.equal(result.input.approvals.items.length, 1);
+  assert.equal(result.input.approvals.items[0].kind, 'lesson-confirmation');
+  assert.equal(result.input.approvals.items[0].recipientPersonId, CAPABILITIES_SAMPLE.identity.person_id);
+  // Zero per-work review.rounds calls: 60 tasks stayed well inside the 48-read budget!
+  assert.equal(state.calls.filter((q) => q.op === 'review.rounds').length, 0);
+  assert.equal(state.calls.filter((q) => q.op === 'review.rounds.list').length, 1);
+  assert.equal(state.calls.filter((q) => q.op === 'approvals.list').length, 1);
+});

@@ -57,6 +57,8 @@ interface WorkbenchFrameProps {
   projectName: string;
   /** Display names of the projects the viewer can read, keyed by project key. */
   projectTitles?: Readonly<Record<string, string>>;
+  /** Total tasks read in the current project so calm-state actions can guide the user cleanly. */
+  projectTaskCount?: number;
   freshness?: TeamFreshness;
   readAtUnixMs?: number;
   /** The display clock (AWR-PPO-079): the read's derivation clock walked forward. Ages on
@@ -101,7 +103,7 @@ function zonedDay(unixMs: number, timeZone: string, language: string): { month: 
 }
 
 /** The four perspectives reuse this frame; this PR supplies only the My Work configuration. */
-export function WorkbenchFrame({ model, projectKey, projectName, projectTitles, freshness, readAtUnixMs, referenceUnixMs, state }: WorkbenchFrameProps) {
+export function WorkbenchFrame({ model, projectKey, projectName, projectTitles, projectTaskCount, freshness, readAtUnixMs, referenceUnixMs, state }: WorkbenchFrameProps) {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -620,7 +622,39 @@ export function WorkbenchFrame({ model, projectKey, projectName, projectTitles, 
             empty={model.pending.count === null ? (
               <EmptyState title={t('workbench.home.railUnknownTitle')} description={t('workbench.home.railUnknownDescription')} />
             ) : (
-              <EmptyState title={t('workbench.home.railEmptyTitle')} description={t('workbench.home.railEmptyDescription')} />
+              <div className="obs-workbench-calm-rail">
+                <EmptyState title={t('workbench.home.railEmptyTitle')} description={t('workbench.home.railEmptyDescription')} />
+                <div className="obs-workbench-quick-actions" data-testid="workbench-quick-actions">
+                  <button
+                    type="button"
+                    className="obs-workbench-action obs-workbench-action--primary"
+                    data-testid="workbench-action-plan"
+                    onClick={() => navigate(`/projects/${encodeURIComponent(projectKey)}?tab=plan`)}
+                  >
+                    {typeof projectTaskCount === 'number' && projectTaskCount > 0
+                      ? t('workbench.home.quickActionsPlanWithCount', { count: projectTaskCount })
+                      : t('workbench.home.quickActionsPlan')}
+                    <DisplayIcon icon={ArrowRightIcon} />
+                  </button>
+                  <button
+                    type="button"
+                    className="obs-workbench-action"
+                    data-testid="workbench-action-agent"
+                    onClick={() => navigate(`/agent-connect?scope=${encodeURIComponent(projectKey)}`)}
+                  >
+                    <DisplayIcon icon={BotIcon} />
+                    {t('workbench.home.quickActionsConnectAgent')}
+                  </button>
+                  <button
+                    type="button"
+                    className="obs-workbench-action"
+                    data-testid="workbench-action-projects"
+                    onClick={() => navigate('/projects')}
+                  >
+                    {t('workbench.home.quickActionsAllProjects')}
+                  </button>
+                </div>
+              </div>
             )}
           />
         </div>

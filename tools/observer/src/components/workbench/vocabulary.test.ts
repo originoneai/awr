@@ -39,7 +39,7 @@ describe('workbench vocabulary and verdict rule table', () => {
     const deptModelCount = Object.keys(flatten(departmentVocabulary('zh-CN'))).length;
     const count = homeCount + modelCount + deptHomeCount + deptModelCount;
     console.log(`Reviewed workbench sentence pairs: ${count} (home ${homeCount}, model ${modelCount}, deptHome ${deptHomeCount}, deptModel ${deptModelCount})`);
-    expect(homeCount + modelCount).toBe(161);
+    expect(homeCount + modelCount).toBe(166);
     expect(deptHomeCount).toBeGreaterThan(0);
     expect(deptModelCount).toBeGreaterThan(0);
   });
