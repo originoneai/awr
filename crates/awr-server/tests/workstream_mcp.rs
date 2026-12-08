@@ -1370,7 +1370,7 @@ async fn query_contract_diagnostics_match_http_and_mcp_and_corrected_reads_succe
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let mut http: Value = response.json().await.unwrap();
         // The HTTP and MCP reads are separate transactions; each list item's
-        // execution-liveness as-of time is its own measurement, so zero those
+        // per-read summary as-of times are their own measurement, so zero those
         // before comparing the payloads.
         for result in [&mut http, &mut read] {
             let count = result["data"]["items"]
@@ -1378,10 +1378,15 @@ async fn query_contract_diagnostics_match_http_and_mcp_and_corrected_reads_succe
                 .map(|a| a.len())
                 .unwrap_or(0);
             for index in 0..count {
-                if let Some(time) = result.pointer_mut(&format!(
-                    "/data/items/{index}/summary/execution/as_of_unix_ms"
-                )) {
-                    *time = json!(0);
+                for field in ["execution", "acceptance_count", "external_wait"] {
+                    if let Some(time) = result
+                        .pointer_mut(&format!(
+                            "/data/items/{index}/summary/{field}/as_of_unix_ms"
+                        ))
+                        .filter(|v| v.is_i64())
+                    {
+                        *time = json!(0);
+                    }
                 }
             }
         }

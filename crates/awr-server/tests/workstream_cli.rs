@@ -186,6 +186,9 @@ fn now_ms() -> i64 {
 
 fn normalize_measured_time(result: &mut Value, path: &str, start: i64, end: i64) {
     if let Some(time) = result.pointer_mut(path) {
+        if time.is_null() {
+            return;
+        }
         let measured = time.as_i64().expect("observed read time");
         assert!(
             (start - 2000..=end + 2000).contains(&measured),
@@ -205,13 +208,13 @@ fn assert_same_facts(mut cli: Value, mut mcp: Value, start: i64, end: i64) {
         "/data/observation/observed_at_unix_ms".to_string(),
         "/data/observation/collaboration/source_state/query_started_at_unix_ms".to_string(),
     ];
-    // List-summary execution liveness is measured per read transaction, so the
+    // List-summary per-read fields are measured per transaction, so the
     // CLI and MCP passes carry their own as-of time for every item.
     if let Some(items) = cli.pointer("/data/items").and_then(Value::as_array) {
         for index in 0..items.len() {
-            paths.push(format!(
-                "/data/items/{index}/summary/execution/as_of_unix_ms"
-            ));
+            for field in ["execution", "acceptance_count", "external_wait"] {
+                paths.push(format!("/data/items/{index}/summary/{field}/as_of_unix_ms"));
+            }
         }
     }
     for path in &paths {
