@@ -3,11 +3,48 @@ import enUS from 'antd/locale/en_US';
 import zhCN from 'antd/locale/zh_CN';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Outlet, ScrollRestoration } from 'react-router';
+import { Navigate, Outlet, ScrollRestoration, useLocation, useSearchParams } from 'react-router';
 import { AppShell } from './components/AppShell';
 import { CraftThemeProvider } from './components/CraftThemeProvider';
-import { RevocationProvider } from './lib/revocation';
+import { AuthSessionProvider, buildLoginPath, safeReturnTo, useAuthSession } from './lib/auth-session';
+import { RevocationProvider, useRevocation } from './lib/revocation';
 import { ScopeProvider } from './lib/scope';
+
+function RootShellGate() {
+  const location = useLocation();
+  const [searchParams] = useSearchParams();
+  const { revoked } = useRevocation();
+  const auth = useAuthSession();
+
+  if (location.pathname === '/login') {
+    if (auth.status === 'authenticated' && !revoked) {
+      return <Navigate to={safeReturnTo(searchParams.get('return_to'))} replace />;
+    }
+    return (
+      <>
+        <Outlet />
+        <ScrollRestoration />
+      </>
+    );
+  }
+
+  if (auth.status === 'unauthenticated') {
+    return <Navigate to={buildLoginPath(location.pathname, location.search)} replace />;
+  }
+
+  if (auth.status === 'checking') {
+    return <div className="auth-checking-canvas" data-testid="auth-checking" />;
+  }
+
+  return (
+    <>
+      <AppShell>
+        <Outlet />
+      </AppShell>
+      <ScrollRestoration />
+    </>
+  );
+}
 
 export function antdLocale(language: string) {
   return language === 'zh-CN' ? zhCN : enUS;
@@ -34,12 +71,11 @@ export function RootLayout() {
       <CraftThemeProvider>
         <AntdApp>
           <RevocationProvider>
-            <ScopeProvider>
-              <AppShell>
-                <Outlet />
-              </AppShell>
-              <ScrollRestoration />
-            </ScopeProvider>
+            <AuthSessionProvider>
+              <ScopeProvider>
+                <RootShellGate />
+              </ScopeProvider>
+            </AuthSessionProvider>
           </RevocationProvider>
         </AntdApp>
       </CraftThemeProvider>

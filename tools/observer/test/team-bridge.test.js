@@ -1303,3 +1303,30 @@ test('live bridge proxies SSO providers, start redirect, and callback cookie rew
     await upstream.close();
   }
 });
+
+test('GET /api/team/auth/session reports live authentication state without leaking credentials', async () => {
+  let authed = false;
+  const upstream = await startMockUpstream((request, response) => {
+    if (request.url === '/v1/web/session') {
+      response.writeHead(authed ? 200 : 401, { 'content-type': 'application/json' });
+      response.end(JSON.stringify(authed ? { session_id: 'ws_1', expires_at_ms: 9999999999 } : { error: 'Unauthenticated' }));
+      return;
+    }
+    response.writeHead(404);
+    response.end();
+  });
+  const bridge = await startLiveBridge(upstream.base);
+  try {
+    const unauthRes = await req(bridge.base, 'GET', '/api/team/auth/session');
+    assert.equal(unauthRes.status, 200);
+    assert.deepEqual(unauthRes.json, { ok: true, mode: 'live', authenticated: false });
+
+    authed = true;
+    const authRes = await req(bridge.base, 'GET', '/api/team/auth/session');
+    assert.equal(authRes.status, 200);
+    assert.deepEqual(authRes.json, { ok: true, mode: 'live', authenticated: true });
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
+});

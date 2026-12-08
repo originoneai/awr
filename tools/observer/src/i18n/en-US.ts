@@ -1467,6 +1467,23 @@ const enUS: Messages = {
     done: 'Done',
     failed: 'The action could not be completed. Try again',
   },
+  login: {
+    title: 'Sign in to AWR Team',
+    subtitle: 'Coordinate AI delivery teams with verified progress and key decisions',
+    passphrasePlaceholder: 'Enter your team access passphrase',
+    passphraseHelp: 'You will be returned to your previous page after signing in.',
+    showPassphrase: 'Show access passphrase',
+    hidePassphrase: 'Hide access passphrase',
+    showLabel: 'Show',
+    hideLabel: 'Hide',
+    emptyPassphrase: 'Enter an access passphrase to sign in',
+    invalidPassphrase: 'That access passphrase was not accepted. Check it and try again',
+    submitting: 'Signing in…',
+    success: 'Signed in',
+    goToLogin: 'Sign in',
+    footnoteWithSso: 'Sign in with an external account or use a team access passphrase.',
+    footnotePassphraseOnly: 'Access passphrases are issued by a team administrator. Ask an administrator to enable external account sign-in.',
+  },
   display: {
     pageHeader: { back: 'Back' },
     empty: {

@@ -407,6 +407,7 @@ const sirv = require('sirv');
 /** The built index.html carries these tokens; each response gets a fresh nonce. */
 const NONCE_ATTR_TOKEN = '__CSP_NONCE_ATTR__';
 const NONCE_VALUE_TOKEN = '__CSP_NONCE_VALUE__';
+const AUTH_MODE_TOKEN = '__AWR_AUTH_MODE__';
 
 function cspHeader(nonce) {
   return [
@@ -451,12 +452,15 @@ function serveIndex(res) {
       return;
     }
     const nonce = crypto.randomBytes(16).toString('base64');
+    const authMode = teamBridge.TEAM.live && !teamBridge.TEAM.teamBinding ? 'live' : 'demo';
     const html = buf
       .toString('utf8')
       .split(NONCE_ATTR_TOKEN)
       .join(nonce)
       .split(NONCE_VALUE_TOKEN)
-      .join(nonce);
+      .join(nonce)
+      .split(AUTH_MODE_TOKEN)
+      .join(authMode);
     res.writeHead(200, {
       'content-type': 'text/html; charset=utf-8',
       ...securityHeaders(nonce),
