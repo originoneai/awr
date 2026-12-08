@@ -346,6 +346,11 @@ where
             post(planning_outcome),
         )
         .layer(DefaultBodyLimit::max(65536))
+        .merge(
+            Router::new()
+                .route("/v1/projects/{project}/bootstrap", post(bootstrap_project))
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .with_state(state.clone());
     router = router.merge(mcp::router(state.clone()));
     router = router.merge(web::router(state.clone()));
@@ -505,6 +510,61 @@ async fn create_project(
                 serde_json::to_value(receipt).expect("create project receipt serializes"),
             )
         }
+        Ok(Err(error)) => error_response(error),
+        Err(_) => unavailable(),
+    }
+}
+
+async fn bootstrap_project(
+    State(state): State<Arc<StateData>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !allowed_request(&state, &headers) {
+        return denied();
+    }
+    let Some(token) = bearer(&headers) else {
+        return denied();
+    };
+    let Some(project) = state.projects.resolve(&state.store, &key).await else {
+        return denied();
+    };
+    if let Ok(raw) = serde_json::from_slice::<Value>(&body) {
+        if reject_forged_authority_fields(&raw).is_err() {
+            return denied();
+        }
+    }
+    let parsed: awr_team_pg::BootstrapProjectRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return error_response(PgError::invalid_command_fields()),
+    };
+    if parsed.validate().is_err() {
+        return error_response(PgError::invalid_command_fields());
+    }
+    let Ok(_permit) = state.permits.try_acquire() else {
+        return response(StatusCode::SERVICE_UNAVAILABLE, json!({"code":"Busy"}));
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(60),
+        audited(&state, &project, token, "project.bootstrap", None, async {
+            let receipt = state
+                .store
+                .source()
+                .bootstrap_initial_ledger(
+                    &project.tenant_id,
+                    &project.project_id,
+                    token,
+                    &parsed,
+                    state.managed_sources_dir.as_deref(),
+                )
+                .await?;
+            Ok(serde_json::to_value(receipt).expect("bootstrap receipt serializes"))
+        }),
+    )
+    .await;
+    match result {
+        Ok(Ok(value)) => response(StatusCode::OK, value),
         Ok(Err(error)) => error_response(error),
         Err(_) => unavailable(),
     }

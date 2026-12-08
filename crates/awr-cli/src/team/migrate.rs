@@ -249,7 +249,7 @@ struct BatchApplyOutcome {
     replayed: bool,
 }
 
-struct ResolvedRemoteTarget {
+pub(super) struct ResolvedRemoteTarget {
     project_key: String,
     client: TeamClient,
 }
@@ -413,7 +413,7 @@ fn validate_project_key(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn validate_request_id(raw: &str) -> Result<String> {
+pub(super) fn validate_request_id(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 80
@@ -428,7 +428,7 @@ fn validate_request_id(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn build_project_url(base: &Url, project_key: &str, suffix: &str) -> Result<Url> {
+pub(super) fn build_project_url(base: &Url, project_key: &str, suffix: &str) -> Result<Url> {
     let mut url = base.clone();
     let prefix = url.path().trim_end_matches('/').to_string();
     url.set_path(&prefix);
@@ -566,7 +566,7 @@ fn matches_status_filter(status: WorkStatus, filter: MigrateStatusFilter) -> boo
     }
 }
 
-fn build_migration_plan(
+pub(super) fn build_migration_plan(
     root: &Path,
     args: &MigrateArgs,
     target_workstream: &str,
@@ -1204,7 +1204,11 @@ fn inspect_remote_target(
     }
 }
 
-fn export_provenance_bundle(root: &Path, bundle_dir: &Path, plan: &MigrationPlan) -> Result<()> {
+pub(super) fn export_provenance_bundle(
+    root: &Path,
+    bundle_dir: &Path,
+    plan: &MigrationPlan,
+) -> Result<()> {
     let resolved_dir = if bundle_dir.is_absolute() {
         bundle_dir.to_path_buf()
     } else {

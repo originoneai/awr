@@ -13,6 +13,8 @@ mod workstreams;
 use workstreams::SourceProjection;
 pub(crate) use workstreams::require_work_settled;
 
+#[path = "source_bootstrap.rs"]
+pub mod bootstrap;
 #[path = "source_planning.rs"]
 pub mod planning;
 #[path = "source_planning_ops.rs"]

@@ -628,7 +628,7 @@ pub fn build_initial_catalog(
     Ok(catalog)
 }
 
-fn validate_managed_sources_root(root: &Path) -> PgResult<()> {
+pub(crate) fn validate_managed_sources_root(root: &Path) -> PgResult<()> {
     if !root.is_absolute()
         || root
             .components()
@@ -641,7 +641,7 @@ fn validate_managed_sources_root(root: &Path) -> PgResult<()> {
     Ok(())
 }
 
-fn validate_path_segment(value: &str, label: &str) -> PgResult<()> {
+pub(crate) fn validate_path_segment(value: &str, label: &str) -> PgResult<()> {
     if value.is_empty()
         || value.len() > 128
         || value == "."
@@ -657,7 +657,7 @@ fn validate_path_segment(value: &str, label: &str) -> PgResult<()> {
     Ok(())
 }
 
-fn write_ledger_file_atomic(dir: &Path, relative: &str, bytes: &[u8]) -> PgResult<()> {
+pub(crate) fn write_ledger_file_atomic(dir: &Path, relative: &str, bytes: &[u8]) -> PgResult<()> {
     let target = dir.join(relative);
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)

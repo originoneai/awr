@@ -287,7 +287,7 @@ fn resolve_token(args: &JoinArgs, query_token: Option<&str>) -> Result<String, E
     })
 }
 
-fn safe_token_stem(raw: &str) -> String {
+pub(super) fn safe_token_stem(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
@@ -306,7 +306,7 @@ fn safe_token_stem(raw: &str) -> String {
     }
 }
 
-fn write_credential_file(path: &Path, token: &str) -> Result<(), Error> {
+pub(super) fn write_credential_file(path: &Path, token: &str) -> Result<(), Error> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
             Error::InvalidInput(format!(
@@ -334,7 +334,7 @@ fn write_credential_file(path: &Path, token: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn write_binding_file(path: &Path, binding: &TeamBinding) -> Result<(), Error> {
+pub(super) fn write_binding_file(path: &Path, binding: &TeamBinding) -> Result<(), Error> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
             Error::InvalidInput(format!(
@@ -354,7 +354,7 @@ fn write_binding_file(path: &Path, binding: &TeamBinding) -> Result<(), Error> {
     Ok(())
 }
 
-fn ensure_gitignore_entries(root: &Path) -> Result<bool, Error> {
+pub(super) fn ensure_gitignore_entries(root: &Path) -> Result<bool, Error> {
     let gitignore_path = root.join(".gitignore");
     let existing = if gitignore_path.is_file() {
         fs::read_to_string(&gitignore_path).map_err(|e| {
