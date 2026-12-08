@@ -1,6 +1,5 @@
 import type { QueryClient } from '@tanstack/react-query';
 import { screen, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it } from 'vitest';
 import i18n from './i18n';
 import { queryKeys } from './lib/queries';
@@ -47,76 +46,54 @@ afterEach(async () => {
 });
 
 describe('shell data source and demo facts', () => {
-  it('derives all four perspective buttons from canonical facts and explains synthetic reads', async () => {
-    const user = userEvent.setup();
-    const { fetchMock } = setup(CANONICAL_SHELL);
+  it('derives all four perspective buttons from canonical facts without rendering a redundant data-source button', async () => {
+    setup(CANONICAL_SHELL);
     expect((await screen.findByTestId('shell-demo-note')).textContent).toBe('示例数据，全部是合成的');
     expect(screen.getByText('视角', { selector: '.shell-perspective-caption > span' })).toBeTruthy();
     expect(screen.getAllByRole('button', { name: /^(做事的人|小组负责人|部门负责人|最高层)$/ })).toHaveLength(4);
-
-    const trigger = screen.getByTestId('data-source-trigger');
-    const callsBefore = fetchMock.mock.calls.length;
-    await user.click(trigger);
-    const explanation = await screen.findByTestId('data-source-explanation');
-    expect(explanation.textContent).toContain('这一页读取的是演示数据，全部是合成的');
-    expect(explanation.textContent).toContain('只读');
-    expect(explanation.querySelectorAll('button, a, input, select, textarea')).toHaveLength(0);
-    expect(fetchMock.mock.calls.length).toBe(callsBefore);
+    expect(screen.queryByTestId('data-source-trigger')).toBeNull();
+    expect(screen.queryByText('数据来源')).toBeNull();
   });
 
-  it('keeps the controls on another page and uses live bridge facts without a demo note', async () => {
-    const user = userEvent.setup();
+  it('keeps live bridge facts without a demo note or data-source button on other pages', async () => {
     const { queryClient } = setup({ ok: true, source: 'live', perspective: null }, '/projects');
-    expect(await screen.findByTestId('data-source-trigger')).toBeTruthy();
     await shellReadSettled(queryClient);
     expect(screen.queryByTestId('shell-demo-note')).toBeNull();
     expect(screen.queryByTestId('perspective-switcher')).toBeNull();
-    await user.click(screen.getByTestId('data-source-trigger'));
-    expect((await screen.findByTestId('data-source-explanation')).textContent)
-      .toContain('这一页读取的是线上项目的当前记录');
+    expect(screen.queryByTestId('data-source-trigger')).toBeNull();
   });
 
   it('does not guess the source when its bridge read fails', async () => {
-    const user = userEvent.setup();
     const { fetchMock, queryClient } = setup(undefined);
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     await shellReadSettled(queryClient);
     expect(screen.queryByTestId('shell-demo-note')).toBeNull();
     expect(screen.queryByTestId('perspective-switcher')).toBeNull();
-    await user.click(screen.getByTestId('data-source-trigger'));
-    expect((await screen.findByTestId('data-source-explanation')).textContent)
-      .toContain('暂时无法确认这一页的数据来源');
+    expect(screen.queryByTestId('data-source-trigger')).toBeNull();
   });
 
   it('uses product language in English and never exposes bridge field names', async () => {
-    const user = userEvent.setup();
-    setup({ ok: true, source: 'live', perspective: null });
+    const { queryClient } = setup({ ok: true, source: 'live', perspective: null });
     await i18n.changeLanguage('en-US');
-    await user.click(await screen.findByTestId('data-source-trigger'));
-    expect((await screen.findByTestId('data-source-explanation')).textContent)
-      .toContain('This page reads current records from the online project');
+    await shellReadSettled(queryClient);
+    expect(screen.queryByTestId('data-source-trigger')).toBeNull();
     expect(document.body.textContent).not.toMatch(/\b(?:undefined|null|NaN)\b/);
     expect(document.body.textContent).not.toMatch(/\b(?:source|perspective|canViewAllProjects|groupsRegistered)\b/);
   });
-  it('takes nothing from a reply that is not ok, and reads a source it does not know as unknown', async () => {
-    const user = userEvent.setup();
+  it('takes nothing from a reply that is not ok, and ignores unknown source values', async () => {
     // Not ok: the whole reply is discarded, so neither the source nor the facts it carries count.
     const notOk = setup({ ok: false, source: 'demo', perspective: CANONICAL_PERSPECTIVE });
     await shellReadSettled(notOk.queryClient);
     expect(screen.queryByTestId('shell-demo-note')).toBeNull();
     expect(screen.queryByTestId('perspective-switcher')).toBeNull();
-    await user.click(screen.getByTestId('data-source-trigger'));
-    expect((await screen.findByTestId('data-source-explanation')).textContent)
-      .toContain('暂时无法确认这一页的数据来源');
+    expect(screen.queryByTestId('data-source-trigger')).toBeNull();
     notOk.unmount();
 
     // An unknown source value is unknown on its own: no demo notice and no guessed explanation.
     const sandbox = setup({ ok: true, source: 'sandbox', perspective: null });
     await shellReadSettled(sandbox.queryClient);
     expect(screen.queryByTestId('shell-demo-note')).toBeNull();
-    await user.click(screen.getByTestId('data-source-trigger'));
-    expect((await screen.findByTestId('data-source-explanation')).textContent)
-      .toContain('暂时无法确认这一页的数据来源');
+    expect(screen.queryByTestId('data-source-trigger')).toBeNull();
   });
 
   it('discards perspective facts with an impossible count or a wrong type instead of opening a view', async () => {

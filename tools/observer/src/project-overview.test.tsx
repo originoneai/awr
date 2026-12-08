@@ -208,7 +208,7 @@ describe('ProjectOverview prototype structure and interactions', () => {
     expect(screen.getByTestId('project-verdict-sentence').hasAttribute('data-reporter-text')).toBe(true);
     expect(screen.getByTestId('project-verdict-byline').textContent).toContain('第 47 周');
     expect(screen.getByTestId('project-verdict-byline').textContent).toContain('周宁');
-    expect(screen.getByTestId('project-verdict-basis-btn').textContent).toContain('这句话的依据');
+    expect(screen.queryByTestId('project-verdict-basis-btn')).toBeNull();
 
     // 4 KPIs
     const kpiGroup = screen.getByRole('group', { name: '关键数字' });
@@ -311,21 +311,20 @@ describe('ProjectOverview prototype structure and interactions', () => {
     expect(router.state.location.search).toContain('stream=WS-FE');
   });
 
-  it('navigates to /updates/:id from verdict basis button when an update exists, and toggles inline basis when none exists', async () => {
-    const user = userEvent.setup();
-    const { router } = setupOverview();
-    await waitFor(() => expect(screen.getByTestId('project-verdict-basis-btn')).toBeTruthy());
-    await user.click(screen.getByTestId('project-verdict-basis-btn'));
-    expect(router.state.location.pathname).toBe('/updates/U-001');
+  it('omits the redundant verdict basis button with or without period updates', async () => {
+    const first = setupOverview();
+    await waitFor(() => expect(screen.getByTestId('project-verdict-sentence').textContent).toContain('接口第 3 版'));
+    expect(screen.queryByTestId('project-verdict-basis-btn')).toBeNull();
+    expect(screen.queryByTestId('project-verdict-basis')).toBeNull();
+    first.unmount();
 
-    // Without period updates: deterministic program-fact verdict + inline basis disclosure
+    // Without period updates: deterministic program-fact verdict without a redundant basis button
     vi.unstubAllGlobals();
     setupOverview({ model: makeRichModel({ periodUpdates: { coverage: 'complete', items: [] } }) });
     await waitFor(() => expect(screen.getByTestId('project-verdict-sentence').textContent).toContain('还没有一期更新'));
     expect(screen.getByTestId('project-verdict-sentence').hasAttribute('data-reporter-text')).toBe(false);
-    await user.click(screen.getByTestId('project-verdict-basis-btn'));
-    expect(await screen.findByTestId('project-verdict-basis')).toBeTruthy();
-    expect(screen.getByTestId('project-verdict-basis').textContent).toContain('没有使用模型');
+    expect(screen.queryByTestId('project-verdict-basis-btn')).toBeNull();
+    expect(screen.queryByTestId('project-verdict-basis')).toBeNull();
   });
 
   it('opens inbox detail when clicking a waiting answer card and /activity from 全部', async () => {

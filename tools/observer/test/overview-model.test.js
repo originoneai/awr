@@ -851,3 +851,116 @@ test('overview-model uses single project-wide review.rounds.list and approvals.l
   assert.equal(state.calls.filter((q) => q.op === 'review.rounds.list').length, 1);
   assert.equal(state.calls.filter((q) => q.op === 'approvals.list').length, 1);
 });
+
+test('overview-model maps enriched live work.list facts across all runtime states without unknown coverage issues', async (t) => {
+  const richItems = [
+    { id: 'W-NO-RUN', runtime: { value: null, as_of_unix_ms: null, reason: 'no_runtime' }, exec: { value: null, as_of_unix_ms: null, reason: 'no_session' }, acc: 2 },
+    { id: 'W-PLANNED', runtime: field('planned', AT), exec: { value: null, as_of_unix_ms: null, reason: 'no_session' }, acc: 1 },
+    { id: 'W-UNCLAIMED', runtime: field('unclaimed', AT), exec: field({ session_state: 'ended', last_checkpoint_at_unix_ms: AT - 1000 }, AT), acc: 2 },
+    { id: 'W-CLAIMED', runtime: field('claimed', AT), exec: field({ session_state: 'active', last_checkpoint_at_unix_ms: AT - 1000 }, AT), acc: 1 },
+    { id: 'W-IN-PROG', runtime: field('in_progress', AT), exec: { value: null, as_of_unix_ms: null, reason: 'no_session' }, acc: 1 },
+    { id: 'W-MIGRATED-DONE', runtime: field('completed', AT), exec: { value: null, as_of_unix_ms: null, reason: 'no_session' }, acc: 1 },
+    { id: 'W-EXT-WAIT', runtime: field('blocked', AT), exec: { value: null, as_of_unix_ms: null, reason: 'no_session' }, acc: 1, ext: field({ party: 'Vendor', since_unix_ms: AT - 5000 }, AT) },
+  ].map((entry) => ({
+    work_id: entry.id,
+    title: `Task ${entry.id}`,
+    workstream_id: STREAM,
+    summary: {
+      version: 1,
+      owner: field({ person_id: CAPABILITIES_SAMPLE.identity.person_id, display_name: 'Owner' }, AT),
+      phase: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      runtime: entry.runtime,
+      execution: entry.exec,
+      outcome: { value: null, as_of_unix_ms: null, reason: 'no_reported_outcome' },
+      blocker: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      next_action: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      report: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      acceptance_count: field(entry.acc, AT),
+      external_wait: entry.ext ?? { value: null, as_of_unix_ms: null, reason: 'none' },
+    },
+  }));
+
+  const { call } = await modelFixture(t, (query, st) => {
+    if (query.op === 'capabilities') {
+      return {
+        body: {
+          ...CAPABILITIES_SAMPLE,
+          queries: [...CAPABILITIES_SAMPLE.queries, 'review.rounds.list', 'approvals.list'],
+        },
+      };
+    }
+    if (query.op === 'work.list') {
+      return {
+        body: {
+          ...envelope(st, query),
+          data: {
+            items: richItems,
+            total: richItems.length,
+            next_cursor: null,
+            truncated: false,
+            execution_authorized: false,
+            as_of: asOf(st),
+          },
+        },
+      };
+    }
+    if (query.op === 'review.rounds.list') {
+      return {
+        body: {
+          ...envelope(st, query),
+          data: {
+            workstream_id: null,
+            items: [],
+            total: 0,
+            next_cursor: null,
+            truncated: false,
+            count_scope: 'authorized_matches',
+            execution_authorized: false,
+            as_of: asOf(st, { rounds_revision: 'd'.repeat(32) }),
+          },
+        },
+      };
+    }
+    if (query.op === 'approvals.list') {
+      return {
+        body: {
+          ...envelope(st, query),
+          data: {
+            workstream_id: null,
+            items: [],
+            total: 0,
+            next_cursor: null,
+            truncated: false,
+            count_scope: 'authorized_matches',
+            execution_authorized: false,
+            as_of: asOf(st, { approvals_revision: 'e'.repeat(64) }),
+          },
+        },
+      };
+    }
+    if (query.op === 'audit.development') {
+      // Simulate historical pages older than the 4-day window stopping cleanly without truncation.
+      return {
+        body: activityReply(st, { cursor: 'older-page-2', total: 2000 }),
+      };
+    }
+    return undefined;
+  });
+
+  const result = await call();
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.input.activity.coverage, 'complete');
+  assert.equal(result.freshness.authoritative.status, 'measured', JSON.stringify(result.freshness));
+  const byId = Object.fromEntries(result.input.tasks.items.map((item) => [item.id, item]));
+  assert.equal(byId['W-NO-RUN'].externalWait, null);
+  assert.equal(byId['W-NO-RUN'].acceptance.length, 1);
+  assert.equal(byId['W-PLANNED'].started, false);
+  assert.deepEqual(byId['W-PLANNED'].acceptance, []);
+  assert.equal(byId['W-UNCLAIMED'].started, false);
+  assert.equal(byId['W-CLAIMED'].agentActive, true);
+  assert.equal(typeof byId['W-CLAIMED'].report?.reportedAtUnixMs, 'number');
+  assert.equal(byId['W-IN-PROG'].agentActive, false);
+  assert.equal(byId['W-MIGRATED-DONE'].report?.completed, true);
+  assert.equal(byId['W-MIGRATED-DONE'].submittedResultAtUnixMs, null);
+  assert.deepEqual(byId['W-EXT-WAIT'].externalWait, { party: 'Vendor', sinceUnixMs: AT - 5000 });
+});

@@ -129,9 +129,6 @@ test('the shell matches the prototype numbers at 1440x900', async ({ page }, tes
       demoNote: box(q('.shell-demo-note')),
       demoNoteStyle: (() => { const s = style(q('.shell-demo-note')); return s && { size: s.fontSize, lineHeight: s.lineHeight, color: s.color, margin: s.margin }; })(),
       tog: box(q('.shell-header .shell-data-source')),
-      togStyle: (() => { const s = style(q('.shell-header .shell-data-source')); return s && { padding: s.padding, color: s.color, fontSize: s.fontSize, borderTopColor: s.borderTopColor, radius: s.borderTopLeftRadius, background: s.backgroundColor }; })(),
-      togIcon: box(q('.shell-header .shell-data-source svg')),
-      togLabel: box(q('.shell-header .shell-data-source .shell-data-source-label')),
       topbar: box(q('.shell-header')),
       topbarStyle: (() => { const s = style(q('.shell-header')); return s && { padding: s.padding, backgroundColor: s.backgroundColor, backdropFilter: s.backdropFilter, borderBottom: s.borderBottomColor }; })(),
       crumbBuildingIcon: box(q('.shell-header nav.ant-breadcrumb svg:first-of-type')),
@@ -219,19 +216,8 @@ test('the shell matches the prototype numbers at 1440x900', async ({ page }, tes
   expect(metrics.demoNote!.y).toBeLessThan(868.5);
   expect(metrics.demoNoteStyle).toEqual({ size: '12px', lineHeight: '16px', color: palette.muted, margin: '8px 12px 0px' });
 
-  // --- Data source control (prototype .top > .tog: 32px hairline field, layers glyph, 13px label) ---
-  expect(metrics.tog).toMatchObject({ y: 11.5, h: 32 });
-  expect(metrics.togStyle).toMatchObject({
-    padding: '0px 10px',
-    color: palette.secondary,
-    fontSize: '13px',
-    borderTopColor: palette.hairline,
-    radius: '8px',
-    background: palette.surface,
-  });
-  expect(metrics.togIcon).toMatchObject({ y: 19.5, w: 16, h: 16 });
-  expect(metrics.togLabel?.y).toBe(17.5);
-  expect(metrics.togLabel!.x - (metrics.togIcon!.x + metrics.togIcon!.w)).toBe(8);
+  // --- Data source control removed from header ---
+  expect(metrics.tog).toBeNull();
 
   // --- Topbar (prototype .top: height 56, padding 0 32px, page tone at 88% + 8px blur) ---
   expect(metrics.topbar).toMatchObject({ x: 232, y: 0, w: 1208, h: 56 });

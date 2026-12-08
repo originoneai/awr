@@ -286,6 +286,24 @@ impl ImportStore {
         let snapshot_id = new_id();
         tx.execute("INSERT INTO awr_team.source_snapshots(tenant_id,project_id,id,manifest_digest,source_ref_json,parser_version,created_by) VALUES($1,$2,$3,$4,$5,'awr-team-import-v1',$6)", &[&tenant_id,&project_id,&snapshot_id,&manifest_hash,manifest,&actor_id]).await?;
         tx.execute("INSERT INTO awr_team.work_scopes(tenant_id,project_id,id,name,status) VALUES($1,$2,'main','main','active') ON CONFLICT DO NOTHING", &[&tenant_id,&project_id]).await?;
+        let importer_is_human: bool = tx
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM awr_team.actors WHERE tenant_id=$1 AND id=$2 AND kind='human' AND status='active')",
+                &[&tenant_id, &actor_id],
+            )
+            .await?
+            .get(0);
+        if importer_is_human {
+            tx.execute(
+                "INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status)
+                 SELECT $1,$2,a.id,COALESCE(NULLIF(trim(a.display_name),''),a.id),'active'
+                 FROM awr_team.actors a
+                 WHERE a.tenant_id=$1 AND a.id=$3
+                 ON CONFLICT(tenant_id,project_id,id) DO NOTHING",
+                &[&tenant_id, &project_id, &actor_id],
+            )
+            .await?;
+        }
         let works = manifest["works"].as_array().unwrap();
         // A new projection must cover all existing identities as well.
         let existing=tx.query("SELECT id,external_key FROM awr_team.work_items WHERE tenant_id=$1 AND project_id=$2", &[&tenant_id,&project_id]).await?;
@@ -307,6 +325,15 @@ impl ImportStore {
                 tx.execute("INSERT INTO awr_team.work_contracts(tenant_id,project_id,snapshot_id,scope_id,work_id,contract_hash,definition_state,title,contract_json) VALUES($1,$2,$3,'main',$4,$5,'enabled',$6,$7)", &[&tenant_id,&project_id,&snapshot_id,&work_id,&hash,&key,c]).await?;
             }
             tx.execute("INSERT INTO awr_team.work_runtime(tenant_id,project_id,scope_id,work_id,state) VALUES($1,$2,'main',$3,'pending') ON CONFLICT DO NOTHING", &[&tenant_id,&project_id,&work_id]).await?;
+            if importer_is_human {
+                tx.execute(
+                    "INSERT INTO awr_team.task_responsibilities(tenant_id,project_id,work_id,owner_person_id,version,personal_mode_default)
+                     VALUES($1,$2,$3,$4,1,TRUE)
+                     ON CONFLICT(tenant_id,project_id,work_id) DO NOTHING",
+                    &[&tenant_id, &project_id, &work_id, &actor_id],
+                )
+                .await?;
+            }
         }
         for edge in manifest_edges(manifest)? {
             tx.execute("INSERT INTO awr_team.dependency_edges(tenant_id,project_id,snapshot_id,scope_id,from_work_id,to_work_id,relation,required) VALUES($1,$2,$3,'main',$4,$5,$6,$7)", &[&tenant_id,&project_id,&snapshot_id,&edge.from,&edge.to,&edge.relation,&edge.required]).await?;

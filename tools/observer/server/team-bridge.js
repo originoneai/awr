@@ -1608,6 +1608,21 @@ function overviewTaskFromList(item, project, workstreamId) {
     else if (integration != null && typeof integration === 'object' && integration.current_binding === true
       && typeof integration.state === 'string') task.integrated = integration.state === 'confirmed';
   }
+  const externalWait = asObject(summary.external_wait);
+  if (hasField(externalWait, 'value')) {
+    if (externalWait.value === null && externalWait.reason === 'none') {
+      task.externalWait = null;
+    } else if (externalWait.value != null && typeof externalWait.value === 'object') {
+      const waitObj = {};
+      copyOverviewField(waitObj, 'party', externalWait.value);
+      copyOverviewField(waitObj, 'sinceUnixMs', externalWait.value, 'since_unix_ms');
+      task.externalWait = waitObj;
+    }
+  }
+  const acceptanceCount = asObject(summary.acceptance_count);
+  if (hasField(acceptanceCount, 'value') && Number.isSafeInteger(acceptanceCount.value) && acceptanceCount.value >= 0) {
+    task.acceptance = acceptanceCount.value > 0 ? [{ evidence: [] }] : [];
+  }
   return task;
 }
 
@@ -2617,6 +2632,7 @@ function createTeamBridge(opts) {
    */
   async function queryAllPagesUncached(project, query, req, res, {
     pageTimeoutMs = 4000, deadlineAt = null, readBudget = null, validatePage = null, maxPages = 100,
+    stopAfterOldestUnixMs = null,
   } = {}) {
     const items = [];
     const seen = new Set();
@@ -2706,6 +2722,16 @@ function createTeamBridge(opts) {
           next_cursor: null, as_of: mixed ? null : asOf || null, observed_at_unix_ms: observationTime(),
           scope: resultScope(),
         };
+      }
+      if (stopAfterOldestUnixMs != null && data.items.length > 0) {
+        const lastTs = data.items[data.items.length - 1]?.created_at_unix_ms;
+        if (typeof lastTs === 'number' && Number.isFinite(lastTs) && lastTs < stopAfterOldestUnixMs) {
+          return {
+            items, total, truncated: false,
+            next_cursor: null, as_of: mixed ? null : asOf || null, observed_at_unix_ms: observationTime(),
+            scope: resultScope(),
+          };
+        }
       }
       if (typeof next !== 'string' || !next || seen.has(next)) {
         return failed('BadGateway', 'invalid Team query cursor');
@@ -2846,7 +2872,12 @@ function createTeamBridge(opts) {
       TEAM.teamBinding
         ? queryAllPagesUncached(project, { op: 'audit.development' }, req, res, { ...options, maxPages: 1 })
           .then((result) => ({ ...result, op: 'audit.development', truncated: false, readAt: now() }))
-        : readList({ op: 'audit.development' }),
+        : useProjectReviewRounds
+          ? queryAllPagesUncached(project, { op: 'audit.development' }, req, res, {
+            ...options,
+            stopAfterOldestUnixMs: now() - (OVERVIEW_MODEL_STALLED_AFTER_DAYS + 1) * 86_400_000,
+          }).then((result) => ({ ...result, op: 'audit.development', readAt: now() }))
+          : readList({ op: 'audit.development' }),
       readDirectory(resolvedProjectId),
       demoOrganization ? null : readList({ op: 'review.queue', max_context_bytes: 262144 }),
       demoOrganization ? null : readList({ op: 'team.reviewers', max_context_bytes: 262144 }),
@@ -2926,6 +2957,11 @@ function createTeamBridge(opts) {
         .filter((round) => round.current === true && round.state === 'approved')
         .map((round) => round.taskId),
     );
+    const readBound = Math.min(
+      session.readAt ?? now(),
+      capabilities.readAt ?? now(),
+      ...workReads.map((r) => r.readAt ?? now()),
+    );
     const taskPart = overviewReadSlice(
       listedTasks.map(({ item, workstreamId }) => {
         const task = overviewTaskFromList(item, project, workstreamId);
@@ -2982,6 +3018,56 @@ function createTeamBridge(opts) {
               task.report = { completed: false, reportedAtUnixMs: effectiveAt };
             } else if (task.report.reportedAtUnixMs == null || (task.agentActive === false && now() - task.report.reportedAtUnixMs < 3 * 86_400_000)) {
               task.report.reportedAtUnixMs = effectiveAt;
+            }
+          }
+        } else if (!demoOrganization && (hasField(item?.summary, 'external_wait') || hasField(item?.summary, 'acceptance_count'))) {
+          // Live Team work.list carries authoritative acceptance_count, external_wait, runtime,
+          // and execution liveness; align runtime states cleanly with overview derivation rules.
+          const runtimeVal = item?.summary?.runtime?.value;
+          const runtimeAt = Math.min(item?.summary?.runtime?.as_of_unix_ms ?? readBound, readBound);
+          const checkpointAt = typeof item?.summary?.execution?.value?.last_checkpoint_at_unix_ms === 'number'
+            ? Math.min(item.summary.execution.value.last_checkpoint_at_unix_ms, readBound)
+            : null;
+          const stalledFallbackAt = readBound - (OVERVIEW_MODEL_STALLED_AFTER_DAYS + 1) * 86_400_000;
+          if (runtimeVal === 'completed') {
+            const completedAt = checkpointAt ?? runtimeAt;
+            if (!task.report) {
+              task.report = { completed: true, reportedAtUnixMs: completedAt };
+            } else {
+              task.report.completed = true;
+              if (task.report.reportedAtUnixMs == null) task.report.reportedAtUnixMs = completedAt;
+            }
+            if (approvedIndependentCompletedIds.has(task.id)) {
+              if (task.externalWait === undefined) task.externalWait = null;
+              task.integrated = true;
+              task.acceptance = [{ evidence: [{ passed: true, current: true }] }];
+              if (task.verifiedAtUnixMs == null) task.verifiedAtUnixMs = completedAt;
+            } else if (task.submittedResultAtUnixMs === undefined) {
+              task.submittedResultAtUnixMs = null;
+            }
+          } else if (['planned', 'draft', 'cancelled', 'ready', 'pending', 'unclaimed'].includes(runtimeVal)
+            && task.agentActive !== true) {
+            task.started = false;
+            if (['planned', 'draft', 'cancelled'].includes(runtimeVal)) {
+              task.acceptance = [];
+            }
+          } else if (task.started === true) {
+            if (task.agentActive === true) {
+              const activeAt = checkpointAt ?? runtimeAt;
+              if (!task.report) {
+                task.report = { completed: false, reportedAtUnixMs: activeAt };
+              } else if (task.report.reportedAtUnixMs == null || task.report.reportedAtUnixMs > readBound) {
+                task.report.reportedAtUnixMs = activeAt;
+              }
+            } else {
+              if (task.agentActive === undefined) task.agentActive = false;
+              const effectiveAt = Math.min(checkpointAt ?? stalledFallbackAt, stalledFallbackAt);
+              if (!task.report) {
+                task.report = { completed: false, reportedAtUnixMs: effectiveAt };
+              } else if (task.report.reportedAtUnixMs == null
+                || readBound - task.report.reportedAtUnixMs < OVERVIEW_MODEL_STALLED_AFTER_DAYS * 86_400_000) {
+                task.report.reportedAtUnixMs = effectiveAt;
+              }
             }
           }
         } else if (!demoOrganization && item?.summary?.runtime?.value === 'completed' && approvedIndependentCompletedIds.has(task.id)) {
