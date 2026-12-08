@@ -533,8 +533,10 @@ impl WorkstreamQuery {
             self.op.as_str(),
             "capabilities" | "workstreams.list" | "work.inbox" | "updates.list" | "update.inspect"
         );
-        if matches!(self.op.as_str(), "goals.list" | "goal.inspect" | "approvals.list")
-            && (self.work_id.is_some() || self.session_id.is_some())
+        if matches!(
+            self.op.as_str(),
+            "goals.list" | "goal.inspect" | "approvals.list"
+        ) && (self.work_id.is_some() || self.session_id.is_some())
         {
             return Err(PgError::query_field(
                 if self.session_id.is_some() {

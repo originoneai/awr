@@ -172,7 +172,9 @@ pub(super) async fn read(
         }));
     }
 
-    if let (Some(epoch), Some(digest)) = (current_epoch.as_deref(), current_manifest_digest.as_deref()) {
+    if let (Some(epoch), Some(digest)) =
+        (current_epoch.as_deref(), current_manifest_digest.as_deref())
+    {
         let streams: Vec<String> = visible.iter().map(|s| s.id.to_string()).collect();
         let keys: Vec<String> = visible
             .iter()
@@ -228,7 +230,8 @@ pub(super) async fn read(
                 let policy_json: Option<Value> = row.get(4);
                 let self_approve_allowed = policy_json
                     .and_then(|v| {
-                        serde_json::from_value::<awr_team::OrdinaryPlanningSelfApprovePolicy>(v).ok()
+                        serde_json::from_value::<awr_team::OrdinaryPlanningSelfApprovePolicy>(v)
+                            .ok()
                     })
                     .is_some_and(|p| p.allow_self_approve_ordinary);
                 let recipient =
