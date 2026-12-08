@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -199,5 +201,11 @@ describe('WorkDetailPanel structured waits, acceptance evidence, and lessons', (
     expect(document.body.textContent).not.toContain('交付详情尚未开放');
     expect(calls).toContain('lessons.list');
     expect(findForbiddenVisibleText(defaultVisibleText(document.body))).toEqual([]);
+  });
+
+  it('defines safe inner padding on tabbed panel content for desktop and compact viewports', () => {
+    const css = fs.readFileSync(path.resolve(__dirname, 'WorkDetailPanel.css'), 'utf8');
+    expect(css).toMatch(/\.work-detail\s+\.obs-detail-tab-content\s*\{[^}]*padding:\s*var\(--ant-padding-md\)\s+var\(--ant-padding-md\)\s+var\(--ant-padding-lg\);/s);
+    expect(css).toMatch(/\.work-detail\s+\.obs-detail-panel\[data-compact="true"\]\s+\.obs-detail-tab-content\s*\{[^}]*padding:\s*var\(--ant-padding-sm\)\s+var\(--ant-padding-sm\)\s+var\(--ant-padding-md\);/s);
   });
 });
