@@ -14,6 +14,7 @@ use tokio_postgres::{IsolationLevel, Transaction};
 
 mod acceptance_evidence;
 mod activity;
+mod approvals;
 mod artifact_segments;
 mod assignees;
 mod decisions;
@@ -64,8 +65,10 @@ pub(crate) const QUERIES: &[&str] = &[
     "evidence.inspect",
     "review.inspect",
     "review.rounds",
+    "review.rounds.list",
     "review.queue",
     "team.reviewers",
+    "approvals.list",
     "completion.inspect",
     "delivery.inspect",
     "delivery.neutral.inspect",
@@ -173,8 +176,10 @@ impl WorkstreamQuery {
         "artifact.segment",
         "review.inspect",
         "review.rounds",
+        "review.rounds.list",
         "review.queue",
         "team.reviewers",
+        "approvals.list",
         "handoff.list",
         "dependencies.list",
         "delivery.neutral.inspect",
@@ -305,8 +310,10 @@ impl WorkstreamQuery {
                 | "goal.inspect"
                 | "updates.list"
                 | "review.rounds"
+                | "review.rounds.list"
                 | "review.queue"
                 | "team.reviewers"
+                | "approvals.list"
                 | "handoff.list"
                 | "dependencies.list"
         );
@@ -526,7 +533,7 @@ impl WorkstreamQuery {
             self.op.as_str(),
             "capabilities" | "workstreams.list" | "work.inbox" | "updates.list" | "update.inspect"
         );
-        if matches!(self.op.as_str(), "goals.list" | "goal.inspect")
+        if matches!(self.op.as_str(), "goals.list" | "goal.inspect" | "approvals.list")
             && (self.work_id.is_some() || self.session_id.is_some())
         {
             return Err(PgError::query_field(
@@ -573,7 +580,9 @@ impl WorkstreamQuery {
                                 | "document.history"
                                 | "handoff.list"
                                 | "review.queue"
+                                | "review.rounds.list"
                                 | "team.reviewers"
+                                | "approvals.list"
                                 | "dependencies.list"
                                 | "usage.summary"
                         )),
@@ -1603,7 +1612,9 @@ fn is_unscoped_read_op(op: &str) -> bool {
             | "goal.inspect"
             | "dependencies.list"
             | "review.queue"
+            | "review.rounds.list"
             | "team.reviewers"
+            | "approvals.list"
             | "handoff.list"
             | "audit.requests"
             | "audit.development"
@@ -1720,6 +1731,12 @@ fn read_unscoped_op<'a>(
         }
         if q.op == "dependencies.list" {
             return dependencies::read(tx, tenant, project, auth, q).await;
+        }
+        if q.op == "review.rounds.list" {
+            return Box::pin(reviews::list_project(tx, tenant, project, auth, q)).await;
+        }
+        if q.op == "approvals.list" {
+            return Box::pin(approvals::read(tx, tenant, project, auth, q)).await;
         }
         if matches!(q.op.as_str(), "review.queue" | "team.reviewers") {
             return Box::pin(reviews::queue(tx, tenant, project, auth, q)).await;

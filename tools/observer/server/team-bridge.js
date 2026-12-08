@@ -48,10 +48,10 @@ const READ_WORK_SELECTION = new Set(['work.prepare', 'work.admission', 'work.sna
   'handoff.inspect', 'evidence.inspect', 'review.inspect', 'review.rounds', 'completion.inspect',
   'delivery.inspect', 'artifact.content', 'artifact.segment', 'delivery.exports']);
 const READ_PAGED = new Set(['workstreams.list', 'work.list', 'work.graph', 'work.search', 'events.list',
-  'work.next', 'work.inbox', 'task.assignees', 'delivery.exports', 'planning.candidates', 'sources.inspect', 'documents.list', 'decisions.list', 'updates.list', 'review.rounds', 'review.queue', 'team.reviewers', 'handoff.list', 'dependencies.list', 'goals.list', 'goal.inspect', 'lessons.list']);
+  'work.next', 'work.inbox', 'task.assignees', 'delivery.exports', 'planning.candidates', 'sources.inspect', 'documents.list', 'decisions.list', 'updates.list', 'review.rounds', 'review.rounds.list', 'review.queue', 'team.reviewers', 'approvals.list', 'handoff.list', 'dependencies.list', 'goals.list', 'goal.inspect', 'lessons.list']);
 const READ_CONTEXT_BUDGET = new Set(['work.prepare', 'work.snapshot', 'work.observe', 'work.inbox',
   'source.content', 'artifact.content', 'artifact.segment', 'review.inspect',
-  'delivery.neutral.inspect', 'delivery.submission.describe', 'planning.candidates', 'sources.inspect', 'documents.list', 'document.history', 'decisions.list', 'updates.list', 'review.rounds', 'review.queue', 'team.reviewers', 'handoff.list', 'dependencies.list', 'usage.summary', 'goals.list', 'goal.inspect', 'lessons.list']);
+  'delivery.neutral.inspect', 'delivery.submission.describe', 'planning.candidates', 'sources.inspect', 'documents.list', 'document.history', 'decisions.list', 'updates.list', 'review.rounds', 'review.rounds.list', 'review.queue', 'team.reviewers', 'approvals.list', 'handoff.list', 'dependencies.list', 'usage.summary', 'goals.list', 'goal.inspect', 'lessons.list']);
 const READ_REQUIRED_SELECTOR = {
   'command.inspect': 'request_id',
   'planning.outcome': 'request_id',
@@ -173,11 +173,11 @@ function validateReadQuery(query, additionalOps = null) {
     // Navigation reads are selector-free.
   } else if (READ_WORK_LIST.has(op)) {
     allowIds('workstream_id');
-  } else if (op === 'goals.list' || op === 'goal.inspect') {
+  } else if (op === 'goals.list' || op === 'goal.inspect' || op === 'approvals.list') {
     allowIds('workstream_id');
   } else if (op === 'lessons.list') {
     allowIds('work_id', 'workstream_id');
-  } else if (op === 'sources.inspect' || op === 'documents.list' || op === 'dependencies.list' || op === 'team.reviewers') {
+  } else if (op === 'sources.inspect' || op === 'documents.list' || op === 'dependencies.list' || op === 'team.reviewers' || op === 'review.rounds.list') {
     allowIds('work_id', 'workstream_id');
   } else if (op === 'usage.summary') {
     allowIds('work_id', 'workstream_id', 'member_actor_id');
@@ -444,6 +444,8 @@ function validReadResponse(reply, op, demoFuture = false) {
   if (op === 'updates.list') return validUpdatesList(reply);
   if (op === 'update.inspect') return validUpdateInspect(reply);
   if (op === 'review.rounds') return validReviewRounds(reply);
+  if (op === 'review.rounds.list') return validProjectReviewRounds(reply);
+  if (op === 'approvals.list') return validApprovalsList(reply);
   if (op === 'review.queue' || op === 'team.reviewers') return validReviewQueue(reply, op);
   if (op === 'handoff.list') return validHandoffs(reply);
   if (op === 'dependencies.list') return validDependencies(reply);
@@ -851,6 +853,33 @@ const REVIEW_SUMMARY_FIELDS = ['state', 'bundle_hash', 'contract_hash', 'contrac
   'artifact_digest', 'reviewer_role', 'role_basis', 'reviewer_actor_id', 'reviewer_person_id',
   'decision', 'decided_at_unix_ms', 'reason_first_line'];
 
+function validReviewRoundItem(item, total, digest) {
+  if (!asObject(item) || !isBoundedId(item.round_id)
+    || !Number.isSafeInteger(item.round_index) || item.round_index < 1
+    || !Number.isSafeInteger(item.round_position) || item.round_position < 1 || item.round_position > total
+    || typeof item.readable !== 'boolean' || !asObject(item.missing)) return false;
+  if (!item.readable) {
+    return item.reason === 'not_in_review_work_scope'
+      && REVIEW_SUMMARY_FIELDS.every((field) => item[field] === null && item.missing[field] === item.reason);
+  }
+  if (item.reason !== null || !['open', 'approved', 'rejected', 'invalidated'].includes(item.state)
+    || !digest(item.bundle_hash) || !digest(item.contract_hash) || typeof item.contract_matches_current !== 'boolean'
+    || !(item.artifact_digest === null || digest(item.artifact_digest))
+    || !(item.reviewer_role === null || ['independent_reviewer', 'author_reviewer', 'agent_reviewer', 'simulated_member_reviewer'].includes(item.reviewer_role))
+    || item.role_basis !== (item.reviewer_role === null ? null : 'recorded_approval_basis')
+    || !(item.reviewer_actor_id === null || isBoundedId(item.reviewer_actor_id))
+    || !(item.reviewer_person_id === null || isBoundedId(item.reviewer_person_id))
+    || !(item.decision === null || ['approve', 'reject'].includes(item.decision))
+    || !(item.decided_at_unix_ms === null || Number.isSafeInteger(item.decided_at_unix_ms) && item.decided_at_unix_ms >= 0)
+    || !(item.reason_first_line === null || typeof item.reason_first_line === 'string' && !/[\r\n\u0085\u2028\u2029]/.test(item.reason_first_line))
+    || !REVIEW_SUMMARY_FIELDS.every((field) => item.missing[field] === (item[field] === null ? 'not_recorded' : null))) return false;
+  const noDecision = item.decision === null;
+  if (noDecision !== (item.decided_at_unix_ms === null) || noDecision !== (item.reviewer_actor_id === null)
+    || noDecision !== (item.reason_first_line === null)
+    || noDecision && (item.reviewer_role !== null || item.reviewer_person_id !== null)) return false;
+  return true;
+}
+
 function validReviewRounds(reply) {
   const data = reply.data, asOf = asObject(data.as_of);
   const digest = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
@@ -864,32 +893,51 @@ function validReviewRounds(reply) {
   const ids = new Set();
   let previousIndex = 0;
   for (const item of data.items) {
-    if (!asObject(item) || !isBoundedId(item.round_id) || ids.has(item.round_id)
-      || !Number.isSafeInteger(item.round_index) || item.round_index <= previousIndex
-      || !Number.isSafeInteger(item.round_position) || item.round_position < 1 || item.round_position > data.total
-      || typeof item.readable !== 'boolean' || !asObject(item.missing)) return false;
+    if (!validReviewRoundItem(item, data.total, digest)
+      || ids.has(item.round_id)
+      || item.round_index <= previousIndex) return false;
     ids.add(item.round_id);
     previousIndex = item.round_index;
-    if (!item.readable) {
-      if (item.reason !== 'not_in_review_work_scope'
-        || !REVIEW_SUMMARY_FIELDS.every((field) => item[field] === null && item.missing[field] === item.reason)) return false;
-      continue;
-    }
-    if (item.reason !== null || !['open', 'approved', 'rejected', 'invalidated'].includes(item.state)
-      || !digest(item.bundle_hash) || !digest(item.contract_hash) || typeof item.contract_matches_current !== 'boolean'
-      || !(item.artifact_digest === null || digest(item.artifact_digest))
-      || !(item.reviewer_role === null || ['independent_reviewer', 'author_reviewer', 'agent_reviewer', 'simulated_member_reviewer'].includes(item.reviewer_role))
-      || item.role_basis !== (item.reviewer_role === null ? null : 'recorded_approval_basis')
-      || !(item.reviewer_actor_id === null || isBoundedId(item.reviewer_actor_id))
-      || !(item.reviewer_person_id === null || isBoundedId(item.reviewer_person_id))
-      || !(item.decision === null || ['approve', 'reject'].includes(item.decision))
-      || !(item.decided_at_unix_ms === null || Number.isSafeInteger(item.decided_at_unix_ms) && item.decided_at_unix_ms >= 0)
-      || !(item.reason_first_line === null || typeof item.reason_first_line === 'string' && !/[\r\n\u0085\u2028\u2029]/.test(item.reason_first_line))
-      || !REVIEW_SUMMARY_FIELDS.every((field) => item.missing[field] === (item[field] === null ? 'not_recorded' : null))) return false;
-    const noDecision = item.decision === null;
-    if (noDecision !== (item.decided_at_unix_ms === null) || noDecision !== (item.reviewer_actor_id === null)
-      || noDecision !== (item.reason_first_line === null)
-      || noDecision && (item.reviewer_role !== null || item.reviewer_person_id !== null)) return false;
+  }
+  return true;
+}
+
+function validProjectReviewRounds(reply) {
+  const data = reply.data, asOf = asObject(data.as_of);
+  const digest = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+  if (!(data.work_id === null || data.work_id === undefined || isBoundedId(data.work_id))
+    || !Array.isArray(data.items) || data.items.length > 100
+    || data.execution_authorized !== false || !Number.isSafeInteger(data.total) || data.total < data.items.length
+    || !(data.next_cursor === null || isBoundedCursor(data.next_cursor))
+    || data.truncated !== (data.next_cursor !== null) || !asOf
+    || !Number.isSafeInteger(asOf.at_unix_ms) || asOf.at_unix_ms < 0
+    || asOf.source_snapshot_id !== reply.source_snapshot_id || asOf.project_revision !== reply.project_revision
+    || typeof asOf.rounds_revision !== 'string' || !/^[0-9a-f]{32}$/.test(asOf.rounds_revision)) return false;
+  const ids = new Set();
+  for (const item of data.items) {
+    if (!isBoundedId(item?.work_id) || !validReviewRoundItem(item, data.total, digest) || ids.has(item.round_id)) return false;
+    ids.add(item.round_id);
+  }
+  return true;
+}
+
+function validApprovalsList(reply) {
+  const data = reply.data, asOf = asObject(data.as_of);
+  if (!Array.isArray(data.items) || data.items.length > 100
+    || data.execution_authorized !== false || !Number.isSafeInteger(data.total) || data.total < data.items.length
+    || !(data.next_cursor === null || isBoundedCursor(data.next_cursor))
+    || data.truncated !== (data.next_cursor !== null) || !asOf
+    || !Number.isSafeInteger(asOf.at_unix_ms) || asOf.at_unix_ms < 0
+    || asOf.source_snapshot_id !== reply.source_snapshot_id || asOf.project_revision !== reply.project_revision
+    || typeof asOf.approvals_revision !== 'string' || !/^[0-9a-f]{64}$/.test(asOf.approvals_revision)) return false;
+  const ids = new Set();
+  for (const item of data.items) {
+    if (!asObject(item) || !isBoundedId(item.approval_id) || ids.has(item.approval_id)
+      || !['plan-approval', 'lesson-confirmation'].includes(item.kind)
+      || !(item.recipient_person_id === null || isBoundedId(item.recipient_person_id))
+      || !(item.title === null || typeof item.title === 'string')
+      || !(item.since_unix_ms === null || Number.isSafeInteger(item.since_unix_ms) && item.since_unix_ms >= 0)) return false;
+    ids.add(item.approval_id);
   }
   return true;
 }
@@ -2781,7 +2829,17 @@ function createTeamBridge(opts) {
       || streams.items.find((stream) => typeof stream?.project_id === 'string' && stream.project_id)?.project_id
       || null;
 
-    const [decisions, dependencies, handoffs, activity, members, pendingReviews, reviewers] = await Promise.all([
+    const supportedQueries = new Set(
+      Array.isArray(capabilities.json?.queries)
+        ? capabilities.json.queries
+        : Array.isArray(capabilities.json?.data?.queries)
+          ? capabilities.json.data.queries
+          : [],
+    );
+    const useProjectReviewRounds = !demoOrganization && !TEAM.teamBinding && supportedQueries.has('review.rounds.list');
+    const useProjectApprovals = !demoOrganization && !TEAM.teamBinding && supportedQueries.has('approvals.list');
+
+    const [decisions, dependencies, handoffs, activity, members, pendingReviews, reviewers, projectReviewRounds, projectApprovals] = await Promise.all([
       readList({ op: 'decisions.list', decision_state: 'all', max_context_bytes: 262144 }),
       readList({ op: 'dependencies.list', max_context_bytes: 262144 }),
       readList({ op: 'handoff.list', handoff_state: 'all', max_context_bytes: 262144 }),
@@ -2792,6 +2850,8 @@ function createTeamBridge(opts) {
       readDirectory(resolvedProjectId),
       demoOrganization ? null : readList({ op: 'review.queue', max_context_bytes: 262144 }),
       demoOrganization ? null : readList({ op: 'team.reviewers', max_context_bytes: 262144 }),
+      useProjectReviewRounds ? readList({ op: 'review.rounds.list', max_context_bytes: 262144 }) : null,
+      useProjectApprovals ? readList({ op: 'approvals.list', max_context_bytes: 262144 }) : null,
     ]);
     const activityRead = {
       ...activity,
@@ -2799,36 +2859,45 @@ function createTeamBridge(opts) {
       incomplete: activity.scope !== 'project' && activity.scope !== 'self',
     };
     const globalReads = [decisions, dependencies, handoffs, activityRead, members,
-      ...(pendingReviews ? [pendingReviews, reviewers] : [])];
+      ...(pendingReviews ? [pendingReviews, reviewers] : []),
+      ...(projectApprovals ? [projectApprovals] : [])];
     const globalAuth = globalReads.find((read) => read.error && READ_AUTH_FAILURES.has(read.error.code));
     if (globalAuth) return { authError: globalAuth.error };
 
-    const reviewQueue = listedTasks.map((entry, index) => ({ ...entry, index }))
-      .sort((left, right) => overviewReviewReadPriority(left.item) - overviewReviewReadPriority(right.item)
-        || left.index - right.index);
-    const reviewConcurrency = TEAM.teamBinding ? 4 : OVERVIEW_MODEL_READ_CONCURRENCY;
-    const reviewReads = await mapOverviewReads(reviewQueue, reviewConcurrency, async ({ item, workstreamId }) => {
-      if (!isBoundedId(item?.work_id)) {
-        return { op: 'review.rounds', workstream_id: workstreamId, items: [], incomplete: true,
-          truncated: false, next_cursor: null, as_of: null, readAt: now() };
-      }
-      if (overviewReviewKnownEmpty(item) || (TEAM.teamBinding
-        && item?.summary?.report?.value == null
-        && item?.summary?.phase?.value == null
-        && item?.summary?.outcome?.value == null)) {
-        return { op: 'review.rounds', work_id: item.work_id, workstream_id: workstreamId,
-          items: [], total: 0, truncated: false, next_cursor: null, as_of: null, observed_at_unix_ms: null,
-          known_empty_reason: 'no_runtime', readAt: now() };
-      }
-      const result = await readList({ op: 'review.rounds', work_id: item.work_id, workstream_id: workstreamId,
-        max_context_bytes: 262144 }, { work_id: item.work_id, workstream_id: workstreamId });
-      return { ...result, restricted: result.items.some((round) => round?.readable === false) };
-    });
+    let reviewReads;
+    if (projectReviewRounds) {
+      reviewReads = [{
+        ...projectReviewRounds,
+        restricted: projectReviewRounds.items.some((round) => round?.readable === false),
+      }];
+    } else {
+      const reviewQueue = listedTasks.map((entry, index) => ({ ...entry, index }))
+        .sort((left, right) => overviewReviewReadPriority(left.item) - overviewReviewReadPriority(right.item)
+          || left.index - right.index);
+      const reviewConcurrency = TEAM.teamBinding ? 4 : OVERVIEW_MODEL_READ_CONCURRENCY;
+      reviewReads = await mapOverviewReads(reviewQueue, reviewConcurrency, async ({ item, workstreamId }) => {
+        if (!isBoundedId(item?.work_id)) {
+          return { op: 'review.rounds', workstream_id: workstreamId, items: [], incomplete: true,
+            truncated: false, next_cursor: null, as_of: null, readAt: now() };
+        }
+        if (overviewReviewKnownEmpty(item) || (TEAM.teamBinding
+          && item?.summary?.report?.value == null
+          && item?.summary?.phase?.value == null
+          && item?.summary?.outcome?.value == null)) {
+          return { op: 'review.rounds', work_id: item.work_id, workstream_id: workstreamId,
+            items: [], total: 0, truncated: false, next_cursor: null, as_of: null, observed_at_unix_ms: null,
+            known_empty_reason: 'no_runtime', readAt: now() };
+        }
+        const result = await readList({ op: 'review.rounds', work_id: item.work_id, workstream_id: workstreamId,
+          max_context_bytes: 262144 }, { work_id: item.work_id, workstream_id: workstreamId });
+        return { ...result, restricted: result.items.some((round) => round?.readable === false) };
+      });
+    }
     const reviewAuth = reviewReads.find((read) => read.error && READ_AUTH_FAILURES.has(read.error.code));
     if (reviewAuth) return { authError: reviewAuth.error };
 
     const mappedReviewRounds = reviewReads.flatMap((read) => read.items.map((round) =>
-      overviewReviewFromList(round, read.work_id)));
+      overviewReviewFromList(round, round.work_id ?? read.work_id)));
     const effectiveReviewRounds = TEAM.teamBinding
       ? mappedReviewRounds
         .filter((round) => round.current === true)
@@ -2939,7 +3008,7 @@ function createTeamBridge(opts) {
     const soleReviewer = reviewers?.items.length === 1 && !reviewers.truncated && !reviewers.error
       && eligibleMembers.length === 1 ? eligibleMembers[0].personId : null;
     const reviewFacts = reviewReads.flatMap((read) => read.items.map((item) => {
-      const round = overviewReviewFromList(item, read.work_id);
+      const round = overviewReviewFromList(item, item.work_id ?? read.work_id);
       if (demoOrganization) return round;
       const pending = pendingById.get(item.round_id);
       if (round.state === 'open' && pending) {
@@ -2980,11 +3049,23 @@ function createTeamBridge(opts) {
         ? overviewReadSlice(demoOrganization.data.approvals.map((approval) => ({ ...approval })), [])
         : TEAM.teamBinding
           ? overviewReadSlice([], [])
-          : {
-            slice: { coverage: 'unread', reason: 'not-read' },
-            detail: { status: 'unread', reason: 'not-read', missing: [],
-              note: 'No existing upstream read lists plan approvals or candidate lessons' },
-          },
+          : projectApprovals
+            ? overviewReadSlice(
+              projectApprovals.items.map((item) => ({
+                id: item.approval_id,
+                kind: item.kind,
+                recipientPersonId: item.recipient_person_id,
+                projectId: project,
+                title: item.title,
+                sinceUnixMs: item.since_unix_ms,
+              })),
+              [projectApprovals],
+            )
+            : {
+              slice: { coverage: 'unread', reason: 'not-read' },
+              detail: { status: 'unread', reason: 'not-read', missing: [],
+                note: 'No existing upstream read lists plan approvals or candidate lessons' },
+            },
     };
     const allReads = [streams, ...workReads, ...globalReads, ...reviewReads];
     const firstFailure = allReads.find((read) => read.error)?.error;

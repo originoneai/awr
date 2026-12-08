@@ -1295,6 +1295,9 @@ const zhCN = {
       pendingFrom: '{{name}}在等', pendingFromUnknown: '等待来源未提供', pendingAgeDays: '等了 {{count}} 天', pendingAgeToday: '今天', pendingAgeDaysAgo: '{{count}} 天前',
       taskOpenFallback: '打开相关任务', memberUnknownTitle: '当前成员还不能确定', memberUnknownDescription: '成员身份没有读到，所以不会猜测哪些任务属于你。',
       notOpenTitle: '这个视角还没有开放', notOpenDescription: '目前开放“我的工作”和“部门项目”。请从顶栏切换视角。',
+      quickActionsPlan: '查看项目任务计划', quickActionsPlanWithCount: '查看项目任务（{{count}} 件）',
+      quickActionsConnectAgent: '接入我的 Agent', quickActionsAllProjects: '浏览全部项目',
+      selectProjectOpen: '进入工作台',
     },
     department: {
       heading: '部门项目',

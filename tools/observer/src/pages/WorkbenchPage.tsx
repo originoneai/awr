@@ -22,6 +22,7 @@ import {
 import { isAuthError } from '../lib/api';
 import { readClockOffsetUnixMs, readMomentUnixMs, referenceNowUnixMs, useDisplayTimeZone } from '../lib/display-clock';
 import { usePerspective } from '../lib/perspective/PerspectiveProvider';
+import { projectLabel } from '../lib/project-label';
 import { overviewModelQueryOptions, portfolioQueryOptions, projectsQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
@@ -57,7 +58,7 @@ function StatePage({ children, testId, freshness, heading }: {
 /** Read-only panorama home: scope + composed model + one shared derivation, never page-owned facts. */
 export function WorkbenchPage() {
   const { t, i18n } = useTranslation();
-  const { projectKey } = useScope();
+  const { projectKey, setProjectKey } = useScope();
   const { selected } = usePerspective();
   const { revoked } = useRevocation();
   // Display clock (AWR-PPO-079): the deployment's pinned zone, and the model read's own
@@ -162,7 +163,26 @@ export function WorkbenchPage() {
     return (
       <StatePage testId="workbench-select-project">
         <EmptyState title={t('workbench.home.selectProjectTitle')} description={t('workbench.home.selectProjectDescription')} />
-        <Link className="obs-workbench-project-link" to="/projects">{t('workbench.home.chooseProject')}</Link>
+        {projectItems && projectItems.length > 0 ? (
+          <div className="obs-workbench-project-picker" data-testid="workbench-project-picker">
+            {projectItems.map((project, index) => (
+              <button
+                key={project.key}
+                type="button"
+                className="obs-workbench-project-card"
+                data-testid="workbench-project-choice"
+                onClick={() => setProjectKey(project.key)}
+              >
+                <span className="obs-workbench-project-card-title">{projectLabel(project, index + 1)}</span>
+                <span className="obs-workbench-project-card-hint">{t('workbench.home.selectProjectOpen')}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+        <div className="obs-workbench-project-picker-links">
+          <Link className="obs-workbench-project-link" to="/projects">{t('workbench.home.chooseProject')}</Link>
+          <Link className="obs-workbench-project-link" to="/agent-connect">{t('workbench.home.quickActionsConnectAgent')}</Link>
+        </div>
       </StatePage>
     );
   }
@@ -219,6 +239,7 @@ export function WorkbenchPage() {
       projectKey={effectiveProject!}
       projectName={projectName}
       projectTitles={projectTitles}
+      projectTaskCount={derived.tasks.length}
       freshness={modelResponse.freshness}
       readAtUnixMs={modelResponse.read_at_unix_ms}
       referenceUnixMs={referenceUnixMs}

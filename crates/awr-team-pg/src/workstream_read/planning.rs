@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 // A candidate is disclosed only when all its work belongs to readable scopes.
 // Scope filtering also covers uncreated work, before it has an ownership row.
-const FILTER: &str = "c.tenant_id=$1 AND c.project_id=$2 AND NOT EXISTS (
+pub(super) const FILTER: &str = "c.tenant_id=$1 AND c.project_id=$2 AND NOT EXISTS (
     SELECT 1 FROM jsonb_array_elements(c.changes_json) change WHERE NOT (
       EXISTS(SELECT 1 FROM awr_team.workstream_snapshot_ownership o
         WHERE o.tenant_id=c.tenant_id AND o.project_id=c.project_id AND o.snapshot_id=$3
