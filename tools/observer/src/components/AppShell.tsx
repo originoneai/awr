@@ -34,7 +34,7 @@ import { useScope } from '../lib/scope';
 import type { TeamOverviewResponse, TeamShellResponse } from '../lib/types';
 import { craftTokens } from '../theme';
 import { useCraftTheme } from './CraftThemeProvider';
-import { DataSourceToggle, type ShellSource } from './DataSourceToggle';
+import type { ShellSource } from './DataSourceToggle';
 import { SearchPanel } from './SearchPanel';
 import {
   ActivityIcon,
@@ -578,7 +578,6 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
               </Button>
             ) : null}
           />
-          <DataSourceToggle source={shellSource} />
           <PerspectiveSwitcher alignEnd={compactSearch} />
           {!compactNavigation ? (
             <>

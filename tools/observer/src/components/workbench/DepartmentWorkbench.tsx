@@ -531,7 +531,6 @@ export function DepartmentWorkbench({ model, freshness, referenceUnixMs, state }
     }));
   }
 
-  const showBasisAction = Boolean(model.verdict.updateId) || model.verdict.source === 'generated';
 
   return (
     <div
@@ -590,30 +589,7 @@ export function DepartmentWorkbench({ model, freshness, referenceUnixMs, state }
             </span>
             <p className="obs-workbench-sentence">{model.verdict.sentence}</p>
             <div className="obs-workbench-byline">{model.verdict.byline}</div>
-            {searchParams.get('basis') === '1' ? (
-              <div className="obs-workbench-verdict-basis" data-testid="workbench-verdict-basis">
-                {model.verdict.source === 'generated'
-                  ? t('workbench.department.verdictGeneratedBasis')
-                  : t('workbench.home.verdictUpdateBasis')}
-              </div>
-            ) : null}
           </div>
-          {showBasisAction ? (
-            <div className="obs-workbench-verdict-actions">
-              <button
-                type="button"
-                className="obs-workbench-evidence-button"
-                onClick={() => model.verdict.updateId
-                  ? navigate(`/updates/${encodeURIComponent(model.verdict.updateId)}`)
-                  : updateParams({ basis: searchParams.get('basis') === '1' ? null : '1' })}
-              >
-                {searchParams.get('basis') === '1' && !model.verdict.updateId
-                  ? t('workbench.home.closeBasis')
-                  : t('workbench.home.verdictBasis')}
-                <DisplayIcon icon={ArrowRightIcon} />
-              </button>
-            </div>
-          ) : null}
         </div>
         <KpiStrip
           items={model.metrics.map((metric) => ({

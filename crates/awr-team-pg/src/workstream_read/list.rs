@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 
 const LIST_PAGE_QUERY: &str = "WITH page AS MATERIALIZED (
         SELECT c.work_id,c.title,c.contract_hash,c.tenant_id,c.project_id,c.scope_id,
-          o.workstream_id,o.ownership_version
+          o.workstream_id,o.ownership_version,
+          CASE WHEN jsonb_typeof(c.contract_json->'acceptance')='array'
+            THEN jsonb_array_length(c.contract_json->'acceptance')::bigint
+            ELSE 0::bigint END AS acceptance_count
         FROM awr_team.work_contracts c
         JOIN awr_team.workstream_snapshot_ownership o USING(tenant_id,project_id,snapshot_id,scope_id,work_id)
         WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.snapshot_id=$3 AND o.workstream_id=$4
@@ -13,7 +16,8 @@ const LIST_PAGE_QUERY: &str = "WITH page AS MATERIALIZED (
         SELECT c.work_id,c.title,c.contract_hash,c.ownership_version,
         r.state,t.owner_person_id,p.display_name,s.id,s.client_info_json,
         s.session_state,s.last_checkpoint_at_unix_ms,
-        (extract(epoch FROM statement_timestamp())*1000)::bigint,t.work_id
+        (extract(epoch FROM statement_timestamp())*1000)::bigint,t.work_id,
+        c.acceptance_count
         FROM page c
         LEFT JOIN awr_team.work_runtime r USING(tenant_id,project_id,scope_id,work_id)
         LEFT JOIN awr_team.task_responsibilities t
@@ -100,9 +104,37 @@ pub(super) async fn read(
         let has_session = r.get::<_,Option<String>>(7).is_some();
         let client = r.get::<_,Option<Value>>(8).unwrap_or(Value::Null);
         let missing = if has_session {crate::feedback::missing(&client,"progress")} else {"no_session"};
-        let report = reports.remove(&work).map(|row|
-            crate::feedback::report_value(&row,"progress",&contract,observed)).unwrap_or(Value::Null);
+        let report_row = reports.remove(&work);
+        let waits = report_row
+            .as_ref()
+            .map(|row| crate::feedback::structured_waits_from_row(row, &contract));
+        let report = report_row
+            .as_ref()
+            .map(|row| crate::feedback::report_value(row, "progress", &contract, observed))
+            .unwrap_or(Value::Null);
         let reported = report["reported_at_unix_ms"].as_i64().unwrap_or(observed);
+        let external_wait = waits
+            .as_ref()
+            .filter(|w| w["status"] == "provided" && w["contract_matches_current"] == true)
+            .and_then(|w| w["items"].as_array())
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["waiting_on"]["kind"] == "external_party")
+            })
+            .map(|item| {
+                json!({
+                    "party": item["waiting_on"]["name"],
+                    "since_unix_ms": item["since_unix_ms"],
+                })
+            })
+            .unwrap_or(Value::Null);
+        let external_wait_at = if external_wait.is_null() {
+            observed
+        } else {
+            reported
+        };
+        let acceptance_count: i64 = r.get(13);
         let integration = integrations.remove(&work).unwrap_or(Value::Null);
         let owner = r.get::<_,Option<String>>(5).map(|id|
             json!({"person_id":id,"display_name":r.get::<_,Option<String>>(6)})).unwrap_or(Value::Null);
@@ -144,7 +176,9 @@ pub(super) async fn read(
                 "outcome":field(outcome,if integration.is_null(){reported}else{observed},"no_reported_outcome"),
                 "blocker":field(blocker,if has_reported_blocker{reported}else{observed},blocker_missing),
                 "next_action":field(report["next_action"].clone(),reported,missing),
-                "report":field(report_origin,reported,missing)}})
+                "report":field(report_origin,reported,missing),
+                "acceptance_count":field(json!(acceptance_count),observed,"no_contract"),
+                "external_wait":field(external_wait,external_wait_at,"none")}})
     }).collect();
     let next = if rows.len() > limit as usize {
         next_cursor(
@@ -176,6 +210,7 @@ mod tests {
         assert!(page.contains("c.work_id>$5"));
         assert!(page.contains("strpos(lower(c.title),lower($6))>0"));
         assert!(page.contains("ORDER BY c.work_id LIMIT $7"));
+        assert!(page.contains("acceptance_count"));
         assert!(!page.contains("LEFT JOIN"));
         assert!(metadata.contains("FROM page c"));
         assert!(metadata.contains("LEFT JOIN LATERAL"));

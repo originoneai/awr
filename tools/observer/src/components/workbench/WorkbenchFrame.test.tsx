@@ -96,7 +96,7 @@ describe('shared workbench frame and My Work', () => {
     expect(screen.getByText('等你')).toBeTruthy();
     expect(container.querySelector('.obs-workbench-verdict-top')?.getAttribute('data-health')).toBe('risk');
     expect(screen.getByText('按你名下的任务和 Agent 的报告算出 · 刚刚')).toBeTruthy();
-    expect(screen.getByRole('button', { name: /这句话的依据/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /这句话的依据/ })).toBeNull();
     expect(container.querySelectorAll('.obs-kpi')).toHaveLength(4);
     expect(screen.getByRole('heading', { name: '卡在哪' })).toBeTruthy();
     expect(screen.getByRole('heading', { name: '等你的事' })).toBeTruthy();
@@ -344,19 +344,10 @@ describe('shared workbench frame and My Work', () => {
     expect(container.textContent).not.toContain(longTitle);
   });
 
-  it('toggles the basis of a generated verdict in place instead of navigating', async () => {
-    const user = userEvent.setup();
+  it('omits the redundant verdict basis button and inline basis box', () => {
     renderFrame();
-    await user.click(screen.getByRole('button', { name: '这句话的依据' }));
-    expect(screen.getByTestId('workbench-verdict-basis')).toBeTruthy();
-    expect(screen.getByTestId('workbench-verdict-basis').textContent).toContain('没有一期更新可读');
-    const location = screen.getByTestId('location');
-    // a generated sentence toggles its basis instead of navigating
-    expect(location.getAttribute('data-path')).toBe('/workbench');
-    expect(location.getAttribute('data-search')).toContain('basis=1');
-    await user.click(screen.getByRole('button', { name: '收起依据' }));
+    expect(screen.queryByRole('button', { name: /这句话的依据/ })).toBeNull();
     expect(screen.queryByTestId('workbench-verdict-basis')).toBeNull();
-    expect(screen.getByTestId('location').getAttribute('data-path')).toBe('/workbench');
   });
 
   it.each([
@@ -583,8 +574,7 @@ describe('shared workbench frame and My Work', () => {
     expect(titles).not.toContain('project-one');
   });
 
-  it('renders a recorded period update with author, time, health and evidence navigation', async () => {
-    const user = userEvent.setup();
+  it('renders a recorded period update with author, time and health without a redundant basis button', () => {
     const update: WorkbenchPeriodUpdate = {
       id: 'update-one', health: 'risk', sentence: 'A synthetic lead wrote this period update.',
       authorName: 'Project Lead', writtenAtUnixMs: WORKBENCH_NOW,
@@ -594,8 +584,7 @@ describe('shared workbench frame and My Work', () => {
     expect(screen.getByText(update.sentence)).toBeTruthy();
     expect(document.querySelector('.obs-workbench-byline')?.textContent).toContain('Project Lead');
     expect(document.querySelector('.obs-workbench-byline')?.textContent).toContain('2026');
-    await user.click(screen.getByRole('button', { name: /这句话的依据/ }));
-    expect(screen.getByTestId('location').getAttribute('data-path')).toBe('/updates/update-one');
+    expect(screen.queryByRole('button', { name: /这句话的依据/ })).toBeNull();
   });
 });
 

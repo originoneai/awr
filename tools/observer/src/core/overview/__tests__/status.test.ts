@@ -168,4 +168,27 @@ describe('verified and unknown guards', () => {
     expect(one(old).status).toBe('stalled');
     expect(one(old, { activity: { coverage: 'unread', reason: 'read-failed' } }).status).toBe('unknown');
   });
+
+  it('ignores valid project-level audit events with null taskId instead of marking activity unknown', () => {
+    const derived = deriveOverview(makeInput({
+      tasks: complete([startedTask('running-task')]),
+      activity: complete([{ id: 'evt-project', taskId: null, atUnixMs: NOW - 1000 }]),
+    }));
+    expect(derived.coverage.complete).toBe(true);
+    expect(derived.coverage.parts.activity.issues).toEqual([]);
+    expect(derived.tasks[0].status).toBe('running');
+  });
+
+  it('classifies a completed task with only an invalidated review round as claimed rather than unknown', () => {
+    const task = startedTask('invalidated-done', {
+      report: { completed: true, reportedAtUnixMs: NOW - 1000 },
+      submittedResultAtUnixMs: null,
+    });
+    const derived = deriveOverview(makeInput({
+      tasks: complete([task]),
+      reviewRounds: complete([reviewRound('invalidated-done', 'invalidated')]),
+    }));
+    expect(derived.tasks[0].status).toBe('claimed');
+    expect(derived.coverage.complete).toBe(true);
+  });
 });

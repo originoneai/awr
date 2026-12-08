@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { Button, Tag } from 'antd';
 import type { TFunction } from 'i18next';
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useSearchParams } from 'react-router';
 import { FreshnessBadge, freshnessIsHealthy } from '../components/FreshnessBadge';
@@ -191,7 +191,6 @@ export function ProjectOverview({ project }: { project: string }) {
   const navigate = useNavigate();
   const { revoked } = useRevocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [basisOpen, setBasisOpen] = useState(false);
 
   const projects = useQuery(projectsQueryOptions(revoked));
   const overview = useQuery(overviewQueryOptions(project, revoked));
@@ -380,7 +379,6 @@ export function ProjectOverview({ project }: { project: string }) {
   const verdictWord = derived.verdict.health === 'unknown'
     ? t('projectOverview.unknownStatus')
     : t(`display.healthStatus.${derived.verdict.health}.label`);
-  const verdictUpdateId = derived.verdict.latestUpdate?.id ?? null;
 
   // 4 KPI metrics (counts share the exact items arrays used by the detail panel)
   const { verified, claimed, review, decisions } = derived.kpis;
@@ -761,31 +759,6 @@ export function ProjectOverview({ project }: { project: string }) {
             <div className="project-verdict-by" data-testid="project-verdict-byline">
               {verdictByline}
             </div>
-            {basisOpen ? (
-              <div className="project-verdict-basis" data-testid="project-verdict-basis">
-                {verdictUpdateId
-                  ? t('projectOverview.verdictUpdateBasis')
-                  : t('projectOverview.verdictGeneratedBasis')}
-              </div>
-            ) : null}
-          </div>
-          <div className="project-inst-acts">
-            <button
-              type="button"
-              className="project-basis-btn"
-              data-testid="project-verdict-basis-btn"
-              aria-expanded={verdictUpdateId ? undefined : basisOpen}
-              onClick={() => {
-                if (verdictUpdateId) {
-                  navigate(`/updates/${encodeURIComponent(verdictUpdateId)}?${scopeQuery}`);
-                } else {
-                  setBasisOpen((open) => !open);
-                }
-              }}
-            >
-              {basisOpen && !verdictUpdateId ? t('projectOverview.closeBasis') : t('projectOverview.verdictBasis')}
-              <DisplayIcon icon={ArrowRightIcon} />
-            </button>
           </div>
         </div>
 

@@ -531,25 +531,6 @@ export function WorkbenchFrame({ model, projectKey, projectName, projectTitles, 
             </span>
             <p className="obs-workbench-sentence">{model.verdict.sentence}</p>
             <div className="obs-workbench-byline">{model.verdict.byline}</div>
-            {searchParams.get('basis') === '1' ? (
-              <div className="obs-workbench-verdict-basis" data-testid="workbench-verdict-basis">
-                {model.verdict.source === 'generated' ? t('workbench.home.verdictGeneratedBasis') : t('workbench.home.verdictUpdateBasis')}
-              </div>
-            ) : null}
-          </div>
-          <div className="obs-workbench-verdict-actions">
-            <button
-              type="button"
-              className="obs-workbench-evidence-button"
-              onClick={() => model.verdict.updateId
-                ? navigate(`/updates/${encodeURIComponent(model.verdict.updateId!)}?${scopeQuery}`)
-                : updateParams({ basis: searchParams.get('basis') === '1' ? null : '1' })}
-            >
-              {searchParams.get('basis') === '1' && !model.verdict.updateId
-                ? t('workbench.home.closeBasis')
-                : t('workbench.home.verdictBasis')}
-              <DisplayIcon icon={ArrowRightIcon} />
-            </button>
           </div>
         </div>
         <KpiStrip items={model.metrics.map((metric) => ({

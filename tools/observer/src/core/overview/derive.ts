@@ -268,8 +268,11 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
 
   const lastActivityByTask = new Map<string, number>();
   for (const [index, activity] of itemsOf(input.activity).entries()) {
-    const taskId = id(activity.taskId);
     const at = time(activity.atUnixMs);
+    // Project-level audit events (work_id === null, e.g. access.changed, source.activated)
+    // do not target a task; ignore valid project-level events instead of flagging task activity unknown.
+    if (activity.taskId === null && at != null && at <= nowUnixMs) continue;
+    const taskId = id(activity.taskId);
     if (taskId == null || !taskIdSet.has(taskId) || at == null || at > nowUnixMs) {
       partIssues.activity.push(issue('activity', 'activity-fact-unknown', index, taskId));
       continue;
@@ -306,7 +309,7 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
   }
 
   function submissionState(task: OverviewTask, round: Indexed<OverviewReviewRound> | undefined): TriState {
-    if (time(task.submittedResultAtUnixMs) != null || round != null) return true;
+    if (time(task.submittedResultAtUnixMs) != null || (round != null && round.value.state !== 'invalidated')) return true;
     if (task.submittedResultAtUnixMs === null) return reviewsComplete ? false : null;
     return null;
   }

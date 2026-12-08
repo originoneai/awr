@@ -23,7 +23,6 @@
     ["verdict word pill", ".inst-top .word", "[data-testid=\"project-verdict-word\"]", ["BOX", "TEXT", "background-color"], {"skip": ["__y"]}],
     ["verdict sentence", ".inst-top .say", "[data-testid=\"project-verdict-sentence\"]", ["TEXT", "margin-top"], {"skip": ["__w", "__h", "__y"]}],
     ["verdict byline", ".inst-top .by", "[data-testid=\"project-verdict-byline\"]", ["TEXT", "margin-top"], {"skip": ["__w", "__h", "__y"]}],
-    ["verdict basis button", ".inst-acts .btn", "[data-testid=\"project-verdict-basis-btn\"]", ["BOX", "PAINT", "TEXT"], {"skip": ["__x", "__y", "__w"]}],
     ["kpi strip", ".kpis", ".obs-kpis", ["BOX", "border-top-color", "border-bottom-color"], {"skip": ["__y", "__w", "__h"]}],
     ["kpi cell 1", ".kpis .kpi:nth-child(1)", ".obs-kpis .obs-kpi:nth-child(1)", ["BOX", "TEXT"], {"skip": ["__y", "__w", "__h"]}],
     ["kpi value 1", ".kpis .kpi:nth-child(1) .v", ".obs-kpis .obs-kpi:nth-child(1) .obs-kpi-value", ["TEXT", "margin-top"], {"skip": ["__y", "__w"]}],
