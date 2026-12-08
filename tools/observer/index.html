@@ -7,10 +7,10 @@
     <link rel="icon" type="image/png" sizes="256x256" href="/awr-favicon-256.png" />
     <link rel="apple-touch-icon" href="/awr-apple-touch-180.png" />
     <title>AWR 观测台</title>
-    <!-- server.js replaces the two CSP nonce tokens with a per-response nonce. -->
+    <!-- server.js replaces the CSP nonce and auth mode tokens per response. -->
     <script nonce="__CSP_NONCE_ATTR__">
       window.__CSP_NONCE__ = "__CSP_NONCE_VALUE__";
-      window.__AWR_AUTH_MODE__ = "__AWR_AUTH_MODE__";
+      window.__AWR_AUTH_MODE__ = "__AWR_AUTH_MODE_VALUE__";
     </script>
     <script nonce="__CSP_NONCE_ATTR__">
       (() => {
