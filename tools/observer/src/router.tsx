@@ -6,6 +6,7 @@ import { DocumentDetailPage } from './pages/DocumentDetailPage';
 import { GoalDetailPage } from './pages/GoalDetailPage';
 import { InboxPage } from './pages/InboxPage';
 import { LessonsPage } from './pages/LessonsPage';
+import { LoginPage } from './pages/LoginPage';
 import { MembersPage, PERSON_ROUTE_BASE } from './pages/MembersPage';
 import { PersonDetailPage } from './pages/PersonDetailPage';
 import { ProjectsPage } from './pages/ProjectsPage';
@@ -47,6 +48,7 @@ export const routes: RouteObject[] = [
       { path: 'settings', element: <SettingsPage /> },
       { path: 'takeover', element: <TakeoverPage /> },
       { path: 'takeover/:result', element: <TakeoverPage /> },
+      { path: 'login', element: <LoginPage /> },
       // Account and Agent connection flows remain available outside the read-only business pages.
       { path: 'account', element: <AccountPage /> },
       { path: 'agent-connect', element: <AgentConnectPage /> },

@@ -45,6 +45,12 @@ export interface TeamAuthProvidersResponse {
   providers: TeamAuthProvider[];
 }
 
+export interface TeamAuthSessionResponse {
+  ok: boolean;
+  mode: 'live' | 'demo';
+  authenticated: boolean;
+}
+
 export interface TeamProjectsResponse {
   ok: boolean;
   projects: TeamProject[];

@@ -1,7 +1,9 @@
-import { Alert, Empty, Result, Typography } from 'antd';
+import { Alert, Button, Empty, Result, Typography } from 'antd';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useInRouterContext, useLocation, useNavigate } from 'react-router';
 import { humanText } from '../i18n/human-language';
+import { buildLoginPath, useAuthSession } from '../lib/auth-session';
 import { formatUnixMs } from '../lib/format';
 
 /**
@@ -28,9 +30,27 @@ export function ObservationEmpty({ readAtUnixMs }: { readAtUnixMs?: number }) {
   );
 }
 
+function ForbiddenLoginAction() {
+  const { t } = useTranslation();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const loginHref = buildLoginPath(location.pathname, location.search);
+  return (
+    <Button
+      type="primary"
+      data-testid="state-forbidden-login"
+      onClick={() => navigate(loginHref)}
+    >
+      {t('login.goToLogin')}
+    </Button>
+  );
+}
+
 /** 403: identity or permission revoked; restricted content is already cleared. */
 export function ObservationForbidden() {
   const { t } = useTranslation();
+  const inRouter = useInRouterContext();
+  const auth = useAuthSession();
   return (
     <Result
       data-testid="state-forbidden"
@@ -40,6 +60,7 @@ export function ObservationForbidden() {
       icon={null}
       title={t('state.forbidden.title')}
       subTitle={t('state.forbidden.subtitle')}
+      extra={inRouter && auth.mode === 'live' ? <ForbiddenLoginAction /> : undefined}
     />
   );
 }

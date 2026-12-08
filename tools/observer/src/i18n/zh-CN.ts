@@ -1463,6 +1463,23 @@ const zhCN = {
     done: '操作完成',
     failed: '操作未完成，请重试',
   },
+  login: {
+    title: '登录 AWR 团队工作台',
+    subtitle: '连接你的 AI 交付团队，查看真实进展并处理关键决策',
+    passphrasePlaceholder: '请输入管理员签发的访问口令',
+    passphraseHelp: '登录成功后将自动返回刚才访问的页面。',
+    showPassphrase: '显示访问口令',
+    hidePassphrase: '隐藏访问口令',
+    showLabel: '显示',
+    hideLabel: '隐藏',
+    emptyPassphrase: '请输入访问口令后再登录',
+    invalidPassphrase: '访问口令无效或已失效，请核对后重试',
+    submitting: '正在登录…',
+    success: '登录成功',
+    goToLogin: '前往登录',
+    footnoteWithSso: '支持外部账号登录，也可直接使用团队访问口令进入。',
+    footnotePassphraseOnly: '访问口令由团队管理员签发；如需开启外部账号一键登录，请联系管理员配置。',
+  },
   display: {
     pageHeader: { back: '返回' },
     empty: {

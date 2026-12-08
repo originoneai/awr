@@ -4667,6 +4667,24 @@ function createTeamBridge(opts) {
       return { ok: true, data: { connection_id: data.connection_id, state: data.state, ends_current: data.ends_current === true } };
     },
 
+    'GET /api/team/auth/session': async (_url, _body, req, res) => {
+      if (TEAM.live) {
+        if (TEAM.teamBinding) {
+          return { ok: true, mode: 'live', authenticated: true };
+        }
+        const session = await readOverviewSession(req);
+        if (session && session.status < 400) {
+          applyProxiedCookies(res, session.setCookie);
+          return { ok: true, mode: 'live', authenticated: true };
+        }
+        return { ok: true, mode: 'live', authenticated: false };
+      }
+      if (!TEAM.demoMode) {
+        return { ok: false, error: { code: 'DemoDisabled', message: 'fixtures require demo mode' } };
+      }
+      return { ok: true, mode: 'demo', authenticated: true };
+    },
+
     'GET /api/team/auth/providers': async (_url, _body, req, res) => {
       if (!TEAM.live || TEAM.teamBinding) {
         return { ok: true, providers: [] };

@@ -8,6 +8,7 @@ import { PageHeader } from '../components/display';
 import { ObservationForbidden } from '../components/states';
 import { humanText } from '../i18n/human-language';
 import { apiGet, apiPost } from '../lib/api';
+import { useAuthSession } from '../lib/auth-session';
 import { formatUnixMs } from '../lib/format';
 import { projectsQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
@@ -23,12 +24,18 @@ function ActionError() {
 function RevokeAllMineButton() {
   const { t } = useTranslation();
   const { message } = App.useApp();
+  const navigate = useNavigate();
   const { revoke } = useRevocation();
+  const authSession = useAuthSession();
   const mutation = useMutation({
     mutationFn: () => apiPost('/api/team/session/revoke', { all_mine: true }),
     onSuccess: () => {
       revoke();
       message.success(t('account.done'));
+      if (authSession.mode === 'live') {
+        authSession.markUnauthenticated();
+        navigate('/login', { replace: true });
+      }
     },
     onError: () => {
       message.error({ content: <ActionError /> });
@@ -114,6 +121,7 @@ export function AccountPage() {
   const queryClient = useQueryClient();
   const { projectKey } = useScope();
   const { revoked, revoke, resume } = useRevocation();
+  const authSession = useAuthSession();
   const [bearer, setBearer] = useState('');
   const [providers, setProviders] = useState<TeamAuthProvider[]>([]);
 
@@ -152,6 +160,7 @@ export function AccountPage() {
     onSuccess: async () => {
       setBearer('');
       revoke();
+      authSession.markAuthenticated();
       resume();
       await queryClient.invalidateQueries();
       message.success(t('account.done'));
@@ -163,6 +172,10 @@ export function AccountPage() {
     onSuccess: () => {
       revoke();
       message.success(t('account.done'));
+      if (authSession.mode === 'live') {
+        authSession.markUnauthenticated();
+        navigate('/login', { replace: true });
+      }
     },
     onError: showError,
   });
