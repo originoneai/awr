@@ -964,3 +964,114 @@ test('overview-model maps enriched live work.list facts across all runtime state
   assert.equal(byId['W-MIGRATED-DONE'].submittedResultAtUnixMs, null);
   assert.deepEqual(byId['W-EXT-WAIT'].externalWait, { party: 'Vendor', sinceUnixMs: AT - 5000 });
 });
+
+test('overview-model excludes Strategy A archived and cancelled historical baseline tasks from active alerts', async (t) => {
+  const items = [
+    { work_id: 'W-ACTIVE', title: 'Active Team Task', definition_state: 'enabled', workstream_id: STREAM, summary: {
+      version: 1,
+      owner: field({ person_id: CAPABILITIES_SAMPLE.identity.person_id, display_name: 'Owner' }, AT),
+      phase: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      runtime: { value: null, as_of_unix_ms: null, reason: 'no_runtime' },
+      execution: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      outcome: { value: null, as_of_unix_ms: null, reason: 'no_reported_outcome' },
+      blocker: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      next_action: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      report: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      acceptance_count: field(2, AT),
+      external_wait: { value: null, as_of_unix_ms: null, reason: 'none' },
+    } },
+    { work_id: 'W-HIST-DONE', title: 'Historical Done Baseline', definition_state: 'archived', workstream_id: STREAM, summary: {
+      version: 1,
+      owner: field({ person_id: CAPABILITIES_SAMPLE.identity.person_id, display_name: 'Owner' }, AT),
+      phase: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      runtime: { value: null, as_of_unix_ms: null, reason: 'no_runtime' },
+      execution: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      outcome: { value: null, as_of_unix_ms: null, reason: 'no_reported_outcome' },
+      blocker: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      next_action: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      report: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      acceptance_count: field(1, AT),
+      external_wait: { value: null, as_of_unix_ms: null, reason: 'none' },
+    } },
+    { work_id: 'W-HIST-CANCEL', title: 'Cancelled Historical Task', definition_state: 'cancelled', workstream_id: STREAM, summary: {
+      version: 1,
+      owner: field({ person_id: CAPABILITIES_SAMPLE.identity.person_id, display_name: 'Owner' }, AT),
+      phase: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      runtime: { value: null, as_of_unix_ms: null, reason: 'no_runtime' },
+      execution: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      outcome: { value: null, as_of_unix_ms: null, reason: 'no_reported_outcome' },
+      blocker: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      next_action: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      report: { value: null, as_of_unix_ms: null, reason: 'no_session' },
+      acceptance_count: field(1, AT),
+      external_wait: { value: null, as_of_unix_ms: null, reason: 'none' },
+    } },
+  ];
+
+  const { call } = await modelFixture(t, (query, st) => {
+    if (query.op === 'capabilities') {
+      return {
+        body: {
+          ...CAPABILITIES_SAMPLE,
+          queries: [...CAPABILITIES_SAMPLE.queries, 'review.rounds.list', 'approvals.list'],
+        },
+      };
+    }
+    if (query.op === 'work.list') {
+      return {
+        body: {
+          ...envelope(st, query),
+          data: {
+            items,
+            total: items.length,
+            next_cursor: null,
+            truncated: false,
+            execution_authorized: false,
+            as_of: asOf(st),
+          },
+        },
+      };
+    }
+    if (query.op === 'review.rounds.list') {
+      return {
+        body: {
+          ...envelope(st, query),
+          data: {
+            workstream_id: null,
+            items: [],
+            total: 0,
+            next_cursor: null,
+            truncated: false,
+            count_scope: 'authorized_matches',
+            execution_authorized: false,
+            as_of: asOf(st, { rounds_revision: 'd'.repeat(32) }),
+          },
+        },
+      };
+    }
+    if (query.op === 'approvals.list') {
+      return {
+        body: {
+          ...envelope(st, query),
+          data: {
+            workstream_id: null,
+            items: [],
+            total: 0,
+            next_cursor: null,
+            truncated: false,
+            count_scope: 'authorized_matches',
+            execution_authorized: false,
+            as_of: asOf(st, { approvals_revision: 'e'.repeat(64) }),
+          },
+        },
+      };
+    }
+    return undefined;
+  });
+
+  const result = await call();
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.historical_baseline_count, 2);
+  assert.deepEqual(result.input.tasks.items.map((item) => item.id), ['W-ACTIVE']);
+  assert.equal(result.freshness.authoritative.status, 'measured');
+});

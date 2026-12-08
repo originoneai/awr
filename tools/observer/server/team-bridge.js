@@ -2895,6 +2895,15 @@ function createTeamBridge(opts) {
     const globalAuth = globalReads.find((read) => read.error && READ_AUTH_FAILURES.has(read.error.code));
     if (globalAuth) return { authError: globalAuth.error };
 
+    const isHistoricalBaselineWork = (item) => item?.definition_state === 'archived' || item?.definition_state === 'cancelled';
+    const activeListedTasks = listedTasks.filter(({ item }) => !isHistoricalBaselineWork(item));
+    const historicalWorkIds = new Set(
+      listedTasks
+        .filter(({ item }) => isHistoricalBaselineWork(item))
+        .map(({ item }) => item.work_id),
+    );
+    const historicalBaselineCount = historicalWorkIds.size;
+
     let reviewReads;
     if (projectReviewRounds) {
       reviewReads = [{
@@ -2902,7 +2911,7 @@ function createTeamBridge(opts) {
         restricted: projectReviewRounds.items.some((round) => round?.readable === false),
       }];
     } else {
-      const reviewQueue = listedTasks.map((entry, index) => ({ ...entry, index }))
+      const reviewQueue = activeListedTasks.map((entry, index) => ({ ...entry, index }))
         .sort((left, right) => overviewReviewReadPriority(left.item) - overviewReviewReadPriority(right.item)
           || left.index - right.index);
       const reviewConcurrency = TEAM.teamBinding ? 4 : OVERVIEW_MODEL_READ_CONCURRENCY;
@@ -2927,8 +2936,9 @@ function createTeamBridge(opts) {
     const reviewAuth = reviewReads.find((read) => read.error && READ_AUTH_FAILURES.has(read.error.code));
     if (reviewAuth) return { authError: reviewAuth.error };
 
-    const mappedReviewRounds = reviewReads.flatMap((read) => read.items.map((round) =>
-      overviewReviewFromList(round, round.work_id ?? read.work_id)));
+    const mappedReviewRounds = reviewReads.flatMap((read) => read.items
+      .filter((round) => historicalBaselineCount === 0 || !historicalWorkIds.has(round.work_id ?? read.work_id))
+      .map((round) => overviewReviewFromList(round, round.work_id ?? read.work_id)));
     const effectiveReviewRounds = TEAM.teamBinding
       ? mappedReviewRounds
         .filter((round) => round.current === true)
@@ -2943,7 +2953,7 @@ function createTeamBridge(opts) {
           : round))
       : mappedReviewRounds;
     const completedWorkIds = new Set(
-      listedTasks
+      activeListedTasks
         .filter(({ item }) => item?.summary?.runtime?.value === 'completed')
         .map(({ item }) => item.work_id),
     );
@@ -2963,7 +2973,7 @@ function createTeamBridge(opts) {
       ...workReads.map((r) => r.readAt ?? now()),
     );
     const taskPart = overviewReadSlice(
-      listedTasks.map(({ item, workstreamId }) => {
+      activeListedTasks.map(({ item, workstreamId }) => {
         const task = overviewTaskFromList(item, project, workstreamId);
         if (TEAM.teamBinding) {
           // Remote Team work.list carries runtime state (completed/planned/ready/blocked/in_progress)
@@ -3093,7 +3103,9 @@ function createTeamBridge(opts) {
       && members.items.filter((r) => r.display_name === member.displayName).length === 1);
     const soleReviewer = reviewers?.items.length === 1 && !reviewers.truncated && !reviewers.error
       && eligibleMembers.length === 1 ? eligibleMembers[0].personId : null;
-    const reviewFacts = reviewReads.flatMap((read) => read.items.map((item) => {
+    const reviewFacts = reviewReads.flatMap((read) => read.items
+      .filter((item) => historicalBaselineCount === 0 || !historicalWorkIds.has(item.work_id ?? read.work_id))
+      .map((item) => {
       const round = overviewReviewFromList(item, item.work_id ?? read.work_id);
       if (demoOrganization) return round;
       const pending = pendingById.get(item.round_id);
@@ -3119,18 +3131,31 @@ function createTeamBridge(opts) {
       return round;
     }));
 
+    const activeDeps = historicalBaselineCount === 0
+      ? dependencies.items
+      : dependencies.items.filter((dep) => !historicalWorkIds.has(dep?.work_id) && !historicalWorkIds.has(dep?.provider_work_id));
+    const activeDecisions = historicalBaselineCount === 0
+      ? decisions.items
+      : decisions.items.filter((dec) => !historicalWorkIds.has(dec?.work_id));
+    const activeHandoffs = historicalBaselineCount === 0
+      ? handoffs.items
+      : handoffs.items.filter((ho) => !historicalWorkIds.has(ho?.work_id));
+    const activeActivity = historicalBaselineCount === 0
+      ? activityRead.items
+      : activityRead.items.filter((evt) => evt?.work_id == null || !historicalWorkIds.has(evt.work_id));
+
     const parts = {
       tasks: taskPart,
-      dependencies: overviewReadSlice(dependencies.items.map(overviewDependencyFromList), [dependencies]),
-      decisions: overviewReadSlice(decisions.items.map(overviewDecisionFromList), [decisions]),
+      dependencies: overviewReadSlice(activeDeps.map(overviewDependencyFromList), [dependencies]),
+      decisions: overviewReadSlice(activeDecisions.map(overviewDecisionFromList), [decisions]),
       reviewRounds: overviewReadSlice(
         TEAM.teamBinding ? effectiveReviewRounds : reviewFacts,
         [...reviewReads, ...(pendingReviews ? [pendingReviews] : [])],
         reviewGaps,
       ),
-      handoffs: overviewReadSlice(handoffs.items.map(overviewHandoffFromList), [handoffs]),
+      handoffs: overviewReadSlice(activeHandoffs.map(overviewHandoffFromList), [handoffs]),
       members: overviewReadSlice(members.items.map(overviewMemberFromDirectory), [members, ...(reviewers ? [reviewers] : [])]),
-      activity: overviewReadSlice(activityRead.items.map(overviewActivityFromAudit), [activityRead]),
+      activity: overviewReadSlice(activeActivity.map(overviewActivityFromAudit), [activityRead]),
       approvals: demoOrganization?.variant === 'full'
         ? overviewReadSlice(demoOrganization.data.approvals.map((approval) => ({ ...approval })), [])
         : TEAM.teamBinding
@@ -3188,6 +3213,7 @@ function createTeamBridge(opts) {
         ok: true,
         project,
         read_at_unix_ms: readAt,
+        ...(historicalBaselineCount > 0 ? { historical_baseline_count: historicalBaselineCount } : {}),
         input: {
           tasks: parts.tasks.slice,
           dependencies: parts.dependencies.slice,
@@ -3897,6 +3923,9 @@ function createTeamBridge(opts) {
             project, { op: 'work.list', workstream_id: stream.id }, req, res,
             { pageTimeoutMs: readTimeoutMs, deadlineAt }
           );
+          const activeItems = page.items.filter((item) => item?.definition_state !== 'archived' && item?.definition_state !== 'cancelled');
+          const historicalCount = page.items.length - activeItems.length;
+          const activeTotal = Number.isInteger(page.total) ? Math.max(0, page.total - historicalCount) : page.total;
           if (page.error) {
             // Identity or permission revocation clears restricted content at
             // once; nothing already read is retained or returned.
@@ -3909,22 +3938,22 @@ function createTeamBridge(opts) {
             // the cursor that resumes the failed page.
             parts.push({
               workstream_id: stream.id, status: 'failed', error_code: page.error.code,
-              works_enumerated: page.items.length, works_total: page.total,
+              works_enumerated: activeItems.length, works_total: activeTotal,
               truncated: false, next_cursor: page.next_cursor, as_of: page.as_of,
               read_at_unix_ms: page.readAt ?? now(),
             });
-            works.push(...mapWorksFromQuery(page).map((work) => ({
+            works.push(...mapWorksFromQuery({ ...page, items: activeItems }).map((work) => ({
               ...work, workstream_id: stream.id,
             })));
             continue;
           }
           parts.push({
             workstream_id: stream.id, status: 'succeeded',
-            works_enumerated: page.items.length, works_total: page.total,
+            works_enumerated: activeItems.length, works_total: activeTotal,
             truncated: page.truncated, next_cursor: page.next_cursor, as_of: page.as_of,
             read_at_unix_ms: page.readAt ?? now(),
           });
-          works.push(...mapWorksFromQuery(page).map((work) => ({
+          works.push(...mapWorksFromQuery({ ...page, items: activeItems }).map((work) => ({
             ...work, workstream_id: stream.id,
           })));
         }

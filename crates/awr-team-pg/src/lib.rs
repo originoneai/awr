@@ -89,6 +89,7 @@ pub use lock_order::{
 };
 mod feedback;
 
+pub use awr_source::{BootstrapGoalSpec, BootstrapWorkSpec};
 pub use migrate::{EXPECTED_SCHEMA_VERSION, check_schema, migrate};
 pub use operator_access::{
     AccessActor, AccessCredential, AccessGrant, AccessPlan, AdminAccessPlan, OperatorAccess,
@@ -138,6 +139,7 @@ pub use selective_invalidation::{
     SelectiveInvalidateRequest, SelectiveInvalidationPlan, SelectiveInvalidationReceipt,
     SelectiveInvalidationStore, revalidate_execution_boundary, select_downstream_reevaluation,
 };
+pub use source::bootstrap::{BootstrapProjectReceipt, BootstrapProjectRequest};
 pub use source::planning::{DraftCandidateCreate, PlanningCommandBind, SuggestionSubmit};
 pub use source::planning_ops::{
     PlanningApproveRequest, PlanningDraftRequest, PlanningPublishRequest, PlanningRejectRequest,

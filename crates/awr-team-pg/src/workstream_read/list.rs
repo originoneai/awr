@@ -7,7 +7,8 @@ const LIST_PAGE_QUERY: &str = "WITH page AS MATERIALIZED (
           o.workstream_id,o.ownership_version,
           CASE WHEN jsonb_typeof(c.contract_json->'acceptance')='array'
             THEN jsonb_array_length(c.contract_json->'acceptance')::bigint
-            ELSE 0::bigint END AS acceptance_count
+            ELSE 0::bigint END AS acceptance_count,
+          c.definition_state
         FROM awr_team.work_contracts c
         JOIN awr_team.workstream_snapshot_ownership o USING(tenant_id,project_id,snapshot_id,scope_id,work_id)
         WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.snapshot_id=$3 AND o.workstream_id=$4
@@ -17,7 +18,7 @@ const LIST_PAGE_QUERY: &str = "WITH page AS MATERIALIZED (
         r.state,t.owner_person_id,p.display_name,s.id,s.client_info_json,
         s.session_state,s.last_checkpoint_at_unix_ms,
         (extract(epoch FROM statement_timestamp())*1000)::bigint,t.work_id,
-        c.acceptance_count
+        c.acceptance_count,c.definition_state
         FROM page c
         LEFT JOIN awr_team.work_runtime r USING(tenant_id,project_id,scope_id,work_id)
         LEFT JOIN awr_team.task_responsibilities t
@@ -166,7 +167,9 @@ pub(super) async fn read(
             ),
             None => field(Value::Null, observed, "no_session"),
         };
+        let definition_state: String = r.get(14);
         json!({"work_id":work,"title":r.get::<_,String>(1),"contract_hash":contract,
+            "definition_state":definition_state,
             "historical_responsibility":historical.remove(&work),
             "summary":{"version":1,
                 "owner":field(owner,observed,owner_missing),
@@ -211,6 +214,7 @@ mod tests {
         assert!(page.contains("strpos(lower(c.title),lower($6))>0"));
         assert!(page.contains("ORDER BY c.work_id LIMIT $7"));
         assert!(page.contains("acceptance_count"));
+        assert!(page.contains("c.definition_state"));
         assert!(!page.contains("LEFT JOIN"));
         assert!(metadata.contains("FROM page c"));
         assert!(metadata.contains("LEFT JOIN LATERAL"));

@@ -75,11 +75,12 @@ pub use policy::{
     MIN_CLAIM_TTL_MS, POLICY_FILE, POLICY_VERSION, SecretsPolicy, parse_default_ttl,
 };
 pub use publish_prep::{
-    DEFAULT_COMPLETION_POLICY, FieldDiff, PARSER_VERSION, PublishPackageFile, PublishPrepOptions,
-    PublishPreview, ReferencedSpec, SOURCE_BINDING_FILE, SOURCE_PROVENANCE_FILE,
-    SUPPORTED_LEDGER_ADAPTER, SoleSourceKind, SoleSourceLocation, SourceProvenance,
-    SourceStatusNote, TeamPublishPackage, WORKSTREAMS_FILE, prepare_publish_from_ledger_bytes,
-    prepare_publish_from_server_directory, render_initial_workstream_ledger,
+    BootstrapGoalSpec, BootstrapLedgerRender, BootstrapWorkSpec, DEFAULT_COMPLETION_POLICY,
+    FieldDiff, PARSER_VERSION, PublishPackageFile, PublishPrepOptions, PublishPreview,
+    ReferencedSpec, SOURCE_BINDING_FILE, SOURCE_PROVENANCE_FILE, SUPPORTED_LEDGER_ADAPTER,
+    SoleSourceKind, SoleSourceLocation, SourceProvenance, SourceStatusNote, TeamPublishPackage,
+    WORKSTREAMS_FILE, prepare_publish_from_ledger_bytes, prepare_publish_from_server_directory,
+    render_bootstrap_workstream_ledger, render_initial_workstream_ledger,
     source_status_notes_are_completion_receipts,
 };
 mod safe_fs;

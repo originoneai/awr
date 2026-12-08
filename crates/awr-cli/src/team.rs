@@ -15,6 +15,7 @@ pub mod join;
 pub mod migrate;
 mod output;
 pub mod project;
+pub mod push;
 pub mod workflow;
 
 #[derive(Debug, Subcommand)]
@@ -88,6 +89,8 @@ pub enum TeamCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Push and initialize a Personal AWR project into Team in one step (Strategy A).
+    Push(push::PushArgs),
     /// Preview or migrate a Personal AWR project into Team with SHA-256 provenance.
     Migrate(migrate::MigrateArgs),
     /// Show local capabilities, or authenticated service capabilities with --remote or .awr/team-binding.json.
@@ -454,6 +457,7 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
                 json,
             );
         }
+        TeamCommand::Push(args) => return push::run(project, args, json),
         TeamCommand::Migrate(args) => return migrate::run(project, args, json),
         TeamCommand::Capabilities { remote: None } => {
             if let Some(binding) = binding::load_project_binding(project)? {

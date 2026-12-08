@@ -761,3 +761,297 @@ async fn handoff_after_released_claim_and_system_review_open_preserve_claim_cont
     ci.cancel().await.unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn dynamic_project_strategy_a_bootstrap_end_to_end() {
+    let (_guard, admin, _db, store) = setup().await;
+    admin
+        .execute(
+            "UPDATE awr_team.actors SET kind = 'human', display_name = 'Alice Founder'
+             WHERE tenant_id = $1 AND id = 'agent'",
+            &[&TENANT],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "UPDATE awr_team.project_memberships
+             SET role = 'admin', independent_review = TRUE,
+                 business_roles = '[\"administrator\",\"supervisor\",\"developer\",\"reviewer\",\"deliverer\"]'::jsonb
+             WHERE tenant_id = $1 AND project_id = $2 AND actor_id = 'agent'",
+            &[&TENANT, &PROJECT],
+        )
+        .await
+        .unwrap();
+
+    let managed_dir = temp_managed_sources_dir("strategy-a-bootstrap");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = ServiceConfig {
+        version: 1,
+        listen: address,
+        allowed_hosts: vec![],
+        allowed_web_origins: vec![],
+        oauth: None,
+        web_sso: None,
+        projects: vec![ProjectBinding {
+            key: "one".into(),
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+        }],
+    };
+    let router = router_with_options(
+        config,
+        address,
+        store,
+        RouterOptions {
+            managed_sources_dir: Some(managed_dir.as_path()),
+            ..Default::default()
+        },
+        |_| None,
+    )
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Create fresh empty dynamic project `dyn-push`.
+    let created: Value = http
+        .post(format!("http://{address}/v1/projects"))
+        .bearer_auth(A)
+        .json(&json!({
+            "protocol_version": 1,
+            "key": "dyn-push",
+            "title": "Dynamic Push Demo",
+            "workstream_key": "main",
+            "time_zone": "UTC"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dyn_project_id = created["project"]["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Run atomic Strategy A bootstrap from Personal AWR goals + works.
+    let payload = json!({
+        "protocol_version": 1,
+        "request_id": "boot-req-1",
+        "workstream_key": "main",
+        "source_project_key": "local-demo",
+        "goals": [{
+            "key": "G-1",
+            "title": "Ship Billing",
+            "status": "unknown",
+            "success_criteria": ["Checkout settles cleanly"]
+        }],
+        "works": [
+            {
+                "key": "W-HIST",
+                "title": "Done in personal",
+                "personal_status": "completed",
+                "acceptance": ["Local unit tests passed"],
+                "dependencies": [],
+                "goal_keys": ["G-1"]
+            },
+            {
+                "key": "W-CANCEL",
+                "title": "Dropped prototype",
+                "personal_status": "cancelled",
+                "acceptance": ["Cancelled before team push"],
+                "dependencies": [],
+                "goal_keys": ["G-1"]
+            },
+            {
+                "key": "W-ACTIVE",
+                "title": "Implement checkout endpoint",
+                "personal_status": "in_progress",
+                "acceptance": ["Checkout returns receipt"],
+                "dependencies": ["W-HIST"],
+                "goal_keys": ["G-1"]
+            },
+            {
+                "key": "W-NEXT",
+                "title": "Add billing dashboard",
+                "personal_status": "planned",
+                "acceptance": ["Dashboard renders totals"],
+                "dependencies": ["W-ACTIVE", "W-HIST"],
+                "goal_keys": ["G-1"]
+            }
+        ]
+    });
+
+    let receipt: Value = http
+        .post(format!("http://{address}/v1/projects/dyn-push/bootstrap"))
+        .bearer_auth(A)
+        .json(&payload)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(receipt["replayed"], false);
+    assert_eq!(receipt["goals_count"], 1);
+    assert_eq!(receipt["active_works_count"], 2);
+    assert_eq!(receipt["historical_baseline_count"], 1);
+    assert_eq!(receipt["cancelled_works_count"], 1);
+    assert_eq!(receipt["resolved_historical_dependencies"], 2);
+    assert_eq!(receipt["default_owner_person_id"], "agent");
+    let first_snapshot_id = receipt["snapshot_id"].as_str().unwrap().to_owned();
+
+    // 3. Verify work.list exposes definition_state + default owner, work.next unblocks W-ACTIVE,
+    //    and goals.list has zero orphan_work records.
+    let transport = StreamableHttpClientTransport::with_client(
+        http.clone(),
+        StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://{address}/v1/projects/dyn-push/mcp?catalog=compact"
+        ))
+        .auth_header(A),
+    );
+    let client = ().serve(transport).await.unwrap();
+
+    let listed = mcp_call(
+        &client,
+        "awr_team_query",
+        json!({"protocol_version": 1, "op": "work.list", "limit": 20}),
+    )
+    .await;
+    let items = listed["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    let by_id = |id: &str| {
+        items
+            .iter()
+            .find(|item| item["work_id"].as_str() == Some(id))
+            .unwrap()
+    };
+    assert_eq!(by_id("W-HIST")["definition_state"], "archived");
+    assert_eq!(by_id("W-CANCEL")["definition_state"], "cancelled");
+    assert_eq!(by_id("W-ACTIVE")["definition_state"], "enabled");
+    assert_eq!(by_id("W-NEXT")["definition_state"], "enabled");
+    assert_eq!(
+        by_id("W-ACTIVE")["summary"]["runtime"]["value"],
+        Value::Null
+    );
+    assert_eq!(by_id("W-HIST")["summary"]["runtime"]["value"], Value::Null);
+    assert_eq!(
+        by_id("W-ACTIVE")["summary"]["owner"]["value"]["person_id"],
+        "agent"
+    );
+    assert_eq!(
+        by_id("W-NEXT")["summary"]["owner"]["value"]["person_id"],
+        "agent"
+    );
+
+    let next = mcp_call(
+        &client,
+        "awr_team_query",
+        json!({"protocol_version": 1, "op": "work.next", "limit": 10}),
+    )
+    .await;
+    let next_items = next["data"]["items"].as_array().unwrap();
+    let next_ids: Vec<&str> = next_items
+        .iter()
+        .filter_map(|item| item["work_id"].as_str())
+        .collect();
+    assert_eq!(
+        next_ids,
+        vec!["W-ACTIVE", "W-NEXT"],
+        "archived and cancelled baseline items must be excluded from work.next"
+    );
+    let next_by_id = |id: &str| {
+        next_items
+            .iter()
+            .find(|item| item["work_id"].as_str() == Some(id))
+            .unwrap()
+    };
+    assert_eq!(
+        next_by_id("W-ACTIVE")["navigation"],
+        "prepare",
+        "W-ACTIVE must be immediately claimable once W-HIST is resolved out of live gates"
+    );
+    assert_eq!(
+        next_by_id("W-NEXT")["navigation"],
+        "waiting_dependency",
+        "W-NEXT must still wait on active dependency W-ACTIVE"
+    );
+
+    let goals = mcp_call(
+        &client,
+        "awr_team_query",
+        json!({"protocol_version": 1, "op": "goals.list"}),
+    )
+    .await;
+    let goal_items = goals["data"]["items"].as_array().unwrap();
+    assert_eq!(goal_items.len(), 1);
+    assert_eq!(goal_items[0]["kind"], "goal");
+    assert_eq!(goal_items[0]["key"], "G-1");
+    assert_eq!(goal_items[0]["status"], "active");
+
+    // 4. Exact idempotent replay returns replayed=true with identical snapshot_id.
+    let replayed: Value = http
+        .post(format!("http://{address}/v1/projects/dyn-push/bootstrap"))
+        .bearer_auth(A)
+        .json(&payload)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(replayed["snapshot_id"], first_snapshot_id);
+
+    // 5. Same request_id with changed payload returns 409 IdempotencyConflict.
+    let mut conflicting = payload.clone();
+    conflicting["works"][2]["title"] = json!("Tampered title");
+    let conflict_resp = http
+        .post(format!("http://{address}/v1/projects/dyn-push/bootstrap"))
+        .bearer_auth(A)
+        .json(&conflicting)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // 6. Different request_id on the now non-empty project fails closed.
+    let mut second_push = payload.clone();
+    second_push["request_id"] = json!("boot-req-2");
+    let non_empty_resp = http
+        .post(format!("http://{address}/v1/projects/dyn-push/bootstrap"))
+        .bearer_auth(A)
+        .json(&second_push)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        non_empty_resp.status(),
+        reqwest::StatusCode::CONFLICT,
+        "bootstrap on non-empty project must fail closed with 409 Conflict"
+    );
+
+    // 7. Managed ledger file on disk reflects the Strategy A snapshot.
+    let ledger_text = std::fs::read_to_string(
+        managed_dir
+            .join(TENANT)
+            .join(&dyn_project_id)
+            .join("ledger.yaml"),
+    )
+    .unwrap();
+    assert!(ledger_text.contains("W-ACTIVE"));
+    assert!(ledger_text.contains("personal_done_baseline"));
+
+    client.cancel().await.unwrap();
+    server.abort();
+    let _ = std::fs::remove_dir_all(&managed_dir);
+}

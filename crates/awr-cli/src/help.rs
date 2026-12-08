@@ -248,6 +248,7 @@ static TEAM_GROUPS: &[Group] = &[
         title: "Team inspection",
         commands: &[
             ("join", "Join a Team project and initialize local companion"),
+            ("push", "Push and initialize a Personal project into Team"),
             ("project create", "Create a new dynamic Team project"),
             ("status", "Show Team binding mode and service connectivity"),
             ("query", "Send a raw JSON read query to the Team service"),
@@ -316,6 +317,7 @@ static TEAM_GROUPS: &[Group] = &[
 #[cfg(test)]
 static TEAM_COMMAND_PATHS: &[&str] = &[
     "join",
+    "push",
     "project create",
     "status",
     "query",
