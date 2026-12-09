@@ -1,9 +1,11 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Alert, App, Button, Input, Modal } from 'antd';
-import { useState } from 'react';
+import { Alert, App, Button, Input, Modal, Spin } from 'antd';
+import { CircleCheckIcon, FileTextIcon, FolderIcon } from '../icons/prototype-icons';
+import { useId, useRef, useState, type DragEvent, type FormEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router';
 import { ApiError, apiPost } from '../../lib/api';
+import { collectLocalProjectFiles } from '../../lib/local-project-files';
 import { projectPath } from '../../lib/project-path';
 import './CreateProjectModal.css';
 
@@ -15,7 +17,67 @@ interface CreateProjectResponse {
   };
 }
 
+interface ImportGoalSpec {
+  key: string;
+  title: string;
+  status: string;
+  success_criteria: string[];
+}
+
+interface ImportWorkSpec {
+  key: string;
+  title: string;
+  personal_status: string;
+  acceptance: string[];
+  dependencies: string[];
+  goal_keys: string[];
+  scope_paths?: string[];
+  evidence_provenance_sha256s?: string[];
+  checkpoint_provenance_sha256s?: string[];
+}
+
+interface ImportPreviewData {
+  suggested_key: string;
+  suggested_title: string;
+  source_project_key: string;
+  matched_files: string[];
+  request_id: string;
+  provenance_sha256: string;
+  strategy_a: {
+    strategy: string;
+    active_works_count: number;
+    historical_baseline_count: number;
+    cancelled_works_count: number;
+    resolved_historical_dependencies: number;
+    goals_count: number;
+  };
+  goals: ImportGoalSpec[];
+  works: ImportWorkSpec[];
+  warnings: string[];
+}
+
+interface ImportPreviewResponse {
+  ok: boolean;
+  preview?: ImportPreviewData;
+}
+
+interface ImportApplyResponse {
+  ok: boolean;
+  project?: {
+    key: string;
+    title?: string;
+  };
+  bootstrap?: {
+    active_works_count: number;
+    historical_baseline_count: number;
+    cancelled_works_count: number;
+  };
+}
+
+type CreateMode = 'blank' | 'import';
+
 const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const HISTORICAL_STATUSES = new Set(['done', 'completed', 'archived', 'cancelled']);
 
 function suggestSlug(title: string): string {
   return title
@@ -27,30 +89,101 @@ function suggestSlug(title: string): string {
 }
 
 /**
- * Restrained live-only project creation entry for tenant administrators (M2-2).
- * Keeps zero protocol fields in the UI: only project name, short URL slug,
- * and an optional initial workstream name.
+ * Restrained live-only project creation entry for tenant administrators (M2-2),
+ * extended with zero-CLI local Personal project import (Strategy A atomic bootstrap).
  */
 export function CreateProjectModal() {
   const { t } = useTranslation();
   const { message } = App.useApp();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const formId = useId();
+
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const filesInputRef = useRef<HTMLInputElement | null>(null);
 
   const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState<CreateMode>('blank');
   const [title, setTitle] = useState('');
+  const [titleTouched, setTitleTouched] = useState(false);
   const [key, setKey] = useState('');
   const [keyTouched, setKeyTouched] = useState(false);
   const [workstreamTitle, setWorkstreamTitle] = useState('');
+  const [importPreview, setImportPreview] = useState<ImportPreviewData | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
   const resetForm = () => {
+    setMode('blank');
     setTitle('');
+    setTitleTouched(false);
     setKey('');
     setKeyTouched(false);
     setWorkstreamTitle('');
+    setImportPreview(null);
+    setIsDragging(false);
     setErrorText(null);
+    if (folderInputRef.current) folderInputRef.current.value = '';
+    if (filesInputRef.current) filesInputRef.current.value = '';
   };
+
+  const previewMutation = useMutation({
+    mutationFn: async (inputFiles: FileList | readonly File[]) => {
+      const collected = await collectLocalProjectFiles(inputFiles);
+      if (collected.files.length === 0) {
+        if (collected.tooLarge) {
+          throw new Error('TOO_LARGE');
+        }
+        throw new Error('NO_FILES');
+      }
+      return apiPost<ImportPreviewResponse>('/api/team/projects/import/preview', {
+        files: collected.files,
+        ...(collected.folderHint ? { folder_hint: collected.folderHint } : {}),
+      });
+    },
+    onSuccess: (result) => {
+      const preview = result.preview;
+      if (!preview) {
+        setImportPreview(null);
+        setErrorText(t('projects.create.errorImportParse'));
+        return;
+      }
+      setImportPreview(preview);
+      setErrorText(null);
+      if (!titleTouched && preview.suggested_title) {
+        setTitle(preview.suggested_title);
+      }
+      if (!keyTouched && preview.suggested_key) {
+        setKey(preview.suggested_key);
+      }
+    },
+    onError: (err) => {
+      setImportPreview(null);
+      if (err instanceof Error && err.message === 'NO_FILES') {
+        setErrorText(t('projects.create.errorNoFiles'));
+        return;
+      }
+      if (err instanceof Error && err.message === 'TOO_LARGE') {
+        setErrorText(t('projects.create.errorImportTooLarge'));
+        return;
+      }
+      if (err instanceof ApiError) {
+        if (err.code === 'BodyTooLarge') {
+          setErrorText(t('projects.create.errorImportTooLarge'));
+          return;
+        }
+        if (err.code === 'Forbidden' || err.code === 'Unauthenticated') {
+          setErrorText(t('projects.create.errorForbidden'));
+          return;
+        }
+        if (err.code === 'ImportParseFailed' || err.code === 'InvalidInput') {
+          setErrorText(t('projects.create.errorImportParse'));
+          return;
+        }
+      }
+      setErrorText(t('projects.create.errorImportParse'));
+    },
+  });
 
   const createMutation = useMutation({
     mutationFn: () => {
@@ -86,8 +219,63 @@ export function CreateProjectModal() {
     },
   });
 
+  const importApplyMutation = useMutation({
+    mutationFn: () => {
+      if (!importPreview) throw new Error('SELECT_FIRST');
+      const trimmedTitle = title.trim();
+      const trimmedKey = key.trim();
+      const trimmedWs = workstreamTitle.trim();
+      return apiPost<ImportApplyResponse>('/api/team/projects/import/apply', {
+        title: trimmedTitle,
+        key: trimmedKey,
+        ...(trimmedWs ? { workstream_title: trimmedWs } : {}),
+        request_id: importPreview.request_id,
+        source_project_key: importPreview.source_project_key,
+        provenance_sha256: importPreview.provenance_sha256,
+        goals: importPreview.goals,
+        works: importPreview.works,
+      });
+    },
+    onSuccess: async (result) => {
+      const createdKey = result.project?.key ?? key.trim();
+      const activeCount = result.bootstrap?.active_works_count ?? importPreview?.strategy_a.active_works_count ?? 0;
+      const archivedCount =
+        result.bootstrap?.historical_baseline_count ?? importPreview?.strategy_a.historical_baseline_count ?? 0;
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['team', 'projects'] }),
+        queryClient.invalidateQueries({ queryKey: ['team', 'overview'] }),
+      ]);
+      message.success(
+        t('projects.create.successImport', { active: activeCount, archived: archivedCount }),
+      );
+      setOpen(false);
+      resetForm();
+      if (createdKey) navigate(projectPath(createdKey));
+    },
+    onError: (err) => {
+      if (err instanceof ApiError) {
+        if (err.code === 'ProjectAlreadyExists') {
+          setErrorText(t('projects.create.errorExists'));
+          return;
+        }
+        if (err.code === 'Forbidden' || err.code === 'Unauthenticated') {
+          setErrorText(t('projects.create.errorForbidden'));
+          return;
+        }
+        if (err.code === 'BodyTooLarge') {
+          setErrorText(t('projects.create.errorImportTooLarge'));
+          return;
+        }
+      }
+      setErrorText(t('projects.create.errorGeneric'));
+    },
+  });
+
+  const isSubmitting = createMutation.isPending || importApplyMutation.isPending;
+
   const handleTitleChange = (nextTitle: string) => {
     setTitle(nextTitle);
+    setTitleTouched(true);
     setErrorText(null);
     if (!keyTouched) {
       const autoSlug = suggestSlug(nextTitle);
@@ -95,7 +283,30 @@ export function CreateProjectModal() {
     }
   };
 
-  const handleSubmit = () => {
+  const handleFilesSelected = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    setErrorText(null);
+    previewMutation.mutate(files);
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setIsDragging(false);
+    if (event.dataTransfer?.files && event.dataTransfer.files.length > 0) {
+      const files = Array.from(event.dataTransfer.files);
+      setErrorText(null);
+      previewMutation.mutate(files);
+    }
+  };
+
+  const handleSubmit = (event?: FormEvent) => {
+    if (event) event.preventDefault();
+    if (isSubmitting || previewMutation.isPending) return;
+    if (mode === 'import' && !importPreview) {
+      setErrorText(t('projects.create.errorSelectFirst'));
+      return;
+    }
     const trimmedTitle = title.trim();
     const trimmedKey = key.trim();
     if (!trimmedTitle) {
@@ -107,8 +318,16 @@ export function CreateProjectModal() {
       return;
     }
     setErrorText(null);
-    createMutation.mutate();
+    if (mode === 'import') {
+      importApplyMutation.mutate();
+    } else {
+      createMutation.mutate();
+    }
   };
+
+  const activePreviewTasks = importPreview
+    ? importPreview.works.filter((w) => !HISTORICAL_STATUSES.has(w.personal_status.toLowerCase()))
+    : [];
 
   return (
     <>
@@ -121,24 +340,248 @@ export function CreateProjectModal() {
       </Button>
       <Modal
         open={open}
+        width={mode === 'import' ? 560 : 500}
         title={t('projects.create.modalTitle')}
-        okText={t('projects.create.submit')}
+        okText={mode === 'import' ? t('projects.create.submitImport') : t('projects.create.submit')}
         cancelText={t('projects.create.cancel')}
-        confirmLoading={createMutation.isPending}
-        onOk={handleSubmit}
+        confirmLoading={isSubmitting}
+        okButtonProps={{
+          htmlType: 'submit',
+          form: formId,
+        }}
         onCancel={() => {
-          if (createMutation.isPending) return;
+          if (isSubmitting) return;
           setOpen(false);
           resetForm();
         }}
         destroyOnHidden
       >
-        <div className="create-project-form" data-testid="create-project-modal">
-          {errorText ? <Alert type="error" showIcon title={errorText} /> : null}
+        <form
+          id={formId}
+          className="create-project-form"
+          data-testid="create-project-modal"
+          onSubmit={handleSubmit}
+          noValidate
+        >
+          <fieldset className="create-project-mode-fieldset">
+            <legend className="create-project-label">{t('projects.create.modeLabel')}</legend>
+            <div className="create-project-mode-grid">
+              <label
+                className={`create-project-mode-option${mode === 'blank' ? ' is-selected' : ''}`}
+                data-testid="create-mode-blank"
+              >
+                <input
+                  type="radio"
+                  name="create-project-mode"
+                  value="blank"
+                  className="create-project-visually-hidden"
+                  checked={mode === 'blank'}
+                  onChange={() => {
+                    setMode('blank');
+                    setErrorText(null);
+                  }}
+                />
+                <span>{t('projects.create.modeBlank')}</span>
+              </label>
+              <label
+                className={`create-project-mode-option${mode === 'import' ? ' is-selected' : ''}`}
+                data-testid="create-mode-import"
+              >
+                <input
+                  type="radio"
+                  name="create-project-mode"
+                  value="import"
+                  className="create-project-visually-hidden"
+                  checked={mode === 'import'}
+                  onChange={() => {
+                    setMode('import');
+                    setErrorText(null);
+                  }}
+                />
+                <span>{t('projects.create.modeImport')}</span>
+              </label>
+            </div>
+          </fieldset>
+
+          {errorText ? (
+            <div role="alert" aria-live="polite">
+              <Alert type="error" showIcon title={errorText} />
+            </div>
+          ) : null}
+
+          {mode === 'import' ? (
+            <div className="create-project-field">
+              <span className="create-project-label">{t('projects.create.importHeading')}</span>
+              <input
+                ref={folderInputRef}
+                type="file"
+                className="create-project-visually-hidden"
+                data-testid="import-folder-input"
+                aria-label={t('projects.create.pickFolder')}
+                multiple
+                {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+                onChange={(event) => {
+                  handleFilesSelected(event.target.files);
+                  event.target.value = '';
+                }}
+              />
+              <input
+                ref={filesInputRef}
+                type="file"
+                className="create-project-visually-hidden"
+                data-testid="import-files-input"
+                aria-label={t('projects.create.pickFiles')}
+                accept=".md,.markdown,.yaml,.yml,.toml,.json"
+                multiple
+                onChange={(event) => {
+                  handleFilesSelected(event.target.files);
+                  event.target.value = '';
+                }}
+              />
+
+              {previewMutation.isPending ? (
+                <div className="create-project-parsing" role="status" aria-live="polite">
+                  <Spin size="small" />
+                  <span>{t('projects.create.parsing')}</span>
+                </div>
+              ) : importPreview ? (
+                <div
+                  className="create-project-preview"
+                  data-testid="import-preview-card"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <div className="create-project-preview-head">
+                    <span className="create-project-preview-matched">
+                      <CircleCheckIcon size={16} aria-hidden="true" />
+                      {t('projects.create.previewMatched', {
+                        count: importPreview.matched_files.length,
+                      })}
+                    </span>
+                    <Button
+                      type="link"
+                      size="small"
+                      htmlType="button"
+                      onClick={() => {
+                        setImportPreview(null);
+                        setTitleTouched(false);
+                        setKeyTouched(false);
+                        setErrorText(null);
+                      }}
+                    >
+                      {t('projects.create.reselectFolder')}
+                    </Button>
+                  </div>
+
+                  <div className="create-project-preview-metrics">
+                    <div className="create-project-metric">
+                      <span className="create-project-metric-value" data-testid="preview-active-count">
+                        {importPreview.strategy_a.active_works_count}
+                      </span>
+                      <span className="create-project-metric-label">
+                        {t('projects.create.previewActive')}
+                      </span>
+                    </div>
+                    <div className="create-project-metric">
+                      <span className="create-project-metric-value" data-testid="preview-archived-count">
+                        {importPreview.strategy_a.historical_baseline_count}
+                      </span>
+                      <span className="create-project-metric-label">
+                        {t('projects.create.previewArchived')}
+                      </span>
+                    </div>
+                    <div className="create-project-metric">
+                      <span className="create-project-metric-value" data-testid="preview-goals-count">
+                        {importPreview.strategy_a.goals_count}
+                      </span>
+                      <span className="create-project-metric-label">
+                        {t('projects.create.previewGoals')}
+                      </span>
+                    </div>
+                    {importPreview.strategy_a.cancelled_works_count > 0 ? (
+                      <div className="create-project-metric">
+                        <span className="create-project-metric-value">
+                          {importPreview.strategy_a.cancelled_works_count}
+                        </span>
+                        <span className="create-project-metric-label">
+                          {t('projects.create.previewCancelled')}
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <ul className="create-project-preview-notes">
+                    {importPreview.strategy_a.resolved_historical_dependencies > 0 ? (
+                      <li>
+                        {t('projects.create.previewDepsResolved', {
+                          count: importPreview.strategy_a.resolved_historical_dependencies,
+                        })}
+                      </li>
+                    ) : null}
+                    <li>{t('projects.create.previewOwnerNote')}</li>
+                  </ul>
+
+                  {activePreviewTasks.length > 0 ? (
+                    <div className="create-project-preview-tasks">
+                      <span className="create-project-preview-tasks-title">
+                        {t('projects.create.previewTasksHeading')}
+                      </span>
+                      <ul className="create-project-preview-task-list">
+                        {activePreviewTasks.slice(0, 4).map((task) => (
+                          <li key={task.key}>{task.title}</li>
+                        ))}
+                      </ul>
+                      {activePreviewTasks.length > 4 ? (
+                        <span className="create-project-preview-more">
+                          {t('projects.create.previewMoreTasks', {
+                            count: activePreviewTasks.length - 4,
+                          })}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <div
+                  className={`create-project-dropzone${isDragging ? ' is-dragging' : ''}`}
+                  data-testid="import-dropzone"
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    setIsDragging(true);
+                  }}
+                  onDragLeave={() => setIsDragging(false)}
+                  onDrop={handleDrop}
+                >
+                  <p className="create-project-dropzone-desc">{t('projects.create.importDesc')}</p>
+                  <div className="create-project-dropzone-actions">
+                    <Button
+                      htmlType="button"
+                      icon={<FolderIcon size={15} aria-hidden="true" />}
+                      onClick={() => folderInputRef.current?.click()}
+                    >
+                      {t('projects.create.pickFolder')}
+                    </Button>
+                    <Button
+                      htmlType="button"
+                      icon={<FileTextIcon size={15} aria-hidden="true" />}
+                      onClick={() => filesInputRef.current?.click()}
+                    >
+                      {t('projects.create.pickFiles')}
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : null}
+
           <div className="create-project-field">
-            <label htmlFor="create-project-name" className="create-project-label">{t('projects.create.nameLabel')}</label>
+            <label htmlFor="create-project-name" className="create-project-label">
+              {t('projects.create.nameLabel')}
+            </label>
             <Input
               id="create-project-name"
+              name="title"
+              required
               value={title}
               maxLength={120}
               placeholder={t('projects.create.namePlaceholder')}
@@ -146,9 +589,16 @@ export function CreateProjectModal() {
             />
           </div>
           <div className="create-project-field">
-            <label htmlFor="create-project-key" className="create-project-label">{t('projects.create.keyLabel')}</label>
+            <label htmlFor="create-project-key" className="create-project-label">
+              {t('projects.create.keyLabel')}
+            </label>
             <Input
               id="create-project-key"
+              name="key"
+              required
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
               aria-describedby="create-project-key-hint"
               value={key}
               maxLength={64}
@@ -159,12 +609,17 @@ export function CreateProjectModal() {
                 setErrorText(null);
               }}
             />
-            <span id="create-project-key-hint" className="create-project-hint">{t('projects.create.keyHint')}</span>
+            <span id="create-project-key-hint" className="create-project-hint">
+              {t('projects.create.keyHint')}
+            </span>
           </div>
           <div className="create-project-field">
-            <label htmlFor="create-project-workstream" className="create-project-label">{t('projects.create.workstreamLabel')}</label>
+            <label htmlFor="create-project-workstream" className="create-project-label">
+              {t('projects.create.workstreamLabel')}
+            </label>
             <Input
               id="create-project-workstream"
+              name="workstream_title"
               value={workstreamTitle}
               maxLength={120}
               placeholder={t('projects.create.workstreamPlaceholder')}
@@ -174,7 +629,7 @@ export function CreateProjectModal() {
               }}
             />
           </div>
-        </div>
+        </form>
       </Modal>
     </>
   );

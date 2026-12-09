@@ -3870,6 +3870,108 @@ function createTeamBridge(opts) {
       return { ok: true, ...proxied.json };
     },
 
+    'POST /api/team/projects/import/preview': async (_url, body, req, res) => {
+      const parsed = asObject(body);
+      const allowedKeys = new Set(['folder_hint', 'files']);
+      if (!parsed || Object.keys(parsed).some((field) => !allowedKeys.has(field))) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Valid import preview fields required' } };
+      }
+      if (!Array.isArray(parsed.files) || parsed.files.length === 0 || parsed.files.length > 64) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Select 1 to 64 project files to import' } };
+      }
+      const files = [];
+      for (const entry of parsed.files) {
+        const item = asObject(entry);
+        if (!item || typeof item.path !== 'string' || typeof item.text !== 'string') {
+          return { ok: false, error: { code: 'InvalidInput', message: 'Each file must include path and text' } };
+        }
+        files.push({ path: item.path, text: item.text });
+      }
+      const folderHint = typeof parsed.folder_hint === 'string' ? parsed.folder_hint.trim() : '';
+      if (folderHint && (Buffer.byteLength(folderHint, 'utf8') > 120 || /[\x00-\x1f\x7f]/.test(folderHint))) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Invalid folder hint' } };
+      }
+      if (!TEAM.live || TEAM.teamBinding) {
+        return { ok: false, error: { code: 'Unsupported', message: 'Live Team web session required to import projects' } };
+      }
+      const payload = {
+        protocol_version: 1,
+        files,
+        ...(folderHint ? { folder_hint: folderHint } : {}),
+      };
+      const proxied = await proxyTeam('/v1/web/projects/import/preview', req, payload, 'POST');
+      if (!proxied) {
+        return { ok: false, error: { code: 'BadGateway', message: 'live proxy unavailable' } };
+      }
+      applyProxiedCookies(res, proxied.setCookie);
+      if (proxied.status >= 400) return liveError(proxied);
+      return { ok: true, ...proxied.json };
+    },
+
+    'POST /api/team/projects/import/apply': async (_url, body, req, res) => {
+      const parsed = asObject(body);
+      const allowedKeys = new Set([
+        'key',
+        'title',
+        'workstream_title',
+        'request_id',
+        'source_project_key',
+        'provenance_sha256',
+        'goals',
+        'works',
+      ]);
+      if (!parsed || Object.keys(parsed).some((field) => !allowedKeys.has(field))) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Valid project import fields required' } };
+      }
+      const key = typeof parsed.key === 'string' ? parsed.key.trim() : '';
+      const title = typeof parsed.title === 'string' ? parsed.title.trim() : '';
+      const workstreamTitle = typeof parsed.workstream_title === 'string' ? parsed.workstream_title.trim() : '';
+      const requestId = typeof parsed.request_id === 'string' ? parsed.request_id.trim() : '';
+      const sourceProjectKey = typeof parsed.source_project_key === 'string' ? parsed.source_project_key.trim() : '';
+      const provenanceSha256 = typeof parsed.provenance_sha256 === 'string' ? parsed.provenance_sha256.trim() : '';
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(key)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Invalid project key' } };
+      }
+      if (!title || Buffer.byteLength(title, 'utf8') > 120 || /[\x00-\x1f\x7f]/.test(title)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Invalid project title' } };
+      }
+      if (workstreamTitle && (Buffer.byteLength(workstreamTitle, 'utf8') > 120 || /[\x00-\x1f\x7f]/.test(workstreamTitle))) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Invalid workstream title' } };
+      }
+      if (!requestId || !/^[A-Za-z0-9._-]{1,128}$/.test(requestId)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Invalid request identifier' } };
+      }
+      if (!Array.isArray(parsed.works) || parsed.works.length === 0 || parsed.works.length > 2000) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Import requires 1 to 2000 work items' } };
+      }
+      const goals = Array.isArray(parsed.goals) ? parsed.goals : [];
+      if (goals.length > 500) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Import exceeds 500 goals limit' } };
+      }
+      if (!TEAM.live || TEAM.teamBinding) {
+        return { ok: false, error: { code: 'Unsupported', message: 'Live Team web session required to import projects' } };
+      }
+      const payload = {
+        protocol_version: 1,
+        key,
+        title,
+        ...(workstreamTitle ? { workstream_title: workstreamTitle } : {}),
+        request_id: requestId,
+        ...(sourceProjectKey ? { source_project_key: sourceProjectKey } : {}),
+        ...(provenanceSha256 ? { provenance_sha256: provenanceSha256 } : {}),
+        goals,
+        works: parsed.works,
+      };
+      const proxied = await proxyTeam('/v1/web/projects/import/apply', req, payload, 'POST');
+      if (!proxied) {
+        return { ok: false, error: { code: 'BadGateway', message: 'live proxy unavailable' } };
+      }
+      applyProxiedCookies(res, proxied.setCookie);
+      if (proxied.status >= 400) return liveError(proxied);
+      clearOverviewCache(req);
+      return { ok: true, ...proxied.json };
+    },
+
     'GET /api/team/overview': async (url, _body, req, res) => {
       if (TEAM.live || TEAM.demoOrganization) {
         const project = url.searchParams.get('project');

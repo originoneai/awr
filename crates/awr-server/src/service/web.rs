@@ -14,7 +14,7 @@ use awr_team_pg::{PgError, ProjectEntryIdentity, StoredWebSession, WebSessionPgS
 use axum::{
     Router,
     body::Bytes,
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -580,6 +580,12 @@ pub fn router(state: Arc<StateData>) -> Router {
             post(web_access_outcome),
         )
         .route("/v1/web/preflight", axum::routing::any(preflight))
+        .merge(
+            Router::new()
+                .route("/v1/web/projects/import/preview", post(web_import_preview))
+                .route("/v1/web/projects/import/apply", post(web_import_apply))
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .with_state(state)
 }
 
@@ -1270,6 +1276,196 @@ async fn web_create_project(
                 }),
             )
         }
+        Ok(Err(error)) => error_response(error),
+        Err(_) => super::unavailable(),
+    };
+    with_cors(out, &origin)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebImportPreviewRequest {
+    protocol_version: u32,
+    #[serde(default)]
+    folder_hint: Option<String>,
+    files: Vec<awr_team_pg::PersonalImportFile>,
+}
+
+async fn web_import_preview(
+    State(state): State<Arc<StateData>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    if session.tenant_id.is_empty() {
+        return with_cors(denied(), &origin);
+    }
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+        }
+    };
+    if super::reject_forged_authority_fields(&raw).is_err() {
+        return with_cors(denied(), &origin);
+    }
+    let req: WebImportPreviewRequest = match serde_json::from_value(raw) {
+        Ok(v) => v,
+        Err(_) => {
+            return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+        }
+    };
+    if req.protocol_version != 1 {
+        return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+    }
+    let out =
+        match awr_team_pg::parse_personal_import_bundle(&req.files, req.folder_hint.as_deref()) {
+            Ok(preview) => response(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "preview": preview,
+                }),
+            ),
+            Err(err) => response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "code": "ImportParseFailed",
+                    "message": err.to_string(),
+                }),
+            ),
+        };
+    with_cors(out, &origin)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebImportApplyRequest {
+    protocol_version: u32,
+    key: String,
+    title: String,
+    #[serde(default)]
+    workstream_title: Option<String>,
+    request_id: String,
+    #[serde(default)]
+    source_project_key: Option<String>,
+    #[serde(default)]
+    provenance_sha256: Option<String>,
+    #[serde(default)]
+    goals: Vec<awr_team_pg::BootstrapGoalSpec>,
+    works: Vec<awr_team_pg::BootstrapWorkSpec>,
+}
+
+async fn web_import_apply(
+    State(state): State<Arc<StateData>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    if session.tenant_id.is_empty() {
+        return with_cors(denied(), &origin);
+    }
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+        }
+    };
+    if super::reject_forged_authority_fields(&raw).is_err() {
+        return with_cors(denied(), &origin);
+    }
+    let req: WebImportApplyRequest = match serde_json::from_value(raw) {
+        Ok(v) => v,
+        Err(_) => {
+            return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+        }
+    };
+    if req.protocol_version != 1 {
+        return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+    }
+    let create_req = awr_team_pg::CreateProjectRequest {
+        protocol_version: 1,
+        key: req.key.clone(),
+        title: req.title.clone(),
+        workstream_key: Some("main".into()),
+        workstream_title: req.workstream_title.clone(),
+        time_zone: None,
+    };
+    if create_req.validate().is_err() {
+        return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+    }
+    let bootstrap_req = awr_team_pg::BootstrapProjectRequest {
+        protocol_version: 1,
+        request_id: req.request_id.clone(),
+        workstream_key: Some("main".into()),
+        source_project_key: req.source_project_key.clone(),
+        provenance_sha256: req.provenance_sha256.clone(),
+        goals: req.goals,
+        works: req.works,
+    };
+    if let Err(err) = bootstrap_req.validate_strategy_a_dry_run() {
+        return with_cors(error_response(err), &origin);
+    }
+
+    let Ok(_permit) = state.permits.try_acquire() else {
+        return with_cors(
+            response(StatusCode::SERVICE_UNAVAILABLE, json!({"code":"Busy"})),
+            &origin,
+        );
+    };
+
+    let created = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        state
+            .store
+            .project_registry()
+            .create_project_with_source_dir(
+                &session.tenant_id,
+                &session.bearer,
+                &create_req,
+                state.managed_sources_dir.as_deref(),
+            ),
+    )
+    .await
+    {
+        Ok(Ok(receipt)) => {
+            state.projects.insert_registered(&receipt.project);
+            receipt
+        }
+        Ok(Err(error)) => return with_cors(error_response(error), &origin),
+        Err(_) => return with_cors(super::unavailable(), &origin),
+    };
+
+    let boot_result = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        state.store.source().bootstrap_initial_ledger(
+            &session.tenant_id,
+            &created.project.project_id,
+            &session.bearer,
+            &bootstrap_req,
+            state.managed_sources_dir.as_deref(),
+        ),
+    )
+    .await;
+
+    let out = match boot_result {
+        Ok(Ok(boot_receipt)) => response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "project": created.project,
+                "workstream_id": created.workstream_id,
+                "workstream_key": created.workstream_key,
+                "workstream_title": created.workstream_title,
+                "bootstrap": boot_receipt,
+            }),
+        ),
         Ok(Err(error)) => error_response(error),
         Err(_) => super::unavailable(),
     };
@@ -2041,6 +2237,77 @@ mod tests {
         )
         .await;
         assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn web_import_preview_parses_personal_bundle_and_blocks_forged_or_invalid() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("awr.test"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://observer.test"),
+        );
+        headers.insert(WEB_GUARD_HEADER, HeaderValue::from_static("1"));
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("awr_web_session=ws_portfolio"),
+        );
+
+        let state = portfolio_state("tenant-a").await;
+        let payload = json!({
+            "protocol_version": 1,
+            "folder_hint": "billing-local",
+            "files": [
+                {
+                    "path": "GOALS.md",
+                    "text": "# G-1: Launch Billing\n"
+                },
+                {
+                    "path": "work-ledger.yaml",
+                    "text": "work_items:\n  - id: W-1\n    title: Done task\n    status: completed\n    goal: G-1\n  - id: W-2\n    title: Active task\n    status: in_progress\n    goal: G-1\n    depends_on: [W-1]\n"
+                }
+            ]
+        });
+        let resp = web_import_preview(
+            State(state.clone()),
+            headers.clone(),
+            Bytes::from(serde_json::to_vec(&payload).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["preview"]["suggested_key"], "billing-local");
+        assert_eq!(body["preview"]["strategy_a"]["active_works_count"], 1);
+        assert_eq!(
+            body["preview"]["strategy_a"]["historical_baseline_count"],
+            1
+        );
+        assert_eq!(
+            body["preview"]["strategy_a"]["resolved_historical_dependencies"],
+            1
+        );
+
+        let bad_resp = web_import_preview(
+            State(state.clone()),
+            headers.clone(),
+            Bytes::from_static(
+                br#"{"protocol_version":1,"files":[{"path":".env","text":"SECRET=1"}]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let bad_apply = web_import_apply(
+            State(state),
+            headers,
+            Bytes::from_static(
+                br#"{"protocol_version":1,"key":"ok","title":"Ok","request_id":"req-1","works":[]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(bad_apply.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

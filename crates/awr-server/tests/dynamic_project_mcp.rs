@@ -1055,3 +1055,170 @@ async fn dynamic_project_strategy_a_bootstrap_end_to_end() {
     server.abort();
     let _ = std::fs::remove_dir_all(&managed_dir);
 }
+
+#[tokio::test]
+async fn web_import_preview_and_apply_bootstraps_team_project_via_cookie_session() {
+    let (_guard, admin, _db, store) = setup().await;
+    admin
+        .execute(
+            "UPDATE awr_team.actors SET kind = 'human', display_name = 'Alice Founder'
+             WHERE tenant_id = $1 AND id = 'agent'",
+            &[&TENANT],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "UPDATE awr_team.project_memberships
+             SET role = 'admin', independent_review = TRUE,
+                 business_roles = '[\"administrator\",\"supervisor\",\"developer\",\"reviewer\",\"deliverer\"]'::jsonb
+             WHERE tenant_id = $1 AND project_id = $2 AND actor_id = 'agent'",
+            &[&TENANT, &PROJECT],
+        )
+        .await
+        .unwrap();
+
+    let managed_dir = temp_managed_sources_dir("web-import-cookie");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let origin = "https://observer.example".to_string();
+    let config = ServiceConfig {
+        version: 1,
+        listen: address,
+        allowed_hosts: vec![],
+        allowed_web_origins: vec![origin.clone()],
+        oauth: None,
+        web_sso: None,
+        projects: vec![ProjectBinding {
+            key: "one".into(),
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+        }],
+    };
+    let router = router_with_options(
+        config,
+        address,
+        store,
+        RouterOptions {
+            managed_sources_dir: Some(managed_dir.as_path()),
+            ..Default::default()
+        },
+        |_| None,
+    )
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Exchange bearer for HttpOnly web session cookie.
+    let login_resp = http
+        .post(format!("http://{address}/v1/web/login"))
+        .header("origin", &origin)
+        .header("x-awr-web", "1")
+        .json(&json!({"bearer": A}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), reqwest::StatusCode::OK);
+    let cookie = login_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 2. Preview uploaded Personal AWR files in memory.
+    let preview_resp: Value = http
+        .post(format!("http://{address}/v1/web/projects/import/preview"))
+        .header("origin", &origin)
+        .header("x-awr-web", "1")
+        .header("cookie", &cookie)
+        .json(&json!({
+            "protocol_version": 1,
+            "folder_hint": "web-demo-local",
+            "files": [
+                {
+                    "path": "GOALS.md",
+                    "text": "# G-1: Ship Web Import\n"
+                },
+                {
+                    "path": "work-ledger.yaml",
+                    "text": "work_items:\n  - id: W-DONE\n    title: Historical work\n    status: completed\n    goal: G-1\n  - id: W-ACTIVE\n    title: Live team work\n    status: in_progress\n    goal: G-1\n    depends_on: [W-DONE]\n"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let preview = &preview_resp["preview"];
+    assert_eq!(preview["strategy_a"]["active_works_count"], 1);
+    assert_eq!(preview["strategy_a"]["historical_baseline_count"], 1);
+    assert_eq!(preview["strategy_a"]["resolved_historical_dependencies"], 1);
+
+    // 3. Apply atomically via cookie session (create + Strategy A bootstrap).
+    let applied: Value = http
+        .post(format!("http://{address}/v1/web/projects/import/apply"))
+        .header("origin", &origin)
+        .header("x-awr-web", "1")
+        .header("cookie", &cookie)
+        .json(&json!({
+            "protocol_version": 1,
+            "key": "web-demo-imported",
+            "title": "Web Demo Imported",
+            "workstream_title": "Core Delivery",
+            "request_id": preview["request_id"],
+            "source_project_key": preview["source_project_key"],
+            "provenance_sha256": preview["provenance_sha256"],
+            "goals": preview["goals"],
+            "works": preview["works"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(applied["ok"], true);
+    assert_eq!(applied["project"]["key"], "web-demo-imported");
+    assert_eq!(applied["bootstrap"]["active_works_count"], 1);
+    assert_eq!(applied["bootstrap"]["historical_baseline_count"], 1);
+    assert_eq!(applied["bootstrap"]["default_owner_person_id"], "agent");
+
+    // 4. Query newly created & bootstrapped project immediately through Web session.
+    let listed: Value = http
+        .post(format!(
+            "http://{address}/v1/web/projects/web-demo-imported/query"
+        ))
+        .header("origin", &origin)
+        .header("x-awr-web", "1")
+        .header("cookie", &cookie)
+        .json(&json!({"protocol_version": 1, "op": "work.list", "limit": 20}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = listed["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let active = items.iter().find(|i| i["work_id"] == "W-ACTIVE").unwrap();
+    let done = items.iter().find(|i| i["work_id"] == "W-DONE").unwrap();
+    assert_eq!(active["definition_state"], "enabled");
+    assert_eq!(done["definition_state"], "archived");
+    assert_eq!(active["summary"]["owner"]["value"]["person_id"], "agent");
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&managed_dir);
+}
