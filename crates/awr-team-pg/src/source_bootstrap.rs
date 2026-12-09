@@ -16,10 +16,14 @@
 
 use std::path::{Path, PathBuf};
 
-use awr_core::WorkstreamCatalog;
+use awr_core::{WORKSTREAM_CATALOG_VERSION, Workstream, WorkstreamCatalog, WorkstreamState};
+pub use awr_source::{
+    BootstrapGoalSpec, BootstrapWorkSpec, PersonalImportFile, PersonalImportPreview,
+    parse_personal_import_bundle,
+};
 use awr_source::{
-    BootstrapGoalSpec, BootstrapWorkSpec, PublishPrepOptions, SoleSourceLocation,
-    prepare_publish_from_ledger_bytes, render_bootstrap_workstream_ledger,
+    PublishPrepOptions, SoleSourceLocation, prepare_publish_from_ledger_bytes,
+    render_bootstrap_workstream_ledger,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -105,6 +109,37 @@ impl BootstrapProjectRequest {
     pub fn payload_digest(&self) -> PgResult<String> {
         let bytes = serde_json::to_vec(self).map_err(|e| PgError::Protocol(e.to_string()))?;
         Ok(sha256_hex(&bytes))
+    }
+
+    /// Pre-flight Strategy A compilation check against a synthetic single-workstream
+    /// catalog so callers can fail fast before creating a new project shell.
+    pub fn validate_strategy_a_dry_run(&self) -> PgResult<()> {
+        self.validate()?;
+        let ws_key = self
+            .workstream_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main");
+        let ws_id = awr_core::Id::new();
+        let catalog = WorkstreamCatalog {
+            version: WORKSTREAM_CATALOG_VERSION,
+            project_id: "preflight".into(),
+            legacy_default: Some(ws_id),
+            workstreams: vec![Workstream {
+                id: ws_id,
+                project_id: "preflight".into(),
+                external_key: ws_key.into(),
+                title: "Main".into(),
+                state: WorkstreamState::Active,
+                authority_version: 1,
+                goal_keys: Vec::new(),
+                acceptance_contracts: Vec::new(),
+            }],
+        };
+        render_bootstrap_workstream_ledger(&catalog, Some(ws_key), &self.goals, &self.works)
+            .map_err(|e| PgError::Protocol(e.to_string()))?;
+        Ok(())
     }
 }
 

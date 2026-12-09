@@ -497,10 +497,15 @@ function serveStatic(req, res, pathname) {
   serveAsset(req, res);
 }
 
-/** Collect request bodies as Buffers and reject overflow (64 KiB). */
+/** Collect request bodies as Buffers and reject overflow (64 KiB default; 4 MiB for local project import). */
 const REQUEST_BYTES = 64 * 1024;
+const IMPORT_REQUEST_BYTES = 4 * 1024 * 1024;
+const IMPORT_BODY_PATHS = new Set([
+  '/api/team/projects/import/preview',
+  '/api/team/projects/import/apply',
+]);
 
-function readBody(req) {
+function readBody(req, maxBytes = REQUEST_BYTES) {
   return new Promise((resolve) => {
     const chunks = [];
     let bytes = 0;
@@ -508,10 +513,10 @@ function readBody(req) {
     req.on('data', (chunk) => {
       if (killed) return;
       bytes += chunk.length;
-      if (bytes > REQUEST_BYTES) {
+      if (bytes > maxBytes) {
         killed = true;
         req.resume();
-        resolve({ tooLarge: true });
+        resolve({ tooLarge: true, maxBytes });
         return;
       }
       chunks.push(chunk);
@@ -597,11 +602,12 @@ async function handleRequest(req, res) {
     try {
       let body = null;
       if (req.method === 'POST') {
-        const read = await readBody(req);
+        const limitBytes = IMPORT_BODY_PATHS.has(url.pathname) ? IMPORT_REQUEST_BYTES : REQUEST_BYTES;
+        const read = await readBody(req, limitBytes);
         if (read.tooLarge) {
           return sendJson(res, 413, {
             ok: false,
-            error: { code: 'BodyTooLarge', message: `Request body exceeds ${REQUEST_BYTES} bytes.` },
+            error: { code: 'BodyTooLarge', message: `Request body exceeds ${limitBytes} bytes.` },
           });
         }
         body = read.body;

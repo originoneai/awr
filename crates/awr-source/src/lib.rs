@@ -26,6 +26,12 @@ mod manifest;
 mod markdown;
 mod markdown_ledger;
 mod mutation;
+mod personal_import;
+pub use personal_import::{
+    MAX_PERSONAL_IMPORT_FILE_BYTES, MAX_PERSONAL_IMPORT_FILES, MAX_PERSONAL_IMPORT_TOTAL_BYTES,
+    PersonalImportFile, PersonalImportPreview, PersonalImportStrategySummary,
+    parse_personal_import_bundle,
+};
 mod planning_writeback;
 mod policy;
 mod publish_prep;

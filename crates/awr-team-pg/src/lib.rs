@@ -139,7 +139,10 @@ pub use selective_invalidation::{
     SelectiveInvalidateRequest, SelectiveInvalidationPlan, SelectiveInvalidationReceipt,
     SelectiveInvalidationStore, revalidate_execution_boundary, select_downstream_reevaluation,
 };
-pub use source::bootstrap::{BootstrapProjectReceipt, BootstrapProjectRequest};
+pub use source::bootstrap::{
+    BootstrapProjectReceipt, BootstrapProjectRequest, PersonalImportFile, PersonalImportPreview,
+    parse_personal_import_bundle,
+};
 pub use source::planning::{DraftCandidateCreate, PlanningCommandBind, SuggestionSubmit};
 pub use source::planning_ops::{
     PlanningApproveRequest, PlanningDraftRequest, PlanningPublishRequest, PlanningRejectRequest,

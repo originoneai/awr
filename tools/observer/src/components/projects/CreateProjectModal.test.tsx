@@ -94,4 +94,118 @@ describe('ProjectsPage CreateProjectModal (M2-2)', () => {
 
     expect(await screen.findByText('这个项目短标识已被使用，请换一个')).toBeTruthy();
   });
+
+  it('imports a local personal project with Strategy A preview, zero forbidden jargon, and atomic apply', async () => {
+    const user = userEvent.setup();
+    const calls: Array<{ url: string; body?: string }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, body: typeof init?.body === 'string' ? init.body : undefined });
+      if (url.includes('/api/team/shell')) return json({ ok: true, source: 'live', perspective: null });
+      if (url.includes('/api/team/projects/import/preview')) {
+        return json({
+          ok: true,
+          preview: {
+            suggested_key: 'checkout-local',
+            suggested_title: 'Checkout Local',
+            source_project_key: 'checkout-local',
+            matched_files: ['GOALS.md', 'work-ledger.yaml'],
+            request_id: 'web-import-1234567890abcdef',
+            provenance_sha256: 'a'.repeat(64),
+            strategy_a: {
+              strategy: 'A_active_clean_historical_baseline',
+              active_works_count: 2,
+              historical_baseline_count: 3,
+              cancelled_works_count: 0,
+              resolved_historical_dependencies: 2,
+              goals_count: 1,
+            },
+            goals: [{ key: 'G-1', title: 'Launch checkout', status: 'active', success_criteria: [] }],
+            works: [
+              { key: 'W-1', title: 'Setup schema', personal_status: 'completed', acceptance: [], dependencies: [], goal_keys: ['G-1'] },
+              { key: 'W-2', title: 'Build checkout page', personal_status: 'in_progress', acceptance: [], dependencies: ['W-1'], goal_keys: ['G-1'] },
+              { key: 'W-3', title: 'Add receipt summary', personal_status: 'planned', acceptance: [], dependencies: ['W-2'], goal_keys: ['G-1'] },
+            ],
+            warnings: [],
+          },
+        });
+      }
+      if (url.includes('/api/team/projects/import/apply')) {
+        return json({
+          ok: true,
+          project: { key: 'checkout-local', title: 'Checkout Local' },
+          bootstrap: { active_works_count: 2, historical_baseline_count: 3, cancelled_works_count: 0 },
+        });
+      }
+      if (url.includes('/api/team/projects')) return json({ ...DEMO_PROJECTS, can_create_project: true });
+      return json({ ok: false, error: { code: 'Unsupported' } });
+    }));
+
+    const { router } = renderApp('/projects');
+    await user.click(await screen.findByTestId('create-project-trigger'));
+    await user.click(screen.getByTestId('create-mode-import'));
+
+    // Check human-language guard before file selection in both zh-CN and en-US
+    expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('create-project-modal')))).toEqual([]);
+    await act(async () => { await i18n.changeLanguage('en-US'); });
+    expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('create-project-modal')))).toEqual([]);
+    await act(async () => { await i18n.changeLanguage('zh-CN'); });
+
+    const ledgerFile = new File(['work_items: []\n'], 'work-ledger.yaml', { type: 'text/plain' });
+    Object.defineProperty(ledgerFile, 'webkitRelativePath', { value: 'checkout-local/work-ledger.yaml' });
+    const goalsFile = new File(['# G-1: Launch checkout\n'], 'GOALS.md', { type: 'text/plain' });
+    Object.defineProperty(goalsFile, 'webkitRelativePath', { value: 'checkout-local/GOALS.md' });
+
+    const folderInput = screen.getByTestId('import-folder-input') as HTMLInputElement;
+    await user.upload(folderInput, [goalsFile, ledgerFile]);
+
+    await screen.findByTestId('import-preview-card');
+    expect(screen.getByTestId('preview-active-count').textContent).toBe('2');
+    expect(screen.getByTestId('preview-archived-count').textContent).toBe('3');
+    expect(screen.getByTestId('preview-goals-count').textContent).toBe('1');
+    expect((screen.getByLabelText('项目名称') as HTMLInputElement).value).toBe('Checkout Local');
+    expect((screen.getByLabelText('项目短标识') as HTMLInputElement).value).toBe('checkout-local');
+
+    // Check human-language guard after preview renders in both zh-CN and en-US
+    expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('create-project-modal')))).toEqual([]);
+    await act(async () => { await i18n.changeLanguage('en-US'); });
+    expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('create-project-modal')))).toEqual([]);
+    await act(async () => { await i18n.changeLanguage('zh-CN'); });
+
+    await user.click(screen.getByRole('button', { name: '创建并导入项目' }));
+
+    await waitFor(() => {
+      const applyCall = calls.find((c) => c.url === '/api/team/projects/import/apply');
+      expect(applyCall).toBeDefined();
+      const body = JSON.parse(applyCall?.body ?? '{}');
+      expect(body.key).toBe('checkout-local');
+      expect(body.title).toBe('Checkout Local');
+      expect(body.works).toHaveLength(3);
+    });
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe('/projects/checkout-local');
+    });
+  });
+
+  it('shows a clear error if selected files contain no recognizable project plan', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/team/shell')) return json({ ok: true, source: 'live', perspective: null });
+      if (url.includes('/api/team/projects')) return json({ ...DEMO_PROJECTS, can_create_project: true });
+      return json({ ok: false, error: { code: 'Unsupported' } });
+    }));
+
+    renderApp('/projects');
+    await user.click(await screen.findByTestId('create-project-trigger'));
+    await user.click(screen.getByTestId('create-mode-import'));
+
+    const randomFile = new File(['console.log(1)'], 'index.ts', { type: 'text/plain' });
+    Object.defineProperty(randomFile, 'webkitRelativePath', { value: 'random-dir/src/index.ts' });
+    await user.upload(screen.getByTestId('import-folder-input') as HTMLInputElement, [randomFile]);
+
+    expect(
+      await screen.findByText('所选内容中未找到可识别的本地项目任务清单，请确认选择了正确的项目文件夹或任务文件'),
+    ).toBeTruthy();
+  });
 });

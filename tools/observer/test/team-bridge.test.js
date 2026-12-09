@@ -875,6 +875,101 @@ test('live POST /api/team/projects/create forwards bounded fields and surfaces d
   }
 });
 
+test('live POST /api/team/projects/import/preview and apply proxy bounded payloads up to 4 MiB', async () => {
+  const seen = [];
+  const upstream = await startMockUpstream((request, response) => {
+    const chunks = [];
+    request.on('data', (c) => chunks.push(c));
+    request.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      seen.push({ path: request.url, body });
+      response.setHeader('content-type', 'application/json');
+      if (request.url === '/v1/web/projects/import/preview') {
+        response.end(JSON.stringify({
+          ok: true,
+          preview: {
+            suggested_key: 'billing-local',
+            suggested_title: 'Billing Local',
+            source_project_key: 'billing-local',
+            matched_files: ['GOALS.md', 'work-ledger.yaml'],
+            request_id: 'web-import-1234567890abcdef',
+            provenance_sha256: 'a'.repeat(64),
+            strategy_a: {
+              strategy: 'A_active_clean_historical_baseline',
+              active_works_count: 1,
+              historical_baseline_count: 1,
+              cancelled_works_count: 0,
+              resolved_historical_dependencies: 1,
+              goals_count: 1,
+            },
+            goals: [{ key: 'G-1', title: 'Launch Billing', status: 'active', success_criteria: [] }],
+            works: [
+              { key: 'W-1', title: 'Done', personal_status: 'completed', acceptance: [], dependencies: [], goal_keys: ['G-1'] },
+              { key: 'W-2', title: 'Live', personal_status: 'in_progress', acceptance: [], dependencies: ['W-1'], goal_keys: ['G-1'] },
+            ],
+            warnings: [],
+          },
+        }));
+        return;
+      }
+      response.end(JSON.stringify({
+        ok: true,
+        project: { key: body.key, tenant_id: 't1', project_id: 'p3', title: body.title },
+        bootstrap: {
+          active_works_count: 1,
+          historical_baseline_count: 1,
+          cancelled_works_count: 0,
+          default_owner_person_id: 'beta-owner',
+        },
+      }));
+    });
+  });
+  const bridge = await startLiveBridge(upstream.base);
+  try {
+    // Reject forged extra fields
+    const forged = await req(bridge.base, 'POST', '/api/team/projects/import/preview', {
+      cookie: 'awr_web_session=admin',
+      body: { files: [{ path: 'work-ledger.yaml', text: 'x' }], actor_id: 'evil' },
+    });
+    assert.equal(forged.json.ok, false);
+    assert.equal(forged.json.error.code, 'InvalidInput');
+
+    // Accept > 64 KiB local ledger bundle on import preview
+    const bigText = `# padding ${'x'.repeat(80000)}\nwork_items: []\n`;
+    const preview = await req(bridge.base, 'POST', '/api/team/projects/import/preview', {
+      cookie: 'awr_web_session=admin',
+      body: { folder_hint: 'billing-local', files: [{ path: 'work-ledger.yaml', text: bigText }] },
+    });
+    assert.equal(preview.status, 200);
+    assert.equal(preview.json.ok, true);
+    assert.equal(preview.json.preview.strategy_a.active_works_count, 1);
+    assert.equal(seen[0].path, '/v1/web/projects/import/preview');
+
+    // Apply atomically
+    const applied = await req(bridge.base, 'POST', '/api/team/projects/import/apply', {
+      cookie: 'awr_web_session=admin',
+      body: {
+        key: 'billing-team',
+        title: 'Billing Team',
+        workstream_title: 'Main',
+        request_id: preview.json.preview.request_id,
+        source_project_key: preview.json.preview.source_project_key,
+        provenance_sha256: preview.json.preview.provenance_sha256,
+        goals: preview.json.preview.goals,
+        works: preview.json.preview.works,
+      },
+    });
+    assert.equal(applied.status, 200);
+    assert.equal(applied.json.ok, true);
+    assert.equal(applied.json.project.key, 'billing-team');
+    assert.equal(seen[1].path, '/v1/web/projects/import/apply');
+    assert.equal(seen[1].body.protocol_version, 1);
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
+});
+
 test('coordination proxies a single scoped page and preserves empty-page cursors and semantic items', async () => {
   const calls = [];
   const item = coordinationItem();
