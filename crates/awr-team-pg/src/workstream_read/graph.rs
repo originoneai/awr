@@ -82,6 +82,17 @@ pub(super) async fn read(
         dependencies.extend(contract.required_dependencies.iter().cloned());
         contracts.push(contract);
     }
+    let bindings: Vec<(String, i64)> = rows
+        .iter()
+        .take(limit as usize)
+        .map(|r| (r.get(0), r.get(8)))
+        .collect();
+    let work_ids: Vec<String> = bindings.iter().map(|(id, _)| id.clone()).collect();
+    let mut historical_meta =
+        retained::historical_ledger_metadata(tx, tenant, project, &work_ids).await?;
+    for meta in historical_meta.values() {
+        dependencies.extend(meta.historical_dependencies.iter().cloned());
+    }
     // The caller's grants have already been narrowed by its live delegation.
     // References to an unreadable upstream never become graph nodes or labels.
     let readable_streams: Vec<String> = auth
@@ -113,12 +124,6 @@ pub(super) async fn read(
         .into_iter()
         .map(|r| r.get(0))
         .collect();
-    let bindings: Vec<(String, i64)> = rows
-        .iter()
-        .take(limit as usize)
-        .map(|r| (r.get(0), r.get(8)))
-        .collect();
-    let work_ids: Vec<String> = bindings.iter().map(|(id, _)| id.clone()).collect();
     let mut progress_reports: BTreeMap<String, _> =
         crate::feedback::latest_structured_waits_rows(tx, tenant, project, stream, &bindings)
             .await?
@@ -182,11 +187,23 @@ pub(super) async fn read(
         });
         let dependencies: Vec<_> = contract.required_dependencies.iter()
             .filter(|id| visible.contains(*id)).cloned().collect();
+        let meta = historical_meta.remove(&id);
+        let historical_dependencies: Vec<_> = meta
+            .as_ref()
+            .map(|m| {
+                m.historical_dependencies
+                    .iter()
+                    .filter(|dep| visible.contains(*dep))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let historical_origin = meta.and_then(|m| m.historical_origin);
         let structured_waits = progress_reports
             .remove(&id)
             .map(|report| crate::feedback::structured_waits_from_graph_row(&report, &contract_hash))
             .unwrap_or_else(crate::feedback::structured_waits_not_provided);
-        json!({"work_id":id, "external_key":contract.external_key, "title":row.get::<_,String>(1),
+        let mut entry = json!({"work_id":id, "external_key":contract.external_key, "title":row.get::<_,String>(1),
             "contract_hash":contract_hash, "definition_state":definition, "state":state,
             "dependencies_complete":dependencies.len()==contract.required_dependencies.len(),
             "required_dependencies":dependencies, "goals":contract.goals,
@@ -195,7 +212,14 @@ pub(super) async fn read(
             "historical_responsibility":historical.remove(&id),
             "owner":row.get::<_,Option<String>>(6), "last_event_at":row.get::<_,Option<i64>>(7),
             "claims":claims_by_work.remove(&id).unwrap_or_default(),
-            "structured_waits":structured_waits})
+            "structured_waits":structured_waits});
+        if !historical_dependencies.is_empty() {
+            entry["historical_dependencies"] = json!(historical_dependencies);
+        }
+        if let Some(origin) = historical_origin {
+            entry["historical_origin"] = json!(origin);
+        }
+        entry
     }).collect();
     let next = if rows.len() > limit as usize {
         next_cursor(

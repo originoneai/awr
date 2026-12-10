@@ -136,6 +136,25 @@ pub(crate) fn registered_goal_ledger(files: &[Value]) -> PgResult<Vec<awr_core::
         })
 }
 
+/// Extract display-only Strategy A historical provenance (`historical_origin`,
+/// `resolved_historical_dependencies`, `historical_dependencies`) from the active
+/// snapshot's registered workstream ledger YAML when present.
+pub(crate) fn registered_ledger_history(
+    files: &[Value],
+) -> PgResult<BTreeMap<String, awr_source::HistoricalLedgerWorkMeta>> {
+    let restored = files_from_ref(&json!({"files": files}))?;
+    let ledger_path = restored
+        .iter()
+        .find(|(path, _)| path == SOURCE_BINDING_FILE)
+        .and_then(|(_, bytes)| serde_json::from_slice::<SoleSourceBinding>(bytes).ok())
+        .and_then(|binding| binding.ledger_relative_path)
+        .unwrap_or_else(|| "ledger.yaml".to_string());
+    let Some((_, bytes)) = restored.iter().find(|(name, _)| name == &ledger_path) else {
+        return Ok(BTreeMap::new());
+    };
+    awr_source::parse_workstream_ledger_history(bytes).map_err(|_| PgError::SourceDivergence)
+}
+
 #[cfg(test)]
 mod goal_source_tests {
     use super::*;

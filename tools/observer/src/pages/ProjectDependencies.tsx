@@ -104,8 +104,9 @@ function sanitizeHumanText(
 
 function safeTitle(raw: string | null | undefined, language: string, fallback: string): string {
   if (!raw) return fallback;
-  const labelled = workLabel(raw, { language, recordedTitle: true, fallback }).text;
-  return sanitizeHumanText(labelled, language, fallback);
+  const labelled = workLabel(raw, { language, recordedTitle: true, fallback });
+  if (labelled.kind !== 'named') return labelled.text;
+  return workbenchDisplayText(labelled.text, fallback, 120);
 }
 
 function shortQueueTitle(raw: string | null | undefined, language: string, fallback: string): string {

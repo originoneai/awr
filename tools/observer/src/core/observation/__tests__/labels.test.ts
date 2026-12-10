@@ -99,8 +99,17 @@ describe('workLabel', () => {
   it('uses recorded titles as names even when the subject includes code or interface vocabulary', () => {
     for (const title of ['Add last_event_at to graph nodes', 'Fix awr-mcp tools/list discovery',
       'Return actionable guidance when candidate_id is missing', 'Fix claim.renew after lease expiry',
-      'Use mode edit when resumed:true did not apply changes', 'Refine awr-mcp-bridge discovery']) {
+      'Use mode edit when resumed:true did not apply changes', 'Refine awr-mcp-bridge discovery',
+      'L4-NATIVE-52: Wave 11 Rollback & Strict Single-Module Ablation Gate',
+      'L4-M3-05a: [单页前端] Settings 双集群数据源与列级血缘向导',
+      'L4-NATIVE-59: Track 2 — Hard-Guardrail Ontology v2 [SUPERSEDED BY L4-HARNESS-P4]',
+      'Track 2A - ucbepic/DataAgentBench Full 54/54 (Hints=Yes, Batch Text Tool)',
+      'Lumen 4.0 — Neuro-Symbolic Enterprise Semantic OS (v2.0 Opus-Audited: Algebraic Kernel)',
+      'P0 ChatPage: Fast/Deep channel selector (OA_SAAS_MODE=0)',
+      'L4-M3-04c: 外部知识库发布器（火山引擎 VikingKB：主体公开层投影）',
+      'L4-NATIVE-22: Add IrPatchOp::SetWindowRank (swr) for Multi-Turn Extremum']) {
       expect(workLabel(title, { language: 'en-US', recordedTitle: true })).toMatchObject({ kind: 'named', text: title });
+      expect(workLabel(title, { language: 'zh-CN', recordedTitle: true })).toMatchObject({ kind: 'named', text: title });
     }
     for (const title of ['payload={"token":"synthetic-value"}', '{"password":"synthetic-value"}',
       'Authorization: Bearer synthetic-value', 'status=claimed reason=Forbidden', 'client_obs_658',

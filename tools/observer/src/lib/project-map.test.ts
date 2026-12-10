@@ -172,6 +172,63 @@ describe('Team projection into the shared project maps', () => {
       { key: 'UI-001' }, { key: response.items[0].external_key, display_key: '' },
     ]);
   });
+
+  it('renders Strategy A archived history as completed baselines with historical DAG edges and supports active-only focus', () => {
+    const response = graph();
+    response.items = [
+      {
+        work_id: 'H-1', external_key: 'H-1', workstream_id: 'development',
+        title: 'L4-NATIVE-46: Historical Baseline Root', state: 'cancelled',
+        definition_state: 'archived', historical_origin: 'personal_done_baseline',
+        goals: ['G-14'], goal_titles: [{ id: 'G-14', title: 'Lumen 4.0 (v2.0 Opus-Audited: Kernel)' }],
+        owner: null, last_event_at: null, dependencies_complete: true, required_dependencies: [], claims: [],
+      },
+      {
+        work_id: 'H-2', external_key: 'H-2', workstream_id: 'development',
+        title: 'L4-M3-05a: [单页前端] Historical Child', state: 'cancelled',
+        definition_state: 'archived', historical_origin: 'personal_done_baseline',
+        historical_dependencies: ['H-1'],
+        goals: ['G-14'], goal_titles: [{ id: 'G-14', title: 'Lumen 4.0 (v2.0 Opus-Audited: Kernel)' }],
+        owner: null, last_event_at: null, dependencies_complete: true, required_dependencies: [], claims: [],
+      },
+      {
+        work_id: 'A-1', external_key: 'A-1', workstream_id: 'development',
+        title: 'L4-NATIVE-52: Active Wave 11 (Hints=Yes)', state: 'planned',
+        definition_state: 'enabled', historical_dependencies: ['H-2'],
+        goals: ['G-14'], goal_titles: [{ id: 'G-14', title: 'Lumen 4.0 (v2.0 Opus-Audited: Kernel)' }],
+        owner: null, last_event_at: null, dependencies_complete: true, required_dependencies: [], claims: [],
+      },
+    ];
+
+    const activeSnapshot = teamProjectSnapshot(response, 'zh-CN', 'OriginOne Lumen', { includeHistorical: false });
+    const activeNodes = activeSnapshot.nodes as Array<Record<string, unknown>>;
+    expect(activeNodes).toHaveLength(1);
+    expect(activeNodes[0]).toMatchObject({
+      key: 'A-1',
+      title: 'L4-NATIVE-52: Active Wave 11 (Hints=Yes)',
+      status: 'planned',
+      group: { id: 'goal:G-14', name: 'Lumen 4.0 (v2.0 Opus-Audited: Kernel)' },
+    });
+    expect(activeSnapshot.edges).toEqual([]);
+
+    const fullSnapshot = teamProjectSnapshot(response, 'zh-CN', 'OriginOne Lumen', { includeHistorical: true });
+    const fullNodes = fullSnapshot.nodes as Array<Record<string, unknown>>;
+    expect(fullNodes).toHaveLength(3);
+    expect(fullNodes.find((n) => n.key === 'H-1')).toMatchObject({
+      title: 'L4-NATIVE-46: Historical Baseline Root',
+      status: 'completed',
+      archived: true,
+    });
+    expect(fullNodes.find((n) => n.key === 'H-2')).toMatchObject({
+      title: 'L4-M3-05a: [单页前端] Historical Child',
+      status: 'completed',
+      archived: true,
+    });
+    expect(fullSnapshot.edges).toEqual([
+      { dependent: 'A-1', prerequisite: 'H-2', required: false },
+      { dependent: 'H-2', prerequisite: 'H-1', required: false },
+    ]);
+  });
 });
 
 
