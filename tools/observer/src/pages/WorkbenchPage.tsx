@@ -77,7 +77,10 @@ export function WorkbenchPage() {
   const isDepartment = selected === 'dept';
   const isMe = selected === 'me';
 
-  const shell = useQuery(shellQueryOptions(revoked));
+  const shell = useQuery({
+    ...shellQueryOptions(revoked),
+    enabled: !revoked && !isDepartment,
+  });
   const projects = useQuery({
     ...projectsQueryOptions(revoked),
     enabled: !revoked && !isDepartment,
@@ -201,7 +204,7 @@ export function WorkbenchPage() {
               {t('workbench.home.selectProjectTitle')}
             </h2>
             <span className="obs-workbench-picker-count">
-              {t('workbench.home.selectProjectCount', { count })}
+              {t('projects.summary.total', { count })}
             </span>
           </header>
           {projectItems && projectItems.length > 0 ? (
@@ -223,7 +226,7 @@ export function WorkbenchPage() {
                         {projectLabel(project, index + 1)}
                       </span>
                       <span className="obs-workbench-project-row-sub">
-                        {t('workbench.home.selectProjectRowHint')}
+                        {t('workbench.home.quickActionsPlan')}
                       </span>
                     </span>
                   </span>
