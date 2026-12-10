@@ -1294,7 +1294,7 @@ const enUS: Messages = {
     home: {
       headingMe: 'My work',
       periodMe: '{{name}} · Today, {{month}} {{day}}', periodMeUnnamed: 'Today, {{month}} {{day}}', periodUnknown: 'Current project',
-      selectProjectTitle: 'Choose a project first', selectProjectDescription: 'Your authorized scope contains several projects. Choose one first, and its work will appear here.', chooseProject: 'Choose a project',
+      selectProjectTitle: 'Choose a project first', selectProjectDescription: 'Your authorized scope contains several projects. Select one to view its active tasks and pending work.', selectProjectCount: '{{count}} projects', selectProjectRowHint: 'View active tasks, reviews, and progress for this project', chooseProject: 'Choose a project',
       noProjectsTitle: 'No projects to view', noProjectsDescription: 'There are no projects in your authorized scope yet.',
       loading: 'Reading this project', failedTitle: 'The workbench could not be read', failedDescription: 'Try again later. A failed read is not treated as no work.',
       unknownTitle: 'The latest result is uncertain', unknownDescription: 'This read could not be ordered against the existing records. Only confirmed content is shown.',

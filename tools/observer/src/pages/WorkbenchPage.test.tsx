@@ -6,6 +6,7 @@ import { OVERVIEW_PARTS, type OverviewInput } from '../core/overview';
 import i18n from '../i18n';
 import { CraftThemeProvider } from '../components/CraftThemeProvider';
 import { DisplayTimeZoneProvider } from '../lib/display-clock';
+import { defaultVisibleText, findForbiddenVisibleText } from '../lib/human-language-guard';
 import { PerspectiveProvider } from '../lib/perspective/PerspectiveProvider';
 import { unknownPerspectiveFacts } from '../lib/perspective/types';
 import { createAppQueryClient, revokeObservationReads } from '../lib/queries';
@@ -300,12 +301,21 @@ describe('project scope selection', () => {
 
   it('asks for one project instead of fanning out across several projects', async () => {
     stubFetch({
-      '/api/team/projects': { ok: true, projects: [PROJECT, { key: 'second', title: 'Second Synthetic Project' }] },
+      '/api/team/shell': { ok: true, source: 'live', perspective: null },
+      '/api/team/projects': {
+        ok: true,
+        can_create_project: true,
+        projects: [PROJECT, { key: 'second', title: 'Second Synthetic Project' }],
+      },
     });
     renderWorkbench();
-    expect(await screen.findByTestId('workbench-select-project')).toBeTruthy();
+    const picker = await screen.findByTestId('workbench-select-project');
+    expect(picker).toBeTruthy();
+    expect(screen.queryByTestId('freshness-badge')).toBeNull();
     expect(screen.getAllByTestId('workbench-project-choice').length).toBe(2);
     expect(screen.getByRole('link', { name: '去选择项目' })).toBeTruthy();
+    expect(screen.getByTestId('create-project-trigger')).toBeTruthy();
+    expect(findForbiddenVisibleText(defaultVisibleText(picker))).toEqual([]);
     expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).includes('/api/team/overview-model'))).toBe(false);
   });
 

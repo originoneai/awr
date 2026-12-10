@@ -5,6 +5,8 @@ import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { deriveOverview } from '../core/overview';
 import { EmptyState, Notice, PageHeader } from '../components/display';
+import { ArrowRightIcon, BotIcon, FolderIcon } from '../components/icons/prototype-icons';
+import { CreateProjectModal } from '../components/projects/CreateProjectModal';
 import { ObservationForbidden } from '../components/states';
 import { FreshnessBadge } from '../components/FreshnessBadge';
 import { DepartmentWorkbench } from '../components/workbench/DepartmentWorkbench';
@@ -23,7 +25,7 @@ import { isAuthError } from '../lib/api';
 import { readClockOffsetUnixMs, readMomentUnixMs, referenceNowUnixMs, useDisplayTimeZone } from '../lib/display-clock';
 import { usePerspective } from '../lib/perspective/PerspectiveProvider';
 import { projectLabel } from '../lib/project-label';
-import { overviewModelQueryOptions, portfolioQueryOptions, projectsQueryOptions } from '../lib/queries';
+import { overviewModelQueryOptions, portfolioQueryOptions, projectsQueryOptions, shellQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
 import type { TeamFreshness, TeamOverviewModelResponse } from '../lib/types';
@@ -39,17 +41,24 @@ const FAILED_FRESHNESS: TeamFreshness = {
   page_read: { status: 'failed' },
 };
 
-function StatePage({ children, testId, freshness, heading }: {
+function StatePage({ children, testId, freshness, heading, summary, actions, showFreshness = true }: {
   children: React.ReactNode;
   testId: string;
   freshness?: TeamFreshness;
   heading?: string;
+  summary?: React.ReactNode;
+  actions?: React.ReactNode;
+  showFreshness?: boolean;
 }) {
   const { t } = useTranslation();
   return (
     <div className="obs-workbench" data-testid={testId}>
-      <PageHeader title={heading ?? t('workbench.home.headingMe')} />
-      <FreshnessBadge freshness={freshness} />
+      <PageHeader
+        title={heading ?? t('workbench.home.headingMe')}
+        summary={summary}
+        actions={actions}
+      />
+      {showFreshness ? <FreshnessBadge freshness={freshness} /> : null}
       {children}
     </div>
   );
@@ -68,10 +77,12 @@ export function WorkbenchPage() {
   const isDepartment = selected === 'dept';
   const isMe = selected === 'me';
 
+  const shell = useQuery(shellQueryOptions(revoked));
   const projects = useQuery({
     ...projectsQueryOptions(revoked),
     enabled: !revoked && !isDepartment,
   });
+  const canCreateProject = shell.data?.source === 'live' && projects.data?.can_create_project === true;
   const projectItems = projects.data?.projects;
   const onlyProject = projectItems?.length === 1 ? projectItems[0].key : null;
   const effectiveProject = projectKey ?? onlyProject;
@@ -160,36 +171,96 @@ export function WorkbenchPage() {
     );
   }
   if (needsSelection) {
+    const count = projectItems?.length ?? 0;
     return (
-      <StatePage testId="workbench-select-project">
-        <EmptyState title={t('workbench.home.selectProjectTitle')} description={t('workbench.home.selectProjectDescription')} />
-        {projectItems && projectItems.length > 0 ? (
-          <div className="obs-workbench-project-picker" data-testid="workbench-project-picker">
-            {projectItems.map((project, index) => (
-              <button
-                key={project.key}
-                type="button"
-                className="obs-workbench-project-card"
-                data-testid="workbench-project-choice"
-                onClick={() => setProjectKey(project.key)}
-              >
-                <span className="obs-workbench-project-card-title">{projectLabel(project, index + 1)}</span>
-                <span className="obs-workbench-project-card-hint">{t('workbench.home.selectProjectOpen')}</span>
-              </button>
-            ))}
+      <StatePage
+        testId="workbench-select-project"
+        showFreshness={false}
+        summary={t('workbench.home.selectProjectDescription')}
+        actions={
+          <div className="obs-workbench-header-actions">
+            {canCreateProject ? <CreateProjectModal /> : null}
+            <Link className="obs-workbench-action" to="/agent-connect">
+              <BotIcon size={14} aria-hidden />
+              <span>{t('workbench.home.quickActionsConnectAgent')}</span>
+            </Link>
+            <Link className="obs-workbench-action" to="/projects">
+              <FolderIcon size={14} aria-hidden />
+              <span>{t('workbench.home.chooseProject')}</span>
+            </Link>
           </div>
-        ) : null}
-        <div className="obs-workbench-project-picker-links">
-          <Link className="obs-workbench-project-link" to="/projects">{t('workbench.home.chooseProject')}</Link>
-          <Link className="obs-workbench-project-link" to="/agent-connect">{t('workbench.home.quickActionsConnectAgent')}</Link>
-        </div>
+        }
+      >
+        <section
+          className="obs-workbench-instrument obs-workbench-picker-panel"
+          aria-labelledby="workbench-picker-heading"
+          data-testid="workbench-project-picker"
+        >
+          <header className="obs-workbench-picker-head">
+            <h2 id="workbench-picker-heading" className="obs-workbench-picker-title">
+              {t('workbench.home.selectProjectTitle')}
+            </h2>
+            <span className="obs-workbench-picker-count">
+              {t('workbench.home.selectProjectCount', { count })}
+            </span>
+          </header>
+          {projectItems && projectItems.length > 0 ? (
+            <div className="obs-workbench-project-list">
+              {projectItems.map((project, index) => (
+                <button
+                  key={project.key}
+                  type="button"
+                  className="obs-workbench-project-row"
+                  data-testid="workbench-project-choice"
+                  onClick={() => setProjectKey(project.key)}
+                >
+                  <span className="obs-workbench-project-row-main">
+                    <span className="obs-workbench-project-emblem" aria-hidden>
+                      <FolderIcon size={17} />
+                    </span>
+                    <span className="obs-workbench-project-row-text">
+                      <span className="obs-workbench-project-row-title">
+                        {projectLabel(project, index + 1)}
+                      </span>
+                      <span className="obs-workbench-project-row-sub">
+                        {t('workbench.home.selectProjectRowHint')}
+                      </span>
+                    </span>
+                  </span>
+                  <span className="obs-workbench-project-row-cta">
+                    <span>{t('workbench.home.selectProjectOpen')}</span>
+                    <ArrowRightIcon size={15} className="obs-workbench-project-row-arrow" aria-hidden />
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </section>
       </StatePage>
     );
   }
   if (projectItems?.length === 0) {
     return (
-      <StatePage testId="workbench-no-projects">
-        <EmptyState title={t('workbench.home.noProjectsTitle')} description={t('workbench.home.noProjectsDescription')} />
+      <StatePage
+        testId="workbench-no-projects"
+        showFreshness={false}
+        actions={
+          <div className="obs-workbench-header-actions">
+            {canCreateProject ? <CreateProjectModal /> : null}
+            <Link className="obs-workbench-action" to="/agent-connect">
+              <BotIcon size={14} aria-hidden />
+              <span>{t('workbench.home.quickActionsConnectAgent')}</span>
+            </Link>
+          </div>
+        }
+      >
+        <section className="obs-workbench-instrument obs-workbench-empty-panel">
+          <span className="obs-workbench-project-emblem" aria-hidden>
+            <FolderIcon size={18} />
+          </span>
+          <h2 className="obs-workbench-empty-title">{t('workbench.home.noProjectsTitle')}</h2>
+          <p className="obs-workbench-empty-desc">{t('workbench.home.noProjectsDescription')}</p>
+        </section>
       </StatePage>
     );
   }

@@ -1290,7 +1290,7 @@ const zhCN = {
     home: {
       headingMe: '我的工作',
       periodMe: '{{name}} · 今天，{{month}} 月 {{day}} 日', periodMeUnnamed: '今天，{{month}} 月 {{day}} 日', periodUnknown: '当前项目',
-      selectProjectTitle: '先选一个项目', selectProjectDescription: '当前授权范围里有多个项目。先选定一个项目，这里再显示它的工作。', chooseProject: '去选择项目',
+      selectProjectTitle: '先选一个项目', selectProjectDescription: '当前授权范围里有多个项目。选定一个后，即可查看该项目的进行中任务与待处理事项。', selectProjectCount: '{{count}} 个项目', selectProjectRowHint: '查看该项目下的任务进展、复核与待办', chooseProject: '去选择项目',
       noProjectsTitle: '没有可查看的项目', noProjectsDescription: '当前授权范围内还没有项目。',
       loading: '正在读取这个项目的记录', failedTitle: '暂时无法读取工作台', failedDescription: '请稍后重试；读取失败不会被当作没有工作。',
       unknownTitle: '最新结果暂时无法确认', unknownDescription: '这次读取与已有记录无法按时间对齐，页面只展示已经确认的内容。',
