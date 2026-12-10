@@ -100,31 +100,75 @@ pub(super) async fn goal_titles(
             &[&tenant, &project, &auth.snapshot, &streams],
         )
         .await?;
-    let Some(row) = row else {
-        return Ok(BTreeMap::new());
-    };
-    let value = checked_json(&row)?;
     let mut result = BTreeMap::new();
-    if let Some(entries) = value.as_array() {
-        for entry in entries {
-            if entry["project_id"] != project {
-                continue;
+    if let Some(row) = row {
+        let value = checked_json(&row)?;
+        if let Some(entries) = value.as_array() {
+            for entry in entries {
+                if entry["project_id"] != project {
+                    continue;
+                }
+                let Some(title) = entry["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                for key in ["id", "external_key"] {
+                    if let Some(id) = entry[key].as_str().filter(|id| goals.contains(*id)) {
+                        result.insert(id.to_owned(), title.to_owned());
+                    }
+                }
             }
-            let Some(title) = entry["title"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            for key in ["id", "external_key"] {
-                if let Some(id) = entry[key].as_str().filter(|id| goals.contains(*id)) {
-                    result.insert(id.to_owned(), title.to_owned());
+        }
+    }
+    // Registered Team workstream ledgers store goals inside the active source snapshot.
+    // Fill any requested goal titles not already provided by legacy retained artifacts.
+    if result.len() < goals.len() {
+        let files = super::active_source_files(tx, tenant, project).await?;
+        if !files.is_empty() {
+            if let Ok(registered) = crate::source::registered_goal_ledger(&files) {
+                for goal in registered {
+                    let key = goal.meta.external_key.trim();
+                    let title = goal.title.trim();
+                    if !key.is_empty() && !title.is_empty() && goals.contains(key) {
+                        result
+                            .entry(key.to_owned())
+                            .or_insert_with(|| title.to_owned());
+                    }
                 }
             }
         }
     }
     Ok(result)
+}
+
+/// Extract display-only Strategy A historical provenance and non-blocking
+/// historical dependency links for the already-authorized graph page.
+pub(super) async fn historical_ledger_metadata(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    works: &[String],
+) -> PgResult<BTreeMap<String, awr_source::HistoricalLedgerWorkMeta>> {
+    if works.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let files = super::active_source_files(tx, tenant, project).await?;
+    if files.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let Ok(mut all) = crate::source::registered_ledger_history(&files) else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for work in works {
+        if let Some(meta) = all.remove(work) {
+            out.insert(work.clone(), meta);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

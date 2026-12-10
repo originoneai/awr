@@ -152,11 +152,72 @@ fn extract_title_goal_id(title: &str) -> Option<&str> {
     None
 }
 
-fn normalize_goal_key(
+fn strip_leading_goal_id<'a>(goal_key: &str, title: &'a str) -> &'a str {
+    let trimmed = title.trim();
+    for sep in [":", "：", " - ", " — "] {
+        if let Some((prefix, rest)) = trimmed.split_once(sep) {
+            if prefix.trim().eq_ignore_ascii_case(goal_key) {
+                let clean = rest.trim();
+                if !clean.is_empty() {
+                    return clean;
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+fn extract_markdown_bullet_status(summary: &str) -> Option<String> {
+    for line in summary.lines().take(12) {
+        let trimmed = line.trim().trim_start_matches(['-', '*']).trim();
+        let unbold = trimmed
+            .trim_start_matches("**")
+            .trim_start_matches("__")
+            .trim();
+        let lower = unbold.to_ascii_lowercase();
+        let rest = if let Some(after) = lower.strip_prefix("status") {
+            &unbold[unbold.len() - after.len()..]
+        } else {
+            continue;
+        };
+        let rest = rest
+            .trim_start_matches("**")
+            .trim_start_matches("__")
+            .trim();
+        let Some(val) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('：')) else {
+            continue;
+        };
+        let clean = val
+            .trim()
+            .trim_matches(['`', '*', '_', '"', '\''])
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(
+            clean.as_str(),
+            "active"
+                | "confirmed"
+                | "completed"
+                | "done"
+                | "planned"
+                | "draft"
+                | "archived"
+                | "cancelled"
+                | "proposed"
+        ) {
+            return Some(if clean == "done" {
+                "completed".into()
+            } else {
+                clean
+            });
+        }
+    }
+    None
+}
+
+fn canonical_goal_key(
     raw_key: &str,
     title: &str,
     referenced_goal_keys: &BTreeSet<String>,
-    used_keys: &mut BTreeSet<String>,
 ) -> String {
     let trimmed = raw_key.trim();
     let candidate = if !trimmed.is_empty() && !trimmed.contains("://") && trimmed.len() <= 128 {
@@ -179,21 +240,11 @@ fn normalize_goal_key(
         sanitize_slug(title)
     };
 
-    let base = if candidate.is_empty() {
+    if candidate.is_empty() {
         "goal".to_string()
     } else {
         candidate.chars().take(96).collect::<String>()
-    };
-    if used_keys.insert(base.clone()) {
-        return base;
     }
-    for suffix in 2..=9999 {
-        let next = format!("{base}-{suffix}");
-        if used_keys.insert(next.clone()) {
-            return next;
-        }
-    }
-    base
 }
 
 fn parse_in_memory_source(
@@ -449,6 +500,45 @@ pub fn parse_personal_import_bundle(
                 }
             }
         }
+
+        // Many Personal AWR repositories keep `GOALS.md` in the root without
+        // declaring it in `.awr/project.toml`, while `work-ledger.yaml` only
+        // embeds a subset of goals (leaving referenced goals orphaned). Merge
+        // any uploaded root `GOALS.md` / `GOAL.md` automatically as a fallback.
+        let undeclared_goal_files: Vec<String> = file_map
+            .keys()
+            .filter(|path| {
+                !path.contains('/')
+                    && !matched_files.contains(*path)
+                    && matches!(path.to_ascii_lowercase().as_str(), "goals.md" | "goal.md")
+            })
+            .cloned()
+            .collect();
+        for path in undeclared_goal_files {
+            if let Some(content) = file_map.get(&path) {
+                let spec = synthetic_spec("goal", &path, "markdown-heading-v1");
+                if let Ok(batch) =
+                    parse_in_memory_source("markdown-heading-v1", "goal", &path, content, &spec)
+                {
+                    if !batch.goals.is_empty() {
+                        matched_files.insert(path.clone());
+                        let has_explicit_id_goals = batch
+                            .goals
+                            .iter()
+                            .any(|g| extract_title_goal_id(&g.title).is_some());
+                        for g in batch.goals {
+                            let explicit = extract_title_goal_id(&g.title).is_some();
+                            // Skip wrapper document headings like `# Project Goals` when
+                            // the file defines explicit ID-prefixed goal sections (`## G-01: ...`).
+                            if has_explicit_id_goals && !explicit {
+                                continue;
+                            }
+                            raw_goals.push(g);
+                        }
+                    }
+                }
+            }
+        }
     } else {
         // Direct file / manifest-free folder auto-detection.
         let mut ledger_candidates: Vec<String> = Vec::new();
@@ -552,31 +642,42 @@ pub fn parse_personal_import_bundle(
         .values()
         .flat_map(|set| set.iter().cloned())
         .collect();
-    let mut used_goal_keys = BTreeSet::new();
-    raw_goals.sort_by(|a, b| a.meta.external_key.cmp(&b.meta.external_key));
-    let goals: Vec<BootstrapGoalSpec> = raw_goals
-        .into_iter()
-        .map(|g| {
-            let key = normalize_goal_key(
-                &g.meta.external_key,
-                &g.title,
-                &referenced_goal_keys,
-                &mut used_goal_keys,
-            );
-            let status =
-                if g.status.trim().is_empty() || g.status.trim().eq_ignore_ascii_case("unknown") {
-                    "active".to_string()
-                } else {
-                    g.status.trim().to_string()
-                };
+    let mut goals_by_key: BTreeMap<String, BootstrapGoalSpec> = BTreeMap::new();
+    let mut seen_lower: BTreeMap<String, String> = BTreeMap::new();
+    for g in raw_goals {
+        let key = canonical_goal_key(&g.meta.external_key, &g.title, &referenced_goal_keys);
+        let lower = key.to_ascii_lowercase();
+        let status =
+            if g.status.trim().is_empty() || g.status.trim().eq_ignore_ascii_case("unknown") {
+                extract_markdown_bullet_status(&g.summary).unwrap_or_else(|| "active".to_string())
+            } else {
+                g.status.trim().to_string()
+            };
+        let title = if g.meta.external_key.contains("://") {
+            strip_leading_goal_id(&key, &g.title).to_string()
+        } else {
+            g.title
+        };
+        if let Some(existing_key) = seen_lower.get(&lower) {
+            if let Some(existing) = goals_by_key.get_mut(existing_key) {
+                if existing.success_criteria.is_empty() && !g.success_criteria.is_empty() {
+                    existing.success_criteria = g.success_criteria;
+                }
+            }
+            continue;
+        }
+        seen_lower.insert(lower, key.clone());
+        goals_by_key.insert(
+            key.clone(),
             BootstrapGoalSpec {
                 key,
-                title: g.title,
+                title,
                 status,
                 success_criteria: g.success_criteria,
-            }
-        })
-        .collect();
+            },
+        );
+    }
+    let goals: Vec<BootstrapGoalSpec> = goals_by_key.into_values().collect();
 
     let all_work_keys: BTreeSet<String> = raw_works.keys().cloned().collect();
     let mut works: Vec<BootstrapWorkSpec> = Vec::with_capacity(raw_works.len());
@@ -811,5 +912,100 @@ adapter = "yaml-ledger-v1"
             text: "SECRET=1".into(),
         }];
         assert!(parse_personal_import_bundle(&env_file, None).is_err());
+    }
+
+    #[test]
+    fn merges_undeclared_root_goals_md_and_preserves_historical_dag() {
+        let files = vec![
+            PersonalImportFile {
+                path: ".awr/project.toml".into(),
+                text: r#"[project]
+name = "OriginOne Lumen"
+external_key = "originone-lumen-agent"
+
+[[sources]]
+domain = "ledger"
+role = "primary"
+path = "work-ledger.yaml"
+adapter = "yaml-ledger-v1"
+"#
+                .into(),
+            },
+            PersonalImportFile {
+                path: "GOALS.md".into(),
+                text: r#"# OriginOne Lumen Goals
+
+## G-01: Core Engine
+- **Status**: completed
+
+## G-07: Dual-Engine Architecture
+- **Status**: completed
+"#
+                .into(),
+            },
+            PersonalImportFile {
+                path: "work-ledger.yaml".into(),
+                text: r#"goals:
+  - id: G-01
+    title: Pure-Rust Lumen Backend
+    status: active
+work_items:
+  - id: H-1
+    title: Historical Root
+    status: completed
+    goal: [G-01]
+  - id: H-2
+    title: Historical Child
+    status: completed
+    goal: [G-07]
+    depends_on: [H-1]
+  - id: A-1
+    title: Active Task
+    status: in_progress
+    goal: [G-07]
+    depends_on: [H-2]
+"#
+                .into(),
+            },
+        ];
+
+        let preview = parse_personal_import_bundle(&files, None).unwrap();
+        let goal_keys: Vec<&str> = preview.goals.iter().map(|g| g.key.as_str()).collect();
+        assert_eq!(goal_keys, vec!["G-01", "G-07"]);
+        assert_eq!(preview.goals[0].title, "Pure-Rust Lumen Backend");
+        assert_eq!(preview.goals[1].title, "Dual-Engine Architecture");
+        assert_eq!(preview.goals[1].status, "completed");
+
+        let ws_id = Id::new();
+        let catalog = WorkstreamCatalog {
+            version: WORKSTREAM_CATALOG_VERSION,
+            project_id: "test".into(),
+            legacy_default: Some(ws_id),
+            workstreams: vec![Workstream {
+                id: ws_id,
+                project_id: "test".into(),
+                external_key: "main".into(),
+                title: "Main".into(),
+                state: WorkstreamState::Active,
+                authority_version: 1,
+                goal_keys: preview.goals.iter().map(|g| g.key.clone()).collect(),
+                acceptance_contracts: Vec::new(),
+            }],
+        };
+        let rendered = render_bootstrap_workstream_ledger(
+            &catalog,
+            Some("main"),
+            &preview.goals,
+            &preview.works,
+        )
+        .unwrap();
+        assert_eq!(rendered.resolved_historical_dependencies, 1);
+        let history = crate::parse_workstream_ledger_history(&rendered.ledger_bytes).unwrap();
+        assert_eq!(
+            history["H-1"].historical_origin.as_deref(),
+            Some("personal_done_baseline")
+        );
+        assert_eq!(history["H-2"].historical_dependencies, vec!["H-1"]);
+        assert_eq!(history["A-1"].historical_dependencies, vec!["H-2"]);
     }
 }

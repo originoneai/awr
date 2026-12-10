@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
-import { Alert, Button, Flex, Spin, Typography, theme } from 'antd';
-import { useCallback, useEffect, useRef, type CSSProperties } from 'react';
+import { Alert, Button, Flex, Segmented, Spin, Typography, theme } from 'antd';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import page from 'awr-progress-map/project-map/page.js';
 import interaction from 'awr-progress-map/project-map/interact.js';
@@ -75,13 +75,13 @@ function MapDrawing({ snapshot }: { snapshot: ReturnType<typeof teamProjectSnaps
 export function ProjectMaps({ project }: { project: string }) {
   const { t, i18n } = useTranslation();
   const { revoked } = useRevocation();
+  const [showHistorical, setShowHistorical] = useState(false);
   const projects = useQuery(projectsQueryOptions(revoked));
   const selectedProject = projects.data?.projects.find(entry => entry.key === project);
   const name = selectedProject ? projectLabel(selectedProject) : project;
   const graph = useQuery({
     queryKey: ['team', 'graph', project],
     queryFn: () => apiGet<TeamGraphResponse>(`/api/team/graph?project=${encodeURIComponent(project)}`),
-    select: useCallback((response: TeamGraphResponse) => ({ response, snapshot: teamProjectSnapshot(response, i18n.language, name) }), [i18n.language, name]),
     enabled: Boolean(project) && !revoked,
     retry: false,
     refetchOnWindowFocus: false,
@@ -89,21 +89,48 @@ export function ProjectMaps({ project }: { project: string }) {
     refetchInterval: false,
     staleTime: 0,
   });
+  const items = graph.data?.items ?? [];
+  const historicalCount = useMemo(
+    () => items.filter((item) => item.definition_state === 'archived' || item.definition_state === 'cancelled').length,
+    [items],
+  );
+  const activeCount = items.length - historicalCount;
+  const includeHistorical = showHistorical || activeCount === 0;
+  const snapshotData = useMemo(
+    () => (graph.data ? teamProjectSnapshot(graph.data, i18n.language, name, { includeHistorical }) : null),
+    [graph.data, i18n.language, name, includeHistorical],
+  );
   if (revoked || isAuthError(graph.error)) return <ObservationForbidden />;
   if (graph.isPending) return <Spin aria-label={t('common.loading')} />;
-  const hiddenDependencies = graph.data?.response.items.some((item) => !item.dependencies_complete);
+  const hiddenDependencies = items.some((item) => !item.dependencies_complete);
   return (
     <Flex vertical gap={16} data-testid="project-maps">
       <Flex wrap gap={12} align="center" justify="space-between">
         <Typography.Title level={5} style={{ margin: 0 }}>{t('projectMaps.title')}</Typography.Title>
-        <Button icon={<RefreshCwIcon size={16} strokeWidth={1.5} />} loading={graph.isFetching} onClick={() => void graph.refetch()}>
-          {t('projectMaps.refresh')}
-        </Button>
+        <Flex wrap gap={8} align="center">
+          {historicalCount > 0 && activeCount > 0 ? (
+            <Segmented
+              size="small"
+              data-testid="project-maps-scope-toggle"
+              value={showHistorical ? 'all' : 'active'}
+              onChange={(value) => setShowHistorical(value === 'all')}
+              options={[
+                { label: t('projectMaps.activeOnly', { count: activeCount }), value: 'active' },
+                { label: t('projectMaps.withHistorical', { count: items.length }), value: 'all' },
+              ]}
+            />
+          ) : null}
+          <Button icon={<RefreshCwIcon size={16} strokeWidth={1.5} />} loading={graph.isFetching} onClick={() => void graph.refetch()}>
+            {t('projectMaps.refresh')}
+          </Button>
+        </Flex>
       </Flex>
       {graph.error ? <Alert type="warning" showIcon title={t('projectMaps.readFailed')} /> : null}
       {hiddenDependencies ? <Alert type="info" showIcon title={t('projectMaps.restricted')} /> : null}
-      {graph.data?.response.demo ? <Typography.Text type="secondary">{t('projectMaps.demo')}</Typography.Text> : null}
-      {graph.data?.response.items.length ? <MapDrawing key={project} snapshot={graph.data.snapshot} /> : graph.data ? <ObservationEmpty /> : null}
+      {graph.data?.demo ? <Typography.Text type="secondary">{t('projectMaps.demo')}</Typography.Text> : null}
+      {snapshotData && items.length > 0 ? (
+        <MapDrawing key={`${project}:${includeHistorical ? 'all' : 'active'}`} snapshot={snapshotData} />
+      ) : graph.data ? <ObservationEmpty /> : null}
     </Flex>
   );
 }

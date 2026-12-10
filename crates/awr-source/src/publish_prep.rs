@@ -314,6 +314,73 @@ pub struct BootstrapWorkSpec {
     pub checkpoint_provenance_sha256s: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HistoricalLedgerWorkMeta {
+    pub historical_origin: Option<String>,
+    pub historical_dependencies: Vec<String>,
+}
+
+/// Extract display-only Strategy A historical provenance (`historical_origin`,
+/// `resolved_historical_dependencies`, and `historical_dependencies`) from a
+/// `yaml-workstream-ledger-v1` document without affecting execution contracts.
+pub fn parse_workstream_ledger_history(
+    bytes: &[u8],
+) -> Result<BTreeMap<String, HistoricalLedgerWorkMeta>> {
+    let document: Value = serde_yaml_ng::from_slice(bytes)
+        .map_err(|e| Error::InvalidInput(format!("invalid workstream ledger YAML: {e}")))?;
+    let Some(items) = document.get("work_items").and_then(Value::as_array) else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for item in items {
+        let Some(id) = item
+            .get("id")
+            .or_else(|| item.get("key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let historical_origin = item
+            .get("historical_origin")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            .map(ToOwned::to_owned);
+        let mut historical_dependencies = Vec::new();
+        let mut seen = BTreeSet::new();
+        for field in [
+            "resolved_historical_dependencies",
+            "historical_dependencies",
+        ] {
+            if let Some(arr) = item.get(field).and_then(Value::as_array) {
+                for entry in arr {
+                    if let Some(dep) = entry
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != id && !s.chars().any(char::is_control))
+                    {
+                        if seen.insert(dep.to_string()) {
+                            historical_dependencies.push(dep.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if historical_origin.is_some() || !historical_dependencies.is_empty() {
+            out.insert(
+                id.to_string(),
+                HistoricalLedgerWorkMeta {
+                    historical_origin,
+                    historical_dependencies,
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapLedgerRender {
     pub ledger_bytes: Vec<u8>,
@@ -493,13 +560,14 @@ pub fn render_bootstrap_workstream_ledger(
 
         let mut depends_on = Vec::new();
         let mut resolved_deps = Vec::new();
-        if !is_historical {
-            let mut seen_deps = BTreeSet::new();
-            for dep in &work.dependencies {
-                let dep_key = dep.trim();
-                if dep_key.is_empty() || dep_key == key || !seen_deps.insert(dep_key.to_string()) {
-                    continue;
-                }
+        let mut historical_deps = Vec::new();
+        let mut seen_deps = BTreeSet::new();
+        for dep in &work.dependencies {
+            let dep_key = dep.trim();
+            if dep_key.is_empty() || dep_key == key || !seen_deps.insert(dep_key.to_string()) {
+                continue;
+            }
+            if !is_historical {
                 if active_keys.contains(dep_key) {
                     depends_on.push(dep_key.to_string());
                 } else if historical_keys.contains(dep_key) {
@@ -510,6 +578,8 @@ pub fn render_bootstrap_workstream_ledger(
                         "work `{key}` depends on unknown work `{dep_key}`"
                     )));
                 }
+            } else if active_keys.contains(dep_key) || historical_keys.contains(dep_key) {
+                historical_deps.push(dep_key.to_string());
             }
         }
 
@@ -581,6 +651,12 @@ pub fn render_bootstrap_workstream_ledger(
             item.insert(
                 "resolved_historical_dependencies".into(),
                 Value::Array(resolved_deps.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !historical_deps.is_empty() {
+            item.insert(
+                "historical_dependencies".into(),
+                Value::Array(historical_deps.into_iter().map(Value::String).collect()),
             );
         }
         work_items.push(Value::Object(item));

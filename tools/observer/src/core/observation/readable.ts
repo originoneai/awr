@@ -69,7 +69,7 @@ function internalField(field: string): boolean {
 
 function hasNetworkAddress(text: string): boolean {
   const prose = text.replace(RELEASE_VERSION, '');
-  return NETWORK_ADDRESS.test(prose) || [...prose.matchAll(/[a-f0-9]*:[a-f0-9:.]+/gi)]
+  return NETWORK_ADDRESS.test(prose) || [...prose.matchAll(/(?<![a-z0-9_:])[a-f0-9]*:[a-f0-9:.]+(?![a-z0-9_:])/gi)]
     .some(([value]) => URL.canParse(`http://[${value.replace(/\.+$/, '')}]/`));
 }
 
@@ -149,12 +149,39 @@ export function containsDiagnosticContent(text: string): boolean {
       || hasNetworkAddress(part) || SYSTEM_PATH.test(part) || ERROR_CODE.test(part));
 }
 
+const JSON_ARRAY_LITERAL = /\[\s*(?:["'{}\[\]]|-?\d+(?:\.\d+)?|true|false|null)(?:\s*,\s*(?:["'{}\[\]]|-?\d+(?:\.\d+)?|true|false|null))*\s*\]/i;
+const BRACKETED_KEY_ASSIGN = /\b[a-z][a-z0-9_-]*(?:\[[a-z0-9_-]+\])+\s*[:=]/i;
+
+/**
+ * Recorded software task and goal titles routinely contain work-key prefixes
+ * ("L4-NATIVE-52: ..."), bracket tags ("[P0]", "[单页前端]", "[SUPERSEDED]"),
+ * component colons ("ChatPage: ...", "VikingKB：..."), and inline flag notes
+ * ("Hints=Yes", "K=2", "OA_SAAS_MODE=0"). Keep blocking leaked JSON payloads,
+ * sensitive fields, diagnostic records, private keys, and stack traces without
+ * turning genuine engineering titles into "某项工作" / "A work item".
+ */
+function titleDiagnosticContent(text: string): boolean {
+  return /[{}]|```|%[a-f0-9]{2}/i.test(text)
+    || JSON_ARRAY_LITERAL.test(text)
+    || BRACKETED_KEY_ASSIGN.test(text)
+    || [...text.matchAll(/["']?\b([a-z][a-z0-9_-]*)["']?\s*([:：=])/gi)]
+      .some(([full, field]) => {
+        const quoted = full.startsWith('"') || full.startsWith("'");
+        const lower = field.toLowerCase();
+        return quoted
+          || SENSITIVE_FIELD.test(field)
+          || DIAGNOSTIC_FIELDS.has(lower)
+          || internalField(lower);
+      })
+    || /\bBearer\s+\S+|-----BEGIN [A-Z ]*PRIVATE KEY-----|^\s*(?:Traceback\b|at\s+\S+\s*\([^\n]+:\d+)/im.test(text);
+}
+
 /** Recorded software names may discuss interfaces and error classes. Reuse the
  * credential, structured-payload and instance-identity checks for their data. */
 export function containsNameDiagnostics(text: string): boolean {
   return text.split(/([a-z][a-z0-9+.-]*:\/\/[^\s()]+)/gi).some((part) => /^[a-z][a-z0-9+.-]*:\/\//i.test(part)
     ? businessUrl(part, '') !== part
-    : diagnosticContent(part) || INTERNAL_TOKEN.test(part) || NUMBERED_ROLE.test(part)
+    : titleDiagnosticContent(part) || INTERNAL_TOKEN.test(part) || NUMBERED_ROLE.test(part)
       || hasNetworkAddress(part) || [...part.matchAll(new RegExp(SYSTEM_PATH.source, 'g'))]
         .some(([path]) => /^(?:[A-Za-z]:\\|\/|~\/)/.test(path)));
 }

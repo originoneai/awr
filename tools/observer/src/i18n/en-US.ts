@@ -475,6 +475,8 @@ const enUS: Messages = {
     search: 'Search work',
     title: 'Project progress maps',
     refresh: 'Refresh maps',
+    activeOnly: 'Active only ({{count}})',
+    withHistorical: 'With archived history ({{count}})',
     readFailed: 'The graph could not be fully read. Refresh to retry.',
     restricted: 'Some dependencies have restricted access. The graph shows work you can view.',
     demo: 'Demonstration data',

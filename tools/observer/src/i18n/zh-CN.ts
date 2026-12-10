@@ -471,6 +471,8 @@ const zhCN = {
     search: '搜索工作',
     title: '项目进度图',
     refresh: '刷新图表',
+    activeOnly: '仅活跃任务（{{count}}）',
+    withHistorical: '含历史基线（{{count}}）',
     readFailed: '图表读取未完成，请刷新重试',
     restricted: '部分依赖受访问权限限制，图中展示当前可见的工作',
     demo: '演示数据',
