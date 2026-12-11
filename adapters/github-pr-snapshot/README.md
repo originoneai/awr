@@ -46,3 +46,22 @@ The root must be the top-level JSON array that `gh pr list` emits; a search resp
 | any unknown spelling | `unknown` | diagnostic warning, no transition inferred |
 
 Review states describe waiting, not work: an approved or unreviewed pull request is `blocked` because the next step belongs to someone else. Snapshot reads cap at 4 MiB.
+
+## How the project map sees these works
+
+The Project Hub / project map recognizes `github-pr-snapshot-v1` rows by their external key `{owner}/{repo}#{number}`. It does not fetch GitHub, open webhooks, or write back.
+
+- Cards and the details panel show a GitHub PR badge with that identity.
+- Auto-derived lanes group by `owner/repo`.
+- Filters use the derived PR statuses below, mirrored from this adapter's mapping (not a second table):
+
+| Adapter facts | Map filter |
+| --- | --- |
+| `draft` | Draft |
+| `blocked` + waiting for review | Waiting for review |
+| `in_progress` (changes requested) | Changes requested |
+| `blocked` + approved / wait for merge | Approved · waiting to merge |
+| `completed` | Merged |
+| `cancelled` | Cancelled |
+
+Older snapshots without these keys are unchanged: ledger items keep their ordinary badges and status chips. The bundled Project Progress Overview demo includes a synthetic `example-org/widgets#…` lane that exercises every filter.

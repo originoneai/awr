@@ -12,6 +12,7 @@
 
   const commonJS = typeof module !== 'undefined' && module.exports;
   const snapshotLib = commonJS ? require('./snapshot.js') : root.AWR_PROJECT_MAP.snapshot;
+  const githubPrLib = commonJS ? require('./github-pr.js') : root.AWR_PROJECT_MAP.githubPr;
 
   const DAY_MS = 86400000;
   const PALETTE = ['#3b82f6', '#8b5cf6', '#22a06b', '#0ea5c6', '#6366f1', '#8a94a6'];
@@ -51,6 +52,9 @@
 
   /** Split a key into its alphanumeric segments and the separators between them. */
   function familyOf(key) {
+    const pr = githubPrLib.parseGithubPrKey(key);
+    // github-pr-snapshot-v1 identities lane by owner/repo so one repo is one lane.
+    if (pr) return pr.repoKey;
     const parts = key.split(/([-_./:])/);
     const segments = parts.filter((_, i) => i % 2 === 0);
     if (segments.length >= 3) return parts.slice(0, 3).join('');
@@ -264,12 +268,17 @@
       else if (n.status === 'draft') vis = 'draft';
       else vis = deps.some((d) => statusOf.get(d) !== 'completed') ? 'waiting' : 'ready';
       const cancelled = n.status === 'cancelled';
+      const pr = githubPrLib.githubPrInfo({
+        key: n.key, status: n.status, blocker: n.blocker, next_action: n.next_action,
+      });
       nodes.set(n.key, {
         id: n.key, short: n.display_key === undefined ? shortKey(n.key, cfg) : n.display_key, title: n.title, status: n.status, vis, lane: laneOfKey(n.key), deps,
         owner: cancelled ? null : n.owner,
         goals: Array.isArray(n.goals) ? [...n.goals] : [],
         priority: Object.prototype.hasOwnProperty.call(n, 'priority') ? (n.priority || null) : undefined,
         live: n.claims.length > 0 && !cancelled, idle: cancelled ? null : idle, blocker: cancelled ? null : n.blocker, milestone: n.milestone,
+        prIdentity: pr ? pr.identity : null,
+        prStatus: pr && pr.prStatus ? pr.prStatus : null,
       });
     }
     if (cfg.auto_explore) {
@@ -339,7 +348,12 @@
     return { nodes, meta, cfg: meta.config, exploreLaneByWork, raw: new Map(snapshot.nodes.map((n) => [n.key, n])), snapshot };
   }
 
-  const api = { ConfigError, PALETTE, familyOf, deriveLanes, normalizeConfig, milestonesToResolve, shortKey, laneName, loadModel, escapeRegex };
+  const api = {
+    ConfigError, PALETTE, familyOf, deriveLanes, normalizeConfig, milestonesToResolve, shortKey, laneName, loadModel, escapeRegex,
+    parseGithubPrKey: githubPrLib.parseGithubPrKey,
+    deriveGithubPrStatus: githubPrLib.deriveGithubPrStatus,
+    PR_STATUSES: githubPrLib.PR_STATUSES,
+  };
   if (commonJS) module.exports = api;
   else {
     root.AWR_PROJECT_MAP = root.AWR_PROJECT_MAP || {};

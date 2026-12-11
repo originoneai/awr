@@ -430,7 +430,7 @@ test('the page shell: navigation entry, section, controls, stylesheet and script
   assert.match(html, /<div id="mapStage" class="pm-scope"><\/div>/);
   const scripts = [...html.matchAll(/<script src="([^"]+)"><\/script>/g)].map((m) => m[1]);
   const mapScripts = scripts.filter((s) => s.startsWith('project-map/'));
-  assert.deepEqual(mapScripts, ['project-map/snapshot.js', 'project-map/model.js', 'project-map/svgkit.js', 'project-map/layout.js', 'project-map/views.js', 'project-map/detail.js', 'project-map/page.js', 'project-map/interact.js', 'project-map/extract.js', 'project-map/demo.js', 'project-map/status-editor.js', 'project-map/ui.js']);
+  assert.deepEqual(mapScripts, ['project-map/snapshot.js', 'project-map/github-pr.js', 'project-map/model.js', 'project-map/svgkit.js', 'project-map/layout.js', 'project-map/views.js', 'project-map/detail.js', 'project-map/page.js', 'project-map/interact.js', 'project-map/extract.js', 'project-map/demo.js', 'project-map/status-editor.js', 'project-map/ui.js']);
   // the page loads the modules the exported file inlines, in the same order
   assert.deepEqual(page.RUNTIME_FILES.map((name) => `project-map/${name}`), mapScripts.filter((s) => !/extract|demo|status-editor|ui/.test(s)));
   assert.ok(scripts.indexOf('project-map/ui.js') < scripts.indexOf('app.js'), 'the controller is loaded before the app starts');

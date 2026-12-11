@@ -20,13 +20,23 @@
     const node = (key, name, status, deps = [], o = {}) => ({
       key, id: `demo-id-${key}`, title: t(`map.demo.${name}`), status, ready: false, archived: false, milestone: o.milestone || null,
       priority: o.priority || null,
-      goals: key.startsWith('DEMO-C-') || !o.milestone ? [] : (o.milestone === 'M2' ? ['DEMO-G-TWO'] : ['DEMO-G-ONE']),
-      owner: o.owner || null, blocker: o.blocker ? t(`map.demo.${o.blocker}`) : null, next_action: null, waits: [],
+      goals: key.startsWith('DEMO-C-') || key.includes('/') || !o.milestone ? [] : (o.milestone === 'M2' ? ['DEMO-G-TWO'] : ['DEMO-G-ONE']),
+      owner: o.owner || null,
+      blocker: o.blockerText || (o.blocker ? t(`map.demo.${o.blocker}`) : null),
+      next_action: o.next_action || null,
+      waits: [],
       claims: o.claim ? [{ id: `claim-${key}`, agent_id: o.claim, session_id: `sess-${o.claim}`, acquired_at: GENERATED_MS - DAY, expires_at: GENERATED_MS + 3 * HOUR }] : [],
       diagnostics: (o.cancelled || []).map((k) => ({ code: 'dependency_not_completed', detail: 'required dependency has source status cancelled', work_item_key: k })),
       last_event_at: o.idle === undefined ? null : GENERATED_MS - Math.round(o.idle * DAY), _deps: deps,
     });
     const stuck = { cancelled: ['DEMO-A-011'] };
+    // github-pr-snapshot-v1 identities and next_action/blocker strings mirror the adapter mapping.
+    const pr = {
+      draft: { next_action: 'Mark the pull request ready for review.' },
+      waiting: { blockerText: 'Waiting for review.', next_action: 'Wait for review.' },
+      changes: { next_action: 'Address the review feedback.' },
+      approved: { blockerText: 'Approved; waiting for a maintainer to merge.', next_action: 'Wait for merge.' },
+    };
     const nodes = [
       node('DEMO-A-001', 'a001', 'completed', [], { milestone: 'M1', priority: 'P2' }),
       node('DEMO-A-002', 'a002', 'completed', ['DEMO-A-001'], { milestone: 'M1', priority: 'P2' }),
@@ -48,6 +58,12 @@
       node('DEMO-B-004', 'b004', 'planned', [], { milestone: 'M2', priority: 'P3' }),
       node('DEMO-C-001', 'c001', 'planned'),
       node('DEMO-C-002', 'c002', 'completed'),
+      node('example-org/widgets#101', 'pr_draft', 'draft', [], { ...pr.draft, owner: 'octocat', priority: 'P2' }),
+      node('example-org/widgets#102', 'pr_waiting', 'blocked', [], { ...pr.waiting, owner: 'octocat', priority: 'P1' }),
+      node('example-org/widgets#103', 'pr_changes', 'in_progress', [], { ...pr.changes, owner: 'octocat', priority: 'P1', idle: 0.5 }),
+      node('example-org/widgets#104', 'pr_approved', 'blocked', [], { ...pr.approved, owner: 'octocat', priority: 'P0' }),
+      node('example-org/widgets#105', 'pr_merged', 'completed', [], { owner: 'octocat', priority: 'P2' }),
+      node('example-org/widgets#106', 'pr_cancelled', 'cancelled', [], { owner: 'octocat', priority: 'P3' }),
     ].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     const edges = nodes.flatMap((n) => n._deps.map((d) => ({ dependent: n.key, prerequisite: d, required: true })))
       .sort((a, b) => (a.dependent < b.dependent ? -1 : a.dependent > b.dependent ? 1 : a.prerequisite < b.prerequisite ? -1 : a.prerequisite > b.prerequisite ? 1 : 0));
@@ -78,14 +94,15 @@
     const config = {
       version: 1, stale_days: 7, project_goal: t('map.demo.project_goal'),
       overview: {
-        match_order: ['ALPHA', 'BETA'], default_lane: 'GAMMA',
+        match_order: ['ALPHA', 'BETA', 'GITHUB'], default_lane: 'GAMMA',
         lanes: [
           { id: 'ALPHA', name: t('map.demo.lane_a'), tag: 'DEMO-A', color: '#3b82f6', key_regex: '^DEMO-A-' },
           { id: 'BETA', name: t('map.demo.lane_b'), tag: 'DEMO-B', color: '#8b5cf6', key_regex: '^DEMO-B-' },
-          { id: 'GAMMA', name: t('map.demo.lane_c'), tag: 'DEMO-C', color: '#22a06b' },
+          { id: 'GAMMA', name: t('map.demo.lane_c'), tag: 'DEMO-C', color: '#22a06b', key_regex: '^DEMO-C-' },
+          { id: 'GITHUB', name: t('map.demo.lane_pr'), tag: 'PR', color: '#0ea5c6', key_regex: '^example-org/widgets#' },
         ],
       },
-      mainline_panels: [{ lane: 'ALPHA' }, { lane: 'BETA', keep_done: true }],
+      mainline_panels: [{ lane: 'ALPHA' }, { lane: 'BETA', keep_done: true }, { lane: 'GITHUB' }],
       explore_lanes: [
         { goal: 'DEMO-G-ONE', name: t('map.demo.explore_one'), color: '#3b82f6', milestones: ['M1'] },
         { goal: 'DEMO-G-TWO', name: t('map.demo.explore_two'), color: '#8b5cf6', milestones: ['M2'] },

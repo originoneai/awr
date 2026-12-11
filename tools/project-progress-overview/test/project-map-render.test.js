@@ -288,7 +288,7 @@ test('default grouping derives mainlines from keys and swimlanes from recorded m
   const t = h.tFor('en');
   const { snapshot } = demo.buildDemo(t);
   const r = page.renderProjectMap(snapshot, undefined, { t, lang: 'en' });
-  assert.deepEqual(r.model.cfg.overview.lanes.map((l) => l.name), ['DEMO-A', 'DEMO-B', 'DEMO-C']);
+  assert.deepEqual(r.model.cfg.overview.lanes.map((l) => l.name), ['DEMO-A', 'example-org/widgets', 'DEMO-B', 'DEMO-C']);
   assert.match(r.views[2].svg, /data-xlane="0"/);
   assert.ok(r.views[1].svg.includes('DEMO-A'));
   assert.deepEqual(r.model.cfg.mainline_panels, [{ lane: 'DEMO_A' }, { lane: 'DEMO_B' }]);

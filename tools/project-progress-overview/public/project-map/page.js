@@ -180,7 +180,7 @@ td.k{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-spac
   }
 
   /** The modules the interaction layer needs in the browser, in load order, under public/project-map/. */
-  const RUNTIME_FILES = ['snapshot.js', 'model.js', 'svgkit.js', 'layout.js', 'views.js', 'detail.js', 'page.js', 'interact.js'];
+  const RUNTIME_FILES = ['snapshot.js', 'github-pr.js', 'model.js', 'svgkit.js', 'layout.js', 'views.js', 'detail.js', 'page.js', 'interact.js'];
 
   /** The `map.*` messages an exported file needs: the chosen language, with English as the fallback. */
   function runtimeMessages(catalogs, lang) {
