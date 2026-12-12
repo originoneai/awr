@@ -2145,6 +2145,20 @@ async fn lease_expiry_and_release_retain_owner_and_require_handoff_for_other_exe
         .await
         .unwrap();
     assert_eq!(released["current_responsibility"]["owner"], "alice");
+    let before = snapshot(&admin).await;
+    for (token, action) in [
+        (A, "resume"),
+        (OTHER_CLIENT, "handoff_required"),
+        (B, "observe"),
+    ] {
+        let next = store
+            .query(TENANT, PROJECT, token, query("work.next"))
+            .await
+            .unwrap();
+        assert_eq!(next["data"]["items"][0]["suggested_action"], action);
+        assert_eq!(next["data"]["page_recommendation"].is_null(), token != A);
+    }
+    assert_eq!(snapshot(&admin).await, before);
     assert_eq!(
         released["current_responsibility"]["current_executor"]["agent_id"],
         "agent"
@@ -2155,6 +2169,73 @@ async fn lease_expiry_and_release_retain_owner_and_require_handoff_for_other_exe
         .await.unwrap();
     assert_eq!(renewed["receipt"]["data"]["fence"], "2");
     assert_eq!(renewed["current_responsibility"]["owner"], "alice");
+}
+
+#[tokio::test]
+async fn recommendations_prioritize_retained_work_and_assignments_without_changing_page_order() {
+    let (_guard, admin, db, store) = setup_with_assigned_tasks().await;
+    enable_writes(&admin).await;
+    members(&admin, &db).await;
+    for (work, request) in [
+        ("aa-assigned", "dispatch-first"),
+        ("ab-assigned", "dispatch-second"),
+    ] {
+        store
+            .commands()
+            .execute(
+                TENANT,
+                PROJECT,
+                SUPERVISOR,
+                assign(&store, work, request, "alice").await,
+            )
+            .await
+            .unwrap();
+    }
+    let first = store
+        .query(TENANT, PROJECT, A, query("work.next"))
+        .await
+        .unwrap();
+    assert_eq!(first["data"]["items"][0]["work_id"], "a");
+    assert_eq!(first["data"]["items"][0]["suggested_action"], "try_claim");
+    assert_eq!(
+        first["data"]["page_recommendation"]["work_id"],
+        "aa-assigned"
+    );
+    let session = start(&store, A, "ab-assigned", "begin-assignment").await;
+    let accept = take(&store, A, "ab-assigned", &session, "accept-second", true).await;
+    store
+        .commands()
+        .execute(TENANT, PROJECT, A, accept)
+        .await
+        .unwrap();
+    let before = snapshot(&admin).await;
+    let current = store
+        .query(TENANT, PROJECT, A, query("work.next"))
+        .await
+        .unwrap();
+    let recommended = &current["data"]["page_recommendation"];
+    assert_eq!(recommended["work_id"], "ab-assigned");
+    assert_eq!(recommended["suggested_action"], "resume");
+    assert_eq!(snapshot(&admin).await, before);
+
+    admin
+        .batch_execute(
+            "UPDATE awr_team.claims SET coordinator_epoch='previous' WHERE work_id='ab-assigned'",
+        )
+        .await
+        .unwrap();
+    let stale = store
+        .query(TENANT, PROJECT, A, query("work.next"))
+        .await
+        .unwrap();
+    assert_eq!(
+        stale["data"]["items"][2]["suggested_action"],
+        "recovery_required"
+    );
+    assert_eq!(
+        stale["data"]["page_recommendation"]["work_id"],
+        "aa-assigned"
+    );
 }
 
 #[tokio::test]
@@ -2187,6 +2268,11 @@ async fn navigation_is_current_read_only_and_never_offers_another_members_task()
         assert_eq!(task["responsibility"]["relation"], relation);
         if token == B {
             assert_eq!(task["navigation"], "held");
+            assert_eq!(task["suggested_action"], "observe");
+            assert!(next["data"]["page_recommendation"].is_null());
+        } else {
+            assert_eq!(task["suggested_action"], "accept_assignment");
+            assert_eq!(next["data"]["page_recommendation"]["work_id"], "a");
         }
         let p = prepare(&store, token, "a").await;
         assert_eq!(p["data"]["responsibility"]["version"], "1");
@@ -2273,7 +2359,7 @@ async fn selected_delegation_binding_controls_intake_and_read_guidance_with_mult
             PROJECT,
             &IssueAuthorizationRequest {
                 request_key: "read-only-bob".into(),
-                authorization: grant,
+                authorization: grant.clone(),
             },
         )
         .await
@@ -2315,7 +2401,33 @@ async fn selected_delegation_binding_controls_intake_and_read_guidance_with_mult
         .find(|w| w["work_id"] == "a")
         .unwrap();
     assert_eq!(item["responsibility"]["member_person_id"], "alice");
+    assert_eq!(item["suggested_action"], "resume");
     assert_eq!(snapshot(&admin).await, before);
+
+    // The action selector would now start a session for a different person.
+    // Keeping the same client must not turn that into advice to resume.
+    grant.id = "earlier-start".into();
+    grant.actions = BTreeSet::from([AuthorizedAction::StartWork]);
+    grant.created_at_ms = 600;
+    auths
+        .issue(
+            TENANT,
+            PROJECT,
+            &IssueAuthorizationRequest {
+                request_key: "start-bob".into(),
+                authorization: grant,
+            },
+        )
+        .await
+        .unwrap();
+    let changed = store
+        .query(TENANT, PROJECT, A, query("work.next"))
+        .await
+        .unwrap();
+    let task = &changed["data"]["items"][0];
+    assert_eq!(task["responsibility"]["member_person_id"], "alice");
+    assert_eq!(task["suggested_action"], "observe");
+    assert!(changed["data"]["page_recommendation"].is_null());
 }
 
 #[tokio::test]

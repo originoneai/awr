@@ -2726,13 +2726,29 @@ pub(crate) async fn controlled_prepare_context(
     auth: &ReaderAuthority,
     stream_id: awr_core::Id,
 ) -> PgResult<(Vec<Value>, Vec<Value>, Vec<&'static str>)> {
-    let files = active_source_files(tx, tenant, project).await?;
+    let files = active_files_by_path(tx, tenant, project).await?;
+    prepare_specs(auth, stream_id, &files)
+}
+
+async fn active_files_by_path(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+) -> PgResult<std::collections::BTreeMap<String, Value>> {
     let mut by_path = std::collections::BTreeMap::new();
-    for f in &files {
-        if let Some(path) = f.get("path").and_then(|v| v.as_str()) {
-            by_path.insert(path.to_string(), f.clone());
+    for file in active_source_files(tx, tenant, project).await? {
+        if let Some(path) = file.get("path").and_then(Value::as_str) {
+            by_path.insert(path.to_owned(), file);
         }
     }
+    Ok(by_path)
+}
+
+fn prepare_specs(
+    auth: &ReaderAuthority,
+    stream_id: awr_core::Id,
+    by_path: &std::collections::BTreeMap<String, Value>,
+) -> PgResult<(Vec<Value>, Vec<Value>, Vec<&'static str>)> {
     let mut required_specs = Vec::new();
     let mut readable_refs = Vec::new();
     let mut reasons: Vec<&'static str> = Vec::new();

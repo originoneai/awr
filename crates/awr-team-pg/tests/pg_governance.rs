@@ -65,6 +65,23 @@ async fn a_governed_work_is_held_until_a_decider_decides_for_the_scope_it_read()
     assert_eq!(before["enforced"], true);
     assert_eq!(before["state"], "missing");
     assert_eq!(before["diagnostics"][0]["code"], "admission_missing");
+    let page = store
+        .query(TENANT, PROJECT, A, query("work.next"))
+        .await
+        .unwrap();
+    let task = &page["data"]["items"][0];
+    assert_eq!(task["suggested_action"], "waiting_admission");
+    assert!(page["data"]["page_recommendation"].is_null());
+    let detail = store
+        .query(
+            TENANT,
+            PROJECT,
+            A,
+            serde_json::from_value(task["next_query"].clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail["data"], before);
     let fingerprint = before["binding_fingerprint"].as_str().unwrap().to_string();
     let first = commands
         .execute(TENANT, PROJECT, A, claim(&store, "take-1").await)
@@ -123,6 +140,11 @@ async fn a_governed_work_is_held_until_a_decider_decides_for_the_scope_it_read()
         .get(0);
     assert_eq!(rows, 1);
     assert_eq!(read(&store).await["admitted"], true);
+    let page = store
+        .query(TENANT, PROJECT, A, query("work.next"))
+        .await
+        .unwrap();
+    assert_eq!(page["data"]["items"][0]["suggested_action"], "try_claim");
     // The work can now be claimed.
     let taken = commands
         .execute(TENANT, PROJECT, A, claim(&store, "take-2").await)

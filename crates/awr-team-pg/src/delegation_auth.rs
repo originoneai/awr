@@ -167,6 +167,24 @@ pub(crate) async fn authorize_project_action(
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let candidates = effective_delegations(tx, auth, project_id, None, now_ms).await?;
+        return check_project_action(auth, &candidates, action);
+    }
+    crate::workstream_auth::authorize_domain_action(auth, action, None, None)
+}
+
+/// Discovery has already loaded live delegations for this client. Evaluate one
+/// action on a private copy so the reader never inherits a command authority.
+pub(crate) fn project_action_advisory(auth: &ReaderAuthority, action: Action) -> bool {
+    let candidates = auth.read_delegations.as_deref().unwrap_or_default();
+    check_project_action(&mut auth.clone(), candidates, action).is_ok()
+}
+
+fn check_project_action(
+    auth: &mut ReaderAuthority,
+    candidates: &[ReadDelegation],
+    action: Action,
+) -> PgResult<()> {
+    if actor_requires_explicit_delegation(&auth.actor_kind) {
         let chosen = candidates.iter().find(|candidate| {
             matches!(
                 candidate.grant.scope,
@@ -884,6 +902,25 @@ pub(crate) fn navigation_authority(
     install_delegation(&mut scoped, Some(chosen));
     crate::workstream_auth::authorize_domain_action(&scoped, action, Some(stream), Some(work))?;
     Ok(scoped)
+}
+
+/// A suggested path may span commands. Do not recommend switching to a
+/// different represented person between intake, session and execution.
+pub(crate) fn navigation_action_for_member(
+    auth: &ReaderAuthority,
+    action: Action,
+    stream: awr_core::Id,
+    work: &str,
+    person: &str,
+) -> bool {
+    let Ok(selected) = navigation_authority(auth, action, stream, work) else {
+        return false;
+    };
+    !actor_requires_explicit_delegation(&auth.actor_kind)
+        || auth.read_delegations.iter().flatten().any(|candidate| {
+            selected.delegation_id.as_deref() == Some(candidate.grant.id.as_str())
+                && candidate.grant.responsible_person_id.as_str() == person
+        })
 }
 
 /// A member directory requires one grant containing both read and assignment.

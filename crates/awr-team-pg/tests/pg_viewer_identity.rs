@@ -125,7 +125,15 @@ async fn agent_binding_and_human_directory_row_resolve_to_the_same_person_in_bot
         .await
         .unwrap();
     grant_agent_read(&db).await;
-    assert_person(&identity(&store).await, "person-one", "Agent Owner");
+    let viewer = identity(&store).await;
+    assert_person(&viewer, "person-one", "Agent Owner");
+    assert!(
+        viewer["membership_action_ceiling"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("planning.approve"))
+    );
+    assert_eq!(viewer["project_actions"], json!(["work.read"]));
 }
 
 #[tokio::test]

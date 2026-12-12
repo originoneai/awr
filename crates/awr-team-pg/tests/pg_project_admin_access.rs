@@ -37,6 +37,13 @@ async fn project_credentials_rotate_without_returning_secrets_or_changing_other_
         "a"
     );
     let members = access.members(TENANT, PROJECT, A, None, 100).await.unwrap();
+    let streams = members["workstreams"].as_array().unwrap();
+    assert!(streams.iter().any(|stream| stream["title"] == "alpha"));
+    assert!(
+        streams
+            .iter()
+            .all(|stream| stream["title"] == stream["external_key"])
+    );
     let member = members["items"]
         .as_array()
         .unwrap()

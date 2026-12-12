@@ -559,6 +559,51 @@ async fn session_selection_preserves_input_guidance_and_newer_delivery_and_sourc
 }
 
 #[tokio::test]
+async fn project_actions_require_project_delegation_and_current_write_coverage() {
+    let (_guard, admin, db, store) = setup().await;
+    agent_identity(&admin).await;
+    let project = AuthorizationScope::Project {
+        project_id: PROJECT.into(),
+    };
+    grant(&db, project.clone()).await;
+    grant_scope(
+        &db,
+        "project-edit",
+        project,
+        &[AuthorizedAction::EditPlanning],
+    )
+    .await;
+    grant_stream(
+        &db,
+        "alpha-approve",
+        1,
+        &[AuthorizedAction::ApprovePlanning],
+    )
+    .await;
+    for write in [false, true, false] {
+        admin.execute("UPDATE awr_team.workstream_grants SET can_write=$1, grant_version=grant_version+1 WHERE client_id='cli-a'", &[&write]).await.unwrap();
+        let next = store
+            .query(TENANT, PROJECT, A, query("work.next"))
+            .await
+            .unwrap();
+        let caps = store
+            .query(TENANT, PROJECT, A, query("capabilities"))
+            .await
+            .unwrap();
+        let actions = &next["data"]["identity"]["project_actions"];
+        assert_eq!(actions, &caps["identity"]["project_actions"]);
+        assert_eq!(
+            *actions,
+            if write {
+                json!(["work.read", "planning.edit_draft"])
+            } else {
+                json!(["work.read"])
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn multiple_scopes_are_discoverable_without_sharing_actions_or_hidden_work() {
     let (_g, admin, db, store) = setup_with_three_streams().await;
     agent_identity(&admin).await;
@@ -608,6 +653,12 @@ async fn multiple_scopes_are_discoverable_without_sharing_actions_or_hidden_work
         "observe"
     );
     assert!(!next.to_string().contains("d-hidden"));
+    assert_eq!(next["data"]["page_recommendation"]["work_id"], "a");
+    assert_eq!(
+        next["data"]["page_recommendation"]["suggested_action"],
+        "try_claim"
+    );
+    assert_eq!(next["data"]["identity"]["project_actions"], json!([]));
     let resume = next["data"]["resume"]
         .as_array()
         .unwrap()
@@ -721,6 +772,10 @@ async fn task_navigation_does_not_promote_its_owner_or_resume_siblings() {
         vec!["a", "aa-assigned", "ab-assigned", "b-private"]
     );
     assert_eq!(items[0]["navigation"], "prepare");
+    // Claim coordination on a cannot borrow the execution grant on beta.
+    assert_eq!(items[0]["suggested_action"], "observe");
+    assert!(next["data"]["page_recommendation"].is_null());
+    assert_eq!(next["data"]["identity"]["project_actions"], json!([]));
     assert!(
         items[1..]
             .iter()
@@ -1817,6 +1872,58 @@ async fn scoped_agent_can_save_the_context_returned_by_native_prepare() {
     let saved=store.commands().execute(TENANT,PROJECT,A,command(&context,"agent-checkpoint","session.checkpoint",json!({
         "session_id":id,"expected_session_version":"1","context_hash":context["data"]["context_hash"],"next_action":"Continue integration","open_loops":["Review pending"]}))).await.unwrap();
     assert_eq!(saved["receipt"]["data"]["session_version"], "2");
+}
+
+#[tokio::test]
+async fn shared_spec_requires_one_read_grant_before_navigation_suggests_a_claim() {
+    let (_guard, admin, db, store) = setup_with_specs(vec![SourceFile {
+        path: "docs/alpha.md".into(),
+        bytes: b"Shared acceptance rules".to_vec(),
+    }])
+    .await;
+    admin.batch_execute("UPDATE awr_team.workstream_catalogs SET catalog_json=jsonb_set(catalog_json,'{workstreams,1,acceptance_contracts}','[\"docs/alpha.md\"]')").await.unwrap();
+    agent_identity(&admin).await;
+    enable_writes(&admin).await;
+    grant(
+        &db,
+        AuthorizationScope::Workstream {
+            project_id: PROJECT.into(),
+            workstream_id: Id::from(1).to_string(),
+        },
+    )
+    .await;
+    grant_stream(
+        &db,
+        "alpha-claim",
+        1,
+        &[AuthorizedAction::ClaimCoordination],
+    )
+    .await;
+    grant_stream(&db, "beta-read", 2, &[AuthorizedAction::Inspect]).await;
+    let page = store
+        .query(TENANT, PROJECT, A, query("work.next"))
+        .await
+        .unwrap();
+    let task = &page["data"]["items"][0];
+    assert_eq!(task["navigation"], "prepare");
+    assert_eq!(task["suggested_action"], "waiting_context");
+    assert!(page["data"]["page_recommendation"].is_null());
+    assert!(!page.to_string().contains("docs/alpha.md"));
+    assert!(!page.to_string().contains("Shared acceptance rules"));
+    let prepared = store
+        .query(
+            TENANT,
+            PROJECT,
+            A,
+            serde_json::from_value(task["next_query"].clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared["data"]["context_complete"], false);
+    assert_eq!(
+        prepared["data"]["completeness_reasons"],
+        json!(["required_spec_forbidden"])
+    );
 }
 
 #[tokio::test]

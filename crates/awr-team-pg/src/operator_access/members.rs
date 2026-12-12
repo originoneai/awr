@@ -96,7 +96,7 @@ impl ProjectAccessStore {
             None
         };
         let streams: Vec<Value> = auth.catalog.workstreams.iter().filter(|s| managed.contains(&s.id.to_string()))
-            .map(|s| json!({"id":s.id,"external_key":s.external_key,"authority_version":s.authority_version.to_string(),
+            .map(|s| json!({"id":s.id,"external_key":s.external_key,"title":s.title,"authority_version":s.authority_version.to_string(),
                 "write":caller_grant(&auth,s.id).is_some_and(|g|g.write)})).collect();
         tx.commit().await?;
         Ok(

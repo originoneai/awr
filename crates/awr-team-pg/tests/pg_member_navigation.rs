@@ -284,6 +284,7 @@ async fn inactive_history_does_not_consume_the_resume_bound() {
         let resume = next["data"]["resume"].as_array().unwrap();
         assert_eq!(resume.len(), 20);
         assert_eq!(next["data"]["resume_truncated"], truncated);
+        assert_eq!(next["data"]["coverage"]["resume_complete"], !truncated);
         for (index, item) in resume.iter().enumerate() {
             assert_eq!(item["session_id"], format!("z-eligible-{index:02}"));
             assert_eq!(item["work_id"], "c");
@@ -645,6 +646,18 @@ async fn navigation_and_audit_obey_identity_visibility_and_stable_cursors() {
         .await
         .unwrap();
     assert_eq!(initial["data"]["items"][0]["navigation"], "prepare");
+    assert_eq!(initial["data"]["items"][0]["suggested_action"], "try_claim");
+    assert_eq!(initial["data"]["items"][0]["dependency_blocked"], false);
+    assert_eq!(
+        initial["data"]["items"][1]["suggested_action"],
+        "waiting_dependency"
+    );
+    assert_eq!(initial["data"]["items"][1]["dependency_blocked"], true);
+    assert_eq!(initial["data"]["page_recommendation"]["work_id"], "a");
+    assert_eq!(
+        initial["data"]["coverage"],
+        json!({"items_complete":true, "resume_complete":true})
+    );
     assert_eq!(
         initial["data"]["items"][0]["next_query"]["op"],
         "work.prepare"
@@ -693,6 +706,10 @@ async fn navigation_and_audit_obey_identity_visibility_and_stable_cursors() {
     let page = store.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
     q.cursor = page["data"]["next_cursor"].as_str().map(str::to_owned);
     let page2 = store.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
+    assert_eq!(page["data"]["coverage"]["items_complete"], false);
+    assert_eq!(page2["data"]["coverage"]["items_complete"], false);
+    assert!(page2["data"]["next_cursor"].is_null());
+    assert!(page2["data"]["page_recommendation"].is_null());
     assert_ne!(
         page["data"]["items"][0]["work_id"],
         page2["data"]["items"][0]["work_id"]
@@ -707,6 +724,8 @@ async fn navigation_and_audit_obey_identity_visibility_and_stable_cursors() {
         .await
         .unwrap();
     assert_eq!(held["data"]["items"][0]["navigation"], "held");
+    assert_eq!(held["data"]["items"][0]["suggested_action"], "observe");
+    assert!(held["data"]["page_recommendation"].is_null());
     owner.batch_execute("UPDATE awr_team.claims SET expires_at=clock_timestamp()-interval '1 minute' WHERE id='other-claim'").await.unwrap();
     let expired = store
         .query(TENANT, PROJECT, A, query("work.next"))
@@ -1068,6 +1087,7 @@ async fn native_resume_navigation_and_checkpoint_reads_use_current_guidance_with
         "work.observe"
     );
     assert_eq!(navigation["data"]["items"][0]["navigation"], "resume");
+    assert_eq!(navigation["data"]["items"][0]["suggested_action"], "resume");
     assert_eq!(
         navigation["data"]["items"][0]["next_query"]["op"],
         "work.observe"
