@@ -379,7 +379,7 @@ fn add_review_input_schema(command: &mut Value) {
         ("decision", "review.decide only: approve or reject."),
         (
             "findings",
-            "review.accept / review.return / review.decide: findings of this decision. Never state a severity: it is derived from what the finding is measured against (a required criterion or a hard rule of the contract, shown with a counterexample, or a stated security or data-loss risk blocks; everything else is a deferred record). From the second round on a blocking finding must name its scope: the delta since the reviewed bundle or an unresolved finding of an earlier round, or it is deferred.",
+            "review.accept / review.return / review.decide: findings of this decision. Never state a severity: it is derived from what the finding is measured against (a required criterion or a hard rule of the contract, shown with a counterexample, or a stated security or data-loss risk blocks; everything else is a deferred record). A governed return needs a current blocking finding. After a decision on this scope, cite an unresolved blocker or a genuine change to the reviewed bundle. Security and data-loss risks still block. Inspect work.admission before repeating a returned round.",
         ),
         (
             "resolutions",

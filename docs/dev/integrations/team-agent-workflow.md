@@ -195,6 +195,19 @@ settle an unfinished execution, call `claim.acquire` with the current
 `expected_session_version` and `expected_work_version`, and continue only with the new
 claim. See [coordination claims](../reference/team-workstream-service.md#coordination-claims).
 
+## Finish or pause before switching
+
+When asked to continue, check `work.next` first. Resume the same client's pending work and
+report any stopped execution. If the work is unfinished, save the result, remaining questions
+and next step. Release or hand off the claim when it is safe to switch. A current explicit wait
+can park a claim while its blocker is outstanding. A progress note alone cannot do that.
+
+Within a Team project the same verified actor and client cannot take or start another task
+while a prior claim or an unsettled execution needs attention. `PriorWorkPending` sends the
+assistant back to its own sessions. Reconcile uncertain effects even after lease expiry.
+Different assistants can work in parallel under separate identities. AWR checks actions made
+through its managed interfaces. Hosts must enforce their own rules for direct file writes.
+
 ## Current team inbox
 
 Supervisors use `awr_team_query` with `op="work.inbox"` after checking
@@ -206,6 +219,18 @@ The inbox projects persistent assignment, blocker, review and repository-neutral
 delivery facts. Each task has at most one current primary item, with a condition,
 at most three short basis entries, one action and a reevaluation trigger. Provider
 events do not become approval or instructions. GitHub and webhooks are optional.
+
+An item's `event_kind` distinguishes a dependency ready for rechecking, a request for review,
+a return, stalled work and waits due for follow-up. Two consecutive returns on one scope
+prompt supervisor review. An exceeded [declared rework limit](../reference/team-governance.md#limiting-repeated-work)
+requires reassessment. Inspect the current evidence before resuming.
+
+`work.list` summarizes execution health. Use `work.observe` or `work.snapshot` for the session's
+activity, progress and recovery evidence. After 30 minutes without recorded progress, activity
+in the last 15 minutes distinguishes an active client with no new progress from silence.
+A changed report or a recorded execution result counts as progress. Renewal alone does not.
+Waiting for a day prompts a check. These signals cannot establish connection loss or authorize
+a restart, reassignment or release.
 
 Page until `next_cursor` is null, including empty pages. Use `item_key` to deduplicate;
 refresh from the first page after a relevant change. Handled conditions disappear

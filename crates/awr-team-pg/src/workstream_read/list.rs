@@ -1,4 +1,5 @@
 //! Page-sized business summaries from the same records used by work.snapshot.
+use super::observation::health;
 use super::*;
 use std::collections::BTreeMap;
 
@@ -87,6 +88,17 @@ pub(super) async fn read(
         .map(|r| (r.get(0), r.get(3)))
         .collect();
     let work_ids: Vec<String> = bindings.iter().map(|(id, _)| id.clone()).collect();
+    let scopes: Vec<_> = rows
+        .iter()
+        .take(limit as usize)
+        .map(|r| health::Scope {
+            work_id: r.get(0),
+            contract_hash: r.get(2),
+            ownership_version: r.get(3),
+            session_id: r.get(7),
+        })
+        .collect();
+    let signals = health::read(tx, tenant, project, auth, stream, &scopes).await?;
     let mut historical = retained::owners(tx, tenant, project, &work_ids).await?;
     let mut reports: BTreeMap<String, _> =
         crate::feedback::report_rows(tx, tenant, project, stream, &bindings, None, "progress")
@@ -170,6 +182,7 @@ pub(super) async fn read(
         let definition_state: String = r.get(14);
         json!({"work_id":work,"title":r.get::<_,String>(1),"contract_hash":contract,
             "definition_state":definition_state,
+            "execution_health":signals.get(&work).map(|s|s.summary(observed, &definition_state)),
             "historical_responsibility":historical.remove(&work),
             "summary":{"version":1,
                 "owner":field(owner,observed,owner_missing),

@@ -3,6 +3,8 @@ use super::*;
 use awr_team::Action;
 use awr_team::delivery::{DeliveryCandidate, DeliveryEnvelope, DeliveryRecord};
 
+mod routing;
+
 /// Read one work's compact collaboration facts in the same authenticated snapshot.
 /// Provider history, credential bindings and caller-declared narrative stay out.
 pub(super) async fn facts(
@@ -46,18 +48,50 @@ pub(super) async fn facts(
             "query":{"protocol_version":1,"op":"delivery.source.status","work_id":work}}});
     let round = tx
         .query_opt(
-            "SELECT r.id,r.state,r.bundle_hash,r.author_actor_id,e.payload_json->>'delivery_candidate_digest'
-        FROM awr_team.review_rounds r LEFT JOIN awr_team.evidence e
-          ON (e.tenant_id,e.project_id,e.id)=(r.tenant_id,r.project_id,r.evidence_id)
-        WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.work_id=$3 AND r.contract_hash=$4
-        ORDER BY r.round_index DESC,r.id DESC LIMIT 1",
-            &[&tenant, &project, &work, &contract],
+            "SELECT r.id,r.state,r.bundle_hash,r.author_actor_id,e.payload_json->>'delivery_candidate_digest',
+          r.requested_reviewer->>'person_id',
+          r.state='rejected' AND EXISTS (
+            SELECT 1 FROM awr_team.review_rounds p
+            WHERE (p.tenant_id,p.project_id,p.work_id)=(r.tenant_id,r.project_id,r.work_id)
+              AND p.round_index=r.round_index-1 AND p.contract_hash=r.contract_hash AND p.state='rejected'
+              AND p.governance_binding IS NOT DISTINCT FROM r.governance_binding
+              AND (p.evidence_id IS NULL OR EXISTS (
+                SELECT 1 FROM awr_team.evidence pe WHERE (pe.tenant_id,pe.project_id,pe.work_id,pe.id)
+                  =(p.tenant_id,p.project_id,p.work_id,p.evidence_id)))),
+          r.governance_binding, EXISTS (SELECT 1 FROM awr_team.snapshot_governance g
+            WHERE g.tenant_id=$1 AND g.project_id=$2 AND g.snapshot_id=$5)
+        FROM (SELECT * FROM awr_team.review_rounds
+          WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+          ORDER BY round_index DESC LIMIT 1) r
+        LEFT JOIN awr_team.evidence e
+          ON (e.tenant_id,e.project_id,e.work_id,e.id)=(r.tenant_id,r.project_id,r.work_id,r.evidence_id)
+        WHERE r.contract_hash=$4 AND (r.evidence_id IS NULL OR e.id IS NOT NULL)",
+            &[&tenant, &project, &work, &contract, &auth.snapshot],
         )
         .await?;
     if let Some(r) = round {
-        data["review"] = json!({"id":r.get::<_,String>(0),"state":r.get::<_,String>(1),
+        let reviewed_scope: Option<String> = r.get(7);
+        let stale_scope = if r.get::<_, bool>(8) || reviewed_scope.is_some() {
+            match crate::governance::current_binding(tx, tenant, project, &auth.snapshot, work)
+                .await
+            {
+                Ok(current) => current != reviewed_scope,
+                Err(PgError::AdmissionRequired {
+                    code: crate::governance::REWORK_LIMIT,
+                    ..
+                }) => {
+                    data["reassessment_required"] = json!(true);
+                    false
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            false
+        };
+        data["review"] = json!({"id":r.get::<_,String>(0),"state":if stale_scope{"invalidated".to_owned()}else{r.get::<_,String>(1)},
             "bundle_hash":r.get::<_,String>(2),"author_actor_id":r.get::<_,String>(3),
-            "candidate_digest":r.get::<_,Option<String>>(4)});
+            "candidate_digest":r.get::<_,Option<String>>(4),
+            "requested_person_id":r.get::<_,Option<String>>(5),"repeated_return":!stale_scope && r.get::<_,bool>(6)});
     }
     let selected = tx.query_opt("SELECT s.binding_digest,c.body_json,s.selection_version,
         s.ownership_version=$4 AND w.last_fence=s.fence AND cl.coordinator_epoch=$5,
@@ -329,6 +363,20 @@ pub(super) fn condition(
     dependencies_ready: bool,
 ) -> Option<Value> {
     let enabled = data["definition_state"] == "enabled";
+    let review = &data["collaboration"]["review"];
+    let requested = review["requested_person_id"].as_str().is_none_or(|person| {
+        if auth.actor_kind == "agent" {
+            crate::delegation_auth::navigation_action_for_member(
+                auth,
+                Action::ReviewDecide,
+                stream,
+                work,
+                person,
+            )
+        } else {
+            data["responsibility"]["member_person_id"] == person
+        }
+    });
     select(
         data,
         enabled && permits(auth, Action::WorkAssign, "task.assign", stream, work),
@@ -340,8 +388,9 @@ pub(super) fn condition(
                 stream,
                 work,
             ),
-        permits(auth, Action::ReviewDecide, "review.decide", stream, work)
-            && data["collaboration"]["review"]["author_actor_id"] != auth.actor_id,
+        requested
+            && permits(auth, Action::ReviewDecide, "review.decide", stream, work)
+            && review["author_actor_id"] != auth.actor_id,
         permits(
             auth,
             Action::DeliveryFinalize,
@@ -380,10 +429,14 @@ fn select(
         None
     };
     let completed = data["runtime"]["state"] == "completed";
-    let closed = matches!(
-        data["runtime"]["state"].as_str(),
-        Some("completed" | "cancelled" | "archived")
-    );
+    let inactive = data["definition_state"]
+        .as_str()
+        .is_some_and(|s| s != "enabled");
+    let closed = inactive
+        || matches!(
+            data["runtime"]["state"].as_str(),
+            Some("completed" | "cancelled" | "archived")
+        );
     let (code, when, basis, op, note) = if data["runtime"]["recovery_blocked"] == true
         || data["execution"]["state"] == "unknown"
         || c["recovery"]
@@ -413,6 +466,17 @@ fn select(
             "delivery.integration.inspect",
             "Inspect the original integration request; do not submit another repository effect.",
         )
+    } else if !closed
+        && (involved || developer && relation == "pool")
+        && c["reassessment_required"] == true
+    {
+        (
+            "reassessment_required",
+            "the agreed number of returns was exceeded",
+            "the current scope has a declared rework limit",
+            "work.admission",
+            "Review the returns with a maintainer. Reassess the scope or budget through reviewed planning before starting more work.",
+        )
     } else if involved
         && !closed
         && c["integration"]["state"] == "rejected"
@@ -433,10 +497,12 @@ fn select(
         )
     } else if data["waiting_user"] == true
         || (!closed
-            && data["definition_state"]
-                .as_str()
-                .is_none_or(|s| s == "enabled")
-            && matches!(phase, Some("blocked" | "waiting_user")))
+            && (matches!(phase, Some("blocked" | "waiting_user"))
+                || phase.is_some()
+                    && matches!(
+                        data["execution_health"]["reason"].as_str(),
+                        Some("structured_wait" | "reported_blocker")
+                    )))
     {
         (
             "blocked",
@@ -444,6 +510,18 @@ fn select(
             "current work or structured feedback records the wait",
             "work.observe",
             "Inspect the recorded blocker; refresh after its authorized resolution or a required fact changes.",
+        )
+    } else if supervisor
+        && !closed
+        && c["review"]["repeated_return"] == true
+        && c["review"]["current_candidate"] != false
+    {
+        (
+            "review_escalation",
+            "two consecutive reviews returned this work",
+            "both returns concern the current contract",
+            "review.inspect",
+            "Compare the return reasons with the author and reviewer. Clarify the acceptance criteria before another revision and independent review.",
         )
     } else if involved
         && !closed
@@ -594,6 +672,7 @@ fn select(
         )
     } else if involved
         && completed
+        && !inactive
         && c["candidate"]["current"] == true
         && c["publication"]["phase"] != "confirmed"
     {
@@ -641,7 +720,12 @@ fn select(
             "work.prepare",
             "Inspect the consumer's authorized dependency references and arrange the missing accepted version.",
         )
-    } else if involved && !closed && phase == Some("ready_for_review") {
+    } else if involved
+        && !closed
+        && dependencies_ready
+        && c["review"].is_null()
+        && phase == Some("ready_for_review")
+    {
         (
             "reported_ready",
             "a member reports readiness without a current review",
@@ -671,15 +755,7 @@ pub(super) async fn read(
     auth: &ReaderAuthority,
     q: &WorkstreamQuery,
 ) -> PgResult<Value> {
-    let (streams, tasks, owners): (Vec<String>, Vec<String>, Vec<String>) =
-        match &auth.navigation_read_scope {
-            Some(scope) => (
-                scope.streams.iter().map(ToString::to_string).collect(),
-                scope.tasks.keys().cloned().collect(),
-                scope.tasks.values().map(ToString::to_string).collect(),
-            ),
-            None => (navigation::visible_streams(auth), Vec::new(), Vec::new()),
-        };
+    let (streams, tasks, owners) = navigation::visible_work_scope(auth);
     let binding = hash(
         &json!({"reader":auth.binding,"snapshot":auth.snapshot,"catalog":auth.catalog,
         "grants":auth.grant_versions,"op":"work.inbox","cursor_codec":"lesson_slots_v1"}),
@@ -701,7 +777,8 @@ pub(super) async fn read(
                 WHERE b.tenant_id=c.tenant_id AND b.project_id=c.project_id AND b.agent_id=$10
                   AND b.person_id=l.author_person_id AND b.status='active' AND p.status='active'))
         ) slot
-        WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.snapshot_id=$3 AND slot.page_key COLLATE \"C\">$5
+        WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.snapshot_id=$3 AND c.scope_id='main'
+          AND slot.page_key COLLATE \"C\">$5
           AND (o.workstream_id=ANY($4) OR EXISTS(SELECT 1 FROM unnest($7::text[],$8::text[]) allowed(work_id,workstream_id)
             WHERE allowed.work_id=c.work_id AND allowed.workstream_id=o.workstream_id))
         ORDER BY slot.page_key COLLATE \"C\" LIMIT $6", &[&tenant,&project,&auth.snapshot,&streams,&page.key,&(limit+1),&tasks,&owners,&auth.actor_kind,&auth.actor_id]).await?;
@@ -724,12 +801,10 @@ pub(super) async fn read(
             None,
         )
         .await?;
-        let ready = observed["dependencies_ready_advisory"] == true;
-        let hint = condition(auth, &observed, stream_id, &work, ready);
         // Each candidate has its own slot; recovery/review conditions retain their task slot.
         let lesson_id: String = row.get(6);
         let hint = if lesson_id.is_empty() {
-            hint
+            routing::current(auth, &observed, stream_id, &work)
         } else {
             let lesson = tx
                 .query_opt(
@@ -757,21 +832,14 @@ pub(super) async fn read(
             })
         };
         if let Some(hint) = hint {
-            let mut collaboration = observed["collaboration"].clone();
-            // Query timing describes this read, not a change in the underlying facts.
-            if let Some(source_state) = collaboration["source_state"].as_object_mut() {
-                source_state.remove("query_started_at_unix_ms");
-            }
-            let semantic = json!({"work":work,"contract":observed["contract_hash"],"code":hint["code"],
-                "responsibility":observed["responsibility"]["version"],"runtime":observed["runtime"],
-                "progress":{"phase":observed["progress"]["phase"],"blockers":observed["progress"]["blockers"]},
-                "waiting_user":observed["waiting_user"],"collaboration":collaboration,"dependencies_ready":ready,
-                "lesson_id":hint["lesson_id"],"lesson_version":hint["lesson_version"]});
+            let code = hint["code"].as_str().ok_or(PgError::SourceDivergence)?;
+            let event_kind = routing::event_kind(code, &observed);
+            let item_key = routing::item_key(&observed, row.get(4), &hint, event_kind)?;
             let title = hint["lesson_title"]
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| row.get::<_, String>(1));
-            items.push(json!({"item_key":hash(&semantic)?,"work_id":work,"workstream_id":stream,
+            items.push(json!({"item_key":item_key,"event_kind":event_kind,"work_id":work,"workstream_id":stream,
                 "contract_hash":observed["contract_hash"],"title":title.chars().take(160).collect::<String>(),
                 "title_truncated":title.chars().count()>160,
                 "guidance":hint,"next_query":hint["action"]["query"]}));

@@ -238,6 +238,9 @@ async fn acquire(
     a: Acquire,
 ) -> PgResult<Applied> {
     super::task_intake::require_admissible(tx, tenant, project, auth, command).await?;
+    // Assignment acceptance, self-claim and direct acquisition all arrive here.
+    // Preserve an unavailable dependency's remedy before asking anyone to switch.
+    super::continuity::require_clear(tx, tenant, project, auth, &command.work_id).await?;
     super::task_intake::require_executor(tx, tenant, project, auth, command).await?;
     let waiting: bool = tx
         .query_one(

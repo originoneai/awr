@@ -682,6 +682,108 @@ async fn native_pickup_takes_responsibility_once_then_resumes_without_business_w
     }
 }
 
+async fn release_pickup(binary: &PathBuf, project: &Project, taken: &Value) {
+    let work = taken["work_id"].as_str().unwrap();
+    let session = taken["session_id"].as_str().unwrap();
+    let claim = &taken["claim"]["receipt"]["data"];
+    let observed = cli(binary, project, &["session", "inspect", session], 0).await;
+    let prepared = cli(
+        binary,
+        project,
+        &["work", "prepare", work, "--session", session],
+        0,
+    )
+    .await;
+    let release = command(
+        &prepared,
+        &format!("release-{work}"),
+        "claim.release",
+        json!({
+            "session_id":session,"expected_session_version":observed["data"]["items"][0]["session_version"],
+            "claim_id":claim["claim_id"],"expected_fence":claim["fence"],"expected_lease_version":claim["lease_version"]
+        }),
+    );
+    let body = serde_json::to_string(&release).unwrap();
+    let released = cli(binary, project, &["command", "--body", &body], 0).await;
+    assert_eq!(released["receipt"]["data"]["state"], "released");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "The isolated database fixture stays guarded across the native client calls."
+)]
+async fn native_pickup_refuses_a_silent_switch_then_recovers_the_released_task_with_its_checkpoint()
+{
+    let binary = build_cli();
+    let (_guard, admin, _, store) = setup_with_assigned_tasks().await;
+    enable_writes(&admin).await;
+    let server = start(store).await;
+    let project = bound_project(&server, A);
+    let first = cli(&binary, &project, &["pickup", "aa-assigned"], 0).await;
+    cli(
+        &binary,
+        &project,
+        &[
+            "sync-checkpoint",
+            "--work",
+            "aa-assigned",
+            "--session",
+            first["session_id"].as_str().unwrap(),
+            "--summary",
+            "Reviewed the first batch",
+            "--next-action",
+            "Inspect the remaining orders",
+            "--open-loop",
+            "Verify the refunds",
+        ],
+        0,
+    )
+    .await;
+    let before = business_state(&admin).await;
+    let conflict = cli(&binary, &project, &["pickup", "ab-assigned"], 1).await;
+    assert_eq!(conflict["code"], "SourceConflict");
+    assert_eq!(business_state(&admin).await, before);
+    let found = cli(&binary, &project, &["pickup"], 0).await;
+    assert_eq!(found["session_id"], first["session_id"]);
+    // A direct command bypasses the pickup selection but still crosses the
+    // same authenticated server boundary.
+    let p = cli(&binary, &project, &["work", "prepare", "a"], 0).await;
+    let request = command(
+        &p,
+        "try-other",
+        "claim.acquire",
+        json!({
+            "session_id":"session-a","expected_session_version":"1","expected_work_version":"0","ttl_seconds":60
+        }),
+    );
+    let body = serde_json::to_string(&request).unwrap();
+    let denied = cli(&binary, &project, &["command", "--body", &body], 1).await;
+    assert_eq!(denied["code"], "PriorWorkPending");
+    assert!(!denied.to_string().contains("aa-assigned"));
+    let audit = admin
+        .query_one(
+            "SELECT result FROM awr_team.request_audit WHERE action='claim.acquire' AND work_id='a'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.get::<_, String>(0), "failed");
+    assert_eq!(business_state(&admin).await, before);
+    release_pickup(&binary, &project, &first).await;
+    let second = cli(&binary, &project, &["pickup", "ab-assigned"], 0).await;
+    assert_eq!(second["claim"]["receipt"]["op"], "task.claim_available");
+    release_pickup(&binary, &project, &second).await;
+    let resumed = cli(&binary, &project, &["pickup", "aa-assigned"], 0).await;
+    assert_eq!(resumed["session_id"], first["session_id"]);
+    assert_eq!(resumed["claim"]["receipt"]["op"], "claim.acquire");
+    assert_eq!(
+        resumed["last_checkpoint"]["open_loops"],
+        json!(["Verify the refunds"])
+    );
+    assert_eq!(resumed["execution_authorized"], false);
+}
+
 async fn check_conversation_handoff(binary: &PathBuf, member: &Project, session: &str) {
     let pickup = |thread| {
         [

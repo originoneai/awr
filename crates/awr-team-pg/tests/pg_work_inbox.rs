@@ -425,6 +425,227 @@ async fn round(admin: &Client, id: &str, index: i32, review_state: &str) {
 }
 
 #[tokio::test]
+async fn only_current_consecutive_returns_route_a_supervisor_follow_up() {
+    let (_g, admin, _, store) = setup().await;
+    supervisor(&admin).await;
+    claim(&store, false).await;
+    round(&admin, "first-return", 1, "rejected").await;
+    let first = item(&inbox(&store, A).await, "a");
+    assert_eq!(first["event_kind"], "review_returned");
+    round(&admin, "revision", 2, "rejected").await;
+    let before = state(&admin).await;
+    let (left, right) = tokio::join!(inbox(&store, A), inbox(&store, A));
+    let repeated = item(&left, "a");
+    assert_eq!(item(&right, "a"), repeated);
+    assert_eq!(repeated["event_kind"], "repeated_return");
+    assert_eq!(repeated["guidance"]["code"], "review_escalation");
+    assert_eq!(repeated["next_query"]["review_round_id"], "revision");
+    assert_ne!(repeated["item_key"], first["item_key"]);
+    let read = serde_json::from_value(repeated["next_query"].clone()).unwrap();
+    assert_eq!(
+        store.query(TENANT, PROJECT, A, read).await.unwrap()["data"]["review"]["state"],
+        "rejected"
+    );
+    assert_eq!(state(&admin).await, before);
+    admin
+        .batch_execute(
+            "UPDATE awr_team.project_memberships SET assignment_grant=false WHERE actor_id='agent'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        item(&inbox(&store, A).await, "a")["event_kind"],
+        "review_returned"
+    );
+    supervisor(&admin).await;
+    admin.batch_execute("UPDATE awr_team.review_rounds SET contract_hash=repeat('f',64) WHERE id='first-return'").await.unwrap();
+    assert_eq!(
+        item(&inbox(&store, A).await, "a")["event_kind"],
+        "review_returned"
+    );
+    round(&admin, "new-review", 3, "open").await;
+    let open = item(&inbox(&store, A).await, "a");
+    assert_eq!(open["event_kind"], "review_opened");
+    assert_eq!(open["next_query"]["review_round_id"], "new-review");
+    for definition in ["archived", "cancelled", "draft"] {
+        admin
+            .execute(
+                "UPDATE awr_team.work_contracts SET definition_state=$1 WHERE work_id='a'",
+                &[&definition],
+            )
+            .await
+            .unwrap();
+        assert!(item(&inbox(&store, A).await, "a").is_null());
+    }
+    admin
+        .batch_execute("UPDATE awr_team.work_runtime SET recovery_blocked=true WHERE work_id='a'")
+        .await
+        .unwrap();
+    assert_eq!(item(&inbox(&store, A).await, "a")["event_kind"], "recovery");
+}
+
+#[tokio::test]
+async fn member_review_requests_use_the_covering_review_identity() {
+    let (_g, admin, db, store) = setup().await;
+    agent_binding(&admin).await;
+    admin.batch_execute("UPDATE awr_team.project_memberships SET role='maintainer',business_roles='[\"reviewer\"]'::jsonb,agent_review=true WHERE actor_id='agent'").await.unwrap();
+    issue(&db, "read-a", task("a"), &[AuthorizedAction::Inspect]).await;
+    issue(&db, "review-a", task("a"), &[AuthorizedAction::Review]).await;
+    round(&admin, "specific", 1, "open").await;
+    admin
+        .batch_execute(
+            "UPDATE awr_team.review_rounds SET author_actor_id='reviewer',
+        requested_reviewer='{\"kind\":\"member\",\"person_id\":\"other-person\"}'",
+        )
+        .await
+        .unwrap();
+    assert!(item(&inbox(&store, A).await, "a").is_null());
+    admin.batch_execute("UPDATE awr_team.review_rounds SET requested_reviewer='{\"kind\":\"member\",\"person_id\":\"member-a\"}'").await.unwrap();
+    let review = item(&inbox(&store, A).await, "a");
+    assert_eq!(review["event_kind"], "review_opened");
+    assert_eq!(review["next_query"]["review_round_id"], "specific");
+    admin
+        .batch_execute(
+            "UPDATE awr_team.agent_authorizations SET status='revoked' WHERE id='review-a'",
+        )
+        .await
+        .unwrap();
+    assert!(item(&inbox(&store, A).await, "a").is_null());
+}
+
+async fn require_same_stream_dependency(admin: &Client, work: &str, upstream: &str) {
+    let mut contract: awr_team::WorkContract = serde_json::from_value(
+        admin
+            .query_one(
+                "SELECT contract_json FROM awr_team.work_contracts WHERE work_id=$1",
+                &[&work],
+            )
+            .await
+            .unwrap()
+            .get(0),
+    )
+    .unwrap();
+    contract.required_dependencies = vec![upstream.into()];
+    admin
+        .execute(
+            "UPDATE awr_team.work_contracts SET contract_json=$1,contract_hash=$2 WHERE work_id=$3",
+            &[&json!(contract), &contract.hash().unwrap(), &work],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn dependency_release_and_revocation_follow_the_current_acceptance_receipt() {
+    let (_g, admin, _, store) = setup().await;
+    supervisor(&admin).await;
+    require_same_stream_dependency(&admin, "c", "a").await;
+    admin.batch_execute("INSERT INTO awr_team.completion_receipts(tenant_id,project_id,id,work_id,scope_id,contract_hash,result_digest,dependency_binding_hash,evidence_bundle_hash,policy,approved_by_json)
+        SELECT tenant_id,project_id,'accepted-a',work_id,'main',repeat('f',64),'result','deps','evidence','review','[]' FROM awr_team.work_contracts WHERE work_id='a';
+        INSERT INTO awr_team.work_runtime(tenant_id,project_id,work_id,scope_id,state,selected_completion_id)
+        VALUES('reader-tenant','reader-project','a','main','completed','accepted-a')").await.unwrap();
+    assert_eq!(
+        item(&inbox(&store, A).await, "c")["event_kind"],
+        "dependency"
+    );
+    admin.batch_execute("UPDATE awr_team.completion_receipts SET contract_hash=(SELECT contract_hash FROM awr_team.work_contracts WHERE work_id='a')").await.unwrap();
+    let before = state(&admin).await;
+    let mut q = query("work.inbox");
+    q.limit = Some(1);
+    let empty = store.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
+    assert_eq!(empty["data"]["items"], json!([]));
+    q.cursor = Some(empty["data"]["next_cursor"].as_str().unwrap().to_owned());
+    let ready = item(&store.query(TENANT, PROJECT, A, q).await.unwrap(), "c");
+    assert_eq!(ready["event_kind"], "dependency_ready");
+    assert_eq!(ready["guidance"]["code"], "assignment");
+    assert_eq!(ready["next_query"]["op"], "work.prepare");
+    assert_eq!(ready, item(&inbox(&store, A).await, "c"));
+    assert_eq!(state(&admin).await, before);
+    admin.batch_execute("UPDATE awr_team.work_runtime SET state='pending',selected_completion_id=NULL WHERE work_id='a'").await.unwrap();
+    let blocked = item(&inbox(&store, A).await, "c");
+    assert_eq!(blocked["event_kind"], "dependency");
+    assert_ne!(blocked["item_key"], ready["item_key"]);
+}
+
+#[tokio::test]
+async fn owned_work_reports_dependency_release_until_the_next_progress_or_a_real_wait() {
+    let (_g, admin, _, store) = setup().await;
+    enable_writes(&admin).await;
+    claim(&store, false).await;
+    require_same_stream_dependency(&admin, "a", "c").await;
+    admin.batch_execute("UPDATE awr_team.checkpoints SET created_at=clock_timestamp(),
+        contract_hash=(SELECT contract_hash FROM awr_team.work_contracts WHERE work_id='a'),
+        progress_json='{\"phase\":\"waiting_dependency\",\"summary\":\"Waiting for the provider\"}' WHERE session_id='session-a'").await.unwrap();
+    assert_eq!(
+        item(&inbox(&store, A).await, "a")["event_kind"],
+        "dependency"
+    );
+    admin.batch_execute("INSERT INTO awr_team.completion_receipts(tenant_id,project_id,id,work_id,scope_id,contract_hash,result_digest,dependency_binding_hash,evidence_bundle_hash,policy,approved_by_json)
+        SELECT tenant_id,project_id,'accepted-c',work_id,'main',contract_hash,'result','deps','evidence','review','[]' FROM awr_team.work_contracts WHERE work_id='c';
+        INSERT INTO awr_team.work_runtime(tenant_id,project_id,work_id,scope_id,state,selected_completion_id)
+        VALUES('reader-tenant','reader-project','c','main','completed','accepted-c')").await.unwrap();
+    let ready = item(&inbox(&store, A).await, "a");
+    assert_eq!(ready["event_kind"], "dependency_ready");
+    assert_eq!(ready["next_query"]["op"], "work.prepare");
+    admin
+        .batch_execute(
+            "UPDATE awr_team.checkpoints SET progress_json=progress_json ||
+        '{\"blockers\":[\"Another fact still needs confirmation\"]}' WHERE session_id='session-a'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(item(&inbox(&store, A).await, "a")["event_kind"], "blocked");
+    admin.batch_execute("UPDATE awr_team.checkpoints SET progress_json=progress_json - 'blockers' WHERE session_id='session-a'").await.unwrap();
+    assert_eq!(item(&inbox(&store, A).await, "a"), ready);
+    admin.batch_execute("INSERT INTO awr_team.wait_items(tenant_id,project_id,id,session_id,work_id,question,state)
+        VALUES('reader-tenant','reader-project','scope-check','session-a','a','Confirm scope','open')").await.unwrap();
+    assert_eq!(item(&inbox(&store, A).await, "a")["event_kind"], "blocked");
+    admin.batch_execute("UPDATE awr_team.wait_items SET state='replied',reply='Confirmed';
+        UPDATE awr_team.checkpoints SET progress_json='{\"phase\":\"testing\",\"summary\":\"Validating the delivery\"}' WHERE session_id='session-a'").await.unwrap();
+    assert!(item(&inbox(&store, A).await, "a").is_null());
+}
+
+#[tokio::test]
+async fn old_waits_and_silent_claims_prompt_inspection_without_releasing_work() {
+    let (_g, admin, _, store) = setup().await;
+    supervisor(&admin).await;
+    claim(&store, false).await;
+    admin.batch_execute("UPDATE awr_team.claims SET acquired_at=clock_timestamp()-interval '45 minutes' WHERE work_id='a';
+        UPDATE awr_team.checkpoints SET created_at=clock_timestamp()-interval '45 minutes' WHERE session_id='session-a';
+        UPDATE awr_team.events SET created_at=clock_timestamp()-interval '45 minutes' WHERE work_id='a'").await.unwrap();
+    let before = state(&admin).await;
+    let quiet = item(&inbox(&store, A).await, "a");
+    assert_eq!(quiet["event_kind"], "execution_silent");
+    assert_eq!(quiet["next_query"]["op"], "work.observe");
+    assert_eq!(state(&admin).await, before);
+    admin.batch_execute("UPDATE awr_team.checkpoints SET created_at=clock_timestamp() WHERE session_id='session-a'").await.unwrap();
+    let active = item(&inbox(&store, A).await, "a");
+    assert_eq!(active["event_kind"], "activity_without_progress");
+    assert_ne!(quiet["item_key"], active["item_key"]);
+    admin.batch_execute("UPDATE awr_team.checkpoints SET created_at=clock_timestamp() WHERE session_id='session-a'").await.unwrap();
+    assert_eq!(active, item(&inbox(&store, A).await, "a"));
+    admin
+        .batch_execute(
+            "UPDATE awr_team.workstream_grants SET can_write=false WHERE client_id='cli-a'",
+        )
+        .await
+        .unwrap();
+    assert!(item(&inbox(&store, A).await, "a").is_null());
+    enable_writes(&admin).await;
+    admin.batch_execute("INSERT INTO awr_team.wait_items(tenant_id,project_id,id,session_id,work_id,question,state,created_at)
+        VALUES('reader-tenant','reader-project','await-user','session-a','a','PRIVATE WAIT DETAILS','open',clock_timestamp()-interval '2 days')").await.unwrap();
+    let due = item(&inbox(&store, A).await, "a");
+    assert_eq!(due["event_kind"], "wait_review_due");
+    assert_eq!(due["next_query"]["op"], "work.observe");
+    assert!(!due.to_string().contains("PRIVATE WAIT DETAILS"));
+    assert_eq!(due, item(&inbox(&store, A).await, "a"));
+    admin.batch_execute("UPDATE awr_team.wait_items SET state='replied',reply='Provided';
+        UPDATE awr_team.checkpoints SET contract_hash=(SELECT contract_hash FROM awr_team.work_contracts WHERE work_id='a'),
+        progress_json='{\"phase\":\"testing\",\"summary\":\"Tests running\"}' WHERE session_id='session-a'").await.unwrap();
+    assert!(item(&inbox(&store, A).await, "a").is_null());
+}
+
+#[tokio::test]
 async fn role_separation_current_review_and_rework_never_become_inferred_approval() {
     let (_g, admin, _, store) = setup().await;
     supervisor(&admin).await;

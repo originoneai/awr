@@ -230,7 +230,7 @@ pub(super) async fn resolve(
     };
     let round = tx.query_opt(
         "SELECT id,work_id,contract_hash,state,bundle_hash,evidence_id,execution_id,artifact_digest,
-                execution_result_digest,author_actor_id,author_client_id,author_person_id
+                execution_result_digest,author_actor_id,author_client_id,author_person_id,governance_binding
          FROM awr_team.review_rounds WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND bundle_hash=$4 ORDER BY round_index DESC LIMIT 1",
         &[&tenant,&project,&set.work_id,&evidence_digest],
     ).await?.ok_or(PgError::ReviewRequired)?;
@@ -245,6 +245,14 @@ pub(super) async fn resolve(
     {
         return Err(PgError::ReviewRequired);
     }
+    let current =
+        crate::governance::current_binding(tx, tenant, project, &auth.snapshot, &set.work_id)
+            .await?;
+    if current != round.get::<_, Option<String>>("governance_binding") {
+        return Err(PgError::ReviewRequired);
+    }
+    crate::review_findings::require_none_open(tx, tenant, project, &auth.snapshot, &set.work_id)
+        .await?;
     let decision = tx.query_opt(
         "SELECT id,work_id,bundle_hash,decision,reviewer_actor_id,reviewer_person_id,independence_kind,reviewer_client_id,approval_basis
          FROM awr_team.review_decisions WHERE tenant_id=$1 AND project_id=$2 AND review_round_id=$3 ORDER BY created_at DESC,id DESC LIMIT 1",

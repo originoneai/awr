@@ -83,6 +83,8 @@ pub enum PgError {
     SessionNotFound,
     #[error("claim held")]
     ClaimHeld,
+    #[error("finish or safely pause the previous work before switching tasks")]
+    PriorWorkPending,
     #[error("lease expired")]
     LeaseExpired,
     #[error("recovery blocked")]

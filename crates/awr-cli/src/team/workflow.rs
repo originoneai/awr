@@ -1561,6 +1561,62 @@ mod tests {
     }
 
     #[test]
+    fn pickup_prioritizes_pending_work_across_streams_before_opening_a_session() {
+        let mut page = navigation(vec![candidate("available", "pool")], None);
+        page["data"]["resume"] = json!([
+            {"work_id":"inspection","workstream_id":WS_ID,"session_id":"review",
+                "session_version":"1","prior_work_pending":false},
+            {"work_id":"previous","workstream_id":"other","session_id":"mine",
+                "session_version":"9","prior_work_pending":true}
+        ]);
+        let mut snapshot = resume_snapshot();
+        snapshot["workstream_id"] = json!("other");
+        let (url, server) = spawn_mock_team(vec![
+            page.to_string(),
+            page.to_string(),
+            page.to_string(),
+            snapshot.to_string(),
+            snapshot.to_string(),
+        ]);
+        let dir = setup_bound_project(&url);
+        let mut args = pickup_args();
+        args.work = Some("available".into());
+        let error = run_pickup(&dir, &args, true).unwrap_err();
+        assert!(format!("{error:?}").contains("earlier work"));
+        args.work = None;
+        args.workstream = Some(WS_ID.into());
+        assert!(run_pickup(&dir, &args, true).is_err());
+        run_pickup(&dir, &pickup_args(), true).unwrap();
+        let reqs = server.join().unwrap();
+        assert!(reqs[..3].iter().all(|r| r["op"] == "work.next"));
+        assert_eq!(reqs[3]["op"], "work.snapshot");
+        assert_eq!(reqs[3]["session_id"], "mine");
+        assert_eq!(reqs[4]["op"], "work.prepare");
+        assert_eq!(reqs[4]["workstream_id"], "other");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pickup_allows_an_explicit_task_after_another_session_is_parked() {
+        let mut page = navigation(vec![candidate("available", "pool")], None);
+        page["data"]["resume"] = json!([{"work_id":"previous","workstream_id":"other",
+            "session_id":"mine","session_version":"9","prior_work_pending":false}]);
+        let (url, server) = spawn_mock_team(vec![
+            page.to_string(),
+            intake_prepare("available", "pool", "session.start"),
+        ]);
+        let dir = setup_bound_project(&url);
+        let mut args = pickup_args();
+        args.work = Some("available".into());
+        args.dry_run = true;
+        run_pickup(&dir, &args, true).unwrap();
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs[1]["op"], "work.prepare");
+        assert_eq!(reqs[1]["work_id"], "available");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn pickup_protects_live_conversations_and_resolves_a_bound_nondefault_stream() {
         let mut page = navigation(vec![], None);
         page["data"]["resume"] = json!([{"work_id":"previous","workstream_id":WS_ID,"session_id":"mine","session_version":"9"}]);

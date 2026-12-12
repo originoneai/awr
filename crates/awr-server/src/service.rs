@@ -413,6 +413,9 @@ fn audit_status(result: &Result<Value, PgError>) -> &'static str {
             | PgError::Unsupported(_)
             | PgError::PreconditionsChanged
             | PgError::IdempotencyConflict
+            | PgError::PriorWorkPending
+            | PgError::AdmissionRequired { .. }
+            | PgError::FindingsBlock { .. }
             | PgError::EvidenceResultBinding { .. },
         ) => "failed",
         Err(_) => "unknown",
@@ -1499,6 +1502,27 @@ fn public_error(error: PgError) -> (StatusCode, Value) {
                 "next_step":"Inspect work.prepare, evidence.inspect and review.inspect. Resolve failed or missing verification and acceptance gates, then submit matching evidence and review before retrying completion. Do not treat this rejection as an unknown outcome or downgrade the contract."
             }),
         ),
+        e @ PgError::PriorWorkPending => (
+            StatusCode::CONFLICT,
+            json!({
+                "code":"PriorWorkPending",
+                "message":e.to_string(),
+                "execution_authorized":false,
+                "next_step":"Read work.next and inspect your prior sessions. Report stopped executions or reconcile uncertain effects before continuing. Save unfinished work and release or hand off the prior claim before taking another task."
+            }),
+        ),
+        PgError::AdmissionRequired {
+            code: "rework_budget_exceeded",
+            detail,
+        } => (
+            StatusCode::CONFLICT,
+            json!({
+                "code":"AdmissionRequired","reason":"rework_budget_exceeded",
+                "message":"This work needs a decision on further rework.",
+                "detail":detail,
+                "next_step":"Read work.admission and review.inspect. Ask a maintainer to reassess the scope and budget through reviewed planning. Keep open findings and evidence. Recovery and checkpoints remain available."
+            }),
+        ),
         PgError::AdmissionRequired { code, detail } => (
             StatusCode::CONFLICT,
             json!({
@@ -1515,7 +1539,7 @@ fn public_error(error: PgError) -> (StatusCode, Value) {
                 "code":"FindingsBlock",
                 "message":"the findings of this work do not allow that decision",
                 "detail":detail,
-                "next_step":"Inspect review.inspect for the findings. A return needs a blocking finding (a required criterion or hard rule broken, shown with a counterexample, or a stated security or data-loss risk); other findings are deferred records. An approval must resolve every open blocking finding, and a completion needs none open."
+                "next_step":"Inspect review.inspect for the findings. A return needs a current blocking finding on this decision (a required criterion or hard rule broken, shown with a counterexample, or a stated security or data-loss risk); other findings are deferred records. An approval must resolve every open blocking finding, and a completion needs none open."
             }),
         ),
         PgError::PolicyDowngrade => (
@@ -1918,6 +1942,32 @@ mod retryable_tests {
         assert_eq!(audit_status(&Err(PgError::Forbidden)), "denied");
         // An error whose effect on stored state is not certain keeps the conservative class.
         assert_eq!(audit_status(&Err(PgError::EvidenceInvalid)), "unknown");
+    }
+
+    #[test]
+    fn work_switch_and_return_limits_are_definitive_refusals_with_recovery_steps() {
+        for (error, step) in [
+            (PgError::PriorWorkPending, "work.next"),
+            (
+                PgError::AdmissionRequired {
+                    code: "rework_budget_exceeded",
+                    detail: "Budget exhausted.".into(),
+                },
+                "work.admission",
+            ),
+            (
+                PgError::FindingsBlock {
+                    detail: "No current blocker.".into(),
+                },
+                "review.inspect",
+            ),
+        ] {
+            let result = Err(error);
+            assert_eq!(audit_status(&result), "failed");
+            let (status, body) = public_error(result.unwrap_err());
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(body["next_step"].as_str().unwrap().contains(step));
+        }
     }
 
     #[test]

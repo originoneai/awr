@@ -190,6 +190,8 @@ pub(super) async fn next(
     }
     let resume_truncated = resume.len() > 20;
     resume.truncate(20);
+    crate::workstream_command::continuity::mark_pending(tx, tenant, project, auth, &mut resume)
+        .await?;
     let mut items = Vec::new();
     let mut specs = PageSpecs::default();
     for row in rows.iter().take(limit as usize) {

@@ -1,5 +1,6 @@
 //! Bounded work observations. These facts neither admit execution nor accept work.
 use super::*;
+pub(super) mod health;
 
 pub(super) async fn read(
     tx: &Transaction<'_>,
@@ -41,7 +42,8 @@ pub(super) async fn read_for_prepare(
     // Do not change work.prepare's context hash or weaken receipt visibility.
     let contract_row = tx
         .query_one(
-            "SELECT contract_hash,definition_state FROM awr_team.work_contracts
+            "SELECT contract_hash,definition_state,COALESCE(jsonb_array_length(contract_json->'required_dependencies'),0)>0
+        FROM awr_team.work_contracts
         WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
             &[&tenant, &project, &auth.snapshot, &work],
         )
@@ -116,7 +118,7 @@ pub(super) async fn read_for_prepare(
     let mut selected_session_version = None;
     let mut selected_claim = None;
     let mut data = json!({"work_id":work,"workstream_id":stream,"contract_hash":contract,"observed_at_unix_ms":observed,
-        "definition_state":definition_state,
+        "definition_state":definition_state,"has_required_dependencies":contract_row.get::<_,bool>(2),
         "runtime":runtime,"responsibility":responsibility,"session":null,"checkpoint":null,"claim":null,
         "execution":null,"session_execution":null,"last_participation":null,
         "observation_scope":if requested_session.is_some(){"requested_session"}else{"current_work_ownership"},
@@ -250,18 +252,18 @@ pub(super) async fn read_for_prepare(
         "approved":r.get::<_,bool>(4),"merged":r.get::<_,bool>(5),"contract_matches_current":r.get::<_,String>(6)==contract,
         "state":r.get::<_,String>(7),"fact_source":r.get::<_,String>(8),"observed_at":r.get::<_,String>(9),
         "test_evidence_id":r.get::<_,Option<String>>(10)})).collect::<Vec<_>>());
-    data["last_activity_at_unix_ms"] = tx.query_one("SELECT (extract(epoch FROM max(created_at))*1000)::bigint
-        FROM awr_team.events WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND workstream_id=$4",
-        &[&tenant,&project,&work,&stream]).await?.get::<_,Option<i64>>(0).map_or(Value::Null,|v|json!(v));
-    data["waiting_user"] = json!(
-        tx.query_one(
-            "SELECT EXISTS(SELECT 1 FROM awr_team.wait_items
-        WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND state='open')",
-            &[&tenant, &project, &work]
-        )
+    let scope = health::Scope {
+        work_id: work,
+        ownership_version: ownership,
+        contract_hash: &contract,
+        session_id: selected_session_id.as_deref(),
+    };
+    let signals = Box::pin(health::read(tx, tenant, project, auth, stream, &[scope]))
         .await?
-        .get::<_, bool>(0)
-    );
+        .remove(work)
+        .ok_or(PgError::SourceDivergence)?;
+    data["last_activity_at_unix_ms"] = json!(signals.work_activity);
+    data["waiting_user"] = json!(signals.open_wait.is_some());
     if data["waiting_user"] == true {
         data["ordinary_decisions"] =
             super::decisions::context(tx, tenant, project, auth, work).await?;
@@ -293,6 +295,7 @@ pub(super) async fn read_for_prepare(
     ))
     .await?;
     data["dependencies_ready_advisory"] = json!(ready);
+    data["execution_health"] = signals.detail(&data, requested_session);
     let stream_id = stream.parse().map_err(|_| PgError::SourceDivergence)?;
     let role_hint = super::inbox::condition(auth, &data, stream_id, work, ready);
     let hint = crate::workstream_command::task_intake::guidance(

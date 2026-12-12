@@ -255,6 +255,7 @@ impl ReviewStore {
         let tx = client.transaction().await?;
         bind_scope(&tx, tenant_id, project_id).await?;
         lock_project(&tx, tenant_id, project_id).await?;
+        require_legacy_scope(&tx, tenant_id, project_id, work_id).await?;
         let evidence = load_evidence(&tx, tenant_id, project_id, evidence_id).await?;
         if evidence.work_id != work_id {
             return Err(PgError::EvidenceInvalid);
@@ -346,6 +347,7 @@ impl ReviewStore {
             .await?
             .ok_or_else(|| PgError::Protocol("review round not found".into()))?;
         let work_id: String = row.get(0);
+        require_legacy_scope(&tx, tenant_id, project_id, &work_id).await?;
         let author: String = row.get(1);
         let bundle_hash: String = row.get(2);
         let state: String = row.get(3);
@@ -550,6 +552,9 @@ impl ReviewStore {
                     .unwrap_or_default()
                     .into(),
             });
+        }
+        if scope_id == "main" {
+            require_legacy_scope(&tx, tenant_id, project_id, work_id).await?;
         }
         if !context_complete {
             return Err(PgError::ContextIncomplete);
@@ -1514,6 +1519,33 @@ async fn lock_project(
     project_id: &str,
 ) -> PgResult<()> {
     crate::tx::lock_active_project(tx, tenant_id, project_id).await
+}
+
+// The legacy store cannot bind a review to the active governance definition or record findings.
+// A replay of a prior completion still returns its stored receipt before reaching this check.
+async fn require_legacy_scope(
+    tx: &tokio_postgres::Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work: &str,
+) -> PgResult<()> {
+    let snapshot: Option<String> = tx
+        .query_one(
+            "SELECT active_snapshot_id FROM awr_team.projects WHERE tenant_id=$1 AND id=$2",
+            &[&tenant, &project],
+        )
+        .await?
+        .get(0);
+    if let Some(snapshot) = snapshot
+        && crate::governance::current_binding(tx, tenant, project, &snapshot, work)
+            .await?
+            .is_some()
+    {
+        return Err(PgError::Unsupported(
+            "Governed review and completion require authenticated workstream commands".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn load_evidence(

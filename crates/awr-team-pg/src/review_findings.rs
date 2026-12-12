@@ -111,7 +111,9 @@ pub(crate) async fn record(
 ) -> PgResult<Recorded> {
     let tier = governed_tier(tx, tenant, project, snapshot, work).await?;
     let unresolved = open_blocking(tx, tenant, project, work).await?;
-    let round = u32::try_from(round_index).map_err(|_| invalid())?;
+    // Scope is based on a decided predecessor, never on an abandoned or concurrent open round.
+    let previous = previous_decision(tx, tenant, project, work, round_index).await?;
+    let round = if previous.is_some() { 2 } else { 1 };
     let mut keys = BTreeSet::new();
     let mut recorded = Vec::new();
     for (index, finding) in findings.iter().enumerate() {
@@ -135,7 +137,7 @@ pub(crate) async fn record(
         {
             return Err(PgError::review_finding_reference(index, field));
         }
-        let judged = judge_finding(
+        let mut judged = judge_finding(
             finding,
             round,
             &contract.acceptance,
@@ -144,6 +146,15 @@ pub(crate) async fn record(
             &unresolved,
         )
         .map_err(|_| invalid())?;
+        if judged.severity == "blocking"
+            && finding.risk.is_none()
+            && matches!(finding.scope, Some(awr_team::ReviewScope::Delta))
+            && previous.as_ref().is_some_and(|p| !p.changed)
+        {
+            judged.severity = "non_blocking".into();
+            judged.disposition = "deferred";
+            judged.basis="No change to the reviewed bundle. Reproduce a still-open finding or record this as a suggestion.".into();
+        }
         tx.execute(
             "INSERT INTO awr_team.review_findings(tenant_id,project_id,id,work_id,review_round_id,round_index,
                 finding_key,action,severity,disposition,basis,input_json,reviewer_actor_id,reviewer_person_id)
@@ -224,9 +235,9 @@ pub(crate) async fn record(
                 ),
             });
         }
-        if decision != "approve" && open.is_empty() {
+        if decision != "approve" && !recorded.iter().any(|j| j.severity == "blocking") {
             return Err(PgError::FindingsBlock {
-                detail: "a return needs a blocking finding: a required criterion or a hard rule broken and shown with a counterexample, or a stated security or data-loss risk; other findings are deferred records".into(),
+                detail: "a return needs a blocking finding on this decision; earlier findings alone do not suffice: a required criterion or a hard rule broken and shown with a counterexample, or a stated security or data-loss risk; other findings are deferred records".into(),
             });
         }
     }
@@ -263,32 +274,56 @@ pub(crate) async fn require_none_open(
     })
 }
 
-/// What a re-review covers: the blocking findings still open and whether the bundle changed since
-/// the previous round. None for the first round.
+struct PreviousDecision {
+    round_id: String,
+    bundle: String,
+    changed: bool,
+}
+
+// The immutable decision survives invalidation of a superseded approval. Looking only at the
+// current round state would lose that history when a different bundle is submitted.
+async fn previous_decision(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work: &str,
+    index: i32,
+) -> PgResult<Option<PreviousDecision>> {
+    let prior = tx
+        .query_opt(
+            "SELECT p.id,p.bundle_hash,p.bundle_hash<>r.bundle_hash AS changed
+         FROM awr_team.review_rounds r JOIN awr_team.review_rounds p
+           ON p.tenant_id=r.tenant_id AND p.project_id=r.project_id AND p.work_id=r.work_id
+           AND p.round_index<r.round_index AND p.contract_hash=r.contract_hash
+           AND p.governance_binding IS NOT DISTINCT FROM r.governance_binding
+         WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.work_id=$3 AND r.round_index=$4
+           AND EXISTS(SELECT 1 FROM awr_team.review_decisions d WHERE
+             d.tenant_id=p.tenant_id AND d.project_id=p.project_id AND d.review_round_id=p.id)
+         ORDER BY p.round_index DESC LIMIT 1",
+            &[&tenant, &project, &work, &index],
+        )
+        .await?;
+    Ok(prior.map(|r| PreviousDecision {
+        round_id: r.get(0),
+        bundle: r.get(1),
+        changed: r.get(2),
+    }))
+}
+
 pub(crate) async fn re_review(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,
     work: &str,
     round_index: i32,
-    bundle_hash: &str,
 ) -> PgResult<Option<Value>> {
-    let Some(previous) = tx
-        .query_opt(
-            "SELECT id, bundle_hash FROM awr_team.review_rounds
-            WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND round_index < $4
-            ORDER BY round_index DESC LIMIT 1",
-            &[&tenant, &project, &work, &round_index],
-        )
-        .await?
-    else {
+    let Some(previous) = previous_decision(tx, tenant, project, work, round_index).await? else {
         return Ok(None);
     };
-    let previous_bundle: String = previous.get(1);
     Ok(Some(json!({
-        "previous_round_id": previous.get::<_, String>(0),
-        "previous_bundle_hash": previous_bundle,
-        "bundle_changed": previous_bundle != bundle_hash,
+        "previous_round_id": previous.round_id,
+        "previous_bundle_hash": previous.bundle,
+        "bundle_changed": previous.changed,
         "unresolved_blocking": open_blocking(tx, tenant, project, work).await?,
         "covers": "the unresolved blocking findings and the delta since the previous bundle",
     })))

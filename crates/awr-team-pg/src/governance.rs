@@ -19,6 +19,7 @@ pub(crate) struct Governed {
     pub policy: AdmissionPolicy,
     pub work: WorkGovernance,
     pub governance_hash: String,
+    rework: Option<awr_core::BudgetLine>,
 }
 
 /// Writes the declaration of a snapshot; called once, with the snapshot's contracts.
@@ -121,6 +122,7 @@ pub(crate) async fn load(
         policy,
         work,
         governance_hash,
+        rework: None,
     }))
 }
 
@@ -185,7 +187,7 @@ pub(crate) async fn status(
     snapshot: &str,
     work: &str,
 ) -> PgResult<Option<(AdmissionStatus, AdmissionBinding, Governed)>> {
-    let Some(governed) = load(tx, tenant, project, snapshot, work).await? else {
+    let Some(mut governed) = load(tx, tenant, project, snapshot, work).await? else {
         return Ok(None);
     };
     let contract_hash: String = tx
@@ -211,7 +213,7 @@ pub(crate) async fn status(
         .work
         .binding(&governed.policy, &contract_hash)
         .map_err(|_| PgError::SourceDivergence)?;
-    let status = admission_status(
+    let mut status = admission_status(
         &governed.policy,
         &governed.work,
         &contract_hash,
@@ -219,6 +221,18 @@ pub(crate) async fn status(
         recorded.as_ref(),
     )
     .map_err(|_| PgError::SourceDivergence)?;
+    if let Some(limit) = declared_limit(&status, &governed) {
+        let key = binding_fingerprint(&current).map_err(|_| PgError::SourceDivergence)?;
+        let line = returns(tx, tenant, project, work, &key, limit).await?;
+        if line.exhausted() {
+            status.facts.admitted = false;
+            status.diagnostics.push(awr_core::AdmissionDiagnostic {
+                code: REWORK_LIMIT,
+                detail: format!("{} returns exceed the agreed limit of {}. Reassess the work and publish a reviewed scope or budget change before continuing.",line.used,line.allowed),
+            });
+        }
+        governed.rework = Some(line);
+    }
     Ok(Some((status, current, governed)))
 }
 
@@ -246,6 +260,45 @@ pub(crate) async fn require_current(
     }
 }
 
+pub(crate) const REWORK_LIMIT: &str = "rework_budget_exceeded";
+
+fn declared_limit(status: &AdmissionStatus, governed: &Governed) -> Option<u32> {
+    if !status.enforced {
+        return None;
+    }
+    governed
+        .work
+        .definition
+        .as_ref()?
+        .budget
+        .as_ref()?
+        .rework_cycles
+}
+
+// Count decisions, not acknowledgements, failed requests or individual findings.
+// A different scope starts its own history. Returning to an old scope restores its history.
+async fn returns(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work: &str,
+    key: &str,
+    limit: u32,
+) -> PgResult<awr_core::BudgetLine> {
+    let used:i64 = tx.query_one(
+        "SELECT count(*) FROM awr_team.review_rounds r
+         WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.work_id=$3 AND r.governance_binding=$4
+           AND EXISTS(SELECT 1 FROM awr_team.review_decisions d WHERE
+            d.tenant_id=r.tenant_id AND d.project_id=r.project_id AND d.review_round_id=r.id AND d.decision='reject')",
+        &[&tenant,&project,&work,&key]).await?.get(0);
+    Ok(awr_core::BudgetLine {
+        used: used as u64,
+        allowed: u64::from(limit),
+        counted_from: "recorded",
+        allowance: "declared",
+    })
+}
+
 /// What a decider reads before deciding: the state of the work, why, and the fingerprint of the
 /// scope that a decision will be checked against.
 pub(crate) async fn read(
@@ -263,14 +316,24 @@ pub(crate) async fn read(
     };
     let fingerprint = binding_fingerprint(&current).map_err(|_| PgError::SourceDivergence)?;
     let history = admission_version(tx, tenant, project, work).await?;
-    Ok(serde_json::json!({
+    let mut response = serde_json::json!({
         "governed": status.governed, "enforced": status.enforced, "state": status.state, "mode": status.mode,
         "admitted": status.facts.admitted, "independent_review_required": status.independent_review_required,
         "diagnostics": status.diagnostics, "facts": status.facts, "basis": status.basis,
         "binding": current, "binding_fingerprint": fingerprint, "admission_version": history.to_string(),
         "governance_hash": governed.governance_hash,
         "definition_summary": governed.work.summary,
-    }))
+    });
+    if let Some(line) = governed.rework {
+        response["rework"] = serde_json::json!({"returns":line.used,"allowed":line.allowed,
+            "reassessment_required":line.exhausted()});
+        if line.exhausted() {
+            response["next_step"] = serde_json::json!(
+                "Review the returns and revise the scope or budget through reviewed planning. A retry or another admission of the same scope does not reset the limit."
+            );
+        }
+    }
+    Ok(response)
 }
 
 /// The fingerprint of the governed scope a review of `work` covers, or none when the work is not
@@ -287,6 +350,12 @@ pub(crate) async fn current_binding(
     };
     if !status.governed {
         return Ok(None);
+    }
+    if let Some(stop) = status.diagnostics.iter().find(|d| d.code == REWORK_LIMIT) {
+        return Err(PgError::AdmissionRequired {
+            code: stop.code,
+            detail: stop.detail.clone(),
+        });
     }
     Ok(Some(
         binding_fingerprint(&current).map_err(|_| PgError::SourceDivergence)?,

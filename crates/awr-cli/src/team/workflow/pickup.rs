@@ -85,8 +85,9 @@ fn select(
     binding: Option<&TeamBinding>,
     occupied: &BTreeSet<String>,
 ) -> CliResult<Selection> {
-    let matches = |row: &Value| {
-        stream.is_none_or(|s| row["workstream_id"] == s) && work.is_none_or(|w| row["work_id"] == w)
+    let default_stream = stream.or_else(|| binding?.workstream_id.as_deref());
+    let matches = |row: &Value, scope: Option<&str>| {
+        scope.is_none_or(|s| row["workstream_id"] == s) && work.is_none_or(|w| row["work_id"] == w)
     };
     let mut query = json!({"protocol_version":1,"op":"work.next","limit":100});
     let mut seen = BTreeSet::new();
@@ -122,24 +123,38 @@ fn select(
             baseline = Some((identity.0.clone(), identity.1));
         }
 
+        // The default stream limits new work. A prior lease or unsettled run
+        // remains the first stop across streams, before any session is created.
+        let resume = data["resume"].as_array().unwrap();
+        let pending = resume.iter().any(|row| row["prior_work_pending"] == true);
+        let selected_session = |row: &Value| {
+            let scope = if bound.is_some() || row["prior_work_pending"] != false {
+                stream
+            } else {
+                default_stream
+            };
+            (!pending || row["prior_work_pending"] == true)
+                && matches(row, scope)
+                && bound.is_none_or(|s| row["session_id"] == s)
+        };
+        if pending && !resume.iter().any(selected_session) {
+            return Err(Error::SourceConflict(
+                "Your earlier work still needs attention. Run `awr team work next`, report any outstanding execution and release or hand off the claim before switching tasks.".into()
+            ).into());
+        }
         // Another live conversation is not an invitation to take over, even
         // if both conversations are using the same Team client identity.
-        if data["resume"].as_array().unwrap().iter().any(|row| {
-            matches(row)
-                && bound.is_none_or(|s| row["session_id"] == s)
+        if resume.iter().any(|row| {
+            selected_session(row)
                 && row["session_id"]
                     .as_str()
                     .is_some_and(|s| occupied.contains(s))
         }) {
             return Err(Error::SourceConflict(
-                "This work is open in another conversation. Continue there or select a separate task.".into()
+                "This work is open in another conversation. Continue there or hand off the work before switching.".into()
             ).into());
         }
-        let mut sessions = data["resume"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|row| matches(row) && bound.is_none_or(|s| row["session_id"] == s));
+        let mut sessions = resume.iter().filter(|row| selected_session(row));
         let first = sessions.next();
         if sessions.next().is_some() || (bound.is_none() && data["resume_truncated"] == true) {
             return Err(Error::SourceConflict("Several sessions may be active. Select the task or use its original conversation before continuing.".into()).into());
@@ -162,7 +177,7 @@ fn select(
             .as_array()
             .unwrap()
             .iter()
-            .filter(|item| matches(item))
+            .filter(|item| matches(item, default_stream))
         {
             let Some(kind) = Intake::candidate(row) else {
                 continue;
@@ -390,14 +405,14 @@ pub fn run_pickup(project: &Path, args: &PickupArgs, json_output: bool) -> CliRe
         .as_deref()
         .or_else(|| local.as_ref().map(|b| b.work_ref.as_str()));
     let bound = local.as_ref().and_then(|b| b.remote_session_id.as_deref());
-    let stream = args.workstream.as_deref().or_else(|| {
-        if bound.is_some() {
-            None
-        } else {
-            binding.as_ref()?.workstream_id.as_deref()
-        }
-    });
-    let selected = select(&client, stream, work, bound, binding.as_ref(), &occupied)?;
+    let selected = select(
+        &client,
+        args.workstream.as_deref(),
+        work,
+        bound,
+        binding.as_ref(),
+        &occupied,
+    )?;
     let (mut prepared, mut data) = selected.prepare(
         &client,
         selected.session.as_ref().map(|(id, _)| id.as_str()),

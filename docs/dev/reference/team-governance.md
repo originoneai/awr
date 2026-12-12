@@ -99,19 +99,37 @@ Findings and resolutions are appended to `review_findings` under the verified re
 
 For governed work:
 
-* a return needs a blocking finding (a decision without one, or with only deferred ones, answers
-  `FindingsBlock` and records nothing), so a style comment never sends work back;
+* each return needs a blocking finding in that decision. An unresolved finding from a previous
+  round alone cannot justify another return. A return without a current blocker answers
+  `FindingsBlock` and records nothing.
 * an approval resolves every blocking finding that was open, one `resolutions` entry each, and is
   refused while any remains; `work.complete` is refused while a blocking finding is open;
 * `review.open` of a later round says what the re-review covers (`re_review`): the unresolved
-  blocking findings and whether the bundle changed since the previous round. From the second round on
-  a finding that would block must name its `scope` (`delta`, or an `unresolved` finding of an earlier
-  round); otherwise it is recorded as deferred, so a new non-blocking finding in round two does not
-  reopen the round. A stated security or data-loss risk is never out of scope.
+  blocking findings and whether the bundle changed since the last decided round under the same
+  contract and governance binding. After that decision, a finding must cite an `unresolved`
+  blocker or a `delta` to block again. A delta on an unchanged evidence bundle is deferred.
+  The reviewer still has to establish the relevance of a changed bundle. A stated security or
+  data-loss risk always blocks. Resolve open blockers even when the scope has changed.
+* the authenticated command path checks the scope again at decision, rework and approval use.
+  Only the latest returned round for the current scope can be acknowledged by `work.rework`.
+  The legacy library entry cannot make a governed review or completion decision.
 
 Other work keeps its review semantics and may record findings too.
 
-## Not in this change
+## Limiting repeated work
 
-Containment, reassessment and gaps remain Core features, and the Team does not recompute the
-definition summary a publisher declares.
+On an enforced definition that declares `budget.rework_cycles`, each rejected round under the
+same binding consumes one cycle. Two findings on one return consume one cycle. Retrying a
+request, acknowledging a return and reopening an undecided review consume none. The rejection
+that exceeds the limit remains recorded. For example, a limit of one permits the first revision
+and holds the second. An omitted limit introduces no automatic stop.
+
+Read `work.admission` for `rework.returns`, `allowed` and `reassessment_required`. The recorded
+admission decision may still say approved while effective `admitted` is false. The Team holds
+intake, new execution, further reviews and rework on that scope. Recovery, reporting an existing
+execution and saving progress remain available. Review the evidence with a maintainer, revise the
+scope or limit through reviewed planning and check admission again. Renewing the same decision
+does not reset the count. Returning to a previous binding restores its history.
+
+The Team uses the publisher's definition summary. Other containment, reassessment and gap rules
+remain Core features.

@@ -903,3 +903,211 @@ async fn a_definition_that_names_no_tier_judges_its_criteria_as_required() {
     assert_eq!(returned["state"], "rejected");
     assert_eq!(returned["findings"]["recorded"][0]["severity"], "blocking");
 }
+
+#[tokio::test]
+async fn returning_again_requires_a_current_in_scope_finding() {
+    let governed = candidate("governed_enforce", complete());
+    let (_g, admin, _, store) = setup_with_specs(files(&governed)).await;
+    seed_review_actors(&admin).await;
+    let ev = submitted(&admin, &store, "exec-scope", "ev-scope", b"unchanged").await;
+    let first = open_round(&store, "initial", &ev).await;
+    run(
+        &store,
+        REVIEWER_TOKEN,
+        "return-once",
+        "review.return",
+        decision_args(
+            &first["round_id"],
+            json!({"findings":[blocking_finding("F1")]}),
+        ),
+    )
+    .await;
+    let second = open_round(&store, "same-version", &ev).await;
+    assert_eq!(second["re_review"]["bundle_changed"], false);
+    let mut delta = blocking_finding("delta");
+    delta["scope"] = json!({"kind":"delta"});
+    for (op, extra) in [
+        ("review.return", json!({})),
+        (
+            "review.decide",
+            json!({"decision":"reject","findings":[blocking_finding("off-scope")]}),
+        ),
+        ("review.return", json!({"findings":[delta]})),
+    ] {
+        let refused = run_err(
+            &store,
+            REVIEWER_TOKEN,
+            "return-again",
+            op,
+            decision_args(&second["round_id"], extra),
+        )
+        .await;
+        assert!(
+            matches!(refused, PgError::FindingsBlock { .. }),
+            "{refused:?}"
+        );
+    }
+    let mut repeated = blocking_finding("F2");
+    repeated["scope"] = json!({"kind":"unresolved","finding_key":"F1"});
+    let result = run(
+        &store,
+        REVIEWER_TOKEN,
+        "return-again",
+        "review.return",
+        decision_args(&second["round_id"], json!({"findings":[repeated]})),
+    )
+    .await;
+    assert_eq!(result["findings"]["open_blocking"], json!(["F1", "F2"]));
+    let obsolete = run_err(
+        &store,
+        A,
+        "old-rework",
+        "work.rework",
+        json!({
+            "session_id":"session-a","expected_session_version":"1",
+            "round_id":first["round_id"],"note":"old feedback"
+        }),
+    )
+    .await;
+    assert!(matches!(obsolete, PgError::ReworkRequiresReturnedReview));
+}
+
+#[tokio::test]
+async fn a_declared_rework_limit_holds_new_rounds_until_reviewed_replanning() {
+    let mut governed = candidate("governed_enforce", complete());
+    governed.works[0].definition.as_mut().unwrap().budget =
+        Some(serde_json::from_value(json!({"rework_cycles":0})).unwrap());
+    let (_g, admin, db, store) = setup_with_specs(files(&governed)).await;
+    seed_review_actors(&admin).await;
+    let ev = submitted(&admin, &store, "exec-budget", "ev-budget", b"scope").await;
+    let first = open_round(&store, "first-budget", &ev).await;
+    let sibling = open_round(&store, "sibling", &ev).await;
+    let rejection = run(
+        &store,
+        REVIEWER_TOKEN,
+        "ret-budget",
+        "review.return",
+        decision_args(
+            &first["round_id"],
+            json!({"findings":[blocking_finding("F1"),blocking_finding("F2")]}),
+        ),
+    )
+    .await;
+    assert_eq!(rejection["state"], "rejected");
+    let read = admission_read(&store, A, "a").await.unwrap();
+    assert_eq!(read["rework"]["returns"], 1);
+    admin
+        .execute(
+            "UPDATE awr_team.project_memberships SET assignment_grant=true WHERE actor_id='agent'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let inbox = store
+        .query(TENANT, PROJECT, A, query("work.inbox"))
+        .await
+        .unwrap();
+    let item = inbox["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["work_id"] == "a")
+        .unwrap();
+    assert_eq!(item["event_kind"], "reassessment_required");
+    assert_eq!(item["next_query"]["op"], "work.admission");
+    let prepared = prepare(&store, A, "a").await;
+    assert_eq!(
+        prepared["data"]["guidance"]["action"]["op"],
+        "work.admission"
+    );
+    assert_eq!(read["facts"]["admitted"], false);
+    assert_eq!(read["admitted"], false);
+    assert!(
+        read["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "rework_budget_exceeded")
+    );
+    assert_eq!(read["rework"]["reassessment_required"], true);
+    let attempt = json!({"session_id":"session-a","expected_session_version":"1","evidence_id":ev});
+    for err in [
+        run_err(&store, A, "next-budget", "review.open", attempt.clone()).await,
+        run_err(
+            &store,
+            REVIEWER_TOKEN,
+            "sibling-approval",
+            "review.accept",
+            decision_args(&sibling["round_id"], json!({})),
+        )
+        .await,
+    ] {
+        assert!(
+            matches!(
+                err,
+                PgError::AdmissionRequired {
+                    code: "rework_budget_exceeded",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+    governed.works[0]
+        .definition
+        .as_mut()
+        .unwrap()
+        .budget
+        .as_mut()
+        .unwrap()
+        .rework_cycles = Some(1);
+    publish(&db, Some(&governed)).await.unwrap();
+    let fresh = run(&store, A, "next-budget", "review.open", attempt).await;
+    assert_ne!(fresh["governance_binding"], first["governance_binding"]);
+    assert!(fresh.get("re_review").is_none());
+    let blocked = run_err(
+        &store,
+        REVIEWER_TOKEN,
+        "approve-without-resolutions",
+        "review.accept",
+        decision_args(&fresh["round_id"], json!({})),
+    )
+    .await;
+    assert!(matches!(blocked, PgError::FindingsBlock { .. }));
+}
+
+#[tokio::test]
+async fn governed_review_cannot_skip_the_finding_checks_through_the_legacy_store() {
+    let governed = candidate("governed_enforce", complete());
+    let (_g, admin, db, store) = setup_with_specs(files(&governed)).await;
+    seed_review_actors(&admin).await;
+    let ev = submitted(&admin, &store, "exec-legacy", "ev-legacy", b"example").await;
+    let round = open_round(&store, "review-legacy", &ev).await;
+    let legacy =
+        awr_team_pg::ReviewStore::from_config(common::with_app_role(&common::test_config(), &db));
+    assert!(matches!(
+        legacy.open_review(TENANT, PROJECT, "agent", "a", &ev).await,
+        Err(PgError::Unsupported(_))
+    ));
+    assert!(matches!(
+        legacy
+            .decide_review(
+                TENANT,
+                PROJECT,
+                "reviewer",
+                round["round_id"].as_str().unwrap(),
+                "reject",
+                "missing proof"
+            )
+            .await,
+        Err(PgError::Unsupported(_))
+    ));
+    assert!(matches!(
+        legacy
+            .complete(
+                TENANT, PROJECT, "agent", "cli", "legacy", "a", "main", &ev, None, true
+            )
+            .await,
+        Err(PgError::Unsupported(_))
+    ));
+}

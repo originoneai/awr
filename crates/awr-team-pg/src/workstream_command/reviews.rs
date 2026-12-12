@@ -1327,15 +1327,9 @@ async fn open(
         ],
     )
     .await?;
-    let re_review = crate::review_findings::re_review(
-        tx,
-        tenant,
-        project,
-        &command.work_id,
-        round_index,
-        &digest_v,
-    )
-    .await?;
+    let re_review =
+        crate::review_findings::re_review(tx, tenant, project, &command.work_id, round_index)
+            .await?;
     let mut applied = Applied {
         data: json!({
             "round_id": id,
@@ -1385,9 +1379,6 @@ async fn require_governance_current(
     command: &WorkstreamCommand,
     round_binding: Option<String>,
 ) -> PgResult<()> {
-    if round_binding.is_none() {
-        return Ok(());
-    }
     let now =
         crate::governance::current_binding(tx, tenant, project, &auth.snapshot, &command.work_id)
             .await?;
@@ -1685,8 +1676,12 @@ async fn rework(
     }
     let row = tx
         .query_opt(
-            "SELECT work_id, state, round_index FROM awr_team.review_rounds
-             WHERE tenant_id=$1 AND project_id=$2 AND id=$3 FOR UPDATE",
+            "SELECT r.work_id, r.state, r.round_index, r.governance_binding, r.contract_hash,
+                    NOT EXISTS (SELECT 1 FROM awr_team.review_rounds later WHERE
+                     later.tenant_id=r.tenant_id AND later.project_id=r.project_id
+                     AND later.work_id=r.work_id AND later.round_index>r.round_index)
+             FROM awr_team.review_rounds r
+             WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.id=$3 FOR UPDATE",
             &[&tenant, &project, &a.round_id],
         )
         .await?
@@ -1697,9 +1692,13 @@ async fn rework(
     if work_id != command.work_id {
         return Err(PgError::Forbidden);
     }
-    if state != "rejected" {
+    if state != "rejected"
+        || !row.get::<_, bool>(5)
+        || row.get::<_, String>(4) != command.expected_contract_hash
+    {
         return Err(PgError::ReworkRequiresReturnedReview);
     }
+    require_governance_current(tx, tenant, project, auth, command, row.get(3)).await?;
     let actor_person = resolve_person_id(tx, tenant, project, &auth.actor_id)
         .await
         .unwrap_or_else(|_| auth.actor_id.clone());
@@ -1958,6 +1957,14 @@ async fn complete(
     let mut approver_client: Option<String> = None;
     let mut member_review_basis = None;
     let mut original_review_ids = None;
+    crate::review_findings::require_none_open(
+        tx,
+        tenant,
+        project,
+        &auth.snapshot,
+        &command.work_id,
+    )
+    .await?;
     if policy != "ordinary_confirm" {
         // Only a still-valid (non-invalidated) approved round may satisfy
         // completion. review.open invalidates prior approved rounds when a
@@ -1981,14 +1988,7 @@ async fn complete(
             return Err(PgError::ReviewRequired);
         }
         require_governance_current(tx, tenant, project, auth, command, pinned.get(9)).await?;
-        crate::review_findings::require_none_open(
-            tx,
-            tenant,
-            project,
-            &auth.snapshot,
-            &command.work_id,
-        )
-        .await?;
+
         let d = tx
             .query_opt(
                 "SELECT decision, reviewer_actor_id, reviewer_person_id, independence_kind, reviewer_client_id, approval_basis, id

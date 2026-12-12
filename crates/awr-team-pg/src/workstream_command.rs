@@ -6,6 +6,7 @@
 pub(crate) mod action_auth;
 mod admission;
 pub(crate) mod claims;
+pub(crate) mod continuity;
 pub(crate) mod decisions;
 mod delivery;
 pub(crate) mod executions;
@@ -699,6 +700,9 @@ impl WorkstreamCommandStore {
             || command.op == "delivery.adopt"
         {
             task_intake::lock_task(&tx, tenant, project, &auth, &command).await?;
+        }
+        if matches!(command.op.as_str(), "execution.prepare" | "execution.start") {
+            continuity::require_clear(&tx, tenant, project, &auth, &command.work_id).await?;
         }
         let applied = match action {
             Action::Adopt(a) => {
