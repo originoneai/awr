@@ -48,18 +48,44 @@ project. Server database access is unnecessary.
 
 ## Give the Agent the outcome
 
-For example:
+> Continue my work on checkout. Tell me what still needs checking.
 
-> Use the connected AWR Team project to implement the issue API. Refresh the
-> current tasks and resume my existing work, or claim an eligible task matching
-> this request. Read the contract, dependencies and latest checkpoint before
-> editing. Keep progress and evidence in AWR, submit the tested change as a PR,
-> and request independent review.
+For a first task, describe the result you want. For a handoff, name the
+recipient and what they should be able to finish. You do not need to find
+a task ID, copy a prompt from a dashboard or maintain a parallel checklist.
 
-The Agent handles coordination in the same conversation used for development.
-It should report an actual permission, dependency or ownership conflict when
-encountered. The user does not need to copy task IDs from a browser or manually
-maintain progress in a browser.
+## One outcome, several assistants
+
+Start with one assistant. Split the work only when each part can be tested
+separately and someone owns the combined result. For checkout, one assistant
+can build the order service and another can build the page against an agreed
+example. A coordinator must still place an order through the real page and
+check that the service records it once. Passing two isolated tests cannot
+establish this. Send a failed check back to the original task with the failed
+example and the versions used.
+
+| Situation | What the assistant should do | What you should hear |
+| --- | --- | --- |
+| You return to work | Check the current assignment, terms, blockers and last confirmed progress. Resolve any conflicting conversation first. | What changed, what is open and the next useful step. |
+| You use two assistants | Give each a distinct connection and separate writable scope. Keep a single accountable person for each deliverable. | Who is covering each part and which result still needs a combined check. |
+| A colleague joins | Accept work assigned to that member, or claim available work when authorized. Use a handoff to change the owner. | Who took responsibility and what they are waiting for. |
+| A check fails | Return the example to its owner, verify the revised version and repeat affected integration checks. | What failed, who is fixing it and whether it has been retested. |
+
+Keep experiments, raw conversations and private notes local. Publish a concise
+update when work changes hands, a dependency changes, a blocker appears or a
+result is ready to check. Include accessible artifacts and unresolved questions.
+A local save is only visible here. A confirmed Team checkpoint shares progress.
+Review, merge and release each need their own evidence.
+
+A second assistant operated by the same person cannot satisfy a requirement for
+another human reviewer. Use the review policy of the project. If permissions or
+ownership changed while disconnected, refresh before writing. Check an uncertain
+submission by its original request ID before retrying.
+
+These are collaboration practices. Orchestrating several hosts, running the
+combined check and approving a delivery still require the assigned participants.
+The [CLI workflow](../reference/team-cli.md#continue-a-conversation) can handle
+task selection and conversation continuity for a bound checkout.
 
 ## Agent workflow
 

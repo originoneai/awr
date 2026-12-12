@@ -1,14 +1,26 @@
-# Team CLI reads
+# Team CLI reads and continuity
 
-Source-development interface: these commands require a separately deployed Team
-service. They do not imply that Team service support is included in the published
-0.6.0 packages. Enable the [Team runtime switch](team-switch.md) before use.
+This guide covers the development build with a separately deployed Team
+service. Enable the [Team runtime switch](team-switch.md) before use.
 
 ## Connect to a project
 
-Reuse a project-scoped credential issued for your actor/client. Set its value in
-an environment variable through your host's secret handling, then store only the
-variable's name in the remote profile:
+Give the assistant its own project credential through the host's secret
+settings. With `AWR_TEAM_TOKEN` supplied securely, use the project URL to
+connect a checkout once.
+
+```sh
+awr --project /path/to/project team join https://team.example/v1/projects/demo/mcp
+awr --project /path/to/project team work next
+```
+
+The verified connection stores the member and client returned by the service.
+The credential stays in a separate local file. When sharing a directory, use
+a distinct `AWR_TEAM_BINDING_FILE` per assistant outside version control and
+select the same file when returning. Keep credentials out of URLs.
+
+For individual remote reads without joining the checkout, a named remote
+stores only the environment variable's name in its profile.
 
 ```sh
 export AWR_TEAM_ENABLED=1
@@ -33,19 +45,58 @@ Use HTTPS, or HTTP on loopback for local deployments. Endpoint credentials,
 query strings and fragments are rejected. Do not configure an MCP URL or a full
 query route: the CLI appends the route without guessing or stripping suffixes.
 
-`awr team capabilities` without `--remote` retains its local, network-free
-capability report. With `--remote`, it now performs authenticated discovery and
-reports connection/authentication failures; it no longer returns the local
-capability report for a configured remote. Remote service commands advertised
-by capabilities do not imply CLI write support. The existing `team command
---body JSON [--remote NAME] [--offline]` entry still validates locally or refuses
-remote submission. `team command inspect` only queries the original request;
-it cannot be combined with `--body` or `--offline`.
+A bound checkout uses the Team service in its project binding. With no
+binding or named remote, `awr team capabilities` reports local capabilities.
+A named remote selects the configured service for the individual reads below.
+A bound `team command --body JSON` can **write** to the service. Use
+`command inspect` to read a prior request without resubmitting it.
 
-## Commands and selectors
+## Continue a conversation
 
-All remote reads explicitly require `--remote NAME`. Global `--project` and
-`--json` work before or after known subcommands.
+Use a verified project binding and an individual connection per assistant.
+For hosts without a native hook dialect, use `generic` with a stable,
+host-prefixed conversation ID. Never use a credential as the conversation ID.
+
+```sh
+awr team work next
+awr team pickup --dry-run
+awr team pickup --client generic --external-session editor:conversation-17 --json
+```
+
+The first two calls do not claim work. The last can start a session and take
+responsibility. It checks the bound conversation or a unique current session,
+then favors work already owned by this client, an assignment to this member,
+and finally an eligible pool task. A supplied task or workstream narrows selection.
+A known session can be outside the default workstream. If another conversation
+is still working, continue there or choose a different task.
+
+Pickup can read several pages and recheck the selected task. Follow the returned
+`next_query` and current guidance before execution. A prior checkpoint describes
+unfinished work at the time it was saved. A changed contract needs fresh review.
+Taking responsibility does not authorize starting execution.
+
+`client progress` saves local progress. `team publish-checkpoint` publishes a
+progress update for a bound conversation. `finish --summary "…"` in a Team
+checkout publishes a checkpoint and ends the matching local binding on success.
+It leaves the Team session open. Review and completion require separate actions.
+The last checkpoint's open items carry forward on a matching contract.
+Use `team sync-checkpoint --open-loop` for each item in a replacement list or
+`--clear-open-loops` to explicitly resolve all remaining items.
+If a response is lost, inspect the original request before retrying. The local
+MCP service cannot continue Team work from a historical personal database.
+Connect the assistant to the Team endpoint using its own credentials.
+
+Local notes and conversation bindings are separated by connection. Entries
+created before connection scoping are retained locally and are not attributed
+to a Team member automatically. Inspect historical personal notes with
+`AWR_MODE=personal awr personal list`. A new verified binding can resume
+from the last shared checkpoint. Local separation does not protect files
+against other users who can read the same database.
+
+## Individual reads
+
+For the following commands, omit `--remote NAME` to use the project binding.
+Global `--project` and `--json` work before or after known subcommands.
 
 The Team command has a workflow-oriented grouped help surface:
 
@@ -85,7 +136,7 @@ Prepare, snapshot, observe and recovery require WORK or `--session ID`, and allo
 the service checks that selectors agree. A workstream alone cannot select a task.
 Claim, execution and command inspection require `--work WORK` or `--session ID`
 in addition to the positional record ID, and also allow both. Record IDs do not
-replace task scope; the CLI never looks up a work ID in a second request. Session
+replace task scope; these individual reads do not look up a work ID in a second request. Session
 inspection uses its required positional session directly, with optional
 `--work WORK` to confirm task scope. All selectors remain subject to the service's
 current authorization and consistency checks.

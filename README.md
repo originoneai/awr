@@ -236,10 +236,15 @@ to return. **Take over project** creates a pending card from an absolute directo
 path and provides instructions for your Agent. **Delete** hides a card persistently.
 Use **Refresh projects** when needed; the list does not poll every minute.
 
-Opening a project reads its latest recorded SQLite state. **Sync project sources**
+Opening a personal project reads its latest recorded SQLite state. **Sync project sources**
 is the explicit action for importing source-file changes. On `main`, select **Change task status**
 beside the current status to cancel a task or confirm completion for work covered
 by the project’s ordinary-work policy.
+
+**Team projects in the development build** open the verified team page when
+available. Ask your connected assistant to “continue my work and tell me what
+still needs checking.” Local notes stay on your device. Only progress the team
+has received can help someone else continue. See [working with several assistants](docs/dev/integrations/team-agent-workflow.md#one-outcome-several-assistants).
 
 ## Architecture
 
