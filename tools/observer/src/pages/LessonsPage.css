@@ -91,3 +91,55 @@
     margin-left: 0;
   }
 }
+
+.lessons-page > .project-lessons {
+  border-radius: var(--craft-radius-panel);
+  border: 1px solid var(--craft-color-hairline);
+  padding: var(--ant-padding-lg);
+  background: var(--craft-color-surface);
+}
+
+.project-lessons h2 {
+  margin: 0 0 16px;
+  border-top: 1px solid var(--craft-color-hairline);
+  padding-top: 20px;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.project-lessons .ant-list-item {
+  padding: 20px 0;
+}
+
+.project-lessons .ant-list-item:first-child {
+  padding-top: 0;
+}
+
+.project-lessons .ant-list-item:last-child {
+  padding-bottom: 0;
+}
+
+.project-lessons .ant-list-item strong {
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.project-lessons .ant-list-item .ant-typography-secondary {
+  font-size: 13px;
+}
+
+.lessons-withdrawn {
+  background: var(--craft-color-raised);
+  border-radius: var(--craft-radius-control);
+  color: var(--craft-color-secondary);
+  padding: 12px 16px;
+}
+
+.lessons-withdrawn span + span {
+  margin-inline-start: 12px;
+}
+
+.lessons-withdrawn p {
+  margin: 4px 0 0;
+  font-size: 13px;
+}

@@ -1,0 +1,147 @@
+.project-resources {
+  background: var(--craft-color-surface);
+  border: 1px solid var(--craft-color-hairline);
+  border-radius: var(--craft-radius-panel);
+  box-shadow: var(--craft-shadow-small);
+}
+
+.resource-tabs > .ant-tabs-nav {
+  margin: 0;
+  padding-inline: 20px;
+}
+
+.resource-tabs > .ant-tabs-nav .ant-tabs-tab {
+  min-height: 56px;
+}
+
+.resource-tabs > .ant-tabs-nav .ant-tabs-extra-content {
+  width: min(40%, 360px);
+}
+
+.resource-tabs > .ant-tabs-nav .ant-tabs-extra-content:empty {
+  display: none;
+}
+
+.resource-tabs > .ant-tabs-body-holder {
+  padding: 24px;
+}
+
+.document-library {
+  display: grid;
+  grid-template-columns: minmax(208px, 28%) minmax(0, 1fr);
+  gap: 28px;
+}
+
+.document-directory {
+  min-width: 0;
+  padding-inline-end: 24px;
+  border-inline-end: 1px solid var(--craft-color-hairline);
+}
+
+.document-directory-count,
+.document-checked-at,
+.document-check,
+.document-status {
+  font-size: 13px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+  color: var(--craft-color-secondary);
+}
+
+.document-directory-count {
+  margin-bottom: 12px;
+}
+
+.document-checked-at {
+  margin-top: 16px;
+}
+
+.document-directory .ant-list-item {
+  padding: 0;
+}
+
+.document-directory .ant-btn[aria-pressed] {
+  height: auto;
+  min-height: 44px;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+  white-space: normal;
+  text-align: start;
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+}
+
+.document-directory .ant-btn[aria-pressed="true"] {
+  color: var(--craft-color-accent);
+  background: var(--craft-color-accent-soft);
+  font-weight: 500;
+}
+
+.document-preview > header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  justify-content: space-between;
+  margin-bottom: 20px;
+}
+
+.document-preview > header h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 28px;
+}
+
+.document-preview a {
+  color: var(--craft-color-accent);
+}
+
+.document-check {
+  margin-top: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.document-check svg {
+  color: var(--craft-color-positive);
+}
+
+@media (max-width: 860px) {
+  .project-resources > .ant-input-search {
+    margin: 16px 16px 4px;
+    width: calc(100% - 32px);
+  }
+
+  .resource-tabs > .ant-tabs-nav {
+    padding-inline: 16px;
+  }
+
+  .resource-tabs > .ant-tabs-body-holder {
+    padding: 16px;
+  }
+
+  .document-library {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+
+  .document-directory {
+    padding: 0 0 16px;
+    border-inline-end: 0;
+    border-bottom: 1px solid var(--craft-color-hairline);
+  }
+
+  .document-directory .ant-list {
+    max-height: 220px;
+    overflow-y: auto;
+  }
+
+  .document-preview a {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+}

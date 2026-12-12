@@ -167,6 +167,7 @@ button.obs-section-count-button {
   font-size: var(--craft-text-title);
   font-weight: var(--ant-font-weight-strong);
   line-height: var(--craft-leading-title);
+  text-wrap: balance;
   overflow-wrap: anywhere;
 }
 

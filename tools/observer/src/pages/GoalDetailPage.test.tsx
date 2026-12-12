@@ -245,7 +245,11 @@ describe('GoalDetailPage', () => {
 
     const page = await screen.findByTestId('page-goal');
     await waitFor(() => expect(page.textContent).toContain('订单从查询到提交在一个页面完成'));
-    expect(page.textContent).toContain('卡在一次复核上，已经 2 天');
+    const summary = screen.getByRole('heading', { level: 2, name: '卡在一次复核上，已经 2 天' });
+    const focus = summary.closest('section');
+    expect(focus?.getAttribute('data-tone')).toBe('attention');
+    expect(focus?.textContent).toContain('接口第 3 版在等复核');
+    expect(focus?.textContent).toContain('比上月变差');
     expect(page.textContent).toContain('查询订单不离开当前页');
     expect(page.textContent).toContain('提交失败时保留已填内容');
     expect(page.textContent).toContain('实现订单查询接口');

@@ -910,8 +910,17 @@ export function UpdatePage() {
     return {
       key: item.update_id,
       leading: <StatusLamp lamp={healthLampState(itemHealth)} />,
-      title: sanitizeUpdateSummary(item.summary, language, t('updatePage.summaryUnavailable')),
-      meta: t('updatePage.allUpdatesMeta', { period: itemPeriod, author: itemAuthor, time: itemTime }),
+      title: [itemPeriod, t(`display.healthStatus.${itemHealth}.label`)].filter(Boolean).join(' · '),
+      meta: (
+        <>
+          {item.update_id !== activeRecord.update_id && item.update_id !== previousUpdate?.update_id ? (
+            <span className="update-history-summary">
+              {sanitizeUpdateSummary(item.summary, language, t('updatePage.summaryUnavailable'))}
+            </span>
+          ) : null}
+          {t('updatePage.authorWrittenAt', { author: itemAuthor, time: itemTime })}
+        </>
+      ),
       selected: item.update_id === activeRecord.update_id,
       onOpen: () => openUpdate(item.update_id),
     };
@@ -990,71 +999,69 @@ export function UpdatePage() {
       ) : null}
 
       <header className="update-hero" data-testid="update-hero">
-        <div className="update-hero-main">
-          <Typography.Title level={1} className="update-hero-title" data-testid="update-title">
-            {periodLabel
-              ? t('updatePage.pageTitle', { project: projectTitle, period: periodLabel })
-              : t('updatePage.pageTitleNoPeriod', { project: projectTitle })}
-          </Typography.Title>
-          <p className="update-hero-sum" data-testid="update-summary">
-            {summaryText}
-          </p>
-          <div className="update-hero-meta" data-testid="update-meta">
+        <Typography.Title level={1} className="update-hero-title" data-testid="update-title">
+          {periodLabel
+            ? t('updatePage.pageTitle', { project: projectTitle, period: periodLabel })
+            : t('updatePage.pageTitleNoPeriod', { project: projectTitle })}
+        </Typography.Title>
+      </header>
+
+      <div className="update-report">
+        <section className="obs-focus" data-tone={healthStatus === 'risk' || healthStatus === 'off' ? 'attention' : 'normal'}>
+          <div className="obs-focus-label update-hero-meta" data-testid="update-meta">
             <HealthTag status={healthStatus} />
-            {dateRange ? <span data-testid="update-range">{dateRange}</span> : null}
-            <span className="update-hero-author" data-testid="update-author">
-              {authorName ? (
-                <span className="update-avatar" aria-hidden="true">{Array.from(authorName)[0]}</span>
-              ) : null}
-              {t('updatePage.authorWrittenAt', { author: authorDisplay, time: writtenTime })}
-            </span>
+            {dateRange ? <span className="update-period" data-testid="update-range">{dateRange}</span> : null}
             {activeRecord.current === false ? (
               <span className="obs-tag" data-testid="update-superseded-tag">
                 {t('updatePage.supersededTag')}
               </span>
             ) : null}
           </div>
-        </div>
-      </header>
+          <h2 className="obs-focus-title" data-testid="update-summary">{summaryText}</h2>
+          <div className="update-hero-author" data-testid="update-author">
+            {t('updatePage.authorWrittenAt', { author: authorDisplay, time: writtenTime })}
+          </div>
+        </section>
 
-      <div className="update-cols2" data-testid="update-columns">
-        <div className="update-stackv">
-          <div data-testid="update-facts">
-            <Section
-              title={t('updatePage.factsTitle')}
-              count={factSnapshot ? factRows.length : undefined}
-              className="update-section"
-            >
-              {factsBody}
-              {hiddenWorkCount > 0 ? (
-                <div className="update-pnote" data-testid="update-facts-hidden">
-                  {t('updatePage.factsHiddenNote', { count: hiddenWorkCount })}
+        <div className="update-cols2" data-testid="update-columns">
+          <div className="update-stackv">
+            <div data-testid="update-facts">
+              <Section
+                title={t('updatePage.factsTitle')}
+                count={factSnapshot ? factRows.length : undefined}
+                className="update-section"
+              >
+                {factsBody}
+                {hiddenWorkCount > 0 ? (
+                  <div className="update-pnote" data-testid="update-facts-hidden">
+                    {t('updatePage.factsHiddenNote', { count: hiddenWorkCount })}
+                  </div>
+                ) : null}
+                <div className="update-pnote" data-testid="update-facts-note">
+                  {t('updatePage.factsNote')}
                 </div>
-              ) : null}
-              <div className="update-pnote" data-testid="update-facts-note">
-                {t('updatePage.factsNote')}
-              </div>
-            </Section>
+              </Section>
+            </div>
+
+            {detailPanel}
           </div>
 
-          {detailPanel}
-        </div>
+          <div className="update-stackv">
+            <div data-testid="update-previous">
+              <Section title={t('updatePage.previousTitle')} className="update-section">
+                {previousBody}
+              </Section>
+            </div>
 
-        <div className="update-stackv">
-          <div data-testid="update-previous">
-            <Section title={t('updatePage.previousTitle')} className="update-section">
-              {previousBody}
-            </Section>
-          </div>
-
-          <div data-testid="update-all">
-            <Section
-              title={t('updatePage.allUpdatesTitle')}
-              count={!updatesListQuery.isPending && !updatesListQuery.isError ? allUpdates.length : undefined}
-              className="update-section"
-            >
-              {allUpdatesBody}
-            </Section>
+            <div data-testid="update-all">
+              <Section
+                title={t('updatePage.allUpdatesTitle')}
+                count={!updatesListQuery.isPending && !updatesListQuery.isError ? allUpdates.length : undefined}
+                className="update-section"
+              >
+                {allUpdatesBody}
+              </Section>
+            </div>
           </div>
         </div>
       </div>

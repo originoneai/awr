@@ -36,9 +36,23 @@ describe('TakeoverPage', () => {
     expect(detail.textContent).toContain('示例工具');
     expect(detail.textContent).toContain('已识别工作线');
     expect(detail.textContent).toContain('接管后还没有按验收核验过的任务');
+    expect(detail.querySelector('a[href^="/inbox"]')?.getAttribute('href')).toBe('/inbox?scope=P-004');
+    expect(detail.querySelector('a[href*="tab=plan"]')?.getAttribute('href')).toBe('/projects/P-004?tab=plan');
     expect(detail.textContent).not.toContain('TK-001');
     expect(detail.textContent).not.toContain('P-004');
     expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('page-takeover')))).toEqual([]);
+  });
+
+  it.each([0, null])('does not prompt for questions when the recorded count is %s', async (questions) => {
+    const project = PROJECTS_WITH_TAKEOVER.projects[1];
+    stubFetch({ '/api/team/projects': {
+      ok: true,
+      projects: [{ ...project, takeover: { ...project.takeover, questions } }],
+    } });
+    renderApp('/takeover/TK-001');
+    const detail = await screen.findByTestId('takeover-result-detail');
+    expect(detail.querySelector('a[href^="/inbox"]')).toBeNull();
+    expect(detail.textContent).toContain(questions === null ? '待确认问题—' : '待确认问题0');
   });
 
   it('lists recently taken over and connected projects on /takeover in English and Chinese', async () => {

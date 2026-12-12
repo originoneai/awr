@@ -1,17 +1,19 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Alert, App, Button, Card, Col, Descriptions, Input, Row, Space, Typography } from 'antd';
+import { Alert, App, Button, Card, Col, Input, Row, Space, Typography } from 'antd';
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import { AccountConnections } from '../components/AccountConnections';
+import { selectedConnectionProject } from '../components/ConnectionProject';
 import { PageHeader } from '../components/display';
 import { ObservationForbidden } from '../components/states';
+import { readsAsName } from '../core/observation/owner';
 import { humanText } from '../i18n/human-language';
 import { apiGet, apiPost } from '../lib/api';
 import { useAuthSession } from '../lib/auth-session';
 import { connectionLinks } from '../lib/connection-links';
 import { formatUnixMs } from '../lib/format';
-import { projectsQueryOptions } from '../lib/queries';
+import { capabilitiesQueryOptions, projectsQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
 import type { TeamAuthProvider, TeamAuthProvidersResponse, TeamProjectsResponse } from '../lib/types';
@@ -49,75 +51,42 @@ function RevokeAllMineButton() {
   );
 }
 
-/** Read-only sign-in observation and sign-out actions (AWR-OBS-008). */
-function AccountSessionColumn({ onLogout, loggingOut, session }: {
-  onLogout: () => void;
-  loggingOut: boolean;
+function BrowserSession({ project, session }: {
+  project: string;
   session: TeamProjectsResponse['session'];
 }) {
   const { t, i18n } = useTranslation();
-  const { revoked } = useRevocation();
-
-  if (revoked) {
-    // A revoked session clears observation details while keeping the sign-in
-    // form beside it available for signing in again (AWR-OBS-008).
-    return <ObservationForbidden />;
-  }
+  // Observe only the selected project's identity already read by the shell.
+  const permissions = useQuery({ ...capabilitiesQueryOptions(project), enabled: false });
+  const identity = project && permissions.isSuccess && !permissions.isFetching
+    ? permissions.data.result?.identity : null;
+  const name = identity?.person_id && typeof identity.person_display_name === 'string'
+    && readsAsName(identity.person_display_name) ? identity.person_display_name : null;
+  const times = [
+    [t('account.sessionCreated'), session?.created_at_ms],
+    [t('account.sessionExpires'), session?.expires_at_ms],
+    [t('account.sessionLastSeen'), session?.last_seen_ms],
+  ] as const;
 
   return (
-    <div className="account-session-column">
-      <div className="account-session-block" data-testid="account-session-card">
-        <Typography.Text strong className="account-block-label">
-          {t('account.sessionTitle')}
-        </Typography.Text>
-        <Descriptions
-          size="small"
-          column={1}
-          items={[
-            {
-              key: 'created',
-              label: t('account.sessionCreated'),
-              children: session?.created_at_ms != null
-                ? formatUnixMs(session.created_at_ms, i18n.language)
-                : t('common.notProvided'),
-            },
-            {
-              key: 'expires',
-              label: t('account.sessionExpires'),
-              children: session?.expires_at_ms != null
-                ? formatUnixMs(session.expires_at_ms, i18n.language)
-                : t('common.notProvided'),
-            },
-            {
-              key: 'lastSeen',
-              label: t('account.sessionLastSeen'),
-              children: session?.last_seen_ms != null
-                ? formatUnixMs(session.last_seen_ms, i18n.language)
-                : t('common.notProvided'),
-            },
-          ]}
-        />
-      </div>
-
-      <div className="account-signout-block" data-testid="account-revoke-all-mine">
-        <div className="account-signout-actions">
-          <Button loading={loggingOut} onClick={onLogout}>
-            {t('account.logoutSubmit')}
-          </Button>
-          <RevokeAllMineButton />
-        </div>
-        <Alert type="info" showIcon title={humanText('revokeLocal', i18n.language)} />
-        <Typography.Text type="secondary" className="account-admin-note">
-          {t('account.adminNote')}
-        </Typography.Text>
-      </div>
-    </div>
+    <section className="obs-focus" data-tone={name ? 'personal' : 'normal'} data-testid="account-session-card">
+      {name && <div className="obs-focus-label">{t('accessFocus.browser')}</div>}
+      <h2 className="obs-focus-title">{name ?? t('account.sessionTitle')}</h2>
+      <dl className="account-session-times">
+        {times.map(([label, time]) => (
+          <div key={label}>
+            <dt>{label}</dt>
+            <dd>{time == null ? t('common.notProvided') : formatUnixMs(time, i18n.language)}</dd>
+          </div>
+        ))}
+      </dl>
+    </section>
   );
 }
 
 /** Account and connection entries stay separate from business observation pages. */
 export function AccountPage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { message } = App.useApp();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -125,6 +94,10 @@ export function AccountPage() {
   const { projectKey } = useScope();
   const { revoked, revoke, resume } = useRevocation();
   const projects = useQuery(projectsQueryOptions(revoked));
+  const selected = projects.isSuccess && Array.isArray(projects.data.projects)
+    ? selectedConnectionProject(projects.data.projects, searchParams) : null;
+  // A legacy project link alone does not activate the shell's project on a multi-project account.
+  const shellProject = projectKey || projects.data?.projects?.length === 1 ? selected?.key : undefined;
   const loading = !revoked && projects.isPending;
   const browserAccess = projects.data?.browser_access !== false;
   const authSession = useAuthSession();
@@ -218,16 +191,31 @@ export function AccountPage() {
 
       {loading ? <div role="status">{t('common.loading')}</div> : !browserAccess
         ? <Alert type="info" showIcon title={t('agentConnect.boundAccount')} /> : <>
-      <Card title={t('account.accessSectionTitle')} className="account-access-card">
+      <Card className="account-access-card">
+        {revoked ? <ObservationForbidden /> : (
+          <BrowserSession project={shellProject ?? ''} session={projects.isSuccess ? projects.data.session : undefined} />
+        )}
         <Row gutter={[16, 16]}>
-          <Col xs={24} lg={14}>
-            <AccountSessionColumn onLogout={() => logout.mutate()} loggingOut={logout.isPending} session={projects.data?.session} />
-          </Col>
-          <Col xs={24} lg={10}>
-            <div className="account-login-block">
-              <Typography.Text strong className="account-block-label">
-                {t('account.login')}
+          {!revoked && <Col xs={24} lg={14}>
+            <div className="account-signout-block" data-testid="account-revoke-all-mine">
+              <h3 className="account-block-label">{t('accessFocus.signOut')}</h3>
+              <Typography.Text type="secondary">{humanText('revokeLocal', i18n.language)}</Typography.Text>
+              <div className="account-signout-actions">
+                <Button loading={logout.isPending} onClick={() => logout.mutate()}>
+                  {t('account.logoutSubmit')}
+                </Button>
+                <RevokeAllMineButton />
+              </div>
+              <Typography.Text type="secondary" className="account-admin-note">
+                {t('account.adminNote')}
               </Typography.Text>
+            </div>
+          </Col>}
+          <Col xs={24} lg={10}>
+            <div className="account-login-block" data-standalone={revoked || undefined}>
+              <h3 className="account-block-label">
+                {t(revoked ? 'account.login' : 'accessFocus.switchAccount')}
+              </h3>
               {ssoErrorMessage ? (
                 <Alert
                   type="error"

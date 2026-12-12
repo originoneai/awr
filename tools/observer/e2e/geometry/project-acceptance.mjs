@@ -4,6 +4,8 @@ import { settle } from './shared.mjs';
 export async function acceptanceDetail(page) {
   await page.getByTestId('acceptance-evidence-chain').waitFor();
   await settle(page);
+  assert.equal(await page.getByTestId('acceptance-table').count(), 0, 'the list must not follow the selected result');
+  assert.equal(await page.getByTestId('acceptance-detail-back').isVisible(), true);
   assert.equal(await page.getByTestId('delivery-step-review').innerText(), '模拟成员复核通过');
   for (const key of ['business', 'external']) {
     assert.equal(await page.getByTestId('delivery-step-' + key).innerText(), '尚不能确认');

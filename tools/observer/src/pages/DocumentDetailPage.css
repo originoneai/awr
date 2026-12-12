@@ -15,7 +15,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px 16px;
-  padding-bottom: 14px;
+  padding-bottom: 16px;
+  margin-bottom: 20px;
   border-bottom: var(--ant-line-width) solid var(--craft-color-hairline);
   font-size: 13px;
   line-height: 20px;
@@ -26,13 +27,8 @@
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 10px;
+  gap: 8px;
   min-width: 0;
-}
-
-.document-detail-byline-sep {
-  color: var(--craft-color-hairline-strong);
-  user-select: none;
 }
 
 .document-detail-seal-icon {
@@ -44,8 +40,7 @@
 
 .document-detail-paper {
   width: 100%;
-  max-width: 780px;
-  padding: 24px 28px;
+  padding: 20px 28px 28px;
   border: var(--ant-line-width) solid var(--craft-color-hairline);
   border-radius: var(--craft-radius-panel);
   background: var(--craft-color-surface);
@@ -55,8 +50,10 @@
 .document-detail-viewer {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
+  max-width: 80ch;
   line-height: 1.72;
+  overflow-wrap: anywhere;
 }
 
 .document-detail-excerpt {
@@ -80,13 +77,18 @@
   overflow-wrap: anywhere;
 }
 
+.document-detail-label,
 .document-detail-h2 {
-  margin: 10px 0 2px;
+  margin: 16px 0 0;
   font-size: 16px;
   font-weight: 600;
   line-height: 1.45;
   color: var(--craft-color-ink);
   overflow-wrap: anywhere;
+}
+
+.document-detail-viewer > :first-child {
+  margin-top: 0;
 }
 
 .document-detail-h3 {
@@ -105,12 +107,14 @@
 }
 
 .document-detail-ul {
-  margin: 2px 0;
-  padding-left: 22px;
+  list-style: disc;
+  margin: 0;
+  padding-inline-start: 20px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   font-size: 14px;
+  color: var(--craft-color-secondary);
 }
 
 .document-detail-code {
@@ -126,14 +130,14 @@
 }
 
 .document-detail-link {
-  color: var(--craft-color-secondary);
+  color: var(--craft-color-accent);
   text-decoration: none;
   overflow-wrap: anywhere;
   transition: color var(--craft-motion-feedback) var(--craft-motion-easing);
 }
 
 .document-detail-link:hover {
-  color: var(--craft-color-accent);
+  text-decoration: underline;
 }
 
 .document-detail-link:focus-visible {
@@ -184,6 +188,19 @@
 
 @media (max-width: 860px) {
   .document-detail-paper {
-    padding: 18px 16px;
+    padding: 16px;
+  }
+}
+
+.document-detail-page .obs-page-header[data-variant="detail"] {
+  padding-bottom: 0;
+}
+
+@media (max-width: 899px) {
+  .document-detail-byline .ant-btn,
+  .document-detail-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
   }
 }

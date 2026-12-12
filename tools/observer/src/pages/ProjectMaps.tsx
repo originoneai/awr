@@ -78,7 +78,7 @@ export function ProjectMaps({ project }: { project: string }) {
   const [showHistorical, setShowHistorical] = useState(false);
   const projects = useQuery(projectsQueryOptions(revoked));
   const selectedProject = projects.data?.projects.find(entry => entry.key === project);
-  const name = selectedProject ? projectLabel(selectedProject) : project;
+  const name = selectedProject ? projectLabel(selectedProject) : t('projects.columns.project');
   const graph = useQuery({
     queryKey: ['team', 'graph', project],
     queryFn: () => apiGet<TeamGraphResponse>(`/api/team/graph?project=${encodeURIComponent(project)}`),
@@ -100,17 +100,16 @@ export function ProjectMaps({ project }: { project: string }) {
     () => (graph.data ? teamProjectSnapshot(graph.data, i18n.language, name, { includeHistorical }) : null),
     [graph.data, i18n.language, name, includeHistorical],
   );
-  if (revoked || isAuthError(graph.error)) return <ObservationForbidden />;
+  if (revoked || isAuthError(graph.error) || isAuthError(projects.error)) return <ObservationForbidden />;
   if (graph.isPending) return <Spin aria-label={t('common.loading')} />;
   const hiddenDependencies = items.some((item) => !item.dependencies_complete);
   return (
     <Flex vertical gap={16} data-testid="project-maps">
-      <Flex wrap gap={12} align="center" justify="space-between">
-        <Typography.Title level={5} style={{ margin: 0 }}>{t('projectMaps.title')}</Typography.Title>
+      <Flex className="project-map-toolbar" wrap gap={12} align="center" justify="space-between">
+        <Typography.Title level={2} style={{ margin: 0 }}>{t('projectMaps.title')}</Typography.Title>
         <Flex wrap gap={8} align="center">
           {historicalCount > 0 && activeCount > 0 ? (
             <Segmented
-              size="small"
               data-testid="project-maps-scope-toggle"
               value={showHistorical ? 'all' : 'active'}
               onChange={(value) => setShowHistorical(value === 'all')}

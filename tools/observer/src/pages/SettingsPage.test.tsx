@@ -138,7 +138,9 @@ describe('project duty guide and organization', () => {
     await within(page).findByTestId('settings-organization-tree');
     expect(within(page).getByRole('heading', { name: i18n.t('settings.title'), level: 1 })).toBeTruthy();
     expect(page.querySelector('.obs-page-subtitle')?.textContent).toBe('Team mainline');
-    expect(within(page).getByTestId('settings-duty-note').textContent).toContain(i18n.t('settings.dutyNote'));
+    const viewerDuties = within(page).getByTestId('settings-viewer-duties');
+    expect(viewerDuties.querySelector('.obs-focus-title')?.textContent).toBe(i18n.t('settings.duties.roles.observer'));
+    expect(within(viewerDuties).getByTestId('settings-duty-note').textContent).toContain(i18n.t('settings.dutyNote'));
     expect(within(page).queryByRole('tab')).toBeNull();
     expect(within(page).queryByRole('link')).toBeNull();
     expect(within(page).queryByRole('button')).toBeNull();
@@ -156,6 +158,17 @@ describe('project duty guide and organization', () => {
       expect(screen.queryByTestId('settings-duty-table')).toBeNull();
     },
   );
+
+  it('does not claim a complete personal role list when an entry is outside the project definitions', async () => {
+    const response = capabilities();
+    response.result.identity.business_roles.push('unknown-role');
+    setupSettings({ capabilities: response });
+    renderApp('/settings?scope=demo');
+    await screen.findByTestId('settings-duty-table');
+    expect(screen.queryByTestId('settings-viewer-duties')).toBeNull();
+    expect(screen.getByTestId('settings-duty-note')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('unknown-role');
+  });
 
   it('does not authorize a project administrator from role or ceiling alone', async () => {
     const response = capabilities();

@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Alert, Card, Col, Flex, List, Row, Space, Spin, Statistic, Tag, Typography } from 'antd';
+import { Alert, Card, Flex, List, Space, Spin } from 'antd';
 import { useTranslation } from 'react-i18next';
 import { Link, useParams } from 'react-router';
 import { EmptyState, PageHeader } from '../components/display';
@@ -10,6 +10,7 @@ import { projectPath, takeoverResultPath } from '../lib/project-path';
 import { projectsQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import type { TeamProject } from '../lib/types';
+import './TakeoverPage.css';
 
 function projectDisplayName(project: TeamProject, fallback: string): string {
   const title = typeof project.title === 'string' ? project.title.trim() : '';
@@ -26,61 +27,30 @@ function TakeoverDetailCard({ project }: { project: TeamProject }) {
     ? absoluteTimeText(takeover.recordedAtUnixMs, { language: i18n.language }).text
     : null;
 
+  const pending = typeof takeover.questions === 'number' && takeover.questions > 0;
   return (
-    <Card
-      data-testid="takeover-result-detail"
-      title={(
-        <Space wrap>
-          <Typography.Text strong>{title}</Typography.Text>
-          <Tag color="processing">{t('display.healthStatus.info.label')}</Tag>
-        </Space>
-      )}
-      extra={recordedTime ? (
-        <Typography.Text type="secondary">
-          {t('takeover.recordedAt', { time: recordedTime })}
-        </Typography.Text>
-      ) : null}
-    >
-      <Flex vertical gap={16}>
-        <Row gutter={[16, 16]}>
-          <Col xs={24} sm={8}>
-            <Statistic
-              title={t('takeover.metricWorkstreams')}
-              value={takeover.workstreams ?? '—'}
-            />
-          </Col>
-          <Col xs={24} sm={8}>
-            <Statistic
-              title={t('takeover.metricVerified')}
-              value={takeover.verifiedTasks ?? '—'}
-            />
-          </Col>
-          <Col xs={24} sm={8}>
-            <Statistic
-              title={t('takeover.metricQuestions')}
-              value={takeover.questions ?? '—'}
-            />
-          </Col>
-        </Row>
-
-        {takeover.verifiedTasks === 0 ? (
-          <Alert
-            type="info"
-            showIcon
-            message={t('projects.noVerifiedAfterTakeover')}
-          />
-        ) : null}
-
-        {typeof takeover.questions === 'number' && takeover.questions > 0 ? (
-          <Typography.Text type="secondary">
-            {t('takeover.pendingQuestionsNote', { count: takeover.questions })}
-          </Typography.Text>
-        ) : null}
-
-        <Space wrap size={16}>
-          <Link to="/inbox">{t('takeover.reviewQuestions')}</Link>
-          <Link to="/projects">{t('takeover.backToProjects')}</Link>
-        </Space>
+    <Card data-testid="takeover-result-detail">
+      <Flex vertical gap={20}>
+        <section className="obs-focus" data-tone={pending ? 'attention' : 'normal'}>
+          <div className="obs-focus-label">
+            {recordedTime ? t('takeover.recordedAt', { time: recordedTime }) : t('accessFocus.recorded')}
+          </div>
+          <h2 className="obs-focus-title">{title}</h2>
+          {pending && <p className="obs-focus-copy">{t('accessFocus.pending', { count: takeover.questions })}</p>}
+          {takeover.verifiedTasks === 0 && <p className="obs-focus-note">{t('projects.noVerifiedAfterTakeover')}</p>}
+          <Space wrap size={16}>
+            {pending && <Link to={`/inbox?scope=${encodeURIComponent(project.key)}`}>{t('accessFocus.viewQuestions')}</Link>}
+            <Link to={`${projectPath(project.key)}?tab=plan`}>{t('takeover.openPlan')}</Link>
+            <Link to="/projects">{t('takeover.backToProjects')}</Link>
+          </Space>
+        </section>
+        <dl className="takeover-facts">
+          <div><dt>{t('takeover.metricWorkstreams')}</dt><dd>{takeover.workstreams ?? '—'}</dd></div>
+          {takeover.verifiedTasks !== 0 && (
+            <div><dt>{t('takeover.metricVerified')}</dt><dd>{takeover.verifiedTasks ?? '—'}</dd></div>
+          )}
+          {!pending && <div><dt>{t('takeover.metricQuestions')}</dt><dd>{takeover.questions ?? '—'}</dd></div>}
+        </dl>
       </Flex>
     </Card>
   );
@@ -107,12 +77,8 @@ export function TakeoverPage() {
     <div
       className="takeover-page"
       data-testid="page-takeover"
-      style={{ display: 'flex', flexDirection: 'column', gap: 16 }}
     >
-      <PageHeader
-        title={t('nav.takeover')}
-        subtitle={t('takeover.subtitle')}
-      />
+      <PageHeader title={t('nav.takeover')} />
 
       {projects.isPending ? (
         <div style={{ padding: 32, textAlign: 'center' }}><Spin /></div>
@@ -125,7 +91,7 @@ export function TakeoverPage() {
               data-testid="takeover-result-not-found"
               type="info"
               showIcon
-              message={t('takeover.resultNotFound')}
+              title={t('takeover.resultNotFound')}
             />
           ) : null}
 
@@ -147,12 +113,7 @@ export function TakeoverPage() {
                       ] : undefined}
                     >
                       <List.Item.Meta
-                        title={(
-                          <Space wrap>
-                            <span>{projectDisplayName(item, t('takeover.unnamedProject'))}</span>
-                            <Tag color="processing">{t('display.healthStatus.info.label')}</Tag>
-                          </Space>
-                        )}
+                        title={projectDisplayName(item, t('takeover.unnamedProject'))}
                         description={fact ? t('projects.takeoverSummary', {
                           workstreams: fact.workstreams ?? '—',
                           verified: fact.verifiedTasks ?? '—',
@@ -166,14 +127,11 @@ export function TakeoverPage() {
             </Card>
           ) : null}
 
-          <Card data-testid="takeover-connected-projects" title={t('takeover.connectedTitle')}>
-            {activeProjects.length === 0 && takeoverProjects.length === 0 ? (
-              <EmptyState title={t('takeover.connectedEmpty')} description={t('takeover.guideNote')} />
-            ) : activeProjects.length === 0 ? (
-              <Typography.Text type="secondary">{t('takeover.guideNote')}</Typography.Text>
-            ) : (
-              <Flex vertical gap={12}>
-                <Typography.Text type="secondary">{t('takeover.guideNote')}</Typography.Text>
+          {(activeProjects.length > 0 || takeoverProjects.length === 0) && (
+            <Card data-testid="takeover-connected-projects" title={t('takeover.connectedTitle')}>
+              {activeProjects.length === 0 ? (
+                <EmptyState title={t('takeover.connectedEmpty')} description={t('takeover.guideNote')} />
+              ) : (
                 <List
                   size="small"
                   dataSource={activeProjects}
@@ -191,21 +149,18 @@ export function TakeoverPage() {
                     >
                       <List.Item.Meta
                         title={(
-                          <Space wrap>
-                            <Link to={projectPath(item.key)}>
-                              {projectDisplayName(item, t('takeover.unnamedProject'))}
-                            </Link>
-                            <Tag color="success">{t('takeover.activeBadge')}</Tag>
-                          </Space>
+                          <Link to={projectPath(item.key)}>
+                            {projectDisplayName(item, t('takeover.unnamedProject'))}
+                          </Link>
                         )}
                         description={item.groupName ?? undefined}
                       />
                     </List.Item>
                   )}
                 />
-              </Flex>
-            )}
-          </Card>
+              )}
+            </Card>
+          )}
         </Flex>
       )}
     </div>

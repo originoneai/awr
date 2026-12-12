@@ -5,7 +5,7 @@ import { referenceNowUnixMs, useDisplayTimeZone } from '../../lib/display-clock'
 import { useProjectNavigation } from '../../lib/project-navigation';
 import { projectPath } from '../../lib/project-path';
 import { taskPath } from '../../lib/task-path';
-import { EmptyState, Notice, PageHeader, Section } from '../display';
+import { EmptyState, Notice, PageHeader } from '../display';
 import { ArrowRightIcon, CircleHelpIcon, ClockIcon, FolderIcon, PenIcon } from '../icons/prototype-icons';
 import { buildToday, SECTIONS, type Missing, type TodayItem, type TodayProject } from './today';
 import './workbench.css';
@@ -31,27 +31,45 @@ function label(text: string | null | undefined, language: string) {
   return readableNarrative(title.text, language);
 }
 
-function MissingItem({ missing }: { missing: Missing }) {
+function WaitAge({ since, now }: { since?: number | null; now: number }) {
+  const { t } = useTranslation();
+  if (!since || since < 0 || !Number.isFinite(now)) return null;
+  const days = Math.floor((now - since) / 86_400_000);
+  return days > 0 ? <span className="obs-today-age">{t('plan.detail.focus.days', { count: days })}</span> : null;
+}
+
+function MissingItem({ missing, now }: { missing: Missing; now: number }) {
   const { t, i18n } = useTranslation();
   const safe = (value: string | null | undefined) => label(value, i18n.language);
   const names = missing.suppliers.map(safe).filter(Boolean).join(t('common.listSeparator'));
   const provider = safe(missing.providerTitle);
   const what = safe(missing.what);
+  const age = <WaitAge since={missing.since} now={now} />;
   if (missing.kind === 'dependency') {
     return <li>
       {provider ?? what ?? t('workbench.today.unknownRequirement')}
       {what && provider && provider !== what ? ' · ' + what : null}
-      <span> · {names ? t('workbench.today.supplier', { name: names }) : t('workbench.today.unknownProvider')}</span>
+      <span> · {names ? t('workbench.today.supplier', { name: names }) : t('workbench.today.unknownProvider')}</span>{age}
     </li>;
   }
   return <li>
     {what ? what + ' · ' : null}
     {names ? t(missing.kind === 'review' ? 'workbench.today.reviewer' : 'workbench.today.responder', { name: names })
-      : t(`workbench.today.waitingFor.${missing.kind}`)}
+      : t(`workbench.today.waitingFor.${missing.kind}`)}{age}
   </li>;
 }
 
-function WorkRow({ item }: { item: TodayItem }) {
+function ProjectLink({ project, name }: { project: string; name: string }) {
+  const { pathname, search } = useLocation();
+  const { detailState } = useProjectNavigation(project);
+  return (
+    <Link className="obs-today-project" to={projectPath(project)} state={{ ...detailState, from: pathname + search }}>
+      <FolderIcon size={16} strokeWidth={1.5} aria-hidden />{name}
+    </Link>
+  );
+}
+
+function WorkRow({ item, showProject }: { item: TodayItem; showProject: boolean }) {
   const { t, i18n } = useTranslation();
   const { pathname, search } = useLocation();
   const from = pathname + search;
@@ -68,66 +86,57 @@ function WorkRow({ item }: { item: TodayItem }) {
     ? compactTimeText(at, { language, nowUnixMs, timeZone }) : null;
   const dependencies = item.missing.filter((gap) => gap.kind === 'dependency').length;
   const waiting = item.missing.length > 0;
+  const questions = item.questions.map((question) => ({
+    ...question, text: label(question.text, language), impact: label(question.impact, language),
+  }));
+  const hasQuestion = questions.some((question) => question.text && question.text !== title);
+  const single = questions.length === 1 && !hasQuestion ? questions[0] : null;
+  const action = single?.kind === 'handoff' && item.next === 'assigned'
+    ? t('workbench.today.next.assigned') : single ? t(`workbench.today.question.${single.kind}`) : null;
+  const destination = (question: typeof single) => question?.source
+    ? '/inbox?' + new URLSearchParams({ scope: item.project, item: question.source, kind: question.kind }) : task;
+  function headline(text: string, to: string | null, context: string) {
+    return (
+      <h3 className="obs-today-action">
+        {to ? <Link to={to} state={{ ...detailState, from }} aria-label={context}>
+          {text}<ArrowRightIcon size={16} strokeWidth={1.5} aria-hidden />
+        </Link> : text}
+      </h3>
+    );
+  }
   return (
     <li className="obs-today-row">
       <div className="obs-today-work">
-        <h3>{title}</h3>
+        {questions.length && !single ? questions.map((question, index) => {
+          const text = question.text ?? t(`workbench.today.question.${question.kind}`);
+          return (
+            <div className="obs-today-question" key={question.kind + (question.source ?? index)}>
+              <div className="obs-today-prompt">
+                {headline(text, destination(question), [title, text].join(' · '))}
+                <WaitAge since={question.since} now={nowUnixMs} />
+              </div>
+              {question.impact && question.impact !== text ? <div className="obs-today-note">{question.impact}</div> : null}
+            </div>
+          );
+        }) : headline(title, destination(single), action ? title + ' · ' + action : t('workbench.today.view') + ' · ' + title)}
         <div className="obs-today-meta">
-          <Link to={projectPath(item.project)} state={{ ...detailState, from }}>
-            <FolderIcon size={16} strokeWidth={1.5} aria-hidden />
-            {item.projectName}
-          </Link>
+          {showProject ? <ProjectLink project={item.project} name={item.projectName} /> : null}
           {owner ? <span>{t('workbench.today.owner', { name: owner })}</span> : null}
-          {time && !item.questions.length
+          {time && !questions.length
             ? <span>{t(item.reportedAt != null ? 'workbench.today.report' : 'workbench.today.saved', { time })}</span>
             : null}
         </div>
       </div>
       <div className="obs-today-detail">
-        {item.questions.map((question, index) => {
-          const text = label(question.text, language);
-          const impact = label(question.impact, language);
-          const destination = question.source
-            ? '/inbox?' + new URLSearchParams({ scope: item.project, item: question.source, kind: question.kind })
-            : task;
-          const action = question.kind === 'handoff' && item.next === 'assigned'
-            ? t('workbench.today.next.assigned') : text ?? t(`workbench.today.question.${question.kind}`);
-          return (
-            <div className="obs-today-action" key={question.kind + (question.source ?? index)}>
-              <div>
-                <div>{action}</div>
-                {impact && impact !== text ? <span>{impact}</span> : null}
-              </div>
-              {destination ? (
-                <Link to={destination} state={{ ...detailState, from }} aria-label={[t('workbench.today.open'), title, action].join(' · ')}>
-                  {t('workbench.today.open')}<ArrowRightIcon size={16} strokeWidth={1.5} aria-hidden />
-                </Link>
-              ) : null}
-            </div>
-          );
-        })}
-        {!item.questions.length || waiting ? (
-          <div className="obs-today-action">
-            <div>
-              {!item.questions.length && item.next && !waiting ? (
-                <div>{t(`workbench.today.next.${item.next}`)}</div>
-              ) : null}
-              {waiting ? (
-                <>
-                  {dependencies > 0 ? <span className="obs-today-missing">{dependencies === 1
-                    ? t('workbench.today.gap') : t('workbench.today.gaps', { count: dependencies })}</span> : null}
-                  <ul className="obs-today-gaps">{item.missing.map((gap) => <MissingItem key={gap.key} missing={gap} />)}</ul>
-                </>
-              ) : null}
-              {nextAction ? <span>{nextAction}</span> : null}
-            </div>
-            {!item.questions.length && task ? (
-              <Link to={task} state={{ ...detailState, from }} aria-label={t('workbench.today.view') + ' · ' + title}>
-                {t('workbench.today.view')}<ArrowRightIcon size={16} strokeWidth={1.5} aria-hidden />
-              </Link>
-            ) : null}
-          </div>
-        ) : null}
+        {questions.length && !single ? <div>{title}</div> : null}
+        {action ? <div>{action}<WaitAge since={single?.since} now={nowUnixMs} /></div> : null}
+        {single?.impact && single.impact !== title ? <div className="obs-today-note">{single.impact}</div> : null}
+        {!questions.length && item.next && !waiting ? <div>{t(`workbench.today.next.${item.next}`)}</div> : null}
+        {dependencies > 1 ? <span>{t('workbench.today.gaps', { count: dependencies })}</span> : null}
+        {waiting ? <ul className="obs-today-gaps">
+          {item.missing.map((gap) => <MissingItem key={gap.key} missing={gap} now={nowUnixMs} />)}
+        </ul> : null}
+        {nextAction && nextAction !== title ? <span className="obs-today-note">{nextAction}</span> : null}
       </div>
     </li>
   );
@@ -156,7 +165,12 @@ export function WorkbenchFrame({ projects, failed, loading, denied, unknown, sco
   return (
     <div className="obs-workbench obs-today" data-testid="workbench-frame" data-state={state}>
       <PageHeader title={t('workbench.home.headingMe')} subtitle={subtitle}
-        actions={scoped ? <Link to="/workbench">{t('workbench.today.all')}</Link> : undefined} />
+        actions={projects.length === 1 && !empty ? (
+          <div className="obs-today-scope">
+            <ProjectLink project={projects[0].read.project} name={projects[0].name} />
+            {scoped ? <Link to="/workbench">{t('workbench.today.all')}</Link> : null}
+          </div>
+        ) : scoped ? <Link to="/workbench">{t('workbench.today.all')}</Link> : undefined} />
       {state === 'unknown' || state === 'partial' ? (
         <div data-testid={state === 'unknown' ? 'workbench-ordering-unknown' : 'workbench-partial'}>
           <Notice tone={failed || denied || stale || unknown ? 'warning' : 'info'} extra={retry && !loading
@@ -174,32 +188,33 @@ export function WorkbenchFrame({ projects, failed, loading, denied, unknown, sco
         </div>
       ) : null}
       {state === 'empty' ? <EmptyState title={t('workbench.today.empty')} /> : null}
-      {SECTIONS.map((section) => {
-        const rows = sections[section];
-        if (!rows.length) return null;
-        const Icon = GROUP_ICONS[section];
-        const expanded = params.getAll('more').includes(section);
-        return (
-          <Section key={section} className={`obs-today-group obs-today-${section}`} title={
-            <><Icon size={18} strokeWidth={1.5} aria-hidden />{t(`workbench.today.group.${section}`)}</>
-          }>
-            <ul className="obs-today-list">
-              {rows.slice(0, expanded ? undefined : VISIBLE_ROWS).map((row) => <WorkRow key={row.key} item={row} />)}
-            </ul>
-            {rows.length > VISIBLE_ROWS ? (
-              <button className="obs-today-more" type="button" aria-expanded={expanded}
-                onClick={() => {
-                  const next = new URLSearchParams(params);
-                  if (expanded) next.delete('more', section);
-                  else next.append('more', section);
-                  setParams(next, { replace: true, preventScrollReset: true });
-                }}>
-                {expanded ? t('workbench.today.less') : t('workbench.today.more', { count: rows.length - VISIBLE_ROWS })}
-              </button>
-            ) : null}
-          </Section>
-        );
-      })}
+      {!empty ? <div className="obs-today-panel">
+        {SECTIONS.map((section) => {
+          const rows = sections[section];
+          if (!rows.length) return null;
+          const Icon = GROUP_ICONS[section];
+          const expanded = params.getAll('more').includes(section);
+          return (
+            <section key={section} className={`obs-today-group obs-today-${section}`}>
+              <h2 className="obs-section-title"><Icon size={18} strokeWidth={1.5} aria-hidden />{t(`workbench.today.group.${section}`)}</h2>
+              <ul className="obs-today-list">
+                {rows.slice(0, expanded ? undefined : VISIBLE_ROWS).map((row) => <WorkRow key={row.key} item={row} showProject={projects.length !== 1} />)}
+              </ul>
+              {rows.length > VISIBLE_ROWS ? (
+                <button className="obs-today-more" type="button" aria-expanded={expanded}
+                  onClick={() => {
+                    const next = new URLSearchParams(params);
+                    if (expanded) next.delete('more', section);
+                    else next.append('more', section);
+                    setParams(next, { replace: true, preventScrollReset: true });
+                  }}>
+                  {expanded ? t('workbench.today.less') : t('workbench.today.more', { count: rows.length - VISIBLE_ROWS })}
+                </button>
+              ) : null}
+            </section>
+          );
+        })}
+      </div> : null}
     </div>
   );
 }

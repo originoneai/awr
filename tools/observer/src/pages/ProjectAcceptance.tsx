@@ -1,5 +1,5 @@
 import { useQueries, useQuery } from '@tanstack/react-query';
-import { Button, Card, List, Pagination, Space, Table, Tag, Typography, theme } from 'antd';
+import { Button, Card, List, Pagination, Space, Table, Tag, Typography } from 'antd';
 import type { TFunction } from 'i18next';
 import { useMemo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -125,7 +125,6 @@ function formatReviewMeta(row: AcceptanceOutcomeRow, t: TFunction, language: str
 export function ProjectAcceptance({ project }: { project: string }) {
   const { t, i18n } = useTranslation();
   const language = i18n.language;
-  const { token } = theme.useToken();
   const { open } = useProjectNavigation(project);
   const location = useLocation();
   const navigate = useNavigate();
@@ -287,7 +286,19 @@ export function ProjectAcceptance({ project }: { project: string }) {
   const loadingText = <Typography.Text type="secondary">{t('common.loading')}</Typography.Text>;
   const emptyText = <Typography.Text type="secondary">{t('acceptance.notObserved')}</Typography.Text>;
 
-  if (revoked || isAuthError(overview.error)) return <ObservationForbidden />;
+  const backToList = requestedWork !== null ? (
+    <button
+      type="button"
+      className="acceptance-link-btn"
+      data-testid="acceptance-detail-back"
+      onClick={closeDetail}
+    >
+      <DisplayIcon icon={ArrowLeftIcon} />
+      {t('projectAcceptance.detailBack')}
+    </button>
+  ) : null;
+
+  if (revoked || isAuthError(overview.error)) return <>{backToList}<ObservationForbidden /></>;
 
   function retryReads() {
     if (overview.isError || derived.coverage.overviewPartial) void overview.refetch();
@@ -300,10 +311,7 @@ export function ProjectAcceptance({ project }: { project: string }) {
     next.set('tab', 'acceptance');
     next.set('work', key);
     next.delete('round');
-    setSearchParams(next, {
-      replace: Boolean(requestedWork),
-      state: requestedWork ? location.state : { ...location.state, fromOutcomes: project },
-    });
+    setSearchParams(next, { state: { ...location.state, fromOutcomes: project } });
   }
 
   function closeDetail() {
@@ -340,6 +348,7 @@ export function ProjectAcceptance({ project }: { project: string }) {
   if (overview.isPending) {
     return (
       <div className="acceptance-page" data-testid="acceptance-page">
+        {backToList}
         <div className="acceptance-state" data-testid="acceptance-loading">
           {t('projectAcceptance.loading')}
         </div>
@@ -350,6 +359,7 @@ export function ProjectAcceptance({ project }: { project: string }) {
   if (overview.isError && !overview.data) {
     return (
       <div className="acceptance-page" data-testid="acceptance-page">
+        {backToList}
         <Notice
           tone="warning"
           title={t('projectAcceptance.failedTitle')}
@@ -423,6 +433,62 @@ export function ProjectAcceptance({ project }: { project: string }) {
     const reviewMethod = simulatedReview ? t('acceptance.simulatedReview')
       : humanIndependentReview ? t('acceptance.humanIndependentReview') : null;
 
+    const reviewStep: DeliveryStep = {
+      key: 'review', title: t('acceptance.stepReview'),
+      text: snapshotLoading || reviewLoading
+        ? t('common.loading')
+        : snapshotFailed || currentReview.isError
+          ? t('acceptance.statusUnknown')
+          : reviewApproved
+            ? reviewMethod ? t('projectAcceptance.reviewBy', { method: reviewMethod }) : t('acceptance.statusApproved')
+            : reviewState === 'approved'
+              ? reviewIsHistorical ? t('acceptance.historical') : t('acceptance.statusUnknown')
+              : reviewState === 'open'
+                ? t('acceptance.statusReviewPending')
+                : reviewState
+                  ? t('acceptance.statusNotApproved')
+                  : t('acceptance.statusNotStarted'),
+      tone: snapshotFailed || currentReview.isError ? 'warning' : snapshotLoading || reviewLoading ? 'neutral' : reviewApproved ? 'positive' : reviewState === 'open' ? 'warning' : reviewState ? 'negative' : 'neutral',
+      testId: reviewApproved && !currentReview.isError ? 'acceptance-current-approval' : reviewIsHistorical ? 'acceptance-review-history' : undefined,
+    };
+    const integrationStep: DeliveryStep = {
+      key: 'integration', title: t('acceptance.stepIntegration'),
+      text: snapshotLoading || integrationLoading
+        ? t('common.loading')
+        : snapshotFailed || integration.isError || integrationUnknown
+          ? t('acceptance.statusUnknown')
+          : integrationConfirmed
+            ? t('acceptance.statusIntegrated')
+            : integrationRejected
+              ? t('acceptance.statusIntegrationRejected')
+              : integrationPrepared
+                ? t('acceptance.statusIntegrationPending')
+                : t('acceptance.statusIntegrationNotPrepared'),
+      tone: snapshotLoading || integrationLoading ? 'neutral' : snapshotFailed || integration.isError || integrationUnknown ? 'warning' : integrationConfirmed ? 'positive' : integrationRejected ? 'negative' : integrationPrepared ? 'warning' : 'neutral',
+      testId: integrationRejected && !snapshotFailed && !integration.isError ? 'acceptance-integration-rejected' : undefined,
+    };
+    const closureStep: DeliveryStep = {
+      key: 'acceptance', title: t('acceptance.stepAcceptance'),
+      text: completionConflict
+        ? t('acceptance.statusConflict')
+        : acceptanceLoading
+          ? t('common.loading')
+          : acceptanceUnknown
+            ? t('acceptance.statusUnknown')
+            : completionConfirmed
+              ? t('acceptance.statusCompleted')
+              : deliveryComplete || completionKnown
+                ? t('acceptance.statusCompletionUnconfirmed')
+                : t('acceptance.noCompletionReceipt'),
+      tone: completionConflict ? 'negative' : acceptanceUnknown ? 'warning' : acceptanceLoading ? 'neutral' : completionConfirmed ? 'positive' : deliveryComplete || completionKnown ? 'warning' : 'neutral',
+      testId: completionConflict ? 'acceptance-completion-conflict' : undefined,
+    };
+    const highlightReview = !acceptanceUnknown && !acceptanceLoading && !completionConflict
+      && (reviewState === 'open' || reviewState === 'rejected');
+    const headline = highlightReview ? reviewStep : closureStep;
+    const contextSteps = [highlightReview ? closureStep : reviewStep];
+    if (showIntegration) contextSteps.push(integrationStep);
+
     const steps: DeliveryStep[] = [
       {
         key: 'candidate', title: t('acceptance.stepCandidate'),
@@ -441,56 +507,6 @@ export function ProjectAcceptance({ project }: { project: string }) {
                 ? t('acceptance.statusPassRecord')
                 : t('acceptance.statusCheckRecord'),
         tone: snapshotFailed ? 'warning' : snapshotLoading || verification.length === 0 ? 'neutral' : verification.every((entry) => at(entry, ['outcome']) === 'passed') ? 'positive' : 'warning',
-      },
-      {
-        key: 'review', title: t('acceptance.stepReview'),
-        text: snapshotLoading || reviewLoading
-          ? t('common.loading')
-          : snapshotFailed || currentReview.isError
-            ? t('acceptance.statusUnknown')
-            : reviewApproved
-              ? reviewMethod ? t('projectAcceptance.reviewBy', { method: reviewMethod }) : t('acceptance.statusApproved')
-              : reviewState === 'approved'
-                ? reviewIsHistorical ? t('acceptance.historical') : t('acceptance.statusUnknown')
-                : reviewState === 'open'
-                  ? t('acceptance.statusReviewPending')
-                  : reviewState
-                    ? t('acceptance.statusNotApproved')
-                    : t('acceptance.statusNotStarted'),
-        tone: snapshotFailed || currentReview.isError ? 'warning' : snapshotLoading || reviewLoading ? 'neutral' : reviewApproved ? 'positive' : reviewState === 'open' ? 'warning' : reviewState ? 'negative' : 'neutral',
-        testId: reviewApproved && !currentReview.isError ? 'acceptance-current-approval' : reviewIsHistorical ? 'acceptance-review-history' : undefined,
-      },
-      {
-        key: 'integration', title: t('acceptance.stepIntegration'),
-        text: snapshotLoading || integrationLoading
-          ? t('common.loading')
-          : snapshotFailed || integration.isError || integrationUnknown
-            ? t('acceptance.statusUnknown')
-            : integrationConfirmed
-              ? t('acceptance.statusIntegrated')
-              : integrationRejected
-                ? t('acceptance.statusIntegrationRejected')
-                : integrationPrepared
-                  ? t('acceptance.statusIntegrationPending')
-                  : t('acceptance.statusIntegrationNotPrepared'),
-        tone: snapshotLoading || integrationLoading ? 'neutral' : snapshotFailed || integration.isError || integrationUnknown ? 'warning' : integrationConfirmed ? 'positive' : integrationRejected ? 'negative' : integrationPrepared ? 'warning' : 'neutral',
-        testId: integrationRejected && !snapshotFailed && !integration.isError ? 'acceptance-integration-rejected' : undefined,
-      },
-      {
-        key: 'acceptance', title: t('acceptance.stepAcceptance'),
-        text: completionConflict
-          ? t('acceptance.statusConflict')
-          : acceptanceLoading
-            ? t('common.loading')
-            : acceptanceUnknown
-              ? t('acceptance.statusUnknown')
-              : completionConfirmed
-                ? t('acceptance.statusCompleted')
-                : deliveryComplete || completionKnown
-                  ? t('acceptance.statusCompletionUnconfirmed')
-                  : t('acceptance.noCompletionReceipt'),
-        tone: completionConflict ? 'negative' : acceptanceUnknown ? 'warning' : acceptanceLoading ? 'neutral' : completionConfirmed ? 'positive' : deliveryComplete || completionKnown ? 'warning' : 'neutral',
-        testId: completionConflict ? 'acceptance-completion-conflict' : undefined,
       },
       // Team's closure receipt does not attest business sign-off or external receipt.
       { key: 'business', title: t('acceptance.businessConfirmation'), text: t('acceptance.unconfirmed'), tone: 'neutral' },
@@ -520,7 +536,7 @@ export function ProjectAcceptance({ project }: { project: string }) {
     detailView = (
       <section className="acceptance-detail" data-testid="acceptance-detail">
         <div className="acceptance-detail-bar">
-          <Typography.Text strong>{t('projectAcceptance.detailHeader')}</Typography.Text>
+          <h2 className="acceptance-detail-title">{selectedTitle}</h2>
           <div className="acceptance-detail-actions">
             <button
               type="button"
@@ -531,47 +547,129 @@ export function ProjectAcceptance({ project }: { project: string }) {
               {t('projectAcceptance.detailOpenTask')}
               <DisplayIcon icon={ArrowRightIcon} />
             </button>
-            <button
-              type="button"
-              className="acceptance-link-btn"
-              data-testid="acceptance-detail-back"
-              onClick={closeDetail}
-            >
-              <DisplayIcon icon={ArrowLeftIcon} />
-              {t('projectAcceptance.detailBack')}
-            </button>
+            {backToList}
           </div>
         </div>
 
-        <Card size="small" title={selectedTitle}>
-          <DeliverySteps steps={steps.filter((step) => showIntegration || step.key !== 'integration')} testId="acceptance-evidence-chain" />
-          {integrationId ? (
-            <Space wrap data-testid="acceptance-times">
-              <Typography.Text type="secondary">{t('acceptance.externalObserved')} <RecordedTime value={observedAt} /></Typography.Text>
-              <Typography.Text type="secondary">{t('acceptance.awrRecorded')} <RecordedTime value={recordedAt} /></Typography.Text>
-            </Space>
-          ) : null}
-          {integrationIsHistorical ? (
-            <Typography.Text type="secondary" data-testid="acceptance-integration-history">{t('acceptance.integrationHistorical')}</Typography.Text>
-          ) : null}
-          {acceptanceCriteria && acceptanceCriteria.length > 0 ? (
-            <div style={{ marginTop: token.margin }} data-testid="outcome-acceptance-requirements">
-              <Typography.Text strong>{t('acceptance.currentRequirements')}</Typography.Text>
-              <List size="small" dataSource={acceptanceCriteria} renderItem={(criterion) => <List.Item>{value(criterion)}</List.Item>} />
+        <Card className="acceptance-overview" data-testid="acceptance-evidence-chain">
+          <section className="obs-focus" data-tone={headline.tone === 'warning' || headline.tone === 'negative' ? 'attention' : 'normal'}>
+            <div className="obs-focus-label">{headline.title}</div>
+            <h2 className="obs-focus-title" data-testid={`delivery-step-${headline.key}`}>
+              <span data-testid={headline.testId}>{headline.text}</span>
+            </h2>
+            <p className="obs-focus-copy acceptance-context">
+              {contextSteps.map(step => (
+                <span key={step.key}>
+                  {step === reviewStep && reviewMethod ? null : <span className="acceptance-step-label">{step.title}</span>}
+                  <span data-testid={`delivery-step-${step.key}`}><span data-testid={step.testId}>{step.text}</span></span>
+                </span>
+              ))}
+            </p>
+            {integrationIsHistorical ? (
+              <div className="obs-focus-note" data-testid="acceptance-integration-history">{t('acceptance.integrationHistorical')}</div>
+            ) : null}
+          </section>
+
+          <div className="acceptance-basis">
+            <div>
+              <h3>{t('acceptance.evidenceChain')}</h3>
+              <DeliverySteps steps={steps} testId="acceptance-supporting-facts" />
+              {integrationId ? (
+                <div className="acceptance-times" data-testid="acceptance-times">
+                  <span>{t('acceptance.externalObserved')} <RecordedTime value={observedAt} /></span>
+                  <span>{t('acceptance.awrRecorded')} <RecordedTime value={recordedAt} /></span>
+                </div>
+              ) : null}
+            </div>
+            {acceptanceCriteria && acceptanceCriteria.length > 0 ? (
+              <div className="acceptance-requirements" data-testid="outcome-acceptance-requirements">
+                <h3>{t('acceptance.currentRequirements')}</h3>
+                <ul>{acceptanceCriteria.map((criterion, index) => <li key={index}>{value(criterion)}</li>)}</ul>
+              </div>
+            ) : null}
+          </div>
+          {simulatedReview ? (
+            <div className="acceptance-pnote" data-testid="acceptance-independent-note">
+              {t('projectAcceptance.independentNote')}
             </div>
           ) : null}
         </Card>
 
-        <OutcomeReviewHistory
-          key={`${project}:${workId}`}
-          project={project}
-          workId={workId}
-          stream={selectedWork.workstream_id}
-          currentRound={currentRound}
-          selectedRound={selectedRound ?? undefined}
-          onSelect={selectRound}
-          revoked={revoked}
-        />
+        <div className="acceptance-review-pair">
+          <OutcomeReviewHistory
+            key={`${project}:${workId}`}
+            project={project}
+            workId={workId}
+            stream={selectedWork.workstream_id}
+            currentRound={currentRound}
+            selectedRound={selectedRound ?? undefined}
+            onSelect={selectRound}
+            revoked={revoked}
+          />
+          <Card size="small" title={t('acceptance.reviewChanges')} data-testid={`acceptance-review-${selectedRound ?? 'none'}`}>
+            <Space direction="vertical" size={8} style={{ width: '100%' }}>
+              <Space style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
+                <Typography.Text>{t('outcomeReviews.selected')}</Typography.Text>
+                <Typography.Text>{selectedRound === currentRound ? currentVersionText : t('acceptance.historyVersions')} · {selectedReviewLabel}</Typography.Text>
+              </Space>
+              {selectedRound && selectedRound !== currentRound ? <Typography.Text type="secondary">{t('outcomeReviews.browsingEarlier')}</Typography.Text> : null}
+              {reviewCandidateCurrent == null ? (
+                <Typography.Text type="secondary" data-testid="acceptance-review-currentness">{missing}</Typography.Text>
+              ) : null}
+              {reviewIsHistorical ? <Tag color="warning">{t('acceptance.historical')}</Tag> : null}
+              <Typography.Text type="secondary">{t('acceptance.reviewChangeNote')}</Typography.Text>
+              {selectedRound === currentRound && completionKnown && completionReviewKind ? (
+                <Typography.Text type="secondary" data-testid="completion-independence">
+                  {completionReviewLabels[completionReviewKind ?? ''] ?? t('outcomeReviews.methodUnknown')}
+                </Typography.Text>
+              ) : null}
+              {at(reviewObject, ['evidence_provenance', 'author_self_report']) === true ? <Typography.Text type="secondary">{t('acceptance.selfReport')}</Typography.Text> : null}
+              {at(reviewObject, ['evidence_provenance', 'execution_consistency', 'independent_verification']) === false ? <Typography.Text type="secondary">{t('acceptance.nonIndependent')}</Typography.Text> : null}
+              {review.isError ? readError('acceptance-review-explanation-error')
+                : selectedRound && review.isPending ? loadingText
+                  : reviewObject ? (
+                    <>
+                      {reviewDecisions.map((decision, index) => (
+                        <Space direction="vertical" size={4} key={asText(at(decision, ['decision_id'])) ?? index} data-testid="review-explanation" style={{ width: '100%' }}>
+                          {humanApprovalForDecision(decision) !== null ? (
+                            <Typography.Text type="secondary" data-testid="decision-human-approval">
+                              {humanApprovalForDecision(decision) === false ? t('acceptance.noHumanApproval')
+                                : selectedRound !== currentRound || humanApproval === true ? t('acceptance.humanApproved')
+                                  : t('acceptance.unconfirmed')}
+                            </Typography.Text>
+                          ) : null}
+                          <Typography.Text strong>{t('acceptance.reviewReason')}</Typography.Text>
+                          <Typography.Paragraph ellipsis={{ rows: 4, expandable: true, symbol: t('acceptance.readMore') }} style={{ marginBottom: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                            {value(at(decision, ['reason']))}
+                          </Typography.Paragraph>
+                        </Space>
+                      ))}
+                      {reviewFindings.map((finding, index) => (
+                        <Space key={asText(at(finding, ['finding_key'])) ?? index} direction="vertical" size={4} style={{ width: '100%', overflowWrap: 'anywhere' }} data-testid="review-finding">
+                          <Space wrap>
+                            <Typography.Text strong>{t('acceptance.reviewFinding')}</Typography.Text>
+                            <Tag color={at(finding, ['severity']) === 'blocking' && at(finding, ['state']) === 'open' ? 'error' : 'default'}>{value(at(finding, ['severity']), 'severity')}</Tag>
+                            <Tag>{at(finding, ['state']) === 'open' ? t('acceptance.findingOpen') : value(at(finding, ['state']), 'state')}</Tag>
+                          </Space>
+                          <Typography.Text>{value(at(finding, ['summary']))}</Typography.Text>
+                          {asText(at(finding, ['criterion'])) ? <Typography.Text type="secondary">{t('acceptance.findingCriterion')}: {value(at(finding, ['criterion']))}</Typography.Text> : null}
+                          {(['given', 'when', 'then'] as const).map((part) => (
+                            asText(at(finding, ['counterexample', part])) ? (
+                              <Typography.Text key={part} type="secondary">
+                                {t(`acceptance.counterexample.${part}`)}: {value(at(finding, ['counterexample', part]))}
+                              </Typography.Text>
+                            ) : null
+                          ))}
+                        </Space>
+                      ))}
+                      {reviewDecisions.length === 0 && reviewFindings.length === 0 ? (
+                        <Typography.Text type="secondary">{t('acceptance.noReviewExplanation')}</Typography.Text>
+                      ) : null}
+                    </>
+                  ) : null}
+            </Space>
+          </Card>
+        </div>
 
         {verificationRows.length > 0 ? (
           <Card size="small" title={t('acceptance.verificationTitle')} data-testid="acceptance-verification">
@@ -589,70 +687,6 @@ export function ProjectAcceptance({ project }: { project: string }) {
             <Typography.Text type="secondary">{t('acceptance.verificationNote')}</Typography.Text>
           </Card>
         ) : null}
-
-        <Card size="small" title={t('acceptance.reviewChanges')} data-testid={`acceptance-review-${selectedRound ?? 'none'}`}>
-          <Space direction="vertical" size={8} style={{ width: '100%' }}>
-            <Space style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
-              <Typography.Text>{t('outcomeReviews.selected')}</Typography.Text>
-              <Typography.Text>{selectedRound === currentRound ? currentVersionText : t('acceptance.historyVersions')} · {selectedReviewLabel}</Typography.Text>
-            </Space>
-            {selectedRound && selectedRound !== currentRound ? <Typography.Text type="secondary">{t('outcomeReviews.browsingEarlier')}</Typography.Text> : null}
-            {reviewCandidateCurrent == null ? (
-              <Typography.Text type="secondary" data-testid="acceptance-review-currentness">{missing}</Typography.Text>
-            ) : null}
-            {reviewIsHistorical ? <Tag color="warning">{t('acceptance.historical')}</Tag> : null}
-            <Typography.Text type="secondary">{t('acceptance.reviewChangeNote')}</Typography.Text>
-            {selectedRound === currentRound && completionKnown && completionReviewKind ? (
-              <Typography.Text type="secondary" data-testid="completion-independence">
-                {completionReviewLabels[completionReviewKind ?? ''] ?? t('outcomeReviews.methodUnknown')}
-              </Typography.Text>
-            ) : null}
-            {at(reviewObject, ['evidence_provenance', 'author_self_report']) === true ? <Typography.Text type="secondary">{t('acceptance.selfReport')}</Typography.Text> : null}
-            {at(reviewObject, ['evidence_provenance', 'execution_consistency', 'independent_verification']) === false ? <Typography.Text type="secondary">{t('acceptance.nonIndependent')}</Typography.Text> : null}
-            {review.isError ? readError('acceptance-review-explanation-error')
-              : selectedRound && review.isPending ? loadingText
-                : reviewObject ? (
-                  <>
-                    {reviewDecisions.map((decision, index) => (
-                      <Space direction="vertical" size={4} key={asText(at(decision, ['decision_id'])) ?? index} data-testid="review-explanation" style={{ width: '100%' }}>
-                        {humanApprovalForDecision(decision) !== null ? (
-                          <Typography.Text type="secondary" data-testid="decision-human-approval">
-                            {humanApprovalForDecision(decision) === false ? t('acceptance.noHumanApproval')
-                              : selectedRound !== currentRound || humanApproval === true ? t('acceptance.humanApproved')
-                                : t('acceptance.unconfirmed')}
-                          </Typography.Text>
-                        ) : null}
-                        <Typography.Text strong>{t('acceptance.reviewReason')}</Typography.Text>
-                        <Typography.Paragraph ellipsis={{ rows: 4, expandable: true, symbol: t('acceptance.readMore') }} style={{ marginBottom: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                          {value(at(decision, ['reason']))}
-                        </Typography.Paragraph>
-                      </Space>
-                    ))}
-                    {reviewFindings.map((finding, index) => (
-                      <Space key={asText(at(finding, ['finding_key'])) ?? index} direction="vertical" size={4} style={{ width: '100%', overflowWrap: 'anywhere' }} data-testid="review-finding">
-                        <Space wrap>
-                          <Typography.Text strong>{t('acceptance.reviewFinding')}</Typography.Text>
-                          <Tag color={at(finding, ['severity']) === 'blocking' && at(finding, ['state']) === 'open' ? 'error' : 'default'}>{value(at(finding, ['severity']), 'severity')}</Tag>
-                          <Tag>{at(finding, ['state']) === 'open' ? t('acceptance.findingOpen') : value(at(finding, ['state']), 'state')}</Tag>
-                        </Space>
-                        <Typography.Text>{value(at(finding, ['summary']))}</Typography.Text>
-                        {asText(at(finding, ['criterion'])) ? <Typography.Text type="secondary">{t('acceptance.findingCriterion')}: {value(at(finding, ['criterion']))}</Typography.Text> : null}
-                        {(['given', 'when', 'then'] as const).map((part) => (
-                          asText(at(finding, ['counterexample', part])) ? (
-                            <Typography.Text key={part} type="secondary">
-                              {t(`acceptance.counterexample.${part}`)}: {value(at(finding, ['counterexample', part]))}
-                            </Typography.Text>
-                          ) : null
-                        ))}
-                      </Space>
-                    ))}
-                    {reviewDecisions.length === 0 && reviewFindings.length === 0 ? (
-                      <Typography.Text type="secondary">{t('acceptance.noReviewExplanation')}</Typography.Text>
-                    ) : null}
-                  </>
-                ) : null}
-          </Space>
-        </Card>
 
         {requiredDependencies.length > 0 ? (
           <Card size="small" title={t('acceptance.requiredWork')}>
@@ -722,6 +756,60 @@ export function ProjectAcceptance({ project }: { project: string }) {
     || coverage.roundsFailed > 0
     || coverage.overviewPartial
   );
+  const freshness = coverage.allSnapshotsFailed ? FAILED_FRESHNESS : derived.freshness;
+  const coverageFooter = (
+    <footer className="acceptance-coverage-footer" data-testid="acceptance-coverage">
+      <div data-testid="acceptance-from-works">
+        {t('projectAcceptance.coverageFromWorks', { count: coverage.snapshotsLoaded + coverage.knownEmpty, total: works.length })}
+      </div>
+      {freshness ? <FreshnessBadge freshness={freshness} /> : null}
+    </footer>
+  );
+  const readNotices = (
+    <>
+      {coverage.allSnapshotsFailed ? (
+        <Notice
+          tone="warning"
+          title={t('projectAcceptance.failedTitle')}
+          extra={<Button size="small" onClick={retryReads}>{t('projectAcceptance.retry')}</Button>}
+          className="acceptance-notice"
+        >
+          <span data-testid="acceptance-failed">{t('projectAcceptance.failedDescription')}</span>
+        </Notice>
+      ) : null}
+
+      {isPartial ? (
+        <Notice
+          tone="warning"
+          title={t('projectAcceptance.partialTitle')}
+          extra={<Button size="small" onClick={retryReads}>{t('projectAcceptance.retry')}</Button>}
+          className="acceptance-notice"
+        >
+          <span data-testid="acceptance-partial">
+            {requestedWork === null ? t('projectAcceptance.partialDescription') : t('acceptance.readFailed')}
+          </span>
+        </Notice>
+      ) : null}
+    </>
+  );
+
+  if (requestedWork !== null) {
+    return (
+      <div className="acceptance-page" data-testid="acceptance-page">
+        {detailView ?? (
+          <>
+            {backToList}
+            <div role="status" className="acceptance-state" data-testid="acceptance-unavailable">
+              {t('projectAcceptance.unavailable')}
+            </div>
+          </>
+        )}
+        {readNotices}
+        {coverageFooter}
+      </div>
+    );
+  }
+
   const showUnknown = !coverage.snapshotsLoading && !coverage.allSnapshotsFailed && !isPartial && coverage.hasUnknownFacts;
 
   const commonUnknownIntegration = showUnknown && visibleRows.length > 1
@@ -743,8 +831,10 @@ export function ProjectAcceptance({ project }: { project: string }) {
       cells: [
         <div>
           <div className="acceptance-task-title">{titleText}</div>
-          <div className="acceptance-sm">{ownerText}</div>
-          {row.hasClosureRecord ? <div className="acceptance-sm">{t('projectAcceptance.closureRecord')}</div> : null}
+          <div className="acceptance-sm">
+            {ownerText}
+            {row.hasClosureRecord ? ` · ${t('projectAcceptance.closureRecord')}` : null}
+          </div>
         </div>,
         formatVersion(row, t),
         row.checks.length > 0 ? (
@@ -785,7 +875,7 @@ export function ProjectAcceptance({ project }: { project: string }) {
     return (
       <button
         type="button"
-        className="acceptance-lead-link"
+        className="obs-filter-option acceptance-lead-link"
         data-testid={`acceptance-summary-${filter}`}
         aria-pressed={activeDetail === filter}
         onClick={() => selectFilter(filter)}
@@ -795,63 +885,11 @@ export function ProjectAcceptance({ project }: { project: string }) {
     );
   };
 
-  const sep = t('projectAcceptance.leadSeparator');
-  const sectionCount = activeCountSlice.count === null ? (
-    <span data-testid="acceptance-section-count">—</span>
-  ) : (
-    <button
-      type="button"
-      className="acceptance-count-link"
-      data-testid="acceptance-section-count"
-      onClick={() => selectFilter(activeDetail)}
-    >
-      {activeCountSlice.count}
-    </button>
-  );
-
-  const freshness = coverage.allSnapshotsFailed ? FAILED_FRESHNESS : derived.freshness;
+  const sectionCount = <span data-testid="acceptance-section-count">{activeCountSlice.count ?? '—'}</span>;
 
   return (
     <div className="acceptance-page" data-testid="acceptance-page">
-      {requestedWork !== null && !selectedWork ? (
-        <div role="status" className="acceptance-state" data-testid="acceptance-unavailable">
-          {t('projectAcceptance.unavailable')}
-        </div>
-      ) : null}
-
-      {detailView}
-
-      {coverage.allSnapshotsFailed ? (
-        <Notice
-          tone="warning"
-          title={t('projectAcceptance.failedTitle')}
-          extra={<Button size="small" onClick={retryReads}>{t('projectAcceptance.retry')}</Button>}
-          className="acceptance-notice"
-        >
-          <span data-testid="acceptance-failed">{t('projectAcceptance.failedDescription')}</span>
-        </Notice>
-      ) : null}
-
-      {isPartial ? (
-        <Notice
-          tone="warning"
-          title={t('projectAcceptance.partialTitle')}
-          extra={<Button size="small" onClick={retryReads}>{t('projectAcceptance.retry')}</Button>}
-          className="acceptance-notice"
-        >
-          <span data-testid="acceptance-partial">{t('projectAcceptance.partialDescription')}</span>
-        </Notice>
-      ) : null}
-
-      {showUnknown ? (
-        <Notice
-          tone="info"
-          title={t(commonUnknownIntegration ? 'projectAcceptance.integrationUnconfirmed' : 'projectAcceptance.unknownTitle')}
-          className="acceptance-notice"
-        >
-          <span data-testid="acceptance-unknown">{t('projectAcceptance.unknownDescription')}</span>
-        </Notice>
-      ) : null}
+      {readNotices}
 
       <p className="acceptance-lead" data-testid="acceptance-lead">
         {coverage.snapshotsLoading ? (
@@ -865,23 +903,25 @@ export function ProjectAcceptance({ project }: { project: string }) {
               counts.total.count,
               t('projectAcceptance.leadTotal', { count: counts.total.count }),
             )}
-            <span className="acceptance-lead-rest">
-              {sep}
-              {renderLeadCount('approved', counts.approved.count, t('projectAcceptance.leadApproved', { count: counts.approved.count ?? '—' }))}
-              {sep}
-              {renderLeadCount('open', counts.open.count, t('projectAcceptance.leadOpen', { count: counts.open.count ?? '—' }))}
-              {sep}
-              {renderLeadCount('rejected', counts.rejected.count, t('projectAcceptance.leadRejected', { count: counts.rejected.count ?? '—' }))}
-            </span>
+            {renderLeadCount('approved', counts.approved.count, t('projectAcceptance.leadApproved', { count: counts.approved.count ?? '—' }))}
+            {renderLeadCount('open', counts.open.count, t('projectAcceptance.leadOpen', { count: counts.open.count ?? '—' }))}
+            {renderLeadCount('rejected', counts.rejected.count, t('projectAcceptance.leadRejected', { count: counts.rejected.count ?? '—' }))}
           </>
         )}
       </p>
+
+      {showUnknown ? (
+        <p className="acceptance-unknown" data-testid="acceptance-unknown">
+          <span>{t(commonUnknownIntegration ? 'projectAcceptance.integrationUnconfirmed' : 'projectAcceptance.unknownTitle')}</span>
+          {' '}{t('projectAcceptance.unknownDescription')}
+        </p>
+      ) : null}
 
       <Section
         className="acceptance-section"
         title={t('projectAcceptance.sectionTitle')}
         count={coverage.snapshotsLoading ? undefined : sectionCount}
-        extra={activeDetail !== 'all' ? (
+        extra={activeDetail !== 'all' && (counts.total.count === null || coverage.paginated) ? (
           <button
             type="button"
             className="acceptance-link-btn"
@@ -957,12 +997,7 @@ export function ProjectAcceptance({ project }: { project: string }) {
         </div>
       </Section>
 
-      <footer className="acceptance-coverage-footer" data-testid="acceptance-coverage">
-        <div data-testid="acceptance-from-works">
-          {t('projectAcceptance.coverageFromWorks', { count: coverage.snapshotsLoaded + coverage.knownEmpty, total: works.length })}
-        </div>
-        {freshness ? <FreshnessBadge freshness={freshness} /> : null}
-      </footer>
+      {coverageFooter}
     </div>
   );
 }

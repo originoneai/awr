@@ -172,7 +172,7 @@ export function LoginPage() {
           <h1 id="login-heading" className="login-title">
             {t('login.title')}
           </h1>
-          <p className="login-subtitle">{t('login.subtitle')}</p>
+          <p className="login-subtitle">{t(returnTarget === '/workbench' ? 'login.subtitle' : 'login.passphraseHelp')}</p>
 
           {ssoErrorMessage ? (
             <Alert
@@ -258,7 +258,7 @@ export function LoginPage() {
                 </p>
               ) : null}
               <p id="login-passphrase-help" className="login-help-text">
-                {t('login.passphraseHelp')}
+                {t('accessFocus.passphraseHelp')}
               </p>
             </div>
 
@@ -271,10 +271,6 @@ export function LoginPage() {
               {login.isPending ? t('login.submitting') : t('account.loginSubmit')}
             </button>
           </form>
-
-          <p className="login-footnote">
-            {providers.length > 0 ? t('login.footnoteWithSso') : t('login.footnotePassphraseOnly')}
-          </p>
         </section>
       </main>
     </div>

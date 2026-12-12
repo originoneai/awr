@@ -2,7 +2,7 @@ import { type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useSearchParams } from 'react-router';
 import type { ChainNode } from '../../core/overview';
-import { absoluteTimeText } from '../../core/observation';
+import { absoluteTimeText, readableNarrative } from '../../core/observation';
 import { PerspectiveLimitationNote } from '../../lib/perspective/PerspectiveLimitationNote';
 import { projectPath } from '../../lib/project-path';
 import type {
@@ -34,6 +34,7 @@ import {
   type DataTableRow,
 } from '../display';
 import {
+  CircleHelpIcon,
   ArrowLeftIcon,
   ArrowRightIcon,
 } from '../icons/prototype-icons';
@@ -84,6 +85,7 @@ export function DepartmentWorkbench({ model, freshness, referenceUnixMs, state }
 
   const activeChainIndex = validIndex(searchParams.get('chain'), model.chains.length);
   const activeChain: PortfolioChainFact | undefined = model.chains[activeChainIndex];
+  const chainAction = activeChain?.cta;
   const activeTab = ['units', 'waits', 'lessons'].includes(searchParams.get('tab') ?? '')
     ? searchParams.get('tab')!
     : 'units';
@@ -104,6 +106,24 @@ export function DepartmentWorkbench({ model, freshness, referenceUnixMs, state }
       : item.kind === 'assignment' ? 'handoff' : item.kind;
     const params = new URLSearchParams({ scope: item.project_key, item: item.id, kind });
     navigate('/inbox?' + params, { state: { from: '/workbench?' + searchParams } });
+  }
+
+  function pendingRow(item: PortfolioPendingItem, index: number) {
+    const safe = (value: string | null) => value?.trim() ? readableNarrative(value.trim(), i18n.language) : null;
+    const title = safe(item.title) ?? t('workbench.home.unnamedPending');
+    const age = item.days != null && item.days > 0 && Number.isFinite(item.days)
+      ? t('plan.detail.focus.days', { count: item.days }) : null;
+    const source = [safe(item.project_title), safe(item.from), age].filter(Boolean).join(' · ');
+    const description = safe(item.description);
+    return {
+      key: item.id + index,
+      title,
+      meta: <>
+        {description && description !== title ? <span className="obs-workbench-reason">{description}</span> : null}
+        {source}
+      </>,
+      onOpen: item.id && item.project_key ? () => openPendingItem(item) : undefined,
+    };
   }
 
   function projectMetaText(row: DepartmentProjectRow): string {
@@ -341,13 +361,7 @@ export function DepartmentWorkbench({ model, freshness, referenceUnixMs, state }
           : () => navigate(projectPath(wait.project_key)),
       };
     }
-    const pending = item as PortfolioPendingItem;
-    return {
-      key: `pending-${pending.id}-${index}`,
-      title: workbenchDisplayText(pending.title, t('workbench.home.unnamedPending')),
-      meta: pending.from ?? pending.project_title ?? t('workbench.home.taskOpenFallback'),
-      onOpen: pending.id && pending.project_key ? () => openPendingItem(pending) : undefined,
-    };
+    return pendingRow(item as PortfolioPendingItem, index);
   }
 
   let detailContent: ReactNode;
@@ -507,6 +521,12 @@ export function DepartmentWorkbench({ model, freshness, referenceUnixMs, state }
         data-block="instrument"
         aria-label={t('workbench.department.heading')}
       >
+        {model.pending.items.length && detailMetric?.id !== 'pending' ? (
+          <section className="obs-workbench-pending">
+            <h2><CircleHelpIcon size={18} strokeWidth={1.5} aria-hidden />{t('workbench.today.group.decide')}</h2>
+            <RowList items={model.pending.items.map(pendingRow)} flush />
+          </section>
+        ) : null}
         <div className="obs-workbench-verdict-top" data-health={model.verdict.health}>
           <div className="obs-workbench-verdict">
             <span
@@ -536,16 +556,13 @@ export function DepartmentWorkbench({ model, freshness, referenceUnixMs, state }
             onOpen: metric.count === null ? undefined : () => updateParams({ detail: metric.id, tab: null }),
           }))}
         />
-        <div className="obs-workbench-body">
+        {activeChain ? <div className="obs-workbench-body">
           <Chain
             nodes={chainNodes}
             header={(
               <div className="obs-workbench-chain-head">
                 <h2>{t('workbench.home.chainTitle')}</h2>
-                {model.chains.length > 0 ? (
-                  <span className="obs-tag">{t('workbench.home.chainCount', { count: model.chains.length })}</span>
-                ) : null}
-                {model.chains.length > 0 ? (
+                {model.chains.length > 1 ? (
                   <SegmentedControl
                     className="obs-workbench-chain-switch"
                     label={t('workbench.home.chainGroup')}
@@ -556,46 +573,25 @@ export function DepartmentWorkbench({ model, freshness, referenceUnixMs, state }
                 ) : null}
               </div>
             )}
-            empty={(
-              <div className="obs-workbench-calm">
-                <div>
-                  <strong>{t('workbench.home.emptyChainTitle')}</strong>
-                  <p>{t('workbench.home.emptyChainDescription')}</p>
-                </div>
-              </div>
-            )}
             present={presentChainNode}
             onOpen={openChainNode}
-            footer={activeChain ? (
+            footer={(
               <>
                 <span>{activeChain.footer}</span>
-                {activeChain.cta ? (
+                {chainAction && !activeChain.nodes.some((node) => node.to === chainAction.to) ? (
                   <button
                     type="button"
                     className="obs-workbench-chain-cta"
-                    onClick={() => navigate(activeChain.cta!.to)}
+                    onClick={() => navigate(chainAction.to)}
                   >
-                    {activeChain.cta.label}
+                    {chainAction.label}
                     <DisplayIcon icon={ArrowRightIcon} />
                   </button>
                 ) : null}
               </>
-            ) : undefined}
+            )}
           />
-          <aside className="obs-workbench-pending">
-            <h2>{t('workbench.today.group.decide')}</h2>
-            <RowList
-              items={model.pending.items.map((item, index) => ({
-                key: item.id + index,
-                title: item.title || t('workbench.home.unnamedPending'),
-                meta: [item.project_title, item.from, item.description].filter(Boolean).join(' · '),
-                onOpen: item.id && item.project_key ? () => openPendingItem(item) : undefined,
-              }))}
-              empty={<EmptyState title={t(model.pending.count === null
-                ? 'workbench.home.railUnknownTitle' : 'workbench.home.railEmptyTitle')} />}
-            />
-          </aside>
-        </div>
+        </div> : null}
       </section>
       <div data-block="detail">{detailContent}</div>
     </div>

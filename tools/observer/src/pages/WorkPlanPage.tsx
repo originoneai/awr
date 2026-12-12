@@ -11,7 +11,7 @@ import { DataTable, type DataTableRow } from '../components/display/DataTable';
 import { Notice } from '../components/display/Notice';
 import { Section } from '../components/display/Section';
 import { TaskStatusTag } from '../components/display/StatusTag';
-import { ChevronDownIcon, ChevronRightIcon, SplitIcon } from '../components/icons/prototype-icons';
+import { ChevronDownIcon, ChevronRightIcon } from '../components/icons/prototype-icons';
 import type { ProjectListModel } from '../components/projects/project-list-model';
 import { mergeProjectFreshness } from '../components/projects/project-overview-model';
 import {
@@ -20,6 +20,7 @@ import {
   WORK_PLAN_FILTERS,
   type WorkPlanFilterId,
   type WorkPlanPendingBreakdown,
+  type WorkPlanTaskRow,
 } from '../components/projects/work-plan-model';
 import { ObservationForbidden } from '../components/states';
 import {
@@ -241,6 +242,17 @@ export function WorkPlanPage({ project }: { project: string }) {
   // Pending breakdown callout
   const pendingBreakdown = derived.pendingBreakdown;
 
+  const queryLower = searchText.trim().toLocaleLowerCase();
+  const showSearch = Boolean(searchText) || derived.allTasks.length > 30;
+  const matchesSearch = (task: WorkPlanTaskRow) =>
+    task.title?.toLocaleLowerCase().includes(queryLower) || task.id.toLocaleLowerCase().includes(queryLower);
+  const groups = queryLower ? derived.visibleGroups.flatMap((group) => {
+    const visibleTasks = group.visibleTasks.filter(matchesSearch);
+    const totalCount = group.totalCount === null ? null : group.allTasks.filter(matchesSearch).length;
+    return visibleTasks.length ? [{ ...group, visibleTasks, totalCount }] : [];
+  }) : derived.visibleGroups;
+  const showProgress = groups.some((group) => group.counts !== null);
+
   // Grouped-by-workstream body
   let groupedBody: ReactNode;
   if (isEmpty) {
@@ -249,14 +261,14 @@ export function WorkPlanPage({ project }: { project: string }) {
         {t('workPlan.emptyDescription')}
       </div>
     );
-  } else if (derived.visibleGroups.length === 0) {
+  } else if (groups.length === 0) {
     groupedBody = (
       <div className="work-plan-empty" data-testid="work-plan-filter-empty">
-        {t('workPlan.filterEmpty')}
+        {queryLower ? t('dependencyFocus.planNoMatches') : t('workPlan.filterEmpty')}
       </div>
     );
   } else {
-    groupedBody = derived.visibleGroups.map((group) => {
+    groupedBody = groups.map((group) => {
       const groupTitle = group.id === '__ungrouped__'
         ? t('workPlan.unnamedWorkstream')
         : workLabel(group.title ?? group.id, {
@@ -270,15 +282,8 @@ export function WorkPlanPage({ project }: { project: string }) {
       const STATUS_PRIORITY: Record<string, number> = {
         returned: 0, review: 1, waiting: 2, stalled: 3, running: 4, ready: 5, planned: 6, claimed: 7, verified: 8, unknown: 9,
       };
-      const queryLower = searchText.trim().toLocaleLowerCase();
-      const filteredTasks = group.visibleTasks.filter((task) => {
-        if (!queryLower) return true;
-        const title = (task.title ?? '').toLocaleLowerCase();
-        return title.includes(queryLower) || task.id.toLocaleLowerCase().includes(queryLower);
-      });
-      const orderedTasks = isLargeGroup
-        ? [...filteredTasks].sort((a, b) => (STATUS_PRIORITY[a.status] ?? 9) - (STATUS_PRIORITY[b.status] ?? 9))
-        : filteredTasks;
+      const orderedTasks = [...group.visibleTasks].sort((a, b) =>
+        (STATUS_PRIORITY[a.status] ?? 9) - (STATUS_PRIORITY[b.status] ?? 9));
       const currentPage = Math.min(
         groupPages[group.id] ?? 1,
         Math.max(1, Math.ceil(orderedTasks.length / PLAN_PAGE_SIZE)),
@@ -286,8 +291,10 @@ export function WorkPlanPage({ project }: { project: string }) {
       const pageTasks = isLargeGroup && orderedTasks.length > PLAN_PAGE_SIZE
         ? orderedTasks.slice((currentPage - 1) * PLAN_PAGE_SIZE, currentPage * PLAN_PAGE_SIZE)
         : orderedTasks;
-      const showOwnerCol = !isLargeGroup || pageTasks.some((task) => Boolean(task.ownerName));
-      const showNextCol = !isLargeGroup || pageTasks.some((task) => Boolean(task.nextStep));
+      const [first] = group.allTasks;
+      const sharedOwner = first?.ownerId && first.ownerName && group.allTasks.every(
+        (task) => task.ownerId === first.ownerId && task.ownerName === first.ownerName,
+      ) ? first.ownerName : null;
       const rows: DataTableRow[] = pageTasks.map((task) => {
         const titleText = task.title
           ? workLabel(task.title, { language, recordedTitle: true }).text
@@ -297,34 +304,21 @@ export function WorkPlanPage({ project }: { project: string }) {
           : null;
 
         const cells = [
-          <span className="work-plan-task-title">{titleText}</span>,
+          <div className="work-plan-task">
+            <span className="work-plan-task-title">{titleText}</span>
+            {!sharedOwner ? (
+              <span className="work-plan-owner" data-testid={`plan-owner-${task.id}`}>
+                {task.ownerName ? t('dependencyFocus.planOwner', { name: task.ownerName }) : t('common.notProvided')}
+              </span>
+            ) : null}
+            {nextText && nextText !== titleText ? (
+              <span className="work-plan-next" data-testid={`plan-next-${task.id}`}>{nextText}</span>
+            ) : null}
+          </div>,
           <span data-testid={`plan-status-${task.id}`}>
             <TaskStatusTag status={task.status} live={task.agentActive === true} />
           </span>,
         ];
-        if (showOwnerCol) {
-          cells.push(
-            task.ownerName ? (
-              <div className="work-plan-owner" data-testid={`plan-owner-${task.id}`}>
-                <span className="work-plan-avatar" aria-hidden="true">{task.ownerName.slice(0, 1)}</span>
-                {task.ownerName}
-              </div>
-            ) : (
-              <span className="work-plan-dim" data-testid={`plan-owner-${task.id}`}>
-                {t('common.notProvided')}
-              </span>
-            ),
-          );
-        }
-        if (showNextCol) {
-          cells.push(
-            nextText ? (
-              <span className="work-plan-next" data-testid={`plan-next-${task.id}`}>{nextText}</span>
-            ) : (
-              <span className="work-plan-dim" data-testid={`plan-next-${task.id}`}>—</span>
-            ),
-          );
-        }
         return {
           key: task.id,
           testId: `work-plan-row-${task.id}`,
@@ -334,10 +328,8 @@ export function WorkPlanPage({ project }: { project: string }) {
         };
       });
       const tableColumns = [
-        { key: 'task', width: showOwnerCol || showNextCol ? '42%' : undefined },
-        { key: 'status', width: 164 },
-        ...(showOwnerCol ? [{ key: 'owner', width: 128, hideOnSmall: true }] : []),
-        ...(showNextCol ? [{ key: 'next', hideOnSmall: true }] : []),
+        { key: 'task' },
+        { key: 'status', width: language.startsWith('zh') ? 112 : 148, align: 'right' as const },
       ];
 
       return (
@@ -369,27 +361,16 @@ export function WorkPlanPage({ project }: { project: string }) {
                   : t('workPlan.itemCountUnknown')}
               </span>
             )}
+            {sharedOwner ? (
+              <span className="work-plan-owner" data-testid={`workstream-owner-${group.id}`}>
+                {t('dependencyFocus.planOwner', { name: sharedOwner })}
+              </span>
+            ) : null}
             {group.counts !== null ? (
               <CompletionBar counts={group.counts} showSummary={false} />
-            ) : (
-              <span className="work-plan-group-unknown" data-testid={`workstream-bar-unknown-${group.id}`}>
-                {t('workPlan.completionUnknown')}
-              </span>
-            )}
+            ) : null}
           </div>
           <div className="work-plan-table">
-            {isLargeGroup ? (
-              <div className="work-plan-search-bar" data-testid="work-plan-search-bar">
-                <Input
-                  size="small"
-                  allowClear
-                  value={searchText}
-                  onChange={(e) => { rememberPlan(e.target.value, {}); }}
-                  placeholder={t('workPlan.searchPlaceholder')}
-                  className="work-plan-search-input"
-                />
-              </div>
-            ) : null}
             <DataTable
               columns={tableColumns}
               rows={rows}
@@ -433,20 +414,18 @@ export function WorkPlanPage({ project }: { project: string }) {
       {showUnknownNotice ? (
         <Notice
           tone="info"
-          title={t('workPlan.unknownTitle')}
           className="work-plan-notice"
         >
-          <span data-testid="work-plan-unknown">{t('workPlan.unknownDescription')}</span>
+          <span data-testid="work-plan-unknown">{t('dependencyFocus.planUnknown')}</span>
         </Notice>
       ) : null}
 
       {pendingBreakdown ? (
-        <div className="work-plan-callout" data-testid="work-plan-pending-callout" role="status">
-          <SplitIcon size={18} className="work-plan-callout-icon" aria-hidden="true" />
-          <div className="work-plan-callout-body">
-            <b className="work-plan-callout-lead">{t('workPlan.pendingBreakdown.lead')}</b>
+        <section className="obs-focus work-plan-callout" data-tone="personal" data-testid="work-plan-pending-callout" role="status">
+          <h2 className="obs-focus-title">{t('dependencyFocus.planApproval')}</h2>
+          <p className="obs-focus-copy">
             {formatPendingBreakdownDetail(pendingBreakdown, t, language, nowUnixMs, displayTimeZone)}
-          </div>
+          </p>
           <button
             type="button"
             className="work-plan-callout-btn"
@@ -455,21 +434,22 @@ export function WorkPlanPage({ project }: { project: string }) {
           >
             {t('workPlan.pendingBreakdown.open')}
           </button>
-        </div>
+        </section>
       ) : null}
 
       <div className="work-plan-filters" data-testid="work-plan-filters">
         <div className="work-plan-segment" role="group" aria-label={t('workPlan.filterLabel')}>
           {WORK_PLAN_FILTERS.map((filterId) => {
             const detail = derived.filters[filterId];
-            const countText = detail.count === null ? '—' : String(detail.count);
+            const count = detail.count !== null && queryLower ? detail.items.filter(matchesSearch).length : detail.count;
+            const countText = count === null ? '—' : String(count);
             return (
               <button
                 key={filterId}
                 type="button"
                 className="work-plan-segment-option"
                 data-testid={`work-plan-filter-${filterId}`}
-                data-count={detail.count ?? undefined}
+                data-count={count ?? undefined}
                 aria-pressed={activeFilter === filterId ? 'true' : 'false'}
                 onClick={() => setFilter(filterId)}
               >
@@ -496,13 +476,24 @@ export function WorkPlanPage({ project }: { project: string }) {
           </button>
         ) : null}
 
-        <CompletionLegend />
+        {showProgress ? <CompletionLegend /> : null}
+        {showSearch ? (
+          <Input
+            allowClear
+            value={searchText}
+            onChange={(e) => rememberPlan(e.target.value, {})}
+            aria-label={t('dependencyFocus.planSearch')}
+            placeholder={t('dependencyFocus.planSearch')}
+            className="work-plan-search-input"
+            data-testid="work-plan-search-bar"
+          />
+        ) : null}
       </div>
 
       <div
         data-testid="plan-progress-table"
         data-filter={activeFilter}
-        data-visible-count={derived.totalVisibleTasks}
+        data-visible-count={groups.reduce((total, group) => total + group.visibleTasks.length, 0)}
       >
         <Section
           title={t('workPlan.byWorkstreamTitle')}
@@ -516,7 +507,7 @@ export function WorkPlanPage({ project }: { project: string }) {
         const pendingProposals = (planningQuery.data?.result.data?.items ?? []).filter((item) =>
           item.state === 'awaiting_review' || item.state === 'rejected' || item.state === 'submitted' || item.state === 'pending',
         ).length;
-        const hasPendingDiagnostics = pendingProposals > 0 || pendingBreakdown !== null;
+        const hasPendingDiagnostics = planningQuery.isError || planningQuery.data?.result.data?.items.some((item) => item.state === 'rejected') === true;
         const isOpen = diagnosticsExpanded ?? hasPendingDiagnostics;
         return (
           <section className="work-plan-diagnostics" data-testid="work-plan-observations">

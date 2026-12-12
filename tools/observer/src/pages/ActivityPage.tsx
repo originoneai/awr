@@ -6,7 +6,6 @@ import { Link, useNavigate, useSearchParams } from 'react-router';
 
 import { AdminProject } from './AdminProject';
 import { DataTable, type DataTableRow } from '../components/display/DataTable';
-import { KeyValueTable } from '../components/display/KeyValueTable';
 import { Notice } from '../components/display/Notice';
 import { PageHeader } from '../components/display/PageHeader';
 import { SegmentedControl } from '../components/display/SegmentedControl';
@@ -189,6 +188,14 @@ function ProjectAudit({ project, name }: { project: string; name: string }) {
   const noMatch = activity.hasNextPage || activity.isError ? 'activity.morePossible'
     : searchName || date ? 'activity.noMatch' : 'activity.empty';
 
+  function eventResult(event: OperationEvent) {
+    const result = statusWord(event.result, { language, field: 'result' });
+    return {
+      text: event.result === 'unknown' ? t('activity.unknownResult') : result.text,
+      attention: !result.known || event.result === 'unknown' || result.tone === 'negative' || result.tone === 'warning',
+    };
+  }
+
   const tableRows: DataTableRow[] = events.map((event, index) => {
     const task = taskFor(event.work_id);
     const validTime = Number.isFinite(event.created_at_unix_ms);
@@ -198,16 +205,21 @@ function ProjectAudit({ project, name }: { project: string; name: string }) {
     const exact = validTime ? absoluteTimeText(event.created_at_unix_ms, { language, timeZone }).text : undefined;
     const actor = actorText(event);
     const action = operationWord(event.action, { language }).text;
-    const actionText = event.result === 'unknown' ? `${action} · ${t('activity.unknownResult')}` : action;
+    const result = eventResult(event);
     const workText = event.work_id ? task?.title ?? t('activity.unregisteredTask') : t('activity.wholeProject');
     return {
       key: event.id || `activity-row-${index}`,
       onOpen: task ? () => navigate(task.href) : undefined,
       cells: [
         event.id ? <button className="activity-action activity-time" type="button" aria-haspopup="dialog"
-          title={exact} onClick={() => toggleEvent(event.id!)}>{when}</button> : <span className="activity-time">{when}</span>,
+          aria-label={`${when} · ${t('activity.detail')}`} title={exact} onClick={() => toggleEvent(event.id!)}>{when}</button> : <span className="activity-time">{when}</span>,
         <span className="activity-actor">{actor}</span>,
-        <span>{actionText}</span>,
+        <span className="activity-operation">
+          {action}
+          {result.attention || kind === 'requests' ? (
+            <span className="activity-result" data-attention={result.attention}>{result.text}</span>
+          ) : null}
+        </span>,
         task ? (
           <Link className="activity-task-link" to={task.href} title={task.title}>{task.title}</Link>
         ) : <span className="activity-task-empty">{workText}</span>,
@@ -223,22 +235,22 @@ function ProjectAudit({ project, name }: { project: string; name: string }) {
       ? compactTimeText(event.created_at_unix_ms, { language, nowUnixMs, timeZone })
       : t('activity.timeNotRecorded');
     const exact = validTime ? absoluteTimeText(event.created_at_unix_ms, { language, timeZone }).text : undefined;
-    const result = statusWord(event.result, { language, field: 'result' }).text;
+    const result = eventResult(event);
     const unknown = describeUnknown({ result: event.result, unknown_means: firstPage?.unknown_means, language });
     return (
       <div data-testid="activity-event-detail">
-        {unknown.isUnknown ? (
-          <Notice tone="warning" title={t('activity.unknownResult')}>
-            <span data-testid="activity-unknown-result">{unknown.disclosure}</span>
-          </Notice>
-        ) : null}
-        <KeyValueTable items={[
-          { key: 'actor', label: t('activity.detailActor'), value: <span data-testid="activity-event-actor">{actorText(event)}</span> },
-          { key: 'action', label: t('activity.action'), value: <span data-testid="activity-event-action">{action}</span> },
-          { key: 'work', label: t('activity.detailWork'), value: <span data-testid="activity-event-work">{event.work_id ? task?.title ?? t('activity.unregisteredTask') : t('activity.wholeProject')}</span> },
-          { key: 'result', label: t('activity.detailResult'), value: <span data-testid="activity-event-result">{result}</span> },
-          { key: 'time', label: t('activity.detailTime'), value: <span data-testid="activity-event-time" title={exact}>{exact ?? when}</span> },
-        ]} />
+        <section className="obs-focus" data-tone={result.attention ? 'attention' : 'normal'}>
+          <div className="obs-focus-label" data-testid="activity-event-result">{result.text}</div>
+          <h2 className="obs-focus-title" data-testid="activity-event-action">{action}</h2>
+          <p className="obs-focus-copy" data-testid="activity-event-work">
+            {event.work_id ? task?.title ?? t('activity.unregisteredTask') : t('activity.wholeProject')}
+          </p>
+          {unknown.isUnknown ? <p className="obs-focus-note" data-testid="activity-unknown-result">{unknown.disclosure}</p> : null}
+        </section>
+        <div className="activity-attribution">
+          <span data-testid="activity-event-actor">{actorText(event)}</span>
+          <span data-testid="activity-event-time" title={exact}>{exact ?? when}</span>
+        </div>
         {task ? <div className="activity-detail-outcome"><Link data-testid="activity-event-outcome-link" to={task.href}>{t('activity.openOutcome')} →</Link></div> : null}
       </div>
     );
@@ -275,26 +287,26 @@ function ProjectAudit({ project, name }: { project: string; name: string }) {
   return (
     <div className="activity-page" data-testid="page-activity">
       <PageHeader title={t('activity.title')} subtitle={name} />
-      {showSearch || category !== 'all' ? <div className="activity-filters">
-        <SegmentedControl
-          className="activity-segment"
-          optionClassName="activity-segment-option"
-          label={t('activity.category')}
-          value={category}
-          options={categoryOptions}
-          onChange={changeCategory}
-          testId="activity-category-filter"
-        />
-        {showSearch && <>
-          <Input aria-label={t('activity.findPerson')} placeholder={t('activity.findPerson')} allowClear
-            value={person} onChange={(e) => setPerson(e.target.value)} />
-          <Input type="date" aria-label={t('activity.findDate')} value={date} onChange={(e) => setDate(e.target.value)} />
-        </>}
-      </div> : null}
       <Section
-        title={t('activity.sectionTitle')}
-        extra={activity.data ? <span className="obs-section-count activity-section-count">{events.length}</span> : undefined}
+        title={kind === 'requests' ? t('recordFocus.accessHistory') : t('activity.sectionTitle')}
+        count={activity.data ? events.length : undefined}
         className="activity-section"
+        extra={showSearch || category !== 'all' ? <div className="activity-filters">
+          <SegmentedControl
+            className="activity-segment"
+            optionClassName="activity-segment-option"
+            label={t('activity.category')}
+            value={category}
+            options={categoryOptions}
+            onChange={changeCategory}
+            testId="activity-category-filter"
+          />
+          {showSearch && <div className="activity-search">
+            <Input aria-label={t('activity.findPerson')} placeholder={t('activity.findPerson')} allowClear
+              value={person} onChange={(e) => setPerson(e.target.value)} />
+            <Input type="date" aria-label={t('activity.findDate')} value={date} onChange={(e) => setDate(e.target.value)} />
+          </div>}
+        </div> : null}
       >
         {initialLoading ? <StateMessage testId="activity-loading">{t('activity.readLoading')}</StateMessage>
           : initialFailure ? (

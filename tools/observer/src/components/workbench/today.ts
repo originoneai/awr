@@ -13,12 +13,14 @@ export interface Question {
   source: string | null;
   text?: string | null;
   impact?: string | null;
+  since?: number | null;
 }
 
 export interface Missing {
   key: string;
   kind: WaitKind;
   what?: string | null;
+  since?: number | null;
   providerTitle?: string | null;
   suppliers: (string | null)[];
 }
@@ -174,7 +176,10 @@ export function buildToday(projects: TodayProject[]) {
       if (source && item.questions.some((other) => other.kind === kind && other.source === source)) continue;
       const impact = kind === 'decision' && source
         ? decisions.find((record) => record.id === source && record.taskId === task?.id)?.impact : null;
-      item.questions.push({ kind, source, text: wait?.what, impact });
+      item.questions.push({
+        kind, source, text: wait?.what, impact,
+        since: wait?.startedAtUnixMs ?? handoff?.updatedAtUnixMs ?? approval?.sinceUnixMs,
+      });
     }
     const blocked = new Map<string, TodayItem>();
     for (const [id, task] of tasks) {
@@ -201,7 +206,7 @@ export function buildToday(projects: TodayProject[]) {
       if (present.has(key)) continue;
       present.add(key);
       item.missing.push({
-        key, kind: wait.kind, what: wait.what, providerTitle: wait.providerTask?.title,
+        key, kind: wait.kind, what: wait.what, since: wait.startedAtUnixMs, providerTitle: wait.providerTask?.title,
         suppliers: wait.externalParty ? [wait.externalParty] : wait.waitingOn.map((party) => party.displayName),
       });
     }
@@ -217,7 +222,7 @@ export function buildToday(projects: TodayProject[]) {
       if (present.has(key)) continue;
       present.add(key);
       item.missing.push({
-        key, kind: 'dependency', what: edge.what, providerTitle: provider?.title,
+        key, kind: 'dependency', what: edge.what, since: edge.sinceUnixMs, providerTitle: provider?.title,
         suppliers: provider?.owner?.displayName ? [provider.owner.displayName] : [],
       });
     }

@@ -158,6 +158,9 @@ describe('read-only pending detail', () => {
       const article = await screen.findByTestId('inbox-focus');
       const page = screen.getByTestId('page-inbox');
       expect(within(article).getByRole('heading', { level: 1 }).textContent).toBe('Should the empty state explain the next step?');
+      expect(article.querySelector('header')?.dataset.tone).toBe('personal');
+      expect(article.querySelector('header')?.contains(screen.getByTestId('inbox-impact'))).toBe(true);
+      expect(within(article).getAllByRole('heading', { level: 2 })).toHaveLength(1);
       expect(article.textContent).toContain('Customer Portal');
       expect(article.textContent).toContain('Two options are still under consideration.');
       expect(screen.getByTestId('inbox-impact').textContent).toContain('Three downstream checks can continue.');

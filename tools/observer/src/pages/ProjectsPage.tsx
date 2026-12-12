@@ -65,16 +65,15 @@ function matchingModel(entry: ProjectListEntry, query: ModelQuery | undefined): 
   return data?.project === entry.key && data.input && data.input.options ? data : undefined;
 }
 
-function SummaryCount({ detail, label, prefix }: {
+function SummaryCount({ detail, label }: {
   detail: ProjectDetailFilter;
   label: string;
-  prefix?: string;
 }) {
   const location = useLocation();
+  const current = normalizeProjectDetail(new URLSearchParams(location.search).get('detail'));
   return (
     <span data-testid={`projects-summary-${detail}`}>
-      {prefix}
-      <Link className="projects-lead-link" data-testid={`projects-summary-${detail}-link`} to={projectsDetailPath(detail)} state={location.state}>
+      <Link className="obs-filter-option projects-lead-link" aria-current={detail === current ? 'true' : undefined} data-testid={`projects-summary-${detail}-link`} to={projectsDetailPath(detail)} state={location.state}>
         {label}
       </Link>
     </span>
@@ -211,10 +210,12 @@ export function ProjectsPage() {
   const selectedCount = query || (detail === 'risk' && visibleItems.length)
     ? visibleItems.length : detail === 'no-update' ? summary.noUpdate.count : summary[detail].count;
   const sectionCount = selectedCount === null ? undefined : (
-    <span data-testid="projects-section-count">
-      <Link className="projects-section-count-link" data-testid="projects-section-count-link" to={projectsDetailPath(detail)} state={location.state}>{selectedCount}</Link>
-    </span>
+    <span data-testid="projects-section-count">{selectedCount}</span>
   );
+  const sectionTitle = detail === 'risk' ? t('projectViews.atRisk')
+    : detail === 'no-update' ? t('projectViews.noCurrentReport')
+      : detail === 'takeover' ? t('projectViews.newlyAdded')
+        : query ? t('projectViews.matches') : t('projects.allProjects');
   const partialRisk = summary.risk.count === null && summary.risk.items.length > 0;
   const showStatus = visibleItems.some((item) => item.health !== 'none' && item.health !== 'unknown');
   const showCompletion = visibleItems.some((item) => item.showTakeoverCompletion || item.completion.counts);
@@ -227,6 +228,15 @@ export function ProjectsPage() {
     const href = destinationOf(item);
     const people = [item.leadName, item.groupName].filter(Boolean).join(' · ');
     const sentence = summaryOf(item, t);
+    const report = item.updatedAtUnixMs === null ? null : (
+      <div className="projects-updated" data-late={item.late || undefined}>
+        {compact && !item.entry.takeover ? <span>{t('projectViews.lastProjectReport')}</span> : null}
+        <span className="projects-update-time">{updatedText(item, commonNow, i18n.language, t)}</span>
+        {item.health === 'none' ? (
+          <span className="projects-update-note">{t(item.late ? 'projects.needsUpdate' : 'projects.previousReport')}</span>
+        ) : null}
+      </div>
+    );
     const status = item.health === 'none' || item.health === 'unknown' ? null : <HealthTag status={item.health} />;
     return {
       key: item.entry.key,
@@ -237,6 +247,7 @@ export function ProjectsPage() {
           <Link className="projects-project-name" to={href} state={{ projectList }} title={title}>{title}</Link>
           {people ? <div className="projects-project-meta">{people}</div> : null}
           {compact && sentence ? <div className="projects-summary-text">{sentence}</div> : null}
+          {compact ? report : null}
         </div>,
         ...(showStatus ? [status] : []),
         ...(showSummary ? [<span className="projects-summary-text" data-reporter-text={item.summary.kind === 'update' || undefined}>
@@ -245,12 +256,7 @@ export function ProjectsPage() {
         ...(showCompletion ? [item.showTakeoverCompletion ? (
           <Link className="projects-no-verified" to={href} state={{ projectList }}>{t('projects.noVerifiedAfterTakeover')}</Link>
         ) : item.completion.counts ? <CompletionBar counts={item.completion.counts} /> : null] : []),
-        ...(showUpdated ? [<div className="projects-updated" data-late={item.late || undefined}>
-          <div className="projects-update-time">{updatedText(item, commonNow, i18n.language, t)}</div>
-          {item.health === 'none' && item.updatedAtUnixMs !== null ? (
-            <div className="projects-update-note">{t(item.late ? 'projects.needsUpdate' : 'projects.previousReport')}</div>
-          ) : null}
-        </div>] : []),
+        ...(showUpdated ? [report] : []),
       ],
     };
   });
@@ -292,8 +298,8 @@ export function ProjectsPage() {
       <>
         {factsFailure ? <StateNotice testId="projects-read-error" action={<Button onClick={retry}>{t('projects.retry')}</Button>}>{t('projects.factsReadFailed')}</StateNotice> : null}
         {partialRead ? <StateNotice testId="projects-partial" action={<Button onClick={retry}>{t('projects.retry')}</Button>}>{t('projects.partial')}</StateNotice> : null}
-        {showUnknown ? <StateNotice testId="projects-unknown">{t('projects.unknown')}</StateNotice> : null}
         {table}
+        {showUnknown ? <p className="projects-note" data-testid="projects-unknown">{t('projects.unknown')}</p> : null}
       </>
     );
   }
@@ -307,35 +313,37 @@ export function ProjectsPage() {
         title={t('projects.title')}
         actions={canCreateProject ? <CreateProjectModal /> : undefined}
       />
-      {projects.data && entries.length > 0 ? <p className="projects-lead" data-testid="projects-lead">
-        <SummaryCount detail="all" label={t('projects.summary.total', { count: entries.length })} />
-        <span className="projects-lead-rest">
-          {riskCount !== null ? (
-            <SummaryCount detail="risk" label={t(partialRisk ? 'projectViews.riskLowerBound' : 'projects.summary.risk', { count: riskCount })} prefix={t('projects.separator')} />
-          ) : null}
-          {summary.noUpdate.count ? (
-            <SummaryCount detail="no-update" label={t('projects.summary.noUpdate', { count: summary.noUpdate.count })} prefix={t('projects.separator')} />
-          ) : null}
-          {summary.takeover.count ? (
-            <SummaryCount detail="takeover" label={t('projects.summary.takeover', { count: summary.takeover.count })} prefix={t('projects.separator')} />
-          ) : null}
-        </span>
-      </p> : null}
-      {entries.length > 1 ? (
-        <Input
-          className="projects-search"
-          allowClear
-          aria-label={t('projectViews.search')}
-          placeholder={t('projectViews.search')}
-          value={search}
-          onChange={(event) => navigate({ search: location.search }, {
-            replace: true, preventScrollReset: true, state: { projectSearch: event.target.value },
-          })}
-        />
-      ) : null}
+      <div className="projects-tools">
+        {projects.data && entries.length > 0 ? <div className="projects-lead" data-testid="projects-lead">
+          <SummaryCount detail="all" label={t('projects.summary.total', { count: entries.length })} />
+          <span className="projects-lead-rest">
+            {riskCount !== null ? (
+              <SummaryCount detail="risk" label={t(partialRisk ? 'projectViews.riskLowerBound' : 'projects.summary.risk', { count: riskCount })} />
+            ) : null}
+            {summary.noUpdate.count ? (
+              <SummaryCount detail="no-update" label={t('projects.summary.noUpdate', { count: summary.noUpdate.count })} />
+            ) : null}
+            {summary.takeover.count ? (
+              <SummaryCount detail="takeover" label={t('projects.summary.takeover', { count: summary.takeover.count })} />
+            ) : null}
+          </span>
+        </div> : null}
+        {entries.length > 1 ? (
+          <Input
+            className="projects-search"
+            allowClear
+            aria-label={t('projectViews.search')}
+            placeholder={t('projectViews.search')}
+            value={search}
+            onChange={(event) => navigate({ search: location.search }, {
+              replace: true, preventScrollReset: true, state: { projectSearch: event.target.value },
+            })}
+          />
+        ) : null}
+      </div>
       <Section
         className="projects-section"
-        title={t('projects.allProjects')}
+        title={sectionTitle}
         count={projects.data ? sectionCount : undefined}
         extra={!compact && hasProgressBar ? <CompletionLegend /> : undefined}
       >

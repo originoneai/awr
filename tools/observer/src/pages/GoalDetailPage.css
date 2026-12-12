@@ -9,20 +9,15 @@
   -webkit-font-smoothing: antialiased;
 }
 
-.goal-detail-lead {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding-bottom: 14px;
-  border-bottom: var(--ant-line-width) solid var(--craft-color-hairline);
+.goal-detail-page .obs-page-header[data-variant="detail"] {
+  padding-bottom: 0;
 }
 
-.goal-detail-summary-row {
-  margin: 0;
-  font-size: 14px;
-  line-height: 1.6;
-  color: var(--craft-color-ink);
-  overflow-wrap: anywhere;
+.goal-detail-page .obs-focus-label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ant-padding-xs);
 }
 
 .goal-detail-trend {
@@ -34,7 +29,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 14px;
+  gap: var(--ant-padding-xs) var(--ant-padding-sm);
   font-size: 13px;
   line-height: 20px;
   color: var(--craft-color-secondary);
@@ -46,30 +41,20 @@
   flex-shrink: 0;
 }
 
-.goal-detail-fact {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
 .goal-detail-fact--blocked {
   color: var(--craft-color-warning);
   font-weight: 500;
 }
 
-.goal-detail-fact-sep {
-  color: var(--craft-color-hairline-strong);
-  user-select: none;
-}
-
 .goal-detail-source-link {
-  color: var(--craft-color-secondary);
+  color: var(--craft-color-accent);
+  overflow-wrap: anywhere;
   text-decoration: none;
   transition: color var(--craft-motion-feedback) var(--craft-motion-easing);
 }
 
 .goal-detail-source-link:hover {
-  color: var(--craft-color-accent);
+  text-decoration: underline;
 }
 
 .goal-detail-body {
@@ -109,10 +94,15 @@
 }
 
 .goal-detail-task-wait {
-  color: var(--craft-color-warning);
-  font-size: 12px;
-  line-height: 18px;
+  color: var(--craft-color-secondary);
+  font-size: var(--craft-text-small);
+  line-height: var(--craft-leading-body);
   overflow-wrap: anywhere;
+}
+
+.goal-detail-body .obs-acceptance-item[data-status="waiting"] .obs-acceptance-word {
+  color: var(--craft-color-warning);
+  font-weight: var(--ant-font-weight-strong);
 }
 
 .goal-detail-muted {
@@ -174,11 +164,17 @@
   font-size: var(--ant-font-size-sm);
 }
 
-@media (max-width: 860px) {
+@media (max-width: 1180px) {
   .goal-detail-body {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .goal-detail-body > :nth-child(2) {
+    grid-row: 1;
+  }
+}
+
+@media (max-width: 860px) {
   .goal-detail-bar-wrap {
     width: 112px;
   }

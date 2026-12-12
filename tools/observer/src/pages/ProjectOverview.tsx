@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { Button, Tag } from 'antd';
 import type { TFunction } from 'i18next';
-import { useMemo, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { FreshnessBadge, freshnessIsHealthy } from '../components/FreshnessBadge';
@@ -43,6 +43,7 @@ import {
 import { readsAsName } from '../core/observation/owner';
 import type { DerivedTask, OverviewPart } from '../core/overview';
 import { humanText } from '../i18n/human-language';
+import { buildInboxModel, isUsableInboxModel } from '../lib/inbox-model';
 import { isAuthError } from '../lib/api';
 import { readClockOffsetUnixMs, referenceNowUnixMs, useDisplayTimeZone } from '../lib/display-clock';
 import { formatUnixMs } from '../lib/format';
@@ -167,18 +168,11 @@ function formatVerdictSentence(
     return { text: verdict.latestUpdate.summary, reporterText: true };
   }
   if (verdict.kind === 'facts' || verdict.kind === 'stale-update') {
-    const { total, verified, review, decisions } = verdict.factCounts;
-    if (total !== null && verified !== null && review !== null && decisions !== null) {
-      return {
-        text: t('projectOverview.verdictFactsSay', { total, verified, review, decisions }),
-        reporterText: false,
-      };
-    }
+    const { total, verified, review } = verdict.factCounts;
     const confirmed = [
       total === null ? null : t('projects.factSummary', { total }),
       verified === null ? null : t('projectViews.verified', { count: verified }),
       review === null ? null : t('projectViews.review', { count: review }),
-      decisions === null ? null : t('projectViews.questions', { count: decisions }),
     ].filter(Boolean);
     return { text: confirmed.join(' · ') || t('projectOverview.verdictFactsSayPartial'), reporterText: false };
   }
@@ -198,6 +192,7 @@ export function ProjectOverview({ project }: { project: string }) {
   const location = useLocation();
   const { revoked } = useRevocation();
   const [searchParams, setSearchParams] = useSearchParams();
+  const [allQuestions, setAllQuestions] = useState(false);
 
   const projects = useQuery(projectsQueryOptions(revoked));
   const overview = useQuery(overviewQueryOptions(project, revoked));
@@ -245,6 +240,25 @@ export function ProjectOverview({ project }: { project: string }) {
     timeZone: displayTimeZone,
     referenceUnixMs: nowUnixMs,
   }), [project, projectEntry, overview.data, modelData, displayTimeZone, nowUnixMs]);
+
+  // Use the same identity, active task and recipient checks as the inbox. In
+  // particular, the first allowed responder may be someone else.
+  const myAnswers = useMemo(() => {
+    const keys = new Map<string, string>();
+    if (!isUsableInboxModel(modelData) || modelQuery.isError || !freshnessIsHealthy(modelData.freshness)
+      || derived.coverage.orderingIncomparable || !derived.kpis.decisions.items.length) return keys;
+    const { entries } = buildInboxModel({ models: [modelData], projects: [{ key: project, title: null }] });
+    for (const entry of entries) {
+      if (entry.kind === 'answer' || entry.kind === 'decision') {
+        keys.set(JSON.stringify([entry.sourceId, entry.taskId]), entry.key);
+      }
+    }
+    return keys;
+  }, [modelData, modelQuery.isError, derived, project]);
+
+  function myAnswerKey(decision: ProjectOpenDecision) {
+    return myAnswers.get(JSON.stringify([decision.id, decision.taskId]));
+  }
 
   const foldedActivity = useMemo(() => foldOperations(
     activity.data?.data?.items ?? [],
@@ -329,8 +343,9 @@ export function ProjectOverview({ project }: { project: string }) {
   }
 
   function openDecision(decision: ProjectOpenDecision) {
-    if (decision.inboxDetailKey) {
-      open(`/inbox?${scopeQuery}&detail=${encodeURIComponent(decision.inboxDetailKey)}`);
+    const key = myAnswerKey(decision) ?? decision.inboxDetailKey;
+    if (key) {
+      open(`/inbox?${scopeQuery}&detail=${encodeURIComponent(key)}`);
       return;
     }
     if (decision.taskId) {
@@ -560,29 +575,35 @@ export function ProjectOverview({ project }: { project: string }) {
     };
   });
 
-  // Waiting-for-answers rail items (at most 4, matching prototype)
-  const railDecisions = decisions.items.slice(0, WAITING_ANSWERS_LIMIT);
+  // Within each group keep the oldest unanswered questions first.
+  const orderedDecisions = [...decisions.items]
+    .sort((a, b) => Number(Boolean(myAnswerKey(b))) - Number(Boolean(myAnswerKey(a))));
+  const railDecisions = allQuestions ? orderedDecisions : orderedDecisions.slice(0, WAITING_ANSWERS_LIMIT);
+
+  function waitingMeta(decision: ProjectOpenDecision) {
+    const who = myAnswerKey(decision) ? t('projectViews.myAnswer')
+      : decision.responderNames.length > 0
+        ? t('projectOverview.waitingOnPerson', { name: decision.responderNames.join(listSep) })
+        : t('projectOverview.waitingOnAnyone');
+    const age = decision.durationDays === null ? t('projectOverview.waitingAgeUnknown')
+      : decision.durationDays === 0 ? t('projectViews.lessThanDay')
+        : decision.durationDays === 1 ? t('projectOverview.waitingOneDay')
+          : t('projectOverview.waitingDays', { days: decision.durationDays });
+    return t('projectOverview.waitingMeta', { who, age });
+  }
 
   // KPI detail panel (opens from any clickable KPI; row count === KPI count)
   let detailPanel: ReactNode = null;
   if (activeDetail) {
     const detailTitle = t(`projectOverview.detailTitles.${activeDetail}`);
     if (activeDetail === 'decisions') {
-      const items = decisions.items;
-      const listItems: RowListItem[] = items.map((item, idx) => {
-        const who = item.responderNames.length > 0
-          ? t('projectOverview.waitingOnPerson', { name: item.responderNames.join(listSep) })
-          : t('projectOverview.waitingOnAnyone');
-        const age = item.durationDays !== null
-          ? t('projectOverview.waitingDays', { days: item.durationDays })
-          : t('projectOverview.waitingAgeUnknown');
-        return {
-          key: item.id ?? `decision-${idx}`,
-          title: item.question ?? t('projectOverview.questionFallback'),
-          meta: t('projectOverview.waitingMeta', { who, age }),
-          onOpen: item.id || item.inboxDetailKey || item.taskId ? () => openDecision(item) : undefined,
-        };
-      });
+      const items = orderedDecisions;
+      const listItems: RowListItem[] = items.map((item, idx) => ({
+        key: item.id ?? `decision-${idx}`,
+        title: item.question ?? t('projectOverview.questionFallback'),
+        meta: waitingMeta(item),
+        onOpen: item.id || item.inboxDetailKey || item.taskId ? () => openDecision(item) : undefined,
+      }));
       detailPanel = (
         <div
           className="project-metric-detail"
@@ -785,15 +806,6 @@ export function ProjectOverview({ project }: { project: string }) {
         </Notice>
       ) : null}
 
-      {showUnknownNotice ? (
-        <Notice
-          tone="info"
-          className="project-overview-notice"
-        >
-          <span data-testid="project-overview-unknown">{t('projectOverview.unknownDescription')}</span>
-        </Notice>
-      ) : null}
-
       {isEmpty ? (
         <Notice
           tone="info"
@@ -805,94 +817,8 @@ export function ProjectOverview({ project }: { project: string }) {
       ) : null}
 
       <section className="project-inst" data-testid="project-instrument">
-        <div className="project-inst-top" data-health={verdictHealthAttr} data-testid="project-verdict">
-          <div className="project-verdict">
-            <span className="project-verdict-word" data-health={verdictHealthAttr} data-testid="project-verdict-word">
-              <StatusLamp lamp={verdictLamp} />
-              {verdictWord}
-            </span>
-            <p
-              className="project-verdict-say"
-              data-testid="project-verdict-sentence"
-              data-reporter-text={verdictSentence.reporterText ? '' : undefined}
-            >
-              {verdictSentence.text}
-            </p>
-            {derived.verdict.kind !== 'unknown' ? (
-              <div className="project-verdict-by" data-testid="project-verdict-byline">
-                {derived.recentUpdates.total === 0 ? t('projectViews.noReport') : verdictByline}
-              </div>
-            ) : null}
-          </div>
-        </div>
-
-        <div className="project-inst-body">
-          <div className="project-why" data-testid="project-workstreams">
-            {hasGoalPage ? (
-              <div data-testid="project-delivery-goals">
-                {singleGoalInHeader ? (
-                  <p className="project-goal-progress">{goalRows[0].meta}</p>
-                ) : (
-                  <>
-                    <div className="project-why-head"><h2>{t('projectViews.goals')}</h2></div>
-                    <RowList items={goalRows} empty={goals.isPending ? t('common.loading') : t('projectViews.goalPartial')} />
-                  </>
-                )}
-                {goals.isError ? <Button onClick={() => void goals.refetch()}>{t('projects.retry')}</Button> : null}
-                {goalCursors.length > 0 ? (
-                  <Button onClick={() => pageGoals(goalCursors.slice(0, -1))}>{t('projectViews.goalPrevious')}</Button>
-                ) : null}
-                {goalPage?.next_cursor && !goalCursors.includes(goalPage.next_cursor) ? (
-                  <Button onClick={() => pageGoals([...goalCursors, goalPage.next_cursor!])}>{t('projectViews.goalMore')}</Button>
-                ) : null}
-              </div>
-            ) : workstreamRows.length ? (
-              <>
-                <div className="project-why-head">
-                  <h2 data-testid="project-workstreams-title">
-                    {derived.workstreamCount !== null
-                      ? t('projectOverview.streamsTitle', { count: derived.workstreamCount })
-                      : t('projectOverview.streamsTitleUnknown')}
-                  </h2>
-                  {derived.workstreams.some((stream) => stream.counts) ? <CompletionLegend /> : null}
-                </div>
-                <div className="project-why-table" data-testid="project-progress-table">
-                  <DataTable
-                    columns={[
-                      { key: 'stream', width: 120 },
-                      { key: 'completion' },
-                      { key: 'blocked', width: 220, hideOnSmall: true },
-                    ]}
-                    rows={workstreamRows}
-                    navigationWidth={36}
-                    stickyNavigation={false}
-                    empty={<div className="project-overview-empty">{t('projectOverview.streamsEmpty')}</div>}
-                  />
-                </div>
-              </>
-            ) : null}
-            <div className="project-why-foot">
-              <button type="button" className="project-link-btn" data-testid="project-plan-link" onClick={() => openTab('plan')}>
-                {t('projectViews.plan')}
-                <DisplayIcon icon={ArrowRightIcon} />
-              </button>
-              <button type="button" className="project-link-btn" data-testid="project-map-link" onClick={() => openTab('deps', { view: 'map' })}>
-                {t('projectViews.map')}
-                <DisplayIcon icon={ArrowRightIcon} />
-              </button>
-              <button
-                type="button"
-                className="project-link-btn"
-                data-testid="project-deps-link"
-                onClick={() => openTab('deps')}
-              >
-                {t('projectViews.blockers')}
-                <DisplayIcon icon={ArrowRightIcon} />
-              </button>
-            </div>
-          </div>
-
-          <aside className="project-rail" data-testid="project-waiting-answers">
+        <div className="project-inst-body" data-questions={railDecisions.length > 0}>
+          <section className="project-rail" data-testid="project-waiting-answers">
             <div className="project-rail-head">
               <h2>{t('projectOverview.waitingAnswersTitle')}</h2>
               <span className="project-rail-count" data-testid="project-waiting-answers-count">
@@ -909,32 +835,123 @@ export function ProjectOverview({ project }: { project: string }) {
               </div>
             ) : (
               railDecisions.map((decision, idx) => {
-                const who = decision.responderNames.length > 0
-                  ? t('projectOverview.waitingOnPerson', { name: decision.responderNames.join(listSep) })
-                  : t('projectOverview.waitingOnAnyone');
-                const age = decision.durationDays !== null
-                  ? t('projectOverview.waitingDays', { days: decision.durationDays })
-                  : t('projectOverview.waitingAgeUnknown');
                 return (
                   <button
                     key={decision.id ?? `rail-decision-${idx}`}
                     type="button"
                     className="project-answer-card"
+                    data-personal={myAnswerKey(decision) ? true : undefined}
                     data-testid="project-waiting-answer-item"
                     disabled={!decision.id && !decision.inboxDetailKey && !decision.taskId}
                     onClick={() => openDecision(decision)}
                   >
-                    <div className="project-answer-title">
+                    <span className="project-answer-title">
                       {decision.question ?? t('projectOverview.questionFallback')}
-                    </div>
-                    <div className="project-answer-age">
-                      {t('projectOverview.waitingMeta', { who, age })}
-                    </div>
+                    </span>
+                    <span className="project-answer-age">
+                      {waitingMeta(decision)}
+                    </span>
+                    {decision.id || decision.inboxDetailKey || decision.taskId ? <DisplayIcon icon={ArrowRightIcon} /> : null}
                   </button>
                 );
               })
             )}
-          </aside>
+            {decisions.items.length > WAITING_ANSWERS_LIMIT ? (
+              <button type="button" className="project-link-btn" aria-expanded={allQuestions}
+                onClick={() => setAllQuestions(value => !value)}>
+                {t(allQuestions ? 'projectViews.fewerQuestions' : 'projectViews.allQuestions')}
+              </button>
+            ) : null}
+          </section>
+          <div className="project-inst-top" data-health={verdictHealthAttr} data-testid="project-verdict">
+            <div className="project-verdict">
+              <span className="project-verdict-word" data-health={verdictHealthAttr} data-testid="project-verdict-word">
+                <StatusLamp lamp={verdictLamp} />
+                {verdictWord}
+              </span>
+              <p
+                className="project-verdict-say"
+                data-testid="project-verdict-sentence"
+                data-reporter-text={verdictSentence.reporterText ? '' : undefined}
+              >
+                {verdictSentence.text}
+              </p>
+              {derived.verdict.kind !== 'unknown' ? (
+                <div className="project-verdict-by" data-testid="project-verdict-byline">
+                  {derived.recentUpdates.total === 0 ? t('projectViews.noReport') : verdictByline}
+                </div>
+              ) : null}
+              {showUnknownNotice ? (
+                <p className="project-status-note" data-testid="project-overview-unknown">
+                  {t('projectOverview.unknownDescription')}
+                </p>
+              ) : null}
+            </div>
+          </div>
+        </div>
+        <div className="project-why" data-testid="project-workstreams">
+          {hasGoalPage ? (
+            <div data-testid="project-delivery-goals">
+              {singleGoalInHeader ? (
+                <p className="project-goal-progress">{goalRows[0].meta}</p>
+              ) : (
+                <>
+                  <div className="project-why-head"><h2>{t('projectViews.goals')}</h2></div>
+                  <RowList items={goalRows} empty={goals.isPending ? t('common.loading') : t('projectViews.goalPartial')} />
+                </>
+              )}
+              {goals.isError ? <Button onClick={() => void goals.refetch()}>{t('projects.retry')}</Button> : null}
+              {goalCursors.length > 0 ? (
+                <Button onClick={() => pageGoals(goalCursors.slice(0, -1))}>{t('projectViews.goalPrevious')}</Button>
+              ) : null}
+              {goalPage?.next_cursor && !goalCursors.includes(goalPage.next_cursor) ? (
+                <Button onClick={() => pageGoals([...goalCursors, goalPage.next_cursor!])}>{t('projectViews.goalMore')}</Button>
+              ) : null}
+            </div>
+          ) : workstreamRows.length ? (
+            <>
+              <div className="project-why-head">
+                <h2 data-testid="project-workstreams-title">
+                  {derived.workstreamCount !== null
+                    ? t('projectOverview.streamsTitle', { count: derived.workstreamCount })
+                    : t('projectOverview.streamsTitleUnknown')}
+                </h2>
+                {derived.workstreams.some((stream) => stream.counts) ? <CompletionLegend /> : null}
+              </div>
+              <div className="project-why-table" data-testid="project-progress-table">
+                <DataTable
+                  columns={[
+                    { key: 'stream', width: 120 },
+                    { key: 'completion' },
+                    { key: 'blocked', width: 220, hideOnSmall: true },
+                  ]}
+                  rows={workstreamRows}
+                  navigationWidth={36}
+                  stickyNavigation={false}
+                  empty={<div className="project-overview-empty">{t('projectOverview.streamsEmpty')}</div>}
+                />
+              </div>
+            </>
+          ) : null}
+          <div className="project-why-foot">
+            <button type="button" className="project-link-btn" data-testid="project-plan-link" onClick={() => openTab('plan')}>
+              {t('projectViews.plan')}
+              <DisplayIcon icon={ArrowRightIcon} />
+            </button>
+            <button type="button" className="project-link-btn" data-testid="project-map-link" onClick={() => openTab('deps', { view: 'map' })}>
+              {t('projectViews.map')}
+              <DisplayIcon icon={ArrowRightIcon} />
+            </button>
+            <button
+              type="button"
+              className="project-link-btn"
+              data-testid="project-deps-link"
+              onClick={() => openTab('deps')}
+            >
+              {t('projectViews.blockers')}
+              <DisplayIcon icon={ArrowRightIcon} />
+            </button>
+          </div>
         </div>
         <details className="project-stats" open={activeDetail ? true : undefined}>
           <summary>{t('projectViews.metrics')}</summary>

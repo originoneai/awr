@@ -20,34 +20,13 @@
   font-size: var(--craft-text-small);
 }
 
-/* Prototype .callout for a pending plan breakdown awaiting approval. */
 .work-plan-callout {
-  display: flex;
-  align-items: flex-start;
-  gap: calc(var(--ant-padding-xs) + var(--ant-padding-xxs));
-  margin-bottom: var(--ant-padding-lg);
-  padding: calc(var(--ant-padding-xs) + var(--ant-padding-xxs)) var(--ant-padding-sm);
-  border-radius: var(--craft-radius-card);
-  background: var(--craft-color-accent-soft);
-  color: var(--craft-color-ink);
-  font-size: var(--craft-text-small);
-  line-height: var(--craft-leading-body);
+  margin-bottom: var(--ant-padding-md);
 }
 
-.work-plan-callout-icon {
-  flex: none;
-  margin-top: var(--ant-line-width-bold);
-  color: var(--craft-color-accent);
-}
-
-.work-plan-callout-body {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.work-plan-callout-lead {
-  font-weight: var(--ant-font-weight-strong);
+.work-plan-callout .work-plan-callout-btn {
+  justify-self: start;
+  margin-top: var(--ant-padding-xs);
 }
 
 .work-plan-callout-btn {
@@ -92,7 +71,7 @@
   min-width: 0;
   max-width: 100%;
   padding: var(--craft-perspective-padding);
-  overflow-x: auto;
+  flex-wrap: wrap;
   border-radius: var(--craft-radius-control);
   background: var(--craft-color-raised);
   white-space: nowrap;
@@ -155,7 +134,8 @@
   display: inline-flex;
   align-items: center;
   gap: var(--craft-gap-tag);
-  height: var(--craft-height-tag);
+  min-height: var(--craft-height-tag);
+  overflow-wrap: anywhere;
   padding: 0 var(--ant-padding-xs);
   border: 0;
   border-radius: var(--craft-radius-tag);
@@ -203,6 +183,8 @@
 /* Prototype .grp workstream header strip */
 .work-plan-group-head {
   display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: calc(var(--ant-padding-xs) + var(--ant-padding-xxs));
   padding: calc(var(--ant-padding-xs) + var(--ant-padding-xxs)) var(--ant-padding-md);
@@ -244,14 +226,6 @@
   margin-left: auto;
 }
 
-.work-plan-group-unknown {
-  margin-left: auto;
-  color: var(--craft-color-muted);
-  font-size: var(--ant-font-size-sm);
-  line-height: var(--craft-leading-tight);
-  white-space: nowrap;
-}
-
 /* Prototype table.t cells inside work-plan groups */
 .work-plan-table .obs-data-table .ant-table,
 .work-plan-table .obs-data-table .ant-table-tbody > tr > td {
@@ -266,39 +240,27 @@
   background: color-mix(in srgb, var(--craft-color-negative) 5%, transparent);
 }
 
-.work-plan-task-title {
-  font-weight: var(--ant-font-weight-strong);
-}
-
-.work-plan-owner {
+.work-plan-task {
   display: flex;
-  align-items: center;
-  gap: var(--ant-padding-xs);
-  min-width: 0;
+  align-items: baseline;
+  gap: var(--ant-padding-xxs) var(--ant-padding-sm);
+  flex-wrap: wrap;
 }
 
-.work-plan-avatar {
-  flex: none;
-  display: grid;
-  place-items: center;
-  width: var(--ant-padding-md);
-  height: var(--ant-padding-md);
-  border-radius: 50%;
-  background: var(--craft-color-raised);
-  color: var(--craft-color-secondary);
-  font-size: calc(var(--craft-text-small) - var(--ant-line-width-bold));
+.work-plan-task-title {
+  font-size: var(--ant-font-size);
   font-weight: var(--ant-font-weight-strong);
+}
+
+.work-plan-owner,
+.work-plan-next {
+  font-size: var(--craft-text-small);
   line-height: var(--craft-leading-body);
+  color: var(--craft-color-secondary);
 }
 
 .work-plan-next {
-  color: var(--craft-color-muted);
-  font-size: var(--ant-font-size-sm);
-  line-height: var(--craft-leading-tight);
-}
-
-.work-plan-dim {
-  color: var(--craft-color-muted);
+  flex-basis: 100%;
 }
 
 .work-plan-empty {
@@ -307,15 +269,7 @@
   font-size: var(--craft-text-small);
 }
 
-/* Single search bar for large workstreams (>30 tasks) */
-.work-plan-search-bar {
-  display: flex;
-  justify-content: flex-end;
-  padding: 10px 16px;
-  border-bottom: var(--ant-line-width) solid var(--craft-color-hairline);
-}
-
-.work-plan-search-input {
+.work-plan-filters .work-plan-search-input {
   width: 240px;
   max-width: 100%;
 }
@@ -490,6 +444,7 @@
   gap: var(--ant-padding-xs);
 }
 
+.work-plan-diagnostics-summary:focus-visible,
 .work-plan-callout-btn:focus-visible,
 .work-plan-segment-option:focus-visible,
 .work-plan-goal-link:focus-visible,
@@ -507,8 +462,16 @@
 }
 
 @media (max-width: 860px) {
-  .work-plan-callout {
-    flex-wrap: wrap;
+  .work-plan-segment-option,
+  .work-plan-callout-btn,
+  .work-plan-stream-chip,
+  button.work-plan-group-count {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .work-plan-table .obs-data-table .ant-table-tbody > tr > td {
+    padding-inline: var(--ant-padding-xs);
   }
 
   .work-plan-filters .obs-legend {

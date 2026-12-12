@@ -76,6 +76,9 @@ describe('project document library', () => {
     expect(calls.map((query) => query.op)).toEqual(['documents.list']);
     expect(calls.some((query) => 'work_id' in query)).toBe(false);
     const visible = defaultVisibleText(page);
+    expect(visible).not.toContain(i18n.t('knowledge.registeredDocument'));
+    expect(visible).not.toContain(i18n.t('knowledge.documentStatus.available'));
+    expect(screen.getByRole('heading', { name: 'Delivery guide' })).toBeTruthy();
     expect(findForbiddenVisibleText(visible)).toEqual([]);
     for (const value of [DIGEST, 'docs/delivery-guide.md', 'private-snapshot', 'source_excerpt', 'registered_source']) {
       expect(visible).not.toContain(value);
@@ -105,6 +108,18 @@ describe('project document library', () => {
     expect(calls.filter((query) => query.op === 'source.content')).toEqual([
       { protocol_version: 1, op: 'source.content', source_path: 'docs/delivery-guide.md', expected_sha256: DIGEST, max_context_bytes: 262144 },
     ]);
+  });
+
+  it('groups plain-text bullets and leaves their content unchanged', async () => {
+    const text = 'Scope\n\n• Confirm dates\n\n• Check prices';
+    const sha256 = createHash('sha256').update(text).digest('hex');
+    setup((query) => query.op === 'source.content'
+      ? { ok: true, result: { data: { text } } }
+      : catalog([document(1, { sha256, byte_length: Buffer.byteLength(text) })]));
+    await userEvent.click(await screen.findByRole('button', { name: i18n.t('knowledge.readFull') }));
+    const body = await screen.findByTestId('library-document-text');
+    expect(body.querySelectorAll('ul')).toHaveLength(1);
+    expect(Array.from(body.querySelectorAll('li'), (item) => item.textContent)).toEqual(['Confirm dates', 'Check prices']);
   });
 
   it('carries the authorized task selector into the controlled document read', async () => {

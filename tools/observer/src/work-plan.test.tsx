@@ -265,7 +265,7 @@ describe('WorkPlanPage (AWR-PPO-042)', () => {
     const { router } = setupPlan();
 
     const callout = await screen.findByTestId('work-plan-pending-callout');
-    expect(callout.textContent).toContain('有一份新的拆解等批准：');
+    expect(callout.textContent).toContain('等你确认任务拆解');
     expect(callout.textContent).toContain('“完善异常恢复”拆成了 4 件任务，陈宇的 Agent 今天 09:10 提的。批准之前它们不会出现在下面。');
     expect(screen.queryByRole('button', { name: /批准|发布|认领|退回|Approve|Publish|Claim|Reject/i })).toBeNull();
 
@@ -331,6 +331,26 @@ describe('WorkPlanPage (AWR-PPO-042)', () => {
     });
   });
 
+  it('searches all workstreams with one field and keeps incomplete counts unknown', async () => {
+    const user = userEvent.setup();
+    const overview = makeRichOverview();
+    const extras = Array.from({ length: 26 }, (_, index) => ({
+      ...overview.works[0], key: `other-${index}`, title: `Other task ${index}`,
+    }));
+    overview.works.push(...extras);
+    overview.coverage.works_total = overview.works.length;
+    overview.coverage.works_enumerated = overview.works.length;
+    setupPlan({ overview });
+    const field = await screen.findByTestId('work-plan-search-bar');
+    await user.type(field, 'T-105');
+    expect(screen.getByTestId('work-plan-filter-all').textContent).toBe('全部 1');
+    expect(screen.getByTestId('work-plan-filter-open').textContent).toContain('—');
+    expect(screen.queryByTestId('workstream-group-WS-001')).toBeNull();
+    expect(screen.getByTestId('work-plan-row-T-105')).toBeTruthy();
+    await user.clear(field);
+    expect(await screen.findByTestId('workstream-group-WS-001')).toBeTruthy();
+  });
+
   it('omits goal link gracefully when goals.list is Unsupported', async () => {
     const { queryClient } = setupPlan({
       goals: { ok: false, error: { code: 'Unsupported', message: 'not exposed' } },
@@ -361,9 +381,10 @@ describe('WorkPlanPage (AWR-PPO-042)', () => {
     expect(screen.getByTestId('work-plan-row-T-105').getAttribute('data-highlighted')).toBe('true');
     expect(screen.getByTestId('work-plan-row-T-103').getAttribute('data-highlighted')).toBeNull();
 
-    // Status tag, owner with avatar, and next step render in each row.
+    // Show a shared, identified owner once per group, and keep task-specific next steps.
     expect(screen.getByTestId('plan-status-T-105').textContent).toBe('复核退回');
-    expect(screen.getByTestId('plan-owner-T-103').textContent).toContain('林悦');
+    expect(screen.getByTestId('workstream-owner-WS-001').textContent).toContain('林悦');
+    expect(within(g1).queryByTestId('plan-owner-T-103')).toBeNull();
     expect(screen.getByTestId('plan-next-T-103').textContent).toContain('接口第 3 版通过复核后');
 
     // Clicking a workstream's count scopes to that workstream with exact count === rendered rows.
@@ -574,7 +595,8 @@ describe('WorkPlanPage (AWR-PPO-042)', () => {
     });
     expect(await screen.findByTestId('work-plan-unknown')).toBeTruthy();
     expect(screen.getByTestId('work-plan-filter-open').textContent).toContain('—');
-    expect(screen.getByTestId('workstream-bar-unknown-WS-001')).toBeTruthy();
+    expect(document.querySelector('.work-plan-group-head .obs-seg4')).toBeNull();
+    expect(document.querySelector('.work-plan-filters .obs-legend')).toBeNull();
     expect(screen.getByTestId('plan-status-T-103').textContent).toBe(language === 'zh-CN' ? '未知' : 'Unknown');
     unknownView.unmount();
 

@@ -74,16 +74,16 @@ export function TaskFocus({ facts, input, snapshot, project }: {
   const Icon = primary?.wait.kind === 'decision' ? CircleHelpIcon : primary ? ClockIcon : InfoIcon;
 
   return (
-    <section className="task-focus" data-testid="task-focus"
+    <section className="obs-focus task-focus" data-testid="task-focus"
       data-tone={primary?.mine ? 'personal' : returned || unavailable ? 'attention' : 'normal'}>
-      <div className="task-focus-context">
+      <div className="obs-focus-label task-focus-context">
         <Icon size={18} strokeWidth={1.5} aria-hidden="true" />
         <span>{primary?.title ? primary.label : returned && primary ? label : t('plan.detail.focus.now')}</span>
         {returned && primary?.title ? <span>{label}</span> : null}
         {primary?.wait.durationDays != null && primary.wait.durationDays > 0
           ? <span className="task-focus-age">{t('plan.detail.focus.days', { count: primary.wait.durationDays })}</span> : null}
       </div>
-      <h2>{primary?.title ?? primary?.label ?? label}</h2>
+      <h2 className="obs-focus-title">{primary?.title ?? primary?.label ?? label}</h2>
       {primary?.impact ? <p>{primary.impact}</p> : null}
       {items.length > 1 ? (
         <ul>{items.slice(1).map(({ label, title, impact, wait }, index) => (

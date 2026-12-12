@@ -6,6 +6,8 @@ import { useTranslation } from 'react-i18next';
 import { Link, useParams, useSearchParams } from 'react-router';
 import { FreshnessBadge, freshnessIsHealthy } from '../components/FreshnessBadge';
 import { DataTable, type DataTableRow } from '../components/display/DataTable';
+import { DisplayIcon } from '../components/display/DisplayIcon';
+import { ArrowRightIcon } from '../components/icons/prototype-icons';
 import { EmptyState } from '../components/display/EmptyState';
 import { Notice } from '../components/display/Notice';
 import { PageHeader } from '../components/display/PageHeader';
@@ -167,12 +169,12 @@ function taskRiskOrder(status: DerivedTaskStatus): number {
   }
 }
 
-function pendingKindLabel(item: PersonPendingItem, t: TFunction): string {
-  if (item.kind === 'approval') return t('personDetail.pendingKinds.approval');
-  if (item.kind === 'handoff') return t('personDetail.pendingKinds.handoff');
+function pendingKindLabel(item: PersonPendingItem, t: TFunction, isViewer: boolean): string {
+  if (item.kind === 'approval') return t(isViewer ? 'memberFocus.yourApproval' : 'memberFocus.approval');
+  if (item.kind === 'handoff') return t(isViewer ? 'memberFocus.yourHandoff' : 'personDetail.pendingKinds.handoff');
   switch (item.wait?.kind) {
-    case 'review': return t('personDetail.pendingKinds.review');
-    case 'decision': return t('personDetail.pendingKinds.decision');
+    case 'review': return t(isViewer ? 'memberFocus.yourReview' : 'memberFocus.review');
+    case 'decision': return t(isViewer ? 'memberFocus.yourDecision' : 'memberFocus.decision');
     case 'dependency': return t('personDetail.pendingKinds.dependency');
     case 'external': return t('personDetail.pendingKinds.external');
     default: return t('personDetail.pendingKinds.other');
@@ -181,8 +183,8 @@ function pendingKindLabel(item: PersonPendingItem, t: TFunction): string {
 
 function waitKindLabel(wait: DerivedWait, t: TFunction): string {
   switch (wait.kind) {
-    case 'review': return t('personDetail.pendingKinds.review');
-    case 'decision': return t('personDetail.pendingKinds.decision');
+    case 'review': return t('memberFocus.review');
+    case 'decision': return t('memberFocus.decision');
     case 'dependency': return t('personDetail.pendingKinds.dependency');
     case 'external': return t('personDetail.pendingKinds.external');
     default: return t('personDetail.pendingKinds.other');
@@ -576,7 +578,7 @@ function PersonDetailContent({
       rows.push({
         key: `handoff-live-${item.handoff_id}`,
         category: 'action',
-        kindLabel: t('personDetail.pendingKinds.handoff'),
+        kindLabel: t(isViewer ? 'memberFocus.yourHandoff' : 'personDetail.pendingKinds.handoff'),
         title: safeTaskTitle(item.work_title, language, t('personDetail.unnamedTask')),
         detail: `${kindSub} · ${sender}`,
         waitDays: elapsedWaitDays(null, item.updated_at_unix_ms, nowUnixMs),
@@ -615,7 +617,7 @@ function PersonDetailContent({
       rows.push({
         key: `pending-${dedupeKey}`,
         category: 'action',
-        kindLabel: pendingKindLabel(item, t),
+        kindLabel: pendingKindLabel(item, t, isViewer),
         title,
         detail: detailText,
         waitDays: elapsedWaitDays(item.wait?.durationDays, timestamp, nowUnixMs),
@@ -654,7 +656,7 @@ function PersonDetailContent({
     });
 
     return { attentionRows: rows, extraActionCount: extraCount };
-  }, [activeProject, language, liveHandoffs, nowUnixMs, personSummary, t, waitingOnItems]);
+  }, [activeProject, isViewer, language, liveHandoffs, nowUnixMs, personSummary, t, waitingOnItems]);
 
   const activeTasks = useMemo(() => ownedTasks.filter(isActiveTask), [ownedTasks]);
   const verifiedTasks = useMemo(() => ownedTasks.filter((task) => task.status === 'verified'), [ownedTasks]);
@@ -715,7 +717,7 @@ function PersonDetailContent({
     || Boolean(connectionsQuery.data?.data.next_cursor)
     || Boolean(handoffsQuery.data?.result?.data?.truncated);
   const hasUnreadCoverage = coverageStates.includes('unread');
-  const tasksUnread = overviewData?.coverage.tasks.status === 'unread';
+  const tasksUnread = !derived || overviewData?.coverage.tasks.status === 'unread';
   const handoffsFailed = Boolean(activeProject) && handoffsQuery.isError && !handoffUnsupported && !handoffForbidden;
   const partialFailure = personFound && (
     overviewQuery.isError
@@ -753,7 +755,8 @@ function PersonDetailContent({
     ? '—'
     : (personSummary?.waitingOn.count ?? waitingOnItems.length);
 
-  const allClear = !waitPendingUnknown && !waitingUnknown
+  const allClear = !waitPendingUnknown && !waitingUnknown && !handoffForbidden && !handoffsFailed
+    && !handoffsQuery.isPending && !hasPartialCoverage && !hasUnreadCoverage && !overviewQuery.isError
     && waitPendingItems.length === 0
     && extraActionCount === 0
     && waitingOnItems.length === 0;
@@ -804,23 +807,22 @@ function PersonDetailContent({
     };
   });
 
-  const attentionTableRows: DataTableRow[] = attentionRows.map((item, index) => (
+  const [firstAttention, ...remainingAttention] = attentionRows;
+  const attentionTableRows: DataTableRow[] = remainingAttention.map((item, index) => (
     {
       key: item.key,
-      testId: `person-attention-row-${index}`,
+      testId: `person-attention-row-${index + 1}`,
       onOpen: item.href ? () => open(item.href!) : undefined,
       cells: [
         <span className={item.category === 'blocked' ? 'person-detail-kind-pill person-detail-kind-pill--blocked' : 'person-detail-kind-pill'}>
           {item.kindLabel}
         </span>,
-        item.href ? (
-          <Link className="person-detail-link" to={item.href} state={detailState} title={item.title}>
-            {item.title}
-          </Link>
-        ) : (
-          <span title={item.title}>{item.title}</span>
-        ),
-        <span className="person-detail-muted">{item.detail}</span>,
+        <div className="person-detail-item">
+          {item.href ? (
+            <Link className="person-detail-link" to={item.href} state={detailState}>{item.title}</Link>
+          ) : <span>{item.title}</span>}
+          {item.detail !== '—' && item.detail !== item.title ? <span className="person-detail-muted">{item.detail}</span> : null}
+        </div>,
         <span className={item.waitDays !== null && item.waitDays >= 3 ? 'person-detail-age person-detail-age--overdue' : 'person-detail-age'}>
           {formatWaitDuration(item.waitDays, t)}
         </span>,
@@ -924,7 +926,7 @@ function PersonDetailContent({
                     className={waitPendingItems.length > 0 ? 'person-detail-fact--warn' : undefined}
                     data-testid="person-fact-pending"
                   >
-                    {t('personDetail.facts.waitingOnPerson', { count: waitPendingValue as unknown as number })}
+                    {t(isViewer ? 'memberFocus.waitingForYou' : 'memberFocus.waitingForMember', { count: waitPendingValue as unknown as number })}
                   </span>
                 </>
               ) : null}
@@ -954,6 +956,7 @@ function PersonDetailContent({
 
       {showAttentionSection ? (
         <Section
+          className="person-detail-attention"
           title={t('personDetail.attentionTitle')}
           count={attentionRows.length > 0 ? attentionRows.length : undefined}
         >
@@ -962,28 +965,52 @@ function PersonDetailContent({
               <Notice tone="info">{t('personDetail.attentionRestricted')}</Notice>
             </div>
           ) : null}
+          {firstAttention ? (
+            <section
+              className="obs-focus"
+              data-tone={firstAttention.category === 'blocked' ? 'attention' : isViewer ? 'personal' : 'normal'}
+              data-testid="person-attention-row-0"
+            >
+              <div className="obs-focus-label">
+                {firstAttention.kindLabel}
+                {firstAttention.waitDays !== null ? (
+                  <span className="person-detail-age">
+                    {firstAttention.waitDays === 0 ? t('personDetail.waitToday')
+                      : t('memberFocus.waited', { duration: formatWaitDuration(firstAttention.waitDays, t) })}
+                  </span>
+                ) : null}
+              </div>
+              <h2 className="obs-focus-title">
+                {firstAttention.href ? (
+                  <Link className="person-detail-link" to={firstAttention.href} state={detailState}>
+                    {firstAttention.title} <DisplayIcon icon={ArrowRightIcon} />
+                  </Link>
+                ) : firstAttention.title}
+              </h2>
+              {firstAttention.detail !== '—' && firstAttention.detail !== firstAttention.title
+                ? <p className="obs-focus-copy">{firstAttention.detail}</p> : null}
+            </section>
+          ) : null}
           {waitPendingUnknown && attentionRows.length === 0 ? (
             <div className="person-detail-inline-notice" data-testid="person-pending-unread">
               <Notice tone="info">{t('personDetail.attentionUnread')}</Notice>
             </div>
-          ) : (
+          ) : attentionTableRows.length ? (
             <DataTable
               columns={[
-                { key: 'kind', title: t('personDetail.attentionColumns.kind'), width: 112 },
+                { key: 'kind', title: t('personDetail.attentionColumns.kind'), width: 'var(--person-kind-width)' },
                 { key: 'item', title: t('personDetail.attentionColumns.item') },
-                { key: 'reason', title: t('personDetail.attentionColumns.reason'), hideOnSmall: true },
-                { key: 'waited', title: t('personDetail.attentionColumns.waited'), width: 88, align: 'right' },
+                { key: 'waited', title: t('personDetail.attentionColumns.waited'), width: 68, align: 'right' },
               ]}
               rows={attentionTableRows}
             />
-          )}
+          ) : null}
         </Section>
       ) : null}
 
       <Section
         title={t('personDetail.tasksTitle')}
-        count={!tasksUnread && derived ? filteredTasks.length : undefined}
-        extra={
+        extra={tasksUnread ? undefined :
           <SegmentedControl
             label={t('personDetail.tasksTitle')}
             value={effectiveTaskFilter}

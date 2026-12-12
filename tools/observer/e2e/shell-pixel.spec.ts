@@ -605,7 +605,7 @@ test('my work puts each decision in one place and returns to the original list',
   await open.focus();
   await page.keyboard.press('Enter');
   await expect(page.getByTestId('inbox-focus').getByRole('heading', { level: 1 })).toHaveText(question);
-  const back = page.getByRole('link', { name: '返回上一页' });
+  const back = page.getByRole('link', { name: '返回我的工作' });
   await expect(back).toHaveAttribute('href', '/workbench?scope=P-001');
   await back.press('Enter');
   await expect(page).toHaveURL(`${baseUrl}/workbench?scope=P-001`);

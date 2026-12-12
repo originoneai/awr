@@ -85,28 +85,18 @@ function ProjectGuide({ project, label, browserAccess }: { project: string; labe
     <Typography.Text type="secondary">{t('agentConnect.recovery')}</Typography.Text>
   </div>;
 
-  return <Row gutter={[16, 16]}>
-    <Col xs={24} lg={10}>
-      <Card title={t('agentConnect.capabilities')} data-testid="connect-capabilities">
-        <Descriptions size="small" column={1} items={[
-          { key: 'project', label: t('agentConnect.project'), children: label },
-          { key: 'member', label: t('agentConnect.member'), children: member ?? t('agentConnect.unknownMember') },
-          { key: 'role', label: t('account.role'), children: <ObservationValue value={identity.role} field="role" /> },
-          ...(duties.length ? [{
-            key: 'roles', label: t('agentConnect.businessRoles'),
-            children: <ObservationValue value={duties} field="business_roles" />,
-          }] : []),
-          { key: 'allowed', label: t('agentConnect.allowedActions'), children: <span data-testid="connect-allowed">
-            {allowed.join(t('common.listSeparator')) || t('agentConnect.noActions')}
-          </span> },
-        ]} />
-        <Typography.Text type="secondary">{t('agentConnect.separate')}</Typography.Text>
-      </Card>
-    </Col>
-    <Col xs={24} lg={14}>
-      <Card title={t('agentConnect.instructions')} data-testid="connect-instructions">
-        <div className="agent-connect-instructions">
-          <Typography.Text role="status">{t(accessMessage)}</Typography.Text>
+  return <Card className="agent-connect-guide" data-testid="connect-capabilities">
+    <section className="obs-focus" data-tone={accessMessage === 'agentConnect.unverified' || !member
+      ? 'attention' : connections.isPending ? 'normal' : 'personal'}>
+      <div className="obs-focus-label">{t('agentConnect.instructions')}</div>
+      <h2 className="obs-focus-title">{member && <>{member} · </>}<span>{label}</span></h2>
+      {!member && <p className="obs-focus-copy">{t('agentConnect.unknownMember')}</p>}
+      <p className="obs-focus-note" role="status">{t(accessMessage)}</p>
+      {returnTo && <Link to={returnTo} className="agent-connect-account-link">{t('agentConnect.returnTo')}</Link>}
+    </section>
+    <Row gutter={[16, 16]}>
+      <Col xs={24} lg={14}>
+        <div className="agent-connect-instructions" data-testid="connect-instructions">
           {hasGrant ? <details><summary>{t('agentConnect.another')}</summary>{setup}</details> : setup}
           <div className="agent-connect-footer">
             <Typography.Text type="secondary" data-testid="connect-revocation-note">
@@ -114,11 +104,25 @@ function ProjectGuide({ project, label, browserAccess }: { project: string; labe
             </Typography.Text>
             {browserAccess && <Link to={account} className="agent-connect-account-link">{t('account.title')}</Link>}
           </div>
-          {returnTo && <Link to={returnTo} className="agent-connect-account-link">{t('agentConnect.returnTo')}</Link>}
         </div>
-      </Card>
-    </Col>
-  </Row>;
+      </Col>
+      <Col xs={24} lg={10}>
+        <div className="agent-connect-permissions">
+          <Descriptions size="small" column={1} items={[
+            { key: 'role', label: t('account.role'), children: <ObservationValue value={identity.role} field="role" /> },
+            ...(duties.length ? [{
+              key: 'roles', label: t('agentConnect.businessRoles'),
+              children: <ObservationValue value={duties} field="business_roles" />,
+            }] : []),
+            { key: 'allowed', label: t('agentConnect.allowedActions'), children: <span data-testid="connect-allowed">
+              {allowed.join(t('common.listSeparator')) || t('agentConnect.noActions')}
+            </span> },
+          ]} />
+          <Typography.Text type="secondary">{t('agentConnect.separate')}</Typography.Text>
+        </div>
+      </Col>
+    </Row>
+  </Card>;
 }
 
 export function AgentConnectPage() {

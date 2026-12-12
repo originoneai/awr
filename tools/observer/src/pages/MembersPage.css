@@ -1,7 +1,7 @@
 .members-page {
-  --members-column-member: 148px;
-  --members-column-group: 164px;
-  --members-column-agents: 212px;
+  --members-column-member: 16%;
+  --members-column-group: 18%;
+  --members-column-agents: 21%;
   --members-column-pending: 116px;
   --members-column-navigation: 36px;
   --members-avatar-size: 28px;
@@ -27,8 +27,13 @@
   color: var(--craft-color-muted);
 }
 
-.members-section + .members-section {
+.members-page > :not(.obs-page-header) + .members-section,
+.members-detail {
   margin-top: var(--ant-padding-lg);
+}
+
+.members-section .obs-section-title {
+  font-size: var(--ant-font-size-lg);
 }
 
 .members-lead {
@@ -108,7 +113,9 @@ button.members-detail-row:focus-visible {
   text-align: start;
 }
 
-.members-table .obs-data-table .ant-table-thead > tr > th {
+.members-section .obs-data-table .ant-table-thead > tr > th {
+  white-space: normal;
+  overflow-wrap: anywhere;
   color: var(--craft-color-muted);
 }
 
@@ -137,7 +144,15 @@ button.members-detail-row:focus-visible {
   font-weight: var(--ant-font-weight-strong);
 }
 
+.members-who[data-viewer="true"] .members-avatar {
+  background: var(--craft-color-accent-soft);
+  color: var(--craft-color-accent);
+}
+
 .members-name {
+  min-width: 0;
+  font-size: var(--ant-font-size-lg);
+  overflow-wrap: anywhere;
   font-weight: var(--ant-font-weight-strong);
 }
 
@@ -148,8 +163,12 @@ button.members-detail-row:focus-visible {
   white-space: normal;
 }
 
+.members-grants {
+  color: var(--craft-color-secondary);
+}
+
 .members-small {
-  font-size: var(--ant-font-size);
+  font-size: var(--craft-text-small);
   line-height: var(--craft-leading-body);
 }
 
@@ -192,7 +211,8 @@ button.members-detail-row:focus-visible {
   color: var(--craft-color-secondary);
   font-size: var(--ant-font-size-sm);
   line-height: var(--craft-leading-body);
-  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .members-number,
@@ -204,6 +224,11 @@ button.members-detail-row:focus-visible {
 .members-pending-button,
 .members-quiet-count {
   white-space: nowrap;
+}
+
+.members-pending-button {
+  color: var(--craft-color-accent);
+  font-weight: var(--ant-font-weight-strong);
 }
 
 .members-pending-button:hover {
@@ -231,8 +256,8 @@ button.members-detail-row:focus-visible {
   background: color-mix(in srgb, var(--craft-color-raised) 55%, var(--craft-color-surface));
 }
 
-.members-table .obs-data-table .ant-table-tbody > tr.obs-table-highlighted-row > .obs-table-arrow-column {
-  background: color-mix(in srgb, var(--craft-color-negative) 5%, var(--craft-color-surface));
+.members-table .obs-data-table .ant-table-tbody > tr.obs-table-highlighted-row > td {
+  background: color-mix(in srgb, var(--craft-color-warning) 6%, var(--craft-color-surface));
 }
 
 .members-table .obs-table-arrow-column .obs-display-icon,
@@ -356,7 +381,7 @@ button.members-detail-row:hover {
   }
 
   .members-section tr.ant-table-row.obs-table-highlighted-row {
-    background: color-mix(in srgb, var(--craft-color-negative) 5%, var(--craft-color-surface));
+    background: color-mix(in srgb, var(--craft-color-warning) 6%, var(--craft-color-surface));
   }
 
   .members-section .obs-data-table .ant-table-tbody tr.ant-table-row > td {
@@ -367,6 +392,12 @@ button.members-detail-row:hover {
     text-align: start;
     white-space: normal;
     overflow-wrap: anywhere;
+  }
+
+  .members-group-cell {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--ant-padding-xs);
   }
 
   .members-section .members-table .members-doing {

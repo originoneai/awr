@@ -59,7 +59,7 @@ function setup(path: string) {
 }
 
 describe('ProjectShell', () => {
-  it('keeps the lead, group and date with the project while reporting risk only once', async () => {
+  it('keeps confirmed people and groups without inventing a date or repeating risk', async () => {
     const user = userEvent.setup();
     const { router } = setup('/projects/demo');
     await waitFor(() => expect(screen.getByTestId('project-title').textContent).toBe('Team mainline'));
@@ -68,7 +68,7 @@ describe('ProjectShell', () => {
     const header = screen.getByTestId('project-header');
     const visible = defaultVisibleText(header);
     expect(visible).toContain('Team mainline');
-    expect(visible).toContain('交付日期待确认');
+    expect(visible).not.toContain('交付日期待确认');
     expect(screen.getByTestId('project-verdict-word').textContent).toContain('有风险');
     expect(visible).toContain('负责人');
     expect(visible).toContain('周宁');
@@ -91,7 +91,7 @@ describe('ProjectShell', () => {
     await waitFor(() => expect(screen.getByTestId('project-title').textContent).toBe('Team mainline'));
     await waitFor(() => {
       const headerText = defaultVisibleText(screen.getByTestId('project-header'));
-      expect(headerText).toContain('交付日期待确认');
+      expect(headerText).not.toContain('交付日期待确认');
       expect(screen.getByRole('tab', { name: '进展' }).getAttribute('aria-selected')).toBe('true');
       expect(screen.getByTestId('work-plan-page')).toBeTruthy();
     });

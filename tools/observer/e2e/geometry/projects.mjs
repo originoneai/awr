@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { createEqual, settle } from './shared.mjs';
 
-/* Prototype projects(): .head 24/16 desktop and 16/12 mobile; .lead 20/28 with a
-   20px bottom margin (18/26 mobile); .block radius 16; .block-head 48px and 0 20;
+/* Prototype projects(): .head 24/16 desktop and 16/12 mobile; .lead 14/20 with a
+   20px bottom margin; .block radius 16; .block-head 48px and 0 20;
    .t th 40px/12px; first/last cell inset 20px desktop and 16px mobile. */
 export async function projectsGeometry(page, variant) {
   await page.locator('[data-testid="page-projects"], [data-testid="state-forbidden"]').first().waitFor();
@@ -71,8 +71,8 @@ export function checkProjectsGeometry(metric, compact) {
     return failures;
   }
   equal(metric.lead?.marginBottom, 20, 'project summary bottom margin');
-  equal(metric.lead?.fontSize, compact ? 18 : 20, 'project summary font size');
-  equal(metric.lead?.lineHeight, compact ? 26 : 28, 'project summary line height');
+  equal(metric.lead?.fontSize, 14, 'project summary font size');
+  equal(metric.lead?.lineHeight, 20, 'project summary line height');
   equal(metric.lead?.fontWeight, 500, 'project summary font weight');
   equal(metric.tableHead?.height, 40, 'project table heading height');
   equal(metric.tableHead?.fontSize, 12, 'project table heading font size');
@@ -99,7 +99,7 @@ export async function recordCanonicalProjects(page) {
   // innerText flattens the DOM (links, fragments) into one string with incidental
   // whitespace; both sides are normalised the same way so the glyphs are compared.
   const flat = (text) => text.replace(/\s+/g, '');
-  const lead = flat(await page.getByTestId('projects-lead').innerText());
+  const lead = flat((await page.getByTestId('projects-lead').getByRole('link').allInnerTexts()).join('，'));
   assert.equal(lead, flat('4 个项目，至少 1 个有风险，1 个暂无本期报告，1 个刚接管'),
     'the lead distinguishes known risks from missing reports');
   const rows = page.locator('.projects-table tbody tr.ant-table-row');
@@ -122,7 +122,7 @@ export async function recordCanonicalProjects(page) {
     '读到 4 条工作线，按验收核验过的是 0 项，有 4 个问题要回答',
   ], 'the project summaries use available facts');
   const wide = (page.viewportSize()?.width ?? 0) >= 1240;
-  if (wide) {
+  {
     for (let index = 0; index < 4; index += 1) {
       updatedTexts.push((await rows.nth(index).locator('.projects-update-time').innerText()).trim());
     }

@@ -1,0 +1,56 @@
+.takeover-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.takeover-page .ant-card {
+  border-radius: var(--craft-radius-panel);
+  box-shadow: var(--craft-shadow-small);
+}
+
+.takeover-page .ant-card-head {
+  min-height: 48px;
+}
+
+.takeover-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px 40px;
+  margin: 0;
+}
+
+.takeover-facts dt {
+  color: var(--craft-color-secondary);
+  font-size: 13px;
+}
+
+.takeover-facts dd {
+  margin: 4px 0 0;
+  font-size: 16px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 899px) {
+  .takeover-page .ant-card-body {
+    padding: 16px;
+  }
+
+  .takeover-page .ant-list-item {
+    display: block;
+  }
+
+  .takeover-page .ant-list-item-action {
+    margin: 0;
+    padding-inline: 0;
+  }
+
+  .takeover-page a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+}

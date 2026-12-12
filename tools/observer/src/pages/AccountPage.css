@@ -1,7 +1,7 @@
 .account-page {
   display: flex;
   flex-direction: column;
-  gap: var(--ant-padding-lg);
+  gap: 16px;
   width: 100%;
   min-width: 0;
 }
@@ -26,30 +26,45 @@
   text-underline-offset: var(--ant-padding-xxs);
 }
 
-.account-access-card {
-  width: 100%;
+.account-page .ant-card {
   min-width: 0;
+  border-radius: var(--craft-radius-panel);
+  box-shadow: var(--craft-shadow-small);
 }
 
-.account-session-column {
-  display: flex;
-  flex-direction: column;
-  gap: var(--ant-padding-md);
-  min-width: 0;
+.account-page .ant-card-head {
+  min-height: 48px;
 }
 
-.account-session-block,
+.account-access-card .ant-card-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 24px;
+}
+
+.account-session-times {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 184px), 1fr));
+  gap: 8px 16px;
+  margin: 4px 0 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.account-session-times dt {
+  color: var(--craft-color-secondary);
+  font-size: 13px;
+}
+
+.account-session-times dd {
+  margin: 0;
+}
+
 .account-signout-block,
 .account-login-block {
   display: flex;
   flex-direction: column;
-  gap: var(--ant-padding-sm);
+  gap: 12px;
   min-width: 0;
-}
-
-.account-signout-block {
-  padding-top: var(--ant-padding-md);
-  border-top: var(--ant-line-width) solid var(--craft-color-hairline);
 }
 
 .account-signout-actions {
@@ -60,11 +75,14 @@
 }
 
 .account-block-label {
-  font-size: var(--ant-font-size);
-  line-height: var(--craft-leading-tight);
+  margin: 0;
+  color: var(--craft-color-ink);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 24px;
 }
 
-.account-login-block {
+.account-login-block:not([data-standalone]) {
   height: 100%;
   padding-left: var(--ant-padding-lg);
   border-left: var(--ant-line-width) solid var(--craft-color-hairline);
@@ -77,6 +95,19 @@
 .account-login-input {
   width: 100%;
   max-width: 420px;
+}
+
+.account-login-input .ant-btn {
+  flex: none;
+  white-space: nowrap;
+}
+
+.account-page .ant-btn {
+  min-height: 36px;
+}
+
+.account-login-input .ant-input-affix-wrapper {
+  min-width: 0;
 }
 
 .account-sso-providers {
@@ -115,7 +146,7 @@
 }
 
 @media (max-width: 991px) {
-  .account-login-block {
+  .account-login-block:not([data-standalone]) {
     padding-left: 0;
     padding-top: var(--ant-padding-md);
     border-left: 0;
@@ -144,5 +175,39 @@
 
   .account-page .ant-card-head-title {
     white-space: normal;
+  }
+}
+
+@media (max-width: 600px) {
+  .account-page .obs-page-header-main,
+  .account-page .obs-page-actions {
+    flex-basis: 100%;
+    min-width: 0;
+  }
+
+  .account-header-actions {
+    width: 100%;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .account-page .ant-card-body {
+    padding: 16px;
+  }
+
+  .account-access-card .ant-card-body {
+    gap: 16px;
+  }
+
+  .account-session-times > div {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 4px;
+  }
+
+  .account-session-times {
+    grid-template-columns: minmax(0, 1fr);
+    font-size: 13px;
   }
 }

@@ -195,6 +195,9 @@ describe('DocumentDetailPage', () => {
     expect(seal.getAttribute('aria-label')).toBe('内容未被改动');
     const viewer = await screen.findByTestId('document-content-viewer');
     expect(viewer.textContent).toContain('查询订单不离开当前页');
+    const byline = screen.getByTestId('document-byline');
+    expect(byline.textContent).not.toMatch(/docs|alpha/);
+    expect(viewer.closest('article')?.contains(byline)).toBe(true);
 
     // Zero right-hand metadata dump, zero "(只读)" theater, zero manual refresh, zero healthy footer.
     expect(page.textContent).not.toContain('资料信息与完整性');

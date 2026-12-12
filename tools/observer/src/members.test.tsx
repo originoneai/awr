@@ -228,7 +228,8 @@ describe('members and Agents panorama', () => {
     const page = screen.getByTestId('page-members');
     expect(within(page).getByRole('heading', { level: 1, name: i18n.t('members.title') })).toBeTruthy();
     expect(await screen.findByTestId('managed-members')).toHaveTextContent('Morgan');
-    expect(screen.getByTestId('member-table')).toBeTruthy();
+    const directory = screen.getByTestId('member-table');
+    expect(directory.compareDocumentPosition(screen.getByTestId('managed-members')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.queryByTestId('members-flat-note')).toBeNull();
     expect(screen.getByTestId('member-doing-person-taylor')).toHaveTextContent('A very long task title');
     expect(screen.getByTestId('member-pending-person-taylor')).toHaveTextContent('3');

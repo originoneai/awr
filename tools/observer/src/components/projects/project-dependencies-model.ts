@@ -82,6 +82,8 @@ export interface ProjectBlockerItem {
   what: string | null;
   /** True when the responder owns the task (answer vs decision phrasing). */
   isOwnTaskAnswer: boolean;
+  /** Direct subject only. Downstream impact may include other tasks. */
+  taskTitle: string | null;
   queuedCount: number;
   oldestDays: number | null;
   behind: CountDetails<DerivedTask>;
@@ -372,6 +374,7 @@ export function deriveProjectBlockers(
       externalParty: cleanText(wait.externalParty),
       what: cleanText(wait.what),
       isOwnTaskAnswer,
+      taskTitle: wait.task.title ?? null,
       queuedCount: 1,
       oldestDays: wait.durationDays,
       behind,
@@ -407,6 +410,7 @@ export function deriveProjectBlockers(
       externalParty: null,
       what: null,
       isOwnTaskAnswer: false,
+      taskTitle: waits.length === 1 ? waits[0].task.title ?? null : null,
       queuedCount: waits.length,
       oldestDays,
       behind: {

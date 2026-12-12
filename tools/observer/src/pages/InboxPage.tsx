@@ -1,8 +1,7 @@
 import { useTranslation } from 'react-i18next';
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router';
 import { FreshnessBadge } from '../components/FreshnessBadge';
-import { Notice } from '../components/display/Notice';
-import { ArrowLeftIcon, ArrowRightIcon } from '../components/icons/prototype-icons';
+import { ArrowLeftIcon, ArrowRightIcon, CircleHelpIcon, ClockIcon } from '../components/icons/prototype-icons';
 import { ObservationForbidden } from '../components/states';
 import { documentTitle, readableNarrative, workLabel } from '../core/observation';
 import { connectionLinks } from '../lib/connection-links';
@@ -72,7 +71,7 @@ function PendingDetail({ params }: { params: URLSearchParams }) {
         navigate(-1);
       }}>
         <ArrowLeftIcon size={16} strokeWidth={1.5} aria-hidden />
-        {t(fromProject ? 'projectViews.return' : 'inbox.page.back')}
+        {t(!fromWork && fromProject ? 'projectViews.return' : 'inbox.page.back')}
       </Link>
       {content()}
     </div>
@@ -109,7 +108,10 @@ function EntryDetail({ entry }: { entry: InboxEntry }) {
   const taskPath = entry.taskId && inboxTaskPath(entry.taskId, project, entry.kind === 'review' ? entry.sourceId : null);
   const impact = narrative(entry.impactText) ?? (entry.impactBehindCount != null && entry.impactBehindCount > 0
     ? t('inbox.page.impactBehind', { count: entry.impactBehindCount })
-    : t('inbox.page.impactEmpty'));
+    : entry.wait ? t('inbox.page.impactEmpty') : null);
+  const heading = entry.question ? narrative(entry.question) ?? t('inbox.questionMissing') : title(entry.title);
+  const Icon = entry.mine ? CircleHelpIcon : ClockIcon;
+  const basis = entry.basis.map(basisText).filter((text) => text !== heading);
 
   function basisText({ fact }: InboxBasisItem) {
     switch (fact.fact) {
@@ -123,38 +125,38 @@ function EntryDetail({ entry }: { entry: InboxEntry }) {
 
   return (
     <article className="inbox-focus" data-testid="inbox-focus">
-      <header>
-        <div className="inbox-meta">
-          <span className="inbox-kind">{t(`inbox.page.kind.${entry.kind}`)}</span>
-          <span>{title(entry.projectName)}</span>
+      <header className="obs-focus" data-tone={entry.mine ? 'personal' : 'normal'}>
+        <div className="obs-focus-label inbox-meta">
+          <Icon size={18} strokeWidth={1.5} aria-hidden />
+          <span className="inbox-kind">{t(entry.mine ? `inbox.page.next.${entry.kind}` : `inbox.page.kind.${entry.kind}`)}</span>
           <span>{age(entry.sinceUnixMs)}</span>
         </div>
-        <h1>{entry.question ? narrative(entry.question) ?? t('inbox.questionMissing') : title(entry.title)}</h1>
-        {sender ? <p>{t('inbox.page.handoff', { who: sender })}</p> : null}
-        {owner && entry.kind !== 'answer' && entry.kind !== 'assignment'
-          ? <p>{t('inbox.page.owner', { who: owner })}</p> : null}
-        {description ? <p>{description}</p> : null}
+        <h1 className="obs-focus-title">{heading}</h1>
+        {description && description !== heading && description !== impact ? <p className="obs-focus-copy">{description}</p> : null}
+        {impact && impact !== heading ? <p className="obs-focus-copy" data-testid="inbox-impact">{impact}</p> : null}
+        {entry.mine ? (
+          <div className="obs-focus-note inbox-help" data-testid="inbox-next">
+            <span>{t(entry.kind === 'review' ? 'plan.detail.focus.reviewInChat'
+              : entry.kind === 'answer' || entry.kind === 'decision' ? 'plan.detail.focus.answerInChat' : 'inbox.page.assistant')}</span>
+            <Link className="inbox-link" to={connectionPath}>{t('inbox.page.connection')}</Link>
+          </div>
+        ) : (
+          <p className="obs-focus-note" data-testid="inbox-not-mine">
+            {recipient ? t('inbox.page.notMine', { who: recipient }) : t('inbox.page.notMineUnknown')}
+          </p>
+        )}
       </header>
-      {entry.mine ? (
-        <div data-testid="inbox-next">
-          <h2>{t(`inbox.page.next.${entry.kind}`)}</h2>
-          <p>{t('inbox.page.assistant')}</p>
-          <Link className="inbox-link" to={connectionPath}>{t('inbox.page.connection')}</Link>
-        </div>
-      ) : (
-        <div data-testid="inbox-not-mine">
-          <Notice>{recipient ? t('inbox.page.notMine', { who: recipient }) : t('inbox.page.notMineUnknown')}</Notice>
-        </div>
-      )}
-      <section data-testid="inbox-impact">
-        <h2>{t('inbox.page.impactTitle')}</h2>
-        <p>{impact}</p>
-      </section>
-      <section data-testid="inbox-basis">
+      <section className="inbox-basis" data-testid="inbox-basis">
         <h2>{t('inbox.page.basisTitle')}</h2>
-        {entry.basis.length > 0
-          ? <ul>{entry.basis.map((item) => <li key={item.fact.fact}>{basisText(item)}</li>)}</ul>
-          : <p>{t('inbox.page.basisEmpty')}</p>}
+        <div className="inbox-meta">
+          <span>{title(entry.projectName)}</span>
+          {sender ? <span>{t('inbox.page.handoff', { who: sender })}</span> : null}
+          {owner && entry.kind !== 'answer' && entry.kind !== 'assignment'
+            ? <span>{t('inbox.page.owner', { who: owner })}</span> : null}
+        </div>
+        {basis.length > 0
+          ? <ul>{basis.map((text) => <li key={text}>{text}</li>)}</ul>
+          : !entry.basis.length ? <p>{t('inbox.page.basisEmpty')}</p> : null}
         {taskPath ? (
           <Link className="inbox-link" data-testid="inbox-task-link" to={taskPath} state={detailState}>
             {t(entry.kind === 'review' ? 'inbox.page.relatedReview' : 'inbox.page.relatedTask')}

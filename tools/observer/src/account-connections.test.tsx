@@ -159,6 +159,28 @@ describe('agent-connect page (AWR-OBS-008)', () => {
 });
 
 describe('account page (AWR-OBS-008)', () => {
+  it('uses the shell identity only for an unambiguous project and clears it on a stale link', async () => {
+    const reads: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/team/projects')) return jsonResponse(PROJECTS);
+      if (url === '/api/team/read') {
+        const request = JSON.parse(String(init?.body));
+        reads.push(request.query.op);
+        return jsonResponse({ ok: true, result: { identity: OVERVIEW.identity } });
+      }
+      return jsonResponse({ ok: false, error: { code: 'NoRoute' } });
+    }));
+    const { router } = renderApp('/account?scope=demo');
+    const card = await screen.findByTestId('account-session-card');
+    await waitFor(() => expect(card.querySelector('h2')?.textContent).toBe('Lin Li'));
+    expect(card.textContent).not.toContain('verified-member');
+    expect(reads).toEqual(['capabilities']);
+    await act(() => router.navigate('/account?scope=demo&project=docs'));
+    await screen.findByText(i18n.t('agentConnect.lostAccess'));
+    expect(screen.getByTestId('account-session-card').textContent).not.toContain('Lin Li');
+  });
+
   it('shows session created and expires as distinct rows, never the full session id', async () => {
     setupAccount();
     renderApp('/account?scope=demo');
@@ -193,7 +215,7 @@ describe('account page (AWR-OBS-008)', () => {
     const user = userEvent.setup();
     renderApp('/account?scope=demo');
     await screen.findByTestId('account-session-card');
-    await user.click(screen.getByRole('button', { name: '退出浏览器登录' }));
+    await user.click(screen.getByRole('button', { name: '退出所有关联浏览器' }));
     await waitFor(() => {
       const call = calls.find((entry) => entry.url === '/api/team/session/revoke' && entry.init?.method === 'POST');
       expect(call).toBeTruthy();

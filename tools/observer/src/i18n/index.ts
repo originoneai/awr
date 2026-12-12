@@ -12,6 +12,10 @@ export const resources = {
   'en-US': { translation: enUS },
 } as const;
 
+i18n.on('languageChanged', (language) => {
+  if (typeof document !== 'undefined') document.documentElement.lang = language;
+});
+
 void i18n.use(LanguageDetector).use(initReactI18next).init({
   resources,
   fallbackLng: 'zh-CN',

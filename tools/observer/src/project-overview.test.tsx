@@ -251,7 +251,10 @@ describe('ProjectOverview prototype structure and interactions', () => {
     const railItems = screen.getAllByTestId('project-waiting-answer-item');
     expect(railItems).toHaveLength(2);
     expect(railItems[0].textContent).toContain('空状态要不要显示引导文案');
-    expect(railItems[0].textContent).toContain('等林悦回答 · 2 天');
+    expect(railItems[0].textContent).toContain('等我回答 · 2 天');
+    expect(railItems[0].getAttribute('data-personal')).toBe('true');
+    expect(railItems[1].textContent).toContain('等周宁回答');
+    expect(railItems[1].hasAttribute('data-personal')).toBe(false);
 
     // Recent activity capped at 6 with "全部" link
     expect(screen.getAllByTestId('project-activity-row')).toHaveLength(6);
@@ -320,6 +323,11 @@ describe('ProjectOverview prototype structure and interactions', () => {
     await screen.findByTestId('project-instrument');
     await waitFor(() => expect(screen.getByTestId('project-waiting-answers-count').textContent).toBe('6'));
     expect(screen.getAllByTestId('project-waiting-answer-item')).toHaveLength(4);
+    await userEvent.click(screen.getByRole('button', { name: '查看全部问题' }));
+    expect(screen.getAllByTestId('project-waiting-answer-item')).toHaveLength(6);
+    expect(screen.queryByTestId('project-overview-metric-detail')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: '收起问题' }));
+    expect(screen.getAllByTestId('project-waiting-answer-item')).toHaveLength(4);
   });
 
   it('names at most two blocked tasks per workstream row', async () => {
@@ -376,6 +384,32 @@ describe('ProjectOverview prototype structure and interactions', () => {
     expect(screen.getByTestId('project-verdict-sentence').hasAttribute('data-reporter-text')).toBe(false);
     expect(screen.queryByTestId('project-verdict-basis-btn')).toBeNull();
     expect(screen.queryByTestId('project-verdict-basis')).toBeNull();
+  });
+
+  it('prioritizes my own reply even if another responder is listed first', async () => {
+    const model = makeRichModel();
+    const items = model.input.decisions.items!;
+    items[0].allowedResponderIds = ['M-001'];
+    items[1].allowedResponderIds = ['M-001', 'M-002'];
+    const { router } = setupOverview({ model });
+    const first = (await screen.findAllByTestId('project-waiting-answer-item'))[0];
+    expect(first.textContent).toContain('登录异常处理要不要返工');
+    expect(first.textContent).toContain('等我回答');
+    await userEvent.click(first);
+    expect(router.state.location.search).toContain('detail=decision%3AQ-002%3AM-002');
+  });
+
+  it('does not redirect a stale or different viewer to a personal reply', async () => {
+    for (const mismatch of [true, false]) {
+      const model = makeRichModel();
+      if (mismatch) model.input.options.views!.me!.projectId = 'other';
+      else model.freshness.authoritative.status = 'stale';
+      setupOverview({ model });
+      const rows = await screen.findAllByTestId('project-waiting-answer-item');
+      expect(rows.every(row => !row.hasAttribute('data-personal'))).toBe(true);
+      expect(screen.queryByText(/等我回答/)).toBeNull();
+      cleanup();
+    }
   });
 
   it('opens inbox detail when clicking a waiting answer card and /activity from 全部', async () => {

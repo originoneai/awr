@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ProjectListEntry, ProjectListModel } from './components/projects/project-list-model';
@@ -163,7 +163,8 @@ describe('project list prototype and count details', () => {
     await screen.findByRole('link', { name: 'Project Alpha' });
     expect(screen.getByRole('heading', { level: 1, name: '项目' })).toBeTruthy();
     expect(screen.getByRole('textbox', { name: '搜索项目、负责人或小组' })).toBeTruthy();
-    expect(screen.getByTestId('projects-lead').textContent).toBe('4 个项目，至少 1 个有风险，1 个暂无本期报告，1 个刚接管');
+    expect(within(screen.getByTestId('projects-lead')).getAllByRole('link').map((link) => link.textContent))
+      .toEqual(['4 个项目', '至少 1 个有风险', '1 个暂无本期报告', '1 个刚接管']);
     expect(screen.getByRole('heading', { level: 2, name: '全部项目' })).toBeTruthy();
     expect([...screen.getByTestId('projects-table').querySelectorAll('thead th')].map((cell) => cell.textContent)).toEqual([
       '项目', '状态', '进展摘要', '任务进度', '上次报告', '',
@@ -189,10 +190,14 @@ describe('project list prototype and count details', () => {
     ] as const) {
       await user.click(screen.getByTestId(`projects-summary-${testId}-link`));
       expect(router.state.location.search).toBe(detail === 'all' ? '' : `?detail=${detail}`);
+      expect(screen.getByTestId(`projects-summary-${testId}-link`).getAttribute('aria-current')).toBe('true');
+      expect(screen.getByRole('heading', { level: 2 }).textContent).toBe({
+        risk: '有风险的项目', 'no-update': '暂无本期报告的项目', takeover: '刚接管的项目', all: '全部项目',
+      }[detail]);
       expect(rows()).toHaveLength(count);
       expect(screen.getByTestId('projects-section-count').textContent).toBe(String(count));
     }
-    await user.click(screen.getByTestId('projects-section-count-link'));
+    expect(screen.queryByTestId('projects-section-count-link')).toBeNull();
     expect(router.state.location.pathname).toBe('/projects');
     expect(rows()).toHaveLength(4);
   });

@@ -49,7 +49,7 @@ test('the scoped work list uses readable heading, group, row and link styles in 
     .toEqual({ 'padding-top': phone ? '16px' : '24px', 'padding-bottom': '0px' });
   expect(await styles(page, '.obs-today', ['display', 'row-gap', 'overflow-wrap']))
     .toEqual({ display: 'grid', 'row-gap': '20px', 'overflow-wrap': 'anywhere' });
-  const group = await styles(page, '.obs-today-group', [
+  const group = await styles(page, '.obs-today-panel', [
     'background-color', 'color', 'border-top-left-radius', 'border-top-width', 'border-top-color',
   ]);
   expect(group).toEqual({
@@ -58,8 +58,8 @@ test('the scoped work list uses readable heading, group, row and link styles in 
     'border-top-left-radius': '16px', 'border-top-width': '1px',
     'border-top-color': await resolvedColor(page, 'var(--craft-color-hairline)'),
   });
-  expect(await styles(page, '.obs-today-decide .ant-card-head', ['background-color', 'min-height']))
-    .toEqual({ 'background-color': await resolvedColor(page, 'var(--craft-color-accent-soft)'), 'min-height': '48px' });
+  expect(await styles(page, '.obs-today-decide', ['background-color', 'padding-top']))
+    .toEqual({ 'background-color': await resolvedColor(page, 'var(--craft-color-accent-soft)'), 'padding-top': '20px' });
   for (const [kind, token] of [['decide', 'accent'], ['continue', 'secondary'], ['waiting', 'warning']]) {
     const heading = '.obs-today-' + kind + ' h2';
     expect(await styles(page, heading, ['display', 'font-size', 'font-weight', 'white-space', 'column-gap']))
@@ -68,18 +68,18 @@ test('the scoped work list uses readable heading, group, row and link styles in 
       .toEqual({ color: await resolvedColor(page, 'var(--craft-color-' + token + ')'), width: '18px', height: '18px' });
   }
   expect(await styles(page, '.obs-today-row', ['display', 'column-gap', 'padding', 'align-items', 'border-top-width']))
-    .toEqual({ display: 'grid', 'column-gap': phone ? '0px' : '24px', padding: '20px', 'align-items': 'center', 'border-top-width': '0px' });
+    .toEqual({ display: 'grid', 'column-gap': phone ? '0px' : '24px', padding: phone ? '8px 0px' : '20px 0px', 'align-items': 'center', 'border-top-width': '0px' });
   expect(await styles(page, '.obs-today-row + .obs-today-row', ['border-top-width', 'border-top-color']))
     .toEqual({ 'border-top-width': '1px', 'border-top-color': await resolvedColor(page, 'var(--craft-color-hairline)') });
   expect(await styles(page, '.obs-today-work h3', ['font-size', 'font-weight', 'line-height', 'margin']))
-    .toEqual({ 'font-size': '16px', 'font-weight': '500', 'line-height': '20px', margin: '0px' });
+    .toEqual({ 'font-size': '22px', 'font-weight': '500', 'line-height': '28px', margin: '0px' });
   expect(await styles(page, '.obs-today-meta', ['font-size', 'font-variant-numeric', 'color', 'flex-wrap']))
-    .toEqual({ 'font-size': '14px', 'font-variant-numeric': 'tabular-nums',
+    .toEqual({ 'font-size': '13px', 'font-variant-numeric': 'tabular-nums',
       color: await resolvedColor(page, 'var(--craft-color-secondary)'), 'flex-wrap': 'wrap' });
   expect(await styles(page, '.obs-today-action a', ['min-height', 'color', 'display', 'cursor']))
-    .toEqual({ 'min-height': '48px', color: await resolvedColor(page, 'var(--craft-color-accent)'), display: 'flex', cursor: 'pointer' });
-  expect(await styles(page, '.obs-today-action', ['flex-direction', 'align-items', 'justify-content']))
-    .toEqual({ 'flex-direction': phone ? 'column' : 'row', 'align-items': phone ? 'flex-start' : 'center', 'justify-content': 'space-between' });
+    .toEqual({ 'min-height': phone ? '44px' : '0px', color: await resolvedColor(page, 'var(--craft-color-ink)'), display: 'flex', cursor: 'pointer' });
+  expect(await styles(page, '.obs-today-prompt', ['flex-wrap', 'align-items', 'column-gap']))
+    .toEqual({ 'flex-wrap': 'wrap', 'align-items': 'center', 'column-gap': '16px' });
   expect(await styles(page, '.obs-today-gaps', ['list-style-type', 'display', 'row-gap']))
     .toEqual({ 'list-style-type': 'none', display: 'grid', 'row-gap': '4px' });
 });
@@ -110,9 +110,9 @@ test('the work and the question stack at narrow widths and never clip or scroll 
 test('the keyboard opens the exact question and returns to the scoped list with its original destinations', async ({ page }) => {
   const frame = page.getByTestId('workbench-frame');
   await expect(frame.locator('h2')).toHaveText(['等我决定', '可以继续', '还在等待']);
-  await expect(frame.locator('h3')).toHaveText(['空状态检查', '读多写少的查询接口先加缓存层', '导出按钮的权限判断', '订单页面联调', '导出功能']);
+  await expect(frame.locator('h3')).toHaveText(['空状态要不要显示引导文案', '读多写少的查询接口先加缓存层', '导出按钮的权限判断', '订单页面联调', '导出功能']);
   await expect(frame.locator('table, .obs-kpis, .obs-todo-rail, textarea')).toHaveCount(0);
-  await expect(frame.locator('.obs-today-meta a[href="/projects/P-001"]')).toHaveCount(5);
+  await expect(frame.locator('.obs-today-scope a[href="/projects/P-001"]')).toHaveCount(1);
   await expect(frame.getByRole('link', { name: '所有项目' })).toHaveAttribute('href', '/workbench');
   const decision = frame.locator('.obs-today-decide .obs-today-action a').first();
   await expect(decision).toHaveAccessibleName(/空状态检查.*空状态要不要显示引导文案/);
@@ -136,7 +136,7 @@ test('the keyboard opens the exact question and returns to the scoped list with 
   await expect(assigned).toHaveAttribute('href', '/inbox?scope=P-001&item=H-001&kind=handoff');
   await expect(assigned).toHaveAccessibleName(/导出按钮的权限判断.*接手/);
   const dependency = frame.locator('.obs-today-waiting .obs-today-row').filter({ hasText: '订单页面联调' });
-  await expect(dependency.locator('.obs-today-gaps li')).toHaveText('接口第 3 版：提交与错误反馈 · 由陈宇提供');
+  await expect(dependency.locator('.obs-today-gaps li')).toContainText('接口第 3 版：提交与错误反馈 · 由陈宇提供');
   await expect(dependency.locator('.obs-today-action a')).toHaveAttribute('href', '/tasks/T-103?scope=P-001');
   await expect(frame.locator('.obs-today-waiting')).toContainText('确认导出字段 · 等甲方答复');
   expect(await frame.innerText()).not.toMatch(/\b(?:undefined|null|NaN|protocol_version|workstream_id|contract_hash)\b/);
@@ -154,7 +154,7 @@ test('only complete reads can announce that the selected project has no work for
   await page.goto('/workbench');
   await expect(frame.getByTestId('workbench-partial')).toContainText('部分项目已无法查看');
   await expect(frame).toHaveAttribute('data-state', 'partial');
-  await expect(frame.locator('.obs-today-decide h3').first()).toHaveText('空状态检查');
+  await expect(frame.locator('.obs-today-decide h3').first()).toHaveText('空状态要不要显示引导文案');
   await expect(frame.getByTestId('obs-empty-state')).toHaveCount(0);
 });
 

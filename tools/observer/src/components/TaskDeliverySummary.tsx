@@ -89,10 +89,10 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
     key: 'external', title: t('acceptance.externalDelivery'), text: t('acceptance.unconfirmed'), tone: 'neutral',
   });
   return (
-    <section className="task-focus task-focus-delivery" data-testid="task-focus"
+    <section className="obs-focus task-focus task-focus-delivery" data-testid="task-focus"
       data-tone={confirmed || loading ? 'normal' : 'attention'}>
       <div className="work-detail-section-head">
-        <div className="task-focus-context">
+        <div className="obs-focus-label task-focus-context">
           <Icon size={18} strokeWidth={1.5} aria-hidden="true" />
           {t('acceptance.stepAcceptance')}
         </div>
@@ -102,7 +102,7 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
           </Link>
         ) : null}
       </div>
-      <h2 data-testid="delivery-step-acceptance">{conclusion}</h2>
+      <h2 className="obs-focus-title" data-testid="delivery-step-acceptance">{conclusion}</h2>
       <DeliverySteps steps={steps} testId="task-delivery" />
     </section>
   );

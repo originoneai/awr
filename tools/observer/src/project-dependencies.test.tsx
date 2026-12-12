@@ -391,10 +391,12 @@ describe('ProjectDependencies (AWR-PPO-043)', () => {
     // Clicking "压着 4 件" opens inline detail panel with EXACTLY 4 tasks.
     await user.click(within(blockerRows[0]).getByTestId('project-deps-blocker-behind'));
     const blockerDetail = await screen.findByTestId('project-deps-detail');
+    expect(document.activeElement).toBe(screen.getByTestId('project-deps-detail-back'));
     expect(blockerDetail.getAttribute('data-count')).toBe('4');
     expect(within(blockerDetail).getAllByRole('listitem').length).toBe(4);
     await user.click(screen.getByTestId('project-deps-detail-back'));
     expect(screen.queryByTestId('project-deps-detail')).toBeNull();
+    expect(document.activeElement).toBe(within(blockerRows[0]).getByTestId('project-deps-blocker-behind'));
 
     // Clicking "3 条链路卡住" opens inline detail panel with EXACTLY 3 chains.
     await user.click(screen.getByTestId('project-deps-chain-count'));
@@ -409,8 +411,33 @@ describe('ProjectDependencies (AWR-PPO-043)', () => {
     expect(findHumanLanguageViolations(screen.getByTestId('page-project-dependencies'))).toEqual([]);
 
     // Clicking the review blocker navigates to the reviewer's person page.
-    await user.click(within(blockerRows[0]).getByRole('button', { name: /许宁的复核队列/ }));
+    await user.click(within(blockerRows[0]).getByRole('button', { name: /^许宁的复核队列/ }));
     expect(router.state.location.pathname).toBe('/people/M-004');
+  });
+
+  it.each(['zh-CN', 'en-US'])('identifies independent review waits by their direct task in %s', async (language) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    const user = userEvent.setup();
+    const model = makeRichModel();
+    model.input.reviewRounds = {
+      coverage: 'complete',
+      items: (model.input.reviewRounds.items ?? []).map((round) => ({ ...round, reviewerPersonId: null })),
+    };
+    stubDepsFetch({ model: json(model) });
+    renderApp('/projects/demo?tab=deps');
+    const chains = await screen.findByTestId('project-deps-chain-head');
+    const views = screen.getByTestId('project-deps-view-switcher');
+    expect(views.compareDocumentPosition(chains) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const titles = ['接口第 3 版：提交与错误反馈', '提交失败的错误码表'];
+    for (const title of titles) {
+      const tab = await within(chains).findByRole('button', { name: title });
+      await user.click(tab);
+      expect(tab.getAttribute('aria-pressed')).toBe('true');
+      expect(document.querySelector('.project-deps-focus .obs-focus-title')?.textContent).toBe(title);
+      const list = screen.getByTestId('project-deps-blocker-list');
+      const row = within(list).getByText(title).closest('li');
+      expect(row?.textContent).toContain(language === 'zh-CN' ? '等待复核' : 'Awaiting review');
+    }
   });
 
   it('never infers sole-reviewer claims without structured roles, attaches related open decisions, and distinguishes 回答 vs 决定 only for a single responder', async () => {
@@ -469,11 +496,11 @@ describe('ProjectDependencies (AWR-PPO-043)', () => {
     expect(chainsBlock.querySelector('.obs-chain-node-root .obs-chain-avatar')).toBeNull();
 
     // Right-column blockers also distinguish 1 owner, 1 non-owner, and 2 responders neutrally.
-    const blockerTitles = screen.getAllByTestId('project-deps-blocker-row')
-      .map((row) => row.querySelector('.project-deps-blocker-title')?.textContent);
-    expect(blockerTitles).toContain('等林悦回答一个问题');
-    expect(blockerTitles).toContain('等周宁做一个决定');
-    expect(blockerTitles).toContain('等回复');
+    const blockerReasons = screen.getAllByTestId('project-deps-blocker-row')
+      .map((row) => row.querySelector('.project-deps-blocker-meta')?.textContent).join(' ');
+    expect(blockerReasons).toContain('等林悦回答一个问题');
+    expect(blockerReasons).toContain('等周宁做一个决定');
+    expect(blockerReasons).toContain('等回复');
   });
 
   it('pins fixed_delivery status protection, permission_restricted available cell protection, and honest in-review cell wording (F12)', async () => {
@@ -614,10 +641,10 @@ describe('ProjectDependencies (AWR-PPO-043)', () => {
     renderApp('/projects/demo?tab=deps');
 
     const chainsBlock = await screen.findByTestId('project-deps-chains');
-    await waitFor(() => expect(within(chainsBlock).getByRole('button', { name: '复核排队' })).toBeTruthy());
+    await waitFor(() => expect(within(chainsBlock).getByRole('button', { name: '接口开发' })).toBeTruthy());
 
     // Review wait whose person name ends with '部' ('研发部') is NOT external.
-    await user.click(within(chainsBlock).getByRole('button', { name: '复核排队' }));
+    await user.click(within(chainsBlock).getByRole('button', { name: '接口开发' }));
     expect(chainsBlock.querySelector('.obs-chain-node-root .obs-chain-title')?.textContent).toBe('研发部的复核队列');
     const reviewAvatar = chainsBlock.querySelector('.obs-chain-node-root .obs-chain-avatar');
     expect(reviewAvatar).not.toBeNull();

@@ -1,7 +1,7 @@
 import { useQuery, type UseQueryOptions } from '@tanstack/react-query';
 import { Button } from 'antd';
 import type { TFunction } from 'i18next';
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useSearchParams } from 'react-router';
 import { DependencyObservations } from '../components/DependencyObservations';
@@ -201,15 +201,16 @@ function DependencyStatusTag({ status }: { status: DependencyRowStatus }) {
 
 function chainTabLabel(
   entry: ProjectChainDisplay,
-  reviewChainCount: number,
   t: TFunction,
   language: string,
 ): string {
   const root = entry.chain.root;
   if (root.kind === 'review') {
-    const name = root.person?.displayName ? safePersonName(root.person.displayName, language, '') : '';
-    if (reviewChainCount > 1 && name) return t('projectDependencies.chain.tabReviewNamed', { name });
-    return t('projectDependencies.chain.tabReview');
+    if (root.queue.items.length === 1) {
+      return safeTitle(root.queue.items[0].task.title, language, t('projectDependencies.detail.taskUnnamed'));
+    }
+    const name = safePersonName(root.person?.displayName, language, '');
+    return name ? t('projectDependencies.chain.tabReviewNamed', { name }) : t('dependencyFocus.review');
   }
   if (root.kind === 'external') {
     const party = sanitizeHumanText(root.externalParty, language, '');
@@ -227,11 +228,11 @@ function chainTabLabel(
   return t('projectDependencies.chain.tabDecisionUnknown');
 }
 
-function blockerTitle(blocker: ProjectBlockerItem, t: TFunction, language: string): string {
+function blockerReason(blocker: ProjectBlockerItem, t: TFunction, language: string): string {
   if (blocker.kind === 'review') {
     return blocker.personName
       ? t('projectDependencies.blockers.reviewQueueTitle', { name: blocker.personName })
-      : t('projectDependencies.blockers.reviewQueueUnknownTitle');
+      : t('dependencyFocus.review');
   }
   if (blocker.kind === 'external') {
     const party = sanitizeHumanText(blocker.externalParty, language, '');
@@ -248,22 +249,32 @@ function blockerTitle(blocker: ProjectBlockerItem, t: TFunction, language: strin
   return t('projectDependencies.blockers.decisionUnknownTitle');
 }
 
+function blockerTitle(blocker: ProjectBlockerItem, t: TFunction, language: string): string {
+  return blocker.taskTitle
+    ? safeTitle(blocker.taskTitle, language, t('projectDependencies.detail.taskUnnamed'))
+    : blockerReason(blocker, t, language);
+}
+
 function blockerMeta(blocker: ProjectBlockerItem, t: TFunction, language: string): string {
+  const reason = blocker.taskTitle ? blockerReason(blocker, t, language) : '';
   if (blocker.kind === 'review') {
-    return blocker.oldestDays !== null
+    if (reason && !blocker.personName) {
+      return blocker.oldestDays !== null ? t('dependencyFocus.reviewDays', { days: blocker.oldestDays }) : reason;
+    }
+    return [reason, blocker.oldestDays !== null
       ? t('projectDependencies.blockers.reviewQueueMeta', { count: blocker.queuedCount, days: blocker.oldestDays })
-      : t('projectDependencies.blockers.reviewQueueMetaUnknownAge', { count: blocker.queuedCount });
+      : t('projectDependencies.blockers.reviewQueueMetaUnknownAge', { count: blocker.queuedCount })].filter(Boolean).join(' · ');
   }
   if (blocker.kind === 'external') {
-    return blocker.oldestDays !== null
+    return [reason, blocker.oldestDays !== null
       ? t('projectDependencies.blockers.externalMeta', { days: blocker.oldestDays })
-      : t('projectDependencies.blockers.externalMetaUnknownAge');
+      : t('projectDependencies.blockers.externalMetaUnknownAge')].filter(Boolean).join(' · ');
   }
   const stripped = blocker.what?.replace(/^(?:回答|决定)[：:]/, '');
   const what = sanitizeHumanText(stripped, language, t('projectDependencies.blockers.decisionMetaFallback'));
-  return blocker.oldestDays !== null
+  return [reason, blocker.oldestDays !== null
     ? t('projectDependencies.blockers.decisionMetaWithAge', { what, days: blocker.oldestDays })
-    : what;
+    : what].filter(Boolean).join(' · ');
 }
 
 /** Project-level People & Handoffs view (Criterion 4: read-only switchable view). */
@@ -391,12 +402,7 @@ function ProjectHandoffsView({
   );
 }
 
-/**
- * Project Dependencies tab (AWR-PPO-043):
- * Default view matches prototype pDeps() pixel-for-pixel (top blocker chain, bottom-left
- * upstream/downstream version table, bottom-right impact-sorted blockers), with switchable
- * Relationship map, Dependency details, and People & handoffs views preserved on the same page.
- */
+/** The selected wait, its dependency path, and the adoption and impact records share a view. */
 export function ProjectDependencies({ project }: { project: string }) {
   const { t, i18n } = useTranslation();
   const language = i18n.language;
@@ -408,6 +414,22 @@ export function ProjectDependencies({ project }: { project: string }) {
   const [detail, setDetail] = useState<DetailSelection | null>(null);
 
   const activeView = asView(searchParams.get('view'));
+  const detailTrigger = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (detail) closeButton.current?.focus();
+  }, [detail]);
+
+  function openDetail(trigger: HTMLButtonElement, selection: DetailSelection) {
+    detailTrigger.current = trigger;
+    setDetail(selection);
+  }
+
+  function closeDetail() {
+    setDetail(null);
+    detailTrigger.current?.focus();
+  }
 
   const overview = useQuery(overviewQueryOptions(project, revoked));
   const modelQuery = useQuery(overviewModelQueryOptions(project || null, revoked));
@@ -481,8 +503,8 @@ export function ProjectDependencies({ project }: { project: string }) {
     if (overview.isError) void overview.refetch();
   }
 
-  const viewsBar = (position: 'top' | 'bottom') => (
-    <div className="project-deps-views-bar" data-position={position} data-testid="project-deps-view-switcher">
+  const viewsBar = (
+    <div className="project-deps-views-bar" data-position="top" data-testid="project-deps-view-switcher">
       <div className="project-deps-views-seg" role="group" aria-label={t('projectDependencies.views.groupLabel')}>
         {VIEW_KEYS.map((key) => (
           <button
@@ -503,7 +525,7 @@ export function ProjectDependencies({ project }: { project: string }) {
   if (activeView !== 'overview') {
     return (
       <div className="project-deps" data-testid="page-project-dependencies" data-view={activeView}>
-        {viewsBar('top')}
+        {viewsBar}
         {activeView === 'map' ? <ProjectMaps project={project} /> : null}
         {activeView === 'details' ? <DependencyObservations key={project} project={project} /> : null}
         {activeView === 'handoffs' ? (
@@ -548,6 +570,7 @@ export function ProjectDependencies({ project }: { project: string }) {
   if (primaryLoading) {
     return (
       <div className="project-deps" data-testid="page-project-dependencies" data-state="loading">
+        {viewsBar}
         <div className="project-deps-state" data-testid="project-deps-loading">
           {t('projectDependencies.states.loading')}
         </div>
@@ -558,6 +581,7 @@ export function ProjectDependencies({ project }: { project: string }) {
   if (primaryFailed) {
     return (
       <div className="project-deps" data-testid="page-project-dependencies" data-state="failed">
+        {viewsBar}
         <Notice
           tone="warning"
           title={t('projectDependencies.states.failedTitle')}
@@ -566,7 +590,6 @@ export function ProjectDependencies({ project }: { project: string }) {
         >
           <span data-testid="project-deps-failed">{t('projectDependencies.states.failedDescription')}</span>
         </Notice>
-        {viewsBar('bottom')}
         <footer className="project-deps-footer" data-testid="project-deps-coverage">
           <FreshnessBadge freshness={FAILED_FRESHNESS} />
         </footer>
@@ -575,7 +598,14 @@ export function ProjectDependencies({ project }: { project: string }) {
   }
 
   // Chain node presentation & navigation
-  const reviewChainCount = derived.chains.filter((entry) => entry.chain.root.kind === 'review').length;
+  const labels = derived.chains.map((entry) => chainTabLabel(entry, t, language));
+  const chainLabels = labels.map((label, index) => {
+    if (labels.indexOf(label) === labels.lastIndexOf(label)) return label;
+    const wait = derived.chains[index].chain.root.queue.items[0];
+    const title = safeTitle(wait?.task.title, language, '');
+    const text = title && title !== label ? `${label} · ${title}` : label;
+    return t('dependencyFocus.chainNumber', { label: text, number: index + 1 });
+  });
 
   function presentChainNode(entry: ProjectChainDisplay, node: ChainNode): ChainNodeView {
     if (node.root) {
@@ -587,13 +617,15 @@ export function ProjectDependencies({ project }: { project: string }) {
           kicker: t('display.chain.rootKicker'),
           title: name
             ? t('projectDependencies.chain.rootReviewQueue', { name })
-            : t('projectDependencies.chain.rootReviewUnknown'),
+            : t('dependencyFocus.reviewerUnknown'),
           ownerName: name || null,
-          queue: root.queue.items.map((wait) => ({
+          queue: root.queue.items.length === 1 ? undefined : root.queue.items.map((wait) => ({
             title: shortQueueTitle(wait.task.title, language, t('projectDependencies.detail.taskUnnamed')),
             days: wait.durationDays,
           })),
-          queueNote: root.queue.count === null ? null : { queued: root.queue.count, oldestDays: root.oldestDays },
+          queueNote: root.queue.count === null || (root.queue.count === 1 && root.oldestDays === null)
+            ? null
+            : { queued: root.queue.count, oldestDays: root.oldestDays },
           footNote: root.queue.count === null ? t('workbench.home.countUnknown') : null,
           open: Boolean(root.person?.id || firstWait?.task.id),
         };
@@ -720,7 +752,7 @@ export function ProjectDependencies({ project }: { project: string }) {
     }
   }
 
-  function renderChainFooter(entry: ProjectChainDisplay): ReactNode {
+  function renderChainFocus(entry: ProjectChainDisplay): ReactNode {
     const root = entry.chain.root;
     const impactCount = entry.impact.count;
     let sentence: string;
@@ -772,26 +804,37 @@ export function ProjectDependencies({ project }: { project: string }) {
       }
     }
 
+    const wait = root.queue.items[0];
+    const title = root.queue.items.length === 1
+      ? safeTitle(wait?.task.title, language, t('projectDependencies.detail.taskUnnamed'))
+      : chainLabels[activeChainIndex];
+    const reason = root.kind === 'review'
+      ? t('dependencyFocus.review')
+      : chainTabLabel(entry, t, language);
     return (
-      <>
-        <span>{sentence}</span>
-        {impactCount !== null && impactCount > 0 ? (
-          <button
-            type="button"
-            className="project-deps-link"
-            data-testid="project-deps-chain-impact-btn"
-            onClick={() => setDetail({ kind: 'chain-impact', index: activeChainIndex })}
-          >
-            {t('projectDependencies.chain.ctaImpact', { count: impactCount })}
-          </button>
-        ) : null}
-        {ctaLabel && ctaAction ? (
-          <button type="button" className="project-deps-link" data-testid="project-deps-chain-cta" onClick={ctaAction}>
-            {ctaLabel}
-            <DisplayIcon icon={ArrowRightIcon} />
-          </button>
-        ) : null}
-      </>
+      <section className="obs-focus project-deps-focus" data-tone="attention">
+        <div className="obs-focus-label">{reason}</div>
+        <h2 className="obs-focus-title">{title}</h2>
+        <p className="obs-focus-copy">{sentence}</p>
+        <div className="obs-focus-note project-deps-focus-actions">
+          {impactCount !== null && impactCount > 0 ? (
+            <button
+              type="button"
+              className="project-deps-link"
+              data-testid="project-deps-chain-impact-btn"
+              onClick={(event) => openDetail(event.currentTarget, { kind: 'chain-impact', index: activeChainIndex })}
+            >
+              {t('dependencyFocus.affected', { count: impactCount })}
+            </button>
+          ) : null}
+          {ctaLabel && ctaAction ? (
+            <button type="button" className="project-deps-link" data-testid="project-deps-chain-cta" onClick={ctaAction}>
+              {ctaLabel}
+              <DisplayIcon icon={ArrowRightIcon} />
+            </button>
+          ) : null}
+        </div>
+      </section>
     );
   }
 
@@ -815,9 +858,11 @@ export function ProjectDependencies({ project }: { project: string }) {
         <span className="project-deps-consumer">{consumerText}</span>,
         <div>
           <div>{providerText}</div>
-          <div className="project-deps-req">
-            {t('projectDependencies.table.requirementPrefix', { requirement: requirementText })}
-          </div>
+          {requirementText !== providerText ? (
+            <div className="project-deps-req">
+              {t('projectDependencies.table.requirementPrefix', { requirement: requirementText })}
+            </div>
+          ) : null}
         </div>,
         formatAdoptedCell(row.adopted, t),
         formatAvailableCell(row.available, t),
@@ -832,14 +877,14 @@ export function ProjectDependencies({ project }: { project: string }) {
     const chainItems: RowListItem[] = derived.chains.map((entry, idx) => ({
       key: entry.chain.id,
       leading: <StatusLamp lamp={entry.chain.root.kind === 'review' ? 'blocked' : 'stalled'} />,
-      title: chainTabLabel(entry, reviewChainCount, t, language),
+      title: chainLabels[idx],
       meta: entry.impact.count !== null
         ? t('projectDependencies.blockers.behindCount', { count: entry.impact.count })
         : t('projectDependencies.blockers.behindUnknown'),
       selected: idx === activeChainIndex,
       onOpen: () => {
         updateParams({ chain: String(idx) });
-        setDetail(null);
+        closeDetail();
       },
     }));
     detailPanel = (
@@ -849,7 +894,7 @@ export function ProjectDependencies({ project }: { project: string }) {
           count={chainItems.length}
           className="project-deps-section"
           extra={(
-            <button type="button" className="project-deps-link" data-testid="project-deps-detail-back" onClick={() => setDetail(null)}>
+            <button type="button" className="project-deps-link" data-testid="project-deps-detail-back" ref={closeButton} onClick={closeDetail}>
               <DisplayIcon icon={ArrowLeftIcon} />
               {t('projectDependencies.detail.back')}
             </button>
@@ -878,7 +923,7 @@ export function ProjectDependencies({ project }: { project: string }) {
             count={items.length}
             className="project-deps-section"
             extra={(
-              <button type="button" className="project-deps-link" data-testid="project-deps-detail-back" onClick={() => setDetail(null)}>
+              <button type="button" className="project-deps-link" data-testid="project-deps-detail-back" ref={closeButton} onClick={closeDetail}>
                 <DisplayIcon icon={ArrowLeftIcon} />
                 {t('projectDependencies.detail.back')}
               </button>
@@ -904,11 +949,11 @@ export function ProjectDependencies({ project }: { project: string }) {
       detailPanel = (
         <div className="project-deps-detail" data-testid="project-deps-detail" data-kind="chain-impact" data-count={items.length}>
           <Section
-            title={t('projectDependencies.detail.impactTitle', { name: chainTabLabel(entry, reviewChainCount, t, language) })}
+            title={t('projectDependencies.detail.impactTitle', { name: chainLabels[detail.index] })}
             count={items.length}
             className="project-deps-section"
             extra={(
-              <button type="button" className="project-deps-link" data-testid="project-deps-detail-back" onClick={() => setDetail(null)}>
+              <button type="button" className="project-deps-link" data-testid="project-deps-detail-back" ref={closeButton} onClick={closeDetail}>
                 <DisplayIcon icon={ArrowLeftIcon} />
                 {t('projectDependencies.detail.back')}
               </button>
@@ -1072,8 +1117,8 @@ export function ProjectDependencies({ project }: { project: string }) {
                       type="button"
                       className="project-deps-blocker-behind"
                       data-testid="project-deps-blocker-behind"
-                      aria-label={t('projectDependencies.blockers.behindAria', { count: blocker.behind.count })}
-                      onClick={() => setDetail({ kind: 'blocker', key: blocker.key })}
+                      aria-label={t('dependencyFocus.affectedLabel', { title, count: blocker.behind.count })}
+                      onClick={(event) => openDetail(event.currentTarget, { kind: 'blocker', key: blocker.key })}
                     >
                       {t('projectDependencies.blockers.behindCount', { count: blocker.behind.count })}
                     </button>
@@ -1124,6 +1169,7 @@ export function ProjectDependencies({ project }: { project: string }) {
 
   return (
     <div className="project-deps" data-testid="page-project-dependencies" data-view="overview" data-state={pageState}>
+      {viewsBar}
       {partialFailure ? (
         <Notice
           tone="warning"
@@ -1157,43 +1203,45 @@ export function ProjectDependencies({ project }: { project: string }) {
             nodes={activeChainEntry?.displayNodes ?? []}
             connectors={activeChainEntry?.displayConnectors}
             header={(
-              <div className="project-deps-chain-head" data-testid="project-deps-chain-head">
-                <h2>{t('projectDependencies.chain.title')}</h2>
-                {derived.chains.length > 0 ? (
-                  <button
-                    type="button"
-                    className="obs-tag project-deps-chain-tag"
-                    data-testid="project-deps-chain-count"
-                    onClick={() => setDetail({ kind: 'chains' })}
-                  >
-                    {derived.chainsCount !== null
-                      ? t('projectDependencies.chain.blockedCount', { count: derived.chainsCount })
-                      : t('projectDependencies.chain.blockedCountAtLeast', { count: derived.chains.length })}
-                  </button>
-                ) : null}
-                {derived.chains.length > 0 ? (
-                  <div className="project-deps-chain-switch" role="group" aria-label={t('projectDependencies.chain.groupLabel')}>
-                    {derived.chains.map((entry, index) => (
-                      <button
-                        key={entry.chain.id}
-                        type="button"
-                        aria-pressed={index === activeChainIndex}
-                        onClick={() => {
-                          setDetail(null);
-                          updateParams({ chain: String(index) });
-                        }}
-                      >
-                        {chainTabLabel(entry, reviewChainCount, t, language)}
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
+              <>
+                <div className="project-deps-chain-head" data-testid="project-deps-chain-head">
+                  <h2>{t('projectDependencies.chain.title')}</h2>
+                  {derived.chains.length > 0 ? (
+                    <button
+                      type="button"
+                      className="obs-tag project-deps-chain-tag"
+                      data-testid="project-deps-chain-count"
+                      onClick={(event) => openDetail(event.currentTarget, { kind: 'chains' })}
+                    >
+                      {derived.chainsCount !== null
+                        ? t('projectDependencies.chain.blockedCount', { count: derived.chainsCount })
+                        : t('projectDependencies.chain.blockedCountAtLeast', { count: derived.chains.length })}
+                    </button>
+                  ) : null}
+                  {derived.chains.length > 0 ? (
+                    <div className="project-deps-chain-switch" role="group" aria-label={t('projectDependencies.chain.groupLabel')}>
+                      {derived.chains.map((entry, index) => (
+                        <button
+                          key={entry.chain.id}
+                          type="button"
+                          aria-pressed={index === activeChainIndex}
+                          onClick={() => {
+                            setDetail(null);
+                            updateParams({ chain: String(index) });
+                          }}
+                        >
+                          {chainLabels[index]}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+                {activeChainEntry ? renderChainFocus(activeChainEntry) : null}
+              </>
             )}
             empty={chainsEmptyContent}
             present={(node) => presentChainNode(activeChainEntry!, node)}
             onOpen={(node) => openChainNode(activeChainEntry!, node)}
-            footer={activeChainEntry ? renderChainFooter(activeChainEntry) : undefined}
           />
           {derived.chains.length > 0 && !derived.chainsComplete && missingModelParts.length > 0 ? (
             <div className="project-deps-pnote" data-testid="project-deps-chains-partial-note">
@@ -1253,8 +1301,6 @@ export function ProjectDependencies({ project }: { project: string }) {
       </div>
 
       {detailPanel}
-
-      {viewsBar('bottom')}
 
       <footer className="project-deps-footer" data-testid="project-deps-coverage">
         <div>

@@ -47,7 +47,8 @@ export async function inboxGeometry(page) {
       page: read(document.querySelector('.inbox-page')),
       focus: read(focus),
       meta: read(focus.querySelector('.inbox-meta')),
-      kind: read(focus.querySelector('.inbox-kind')),
+      kind: focus.querySelector('.inbox-kind').innerText,
+      tone: focus.querySelector('header').dataset.tone,
       title: read(focus.querySelector('h1')),
       groups: [...focus.children].map(read),
       headings: [...focus.querySelectorAll('h2')].map(read),
@@ -58,7 +59,7 @@ export async function inboxGeometry(page) {
       obsolete: document.querySelectorAll('.inbox-queue, .inbox-sayline, [data-testid="inbox-bell"], [data-testid="inbox-count"], .inbox-focus button').length,
       titleText: focus.querySelector('h1').innerText,
       labels: [...focus.querySelectorAll('h2')].map((heading) => heading.innerText),
-      impact: focus.querySelector('[data-testid="inbox-impact"] p').innerText,
+      impact: focus.querySelector('[data-testid="inbox-impact"]').innerText,
       basisItems: [...focus.querySelectorAll('li')].map((item) => item.innerText),
     };
   });
@@ -76,20 +77,20 @@ export function checkInboxGeometry(metric, compact) {
   equal(metric.focus.paddingLeft, compact ? 16 : 24, 'decision horizontal padding');
   equal(metric.focus.rowGap, compact ? 16 : 24, 'decision gap');
   equal(metric.focus.borderRadius, 16, 'decision radius');
-  equal(metric.meta.columnGap, 16, 'metadata gap');
+  equal(metric.meta.columnGap, 8, 'metadata gap');
   equal(metric.meta.rowGap, 8, 'metadata line gap');
-  equal(metric.kind.paddingTop, 4, 'kind vertical padding');
-  equal(metric.kind.paddingLeft, 8, 'kind horizontal padding');
-  equal(metric.kind.borderRadius, 6, 'kind radius');
-  equal(metric.title.fontSize, 22, 'question size');
-  equal(metric.title.lineHeight, 28, 'question leading');
-  equal(metric.title.fontWeight, 500, 'question weight');
-  equal(metric.groups.length, 4, 'decision groups');
+  equal(metric.title.fontSize, compact ? 20 : 24, 'question size');
+  equal(metric.title.lineHeight, compact ? 28 : 33.6, 'question leading');
+  equal(metric.title.fontWeight, 600, 'question weight');
+  equal(metric.groups.length, 2, 'decision and evidence');
+  equal(metric.groups[0].paddingLeft, compact ? 16 : 24, 'decision panel inset');
+  equal(metric.groups[0].paddingTop, compact ? 16 : 20, 'decision panel spacing');
+  if (metric.kind !== '等你答复这个问题' || metric.tone !== 'personal') failures.push('decision ownership unclear');
   for (const group of metric.groups) {
     equal(group.rowGap, 8, 'decision group gap');
     equal(group.columns, 1, 'decision group columns');
   }
-  equal(metric.headings.length, 3, 'decision heading count');
+  equal(metric.headings.length, 1, 'decision heading count');
   for (const heading of metric.headings) {
     equal(heading.fontSize, 16, 'decision heading size');
     equal(heading.lineHeight, 20, 'decision heading leading');
@@ -104,7 +105,7 @@ export function checkInboxGeometry(metric, compact) {
   if (metric.clipped) failures.push('decision detail contains clipped text');
   if (metric.obsolete !== 0) failures.push('duplicate queue, copy prompt or action button in decision detail');
   if (metric.titleText !== '空状态要不要显示引导文案') failures.push('the selected question was replaced');
-  if (metric.labels.join('|') !== '等你答复这个问题|影响范围|相关依据') failures.push('decision headings differ');
+  if (metric.labels.join('|') !== '相关依据') failures.push('decision headings differ');
   if (metric.impact !== '影响 3 项工作，包括空状态检查、订单页面联调收尾和业务验收。') failures.push('decision impact differs');
   if (metric.basisItems.length !== 2 || metric.basisItems[0] !== '空状态检查'
     || !/^最近一次汇报 · \d+ 天前$/.test(metric.basisItems[1])) failures.push('decision basis differs');

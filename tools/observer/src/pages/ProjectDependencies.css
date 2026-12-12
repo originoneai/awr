@@ -31,7 +31,6 @@
   font-size: var(--craft-text-small);
 }
 
-/* Prototype pDeps() top .inst panel: single-column chain block with 24px bottom margin. */
 .project-deps-inst {
   position: relative;
   overflow: hidden;
@@ -41,7 +40,7 @@
   background-color: var(--craft-color-surface);
   background-image: none;
   color: var(--craft-color-ink);
-  box-shadow: var(--craft-shadow-floating);
+  box-shadow: var(--craft-shadow-small);
 }
 
 .project-deps-inst-body {
@@ -49,9 +48,20 @@
   grid-template-columns: minmax(0, 1fr);
 }
 
-.project-deps-inst .obs-chain-block[data-empty="true"] {
+.project-deps-inst .obs-chain-block {
   background-color: var(--craft-color-surface);
   background-image: none;
+}
+
+.project-deps-focus {
+  margin-top: var(--ant-padding-sm);
+}
+
+.project-deps-focus-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-padding-xs) var(--ant-padding-md);
+  flex-wrap: wrap;
 }
 
 .project-deps-inst .obs-chain-node {
@@ -90,6 +100,8 @@ button.project-deps-chain-tag:hover {
 
 .project-deps-chain-switch {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   gap: var(--craft-perspective-gap);
   margin-left: auto;
   padding: var(--craft-perspective-padding);
@@ -98,7 +110,9 @@ button.project-deps-chain-tag:hover {
 }
 
 .project-deps-chain-switch button {
-  height: var(--craft-perspective-height);
+  max-width: 100%;
+  min-height: var(--craft-perspective-height);
+  overflow-wrap: anywhere;
   padding: 0 var(--craft-perspective-option-padding-inline);
   border: 0;
   border-radius: var(--craft-perspective-radius);
@@ -107,7 +121,7 @@ button.project-deps-chain-tag:hover {
   font: inherit;
   font-size: var(--craft-text-small);
   line-height: var(--craft-leading-body);
-  white-space: nowrap;
+  white-space: normal;
   cursor: pointer;
   transition:
     background-color var(--craft-motion-feedback) var(--craft-motion-easing),
@@ -120,7 +134,7 @@ button.project-deps-chain-tag:hover {
 
 .project-deps-chain-switch button[aria-pressed="true"] {
   background: var(--craft-color-surface);
-  color: var(--craft-color-ink);
+  color: var(--craft-color-accent);
   box-shadow: var(--craft-perspective-selected-shadow);
   font-weight: var(--ant-font-weight-strong);
 }
@@ -352,16 +366,12 @@ button.project-deps-chain-tag:hover {
   align-items: center;
   gap: calc(var(--ant-padding-xs) + var(--ant-padding-xxs));
   flex-wrap: wrap;
-  margin-top: var(--ant-padding-lg);
-}
-
-.project-deps-views-bar[data-position="top"] {
-  margin-top: 0;
   margin-bottom: var(--ant-padding-md);
 }
 
 .project-deps-views-seg {
   display: inline-flex;
+  flex-wrap: wrap;
   gap: var(--craft-perspective-gap);
   padding: var(--craft-perspective-padding);
   border-radius: var(--craft-radius-control);
@@ -445,8 +455,33 @@ button.project-deps-chain-tag:hover {
 @media (max-width: 860px) {
   .project-deps-chain-switch {
     margin-left: 0;
-    max-width: 100%;
-    flex-wrap: wrap;
+  }
+
+  .project-deps-views-seg button,
+  .project-deps-chain-switch button,
+  .project-deps-chain-tag,
+  .project-deps-blocker-main,
+  .project-deps-blocker-behind,
+  .project-deps-link {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .project-deps-inst .obs-chain-node {
+    min-width: 0;
+  }
+
+  .project-deps-views-seg {
+    width: 100%;
+  }
+
+  .project-deps-views-seg button {
+    flex: 1 0 40%;
+    white-space: normal;
+  }
+
+  .project-deps .obs-table-scroll .ant-table {
+    min-width: 520px;
   }
 }
 

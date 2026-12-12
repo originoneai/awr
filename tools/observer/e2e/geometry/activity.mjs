@@ -1,13 +1,12 @@
 import { createEqual } from './shared.mjs';
 
-/* Prototype metric basis: .head 24/16 desktop and 16/12 mobile; .filters gap 12,
-   margin-bottom 16; .seg gap/padding 2, radius 8; .seg button 28px, 13px, 0 10,
-   radius 6; .block radius 16; .block-head 48px and 0 20; .t th 40px/12px;
-   .pnote 12px 20px and 12px/16px. */
+// The filters share the section heading. Its height changes with wrapping and read state.
 export async function activityGeometry(page, variant) {
   await page.getByTestId('page-activity').waitFor();
   if (variant === 'partial') await page.getByTestId('activity-read-error').waitFor();
   return page.evaluate((variant) => {
+    const clipped = (element) => element.scrollWidth > element.clientWidth
+      || element.scrollHeight > element.clientHeight;
     const read = (selector) => {
       const element = document.querySelector(selector);
       if (!element) return null;
@@ -15,6 +14,7 @@ export async function activityGeometry(page, variant) {
       const rect = element.getBoundingClientRect();
       return {
         height: rect.height,
+        clipped: clipped(element),
         paddingTop: style.paddingTop,
         paddingBottom: style.paddingBottom,
         paddingLeft: style.paddingLeft,
@@ -28,11 +28,16 @@ export async function activityGeometry(page, variant) {
         textDecorationLine: style.textDecorationLine,
       };
     };
+    const retry = document.querySelector('[data-testid="activity-read-error"] [data-testid="activity-retry"]');
     return {
       variant,
-      readFailed: Boolean(document.querySelector('[data-testid="activity-read-error"] [data-testid="activity-retry"]')),
+      phone: matchMedia('(max-width: 640px)').matches,
+      readFailed: Boolean(retry?.checkVisibility() && !retry.disabled),
+      retryHeight: retry?.getBoundingClientRect().height ?? null,
       header: read('.obs-page-header'),
-      filters: read('.activity-filters'),
+      filters: read('.activity-section .ant-card-head .activity-filters'),
+      searchHeights: [...document.querySelectorAll('.activity-search :is(.ant-input-affix-wrapper, input[type="date"])')]
+        .map((control) => control.getBoundingClientRect().height),
       segments: [...document.querySelectorAll('.activity-segment')].map((element) => {
         const style = getComputedStyle(element);
         return { gap: style.gap, paddingTop: style.paddingTop, borderRadius: style.borderRadius };
@@ -60,13 +65,14 @@ export async function activityGeometry(page, variant) {
         .map((row) => row.getBoundingClientRect().height),
       cards: [...document.querySelectorAll('.activity-table tbody tr.ant-table-row')].map((row) => {
         const style = getComputedStyle(row);
-        const cells = [...row.cells].filter((cell) => cell.offsetHeight);
+        // The sticky arrow has its own shadow and carries no audit text.
+        const cells = [...row.cells].filter((cell) => cell.offsetHeight && !cell.classList.contains('obs-table-arrow-column'));
         return {
           columns: style.gridTemplateColumns.split(' ').length,
           paddingTop: style.paddingTop,
           paddingLeft: style.paddingLeft,
           fields: cells.filter((cell) => cell.innerText.trim()).length,
-          clipped: cells.some((cell) => cell.scrollWidth > cell.clientWidth || cell.scrollHeight > cell.clientHeight),
+          clipped: cells.some(clipped),
           controls: [...row.querySelectorAll('a, button')].map((control) => control.getBoundingClientRect().height),
         };
       }),
@@ -83,10 +89,15 @@ export function checkActivityGeometry(metric, compact) {
   equal(metric.header?.paddingBottom, compact ? 12 : 16, 'page header bottom padding');
   const partial = metric.variant === 'partial';
   if (partial) {
-    if (!metric.readFailed || metric.rows || metric.filters) failures.push('failed activity read must show recovery without stale rows');
+    if (!metric.readFailed || metric.rows || metric.filters || metric.count != null || metric.searchHeights.length) {
+      failures.push('failed activity read must show recovery without stale rows');
+    }
+    if (compact && !(metric.retryHeight >= 44)) failures.push('activity retry target below 44px');
   } else {
     equal(metric.filters?.gap, 12, 'filter gap');
-    equal(metric.filters?.marginBottom, 16, 'filter bottom margin');
+    equal(metric.filters?.marginBottom, 0, 'filter bottom margin');
+    equal(metric.searchHeights.length, 2, 'person and date filters');
+    if (compact && metric.searchHeights.some((height) => height < 44)) failures.push('activity filter target below 44px');
     equal(metric.segments.length, 1, 'activity category control');
     equal(metric.options.length, 8, 'activity category options');
     if (!metric.rows || !metric.taskLink) failures.push('missing activity rows or task links');
@@ -97,39 +108,44 @@ export function checkActivityGeometry(metric, compact) {
     equal(segment.borderRadius, 8, 'segment radius');
   }
   for (const option of metric.options) {
-    equal(option.height, compact ? 44 : 28, 'segment option height');
+    if (!compact) equal(option.height, 28, 'segment option height');
+    else if (!(option.height >= 44)) failures.push('activity category target below 44px');
     equal(option.fontSize, 13, 'segment option font size');
-    equal(option.paddingLeft, 10, 'segment option left padding');
-    equal(option.paddingRight, 10, 'segment option right padding');
+    equal(option.paddingLeft, metric.phone ? 4 : 10, 'segment option left padding');
+    equal(option.paddingRight, metric.phone ? 4 : 10, 'segment option right padding');
     equal(option.borderRadius, 6, 'segment option radius');
   }
   equal(metric.section?.borderRadius, 16, 'section radius');
-  equal(metric.sectionHead?.height, 48, 'section heading height');
-  equal(metric.sectionHead?.paddingLeft, 20, 'section heading horizontal padding');
+  equal(metric.sectionHead?.paddingTop, 16, 'section heading top padding');
+  equal(metric.sectionHead?.paddingBottom, 16, 'section heading bottom padding');
+  if (metric.sectionHead?.clipped || metric.filters?.clipped) failures.push('section heading is clipped');
+  equal(metric.sectionHead?.paddingLeft, compact ? 16 : 20, 'section heading horizontal padding');
   equal(metric.sectionTitle?.fontSize, 14, 'section title font size');
   equal(metric.sectionTitle?.lineHeight, 20, 'section title line height');
   if (metric.taskLink) {
     if (metric.taskLink.color !== 'rgb(17, 24, 39)') failures.push(`task link colour: ${metric.taskLink.color}`);
     if (metric.taskLink.textDecorationLine !== 'none') failures.push(`task link default decoration: ${metric.taskLink.textDecorationLine}`);
   }
-  if (compact) {
-    equal(metric.cards.length, metric.rows, 'activity card count');
-    for (const card of metric.cards) {
-      equal(card.columns, 1, 'activity card columns');
-      equal(card.fields, 4, 'activity card visible fields');
+  equal(metric.cards.length, metric.rows, 'activity card count');
+  for (const card of metric.cards) {
+    equal(card.fields, 4, 'activity card visible fields');
+    if (card.clipped) failures.push('activity card text is clipped');
+    if (compact) {
+      equal(card.columns, 2, 'activity card columns');
       equal(card.paddingTop, 8, 'activity card vertical padding');
-      equal(card.paddingLeft, 20, 'activity card horizontal padding');
-      if (card.clipped) failures.push('activity card text is clipped');
+      equal(card.paddingLeft, 16, 'activity card horizontal padding');
       if (!card.controls.length || card.controls.some((height) => height < 44)) failures.push('activity card target below 44px');
     }
-  } else if (metric.rowHeights.some((height) => height > 46.01)) {
+  }
+  if (!compact && metric.rowHeights.some((height) => height > 46.01)) {
     failures.push(`activity rows exceed 46px: ${metric.rowHeights.join(', ')}`);
   }
   if (metric.times.some((text) => /\d{2}:\d{2}:\d{2}/.test(text ?? ''))) {
     failures.push(`seconds remain in compact activity times: ${metric.times.join(', ')}`);
   }
   if (!partial) {
-    equal(metric.tableHead?.height, compact ? 0 : 40, 'table heading height');
+    if (compact) equal(metric.tableHead?.height, 0, 'hidden table heading height');
+    else if (!metric.tableHead?.height || metric.tableHead.clipped) failures.push('table headings must be visible and readable');
     equal(metric.tableHead?.fontSize, 12, 'table heading font size');
   }
   if (!compact && metric.firstTableHead) equal(metric.firstTableHead.paddingLeft, 20, 'first table heading padding');

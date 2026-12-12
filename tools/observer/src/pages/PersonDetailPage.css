@@ -1,5 +1,6 @@
 .person-detail-page {
   --person-avatar-size: 36px;
+  --person-kind-width: min(30%, 152px);
   --person-chip-height: 22px;
   --person-chip-gap: 6px;
   --person-chip-padding: 8px;
@@ -13,6 +14,34 @@
   color: var(--craft-color-ink);
   font-family: var(--craft-font-interface);
   -webkit-font-smoothing: antialiased;
+}
+
+.person-detail-page .obs-page-header[data-variant="detail"] {
+  padding-bottom: 0;
+}
+
+.person-detail-page .obs-section-title {
+  font-size: var(--ant-font-size-lg);
+}
+
+.person-detail-attention .obs-focus {
+  margin: var(--ant-padding-md);
+}
+
+.person-detail-attention .obs-focus-label {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--ant-padding-xs) var(--ant-padding-sm);
+}
+
+.person-detail-attention .obs-focus-title .obs-display-icon {
+  color: var(--craft-color-accent);
+}
+
+.person-detail-item {
+  display: grid;
+  gap: var(--ant-padding-xxs);
 }
 
 .person-detail-title-wrap {
@@ -43,9 +72,8 @@
 .person-detail-lead {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding-bottom: 14px;
-  border-bottom: var(--ant-line-width) solid var(--craft-color-hairline);
+  gap: var(--ant-padding-xs);
+  overflow-wrap: anywhere;
 }
 
 .person-detail-meta-row {
@@ -82,8 +110,7 @@
 }
 
 .person-detail-fact--warn {
-  color: var(--craft-color-warning);
-  font-weight: 500;
+  color: var(--craft-color-ink);
 }
 
 .person-detail-chips {
@@ -158,7 +185,8 @@
   color: var(--craft-color-secondary);
   font-size: var(--ant-font-size-sm);
   line-height: var(--craft-leading-tight);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  max-width: 100%;
 }
 
 .person-detail-kind-pill--blocked {
@@ -167,7 +195,7 @@
 }
 
 .person-detail-inline-notice {
-  padding: 12px 20px 0;
+  padding: var(--ant-padding-sm) var(--ant-padding-md);
 }
 
 .person-detail-state-card {
@@ -200,7 +228,26 @@
     width: 100%;
   }
 
-  .person-detail-inline-notice {
-    padding: 10px 16px 0;
+  .person-detail-attention .obs-focus {
+    margin: var(--ant-padding-sm);
+  }
+
+  .person-detail-page .ant-card-head-wrapper {
+    flex-wrap: wrap;
+    padding-block: var(--ant-padding-xs);
+  }
+
+  .person-detail-page :is(.ant-card-extra, .obs-segmented-control) {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .person-detail-attention .obs-data-table :is(th, td):not(.obs-table-arrow-column) {
+    padding-inline: var(--ant-padding-xs);
+    white-space: normal;
+  }
+
+  .person-detail-kind-pill {
+    padding-inline: var(--ant-padding-xxs);
   }
 }

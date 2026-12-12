@@ -50,8 +50,8 @@ describe('Account mutations and connection entry', () => {
   });
 
   it.each([
-    { button: '退出登录', path: '/api/team/logout' },
-    { button: '退出浏览器登录', path: '/api/team/session/revoke' },
+    { button: '退出当前浏览器', path: '/api/team/logout' },
+    { button: '退出所有关联浏览器', path: '/api/team/session/revoke' },
   ])('clears and stops restricted reads after $button succeeds', async ({ button, path }) => {
     const { calls } = accountFetch();
     const user = userEvent.setup();
@@ -78,7 +78,7 @@ describe('Account mutations and connection entry', () => {
     const user = userEvent.setup();
     const { router } = renderApp('/account?scope=demo');
     await screen.findByText(/Team mainline/);
-    await user.click(screen.getByRole('button', { name: '退出登录' }));
+    await user.click(screen.getByRole('button', { name: '退出当前浏览器' }));
     await waitFor(() => expect(screen.queryByText(/Team mainline/)).toBeNull());
 
     await act(() => router.navigate('/projects'));

@@ -18,7 +18,6 @@ import {
   utf8ByteLength,
 } from '../core/observation';
 import { readsAsName } from '../core/observation/owner';
-import { FORBIDDEN_VISIBLE_PATTERNS } from '../i18n/human-language';
 import { ApiError, apiPost, isAuthError } from '../lib/api';
 import { useDisplayTimeZone } from '../lib/display-clock';
 import { useProjectNavigation } from '../lib/project-navigation';
@@ -118,25 +117,6 @@ function matchDocument(items: readonly ProjectDocument[], rawParam: string, exac
   return aliases.length === 1 ? aliases[0] : null;
 }
 
-function humanDocumentLocation(path: string | null | undefined, language: string): string | null {
-  if (!path) return null;
-  const rawSegments = path.split('/').filter(Boolean);
-  const safeSegments: string[] = [];
-  rawSegments.forEach((segment, index) => {
-    const cleaned = index === rawSegments.length - 1
-      ? segment.replace(/\.[A-Za-z0-9]{1,8}$/, '')
-      : segment;
-    const normalized = cleaned.replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
-    if (!normalized) return;
-    if (FORBIDDEN_VISIBLE_PATTERNS.some(({ pattern }) => pattern.test(normalized))) return;
-    if (readableNarrative(normalized, language) !== normalized) return;
-    // Avoid opaque project/document codes like P 001 or DOC 001 when showing human location.
-    if (/^[A-Z]{1,4}\s+\d+$/i.test(normalized)) return;
-    safeSegments.push(normalized);
-  });
-  return safeSegments.length > 0 ? safeSegments.join(' / ') : null;
-}
-
 function abnormalStatusTone(status: ProjectDocument['status']): 'risk' | 'off' | undefined {
   switch (status) {
     case 'too_large':
@@ -158,7 +138,10 @@ function unavailableNoticeKey(status: ProjectDocument['status']) {
   }
 }
 
-function DocumentContentBody({ content }: { content: string }) {
+export function DocumentContentBody({ content, testId = 'document-content-viewer' }: {
+  content: string;
+  testId?: string;
+}) {
   const lines = content.split(/\r?\n/);
   const blocks: Array<{ kind: 'h1' | 'h2' | 'h3' | 'ul' | 'code' | 'p'; text: string; items?: string[] }> = [];
   let inCode = false;
@@ -189,10 +172,7 @@ function DocumentContentBody({ content }: { content: string }) {
       continue;
     }
     const trimmed = raw.trim();
-    if (!trimmed) {
-      flushList();
-      continue;
-    }
+    if (!trimmed) continue;
     if (trimmed.startsWith('### ')) {
       flushList();
       blocks.push({ kind: 'h3', text: trimmed.slice(4) });
@@ -213,7 +193,7 @@ function DocumentContentBody({ content }: { content: string }) {
   if (codeLines.length > 0) blocks.push({ kind: 'code', text: codeLines.join('\n') });
 
   return (
-    <div className="document-detail-viewer" data-testid="document-content-viewer">
+    <div className="document-detail-viewer" data-testid={testId}>
       {blocks.map((block, idx) => {
         if (block.kind === 'h1') return <h2 key={idx} className="document-detail-h1">{block.text}</h2>;
         if (block.kind === 'h2') return <h3 key={idx} className="document-detail-h2">{block.text}</h3>;
@@ -226,7 +206,11 @@ function DocumentContentBody({ content }: { content: string }) {
             </ul>
           );
         }
-        return <p key={idx} className="document-detail-p">{block.text}</p>;
+        // Plain text can have short standalone labels above a paragraph or a list.
+        const next = blocks[idx + 1];
+        const label = block.text.length <= 40 && !/[。！？.!?]$/u.test(block.text)
+          && (next?.kind === 'ul' || (next?.kind === 'p' && next.text.length > block.text.length * 2));
+        return <p key={idx} className={label ? 'document-detail-label' : 'document-detail-p'}>{block.text}</p>;
       })}
     </div>
   );
@@ -510,8 +494,6 @@ function DocumentDetailContent({
       ? documentTitle(null, historyData?.path, { language, position: 1 }).text
       : t('documentDetail.fallbackTitle');
 
-  const safeLocation = humanDocumentLocation(matchedDoc?.path ?? historyData?.path, language);
-
   const verifiedSeal = Boolean(
     matchedDoc?.readable
     && rawContentText !== null
@@ -703,7 +685,7 @@ function DocumentDetailContent({
     );
   };
 
-  const showByline = Boolean(safeLocation || latestUpdateLine || verifiedSeal || showHistoryButton);
+  const showByline = Boolean(latestUpdateLine || verifiedSeal || showHistoryButton);
   const showFooter = hasPartialFailure || Boolean(freshness && !freshnessIsHealthy(freshness));
   const relatedTaskHref = matchedDoc?.content_work_id && project
     ? taskPath(project, matchedDoc.content_work_id)
@@ -711,44 +693,39 @@ function DocumentDetailContent({
 
   const mainContent = (
     <>
-      {showByline ? (
-        <div className="document-detail-byline" data-testid="document-byline">
-          <div className="document-detail-byline-facts">
-            {safeLocation ? <span>{safeLocation}</span> : null}
-            {safeLocation && latestUpdateLine ? (
-              <span className="document-detail-byline-sep" aria-hidden="true">·</span>
-            ) : null}
-            {latestUpdateLine ? <span className="document-detail-tabular">{latestUpdateLine}</span> : null}
-            {verifiedSeal ? (
-              <span
-                role="img"
-                className="document-detail-seal-icon"
-                data-testid="document-integrity-verified"
-                title={t('documentDetail.integrityVerified')}
-                aria-label={t('documentDetail.integrityVerified')}
+      <article className="document-detail-paper">
+        {showByline ? (
+          <div className="document-detail-byline" data-testid="document-byline">
+            <div className="document-detail-byline-facts">
+              {latestUpdateLine ? <span className="document-detail-tabular">{latestUpdateLine}</span> : null}
+              {verifiedSeal ? (
+                <span
+                  role="img"
+                  className="document-detail-seal-icon"
+                  data-testid="document-integrity-verified"
+                  title={t('documentDetail.integrityVerified')}
+                  aria-label={t('documentDetail.integrityVerified')}
+                >
+                  <StampIcon size={14} strokeWidth={1.5} aria-hidden="true" />
+                </span>
+              ) : null}
+            </div>
+
+            {showHistoryButton ? (
+              <Button
+                type="text"
+                size="small"
+                data-testid="document-history-toggle"
+                icon={<ClockIcon size={14} strokeWidth={1.5} />}
+                onClick={() => setHistoryOpen(true)}
               >
-                <StampIcon size={14} strokeWidth={1.5} aria-hidden="true" />
-              </span>
+                {historyData
+                  ? t('documentDetail.historyButton', { count: historyData.total })
+                  : t('documentDetail.historyButtonFallback')}
+              </Button>
             ) : null}
           </div>
-
-          {showHistoryButton ? (
-            <Button
-              type="text"
-              size="small"
-              data-testid="document-history-toggle"
-              icon={<ClockIcon size={14} strokeWidth={1.5} />}
-              onClick={() => setHistoryOpen(true)}
-            >
-              {historyData
-                ? t('documentDetail.historyButton', { count: historyData.total })
-                : t('documentDetail.historyButtonFallback')}
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
-
-      <article className="document-detail-paper">
+        ) : null}
         {!bodyReady && safeSummary ? (
           <p className="document-detail-excerpt" data-testid="document-excerpt">{safeSummary}</p>
         ) : null}

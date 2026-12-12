@@ -57,57 +57,12 @@
   padding: 4px;
 }
 
-.task-focus {
-  display: grid;
-  gap: 8px;
-  padding: 20px 24px;
-  border-radius: var(--craft-radius-card);
-  color: var(--craft-color-ink);
-  background: var(--craft-color-raised);
-}
-
-.task-focus[data-tone="personal"] {
-  background: var(--craft-color-accent-soft);
-}
-
-.task-focus[data-tone="attention"] {
-  background: var(--craft-color-warning-soft);
-}
-
-.task-focus-context {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 500;
-  color: var(--craft-color-secondary);
-}
-
-.task-focus[data-tone="personal"] .task-focus-context {
-  color: var(--craft-color-accent);
-}
-
-.task-focus[data-tone="attention"] .task-focus-context {
-  color: var(--craft-color-warning);
-}
-
 .task-focus-age {
   margin-inline-start: 4px;
   font-variant-numeric: tabular-nums;
   color: var(--craft-color-secondary);
   font-size: 13px;
   font-weight: 400;
-}
-
-.task-focus h2 {
-  margin: 0;
-  max-width: 48ch;
-  font-size: 24px;
-  font-weight: 600;
-  line-height: 1.4;
-  text-wrap: pretty;
 }
 
 .task-focus p,
@@ -340,16 +295,8 @@
     gap: 20px;
   }
 
-  .task-focus {
-    padding: 16px;
-  }
-
   .task-focus-delivery .delivery-facts {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .task-focus h2 {
-    font-size: 20px;
   }
 
   .work-detail-body:has(.work-detail-references) {

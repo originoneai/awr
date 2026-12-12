@@ -80,9 +80,9 @@ export function checkMembersGeometry(metric, compact) {
     if (!metric.controls.length || metric.controls.some((height) => height < 44)) failures.push('member control below 44px');
   }
   equal(metric.section?.borderRadius, 16, 'members section radius');
-  equal(metric.sectionHead?.height, 48, 'members section heading height');
+  equal(metric.sectionHead?.height, compact ? 61 : 48, 'members section heading height');
   equal(metric.sectionHead?.paddingLeft, 20, 'members section heading padding');
-  equal(metric.sectionTitle?.fontSize, 14, 'members section title size');
+  equal(metric.sectionTitle?.fontSize, 16, 'members section title size');
   equal(metric.sectionTitle?.lineHeight, 20, 'members section title line height');
   // The collapsed table shares half its 1px border with the first mobile card.
   equal(metric.tableHead?.height, compact ? 44.5 : 40, 'members table heading height');
@@ -126,7 +126,9 @@ export async function recordCanonicalMembers(page) {
   const rows = page.locator('.members-table tbody tr.ant-table-row');
   const access = page.locator('.managed-members tbody tr.ant-table-row');
   const names = await rows.locator('.members-name').allInnerTexts();
-  const duties = await rows.locator('.members-group-cell .members-small').allInnerTexts();
+  const groups = await rows.locator('.members-group-cell > :first-child').allInnerTexts();
+  const duties = await rows.locator('.members-group-cell > :last-child').allInnerTexts();
+  assert.deepEqual(groups, ['应用小组', '应用小组', '应用小组', '平台小组']);
   const pending = await rows.locator('[data-testid^="member-pending-"]').allInnerTexts();
   assert.deepEqual(names, ['周宁', '林悦', '陈宇', '许宁'], 'only project members are visible');
   assert.deepEqual(await access.locator('.members-name').allInnerTexts(), names);

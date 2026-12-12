@@ -4,11 +4,12 @@ import { settle } from './shared.mjs';
 export async function workbenchGeometry(page) {
   return page.evaluate(() => {
     const title = getComputedStyle(document.querySelector('.obs-page-title'));
-    const panel = getComputedStyle(document.querySelector('.obs-today-group'));
+    const panel = getComputedStyle(document.querySelector('.obs-today-panel'));
     const rows = [...document.querySelectorAll('.obs-today-row')];
     return {
       titleSize: title.fontSize,
       titleLeading: title.lineHeight,
+      scopedProject: Boolean(document.querySelector('.obs-today-scope .obs-today-project')),
       panelRadius: panel.borderTopLeftRadius,
       rows: rows.map((row) => {
         const style = getComputedStyle(row);
@@ -33,10 +34,10 @@ export function checkWorkbenchGeometry(geometry, viewportWidth) {
   assert.equal(geometry.overflow, false, 'workbench has no horizontal overflow');
   const compact = viewportWidth < 900;
   assert.ok(geometry.rows.length, 'today has visible work');
-  for (const row of geometry.rows) {
-    assert.deepEqual([row.columns, row.gap, row.padding, row.nameSize], [compact ? 1 : 2, compact ? '0px' : '24px', '20px', '16px']);
+  for (const [index, row] of geometry.rows.entries()) {
+    assert.deepEqual([row.columns, row.gap, row.padding, row.nameSize], [compact ? 1 : 2, compact ? '0px' : '24px', compact ? '8px 0px' : '20px 0px', index === 0 ? '22px' : '16px']);
     assert.equal(row.clipped, false, 'deliverables, owners and next actions fit their rows');
-    assert.equal(row.links.length, 2, 'each item has a project and one next step');
+    assert.equal(row.links.length, geometry.scopedProject ? 1 : 2, 'one next step per item and one project link per scope');
     assert.ok(row.links.every((height) => height >= (compact ? 44 : 20)), 'visible project and detail links');
   }
 }
@@ -49,7 +50,7 @@ export async function workbenchQueue(page) {
   assert.deepEqual(await page.locator('.obs-today-group .obs-section-title').allInnerTexts(),
     ['等我决定', '可以继续', '还在等待']);
   assert.deepEqual(await page.locator('.obs-today-row h3').allInnerTexts(), [
-    '空状态检查', '读多写少的查询接口先加缓存层', '导出按钮的权限判断', '订单页面联调', '导出功能',
+    '空状态要不要显示引导文案', '读多写少的查询接口先加缓存层', '导出按钮的权限判断', '订单页面联调', '导出功能',
   ], 'decisions come first, with one row for each deliverable');
   assert.match(await page.locator('.obs-today-continue').innerText(), /已指派给你，等你接手/);
   assert.match(await page.locator('.obs-today-waiting .obs-today-gaps').first().innerText(), /接口第 3 版.*由陈宇提供/);
@@ -89,7 +90,11 @@ export async function recordCanonicalWorkbench(page) {
   const sectionCounts = await page.locator('.obs-today-group').evaluateAll((groups) =>
     groups.map((group) => group.querySelectorAll('.obs-today-row').length));
   assert.deepEqual(sectionCounts, [2, 1, 2], 'decision, continuation and waiting counts');
-  assert.deepEqual(await page.locator('.obs-today-gaps li').allInnerTexts(), [
+  assert.deepEqual(await page.locator('.obs-today-gaps li').evaluateAll((rows) => rows.map((row) => {
+    const copy = row.cloneNode(true);
+    copy.querySelector('.obs-today-age')?.remove();
+    return copy.textContent;
+  })), [
     '接口第 3 版：提交与错误反馈 · 通过复核的版本 · 由陈宇提供', '确认导出字段 · 等甲方答复',
   ]);
   const response = await page.request

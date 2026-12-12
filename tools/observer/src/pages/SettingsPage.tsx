@@ -35,6 +35,7 @@ interface Directory {
 }
 
 interface DutyCapabilities {
+  identity?: { business_roles?: string[] };
   business_role_presets?: {
     roles?: unknown;
     action_ceilings?: unknown;
@@ -206,6 +207,10 @@ function ProjectSettings({ project, projectName, duties }: {
   const directory = directoryQuery.isFetchedAfterMount && directoryQuery.isSuccess ? directoryQuery.data?.data : undefined;
   const parsedDuties = parseDutyPresets(duties.business_role_presets);
   const { roles: dutyRoles, status: dutyStatus } = parsedDuties;
+  const businessRoles = duties.identity?.business_roles;
+  const viewerRoles = dutyStatus === 'complete' && Array.isArray(businessRoles)
+    && businessRoles.every((role) => dutyRoles.includes(role) && dutyLabel(role, t) !== t('settings.dutyUnknown'))
+    ? [...new Set(businessRoles)] : [];
   const departmentTree = buildDepartmentTree(collectDepartments(directory));
   const organizationFailed = directoryQuery.isError || (!directoryQuery.isPending && !directory)
     || departmentTree.invalidHierarchy;
@@ -216,7 +221,8 @@ function ProjectSettings({ project, projectName, duties }: {
     { key: 'ability', title: <span aria-hidden="true" /> },
     ...dutyRoles.map((role) => ({
       key: role,
-      title: dutyLabel(role, t),
+      title: <span data-viewer={viewerRoles.includes(role) || undefined}>{dutyLabel(role, t)}</span>,
+      align: 'center' as const,
       width: 'var(--settings-duty-column)',
     })),
   ];
@@ -313,14 +319,20 @@ function ProjectSettings({ project, projectName, duties }: {
       <PageHeader title={t('settings.title')} subtitle={projectName} />
       <div className="settings-columns">
         <Section title={t('settings.dutiesTitle')} className="settings-duties">
-          <div className="settings-pnote" data-testid="settings-duty-note">{t('settings.dutyNote')}</div>
+          {viewerRoles.length > 0 ? (
+            <section className="obs-focus" data-tone="personal" data-testid="settings-viewer-duties">
+              <div className="obs-focus-label">{t('memberFocus.yourDuties')}</div>
+              <h2 className="obs-focus-title">{viewerRoles.map((role) => dutyLabel(role, t)).join(t('common.listSeparator'))}</h2>
+              <p className="obs-focus-copy" data-testid="settings-duty-note">{t('settings.dutyNote')}</p>
+            </section>
+          ) : <div className="settings-pnote" data-testid="settings-duty-note">{t('settings.dutyNote')}</div>}
           <div className="settings-duty-table" data-testid="settings-duty-table">
             {compact ? dutyState ?? <dl className="settings-duty-list">
               {dutyRoles.map((role) => {
                 const ceiling = parsedDuties.ceilings.get(role);
                 const abilities = DUTY_ABILITY_ROWS.filter((row) => row.actions.every((action) => ceiling?.has(action)));
                 return <div key={role}>
-                  <dt>{dutyLabel(role, t)}</dt>
+                  <dt data-viewer={viewerRoles.includes(role) || undefined}>{dutyLabel(role, t)}</dt>
                   <dd>{!ceiling ? t('settings.duties.cellUnknown') : abilities.length
                     ? <ul>{abilities.map(({ key }) => <li key={key}>{t(`settings.duties.abilities.${key}`)}</li>)}</ul>
                     : t('settings.duties.notIncluded')}</dd>

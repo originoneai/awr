@@ -2,13 +2,15 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 describe('craft layout rhythm', () => {
-  it('uses the prototype delivery table layout with preserved evidence detail on project acceptance', () => {
+  it('leads with the delivery conclusion and retains the table and supporting evidence', () => {
     const source = readFileSync('src/pages/ProjectAcceptance.tsx', 'utf8');
     expect(source).toContain('className="acceptance-lead"');
     expect(source).toContain('className="acceptance-table"');
     expect(source).toContain('projectAcceptance.independentNote');
     expect(source).toContain('<DeliverySteps');
-    expect(source).toContain('testId="acceptance-evidence-chain"');
+    expect(source).toContain('data-testid="acceptance-evidence-chain"');
+    expect(source).toContain('className="obs-focus-title"');
+    expect(source).toContain('testId="acceptance-supporting-facts"');
     expect(source).toContain('acceptance.verificationTitle');
     expect(source).toContain('acceptance.reviewChanges');
     expect(source).toContain('acceptance.requiredWork');
@@ -25,7 +27,7 @@ describe('craft layout rhythm', () => {
     expect(connect).toContain('lg={10}');
   });
 
-  it('uses the prototype instrument card and asymmetric two-column layout on project overview', () => {
+  it('groups decisions and project facts separately from activity and reports', () => {
     const overview = readFileSync('src/pages/ProjectOverview.tsx', 'utf8');
     expect(overview).toContain('className="project-inst"');
     expect(overview).toContain('className="project-inst-body"');

@@ -3,6 +3,13 @@ import type zhCN from './zh-CN';
 type Messages = typeof zhCN;
 
 const enUS: Messages = {
+  memberFocus: {
+    yourDuties: 'Your declared project duties',
+    waitingForYou: '{{count}} waiting on you', waitingForMember: '{{count}} pending',
+    approval: 'Approval', review: 'Review', decision: 'Decision',
+    yourApproval: 'Awaiting your approval', yourReview: 'Awaiting your review', yourDecision: 'Awaiting your decision', yourHandoff: 'Awaiting your handoff response',
+    waited: 'Waiting for {{duration}}',
+  },
   members: {
     title: 'Project members', authorized: 'Members you manage', duty: 'Recorded duties', access: 'Workstream grants',
     grants: { read: 'View', write: 'Edit', manage: 'Manage' },
@@ -192,6 +199,15 @@ const enUS: Messages = {
     },
     organizationTitle: 'Organization and departments',
     loading: 'Loading organization and departments…', retry: 'Read again',
+  },
+  accessFocus: {
+    browser: 'Browser sign-in',
+    switchAccount: 'Switch web account',
+    signOut: 'Sign out of the web app',
+    passphraseHelp: 'Need a passphrase? Contact your team administrator.',
+    pending: 'Questions to confirm: {{count}}',
+    recorded: 'Takeover record',
+    viewQuestions: 'View questions',
   },
   agentConnect: {
     switchProject: 'Switch project',
@@ -435,6 +451,9 @@ const enUS: Messages = {
       acceptance: 'Outcomes & Acceptance',
       knowledge: 'Project knowledge',
     },
+  },
+  recordFocus: {
+    accessHistory: 'Access history',
   },
   activity: {
     title: 'Activity and audit',
@@ -939,6 +958,15 @@ const enUS: Messages = {
     },
   },
   projectViews: {
+    myAnswer: 'Waiting for me',
+    lessThanDay: 'Less than a day',
+    fewerQuestions: 'Show fewer questions',
+    allQuestions: 'View all questions',
+    atRisk: 'Projects at risk',
+    noCurrentReport: 'Projects without a current report',
+    newlyAdded: 'Recently added projects',
+    matches: 'Search results',
+    lastProjectReport: 'Last report',
     return: 'Go back',
     summary: 'Back to progress',
     plan: 'Tasks',
@@ -1051,6 +1079,7 @@ const enUS: Messages = {
     waitingAnswersTitle: 'Waiting for answers',
     waitingOnPerson: 'Waiting on {{name}}',
     waitingOnAnyone: 'Waiting for an answer',
+    waitingOneDay: '1 day',
     waitingDays: '{{days}} days',
     waitingAgeUnknown: 'Time unknown',
     waitingMeta: '{{who}} · {{age}}',
@@ -1110,6 +1139,19 @@ const enUS: Messages = {
       unavailable: 'Not available in this mode',
       earlier: 'Earlier records exist',
     },
+  },
+  dependencyFocus: {
+    review: 'Awaiting review',
+    reviewerUnknown: 'Reviewer unconfirmed',
+    reviewDays: 'Awaiting review for {{days}} days',
+    affected: 'View affected tasks ({{count}})',
+    affectedLabel: 'View affected tasks ({{count}}), {{title}}',
+    chainNumber: '{{label}} ({{number}})',
+    planOwner: 'Owner · {{name}}',
+    planUnknown: 'Some task statuses are unconfirmed. Related counts appear as —.',
+    planApproval: 'Task breakdown awaiting your decision',
+    planSearch: 'Search by task name or number',
+    planNoMatches: 'No matching tasks. Try a different search or clear the filter.',
   },
   projectDependencies: {
     views: {
@@ -1495,7 +1537,7 @@ const enUS: Messages = {
     copied: 'Copied',
     noBearerNote: 'Service address only, no credentials; full connection identifiers are never shown.',
     revokeAllMineTitle: 'Sign out',
-    revokeAllMine: 'Sign out browser sessions',
+    revokeAllMine: 'Sign out of all linked browsers',
     boundary: 'Revocation only affects the web sessions held in this service process memory (lost on restart, not shared across instances). It does not revoke sessions after a restart, nor an OAuth connection family shared across instances. An emergency revoke only stops the grant being accepted by the service afterwards; it does not kill the host process or roll back external side effects.',
     resumeTitle: 'Continue',
     resumeEntry: 'Continue viewing my work',
@@ -1509,7 +1551,7 @@ const enUS: Messages = {
     ssoErrorDenied: 'External account sign-in was canceled. Try again or use an access passphrase',
     ssoErrorExpired: 'Sign-in verification expired or did not complete. Please try again',
     logout: 'Sign out',
-    logoutSubmit: 'Sign out',
+    logoutSubmit: 'Sign out here',
     connect: 'Connect my agent',
     connectSubmit: 'Connect my agent',
     revoke: 'Revoke connection',

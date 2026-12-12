@@ -25,6 +25,7 @@ import { useProjectNavigation } from '../lib/project-navigation';
 import { taskPath } from '../lib/task-path';
 import { useRevocation } from '../lib/revocation';
 import { useTextDigest, type DigestCheck } from '../lib/text-digest';
+import { useCompactViewport } from '../lib/viewport';
 import { craftSelectionStyle } from '../theme';
 import type { WorkContractValue } from '../lib/types';
 
@@ -96,24 +97,27 @@ function ProjectResources({ project }: { project: string }) {
       },
     });
   }
-  return <Flex vertical gap={16} className="project-resources">
-    {activeTab !== 'confirmations' ? <Input.Search
+  const compact = useCompactViewport();
+  const searchField = activeTab !== 'confirmations' ? <Input.Search
       placeholder={t('projectResources.search')} aria-label={t('projectResources.search')}
       value={draft} onChange={(event) => setDraft(event.target.value)}
       allowClear maxLength={512} enterButton={t('shell.search')}
       onSearch={(text) => changeView('documents', text.trim())}
-    /> : null}
-    <Tabs destroyOnHidden animated={false} activeKey={activeTab} onChange={(key) => changeView(key)} items={[
+    /> : null;
+  return <div className="project-resources">
+    {compact ? searchField : null}
+    <Tabs className="resource-tabs" tabBarExtraContent={compact ? undefined : searchField}
+      destroyOnHidden animated={false} activeKey={activeTab} onChange={(key) => changeView(key)} items={[
       { key: 'documents', label: search ? t('projectResources.results') : t('knowledge.sources'),
         children: <Flex vertical gap={16}>
-          {search ? <ProjectLessonsSection project={project} search={search} /> : null}
           <ProjectDocumentLibrary key={search} project={project} search={search}
             unsupportedFallback={<WorkDocumentReferences project={project} filter={draft.trim()} />} />
+          {search ? <ProjectLessonsSection project={project} search={search} /> : null}
         </Flex> },
       { key: 'lessons', label: t('nav.lessons'), children: <ProjectLessonsSection project={project} /> },
       { key: 'confirmations', label: t('knowledge.confirmations'), children: <ProjectQuestions project={project} confirmedOnly /> },
     ]} />
-  </Flex>;
+  </div>;
 }
 
 /** Compatibility for services that have not published project document discovery. */

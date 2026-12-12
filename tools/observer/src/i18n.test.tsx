@@ -21,6 +21,7 @@ describe('i18n', () => {
     await waitFor(() =>
       expect(screen.getByRole('menuitem', { name: /My work/ })).toBeTruthy(),
     );
+    expect(document.documentElement.lang).toBe('en-US');
     expect(screen.getByRole('menuitem', { name: /Projects/ })).toBeTruthy();
     expect(screen.queryByRole('menuitem', { name: /我的工作/ })).toBeNull();
   });

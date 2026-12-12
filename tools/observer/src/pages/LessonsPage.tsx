@@ -1,5 +1,5 @@
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Alert, Button, Card, Flex, Typography } from 'antd';
+import { Alert, Button, Flex, Typography } from 'antd';
 import pLimit from 'p-limit';
 import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -140,6 +140,8 @@ function LessonResults({ project, works, incomplete, search }: {
       item.source_title, item.author?.display_name, item.disposition, item.recheck_reason]
       .some((value) => value?.toLowerCase().includes(needle));
   });
+  const available = visible.filter((item) => item.status !== 'revoked');
+  const withdrawnCount = visible.length - available.length;
   const paged = previous.length > 0 || hasNext;
   const complete = !paged && !incomplete && !unsupported && !loading && !failures.length && !denied.length;
 
@@ -159,7 +161,12 @@ function LessonResults({ project, works, incomplete, search }: {
       action={<Button onClick={() => failures.forEach((index) => void queries[index].refetch())}>{t('knowledge.retry')}</Button>} /> : null}
     {unsupported ? <Typography.Text data-testid="lessons-list-unavailable">{t('plan.detail.lessonsUnavailable')}</Typography.Text> : null}
     {incomplete ? <Typography.Text type="warning">{t('projectResources.partial')}</Typography.Text> : null}
-    {visible.length > 0 ? <LessonCardList items={visible} testId="lessons-page-list" /> : null}
+    {available.length > 0 ? <LessonCardList items={available} testId="lessons-page-list" /> : null}
+    {withdrawnCount > 0 ? <aside className="lessons-withdrawn">
+      <span>{t('plan.detail.lessonsWithdrawnTitle')}</span>
+      {withdrawnCount > 1 ? <span>{t('plan.detail.lessonsCount', { count: withdrawnCount })}</span> : null}
+      <p>{t('plan.detail.lessonsWithdrawnNote')}</p>
+    </aside> : null}
     {loading ? <span role="status">{t('common.loading')}</span> : null}
     {complete && !visible.length ? <Typography.Text data-testid="lessons-list-empty">
       {selected !== null ? t('projectResources.unavailable') : search ? t('projectResources.noLessons') : t('plan.detail.lessonsProjectEmpty')}
@@ -197,14 +204,14 @@ export function ProjectLessonsSection({ project, search = '' }: { project: strin
     for (const work of overview.data?.works ?? []) works.set(work.key, work.title);
   } else if (!live) works.set(null, undefined);
 
-  return <Card size="small" className="project-lessons" data-testid="lessons-list-section"
-    title={t('plan.detail.lessonsProjectSectionTitle')}>
+  return <section className="project-lessons" data-testid="lessons-list-section">
+    {search ? <h2>{t('nav.lessons')}</h2> : null}
     {pending ? <span role="status">{t('common.loading')}</span>
       : failed ? <Alert type="warning" title={t('projectResources.lessonsFailed')} action={
         <Button onClick={() => void (live && !shell.isError ? overview.refetch() : shell.refetch())}>{t('knowledge.retry')}</Button>
       } /> : <LessonResults key={JSON.stringify([project, search, ...works.keys()])}
         project={project} works={works} incomplete={incomplete} search={search} />}
-  </Card>;
+  </section>;
 }
 
 /** Existing bookmarks may specify a lesson without specifying its project. */

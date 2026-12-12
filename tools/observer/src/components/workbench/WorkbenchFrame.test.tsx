@@ -71,6 +71,23 @@ describe('My work uses the current business object as its unit', () => {
     expect(findForbiddenVisibleText(defaultVisibleText(container))).toEqual([]);
   });
 
+  it('links the question itself and shows its own impact and wait time without repeating a scoped project', () => {
+    const now = Date.now();
+    const { container } = renderFrame({
+      tasks: complete([baseTask('one', { title: 'Return terms' }), startedTask('draft')]),
+      decisions: complete([decision('one', {
+        id: 'first', question: 'How many days?', impact: 'Two orders are waiting.', createdAtUnixMs: now - 2 * 86_400_000,
+      })]),
+    });
+    const link = screen.getByText('How many days?').closest('a')!;
+    expect(link.getAttribute('href')).toBe('/inbox?scope=demo&item=first&kind=decision');
+    const question = link.closest('.obs-today-question')!;
+    expect(question.textContent).toContain('Two orders are waiting.');
+    expect(question.textContent).toContain('已等 2 天');
+    expect(screen.getAllByText('Retail operations')).toHaveLength(1);
+    expect(container.textContent).not.toMatch(/查看详情|查看进展/);
+  });
+
   it('shows five distinct prerequisites under one deliverable and keeps the supplier of each', () => {
     const providers = Array.from({ length: 5 }, (_, i) => baseTask('part' + i, {
       title: 'Policy example ' + i, ownerPersonId: i === 4 ? null : 'person-c',

@@ -126,6 +126,20 @@ describe('Project resources', () => {
     expect(calls.filter(({ query }) => query.op === 'lessons.list')).toHaveLength(3);
   });
 
+  it('keeps withdrawn notices outside the list of readable lessons', async () => {
+    setupResources(() => {
+      const result = lessonPage('Check the due date');
+      result.result.data.items.unshift({ ...result.result.data.items[0],
+        lesson_id: 'prior', status: 'revoked', title: 'Private prior title' });
+      return result;
+    });
+    renderApp('/projects/demo?tab=knowledge&knowledge=lessons');
+    const list = await screen.findByTestId('lessons-page-list');
+    expect(list.textContent).toContain('Check the due date');
+    expect(list.contains(screen.getByText(i18n.t('plan.detail.lessonsWithdrawnTitle')))).toBe(false);
+    expect(document.body.textContent).not.toContain('Private prior title');
+  });
+
   it('does not reveal withdrawn details through search', async () => {
     setupResources(() => {
       const result = lessonPage('Private withdrawn heading');

@@ -4,7 +4,7 @@ import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { DisplayIcon } from '../components/display/DisplayIcon';
-import { HealthTag, StatusLamp } from '../components/display/StatusTag';
+import { HealthTag } from '../components/display/StatusTag';
 import { ArrowLeftIcon } from '../components/icons/prototype-icons';
 import {
   mergePeriodUpdatesModel,
@@ -145,21 +145,26 @@ function ProjectViews({ project }: { project: string }) {
     : null;
   const statusTag = headerFacts.health !== 'unknown' && headerFacts.health !== 'none'
     ? <HealthTag status={headerFacts.health} />
-    : <span className="obs-tag" data-testid="project-status-unknown"><StatusLamp lamp="none" />
-        {t('projectViews.riskUnassessed')}
-      </span>;
+    : null;
 
   return (
     <div className="project-shell" data-testid="page-project">
-      <button
-        type="button"
-        className="project-back"
-        data-testid="project-back"
-        onClick={() => fromList ? navigate(-1) : navigate({ pathname: '/projects', search: listSearch }, { state: { projectSearch: listState?.projectSearch } })}
-      >
-        <DisplayIcon icon={ArrowLeftIcon} />
-        {t('project.backToAll')}
-      </button>
+      <div className="project-navigation">
+        <button
+          type="button"
+          className="project-back"
+          data-testid="project-back"
+          onClick={() => fromList ? navigate(-1) : navigate({ pathname: '/projects', search: listSearch }, { state: { projectSearch: listState?.projectSearch } })}
+        >
+          <DisplayIcon icon={ArrowLeftIcon} />
+          {t('project.backToAll')}
+        </button>
+        {drilldown ? (
+          <button type="button" className="project-back project-return" onClick={() => showView('overview')}>
+            {t('projectViews.summary')}
+          </button>
+        ) : null}
+      </div>
 
       <header className="project-hero" data-testid="project-header">
         <div className="project-hero-main">
@@ -178,7 +183,6 @@ function ProjectViews({ project }: { project: string }) {
                 : goals.isError || !goalPage || goalPage.truncated || goalPage.next_cursor ? t('projectViews.goalUnknown')
                   : namedGoals.length ? t('projectViews.goalCount', { count: namedGoals.length }) : t('projectViews.goalMissing')}</span>
             )}
-            <span>{t('projectViews.dueUnknown')}</span>
             {leadName ? (
               <>
                 <span>{t('project.leadLabel')}</span>
@@ -192,9 +196,7 @@ function ProjectViews({ project }: { project: string }) {
                   {leadName}
                 </button>
               </>
-            ) : (
-              <span data-testid="project-lead-unknown">{t('project.leadUnknown')}</span>
-            )}
+            ) : null}
             {headerFacts.groupName ? <span data-testid="project-facts-meta">{headerFacts.groupName}</span> : null}
           </div>
         </div>
@@ -217,13 +219,7 @@ function ProjectViews({ project }: { project: string }) {
             : key === 'acceptance'
               ? <ProjectAcceptance project={project} key={project} />
               : drilldown ? (
-                <>
-                  <button type="button" className="project-back project-return" onClick={() => showView('overview')}>
-                    <DisplayIcon icon={ArrowLeftIcon} />
-                    {t('projectViews.summary')}
-                  </button>
-                  {view === 'plan' ? <WorkPlanPage key={project} project={project} /> : <ProjectDependencies key={project} project={project} />}
-                </>
+                view === 'plan' ? <WorkPlanPage key={project} project={project} /> : <ProjectDependencies key={project} project={project} />
               ) : <ProjectOverview key={project} project={project} />,
         }))}
       />

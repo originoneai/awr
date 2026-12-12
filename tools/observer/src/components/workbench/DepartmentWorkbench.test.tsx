@@ -291,6 +291,11 @@ describe('Department Projects workbench (AWR-PPO-021)', () => {
     expect(screen.getByRole('heading', { level: 1, name: '部门项目' })).toBeTruthy();
     expect(container.querySelector('.obs-page-subtitle')?.textContent).toBe('11 月');
 
+    const pending = frame.querySelector('.obs-workbench-pending')!;
+    expect(pending.textContent).toContain('已等 1 天');
+    expect(pending.textContent).toContain('现在能复核的只有许宁一位，排着 3 件。');
+    expect(frame.querySelector('button.obs-workbench-chain-cta')).toBeNull();
+
     // Verdict & worst-case health
     expect(screen.getByText('有风险', { selector: '.obs-workbench-health-word' })).toBeTruthy();
     expect(screen.getByText('你 11 月 17 日在自己的 Agent 里写的 · 汇总时取最差的那个，不取平均')).toBeTruthy();
@@ -345,6 +350,10 @@ describe('Department Projects workbench (AWR-PPO-021)', () => {
       const detail = await screen.findByTestId('workbench-metric-detail');
       expect(Number(detail.getAttribute('data-count'))).toBe(count);
       expect(detail.querySelectorAll('.obs-row-item')).toHaveLength(count);
+      if (label === '等你处理') {
+        expect(container.querySelector('.obs-workbench-pending')).toBeNull();
+        expect(detail.textContent).toContain('已等 1 天');
+      }
       await user.click(screen.getByRole('button', { name: /返回工作台/ }));
     }
 

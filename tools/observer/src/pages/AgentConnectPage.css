@@ -1,11 +1,28 @@
 .agent-connect-page {
   display: flex;
   flex-direction: column;
-  gap: var(--ant-padding-lg);
+  gap: 16px;
   width: 100%;
   min-width: 0;
 }
 
+.agent-connect-guide.ant-card {
+  border-radius: var(--craft-radius-panel);
+  box-shadow: var(--craft-shadow-small);
+}
+
+.agent-connect-guide .ant-card-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 24px;
+}
+
+.agent-connect-permissions {
+  border-inline-start: 1px solid var(--craft-color-hairline);
+  padding-inline-start: 24px;
+}
+
+.agent-connect-permissions,
 .agent-connect-instructions {
   display: flex;
   flex-direction: column;
@@ -58,17 +75,33 @@
 }
 
 .agent-connect-page .ant-btn {
+  min-height: 36px;
   height: auto;
 }
 
 .agent-connect-page summary {
   cursor: pointer;
   color: var(--craft-color-accent);
-  padding-block: 8px;
+  padding-block: 12px;
+  font-weight: 500;
+}
+
+@media (max-width: 991px) {
+  .agent-connect-permissions {
+    border-inline-start: 0;
+    padding-inline-start: 0;
+    border-top: 1px solid var(--craft-color-hairline);
+    padding-top: 16px;
+  }
 }
 
 @media (max-width: 899px) {
-  .agent-connect-page :is(.ant-btn, summary, a) {
+  .agent-connect-guide .ant-card-body {
+    gap: 16px;
+    padding: 16px;
+  }
+
+  .agent-connect-page :is(.ant-btn, a) {
     display: inline-flex;
     align-items: center;
     min-height: 44px;

@@ -23,13 +23,15 @@ import { checkWorkbenchGeometry } from './geometry/workbench.mjs';
 function validActivityMetric(compact = false) {
   return {
     header: { paddingTop: compact ? '16px' : '24px', paddingBottom: compact ? '12px' : '16px' },
-    filters: { gap: '12px', marginBottom: '16px' },
+    phone: compact,
+    searchHeights: compact ? [44, 44] : [36, 36],
+    filters: { gap: '12px', marginBottom: '0px' },
     segments: [{ gap: '2px', paddingTop: '2px', borderRadius: '8px' }],
     options: Array.from({ length: 8 }, () => ({
-      height: compact ? 44 : 28, fontSize: '13px', paddingLeft: '10px', paddingRight: '10px', borderRadius: '6px',
+      height: compact ? 44 : 28, fontSize: '13px', paddingLeft: compact ? '4px' : '10px', paddingRight: compact ? '4px' : '10px', borderRadius: '6px',
     })),
     section: { borderRadius: '16px' },
-    sectionHead: { height: 48, paddingLeft: '20px' },
+    sectionHead: { height: compact ? 211 : 69, paddingTop: '16px', paddingBottom: '16px', paddingLeft: compact ? '16px' : '20px' },
     sectionTitle: { fontSize: '14px', lineHeight: '20px' },
     tableHead: { height: compact ? 0 : 40, fontSize: '12px' },
     firstTableHead: { paddingLeft: compact ? '16px' : '20px' },
@@ -41,7 +43,7 @@ function validActivityMetric(compact = false) {
     times: ['今天 09:30', '昨天 16:40'],
     headers: ['什么时候', '谁', '做了什么', '哪件任务'],
     cards: Array.from({ length: 2 }, () => ({
-      columns: 1, fields: 4, paddingTop: '8px', paddingLeft: '20px', clipped: false, controls: [44, 44],
+      columns: compact ? 2 : 1, fields: 4, paddingTop: '8px', paddingLeft: '16px', clipped: false, controls: [44, 44],
     })),
   };
 }
@@ -51,17 +53,21 @@ function validInboxMetric(compact = false) {
   return {
     page: { paddingTop: '16px', rowGap: '16px', fontSize: '14px', lineHeight: '20px' },
     focus: { columns: 1, paddingTop: inset, paddingLeft: inset, rowGap: inset, borderRadius: '16px' },
-    meta: { columnGap: '16px', rowGap: '8px' },
-    kind: { paddingTop: '4px', paddingLeft: '8px', borderRadius: '6px' },
-    title: { fontSize: '22px', lineHeight: '28px', fontWeight: '500' },
-    groups: Array.from({ length: 4 }, () => ({ rowGap: '8px', columns: 1 })),
-    headings: Array.from({ length: 3 }, () => ({ fontSize: '16px', lineHeight: '20px', fontWeight: '500' })),
+    meta: { columnGap: '8px', rowGap: '8px' },
+    kind: '等你答复这个问题',
+    tone: 'personal',
+    title: { fontSize: compact ? '20px' : '24px', lineHeight: compact ? '28px' : '33.6px', fontWeight: '600' },
+    groups: [
+      { rowGap: '8px', columns: 1, paddingLeft: inset, paddingTop: compact ? '16px' : '20px' },
+      { rowGap: '8px', columns: 1 },
+    ],
+    headings: [{ fontSize: '16px', lineHeight: '20px', fontWeight: '500' }],
     basis: { paddingLeft: '16px' },
     links: Array.from({ length: 3 }, () => ({ columnGap: '8px', height: compact ? 44 : 20 })),
     clipped: false,
     obsolete: 0,
     titleText: '空状态要不要显示引导文案',
-    labels: ['等你答复这个问题', '影响范围', '相关依据'],
+    labels: ['相关依据'],
     impact: '影响 3 项工作，包括空状态检查、订单页面联调收尾和业务验收。',
     basisItems: ['空状态检查', '最近一次汇报 · 2 天前'],
   };
@@ -71,7 +77,7 @@ function validProjectsMetric(compact = false) {
   return {
     forbidden: false,
     header: { paddingTop: compact ? '16px' : '24px', paddingBottom: compact ? '12px' : '16px' },
-    lead: { marginBottom: '20px', fontSize: compact ? '18px' : '20px', lineHeight: compact ? '26px' : '28px', fontWeight: '500' },
+    lead: { marginBottom: '20px', fontSize: '14px', lineHeight: '20px', fontWeight: '500' },
     section: { borderRadius: '16px' },
     sectionHead: { height: 48, paddingLeft: '20px' },
     sectionTitle: { fontSize: '14px', lineHeight: '20px' },
@@ -95,8 +101,8 @@ function validMembersMetric(compact = false) {
     controls: [44, 44],
     cards: Array.from({ length: 8 }, () => ({ columns: 1, padding: '20px', gap: '8px', clipped: false })),
     section: { borderRadius: '16px' },
-    sectionHead: { height: 48, paddingLeft: '20px' },
-    sectionTitle: { fontSize: '14px', lineHeight: '20px' },
+    sectionHead: { height: compact ? 61 : 48, paddingLeft: '20px' },
+    sectionTitle: { fontSize: '16px', lineHeight: '20px' },
     tableHead: { height: compact ? 44.5 : 40, fontSize: '12px' },
     firstTableHead: { paddingLeft: compact ? '16px' : '20px' },
     avatar: { width: 28, height: 28 },
@@ -289,9 +295,9 @@ test('route matchers target only the applicable pages and authorized variants', 
 });
 
 test('workbench geometry check passes on valid metrics and fails on 1px or layout drift', () => {
-  const row = { columns: 2, gap: '24px', padding: '20px', nameSize: '16px', links: [20, 48], clipped: false };
+  const row = { columns: 2, gap: '24px', padding: '20px 0px', nameSize: '22px', links: [20, 48], clipped: false };
   const desktop = { titleSize: '22px', titleLeading: '28px', panelRadius: '16px', rows: [row], overflow: false };
-  const compact = { ...row, columns: 1, gap: '0px', links: [48, 48] };
+  const compact = { ...row, columns: 1, gap: '0px', padding: '8px 0px', links: [48, 48] };
   checkWorkbenchGeometry(desktop, 1440);
   checkWorkbenchGeometry({ ...desktop, rows: [compact] }, 390);
   assert.throws(() => checkWorkbenchGeometry({ ...desktop, titleSize: '23px' }, 1440));
@@ -308,8 +314,20 @@ test('activity geometry check passes on valid metrics and catches 1-unit mutatio
   assert.deepEqual(checkActivityGeometry(validActivityMetric(true), true), []);
 
   const badHead = validActivityMetric(false);
-  badHead.sectionHead.height = 49;
-  assert.match(checkActivityGeometry(badHead, false)[0], /section heading height: expected 48, got 49/);
+  badHead.sectionHead.paddingTop = '15px';
+  assert.match(checkActivityGeometry(badHead, false)[0], /section heading top padding/);
+  const clippedHead = validActivityMetric(true);
+  clippedHead.sectionHead.clipped = true;
+  assert.match(checkActivityGeometry(clippedHead, true)[0], /section heading is clipped/);
+
+  const failedRead = {
+    ...validActivityMetric(true), variant: 'partial', readFailed: true, retryHeight: 44, filters: null, searchHeights: [],
+    segments: [], options: [], headers: [], count: null, rows: 0, cards: [], rowHeights: [], times: [], taskLink: null,
+    tableHead: null, firstTableHead: null,
+  };
+  assert.deepEqual(checkActivityGeometry(failedRead, true), []);
+  assert.match(checkActivityGeometry({ ...failedRead, retryHeight: 43 }, true)[0], /retry target below 44px/);
+  assert.match(checkActivityGeometry({ ...failedRead, rows: 1 }, true)[0], /failed activity read/);
 
   const badTime = validActivityMetric(false);
   badTime.times = ['今天 09:30:12'];
@@ -335,6 +353,7 @@ test('inbox geometry check passes on valid metrics and catches 1-unit mutations'
   assert.deepEqual(checkInboxGeometry(validInboxMetric(false), false), []);
   assert.deepEqual(checkInboxGeometry(validInboxMetric(true), true), []);
 
+  assert.match(checkInboxGeometry({ ...validInboxMetric(), tone: 'normal' }, false)[0], /ownership unclear/);
   const badGap = validInboxMetric(false);
   badGap.focus.rowGap = '25px';
   assert.match(checkInboxGeometry(badGap, false)[0], /decision gap: expected 24, got 25px/);

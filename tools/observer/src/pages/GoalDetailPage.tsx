@@ -688,6 +688,7 @@ function GoalDetailContent({
       ? derivedTask.owner.displayName
       : null;
     const waitNote = wait ? formatTaskWaitSummary(wait, language, t) : null;
+    const redundantReview = derivedStatus === 'review' && waitNote === t('goalDetail.waitKinds.review');
 
     return {
       key: item.work_id,
@@ -698,7 +699,7 @@ function GoalDetailContent({
           <Link className="goal-detail-link" to={href} state={detailState} title={title} data-testid={`goal-task-link-${index}`}>
             {title}
           </Link>
-          {waitNote ? (
+          {waitNote && !redundantReview ? (
             <span className="goal-detail-task-wait" data-testid={`goal-task-wait-${index}`}>
               {waitNote}
             </span>
@@ -786,63 +787,61 @@ function GoalDetailContent({
 
   const showFooter = hasPartialFailure || truncated || Boolean(freshness && !freshnessIsHealthy(freshness));
 
+  const issue = structuredCriteria.find(item => item.status === 'failed' && item.evidence)
+    ?? structuredCriteria.find(item => item.status === 'waiting' && item.evidence);
+  const focusTitle = summaryText || issue?.evidence;
+  const risk = health ?? goalLifecycleHealth(rawGoal?.status ?? '');
+  const showCounts = complete && visibleTaskTotal > 0;
+  const showFacts = showCounts || departmentDisplay || sourceDocHref || (!focusTitle && trendLabel);
+
   const goalBody = (
     <>
-      <div className="goal-detail-lead" data-testid="goal-lead-strip">
-        {summaryText ? (
-          <p className="goal-detail-summary-row" data-testid="goal-summary">
-            {summaryText}
-            {trendLabel ? <span className="goal-detail-trend">{` · ${trendLabel}`}</span> : null}
-          </p>
-        ) : trendLabel ? (
-          <p className="goal-detail-summary-row">
-            <span className="goal-detail-trend">{trendLabel}</span>
-          </p>
-        ) : null}
+      {focusTitle ? (
+        <section className="obs-focus" data-tone={risk === 'risk' || risk === 'off' || issue ? 'attention' : 'normal'}>
+          <div className="obs-focus-label">
+            {statusTag}
+            {trendLabel ? <span className="goal-detail-trend">{trendLabel}</span> : null}
+          </div>
+          <h2 className="obs-focus-title" data-testid="goal-summary">{focusTitle}</h2>
+          {issue?.evidence && issue.evidence !== focusTitle ? (
+            <p className="obs-focus-copy">{issue.evidence}</p>
+          ) : null}
+        </section>
+      ) : null}
 
-        <div className="goal-detail-facts" data-testid="goal-facts-strip">
-          {complete && supportingTasks.length > 0 ? (
-            <div className="goal-detail-bar-wrap">
-              <CompletionBar counts={counts} showSummary={false} />
-            </div>
-          ) : null}
-          {complete && visibleTaskTotal > 0 ? (
-            <span className="goal-detail-fact" data-testid="goal-fact-verified">
-              {t('goalDetail.facts.verified', { verified: counts.verified, total: visibleTaskTotal })}
-            </span>
-          ) : null}
-          {complete && activeMovingCount > 0 ? (
-            <>
-              <span className="goal-detail-fact-sep" aria-hidden="true">·</span>
-              <span className="goal-detail-fact" data-testid="goal-fact-in-progress">
-                {t('goalDetail.facts.inProgress', { count: activeMovingCount })}
-              </span>
-            </>
-          ) : null}
-          {complete && blockedCount > 0 ? (
-            <>
-              <span className="goal-detail-fact-sep" aria-hidden="true">·</span>
-              <span className="goal-detail-fact goal-detail-fact--blocked" data-testid="goal-fact-blocked">
-                {t('goalDetail.facts.blocked', { count: blockedCount })}
-              </span>
-            </>
-          ) : null}
-          {departmentDisplay ? (
-            <>
-              <span className="goal-detail-fact-sep" aria-hidden="true">·</span>
-              <span className="goal-detail-fact">{departmentDisplay}</span>
-            </>
-          ) : null}
-          {sourceDocHref && sourceDocTitle ? (
-            <>
-              <span className="goal-detail-fact-sep" aria-hidden="true">·</span>
+      {showFacts ? (
+        <div className="goal-detail-lead" data-testid="goal-lead-strip">
+          <div className="goal-detail-facts" data-testid="goal-facts-strip">
+            {!focusTitle && trendLabel ? <span className="goal-detail-trend">{trendLabel}</span> : null}
+            {showCounts ? (
+              <>
+                <div className="goal-detail-bar-wrap">
+                  <CompletionBar counts={counts} showSummary={false} />
+                </div>
+                <span data-testid="goal-fact-verified">
+                  {t('goalDetail.facts.verified', { verified: counts.verified, total: visibleTaskTotal })}
+                </span>
+                {activeMovingCount > 0 ? (
+                  <span data-testid="goal-fact-in-progress">
+                    {t('goalDetail.facts.inProgress', { count: activeMovingCount })}
+                  </span>
+                ) : null}
+                {blockedCount > 0 ? (
+                  <span className="goal-detail-fact--blocked" data-testid="goal-fact-blocked">
+                    {t('goalDetail.facts.blocked', { count: blockedCount })}
+                  </span>
+                ) : null}
+              </>
+            ) : null}
+            {departmentDisplay ? <span>{departmentDisplay}</span> : null}
+            {sourceDocHref && sourceDocTitle ? (
               <Link className="goal-detail-source-link" to={sourceDocHref} state={detailState} data-testid="goal-source-pointer">
                 {t('goalDetail.facts.sourceDocument', { title: sourceDocTitle })}
               </Link>
-            </>
-          ) : null}
+            ) : null}
+          </div>
         </div>
-      </div>
+      ) : null}
 
       {priorityNotice ? (
         <Notice tone="warning">{priorityNotice}</Notice>
@@ -919,7 +918,7 @@ function GoalDetailContent({
       <PageHeader
         variant="detail"
         title={goalTitle}
-        meta={statusTag}
+        subtitle={!focusTitle ? statusTag : undefined}
         onBack={() => back(backHref)}
         backLabel={backLabel}
       />

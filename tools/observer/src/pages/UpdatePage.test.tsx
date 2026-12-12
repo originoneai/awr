@@ -268,6 +268,7 @@ describe('UpdatePage — acceptance criteria 1, 2, 3, 5 (data state and clickabl
     expect((await screen.findByTestId('update-title')).textContent).toContain('订单协作平台 · 第 47 周的更新');
     expect(screen.getByTestId('update-summary').textContent).toContain('接口第 3 版的复核拖了两天，页面联调在等。');
     expect(screen.getByTestId('update-meta').textContent).toContain('有风险');
+    expect(screen.getByRole('heading', { name: updates[0].summary, level: 2 }).closest('section')?.getAttribute('data-tone')).toBe('attention');
     expect(screen.getByTestId('update-range').textContent).toContain('11 月 16 日到 22 日');
     expect(screen.getByTestId('update-author').textContent).toContain('周宁 · 今天 09:30');
 
@@ -302,6 +303,10 @@ describe('UpdatePage — acceptance criteria 1, 2, 3, 5 (data state and clickabl
 
     const allBlock = screen.getByTestId('update-all');
     expect(allBlock.textContent).toContain('全部更新');
+    expect(allBlock.textContent).toContain('第 47 周 · 有风险');
+    expect(allBlock.textContent).not.toContain(updates[0].summary);
+    expect(allBlock.textContent).not.toContain(updates[1].summary);
+    expect(allBlock.textContent).toContain(updates[2].summary);
     expect(within(allBlock).getAllByRole('button')).toHaveLength(3);
     expect(within(allBlock).getAllByRole('button')[0].getAttribute('aria-current')).toBe('true');
 
@@ -366,6 +371,8 @@ describe('UpdatePage — acceptance criteria 1, 2, 3, 5 (data state and clickabl
       expect(screen.getByTestId('update-title').textContent).toContain('订单协作平台 · 第 46 周的更新');
     });
     expect(screen.getByTestId('update-previous').textContent).toContain('第 45 周 · 正常 · 这一期没有变');
+
+    expect(screen.getByRole('heading', { name: updates[1].summary, level: 2 }).closest('section')?.getAttribute('data-tone')).toBe('normal');
 
     // Click earliest period (U-003): shows "这是第一期。"
     fireEvent.click(within(screen.getByTestId('update-previous')).getByRole('button'));

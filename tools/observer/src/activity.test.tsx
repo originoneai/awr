@@ -562,6 +562,27 @@ describe('project audit and product language', () => {
     }
   });
 
+  it.each(['zh-CN', 'en-US'])('distinguishes failed, uncertain and successful requests in the list (%s)', async (language) => {
+    await changeLanguage(language);
+    const requests = ['failed', 'unknown', 'succeeded'].map((result, index) => ({
+      ...event(`request-${index}`, 'audit.requests', WORK_A, KNOWN_ACTOR, index),
+      result,
+    }));
+    setupActivity({ requests: activityPayload(requests) });
+    renderApp('/activity?project=demo&kind=requests');
+    await waitFor(() => expect(tableRows()).toHaveLength(3));
+    expect(screen.getByRole('heading', { name: i18n.t('recordFocus.accessHistory') })).toBeTruthy();
+    const rows = tableRows();
+    expect(rows.map(row => row.querySelector('.activity-result')?.textContent)).toEqual(
+      language === 'zh-CN' ? ['失败', '结果未知', '成功'] : ['Failed', 'Result unknown', 'Succeeded'],
+    );
+    await userEvent.setup().click(within(rows[0]).getByRole('button'));
+    const result = await screen.findByTestId('activity-event-result');
+    expect(result.textContent).toBe(rows[0].querySelector('.activity-result')?.textContent);
+    expect(result.closest('section')?.getAttribute('data-tone')).toBe('attention');
+    expect(screen.getByTestId('activity-event-outcome-link').getAttribute('href')).toBe(`/tasks/${WORK_A}?scope=demo`);
+  });
+
   it('renders a deep-linked detail without internal fields and explains an unknown result', async () => {
     const unknown = { ...event('unknown', 'audit.requests', null, KNOWN_ACTOR, 0), result: 'unknown' };
     setupActivity({ requests: activityPayload([unknown]) });

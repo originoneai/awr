@@ -246,6 +246,14 @@ function renderAcceptance(path: string, { expand = true }: { expand?: boolean } 
   return result;
 }
 
+async function returnToOutcomes() {
+  expect(screen.queryByTestId('acceptance-table')).toBeNull();
+  expect(screen.queryByTestId('acceptance-lead')).toBeNull();
+  expect(screen.queryByTestId('acceptance-pagination')).toBeNull();
+  await userEvent.setup().click(screen.getByTestId('acceptance-detail-back'));
+  await waitFor(() => expect(screen.queryByTestId('acceptance-detail-back')).toBeNull());
+}
+
 type AcceptancePayloads = ReturnType<typeof setupAcceptance>['payloads'];
 
 function installLiveCompletion(payloads: AcceptancePayloads) {
@@ -322,6 +330,12 @@ describe('authorized outcome discovery', () => {
       expect(screen.getByTestId('acceptance-partial-page')).toBeTruthy();
       expect(screen.getByTestId('acceptance-section-count').textContent).toBe('—');
       expect(calls.filter((call) => call.query?.op === 'work.snapshot')).toHaveLength(120);
+      await userEvent.setup().click(row);
+      expect(await screen.findByTestId('acceptance-evidence-chain')).toBeTruthy();
+      expect(screen.getByTestId('acceptance-coverage')).toBeTruthy();
+      await returnToOutcomes();
+      expect(view.router.state.location.search).toBe('?tab=acceptance&page=11');
+      expect(await screen.findByTestId(`acceptance-work-${WORK}`)).toBeTruthy();
     } finally {
       viewport.restore();
     }
@@ -330,6 +344,9 @@ describe('authorized outcome discovery', () => {
   it('opens a late exact work link and never substitutes a different result when the link expires', async () => {
     const calls = setupLargeProject(false);
     const view = await renderAcceptance(`/projects/demo?tab=acceptance&work=${WORK}`);
+    const focus = screen.getByTestId('delivery-step-acceptance').closest('section');
+    expect(focus?.querySelector('h2')?.textContent).toBe('已按约定结项');
+    expect(focus?.textContent).toContain('模拟成员复核通过');
     expect(screen.getByTestId('delivery-step-review').textContent).toBe('模拟成员复核通过');
     expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe('已按约定结项');
     expect(screen.getByTestId('delivery-step-business').textContent).toBe('尚不能确认');
@@ -340,6 +357,9 @@ describe('authorized outcome discovery', () => {
     expect(screen.getByTestId('acceptance-unavailable')).toBeTruthy();
     expect(screen.queryByTestId('acceptance-detail')).toBeNull();
     expect(calls.some((call) => call.query?.work_id === 'expired')).toBe(false);
+    await returnToOutcomes();
+    expect(view.router.state.location.search).toBe('?tab=acceptance');
+    expect(screen.queryByTestId('acceptance-unavailable')).toBeNull();
   });
 });
 
@@ -348,7 +368,9 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     const title = 'Add last_event_at to graph nodes';
     setupAcceptance({ works: WORKS.map(work => work.key === WORK ? { ...work, title } : work) });
     renderApp(`/projects/demo?tab=acceptance&work=${WORK}`);
-    await waitFor(() => expect(screen.getAllByText(title).length).toBeGreaterThanOrEqual(2));
+    expect((await screen.findByTestId('acceptance-detail')).textContent).toContain(title);
+    await returnToOutcomes();
+    expect((await screen.findByTestId(`acceptance-work-${WORK}`)).textContent).toContain(title);
   });
   it('polls only the selected outcome at the detail cadence and shares its initial read', async () => {
     const snapshotOptions = vi.spyOn(observationQueries, 'workSnapshotQueryOptions');
@@ -365,6 +387,7 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     const snapshotOptions = vi.spyOn(observationQueries, 'workSnapshotQueryOptions');
     const { calls } = setupAcceptance();
     const { queryClient } = await renderAcceptance(`/projects/demo?tab=acceptance&work=${WORK}`);
+    await returnToOutcomes();
     snapshotOptions.mockClear();
     await userEvent.setup().click(screen.getByTestId(`acceptance-work-${PAGE}`));
     await waitForAcceptanceReads(queryClient);
@@ -425,6 +448,16 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
     expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
     expect(screen.getByTestId('acceptance-evidence-chain').textContent).toContain('任务结项已按约定结项');
+  });
+
+  it('returns from an unreadable review link to the same filter and page without retaining the round', async () => {
+    setupAcceptance({ failOps: ['review.inspect'] });
+    const view = await renderAcceptance(`/projects/demo?tab=acceptance&detail=approved&outcomePage=1&work=${WORK}&round=${ROUND}`);
+    expect(await screen.findByTestId('acceptance-review-explanation-error')).toBeTruthy();
+    await returnToOutcomes();
+    expect(view.router.state.location.search).toBe('?tab=acceptance&detail=approved&outcomePage=1');
+    expect(screen.getByTestId('acceptance-table').getAttribute('data-filter')).toBe('approved');
+    expect(screen.getByTestId(`acceptance-work-${WORK}`)).toBeTruthy();
   });
 
   it('accepts an explicitly recorded human-reviewed report without an execution', async () => {
@@ -510,10 +543,11 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     payloads.reviews[WORK].submission.delivery_required = false;
     payloads.reviews[WORK].submission.candidate_current = false;
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
-    expect(screen.getByTestId(`acceptance-work-${WORK}`)).toBeTruthy();
     expect(screen.getByTestId('acceptance-evidence-chain').textContent).toContain('任务结项已按约定结项');
     expect(screen.queryByTestId('acceptance-review-history')).toBeNull();
     expect(screen.queryByTestId('delivery-step-integration')).toBeNull();
+    await returnToOutcomes();
+    expect(screen.getByTestId(`acceptance-work-${WORK}`)).toBeTruthy();
     expect(calls.some(({ query }) => ['delivery.neutral.inspect', 'delivery.submission.describe',
       'delivery.integration.inspect', 'delivery.exports'].includes(String(query?.op)))).toBe(false);
   });
@@ -558,6 +592,9 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     expect(chain.textContent).not.toContain('尚未生成');
     expect(chain.textContent).not.toContain('未记录');
     expect(await screen.findByTestId('acceptance-snapshot-error')).toBeTruthy();
+    expect(screen.getByTestId('acceptance-coverage')).toBeTruthy();
+    await returnToOutcomes();
+    expect(await screen.findByTestId('acceptance-failed')).toBeTruthy();
   });
 
   it('keeps raw diagnostic groups and identifiers out of the interface', async () => {
@@ -576,7 +613,7 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
     const chain = await screen.findByTestId('acceptance-evidence-chain');
     expect(screen.getByTestId('delivery-step-integration').textContent).toContain('结果未知');
-    expect(chain.textContent).toContain('完成记录待核对');
+    expect(chain.querySelector('h2')?.textContent).toBe('完成记录待核对');
     expect(chain.textContent).not.toContain('已并入主线');
     expect(chain.textContent).not.toContain('已按约定结项');
   });
@@ -602,6 +639,7 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
   it('localizes review states in the outcome table (prototype pDelivery wording)', async () => {
     setupAcceptance();
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
+    await returnToOutcomes();
     expect((await screen.findByTestId('acceptance-work-issue-filter-api')).textContent).toContain('通过');
     expect(screen.getByTestId('acceptance-work-issue-filter-page').textContent).toContain('等结论');
     await act(async () => { await i18n.changeLanguage('en-US'); });
@@ -664,6 +702,7 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
     await screen.findByTestId('acceptance-evidence-chain');
     const user = userEvent.setup();
+    await returnToOutcomes();
     await user.click(screen.getByTestId(`acceptance-work-${PAGE}`));
     expect(await screen.findByTestId(`acceptance-review-${PAGE_ROUND}`)).toBeTruthy();
     expect(screen.queryByTestId('acceptance-completion')).toBeNull();
@@ -707,9 +746,10 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     expect(screen.getByText(/Two requests overlap\./)).toBeTruthy();
     expect(screen.getByText(/The earlier request finishes last\./)).toBeTruthy();
     expect(screen.getByText(/The previous results replace the current selection\./)).toBeTruthy();
+    expect(screen.queryByTestId('acceptance-review')).toBeNull();
+    await returnToOutcomes();
     expect(screen.getByTestId(`acceptance-work-${PAGE}`).textContent).toContain('退回');
     expect(screen.getByTestId(`acceptance-work-${PAGE}`).className).toContain('obs-table-highlighted-row');
-    expect(screen.queryByTestId('acceptance-review')).toBeNull();
   });
 
   it.each(['zh-CN', 'en-US'])('keeps review meaning while removing machine references in %s', async (language) => {
@@ -737,6 +777,7 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api', { expand: false });
     const reason = payloads.reviews[WORK].decisions[0].reason;
     expect(await screen.findByText(reason)).toBeTruthy();
+    await returnToOutcomes();
     await userEvent.setup().click(screen.getByTestId(`acceptance-work-${PAGE}`));
     await screen.findByTestId(`acceptance-review-${PAGE_ROUND}`);
     await waitFor(() => expect(screen.queryByText(reason)).toBeNull());
@@ -1187,7 +1228,9 @@ describe('project acceptance prototype parity and states (AWR-PPO-044)', () => {
     setupThreeStateOutcomes();
     await renderAcceptance('/projects/demo?tab=acceptance');
     const lead = await screen.findByTestId('acceptance-lead');
-    expect(lead.textContent).toBe('3 件任务交过成果，1 件通过复核，1 件在等复核，1 件被退回');
+    expect(Array.from(lead.querySelectorAll('button'), button => button.textContent))
+      .toEqual(['3 件任务交过成果', '1 件通过复核', '1 件在等复核', '1 件被退回']);
+    expect(screen.getByTestId('acceptance-summary-all').getAttribute('aria-pressed')).toBe('true');
     expect(screen.getByTestId('acceptance-section-count').textContent).toBe('3');
     expect(screen.queryByTestId('acceptance-work-T-NODEL')).toBeNull();
 
@@ -1247,7 +1290,8 @@ describe('project acceptance prototype parity and states (AWR-PPO-044)', () => {
     await user.click(screen.getByTestId('acceptance-work-T-APP'));
     expect(await screen.findByTestId('acceptance-detail')).toBeTruthy();
     expect(screen.getByTestId('acceptance-evidence-chain')).toBeTruthy();
-    await user.click(screen.getByTestId('acceptance-detail-back'));
+    expect(screen.getByTestId('acceptance-coverage')).toBeTruthy();
+    await returnToOutcomes();
     expect(screen.queryByTestId('acceptance-detail')).toBeNull();
     expect(screen.getByTestId('acceptance-table').getAttribute('data-filter')).toBe('approved');
     expect(rowCount()).toBe(1);

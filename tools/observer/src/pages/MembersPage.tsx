@@ -303,10 +303,10 @@ function ProjectDirectory({ project }: { project: string }) {
           <span className="members-name members-clamp" title={row.name}>{row.name}</span>
         </div>,
         <div className="members-group-cell">
-          <div className="members-clamp" title={row.departments.map((item) => departmentLabels.get(item.key)).join(' · ')}>
+          <div className="members-small members-clamp">
             {row.departments.map((item) => departmentLabels.get(item.key)).join(' · ') || t('members.noDepartment')}
           </div>
-          <div className="members-small">{row.available ? row.duty ?? t('members.roleMissing') : t('members.unavailableMember')}</div>
+          <div className={row.available && row.duty ? undefined : 'members-small'}>{row.available ? row.duty ?? t('members.roleMissing') : t('members.unavailableMember')}</div>
         </div>,
         <><span className="members-mobile-label">{t('members.doing')}</span>{doingCell(row)}</>,
         <div className="members-chips" data-testid={`member-agents-${row.rowId}`}>
@@ -403,7 +403,7 @@ function ProjectDirectory({ project }: { project: string }) {
         { key: 'pending', title: <span className="members-number">{t('members.pending')}</span>, width: 'var(--members-column-pending)', align: compactViewport ? 'left' : 'right' },
       ]} rows={tableRows} /></div> : <div className="members-state" data-testid="members-empty">{t(rows.length ? 'members.noMatch' : 'members.empty')}</div>}
     </Section>
-    {detail ? <div data-testid="members-detail"><DetailPanel tabs={[{
+    {detail ? <div className="members-detail" data-testid="members-detail"><DetailPanel tabs={[{
       key: 'detail',
       label: <span>{detail.title}<span className="members-detail-count" data-testid="members-detail-count">{detail.items.length}</span></span>,
       content: detail.content,
@@ -439,9 +439,12 @@ function ManagedMembers({ project, projectName, identity }: { project: string; p
     rows.push({
       key: member.actor_id,
       cells: [
-        <span className="members-name">{name}</span>,
+        <div className="members-who">
+          <span className="members-avatar" aria-hidden>{Array.from(name)[0] ?? ''}</span>
+          <span className="members-name">{name}</span>
+        </div>,
         <span><span className="members-mobile-label">{t('members.duty')}</span>{duties?.length ? duties.join(' / ') : t('members.roleMissing')}</span>,
-        <div>
+        <div className="members-grants">
           <span className="members-mobile-label">{t('members.access')}</span>
           {[...records].map(([key, label]) => <div key={key}>{label}</div>)}
           {member.incomplete ? <span className="members-dim">{t('members.incomplete')}</span>
@@ -454,6 +457,7 @@ function ManagedMembers({ project, projectName, identity }: { project: string; p
   return <div className="members-page" data-testid="page-members">
     <PageHeader title={t('members.title')} subtitle={projectName}
       actions={members.data ? <MemberInviteButton projectKey={project} projectName={projectName} identity={identity} /> : null} />
+    <ProjectDirectory project={project} />
     <Section title={t('members.authorized')} className="members-section" extra={entries.length > 5 || search
       ? <Input className="members-search" aria-label={t('members.findMember')} placeholder={t('members.findMember')}
         allowClear value={search} onChange={(event) => setSearch(event.target.value)} /> : undefined}>
@@ -462,8 +466,8 @@ function ManagedMembers({ project, projectName, identity }: { project: string; p
           : <div className="managed-members" data-testid="managed-members">
             {rows.length ? <>
               <DataTable columns={[
-                { key: 'name', title: t('members.name') },
-                { key: 'duty', title: t('members.duty') },
+                { key: 'name', title: t('members.name'), width: '26%' },
+                { key: 'duty', title: t('members.duty'), width: '26%' },
                 { key: 'access', title: t('members.access') },
               ]} rows={rows} />
               <div className="members-pnote">{t('members.grantScope')}</div>
@@ -476,7 +480,6 @@ function ManagedMembers({ project, projectName, identity }: { project: string; p
             </div> : null}
           </div>}
     </Section>
-    <ProjectDirectory project={project} />
   </div>;
 }
 

@@ -198,7 +198,7 @@ describe('Dedicated standalone /login page and live auth gate', () => {
     const { router } = renderApp('/account?scope=demo');
 
     await screen.findByTestId('scope-switcher');
-    await user.click(screen.getByRole('button', { name: '退出登录' }));
+    await user.click(screen.getByRole('button', { name: '退出当前浏览器' }));
 
     await waitFor(() => {
       expect(router.state.location.pathname).toBe('/login');

@@ -296,6 +296,10 @@ describe('PersonDetailPage', () => {
     const attentionRows = page.querySelectorAll('[data-testid^="person-attention-row-"]');
     const matchingDecisionRows = [...attentionRows].filter((row) => row.textContent?.includes('确认详情页空状态展示文案'));
     expect(matchingDecisionRows).toHaveLength(1);
+    const focus = screen.getByTestId('person-attention-row-0');
+    expect(focus.getAttribute('data-tone')).toBe('personal');
+    expect(focus.querySelector('.obs-focus-title a')?.getAttribute('href')).toBe('/tasks/W-201?scope=demo');
+    expect(focus.querySelector('.obs-focus-label')?.textContent).toContain(i18n.t('memberFocus.yourHandoff'));
 
     // Axe accessibility audit on PersonDetailPage before navigating away.
     const results = await axe(container, { rules: { 'color-contrast': { enabled: false } } });
@@ -408,6 +412,9 @@ describe('PersonDetailPage', () => {
     renderApp('/people/person-taylor?scope=demo');
     expect(await screen.findByTestId('state-partial')).toBeTruthy();
     expect(screen.getByTestId('page-person').textContent).toContain('林岳');
+    expect(screen.getByTestId('person-tasks-unread')).toBeTruthy();
+    expect(screen.queryByText(i18n.t('personDetail.tasksEmpty'))).toBeNull();
+    expect(screen.queryByText(i18n.t('personDetail.facts.allClear'))).toBeNull();
   });
 
   it('displays confirmed numeric load facts for pending and blocked items even when another coverage slice is unread', async () => {
@@ -455,6 +462,7 @@ describe('PersonDetailPage', () => {
       await waitFor(() => expect(page.textContent).toContain('Back to Members & Agents'));
       expect(page.textContent).toContain('Assigned tasks');
       expect(page.textContent).toContain('Needs attention');
+      expect(await screen.findByText('确认详情页空状态展示文案')).toBeTruthy();
       expect(findHumanLanguageViolations(page)).toEqual([]);
     } finally {
       viewport.restore();
