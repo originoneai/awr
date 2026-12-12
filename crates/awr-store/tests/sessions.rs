@@ -410,3 +410,220 @@ fn handoff_rejects_other_branches_and_never_revives_expired_claims() {
     );
     assert!(f.store.doctor().unwrap().ok);
 }
+
+#[test]
+fn an_agent_cannot_accept_a_second_assignment_by_transfer_or_resume() {
+    let mut f = Fixture::new();
+    let mut other = work(&f, "planned");
+    other.meta = f.meta("other");
+    f.commit(ProjectionBatch {
+        work_items: vec![work(&f, "ready"), other],
+        ..Default::default()
+    });
+    let project = f.project.id;
+    let rev = f.store.project(project).unwrap().project_revision;
+    let (active, event) = f
+        .store
+        .start_session(project, rev, draft("writer", true, None))
+        .unwrap();
+    let second = |agent: &str, claim| SessionDraft {
+        work_item_key: Some("other".into()),
+        ..draft(agent, claim, None)
+    };
+    let (receiver, event) = f
+        .store
+        .start_session(project, event.project_revision, second("writer", false))
+        .unwrap();
+    let (sender, event) = f
+        .store
+        .start_session(project, event.project_revision, second("reviewer", true))
+        .unwrap();
+    let (checkpoint, event) = f
+        .store
+        .create_checkpoint(
+            project,
+            event.project_revision,
+            sender.session.id,
+            CheckpointDraft {
+                context_hash: "a".repeat(64),
+                digest: "Checked the first draft".into(),
+                next_action: "Review the changes".into(),
+                open_loops: vec!["Independent review".into()],
+                changed_entities: vec![],
+            },
+        )
+        .unwrap();
+    let rev = event.project_revision;
+    let resume = |claim| SessionResumeDraft {
+        from_session_id: sender.session.id,
+        checkpoint_id: Some(checkpoint.id),
+        agent_id: "writer".into(),
+        provider: "fixture".into(),
+        model: "another-model".into(),
+        claim,
+        claim_ttl_ms: None,
+        prepared_context_hash: "b".repeat(64),
+    };
+    for mode in [ResumeClaim::Inherit, ResumeClaim::Acquire] {
+        let err = f
+            .store
+            .resume_session(project, rev, resume(mode))
+            .unwrap_err();
+        assert_eq!(
+            err.report().details.unwrap()["reason"],
+            "agent_has_active_work"
+        );
+    }
+    let err = f
+        .store
+        .handoff(
+            project,
+            rev,
+            sender.session.id,
+            Some(receiver.session.id),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.report().details.unwrap()["reason"],
+        "agent_has_active_work"
+    );
+    assert_eq!(f.store.project(project).unwrap().project_revision, rev);
+    assert_eq!(f.store.sessions(project, true, 10).unwrap().len(), 3);
+    assert!(
+        f.store
+            .claim(project, sender.claim.unwrap().id)
+            .unwrap()
+            .active_at(now_millis().unwrap())
+    );
+    let (_, event) = f
+        .store
+        .end_session(project, rev, active.session.id, SessionOutcome::Interrupted)
+        .unwrap();
+    let (transfer, _) = f
+        .store
+        .handoff(
+            project,
+            event.project_revision,
+            sender.session.id,
+            Some(receiver.session.id),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        transfer.transferred_claim.unwrap().session_id,
+        receiver.session.id
+    );
+}
+
+#[test]
+fn overlapping_legacy_assignments_remain_visible_until_explicit_cleanup() {
+    let mut f = Fixture::new();
+    let mut other = work(&f, "planned");
+    other.meta = f.meta("other");
+    f.commit(ProjectionBatch {
+        work_items: vec![work(&f, "ready"), other],
+        ..Default::default()
+    });
+    let project = f.project.id;
+    let rev = f.store.project(project).unwrap().project_revision;
+    let (first, event) = f
+        .store
+        .start_session(project, rev, draft("writer", true, None))
+        .unwrap();
+    let second = SessionDraft {
+        work_item_key: Some("other".into()),
+        ..draft("writer", false, None)
+    };
+    let (second, event) = f
+        .store
+        .start_session(project, event.project_revision, second)
+        .unwrap();
+    let legacy_claim = Id::new();
+    // Older releases allowed this second active row for the same Agent.
+    rusqlite::Connection::open(f.root.join("state.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO claims(id, project_id, work_item_id, session_id, agent_id, status, acquired_at, revision)
+             SELECT ?1, project_id, work_item_id, id, agent_id, 'active', started_at, 1 FROM sessions WHERE id=?2",
+            [legacy_claim.to_string(), second.session.id.to_string()],
+        )
+        .unwrap();
+    for session in [first.session.id, second.session.id] {
+        assert_eq!(f.store.session_claims(project, session).unwrap().len(), 1);
+        let err = f
+            .store
+            .session_execution_claim(project, session)
+            .unwrap_err();
+        assert_eq!(
+            err.report().details.unwrap()["reason"],
+            "agent_has_active_work"
+        );
+    }
+    f.store
+        .release_claim(
+            project,
+            event.project_revision,
+            second.session.id,
+            legacy_claim,
+        )
+        .unwrap();
+    assert_eq!(
+        f.store
+            .session_execution_claim(project, first.session.id)
+            .unwrap()
+            .unwrap()
+            .id,
+        first.claim.unwrap().id
+    );
+}
+
+#[test]
+fn the_same_agent_label_is_independent_in_another_client_namespace() {
+    let mut f = Fixture::new();
+    let mut other = work(&f, "planned");
+    other.meta = f.meta("other");
+    f.commit(ProjectionBatch {
+        work_items: vec![work(&f, "ready"), other],
+        ..Default::default()
+    });
+    let project = f.project.id;
+    let rev = f.store.project(project).unwrap().project_revision;
+    let binding = |client: &str, conversation: &str| McpSessionBinding {
+        client: client.into(),
+        conversation: conversation.into(),
+    };
+    let (_, event) = f
+        .store
+        .start_bound_session(
+            project,
+            rev,
+            draft("writer", true, None),
+            binding("first", "one"),
+        )
+        .unwrap();
+    let second = SessionDraft {
+        work_item_key: Some("other".into()),
+        ..draft("writer", true, None)
+    };
+    let rev = event.project_revision;
+    let err = f
+        .store
+        .start_bound_session(project, rev, second.clone(), binding("first", "two"))
+        .unwrap_err();
+    assert_eq!(
+        err.report().details.unwrap()["reason"],
+        "agent_has_active_work"
+    );
+    assert!(
+        f.store
+            .mcp_bound_session(project, &binding("first", "two"))
+            .unwrap()
+            .is_none()
+    );
+    let (parallel, _) = f
+        .store
+        .start_bound_session(project, rev, second, binding("second", "one"))
+        .unwrap();
+    assert!(parallel.claim.is_some());
+}

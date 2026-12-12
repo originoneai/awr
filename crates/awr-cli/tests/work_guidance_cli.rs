@@ -101,7 +101,7 @@ impl Project {
         self.ok(&["status"])["project_revision"].as_u64().unwrap()
     }
 
-    /// A session bound to `work` that holds no claim: enough to run commands for it.
+    /// A work-bound session. The caller acquires a claim before running commands.
     fn session(&self, agent: &str, work: &str) -> String {
         let revision = self.revision().to_string();
         self.ok(&[
@@ -305,6 +305,13 @@ fn a_work_with_nothing_governed_to_do_gets_the_ordinary_instruction() {
     let p = Project::new("legacy_observe");
     // Observing holds nothing, so there is no governance instruction either.
     let guidance = p.guidance("W");
+    assert!(
+        guidance["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("Claim this work"),
+        "{guidance}"
+    );
     assert_ne!(
         guidance["when"], "Governed work has no admission decision",
         "{guidance}"
@@ -322,6 +329,15 @@ fn repeated_failures_and_blocking_findings_are_told_as_their_own_instructions() 
     );
     assert!(approved, "{value}");
     let session = p.session("agent-w", "W");
+    p.ok(&[
+        "work",
+        "claim",
+        "W",
+        "--session",
+        &session,
+        "--expected-revision",
+        &p.revision().to_string(),
+    ]);
     for n in 1..=3 {
         p.fail(&session, &format!("check-{n}"));
     }

@@ -125,8 +125,13 @@ retarget a local continuity bookmark to its successor.
 Start with a current project revision and explicit `work`, `conversation`, `agent`,
 `provider`, `model` and optional `claim: true`. An existing matching binding is
 returned with `binding_reused: true`; this does not reacquire a claim, change its
-TTL or reactivate a closed session. Inspect its current status and claims. Reusing
-a conversation for different work or identity is rejected.
+TTL or reactivate a closed session. On development source a new request for
+`claim: true` on a reused binding returns the existing live claim or fails with
+recovery instructions. Use `awr_session_claim` to acquire work for an active
+inspection session. End or hand off an earlier assignment before claiming
+another for the same Agent in the same workstream and client namespace.
+Independent Agents can claim their own work in parallel. Reusing a conversation
+for different work or identity is rejected.
 
 Session inspection, context compilation, checkpoints, claims, work transitions
 and event appends accept a conversation selector. If both `session` and

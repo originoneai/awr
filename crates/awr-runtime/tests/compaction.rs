@@ -496,6 +496,13 @@ fn uncertain_execution_takes_precedence_over_switch_advice() {
             },
         )
         .unwrap();
+    // A missing report is also an unknown outcome.
+    assert!(
+        external.inspect(false)["guidance"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("Query execution status")
+    );
     external
         .store
         .report_external_execution(

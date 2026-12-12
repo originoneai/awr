@@ -67,7 +67,7 @@ impl Fixture {
             "--work",
             work,
             "--agent",
-            &format!("agent-{model}"),
+            &format!("agent-{work}"),
             "--provider",
             "fixture",
             "--model",
@@ -246,6 +246,7 @@ fn the_history_of_real_receipts_counts_each_signal_on_its_own() {
         f.start("W4", "m-b"),
         f.start("W6", "m-c"),
     );
+    f.execution(&s1, "run-w1", Some(true));
     // W1 and W2 are completed; W2's acceptance is then revised, so its completion is of an earlier standard.
     f.evidence("E1", "W1", "A1", EvidenceLevel::LocallyVerified);
     f.evidence("E1b", "W1", "A1", EvidenceLevel::RealEnvironmentValidated);
@@ -259,6 +260,7 @@ fn the_history_of_real_receipts_counts_each_signal_on_its_own() {
     )
     .unwrap();
     f.ok(&["source", "reindex"]);
+    f.execution(&s3, "run-w3", Some(false));
     // W3 is cancelled; W4 is completed and reopened.
     f.ok(&[
         "work",
@@ -288,8 +290,6 @@ fn the_history_of_real_receipts_counts_each_signal_on_its_own() {
     ]);
     // W5 is confirmed by a person; W6 only has a command still running.
     f.confirm_ordinary("W5");
-    f.execution(&s1, "run-w1", Some(true));
-    f.execution(&s3, "run-w3", Some(false));
     f.execution(&s6, "run-w6", None);
 
     let as_of = now_millis().unwrap() + 1;
@@ -380,6 +380,7 @@ fn the_history_of_real_receipts_counts_each_signal_on_its_own() {
 fn a_branch_has_its_own_history_and_the_main_line_does_not_borrow_it() {
     let f = Fixture::new();
     let session = f.start("W2", "m-a");
+    f.execution(&session, "run-w2", Some(true));
     f.ok(&[
         "work",
         "cancel",
@@ -391,7 +392,6 @@ fn a_branch_has_its_own_history_and_the_main_line_does_not_borrow_it() {
         "--expected-revision",
         &f.revision(),
     ]);
-    f.execution(&session, "run-w2", Some(true));
     let branch: Id = f.ok(&[
         "branch",
         "create",

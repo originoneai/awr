@@ -577,7 +577,10 @@ receive `continue`, `decision`, `reason` and `context`; their existing
 2. `client bind` returns the current context. `context compile --session <id>` can
    return a separately budgeted context, rendered body, hash and completeness result.
    Record actual delivery/receipt in the host; a hash alone proves no model received it.
-3. If the host supervises the client, register only an external execution with
+3. On development source, obtain a live claim in this session before execution.
+   For a session created by the binding use
+   `work claim <key> --session <id> --expected-revision <revision>`.
+   If the host supervises the client, register only an external execution with
    `execution register --session <id> --key <operation-key> --purpose <purpose>
    --reference <host-execution-reference>`. AWR never adopts the PID, launches or
    terminates that client. `execution run` is for commands owned by AWR's supervisor.

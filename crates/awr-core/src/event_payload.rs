@@ -185,10 +185,8 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
             "client.gate" => {
                 "client external_session gate decision reason path delivery_key turn_key source_sha"
             }
-            "execution.registered"
-            | "execution.starting"
-            | "execution.running"
-            | "execution.finished" => "execution",
+            "execution.registered" => "execution claim_id",
+            "execution.starting" | "execution.running" | "execution.finished" => "execution",
             "execution.external_reported" => "execution_id report",
             "session.started" => {
                 "agent_id provider model start_project_revision claim_id expired_claim_ids expires_at mcp_binding workstream_binding goal_fingerprints"

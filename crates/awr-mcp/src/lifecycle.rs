@@ -272,6 +272,25 @@ pub(crate) fn call(root: &Path, name: &str, args: Value, client: &str) -> Result
                 }
                 let mut value = session_value(&store, &project, session.id)?;
                 value["binding_reused"] = json!(true);
+                if args.claim {
+                    // Reuse is read-only. It cannot reacquire a released claim or
+                    // turn an inspection session into permission to run work.
+                    if session.status != "active" {
+                        return Err(Error::InvalidTransition(
+                            "The bound session has ended. Inspect its checkpoint and resume before claiming work.".into(),
+                        ));
+                    }
+                    let Some(claim) = store.session_execution_claim(project.id, session.id)? else {
+                        return Err(Error::ClaimConflict(
+                            "This conversation has no live claim. Use awr_session_claim before execution.".into(),
+                        ).with_details(json!({
+                            "session_id":session.id,
+                            "reason":"bound_session_needs_claim",
+                            "next_action":"Inspect awr_session_get, then call awr_session_claim with action acquire and the current project revision."
+                        })));
+                    };
+                    value["claim"] = json!(claim);
+                }
                 value["next_action"] = json!(
                     "Compile current context; inspect claims before execution. Closed sessions require explicit resume."
                 );

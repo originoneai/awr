@@ -145,3 +145,53 @@ fn check_event_contract_rejects_long_previews_missing_fields_and_oversized_paylo
     invalid["reason"] = json!("x".repeat(CHECK_PAYLOAD_CAP));
     assert!(checked_event_payload(CHECK_EVENT, "normal", "Recorded check", &invalid).is_err());
 }
+
+#[test]
+fn only_a_baseline_can_run_or_be_recorded_without_a_claim() {
+    let (mut f, session, rev) = fixture();
+    let project = f.project.id;
+    let claim = f.store.session_claims(project, session).unwrap()[0].id;
+    let (_, event) = f.store.release_claim(project, rev, session, claim).unwrap();
+    let rev = event.project_revision;
+    for phase in [CheckPhase::Acceptance, CheckPhase::Mutation] {
+        let error = f
+            .store
+            .require_check(project, rev, "W", session, phase)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Admission {
+                code: "admission_claim_required",
+                ..
+            }
+        ));
+    }
+    let mut observation = payload();
+    observation.phase = CheckPhase::Acceptance;
+    let request = RecordCheckRequest {
+        work: "W".into(),
+        session,
+        expected_revision: rev,
+        payload: observation,
+    };
+    assert!(matches!(
+        f.store.record_check(project, &request),
+        Err(Error::Admission {
+            code: "admission_claim_required",
+            ..
+        })
+    ));
+    assert!(f.store.check_events(project, "W", None).unwrap().is_empty());
+    f.store
+        .require_check(project, rev, "W", session, CheckPhase::Baseline)
+        .unwrap();
+    f.store
+        .record_check(
+            project,
+            &RecordCheckRequest {
+                payload: payload(),
+                ..request
+            },
+        )
+        .unwrap();
+}

@@ -99,9 +99,93 @@ pub(crate) fn expires_at(at: i64, ttl: Option<u64>) -> Result<Option<i64>> {
     .transpose()
 }
 
+/// Check ownership for recording progress and closing out existing work.
+/// Even overlapping legacy claims must be able to report their outcomes.
+pub(crate) fn owned_claim(
+    conn: &Connection,
+    session: &Session,
+    work: Id,
+    at: i64,
+) -> Result<Option<Claim>> {
+    require_active(session)?;
+    require_branch(conn, session.project_id, session.branch_id)?;
+    crate::workstream_runtime::require_current(conn, session)?;
+    let owned = crate::work::active_claims(conn, session.project_id, work, session.branch_id, at)?
+        .into_iter()
+        .find(|claim| {
+            session.work_item_id == Some(work)
+                && claim.session_id == session.id
+                && claim.agent_id == session.agent_id
+                && claim.branch_id == session.branch_id
+        });
+    Ok(owned)
+}
+
+/// Require unambiguous ownership before allowing any new execution.
+pub(crate) fn dispatch_claim(
+    conn: &Connection,
+    session: &Session,
+    work: Id,
+    at: i64,
+) -> Result<Option<Claim>> {
+    let owned = owned_claim(conn, session, work, at)?;
+    if owned.is_some() {
+        // An existing store can predate the one-assignment rule. Leave its
+        // claims intact until the holder explicitly resolves the overlap.
+        let binding = crate::mcp::session_binding(conn, session.project_id, session.id)?;
+        require_agent_available(conn, session, work, binding.as_ref(), at)?;
+    }
+    Ok(owned)
+}
+
+/// A fresh conversation or model does not release the Agent's earlier work.
+/// Separate client namespaces and workstreams can reuse the same local label.
+pub(crate) fn require_agent_available(
+    conn: &Connection,
+    session: &Session,
+    work: Id,
+    binding: Option<&McpSessionBinding>,
+    at: i64,
+) -> Result<()> {
+    let prior = conn.query_row(
+        "SELECT c.session_id, c.work_item_id, w.external_key
+         FROM claims c
+         JOIN session_workstreams prior ON prior.project_id=c.project_id AND prior.session_id=c.session_id
+         JOIN session_workstreams current ON current.project_id=c.project_id AND current.session_id=?1
+             AND current.workstream_id=prior.workstream_id
+         LEFT JOIN work_items w ON w.project_id=c.project_id AND w.id=c.work_item_id
+         WHERE c.project_id=?2 AND c.agent_id=?3 AND c.work_item_id<>?4
+             AND c.status='active' AND c.released_at IS NULL AND (c.expires_at IS NULL OR c.expires_at>?5)
+             AND (SELECT json_extract(e.payload_json,'$.mcp_binding.client') FROM events e
+                  WHERE e.project_id=c.project_id AND e.session_id=c.session_id
+                     AND e.event_type IN ('session.started','session.resumed')
+                  ORDER BY e.project_revision DESC,e.id DESC LIMIT 1) IS ?6
+         ORDER BY c.acquired_at, c.id LIMIT 1",
+        params![session.id.to_string(), session.project_id.to_string(), session.agent_id,
+            work.to_string(), at, binding.map(|b| b.client.as_str())],
+        |r| Ok((id_at(r, 0)?, id_at(r, 1)?, r.get::<_, Option<String>>(2)?)),
+    ).optional().map_err(db_error)?;
+    if let Some((prior_session, prior_work, key)) = prior {
+        let label = key.unwrap_or_else(|| prior_work.to_string());
+        let next = format!(
+            "Inspect session {prior_session}. Finish its work, hand it off, or save a checkpoint and end the session as interrupted before switching."
+        );
+        return Err(
+            Error::ClaimConflict(format!("This agent still holds {label}. {next}")).with_details(
+                serde_json::json!({
+                    "reason":"agent_has_active_work", "work_key":label, "work_item_id":prior_work,
+                    "session_id":prior_session, "next_action":next
+                }),
+            ),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn acquire(
     conn: &Connection,
     session: &Session,
+    binding: Option<&McpSessionBinding>,
     ttl: Option<u64>,
     max_active: Option<usize>,
     revision: Revision,
@@ -181,6 +265,7 @@ pub(crate) fn acquire(
         }
         return Err(error);
     }
+    require_agent_available(conn, session, work_id, binding, at)?;
     if let Some(limit) = max_active {
         let mut stmt = conn
             .prepare(
@@ -362,6 +447,15 @@ impl Store {
         self.conn.prepare(&format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE project_id=?1 AND (?2=0 OR status='active') ORDER BY started_at DESC,id DESC LIMIT ?3")).map_err(db_error)?
             .query_map(params![project.to_string(),active_only,limit as i64],session_row).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
     }
+    /// Read the currently usable claim for a session. Dispatch revalidates
+    /// ownership inside its own transaction, even after a successful lookup.
+    pub fn session_execution_claim(&self, project: Id, id: Id) -> Result<Option<Claim>> {
+        let session = self.session(project, id)?;
+        let Some(work) = session.work_item_id else {
+            return Ok(None);
+        };
+        dispatch_claim(&self.conn, &session, work, now_millis()?)
+    }
     pub fn session_claims(&self, project: Id, session: Id) -> Result<Vec<Claim>> {
         self.session(project, session)?;
         self.conn.prepare(&format!("SELECT {CLAIM_COLUMNS} FROM claims WHERE project_id=?1 AND session_id=?2 ORDER BY acquired_at,id")).map_err(db_error)?
@@ -487,8 +581,8 @@ impl Store {
                 VALUES(?1,?2,?3,?4,?5,?6,?7,'active',?8,?9,1)",params![id.to_string(),project.to_string(),session.work_item_id.map(|id|id.to_string()),session.branch_id.map(|id|id.to_string()),session.agent_id,session.provider,session.model,session.started_at,sqlite_revision(expected)?]).map_err(db_error)?;
             let scope=crate::workstream_runtime::bind(tx,&session,workstream,binding.as_ref())?;
             event.work_item_id=session.work_item_id;event.payload=serde_json::json!({"agent_id":session.agent_id,"provider":session.provider,"model":session.model,"start_project_revision":expected,"workstream_binding":scope});
-            if let Some(binding)=binding { event.payload["mcp_binding"]=serde_json::to_value(binding)?; }
-            let claim=if draft.claim {Some(acquire(tx,&session,draft.claim_ttl_ms,max_active_claims,expected,event)?)} else {None};
+            if let Some(binding)=&binding { event.payload["mcp_binding"]=serde_json::to_value(binding)?; }
+            let claim=if draft.claim {Some(acquire(tx,&session,binding.as_ref(),draft.claim_ttl_ms,max_active_claims,expected,event)?)} else {None};
             Ok(SessionStarted {session,claim})
         })
     }
@@ -515,7 +609,16 @@ impl Store {
             EventDraft::new("work.claimed", "Acquired runtime work claim"),
             |tx, _next, event| {
                 let session = session_at(tx, project, session)?;
-                acquire(tx, &session, ttl_ms, max_active_claims, expected, event)
+                let binding = crate::mcp::session_binding(tx, project, session.id)?;
+                acquire(
+                    tx,
+                    &session,
+                    binding.as_ref(),
+                    ttl_ms,
+                    max_active_claims,
+                    expected,
+                    event,
+                )
             },
         )
     }

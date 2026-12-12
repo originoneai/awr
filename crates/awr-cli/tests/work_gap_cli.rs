@@ -342,8 +342,24 @@ fn a_gap_in_the_acceptance_of_a_child_puts_only_its_own_admission_in_question() 
     let refusal = p.claim("C1");
     assert!(!refusal.0, "{}", refusal.1);
     assert_eq!(refusal.1["details"]["reason"], "admission_suspended");
-    assert!(p.claim("C2").0);
+    let (taken, sibling) = p.claim("C2");
+    assert!(taken, "{sibling}");
     p.resolve_by_lookup("C1", "accept-1");
+    assert!(p.codes("C1").is_empty());
+    // Resolving the gap does not release this agent's sibling assignment.
+    let (taken, conflict) = p.claim("C1");
+    assert!(!taken);
+    assert_eq!(conflict["details"]["reason"], "agent_has_active_work");
+    p.ok(&[
+        "session",
+        "end",
+        "--session",
+        sibling["session"]["id"].as_str().unwrap(),
+        "--outcome",
+        "interrupted",
+        "--expected-revision",
+        &p.revision().to_string(),
+    ]);
     assert!(p.claim("C1").0);
 }
 

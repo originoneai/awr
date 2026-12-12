@@ -570,6 +570,19 @@ fn a_claim_that_ran_out_is_not_revived_by_work_and_the_work_that_needs_it_is_ref
     let refused = f.act("progress", sid, &["--next-action", "Draft it"]);
     assert!(!refused.status.success());
     assert_eq!(f.expiry(claim), Some(ended));
+    let registration = f.run(&[
+        "execution",
+        "register",
+        "--session",
+        sid,
+        "--key",
+        "late-check",
+        "--purpose",
+        "Track review",
+        "--reference",
+        "ci://review",
+    ]);
+    f.refused(&registration, "ClaimConflict");
     // A checkpoint is recorded all the same; it says that the claim ran out and does not revive it.
     f.checkpoint(sid);
     assert_eq!(f.claim(claim), ("expired".to_string(), Some(ended)));
@@ -924,4 +937,87 @@ fn max_active_allows_resume_replacing_own_claim_but_blocks_extra_acquisition() {
         message.contains("W") && message.contains(third_session),
         "{message}"
     );
+}
+
+#[test]
+fn switching_work_requires_resolving_the_current_claim_even_after_a_checkpoint() {
+    let f = Fixture::new(None);
+    let first = f.start("W", "writer", &[]);
+    let prior = first["session"]["id"].as_str().unwrap();
+    f.checkpoint(prior);
+    let revision = f.revision();
+    let start = [
+        "session",
+        "start",
+        "--work",
+        "OTHER",
+        "--agent",
+        "writer",
+        "--model",
+        "second-model",
+        "--provider",
+        "fixture",
+        "--expected-revision",
+        &revision,
+    ];
+    let mut claimed = start.to_vec();
+    claimed.push("--claim");
+    let out = f.run(&claimed);
+    assert!(f.refused(&out, "ClaimConflict").contains(prior));
+    let detail = serde_json::from_slice::<Value>(&out.stderr).unwrap()["details"].clone();
+    assert_eq!(detail["reason"], "agent_has_active_work");
+    assert_eq!(detail["work_key"], "W");
+    assert_eq!(detail["session_id"], prior);
+    assert_eq!(f.revision(), revision);
+    let audit = f.ok(&start);
+    let session = audit["session"]["id"].as_str().unwrap();
+    let attempt = |rev: &str| {
+        f.run(&[
+            "work",
+            "claim",
+            "OTHER",
+            "--session",
+            session,
+            "--expected-revision",
+            rev,
+        ])
+    };
+    let rev = f.revision();
+    assert!(f.refused(&attempt(&rev), "ClaimConflict").contains(prior));
+    for (operation, args) in [
+        ("register", &["--reference", "ci://reports/1"][..]),
+        ("run", &["--", "nonexistent-command"][..]),
+    ] {
+        let mut command = vec![
+            "execution",
+            operation,
+            "--session",
+            session,
+            "--key",
+            "report",
+            "--purpose",
+            "Check the report",
+        ];
+        command.extend_from_slice(args);
+        f.refused(&f.run(&command), "ClaimConflict");
+    }
+    assert_eq!(f.revision(), rev);
+    assert!(
+        f.ok(&["execution", "list", "--work", "OTHER"])["executions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    f.ok(&[
+        "session",
+        "end",
+        "--session",
+        prior,
+        "--outcome",
+        "interrupted",
+        "--expected-revision",
+        &rev,
+    ]);
+    assert!(attempt(&f.revision()).status.success());
+    assert_eq!(fs::read_to_string(f.root.join("work.yaml")).unwrap(), WORK);
 }

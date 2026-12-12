@@ -136,6 +136,13 @@ awr client bind --client generic --external-session NEW_CLIENT_ID \
 
 ## Executions
 
+On development source, the session needs a live claim for both managed commands
+and external registrations. If the binding opened an inspection session, read
+the current revision from `awr status` and run
+`awr work claim INTAKE-001 --session AWR_SESSION_ID --expected-revision REVISION`.
+If this Agent still holds another assignment, inspect the earlier session and
+finish, pause or hand off its work before switching.
+
 ```sh
 awr execution run --session AWR_SESSION_ID --key build-reviewed-report \
   --purpose "Build the reviewed report" -- report-builder --output report.pdf

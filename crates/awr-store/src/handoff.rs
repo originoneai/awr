@@ -54,6 +54,8 @@ impl Store {
             let transferred_claim = if let (Some(receiver), Some(previous_expiration)) = (&receiver, live_expiration) {
                 // A transferred claim is a new claim: it needs the work's admission to be current.
                 crate::admission::require(tx, project, work, receiver.branch_id)?;
+                let binding = crate::mcp::session_binding(tx, project, receiver.id)?;
+                crate::session::require_agent_available(tx, receiver, work, binding.as_ref(), at)?;
                 let claim = Claim { id:Id::new(), project_id:project, work_item_id:work, session_id:receiver.id, agent_id:receiver.agent_id.clone(), branch_id:receiver.branch_id, status:"active".into(), acquired_at:at, expires_at:override_expiration.or(previous_expiration), released_at:None, revision:1 };
                 tx.execute("INSERT INTO claims(id,project_id,work_item_id,session_id,agent_id,branch_id,status,acquired_at,expires_at,revision) VALUES(?1,?2,?3,?4,?5,?6,'active',?7,?8,1)",params![claim.id.to_string(),project.to_string(),work.to_string(),receiver.id.to_string(),receiver.agent_id,receiver.branch_id.map(|id|id.to_string()),at,claim.expires_at]).map_err(db_error)?;
                 Some(claim)

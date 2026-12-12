@@ -27,7 +27,7 @@ in the argument vector. Commands have the permissions of the calling process.
 | Phase | Expected observation | Admission |
 | --- | --- | --- |
 | `baseline` | A nonzero exit classified as `failed_as_expected` | Can run before admission |
-| `acceptance` | Exit zero recorded as `passed` | Governed work needs current admission and this session's active claim |
+| `acceptance` | Exit zero recorded as `passed` | Development source requires this session's live claim, plus current admission for governed work |
 | `mutation` | Exit zero plus a valid report with zero survivors and timeouts | Same admission and claim requirement as acceptance |
 
 Recording a result exits zero, including a failed check. Add `--require-met` to exit one when

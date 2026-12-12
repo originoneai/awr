@@ -105,6 +105,31 @@ AWR_SESSION=$(jq -er '.session.id' "$AWR_NOTES/start.json")
 
 A claim records runtime ownership.
 
+**Development source.** Start with `--claim` when work is ready to execute. A
+session without a claim can inspect context, take a baseline and save a recovery
+checkpoint. If a client already opened that session, use
+`awr work claim WORK --session SESSION --expected-revision REVISION` before
+registering an execution or running acceptance or mutation checks. The managed
+supervisor checks the original claim again before dispatch. Releasing and
+reclaiming does not authorize an old queued command. Inspect the original
+execution before deciding whether any new operation is safe.
+
+One Agent can hold one live assignment in a workstream within its client
+namespace. A new conversation or model leaves the earlier assignment in place.
+On `agent_has_active_work`, inspect the returned session. Finish the earlier
+work, hand it off, or checkpoint its open questions and use
+`session end --outcome interrupted` before switching. A checkpoint alone
+retains ownership. Independent Agents can work in parallel with distinct Agent
+identities. Separate workstreams and client namespaces can reuse local labels.
+Sessions without an MCP binding share the local namespace. These labels are
+caller declarations. When `client bind` creates its own session, it uses the
+client and external conversation ID as its Agent label. A host that wants
+stable ownership across conversations can bind an explicit session instead.
+If an older project has overlapping live claims, inspect the sessions and
+release or pause the extra assignments before dispatch. Existing records remain
+readable. Commands started independently by a host remain under that host's
+control.
+
 A project can declare a default claim lifetime and renewal in `.awr/policy.toml`; with it `--ttl-ms` can be left out, and `--no-expiry` asks for a claim without an expiry. See [claim policy](../reference/claim-policy.md).
 
 Handoff from a predecessor session:

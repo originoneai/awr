@@ -102,14 +102,13 @@ pub(crate) fn validate_action(
             "another session holds this work; release or hand off that runtime claim first".into(),
         ));
     }
-    if binding.action.needs_claim() {
-        let owned:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM claims WHERE project_id=?1 AND work_item_id=?2 AND status='active' AND released_at IS NULL AND (expires_at IS NULL OR expires_at>?3) AND session_id=?4 AND branch_id IS ?5 AND agent_id=?6)",params![project.to_string(),work.meta.id.to_string(),at,session.id.to_string(),session.branch_id.map(|id|id.to_string()),session.agent_id],|r|r.get(0)).map_err(db_error)?;
-        if !owned {
-            return Err(Error::ClaimConflict(
-                "this work action requires an unexpired runtime claim held by its creating session"
-                    .into(),
-            ));
-        }
+    if binding.action.needs_claim()
+        && crate::session::owned_claim(conn, &session, work.meta.id, at)?.is_none()
+    {
+        return Err(Error::ClaimConflict(
+            "this work action requires an unexpired runtime claim held by its creating session"
+                .into(),
+        ));
     }
     if binding.action.needs_dependencies() {
         check_dependencies(

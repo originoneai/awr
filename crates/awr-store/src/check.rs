@@ -31,6 +31,19 @@ fn check_session(
     Ok((work, session))
 }
 
+fn require_check_claim(conn: &Connection, session: &Session, work: Id) -> Result<()> {
+    if crate::session::dispatch_claim(conn, session, work, now_millis()?)?.is_none() {
+        return Err(Error::Admission {
+            code: "admission_claim_required",
+            diagnostics: serde_json::json!([]),
+            message:
+                "Claim this work in the selected session before acceptance or mutation checks."
+                    .into(),
+        });
+    }
+    Ok(())
+}
+
 impl Store {
     /// Check the revision and authority before starting any child; baseline remains available.
     pub fn require_check(
@@ -55,23 +68,7 @@ impl Store {
         let (work, session) = check_session(&tx, project, key, session)?;
         if phase != CheckPhase::Baseline {
             admission::require_with(&tx, project, work.item.meta.id, session.branch_id, None)?;
-            if matches!(admission::read_policy(&work), admission::PolicyRead::Valid(ref p, _) if p.enforced() && p.governs(&work.item.tags))
-            {
-                let claims = crate::work::active_claims(
-                    &tx,
-                    project,
-                    work.item.meta.id,
-                    session.branch_id,
-                    now_millis()?,
-                )?;
-                if !claims.iter().any(|c| {
-                    c.session_id == session.id
-                        && c.agent_id == session.agent_id
-                        && c.branch_id == session.branch_id
-                }) {
-                    return Err(Error::Admission { code:"admission_claim_required", diagnostics:serde_json::json!([]), message:"acceptance and mutation checks require this session's active work claim".into() });
-                }
-            }
+            require_check_claim(&tx, &session, work.item.meta.id)?;
         }
         tx.commit().map_err(db_error)
     }
@@ -84,6 +81,9 @@ impl Store {
             EventDraft::new(CHECK_EVENT, "Recorded direct work check"),
             |tx, _, event| {
                 let (work, session) = check_session(tx, project, &request.work, request.session)?;
+                if request.payload.phase != CheckPhase::Baseline {
+                    require_check_claim(tx, &session, work.item.meta.id)?;
+                }
                 event.work_item_id = Some(work.item.meta.id);
                 event.session_id = Some(session.id);
                 event.branch_id = session.branch_id;

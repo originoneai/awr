@@ -3903,3 +3903,54 @@ async fn joining_team_fences_personal_history_even_for_an_open_local_client() {
     assert_eq!(f.logical_state(), before);
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_reused_binding_never_reports_an_unmet_claim_request_as_success() {
+    let f = Fixture::new();
+    let client = f.client().await;
+    let start = |claim: bool| {
+        json!({"work":"W","conversation":"analysis","agent":"analyst","provider":"fixture",
+               "model":"test","expected_revision":f.rev(),"claim":claim})
+    };
+    let opened = success(call(&client, "awr_session_start", start(false)).await);
+    let session = &opened["session"]["id"];
+    let rev = f.rev();
+    let refused = error(
+        call(&client, "awr_session_start", start(true)).await,
+        "ClaimConflict",
+    );
+    assert!(
+        refused.to_string().contains("awr_session_claim"),
+        "{refused}"
+    );
+    assert_eq!(f.rev(), rev);
+    let claimed = success(
+        call(
+            &client,
+            "awr_session_claim",
+            json!({"session":session,"action":"acquire","expected_revision":rev}),
+        )
+        .await,
+    );
+    let rev = f.rev();
+    let reused = success(call(&client, "awr_session_start", start(true)).await);
+    assert_eq!(reused["binding_reused"], true);
+    assert_eq!(&reused["session"]["id"], session);
+    assert_eq!(reused["claim"], claimed["claim"]);
+    assert_eq!(f.rev(), rev);
+    success(
+        call(
+            &client,
+            "awr_session_end",
+            json!({"session":session,"outcome":"interrupted","expected_revision":rev}),
+        )
+        .await,
+    );
+    let rev = f.rev();
+    error(
+        call(&client, "awr_session_start", start(true)).await,
+        "InvalidTransition",
+    );
+    assert_eq!(f.rev(), rev);
+    client.cancel().await.unwrap();
+}

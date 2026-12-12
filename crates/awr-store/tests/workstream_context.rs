@@ -5,6 +5,35 @@ mod fixture;
 use fixture::Fixture;
 
 #[test]
+fn assignment_conflicts_only_expose_work_in_the_same_workstream() {
+    let mut f = Fixture::new();
+    let start = |key: &str| SessionDraft {
+        work_item_key: Some(key.into()),
+        agent_id: "writer".into(),
+        provider: "fixture".into(),
+        model: "fixture".into(),
+        branch_id: None,
+        claim: true,
+        claim_ttl_ms: None,
+    };
+    for key in ["W0", "W1"] {
+        f.store
+            .start_session(f.project, f.rev(), start(key))
+            .unwrap();
+    }
+    let rev = f.rev();
+    let err = f
+        .store
+        .start_session(f.project, rev, start("W3"))
+        .unwrap_err();
+    let details = err.report().details.unwrap();
+    assert_eq!(details["reason"], "agent_has_active_work");
+    assert_eq!(details["work_key"], "W1");
+    assert!(!details.to_string().contains(&f.works[0].to_string()));
+    assert_eq!(f.rev(), rev);
+}
+
+#[test]
 fn dependency_boundaries_never_read_hidden_status_names_or_descendants() {
     let mut f = Fixture::new();
     f.dependency("W0", "W2", true);
@@ -155,6 +184,9 @@ fn execution_context_keeps_all_current_results_and_drops_old_ownership_generatio
     let session = f.start(0);
     let other = f.start(1);
     fn register(f: &mut Fixture, session: Id, key: &str) -> Execution {
+        f.store
+            .acquire_claim(f.project, f.rev(), session, None)
+            .unwrap();
         f.store
             .register_execution(
                 f.project,

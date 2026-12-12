@@ -158,6 +158,9 @@ def demonstration(host):
     bound = host.ok("client", "bind", "--client", "generic", "--external-session",
                     first, "--work", "GUIDE-01", "--model", "synthetic-no-model")
     session = bound["binding"]["session_id"]
+    revision = host.ok("session", "list")["project_revision"]
+    host.ok("work", "claim", "GUIDE-01", "--session", session,
+            "--expected-revision", str(revision))
     context = host.ok("context", "compile", "--session", session)
     if not context["completeness"]["complete"]:
         raise ValueError("Do not deliver incomplete context")

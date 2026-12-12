@@ -1861,13 +1861,19 @@ async fn lifecycle_binds_conversations_and_preserves_checkpoints_across_connecti
             .await,
         "SourceConflict",
     );
-    let other = ok(server
-        .call(
-            WRITER,
-            "awr_session_start",
-            start_args("alpha", "NEXT", "follow-up", a.revision(), true),
-        )
-        .await);
+    error(
+        server
+            .call(
+                WRITER,
+                "awr_session_start",
+                start_args("alpha", "NEXT", "follow-up", a.revision(), true),
+            )
+            .await,
+        "ClaimConflict",
+    );
+    let mut follow_up = start_args("alpha", "NEXT", "follow-up", a.revision(), true);
+    follow_up["agent"] = json!("follow-up-editor");
+    let other = ok(server.call(WRITER, "awr_session_start", follow_up).await);
     let beta = ok(server
         .call(
             WRITER,

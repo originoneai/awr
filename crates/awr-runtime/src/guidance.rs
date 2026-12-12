@@ -26,7 +26,7 @@ pub(crate) fn session_guard(
             let uncertain_external = if execution.intent.executor == ExecutorKind::External {
                 store
                     .latest_external_report(project, execution.id)?
-                    .is_some_and(|e| {
+                    .is_none_or(|e| {
                         !matches!(
                             e.payload["report"]["phase"].as_str(),
                             Some("succeeded" | "failed")
@@ -37,7 +37,7 @@ pub(crate) fn session_guard(
             };
             if execution.started_at.is_some() || uncertain_external {
                 return Ok(Some(ActionGuidance::new(
-                    "A started execution has no terminal outcome",
+                    "An execution has no terminal outcome",
                     "Current execution records for this work and branch",
                     "Query execution status and reconcile its result before retrying or handing off",
                     "A terminal result or explicit recovery decision is recorded",
@@ -157,14 +157,22 @@ pub fn guide_prepared_work(
         ActionGuidance::new(
             "Management assessment has changed or has not been recorded",
             "management.record_required and contract_fingerprint",
-            "Consume required context; record known observations once without inventing missing facts",
+            if own_claim {
+                "Consume required context and record known observations once without inventing missing facts"
+            } else {
+                "Consume required context and record known observations once. Claim this work before execution."
+            },
             "Scope, dependencies, execution outcome or waiting state changes",
         )
     } else {
         ActionGuidance::new(
             "Required context is complete and no higher-priority blocker is present",
             "Current work, claims and management requirements",
-            "Consume the rendered context and follow this work's next_action using the existing session/claim rules",
+            if own_claim {
+                "Consume the rendered context and continue this assignment in the selected session."
+            } else {
+                "Consume the rendered context. Claim this work in a new or existing session before execution."
+            },
             "Scope change, wait, uncertain result, completed compaction or handoff",
         )
     };

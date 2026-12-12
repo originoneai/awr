@@ -132,6 +132,12 @@ impl Fixture {
         assert!(indexed.ok, "{indexed:?}");
     }
 
+    fn claim(&mut self, session: Id) {
+        self.store
+            .acquire_claim(self.project, self.revision(), session, None)
+            .unwrap();
+    }
+
     fn revision(&self) -> u64 {
         self.store.project(self.project).unwrap().project_revision
     }
@@ -383,6 +389,7 @@ fn normal_progress_and_isolated_failures_never_ask_for_a_decision() {
     let worker = f.session("agent-w", Some("W"));
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer);
+    f.claim(worker);
     assert_eq!(state(&f), "clear");
     assert!(f.status("W").deviations.is_empty());
     // Work with nothing to show gains no block.
@@ -433,6 +440,7 @@ fn three_failures_in_a_row_need_a_current_decision_and_a_further_failure_makes_i
     let worker = f.session("agent-w", Some("W"));
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer);
+    f.claim(worker);
     let failed: Vec<Id> = (1..=3)
         .map(|n| f.attempt(worker, &format!("op-{n}"), "check", false))
         .collect();
@@ -494,6 +502,7 @@ fn a_success_ends_the_streak_and_a_decision_for_old_facts_does_not_answer_new_on
     let worker = f.session("agent-w", Some("W"));
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer);
+    f.claim(worker);
     for n in 1..=3 {
         f.attempt(worker, &format!("op-{n}"), "check", false);
     }
@@ -521,6 +530,7 @@ fn decisions_are_checked_against_the_current_facts_and_who_decides() {
     let worker = f.session("agent-w", Some("W"));
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer);
+    f.claim(worker);
     // Nothing calls for a decision yet.
     let premature = ReassessmentRequest {
         facts_fingerprint: format!("sha256:{}", "a".repeat(64)),
@@ -629,6 +639,7 @@ fn an_outcome_nobody_knows_holds_new_attempts_until_it_is_resolved() {
     let worker = f.session("agent-w", Some("W"));
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer);
+    f.claim(worker);
     let (execution, nonce) = f.begin(worker, "op-1", "build");
     // While its session is active the run is simply in flight.
     assert_eq!(state(&f), "clear");
@@ -652,6 +663,7 @@ fn an_outcome_nobody_knows_holds_new_attempts_until_it_is_resolved() {
     let status = f.status("W");
     assert_eq!(status.state, "clear", "{status:?}");
     assert_eq!(status.deviations[0].kind, DeviationKind::FailedMethod);
+    f.claim(second);
     f.register(second, "op-2", "build").unwrap();
 }
 
@@ -670,6 +682,7 @@ fn a_host_observation_counts_only_while_it_is_current() {
     let worker = f.session("agent-w", Some("W"));
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer);
+    f.claim(worker);
     let record = |f: &mut Fixture, key: &str, known: Option<bool>, at: i64| {
         let fingerprint = assess_management(
             &f.store,
@@ -845,7 +858,9 @@ fn only_the_work_whose_records_show_the_trouble_is_held() {
     let other = f.session("agent-v", Some("V"));
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer);
+    f.claim(worker);
     f.admit("V", reviewer);
+    f.claim(other);
     for n in 1..=3 {
         f.attempt(worker, &format!("op-{n}"), "check", false);
     }
@@ -864,6 +879,7 @@ fn only_the_work_whose_records_show_the_trouble_is_held() {
 fn observing_reports_the_state_and_never_holds_anything() {
     let mut f = Fixture::new("legacy_observe");
     let worker = f.session("agent-w", Some("W"));
+    f.claim(worker);
     for n in 1..=3 {
         f.attempt(worker, &format!("op-{n}"), "check", false);
     }
@@ -893,6 +909,7 @@ fn work_in_a_project_without_a_policy_gains_no_block_and_no_decision() {
     fs::write(f.root.join(".awr/project.toml"), plain).unwrap();
     f.reindex();
     let worker = f.session("agent-w", Some("W"));
+    f.claim(worker);
     for n in 1..=3 {
         f.attempt(worker, &format!("op-{n}"), "check", false);
     }
@@ -915,6 +932,7 @@ fn facts_and_decisions_belong_to_one_branch() {
     let worker = f.session_on(feature, "agent-w", Some("W"));
     let reviewer = f.session_on(feature, "reviewer", None);
     f.admit("W", reviewer);
+    f.claim(worker);
     for n in 1..=3 {
         f.attempt(worker, &format!("op-{n}"), "check", false);
     }
@@ -946,6 +964,7 @@ fn a_state_that_cannot_be_established_is_unknown_and_never_an_error_or_a_pass() 
     let worker = f.session("agent-w", Some("W"));
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer);
+    f.claim(worker);
     f.attempt(worker, "op-1", "check", false);
     // Events are append-only, so damaging one needs the guard removed first: this stands for a
     // corrupted store, the one way a recorded execution can fail to read back.
@@ -971,6 +990,7 @@ fn a_state_that_cannot_be_established_is_unknown_and_never_an_error_or_a_pass() 
 fn work_outside_the_scope_of_the_policy_is_told_nothing_and_held_by_nothing() {
     let mut f = Fixture::with_scope("governed_enforce", "scope = { tags = [\"governed\"] }");
     let worker = f.session("agent-w", Some("W"));
+    f.claim(worker);
     for n in 1..=3 {
         f.attempt(worker, &format!("op-{n}"), "check", false);
     }
@@ -1032,6 +1052,7 @@ fn a_method_is_a_command_in_a_directory_so_different_ones_never_add_up() {
     let worker = f.session("agent-w", Some("W"));
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer);
+    f.claim(worker);
     // Three commands failing once each are three methods.
     for (n, command) in ["check-a", "check-b", "check-c"].into_iter().enumerate() {
         f.fail_in(worker, &format!("cmd-{n}"), command, "");
@@ -1154,6 +1175,7 @@ fn a_spent_budget_holds_the_work_until_it_is_dealt_with_and_a_further_cycle_asks
     let worker = f.session("agent-w", Some("W"));
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer);
+    f.claim(worker);
     // Within the budget, nothing is shown and nothing is asked.
     assert_eq!(state(&f), "clear");
     assert!(
@@ -1244,6 +1266,7 @@ fn a_budget_decision_answers_a_spent_budget_and_never_facts() {
     let worker = f.session("agent-w", Some("W"));
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer);
+    f.claim(worker);
     // Nothing is spent yet.
     let mut early = f.request_without_facts("early");
     early.answers = ReassessmentSubject::Budget;
@@ -1301,6 +1324,7 @@ fn an_escalated_budget_stays_held_until_someone_else_decides() {
     let worker = f.session("agent-w", Some("W"));
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer);
+    f.claim(worker);
     f.observe(worker, "cycles", spent(2));
     f.decide_budget(f.budget_request("escalate", ReassessmentChoice::Escalate, "claude-run"))
         .unwrap();

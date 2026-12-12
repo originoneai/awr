@@ -48,7 +48,7 @@ impl Project {
         decode(child.wait_with_output().unwrap())
     }
     fn bind(&self, name: &str) -> String {
-        self.ok(&[
+        let session = self.ok(&[
             "client",
             "bind",
             "--client",
@@ -60,7 +60,17 @@ impl Project {
         ])["binding"]["session_id"]
             .as_str()
             .unwrap()
-            .to_owned()
+            .to_owned();
+        self.ok(&[
+            "work",
+            "claim",
+            "INTAKE-001",
+            "--session",
+            &session,
+            "--expected-revision",
+            &self.ok(&["status"])["project_revision"].to_string(),
+        ]);
+        session
     }
     fn launch(&self, session: &str, key: &str, helper: &str) -> Value {
         self.ok(&[

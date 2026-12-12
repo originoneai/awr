@@ -114,7 +114,7 @@ impl Project {
         self.ok(&["work", "admit", "--input", path.to_str().unwrap()]);
     }
 
-    /// A session bound to `work` that holds no claim: enough to run commands for it.
+    /// A work-bound session. The caller acquires a claim before running commands.
     fn session(&self, agent: &str, work: &str) -> String {
         let revision = self.revision().to_string();
         self.ok(&[
@@ -262,6 +262,8 @@ fn a_work_whose_records_show_repeated_failures_is_held_until_a_current_decision(
     let p = Project::new("governed_enforce");
     p.admit("W");
     let session = p.session("agent-w", "W");
+    let (claimed, receipt) = p.claim_work(&session);
+    assert!(claimed, "{receipt}");
     // Work with no trouble gains no key.
     assert!(
         p.ok(&["work", "show", "W"])["work"]
@@ -305,7 +307,22 @@ fn a_work_whose_records_show_repeated_failures_is_held_until_a_current_decision(
             .get("reassessment")
             .is_none()
     );
-    // prepare says what is missing.
+    // The current holder is also refused, even before releasing its claim for review.
+    let (launched, refusal) = p.launch(&session, "check-4");
+    assert!(!launched, "{refusal}");
+    assert_eq!(refusal["details"]["reason"], "reassessment_required");
+    p.ok(&[
+        "work",
+        "release",
+        "W",
+        "--session",
+        &session,
+        "--claim",
+        receipt["claim"]["id"].as_str().unwrap(),
+        "--expected-revision",
+        &p.revision().to_string(),
+    ]);
+    // prepare says what is missing before the next claim.
     let prepared = p.ok(&["work", "prepare", "W", "--budget", "12000"]);
     assert_eq!(prepared["reassessment"]["state"], "required", "{prepared}");
     assert_eq!(
@@ -336,6 +353,7 @@ fn a_work_whose_records_show_repeated_failures_is_held_until_a_current_decision(
     assert!(!changed, "{conflict}");
     assert_eq!(conflict["code"], "SourceConflict", "{conflict}");
     // The work can go on, and a further failure makes the decision stale.
+    assert!(p.claim_work(&session).0);
     let fourth = p.fail(&session, "check-4");
     let block = p.block("W");
     assert_eq!(block["state"], "stale", "{block}");
@@ -356,6 +374,7 @@ fn a_decision_needs_the_facts_it_answers() {
     let p = Project::new("governed_enforce");
     p.admit("W");
     let session = p.session("agent-w", "W");
+    assert!(p.claim_work(&session).0);
     let early = json!({"work": "W", "agent": "lead", "expected_revision": p.revision(),
         "request_key": "early", "decision": "continue", "facts_fingerprint": format!("sha256:{}", "a".repeat(64)),
         "judgment": {"reason": "Looked", "next_step": "Go on", "evidence_considered": "Nothing"}});
@@ -399,6 +418,7 @@ fn a_decision_needs_the_facts_it_answers() {
     let observing = Project::new("legacy_observe");
     observing.admit("W");
     let session = observing.session("agent-w", "W");
+    assert!(observing.claim_work(&session).0);
     for n in 1..=3 {
         observing.fail(&session, &format!("check-{n}"));
     }

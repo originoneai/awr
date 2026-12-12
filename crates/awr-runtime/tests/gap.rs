@@ -120,6 +120,12 @@ impl Fixture {
         assert!(indexed.ok, "{indexed:?}");
     }
 
+    fn claim(&mut self, session: Id) {
+        self.store
+            .acquire_claim(self.project, self.revision(), session, None)
+            .unwrap();
+    }
+
     fn revision(&self) -> u64 {
         self.store.project(self.project).unwrap().project_revision
     }
@@ -311,6 +317,8 @@ fn an_open_gap_puts_in_question_only_the_judgment_that_reads_its_layer_on_that_w
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer, "admit-w");
     f.admit("V", reviewer, "admit-v");
+    f.claim(worker);
+    f.claim(other);
     f.register(worker, "op-1").unwrap();
     // A gap in the design touches no judgment AWR keeps.
     f.open(
@@ -361,6 +369,7 @@ fn an_experiment_is_closed_by_the_run_and_never_by_repairing_the_plan() {
     let worker = f.session("agent-w", Some("W"));
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer, "admit-1");
+    f.claim(worker);
     f.open(
         "W",
         "offline",
@@ -419,6 +428,8 @@ fn only_a_run_of_this_work_after_the_gap_was_opened_counts_as_its_experiment() {
     let reviewer = f.session("reviewer", None);
     f.admit("W", reviewer, "admit-w");
     f.admit("V", reviewer, "admit-v");
+    f.claim(worker);
+    f.claim(other);
     // A run that happened before the question was asked answers nothing.
     f.run(worker, "early-probe", true);
     f.open(

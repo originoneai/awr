@@ -82,6 +82,15 @@ impl Host {
     }
     fn register(&self, session: &str, key: &str) -> Value {
         self.ok(&[
+            "work",
+            "claim",
+            "W",
+            "--session",
+            session,
+            "--expected-revision",
+            &self.revision(),
+        ]);
+        self.ok(&[
             "execution",
             "register",
             "--session",

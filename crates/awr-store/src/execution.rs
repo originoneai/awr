@@ -39,6 +39,14 @@ pub(crate) fn key_at(conn: &Connection, project: Id, key: &str) -> Result<Option
         params![project.to_string(),key], |r| r.get(0)).optional().map_err(db_error)?;
     value.map(decode).transpose()
 }
+fn execution_claim(conn: &Connection, session: &Session, work: Id) -> Result<Id> {
+    crate::session::dispatch_claim(conn, session, work, now_millis()?)?
+        .map(|claim| claim.id)
+        .ok_or_else(|| Error::ClaimConflict(
+            "Claim this work in the selected session before starting execution. Inspect prior attempts before retrying.".into(),
+        ))
+}
+
 impl Store {
     /// Immutable report lookup also works after its originating work session ends.
     pub fn external_report_by_key(&self, project: Id, key: &str) -> Result<Option<Event>> {
@@ -174,6 +182,7 @@ impl Store {
                 s.branch_id,
                 Some(&intent.operation_key),
             )?;
+            let claim = execution_claim(tx, &s, work)?;
             if key_at(tx, project, &intent.operation_key)?.is_some() {
                 return Err(Error::SourceConflict(
                     "operation key already registered; read the existing execution".into(),
@@ -199,7 +208,7 @@ impl Store {
                 stderr: None,
                 receipt: None,
             };
-            event.payload = serde_json::json!({"execution":record});
+            event.payload = serde_json::json!({"execution":record,"claim_id":claim});
             Ok(record)
         })
     }
@@ -315,6 +324,20 @@ impl Store {
                         e.branch_id,
                         Some(&e.intent.operation_key),
                     )?;
+                    let session = crate::session::session_at(tx, project, e.session_id)?;
+                    let claim = execution_claim(tx, &session, e.work_item_id)?;
+                    // A release followed by a new claim must not revive queued commands.
+                    let original: Option<String> = tx.query_row(
+                        "SELECT json_extract(payload_json,'$.claim_id') FROM events
+                         WHERE project_id=?1 AND event_type='execution.registered'
+                            AND json_extract(payload_json,'$.execution.id')=?2",
+                        params![project.to_string(), id.to_string()], |row| row.get(0)
+                    ).map_err(db_error)?;
+                    if session.branch_id != e.branch_id || original != Some(claim.to_string()) {
+                        return Err(Error::ClaimConflict(
+                            "The original execution claim is no longer current. Inspect the original attempt before registering a new operation.".into()
+                        ));
+                    }
                 }
                 change(&mut e)?;
                 e.revision = next;

@@ -107,6 +107,12 @@ impl Fixture {
         assert!(indexed.ok, "{indexed:?}");
     }
 
+    fn claim(&mut self, session: Id) {
+        self.store
+            .acquire_claim(self.project, self.revision(), session, None)
+            .unwrap();
+    }
+
     fn revision(&self) -> u64 {
         self.store.project(self.project).unwrap().project_revision
     }
@@ -565,6 +571,7 @@ fn oracle_drift_blocks_execution_registration_and_start_without_source_reindexin
     let reviewer = f.session("reviewer", None);
     f.approve(reviewer, "execution-oracle");
     let worker = f.session("worker", Some("W"));
+    f.claim(worker);
     let (execution, _) = f
         .store
         .register_execution(f.project, f.revision(), worker, f.intent("before-drift"))
@@ -718,6 +725,7 @@ fn executions_need_a_current_decision_to_register_and_again_to_start() {
     assert_eq!(code(refused), "admission_missing");
 
     f.approve(reviewer, "approve-1");
+    f.claim(worker);
     let revision = f.revision();
     let (registered, _) = f
         .store
@@ -772,6 +780,7 @@ fn execution_registration_checks_public_command_arguments_without_cli_preflight(
     let worker = f.session("agent-w", Some("W"));
     let reviewer = f.session("reviewer", None);
     f.approve(reviewer, "approve-public-command");
+    f.claim(worker);
 
     let mut public = f.intent("public-command");
     public.command = vec!["public-build".into(), "--config.ignore-scripts=true".into()];
@@ -930,4 +939,63 @@ fn a_state_that_cannot_be_established_is_unknown_and_never_an_error_or_a_pass() 
         readiness.diagnostics
     );
     assert!(!readiness.ready);
+}
+
+#[test]
+fn a_new_claim_never_authorizes_an_earlier_queued_execution() {
+    let mut f = Fixture::new();
+    let reviewer = f.session("reviewer", None);
+    f.approve(reviewer, "approve");
+    let worker = f.session("agent", Some("W"));
+    let observer = f.session("observer", Some("W"));
+    let rev = f.revision();
+    assert!(matches!(
+        f.store
+            .register_execution(f.project, rev, worker, f.intent("verify")),
+        Err(Error::ClaimConflict(_))
+    ));
+    assert_eq!(f.revision(), rev);
+    f.claim(worker);
+    let claim = f.store.session_claims(f.project, worker).unwrap()[0].id;
+    let rev = f.revision();
+    assert!(matches!(
+        f.store
+            .register_execution(f.project, rev, observer, f.intent("verify")),
+        Err(Error::ClaimConflict(_))
+    ));
+    let (execution, event) = f
+        .store
+        .register_execution(f.project, rev, worker, f.intent("verify"))
+        .unwrap();
+    assert_eq!(event.payload["claim_id"], json!(claim));
+    f.store
+        .release_claim(f.project, f.revision(), worker, claim)
+        .unwrap();
+    for reclaim in [false, true] {
+        if reclaim {
+            f.claim(worker);
+        }
+        let rev = f.revision();
+        let error = f
+            .store
+            .start_execution(f.project, rev, execution.id, Fixture::worker())
+            .unwrap_err();
+        assert!(matches!(error, Error::ClaimConflict(_)));
+        assert_eq!(f.revision(), rev);
+        let pending = f.store.execution(f.project, execution.id).unwrap();
+        assert_eq!(pending.state, ExecutionState::Registered);
+        assert!(pending.worker.is_none());
+    }
+    let (fresh, _) = f
+        .store
+        .register_execution(f.project, f.revision(), worker, f.intent("new-verify"))
+        .unwrap();
+    f.store
+        .end_session(f.project, f.revision(), worker, SessionOutcome::Interrupted)
+        .unwrap();
+    assert!(matches!(
+        f.store
+            .start_execution(f.project, f.revision(), fresh.id, Fixture::worker()),
+        Err(Error::InvalidTransition(_))
+    ));
 }

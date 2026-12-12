@@ -25,7 +25,11 @@ class Driver:
     def dispatch(self, job):
         self.calls.append(job['id'])
         wf = Workflow(self.binary,digest(self.binary),self.version,self.root,self.pid,self.root/'workflows'/job['id']/'state.json')
-        wf.begin(job['work'],'fixture-consumer','synthetic','no-model',self.host.ok('session','list')['project_revision'])
+        # The fixture has two independent consumers. A lost reply keeps the
+        # original consumer occupied until its execution is observed stopped.
+        busy = {e['agent'] for e in self.executions.values() if e['state'] != 'stopped'}
+        agent = next(name for name in ('worker-one', 'worker-two') if name not in busy)
+        wf.begin(job['work'],agent,'synthetic','no-model',self.host.ok('session','list')['project_revision'])
         pack = wf.context()
         # Actual synthetic context consumption; no attestation on behalf of a real model.
         if pack['work_context']['identity']['work_item_key'] != job['work']:
@@ -37,7 +41,7 @@ class Driver:
             '--reason','Begin the explicitly consumed fixture work','--next-action','Produce the reviewed output',
             '--expected-revision',str(self.host.ok('session','list')['project_revision'])])
         wf.completed(progressed)
-        self.executions[job['id']] = dict(workflow=wf,work=job['work'],state='running')
+        self.executions[job['id']] = dict(workflow=wf,work=job['work'],state='running',agent=agent)
         if self.lost:
             self.lost = False
             raise TimeoutError('synthetic loss after reservation and dispatch')
@@ -84,6 +88,7 @@ class OrchestratorTest(unittest.TestCase):
         first = host.step()
         self.assertEqual([j['work'] for j in first['jobs']],['A','B'])
         self.assertEqual(len(self.driver.calls),2)
+        self.assertEqual({e['agent'] for e in self.driver.executions.values()}, {'worker-one', 'worker-two'})
         self.assertEqual(first['jobs'][0]['execution'],'unknown')
         # New orchestrator process state resumes through observation; dispatch is not repeated.
         host = Orchestrator(self.driver,self.state,parallelism=2)
