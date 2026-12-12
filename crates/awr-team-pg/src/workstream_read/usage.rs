@@ -373,6 +373,124 @@ fn non_neg_u64(value: Option<i64>) -> Option<u64> {
     value.and_then(|v| u64::try_from(v).ok())
 }
 
+/// One observation per session in both task and goal summaries. The caller's
+/// work selection only narrows the current ownership and reader scope.
+pub(super) async fn visible_sessions(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    work_ids: &[String],
+    as_of_ms: i64,
+) -> PgResult<Vec<SessionUsageRow>> {
+    if work_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (streams, task_ids, task_streams) = navigation::visible_work_scope(auth);
+    // Per-session observed timestamps and cumulative host-session counters.
+    // Within a session, counters are monotonic per (source, counter_id); a new
+    // counter_id indicates an explicit host reset, so per-counter maxima sum
+    // across resets while null dimensions remain null (never zero).
+    let session_rows = tx
+        .query(
+            "WITH visible_sessions AS (
+                SELECT s.id, s.work_id, s.workstream_id, s.actor_id, s.state
+                FROM awr_team.sessions s
+                JOIN awr_team.workstream_snapshot_ownership o
+                  ON o.tenant_id=s.tenant_id AND o.project_id=s.project_id
+                 AND o.snapshot_id=$3 AND o.scope_id=s.scope_id
+                 AND o.work_id=s.work_id AND o.workstream_id=s.workstream_id
+                 AND o.ownership_version=s.ownership_version
+                WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.scope_id='main'
+                  AND (o.workstream_id=ANY($4) OR EXISTS(
+                      SELECT 1 FROM unnest($5::text[],$6::text[]) allowed(work_id,workstream_id)
+                      WHERE allowed.work_id=o.work_id AND allowed.workstream_id=o.workstream_id))
+                  AND o.work_id=ANY($7)
+            ),
+            session_times AS (
+                SELECT vs.id AS session_id,
+                    MIN(CASE WHEN e.event_type IN ('session.start','task.accept_assignment','task.claim_available')
+                        THEN (extract(epoch FROM e.created_at)*1000)::bigint END) AS start_ms,
+                    MAX(CASE WHEN e.event_type='session.end'
+                        THEN (extract(epoch FROM e.created_at)*1000)::bigint END) AS ended_ms
+                FROM visible_sessions vs
+                LEFT JOIN awr_team.events e
+                  ON e.tenant_id=$1 AND e.project_id=$2
+                 AND e.work_id=vs.work_id AND e.workstream_id=vs.workstream_id
+                 AND e.payload_json->>'session_id'=vs.id
+                GROUP BY vs.id
+            ),
+            counter_peaks AS (
+                SELECT c.session_id,
+                    c.usage_json->>'source' AS source,
+                    c.usage_json->>'counter_id' AS counter_id,
+                    MAX((c.usage_json->>'input_tokens')::bigint) AS input_tokens,
+                    MAX((c.usage_json->>'output_tokens')::bigint) AS output_tokens,
+                    MAX((c.usage_json->>'cached_input_tokens')::bigint) AS cached_input_tokens,
+                    BOOL_AND(c.usage_json->>'coverage' = 'complete') AS all_complete
+                FROM visible_sessions vs
+                JOIN awr_team.checkpoints c
+                  ON c.tenant_id=$1 AND c.project_id=$2 AND c.session_id=vs.id
+                 AND c.usage_json IS NOT NULL
+                GROUP BY c.session_id, c.usage_json->>'source', c.usage_json->>'counter_id'
+            ),
+            session_usage AS (
+                SELECT session_id,
+                    TRUE AS has_usage,
+                    BOOL_AND(all_complete) AS usage_complete,
+                    SUM(input_tokens)::bigint AS input_tokens,
+                    SUM(output_tokens)::bigint AS output_tokens,
+                    SUM(cached_input_tokens)::bigint AS cached_input_tokens
+                FROM counter_peaks
+                GROUP BY session_id
+            )
+            SELECT vs.work_id, vs.workstream_id, vs.actor_id, vs.state,
+                st.start_ms,
+                CASE
+                    WHEN vs.state='ended' THEN st.ended_ms
+                    WHEN vs.state='active' AND st.start_ms IS NOT NULL THEN GREATEST(st.start_ms, $8::bigint)
+                    ELSE NULL
+                END AS end_ms,
+                COALESCE(su.has_usage, FALSE) AS has_usage,
+                COALESCE(su.usage_complete, FALSE) AS usage_complete,
+                su.input_tokens,
+                su.output_tokens,
+                su.cached_input_tokens
+            FROM visible_sessions vs
+            LEFT JOIN session_times st ON st.session_id=vs.id
+            LEFT JOIN session_usage su ON su.session_id=vs.id
+            ORDER BY vs.work_id ASC, vs.id ASC",
+            &[
+                &tenant,
+                &project,
+                &auth.snapshot,
+                &streams,
+                &task_ids,
+                &task_streams,
+                &work_ids,
+                &as_of_ms,
+            ],
+        )
+        .await?;
+
+    Ok(session_rows
+        .into_iter()
+        .map(|row| SessionUsageRow {
+            work_id: row.get(0),
+            workstream_id: row.get(1),
+            actor_id: row.get(2),
+            state: row.get(3),
+            start_ms: row.get(4),
+            end_ms: row.get(5),
+            has_usage: row.get(6),
+            usage_complete: row.get(7),
+            input_tokens: non_neg_u64(row.get(8)),
+            output_tokens: non_neg_u64(row.get(9)),
+            cached_input_tokens: non_neg_u64(row.get(10)),
+        })
+        .collect())
+}
+
 pub(super) async fn read(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -464,110 +582,8 @@ pub(super) async fn read(
         )
         .await?;
 
-    // Per-session observed timestamps and cumulative host-session counters.
-    // Within a session, counters are monotonic per (source, counter_id); a new
-    // counter_id indicates an explicit host reset, so per-counter maxima sum
-    // across resets while null dimensions remain null (never zero).
-    let session_rows = tx
-        .query(
-            "WITH visible_sessions AS (
-                SELECT s.id, s.work_id, s.workstream_id, s.actor_id, s.state
-                FROM awr_team.sessions s
-                JOIN awr_team.workstream_snapshot_ownership o
-                  ON o.tenant_id=s.tenant_id AND o.project_id=s.project_id
-                 AND o.snapshot_id=$3 AND o.scope_id=s.scope_id
-                 AND o.work_id=s.work_id AND o.workstream_id=s.workstream_id
-                 AND o.ownership_version=s.ownership_version
-                WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.scope_id='main'
-                  AND (o.workstream_id=ANY($4) OR EXISTS(
-                      SELECT 1 FROM unnest($5::text[],$6::text[]) allowed(work_id,workstream_id)
-                      WHERE allowed.work_id=o.work_id AND allowed.workstream_id=o.workstream_id))
-                  AND ($7::text IS NULL OR o.work_id=$7)
-                  AND ($8::text IS NULL OR o.workstream_id=$8)
-            ),
-            session_times AS (
-                SELECT vs.id AS session_id,
-                    MIN(CASE WHEN e.event_type IN ('session.start','task.accept_assignment','task.claim_available')
-                        THEN (extract(epoch FROM e.created_at)*1000)::bigint END) AS start_ms,
-                    MAX(CASE WHEN e.event_type='session.end'
-                        THEN (extract(epoch FROM e.created_at)*1000)::bigint END) AS ended_ms
-                FROM visible_sessions vs
-                LEFT JOIN awr_team.events e
-                  ON e.tenant_id=$1 AND e.project_id=$2
-                 AND e.work_id=vs.work_id AND e.workstream_id=vs.workstream_id
-                 AND e.payload_json->>'session_id'=vs.id
-                GROUP BY vs.id
-            ),
-            counter_peaks AS (
-                SELECT c.session_id,
-                    c.usage_json->>'source' AS source,
-                    c.usage_json->>'counter_id' AS counter_id,
-                    MAX((c.usage_json->>'input_tokens')::bigint) AS input_tokens,
-                    MAX((c.usage_json->>'output_tokens')::bigint) AS output_tokens,
-                    MAX((c.usage_json->>'cached_input_tokens')::bigint) AS cached_input_tokens,
-                    BOOL_AND(c.usage_json->>'coverage' = 'complete') AS all_complete
-                FROM visible_sessions vs
-                JOIN awr_team.checkpoints c
-                  ON c.tenant_id=$1 AND c.project_id=$2 AND c.session_id=vs.id
-                 AND c.usage_json IS NOT NULL
-                GROUP BY c.session_id, c.usage_json->>'source', c.usage_json->>'counter_id'
-            ),
-            session_usage AS (
-                SELECT session_id,
-                    TRUE AS has_usage,
-                    BOOL_AND(all_complete) AS usage_complete,
-                    SUM(input_tokens)::bigint AS input_tokens,
-                    SUM(output_tokens)::bigint AS output_tokens,
-                    SUM(cached_input_tokens)::bigint AS cached_input_tokens
-                FROM counter_peaks
-                GROUP BY session_id
-            )
-            SELECT vs.work_id, vs.workstream_id, vs.actor_id, vs.state,
-                st.start_ms,
-                CASE
-                    WHEN vs.state='ended' THEN st.ended_ms
-                    WHEN vs.state='active' AND st.start_ms IS NOT NULL THEN GREATEST(st.start_ms, $9::bigint)
-                    ELSE NULL
-                END AS end_ms,
-                COALESCE(su.has_usage, FALSE) AS has_usage,
-                COALESCE(su.usage_complete, FALSE) AS usage_complete,
-                su.input_tokens,
-                su.output_tokens,
-                su.cached_input_tokens
-            FROM visible_sessions vs
-            LEFT JOIN session_times st ON st.session_id=vs.id
-            LEFT JOIN session_usage su ON su.session_id=vs.id
-            ORDER BY vs.work_id ASC, vs.id ASC",
-            &[
-                &tenant,
-                &project,
-                &auth.snapshot,
-                &streams,
-                &task_ids,
-                &task_streams,
-                &q.work_id,
-                &bound_stream,
-                &as_of_ms,
-            ],
-        )
-        .await?;
-
-    let sessions: Vec<SessionUsageRow> = session_rows
-        .into_iter()
-        .map(|row| SessionUsageRow {
-            work_id: row.get(0),
-            workstream_id: row.get(1),
-            actor_id: row.get(2),
-            state: row.get(3),
-            start_ms: row.get(4),
-            end_ms: row.get(5),
-            has_usage: row.get(6),
-            usage_complete: row.get(7),
-            input_tokens: non_neg_u64(row.get(8)),
-            output_tokens: non_neg_u64(row.get(9)),
-            cached_input_tokens: non_neg_u64(row.get(10)),
-        })
-        .collect();
+    let work_ids: Vec<String> = visible_works.iter().map(|row| row.get(0)).collect();
+    let sessions = visible_sessions(tx, tenant, project, auth, &work_ids, as_of_ms).await?;
 
     // Directory plan for group coverage and registered members.
     let plan: Option<awr_team::ProjectDirectoryPlan> = tx

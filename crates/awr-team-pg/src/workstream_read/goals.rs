@@ -1,4 +1,6 @@
 //! Deterministic goal coverage over registered source facts and task contracts.
+mod accounting;
+
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -130,7 +132,9 @@ pub(super) async fn read(
         let contract: WorkContract =
             serde_json::from_value(row.get(2)).map_err(|_| PgError::SourceDivergence)?;
         let visible: bool = row.get(5);
-        for goal in contract.goals.iter().collect::<BTreeSet<_>>() {
+        let goal_keys = contract.goals.iter().collect::<BTreeSet<_>>();
+        let shared = goal_keys.len() > 1;
+        for goal in goal_keys {
             if status != "cancelled" {
                 covered.insert(goal.clone());
             }
@@ -140,7 +144,7 @@ pub(super) async fn read(
             }
             eligible.insert(goal.clone());
             let task = json!({"work_id":row.get::<_,String>(0),"key":contract.external_key,
-                "title":row.get::<_,String>(1),"status":status});
+                "title":row.get::<_,String>(1),"status":status,"shared":shared});
             references
                 .entry(goal.clone())
                 .or_default()
@@ -171,25 +175,53 @@ pub(super) async fn read(
             "uncovered":state_class(&goal.status)=="active" && !covered.contains(key)}),
         );
     }
+    let at: i64 = tx
+        .query_one(
+            "SELECT (extract(epoch FROM transaction_timestamp())*1000)::bigint",
+            &[],
+        )
+        .await?
+        .get(0);
+    // Bind cursors before adding live durations. Reading the next page can
+    // advance the clock without changing the revision or the selected tasks.
     let mut data = if q.op == "goal.inspect" {
         let mut goal = records
             .into_iter()
             .find(|goal| goal["goal_id"].as_str() == q.goal_id.as_deref())
             .ok_or(PgError::Forbidden)?;
         let binding = binding(auth, q.workstream_id, "goal.inspect", &goal)?;
-        let tasks = goal["tasks"].as_array().ok_or(PgError::SourceDivergence)?;
-        let (start, end, next) = page(q, &binding, tasks.len())?;
-        let total = tasks.len();
-        goal["tasks"] = json!(&tasks[start..end]);
+        let total = goal["tasks"]
+            .as_array()
+            .ok_or(PgError::SourceDivergence)?
+            .len();
+        let (start, end, next) = page(q, &binding, total)?;
+        accounting::attach(
+            tx,
+            tenant,
+            project,
+            auth,
+            std::slice::from_mut(&mut goal),
+            at,
+        )
+        .await?;
+        goal["tasks"] = json!(&goal["tasks"].as_array().unwrap()[start..end]);
         json!({"goal":goal,"total":total,"next_cursor":next,"truncated":end<total,
             "orphan_work":orphans.into_iter().filter(|o| o["goal_id"].as_str()==q.goal_id.as_deref())
-                .filter(|o| goal["tasks"].as_array().unwrap().iter().any(|task| *task==o["task"]))
+                .filter(|o| goal["tasks"].as_array().unwrap().iter().any(|task| task["work_id"]==o["task"]["work_id"]))
                 .collect::<Vec<_>>()})
     } else {
         // Each goal includes a bounded task preview. Its continuation is an
         // exact goal.inspect query, independent of the outer collection page.
-        for goal in &mut records {
-            let task_binding = binding(auth, q.workstream_id, "goal.inspect", goal)?;
+        records.extend(orphans);
+        let binding_key = binding(auth, q.workstream_id, "goals.list", &json!(records))?;
+        let (start, end, next) = page(q, &binding_key, records.len())?;
+        let mut items = records[start..end].to_vec();
+        accounting::attach(tx, tenant, project, auth, &mut items, at).await?;
+        for (raw, goal) in records[start..end].iter().zip(&mut items) {
+            if goal["kind"] != "goal" {
+                continue;
+            }
+            let task_binding = binding(auth, q.workstream_id, "goal.inspect", raw)?;
             let tasks = goal["tasks"].as_array().unwrap();
             let total = tasks.len();
             let next = if total > 20 {
@@ -201,18 +233,8 @@ pub(super) async fn read(
             goal["task_total"] = json!(total);
             goal["tasks_next_cursor"] = next;
         }
-        records.extend(orphans);
-        let binding = binding(auth, q.workstream_id, "goals.list", &json!(records))?;
-        let (start, end, next) = page(q, &binding, records.len())?;
-        json!({"items":&records[start..end],"total":records.len(),"next_cursor":next,"truncated":end<records.len()})
+        json!({"items":items,"total":records.len(),"next_cursor":next,"truncated":end<records.len()})
     };
-    let at: i64 = tx
-        .query_one(
-            "SELECT (extract(epoch FROM transaction_timestamp())*1000)::bigint",
-            &[],
-        )
-        .await?
-        .get(0);
     data["read_only"] = json!(true);
     data["execution_authorized"] = json!(false);
     data["as_of"] = json!({"at_unix_ms":at,"source_snapshot_id":auth.snapshot,"project_revision":auth.revision.to_string()});

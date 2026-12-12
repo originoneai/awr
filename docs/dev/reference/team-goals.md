@@ -58,6 +58,21 @@ department registration is a separate capability: current replies carry an empty
 `departments` list and `department_reason: goal_department_not_registered`.
 Project grouping stays distinct from goal ownership.
 
+# Progress and recorded effort
+
+Each goal's `progress` covers its visible tasks across task pages. Cancelled and archived work
+contributes no effort or completion. A task's `outcome` requires the selected completion receipt
+and matching evidence for the current contract. A stale completion stays open for this count.
+Independent verification follows the acceptance basis of the receipt. `return_count` counts
+rejected rounds on that contract. `rework_count` counts distinct returned rounds acknowledged by
+the owner. Neither count measures code changes.
+
+`effort` includes host-reported tokens and recorded session time for the current ownership.
+Overlapping sessions add to total session time but count once in elapsed time. Check
+`effort.coverage` for missing or partial observations before comparing goals. The same task
+can serve more than one goal. Summing the goals would count its effort multiple times. AWR
+does not infer billing, human hours or a financial return from these observations.
+
 # Currency and Observer routes
 
 Responses carry the existing snapshot, epoch, revision and `as_of` envelope.
