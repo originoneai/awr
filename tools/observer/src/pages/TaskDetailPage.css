@@ -10,6 +10,27 @@
   -webkit-font-smoothing: antialiased;
 }
 
+.task-detail-page .obs-page-header[data-variant="detail"] {
+  padding-block: 8px 4px;
+}
+
+.task-detail-page .obs-page-header-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 24px;
+  max-width: 100%;
+}
+
+.task-detail-page .obs-page-meta {
+  margin: 0;
+  min-width: 0;
+}
+
+.task-detail-page .obs-page-title-line {
+  min-width: 0;
+}
+
 .task-detail-meta {
   display: flex;
   flex-wrap: wrap;
@@ -79,7 +100,7 @@
   }
 
   .task-detail-page .obs-page-header[data-variant="detail"] {
-    padding-block: 8px;
+    padding-block: 0;
     max-width: 100%;
   }
 

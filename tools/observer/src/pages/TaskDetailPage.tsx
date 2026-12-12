@@ -5,7 +5,6 @@ import { useTranslation } from 'react-i18next';
 import { Link, useParams, useSearchParams } from 'react-router';
 import { Notice } from '../components/display/Notice';
 import { PageHeader } from '../components/display/PageHeader';
-import { TaskStatusTag } from '../components/display/StatusTag';
 import { BotIcon } from '../components/icons/prototype-icons';
 import { projectGoalsQueryOptions, type ProjectGoalEntry } from '../components/projects/work-plan-model';
 import { ObservationForbidden } from '../components/states';
@@ -70,7 +69,7 @@ const ABNORMAL_LOCK_STATES = new Set(['stalled', 'abandoned', 'orphaned']);
 const OPEN_REVIEW_STATES = new Set(['open', 'pending', 'in_review', 'awaiting_review', 'reviewing']);
 const RETURNED_REVIEW_STATES = new Set(['rejected', 'returned', 'changes_requested']);
 
-/** Checks authoritative snapshot recovery/lease signals plus derived stalled status. */
+/** Waiting a long time for an answer does not imply an expired claim. */
 export function hasAbnormalLock(
   snapshot: WorkSnapshotData | null | undefined,
   derivedStatus: DerivedTaskStatus,
@@ -79,7 +78,7 @@ export function hasAbnormalLock(
   if (derivedStatus === 'verified' || runtimeState === 'completed' || runtimeState === 'verified' || runtimeState === 'done') {
     return false;
   }
-  if (derivedStatus === 'stalled' || ABNORMAL_LOCK_STATES.has(runtimeState)) {
+  if (ABNORMAL_LOCK_STATES.has(runtimeState)) {
     return true;
   }
   const obsRuntime = snapshot?.observation?.runtime as Record<string, unknown> | undefined;
@@ -278,14 +277,18 @@ export function TaskDetailPage() {
   ));
 
   const derivedOverview = useMemo(
-    () => (overviewModel.data?.project === project && isUsableInboxModel(overviewModel.data)
+    () => (overviewModel.isSuccess && overviewModel.data?.project === project
+      && overviewModel.data.freshness?.authoritative?.status === 'measured' && isUsableInboxModel(overviewModel.data)
       ? deriveOverview(overviewModel.data.input)
       : null),
-    [overviewModel.data, project],
+    [overviewModel.data, overviewModel.isSuccess, project],
   );
-  const derivedTask = useMemo(
-    () => derivedOverview?.tasks.find((item) => item.id === workId) ?? null,
-    [derivedOverview, workId],
+  const modelTask = useMemo(
+    () => {
+      const matches = derivedOverview?.tasks.filter((item) => item.id === workId);
+      return matches?.length === 1 && matches[0].projectId === project ? matches[0] : null;
+    },
+    [derivedOverview, workId, project],
   );
 
   if (
@@ -301,10 +304,22 @@ export function TaskDetailPage() {
 
   const backHref = project ? `/projects/${encodeURIComponent(project)}?tab=plan` : '/projects';
   const snapshotData = snapshot.isSuccess && snapshot.data.result.data.work_id === workId ? snapshot.data.result.data : undefined;
+  const current = overviewModel.data?.freshness?.authoritative;
+  const snapshotSource = snapshot.data?.freshness?.authoritative;
+  const modelViewer = overviewModel.data?.input?.options?.views?.me?.personId;
+  const person = overview.data?.identity?.person_id;
+  // Cross-read agreement matters even if both replies were freshly fetched.
+  const conflict = (person != null && modelViewer != null && person !== modelViewer)
+    || (snapshotData?.contract_hash && matchedWork?.contract_hash && snapshotData.contract_hash !== matchedWork.contract_hash)
+    || (['project_revision', 'source_snapshot_id', 'coordinator_epoch'] as const).some((key) =>
+      [snapshot.data?.result[key], snapshotSource?.[key]].some((other) =>
+        current?.[key] != null && other != null && current[key] !== other));
+  const derivedTask = conflict ? null : modelTask;
+  const aligned = derivedTask ? derivedOverview : null;
   const derivedStatus: DerivedTaskStatus = resolveTaskStatus({
     workId,
     derivedTask,
-    derivedOverview,
+    derivedOverview: aligned,
     snapshot: snapshotData,
     fallbackStatus: matchedWork?.status,
     nowUnixMs: overviewModel.data?.input?.options?.nowUnixMs ?? null,
@@ -364,28 +379,27 @@ export function TaskDetailPage() {
       </span>,
     );
   }
+  const references: ReactNode[] = [];
   if (linkedGoals.length > 0) {
-    metaParts.push(
+    references.push(
       <span key="goals" className="task-detail-meta-item" data-testid="task-detail-goals">
         <span className="task-detail-meta-label">{t('plan.detail.goalsLabel')}</span>
         {linkedGoals.map((goal, idx) => (
-          <Fragment key={goal.id}>
-            {idx > 0 ? <span>{t('common.listSeparator')}</span> : null}
-            <Link
-              state={detailState}
-              to={`/goals/${encodeURIComponent(goal.id)}?scope=${encodeURIComponent(project)}`}
-              className="task-detail-meta-link"
-            >
-              {goal.label === goal.id ? t('plan.detail.goalFallback', { index: idx + 1 })
-                : workLabel(goal.label, { language: i18n.language, fallback: t('plan.detail.goalFallback', { index: idx + 1 }) }).text}
-            </Link>
-          </Fragment>
+          <Link
+            key={goal.id}
+            state={detailState}
+            to={`/goals/${encodeURIComponent(goal.id)}?scope=${encodeURIComponent(project)}`}
+            className="task-detail-meta-link"
+          >
+            {goal.label === goal.id ? t('plan.detail.goalFallback', { index: idx + 1 })
+              : workLabel(goal.label, { language: i18n.language, fallback: t('plan.detail.goalFallback', { index: idx + 1 }) }).text}
+          </Link>
         ))}
       </span>,
     );
   }
   if (project && projectDisplayName) {
-    metaParts.push(
+    references.unshift(
       <span key="project" className="task-detail-meta-item" data-testid="task-detail-project">
         <span className="task-detail-meta-label">{t('plan.detail.projectLabel')}</span>
         <Link to={projectPath(project)} className="task-detail-meta-link">
@@ -402,9 +416,6 @@ export function TaskDetailPage() {
       <PageHeader
         variant="detail"
         title={pageTitle}
-        subtitle={!isLoading && matchedWork && derivedStatus !== 'verified' && derivedStatus !== 'unknown' ? (
-          <TaskStatusTag status={derivedStatus} live={derivedTask?.agentActive === true} />
-        ) : undefined}
         meta={!isLoading && metaParts.length > 0 ? (
           <div className="task-detail-meta" data-testid="task-detail-meta">
             {metaParts.map((part, idx) => (
@@ -442,7 +453,14 @@ export function TaskDetailPage() {
             key={JSON.stringify([project, workId, reviewRoundId])}
             project={project}
             work={matchedWork}
-            overview={derivedOverview && overviewModel.isSuccess ? overviewModel.data.input : undefined}
+            overview={aligned && overviewModel.isSuccess ? overviewModel.data.input : undefined}
+            focus={{
+              status: derivedStatus,
+              waits: aligned?.waits.filter((wait) => wait.task === derivedTask) ?? [],
+              unavailable: !overviewModel.isPending && !aligned,
+              loading: overviewModel.isPending,
+            }}
+            references={references.length ? references : undefined}
             reviewRoundId={reviewRoundId}
             hideHeader
             hideGoals={linkedGoals.length > 0}

@@ -43,7 +43,8 @@ function buildOverviewModel({
 }) {
   return {
     ok: true,
-    freshness: FRESHNESS,
+    project: 'P-001',
+    freshness: { ...FRESHNESS, authoritative: { ...FRESHNESS.authoritative, project_revision: '14' } },
     input: {
       tasks: {
         coverage: 'complete',
@@ -54,6 +55,7 @@ function buildOverviewModel({
             ownerPersonId: 'M-002',
             agentName: 'Claude Code',
             projectId: 'P-001',
+            runtimeState: status === 'verified' ? 'completed' : 'claimed',
             groupId: 'G-001',
             goalIds: ['GOAL-001'],
             commitments: [{ id: 'GOAL-001', title: '订单闭环上线', kind: 'goal' }],
@@ -81,7 +83,7 @@ function buildOverviewModel({
             current: true,
             question: '空状态要不要显示引导文案',
             description: '需要确认空状态页面是否展示新建引导。',
-            impact: null,
+            impact: '首次使用时的订单创建流程需要据此调整',
             allowedResponderIds: [viewerId],
             createdAtUnixMs: NOW - 2 * DAY,
           }]
@@ -146,6 +148,10 @@ function stubTaskMocks({
   viewerId = 'M-002',
   decisionForViewer = false,
   reviewerId = 'M-004',
+  leaseLive,
+  viewerOnOverview = viewerId,
+  snapshotRevision,
+  snapshotContract,
 }: {
   workId: string;
   title: string;
@@ -153,8 +159,13 @@ function stubTaskMocks({
   viewerId?: string;
   decisionForViewer?: boolean;
   reviewerId?: string;
+  leaseLive?: boolean;
+  viewerOnOverview?: string;
+  snapshotRevision?: string;
+  snapshotContract?: string;
 }) {
   const model = buildOverviewModel({ workId, title, status, viewerId, decisionForViewer, reviewerId });
+  const runtime = { state: status === 'verified' ? 'completed' : leaseLive == null ? status : 'claimed' };
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes('/api/team/projects')) {
@@ -171,6 +182,7 @@ function stubTaskMocks({
       return json({
         ok: true,
         project: 'P-001',
+        identity: { person_id: viewerOnOverview },
         workstreams: [{ id: 'WS-1', title: '订单主线' }],
         works: [{
           key: workId,
@@ -199,10 +211,12 @@ function stubTaskMocks({
           ok: true,
           result: {
             protocol_version: 1,
+            project_revision: snapshotRevision,
             data: {
               work_id: workId,
+              contract_hash: snapshotContract,
               context_complete: true,
-              runtime: { state: status === 'verified' ? 'completed' : status },
+              runtime,
               visible_contract: {
                 goals: ['订单闭环上线'],
                 acceptance: ['接口耗时稳定在 200 毫秒内'],
@@ -227,7 +241,8 @@ function stubTaskMocks({
                 }],
               },
               observation: {
-                runtime: { state: status === 'verified' ? 'completed' : status },
+                runtime,
+                claim: leaseLive == null ? undefined : { lease_live: leaseLive, epoch_matches_current: true },
                 collaboration: status === 'review' ? { review: { id: 'round-1', state: 'open', current_candidate: true } } : null,
               },
               required_specs: [],
@@ -264,6 +279,7 @@ function stubTaskMocks({
     }
     return json({ ok: false, error: { code: 'Unsupported', message: 'not mocked' } }, 400);
   }));
+  return model;
 }
 
 function renderTaskDetail(path: string) {
@@ -301,7 +317,7 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     expect(screen.queryByTestId('tga004-approve')).toBeNull();
     expect(screen.queryByTestId('tga004-rescue')).toBeNull();
 
-    // Header meta includes owner, agent, linked goal, and project.
+    // The header identifies the people while the reference column links to the goal and project.
     expect(screen.getByTestId('task-detail-owner').textContent).toContain('林悦');
     expect(screen.getByTestId('task-detail-agent').textContent).toContain('Claude Code');
     expect(screen.getByTestId('task-detail-goals').textContent).toContain('订单闭环上线');
@@ -309,7 +325,7 @@ describe('TaskDetailPage read-only progress and recovery', () => {
 
     // 3 cohesive tabs, zero duplicate source-state card, zero human-language violations, 0 axe violations.
     expect(screen.getAllByRole('tab').map((tab) => tab.textContent?.trim())).toEqual([
-      '进展与验收',
+      '任务概览',
       '协作与依赖',
       '评审与记录',
     ]);
@@ -325,7 +341,114 @@ describe('TaskDetailPage read-only progress and recovery', () => {
 
     expect(await screen.findByRole('heading', { level: 1, name: '接口第 3 版' })).toBeTruthy();
     await waitFor(() => expect(screen.getByTestId('work-acceptance-evidence')).toBeTruthy());
+    expect((await screen.findByTestId('task-focus')).textContent).toContain('等许宁复核');
     expect(screen.queryByTestId('inbox-tga004-actions')).toBeNull();
+  });
+
+  it.each([false, true])('shows the viewer’s decision, impact and age with an older wait present: %s', async (multiple) => {
+    const { input } = stubTaskMocks({
+      workId: 'T-104', title: '空状态检查', status: 'running', viewerId: 'M-003', decisionForViewer: true,
+    });
+    const decision = input.decisions.items[0];
+    if (multiple) {
+      input.decisions.items.unshift({
+        ...decision, id: 'Q-002', question: '默认展示几条示例订单', impact: '影响示例数据准备',
+        allowedResponderIds: ['M-002'], createdAtUnixMs: NOW - 5 * DAY,
+      });
+    }
+    renderTaskDetail('/tasks/T-104?scope=P-001');
+    await screen.findByTestId('work-acceptance-evidence');
+    const focus = (await screen.findByTestId('task-focus')).textContent;
+    expect(focus).toContain('等你决定');
+    expect(focus).toContain(decision.question);
+    expect(focus).toContain(decision.impact);
+    if (multiple) {
+      expect(screen.getByTestId('task-focus').querySelector('h2')?.textContent).toBe(decision.question);
+      expect(focus).toContain('默认展示几条示例订单');
+    }
+    expect(focus).toMatch(/已等\s*2\s*天/);
+  });
+
+  it('names the actual responder when the viewer cannot answer', async () => {
+    const { input } = stubTaskMocks({
+      workId: 'T-104', title: '空状态检查', status: 'running', viewerId: 'M-003', decisionForViewer: true,
+    });
+    input.decisions.items[0].allowedResponderIds = ['M-002'];
+    renderTaskDetail('/tasks/T-104?scope=P-001');
+    await screen.findByTestId('work-acceptance-evidence');
+    const focus = (await screen.findByTestId('task-focus')).textContent;
+    expect(focus).toContain('等林悦回答');
+    expect(focus).not.toContain('等你决定');
+  });
+
+  it.each<[string, (model: ReturnType<typeof buildOverviewModel>) => void]>([
+    ['already answered', ({ input }) => { input.decisions.items[0].state = 'replied'; }],
+    ['historical', ({ input }) => { input.decisions.items[0].current = false; }],
+    ['absent', ({ input }) => { input.decisions.items = []; }],
+    ['duplicate decision', ({ input }) => { input.decisions.items.push({ ...input.decisions.items[0], state: 'replied' }); }],
+    ['another task project', ({ input }) => { input.tasks.items[0].projectId = 'P-002'; }],
+    ['another overview project', (model) => { model.project = 'P-002'; }],
+    ['another task', ({ input }) => { input.decisions.items[0].taskId = 'T-105'; }],
+    ['stale', ({ freshness }) => { freshness.authoritative.status = 'stale'; }],
+    ['unmeasured', ({ freshness }) => { freshness.authoritative.status = 'not_measured'; }],
+    ['cancelled task', ({ input }) => { input.tasks.items[0].runtimeState = 'cancelled'; }],
+    ['archived task', ({ input }) => { input.tasks.items[0].runtimeState = 'archived'; }],
+    ['completed task', ({ input }) => { input.tasks.items[0].runtimeState = 'completed'; }],
+  ])('does not promote a decision when its evidence is inapplicable (%s)', async (_reason, change) => {
+    const model = stubTaskMocks({
+      workId: 'T-104', title: '空状态检查', status: 'running', viewerId: 'M-003', decisionForViewer: true,
+    });
+    const { question, impact } = model.input.decisions.items[0];
+    change(model);
+    renderTaskDetail('/tasks/T-104?scope=P-001');
+    await screen.findByTestId('work-acceptance-evidence');
+    const focus = (await screen.findByTestId('task-focus')).textContent ?? '';
+    expect(focus).not.toContain('等你决定');
+    expect(focus).not.toContain(question);
+    expect(focus).not.toContain(impact);
+  });
+
+  it.each(['no responder', 'unknown viewer', 'viewer in a different project'])('does not guess who should respond with %s', async (condition) => {
+    const { input } = stubTaskMocks({
+      workId: 'T-104', title: '空状态检查', status: 'running',
+      viewerId: condition === 'unknown viewer' ? '' : 'M-003', decisionForViewer: true,
+    });
+    input.decisions.items[0].allowedResponderIds = condition === 'no responder' ? [] : ['M-003'];
+    if (condition === 'viewer in a different project') input.options.views.me.projectId = 'P-002';
+    renderTaskDetail('/tasks/T-104?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain(input.decisions.items[0].question);
+    expect(focus.textContent).not.toContain('等你决定');
+    expect(focus.querySelector('.task-focus-instruction')).toBeNull();
+  });
+
+  it.each([
+    { viewerOnOverview: 'M-004' },
+    { snapshotRevision: '15' },
+    { snapshotContract: 'changed' },
+  ])('keeps the report visible without personal prompts when sources disagree %o', async (conflict) => {
+    stubTaskMocks({
+      workId: 'T-104', title: '空状态检查', status: 'running', decisionForViewer: true, ...conflict,
+    });
+    renderTaskDetail('/tasks/T-104?scope=P-001');
+    await screen.findByTestId('work-acceptance-evidence');
+    expect((await screen.findByTestId('task-focus')).textContent).toContain('暂时无法确认最新进展');
+    expect(screen.queryByText('等你决定')).toBeNull();
+  });
+
+  it.each([true, false])('uses the lease to judge recovery when the last report is old (live: %s)', async (leaseLive) => {
+    stubTaskMocks({
+      workId: 'T-104', title: '空状态检查', status: 'stalled', viewerId: 'M-003', decisionForViewer: true, leaseLive,
+    });
+    renderTaskDetail('/tasks/T-104?scope=P-001');
+    await screen.findByTestId('work-acceptance-evidence');
+    const recovery = i18n.t('inbox.page.recovery');
+    if (leaseLive) {
+      expect(screen.queryByText(recovery)).toBeNull();
+      expect((await screen.findByTestId('task-focus')).textContent).toContain('等你决定');
+    } else {
+      expect(await screen.findByText(recovery)).toBeTruthy();
+    }
   });
 
   it.each(['zh-CN', 'en-US'])('keeps outstanding decisions, reviews and recovery read-only in %s', async (language) => {
@@ -419,5 +542,10 @@ describe('TaskDetailPage read-only progress and recovery', () => {
       runtime: { state: 'claimed' },
       observation: { claim: { lease_live: true, epoch_matches_current: true } },
     }, 'waiting')).toBe(false);
+
+    expect(hasAbnormalLock({
+      runtime: { state: 'claimed' },
+      observation: { claim: { lease_live: true, epoch_matches_current: true } },
+    }, 'stalled')).toBe(false);
   });
 });

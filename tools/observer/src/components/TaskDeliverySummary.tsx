@@ -7,6 +7,7 @@ import { useProjectNavigation } from '../lib/project-navigation';
 import { projectPath } from '../lib/project-path';
 import { useRevocation } from '../lib/revocation';
 import type { WorkSnapshotData } from '../lib/types';
+import { CircleCheckIcon, InfoIcon } from './icons/prototype-icons';
 import { DeliverySteps, type DeliveryStep } from './DeliverySteps';
 import { hasDeliveredOutcome } from './projects/project-acceptance-model';
 
@@ -76,28 +77,32 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
           : facts.integrationPrepared ? 'warning' : 'neutral',
     });
   }
+  const conclusion = facts.completionConflict ? t('acceptance.statusConflict')
+    : loading ? t('common.loading') : failed ? t('acceptance.statusUnknown')
+      : facts.completionConfirmed ? t('acceptance.statusCompleted')
+        : facts.deliveryComplete || facts.completionKnown ? t('acceptance.statusCompletionUnconfirmed') : t('acceptance.noCompletionReceipt');
+  const confirmed = !loading && !failed && !facts.completionConflict && facts.completionConfirmed;
+  const Icon = confirmed ? CircleCheckIcon : InfoIcon;
   steps.push({
-    key: 'acceptance', title: t('acceptance.stepAcceptance'),
-    text: facts.completionConflict ? t('acceptance.statusConflict')
-      : loading ? t('common.loading') : failed ? t('acceptance.statusUnknown')
-        : facts.completionConfirmed ? t('acceptance.statusCompleted')
-          : facts.deliveryComplete || facts.completionKnown ? t('acceptance.statusCompletionUnconfirmed') : t('acceptance.noCompletionReceipt'),
-    tone: facts.completionConflict ? 'negative' : failed ? 'warning' : facts.completionConfirmed ? 'positive' : 'neutral',
-  }, {
     key: 'business', title: t('acceptance.businessConfirmation'), text: t('acceptance.unconfirmed'), tone: 'neutral',
   }, {
     key: 'external', title: t('acceptance.externalDelivery'), text: t('acceptance.unconfirmed'), tone: 'neutral',
   });
   return (
-    <section className="work-detail-section">
+    <section className="task-focus task-focus-delivery" data-testid="task-focus"
+      data-tone={confirmed || loading ? 'normal' : 'attention'}>
       <div className="work-detail-section-head">
-        <h2 className="work-detail-section-title">{t('acceptance.evidenceChain')}</h2>
+        <div className="task-focus-context">
+          <Icon size={18} strokeWidth={1.5} aria-hidden="true" />
+          {t('acceptance.stepAcceptance')}
+        </div>
         {hasDeliveredOutcome(snapshot) ? (
           <Link state={detailState} to={`${projectPath(project)}?tab=acceptance&work=${encodeURIComponent(workId)}`}>
             {t('activity.openOutcome')}
           </Link>
         ) : null}
       </div>
+      <h2 data-testid="delivery-step-acceptance">{conclusion}</h2>
       <DeliverySteps steps={steps} testId="task-delivery" />
     </section>
   );

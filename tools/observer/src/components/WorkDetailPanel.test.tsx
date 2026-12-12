@@ -155,7 +155,7 @@ describe('task delivery evidence', () => {
     expect(screen.getByTestId('review-decision').textContent).toContain('未记录人工批准');
     expect(screen.getByTestId('review-decision').textContent).toContain('Check the order number');
     expect(calls.filter(query => query.op === 'review.inspect').map(query => query.review_round_id)).toEqual(['older']);
-    await userEvent.setup().click(screen.getByRole('tab', { name: '进展与验收' }));
+    await userEvent.setup().click(screen.getByRole('tab', { name: '任务概览' }));
     await screen.findByText('已按约定结项');
     expect(calls.some(query => query.review_round_id === 'current')).toBe(true);
   });
@@ -307,13 +307,13 @@ describe('WorkDetailPanel structured waits, acceptance evidence, and lessons', (
     expect(evidenceSection.textContent?.match(/Search stays under 200 ms/g)?.length).toBe(1);
     // Consolidated 3 tabs and removed duplicate source-state card.
     expect(screen.getAllByRole('tab').map((tab) => tab.textContent?.trim())).toEqual([
-      '进展与验收',
+      '任务概览',
       '协作与依赖',
       '评审与记录',
     ]);
     expect(screen.queryByTestId('source-state-card')).toBeNull();
     expect(screen.getByRole('link', { name: '查看项目资料' }).getAttribute('href')).toBe('/projects/P-001?tab=knowledge');
-    expect(screen.getAllByTestId('required-spec-name').map(item => item.textContent)).toEqual(['Search guide', '文档 2']);
+    expect(screen.getAllByTestId('required-spec-name').map(item => item.textContent)).toEqual(['Search guide']);
     expect(screen.getByTestId('work-required-specs').innerHTML).not.toMatch(/private|DOC-001/);
     expect(calls).not.toContain('lessons.list');
     expect(findForbiddenVisibleText(defaultVisibleText(document.body))).toEqual([]);

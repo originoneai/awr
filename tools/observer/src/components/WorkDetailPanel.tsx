@@ -17,6 +17,7 @@ import { isAuthError } from '../lib/api';
 import { humanApprovalForDecision } from '../lib/delivery';
 import { asArray, asObject, at } from '../lib/json';
 import { outcomeQueryOptions } from '../lib/outcome';
+import { useProjectNavigation } from '../lib/project-navigation';
 import { projectPath } from '../lib/project-path';
 import { activityQueryOptions, lessonsListQueryOptions, workSnapshotQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
@@ -34,13 +35,14 @@ import type {
 import { DependencyObservations, DownstreamObservations } from './DependencyObservations';
 import { DetailPanel, type DetailPanelTab } from './display/DetailPanel';
 import { Notice } from './display/Notice';
-import { LastReportText } from './LastReportText';
+import { TaskFocus, type TaskFocusFacts } from './TaskFocus';
+import { ArrowRightIcon } from './icons/prototype-icons';
 import { LessonCardList } from './LessonCardList';
 import { ObservationValue } from './ObservationValue';
 import { ProgressReport } from './ProgressReport';
 import { RecentChanges } from './RecentChanges';
 import { RecordedTime } from './RecordedTime';
-import { NotReportedYet, ObservationForbidden, PartialFailure } from './states';
+import { ObservationForbidden, PartialFailure } from './states';
 import { TaskDeliverySummary } from './TaskDeliverySummary';
 import { hasDeliveredOutcome } from './projects/project-acceptance-model';
 import { WorkResponsibility } from './WorkResponsibility';
@@ -291,113 +293,150 @@ function MergedAcceptanceSection({
   );
 }
 
-function ProgressTab({
-  query,
-  project,
-  hideGoals,
-}: {
+function ReportRecord({ data }: { data: WorkSnapshotData }) {
+  const { t, i18n } = useTranslation();
+  const state = deriveWorkState({ language: i18n.language, readState: 'ready', snapshot: data });
+  const report = describeProgressReport(data.observation?.progress, {
+    language: i18n.language, finished: state.lastReport.finished,
+  });
+  const waits = data.observation?.structured_waits;
+  const reporter = asObject(data.observation?.progress?.origin)?.actor_name;
+  if (report.kind === 'reported' && (typeof reporter !== 'string' || !readsAsName(reporter))) {
+    report.declaration = [state.lastReport.timeText, ...report.declaration.slice(1)]
+      .filter((line): line is string => Boolean(line));
+  }
+  if (report.kind === 'missing' && !state.next.fullText && !waits?.items?.length) return null;
+  return (
+    <section className="work-detail-section">
+      <h2 className="work-detail-section-title">{t('plan.detail.focus.fullReport')}</h2>
+      {report.kind === 'reported' ? <ProgressReport report={report} /> : null}
+      {state.next.fullText ? (
+        <p className="work-detail-muted">{t('plan.detail.focus.reportedNext')} <span data-reporter-text>{state.next.fullText}</span></p>
+      ) : null}
+      <StructuredWaitsSection waits={waits} />
+    </section>
+  );
+}
+
+interface ProgressProps {
   query: SnapshotQuery;
   project: string;
   hideGoals: boolean;
-}) {
+  overview?: OverviewInput;
+  focus?: TaskFocusFacts;
+  references?: ReactNode;
+}
+
+function ProgressTab({ query, project, hideGoals, overview, focus, references }: ProgressProps) {
   const { t, i18n } = useTranslation();
+  const { detailState } = useProjectNavigation(project);
   const data = query.data?.result.data;
   if (query.isPending) return <Spin />;
-  if (query.isError) {
-    return <PartialFailure errorCode={(query.error as { code?: string }).code}><div /></PartialFailure>;
+  if (query.isError || !data) {
+    return <PartialFailure errorCode={(query.error as { code?: string } | null)?.code}><div /></PartialFailure>;
   }
-  const contract = data?.visible_contract ?? data?.published_contract;
+  const contract = data.visible_contract ?? data.published_contract;
   const state = deriveWorkState({ language: i18n.language, readState: 'ready', snapshot: data });
-  const report = describeProgressReport(data?.observation?.progress, {
-    language: i18n.language,
-    finished: state.lastReport.finished,
+  const progress = data.observation?.progress;
+  const report = describeProgressReport(progress, {
+    language: i18n.language, finished: state.lastReport.finished,
   });
-  const runtimeState = data?.runtime?.state ?? data?.observation?.runtime?.state;
-  const finished = runtimeState === 'completed' || runtimeState === 'verified' || runtimeState === 'done';
-  const requiredSpecs = data?.required_specs ?? [];
-  const showSpecs = requiredSpecs.length > 0 || data?.context_complete === false;
-  const showGoals = !hideGoals && Boolean(contract?.goals && contract.goals.length > 0);
-
+  const runtimeState = data.runtime?.state ?? data.observation?.runtime?.state;
+  const finished = ['completed', 'verified', 'done'].includes(runtimeState ?? '')
+    || Boolean(data.observation?.runtime?.selected_completion_id) || focus?.status === 'verified';
+  const outdated = Boolean(report.contractNote || state.lastReport.staleText);
+  const showDelivery = Boolean(finished || hasDeliveredOutcome(data));
+  const waits = data.observation?.structured_waits;
+  const currentWaits = !finished && !outdated && waits?.contract_matches_current === true
+    && waits.status === 'provided' ? waits.items?.filter((item) =>
+      !focus?.waits.some((wait) => wait.kind === 'external' && wait.externalParty === item.waiting_on.name
+        && wait.what === item.what)) : null;
+  const requiredSpecs = data.required_specs ?? [];
+  const specs = requiredSpecs.map((spec, index) =>
+    documentTitle(null, spec.path, { language: i18n.language, position: index + 1 }))
+    .filter((item) => item.kind === 'named');
+  const showSpecs = requiredSpecs.length > 0 || data.context_complete === false;
+  const showGoals = !hideGoals && Boolean(contract?.goals?.length);
+  const summary = report.summary || report.completed.shown[0] || report.blockers.shown[0];
+  const next = !finished && !outdated && !focus?.loading && !focus?.unavailable && progress?.contract_matches_current === true
+    && progress.phase !== 'waiting_for_answer' && progress.phase !== 'waiting_user'
+    && !focus?.waits.some((wait) => wait.kind === 'decision' || (wait.kind === 'review' && !wait.waitingOnUnknown))
+    && state.next.fullText !== summary ? state.next.fullText : null;
+  const showReport = report.kind === 'reported' || state.lastReport.atUnixMs != null || Boolean(next);
+  const needsReport = !finished && !['planned', 'ready'].includes(focus?.status ?? '');
+  const delivery = finished && data.work_id
+    ? <TaskDeliverySummary project={project} workId={data.work_id} snapshot={data} /> : null;
   return (
-    <div className="work-detail-stack">
-      <div className="work-detail-facts-grid">
-        <div className="work-detail-fact-item">
-          <span className="work-detail-fact-label">{t('plan.detail.runtimeState')}</span>
-          <div className="work-detail-fact-value">
-            {finished ? <span data-testid="plan-runtime-state">{t('plan.detail.executionEnded')}</span>
-              : <Measured testId="plan-runtime-state" value={runtimeState} field="runtime_state" />}
-          </div>
-        </div>
-        <div className="work-detail-fact-item">
-          <span className="work-detail-fact-label">{t('plan.detail.guidance')}</span>
-          <div className="work-detail-fact-value">
-            <Typography.Text
-              data-testid="plan-guidance"
-              data-reporter-text={state.next.kind === 'reported' ? '' : undefined}
-            >
-              {state.next.text}
-            </Typography.Text>
-          </div>
-        </div>
-        <div className="work-detail-fact-item">
-          <span className="work-detail-fact-label">{t('plan.detail.lastReport')}</span>
-          <div className="work-detail-fact-value">
-            {state.lastReport.atUnixMs != null ? <LastReportText report={state.lastReport} testId="last-report" />
-              : <span>{t('collaboration.noReport')}</span>}
-          </div>
-        </div>
-      </div>
-
-      <StructuredWaitsSection waits={data?.observation?.structured_waits} />
-
-      {data?.work_id && (finished || hasDeliveredOutcome(data)) ? (
-        <TaskDeliverySummary project={project} workId={data.work_id} snapshot={data} />
+    <div className="work-detail-overview">
+      {finished ? delivery : focus?.loading ? <Spin /> : focus && (!currentWaits?.length || focus.waits.length > 0) ? (
+        <TaskFocus facts={focus} input={overview} snapshot={data} project={project} />
       ) : null}
-
-      <MergedAcceptanceSection
-        criteria={contract?.acceptance}
-        evidence={data?.acceptance_evidence}
-        contractAvailable={Boolean(contract)}
-      />
-
-      {showGoals ? (
-        <section className="work-detail-section">
-          <h2 className="work-detail-section-title">{t('workbench.detail.goals')}</h2>
-          <GoalValues values={contract?.goals} />
-        </section>
-      ) : null}
-
-      <section className="work-detail-section">
-        <h2 className="work-detail-section-title">{t('workbench.detail.currentOutcome')}</h2>
-        {report.kind === 'reported'
-          ? <ProgressReport report={report} />
-          : data?.observation ? <NotReportedYet /> : <Measured value={null} />}
-      </section>
-
-      {showSpecs ? (
-        <section className="work-detail-section" data-testid="work-required-specs">
-          <div className="work-detail-section-head">
-            <h2 className="work-detail-section-title">{t('plan.detail.requiredSpecs')}</h2>
-            <Link to={`${projectPath(project)}?tab=knowledge`} className="work-detail-spec-link">
-              {t('plan.detail.materialReference')}
-            </Link>
-          </div>
-          {data?.context_complete === false ? (
-            <Notice tone="warning">{t('plan.detail.materialIncomplete')}</Notice>
-          ) : null}
-          {requiredSpecs.length > 0 ? (
-            <ul className="work-detail-list">
-              {requiredSpecs.map((spec, index) => (
-                <li key={`${spec.path}-${index}`} className="work-detail-list-item">
-                  <span data-testid="required-spec-name">
-                    {documentTitle(null, spec.path, { language: i18n.language, position: index + 1 }).text}
+      {waits && currentWaits?.length
+        ? <StructuredWaitsSection waits={{ ...waits, items: currentWaits }} /> : null}
+      <div className="work-detail-body">
+        <div className="work-detail-stack">
+          {showReport || needsReport ? (
+            <section className="work-detail-section work-detail-update">
+              <div className="work-detail-section-head">
+                <h2 className="work-detail-section-title">
+                  {t(outdated ? 'plan.detail.focus.earlier' : 'plan.detail.focus.update')}
+                </h2>
+                {state.lastReport.atUnixMs != null ? (
+                  <span className="work-detail-section-note" data-testid="last-report">
+                    {new Intl.DateTimeFormat(i18n.language, { dateStyle: 'medium', timeStyle: 'short' }).format(state.lastReport.atUnixMs)}
                   </span>
-                </li>
-              ))}
-            </ul>
+                ) : null}
+              </div>
+              {outdated ? <Notice tone="warning">{report.contractNote || state.lastReport.staleText}</Notice> : null}
+              {showReport ? (
+                summary ? <p data-reporter-text>{summary}</p>
+                  : !next ? <p>{t('plan.detail.focus.detailsInRecords')}</p> : null
+              ) : (
+                <p className="work-detail-muted">{t(data.observation ? 'plan.detail.focus.missing' : 'plan.detail.focus.unread')}</p>
+              )}
+              {next ? <p><span className="work-detail-next">{t('plan.detail.guidance')}</span> <span data-reporter-text>{next}</span></p> : null}
+            </section>
           ) : null}
-        </section>
-      ) : null}
+          <MergedAcceptanceSection
+            criteria={contract?.acceptance}
+            evidence={data.acceptance_evidence}
+            contractAvailable={Boolean(contract)}
+          />
+        </div>
+        {references || showGoals || showSpecs || (!finished && showDelivery) ? (
+          <aside className="work-detail-references">
+            {references}
+            {showGoals ? (
+              <section className="work-detail-section">
+                <h2 className="work-detail-section-title">{t('workbench.detail.goals')}</h2>
+                <GoalValues values={contract?.goals} />
+              </section>
+            ) : null}
+            {!finished && showDelivery && data.work_id ? (
+              <Link state={detailState} to={projectPath(project) + '?tab=acceptance&work=' + encodeURIComponent(data.work_id)} className="work-detail-spec-link">
+                {t('activity.openOutcome')} <ArrowRightIcon size={16} strokeWidth={1.5} aria-hidden="true" />
+              </Link>
+            ) : null}
+            {showSpecs ? (
+              <section className="work-detail-section" data-testid="work-required-specs">
+                {specs.length > 0 ? (
+                  <>
+                    <h2 className="work-detail-section-title">{t('plan.detail.requiredSpecs')}</h2>
+                    {specs.map((spec, index) => <span key={index} data-testid="required-spec-name">{spec.text}</span>)}
+                  </>
+                ) : null}
+                {data.context_complete === false ? (
+                  <Notice tone="warning">{t('plan.detail.materialIncomplete')}</Notice>
+                ) : null}
+                <Link to={projectPath(project) + '?tab=knowledge'} className="work-detail-spec-link">
+                  {t('plan.detail.materialReference')}
+                  <ArrowRightIcon size={16} strokeWidth={1.5} aria-hidden="true" />
+                </Link>
+              </section>
+            ) : null}
+          </aside>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -594,6 +633,7 @@ function RecordsTab({
           <ReviewOutcomes project={project} workId={workId} roundId={selected} currentRoundId={currentRoundId} />
         )}
       </section>
+      {snapshot.isSuccess && !roundId ? <ReportRecord data={snapshot.data.result.data} /> : null}
       <section className="work-detail-section">
         <h2 className="work-detail-section-title">{t('plan.detail.historySectionTitle')}</h2>
         <History query={activity} project={project} workId={workId} />
@@ -610,6 +650,8 @@ export function WorkDetailPanel({
   project,
   work,
   overview,
+  focus,
+  references,
   reviewRoundId,
   hideHeader = false,
   hideGoals = false,
@@ -617,10 +659,12 @@ export function WorkDetailPanel({
   project: string;
   work?: TeamWork;
   overview?: OverviewInput;
+  focus?: TaskFocusFacts;
+  references?: ReactNode;
   reviewRoundId: string | null;
   /** Hide internal title/status header when TaskDetailPage owns the PageHeader. */
   hideHeader?: boolean;
-  /** Hide goals subsection when TaskDetailPage already renders linked goals in its hero. */
+  /** Hide goals subsection when TaskDetailPage provides linked goals. */
   hideGoals?: boolean;
 }) {
   const { t, i18n } = useTranslation();
@@ -633,7 +677,7 @@ export function WorkDetailPanel({
     work?.workstream_id ?? '',
     revoked,
   ));
-  const activity = useQuery(activityQueryOptions(work ? project : null, revoked, workId ?? undefined));
+  const activity = useQuery(activityQueryOptions(work && activeTab === 'reviews' ? project : null, revoked, workId ?? undefined));
   const lessons = useQuery(lessonsListQueryOptions(
     work ? project : null,
     workId,
@@ -663,7 +707,10 @@ export function WorkDetailPanel({
     {
       key: 'progress',
       label: t('plan.detail.tabProgress'),
-      content: <ProgressTab query={snapshot} project={project} hideGoals={hideGoals} />,
+      content: (
+        <ProgressTab query={snapshot} project={project} hideGoals={hideGoals}
+          overview={overview} focus={focus} references={references} />
+      ),
     },
     {
       key: 'collaboration',

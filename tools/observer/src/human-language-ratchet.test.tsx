@@ -1,6 +1,7 @@
 import { QueryClientProvider } from '@tanstack/react-query';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { act, render, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { WorkDetailPanel } from './components/WorkDetailPanel';
@@ -309,7 +310,10 @@ describe('the real-shaped pages show a reporter as written, with long identifier
         </RevocationProvider>
       </QueryClientProvider>,
     );
-    // the detail panel answers a few queries one after another: wait for its sentences rather than for a fixed time
+    const summary = REPORTER_SENTENCES[page][1];
+    await waitFor(() => expect(visibleTextParts(document.body).reporter.split('\n')[0]).toBe(summary));
+    expect(screen.queryByTestId('progress-report')).toBeNull();
+    await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
     await waitFor(() => expect(visibleTextParts(document.body).reporter.split('\n').sort()).toEqual([...REPORTER_SENTENCES[page]].sort()));
   });
 });
