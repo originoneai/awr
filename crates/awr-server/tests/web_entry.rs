@@ -490,7 +490,7 @@ async fn disjoint_project_credentials_do_not_enumerate_peer_projects() {
 }
 
 #[tokio::test]
-async fn web_session_records_periodic_updates_and_rejects_planning_candidates() {
+async fn web_session_records_updates_but_cannot_decide_or_dispatch_work() {
     let (_guard, admin, _db, store) = setup().await;
     enable_writes(&admin).await;
     // Grant Supervisor business role & person binding to `agent` so `update.record` succeeds.
@@ -592,7 +592,7 @@ async fn web_session_records_periodic_updates_and_rejects_planning_candidates() 
         rec_val["receipt"]["update_id"]
     );
 
-    // 4. Planning reject route on /v1/web enforces cookie auth and dispatches cleanly.
+    // 4. A valid cookie cannot replace an explicit, authenticated planning decision.
     let mut task = awr_team::TaskDraft {
         work_id: "web-plan-task".into(),
         external_key: "web-plan-task".into(),
@@ -633,24 +633,35 @@ async fn web_session_records_periodic_updates_and_rejects_planning_candidates() 
     let cand_id = draft_val["result"]["candidate_id"].as_str().unwrap();
     let cand_digest = draft_val["result"]["candidate_digest"].as_str().unwrap();
 
+    let decision = json!({
+        "protocol_version": 1,
+        "request_id": "web-plan-reject-1",
+        "candidate_id": cand_id,
+        "candidate_digest": cand_digest,
+        "reason": "Clarify acceptance scope before approving"
+    });
+    for action in ["planning/reject", "planning/approve", "command"] {
+        let refused = http()
+            .post(format!("{}/v1/web/projects/one/{action}", server.base))
+            .headers(web_headers(&server.origin, Some(&cookie)))
+            .json(&decision)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), 403, "{action}");
+    }
+
+    // The original candidate and request are still available to the authorized caller.
     let rejected = http()
-        .post(format!(
-            "{}/v1/web/projects/one/planning/reject",
-            server.base
-        ))
-        .headers(web_headers(&server.origin, Some(&cookie)))
-        .json(&json!({
-            "protocol_version": 1,
-            "request_id": "web-plan-reject-1",
-            "candidate_id": cand_id,
-            "candidate_digest": cand_digest,
-            "reason": "Clarify acceptance scope before approving"
-        }))
+        .post(format!("{}/v1/projects/one/planning/reject", server.base))
+        .bearer_auth(A)
+        .json(&decision)
         .send()
         .await
         .unwrap();
     assert_eq!(rejected.status(), 200);
     let rej_val: Value = rejected.json().await.unwrap();
+    assert_eq!(rej_val["already_recorded"], false);
     assert_eq!(rej_val["op"], "planning.reject");
     assert_eq!(rej_val["result"]["state"], "rejected");
 }

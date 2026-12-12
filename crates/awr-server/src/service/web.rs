@@ -550,18 +550,21 @@ pub fn router(state: Arc<StateData>) -> Router {
         )
         .route("/v1/web/projects/{project}/query", post(web_query))
         .route("/v1/web/projects/{project}/events", get(web_events))
-        .route("/v1/web/projects/{project}/command", post(web_command))
+        .route(
+            "/v1/web/projects/{project}/command",
+            post(web_business_write_denied),
+        )
         .route(
             "/v1/web/projects/{project}/updates/record",
             post(web_update_record),
         )
         .route(
             "/v1/web/projects/{project}/planning/approve",
-            post(web_planning_approve),
+            post(web_business_write_denied),
         )
         .route(
             "/v1/web/projects/{project}/planning/reject",
-            post(web_planning_reject),
+            post(web_business_write_denied),
         )
         .route(
             "/v1/web/projects/{project}/access/inspect",
@@ -1799,18 +1802,17 @@ async fn directory_read(
     with_cors(response, &origin)
 }
 
-async fn web_command(
+// Old clients may still send a fully authorized cookie and a substituted target.
+// An observation session cannot dispatch work or decide an approval. Keep explicit
+// refusal endpoints for these clients and leave authenticated Agent commands intact.
+async fn web_business_write_denied(
     State(state): State<Arc<StateData>>,
-    Path(key): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
 ) -> Response {
-    let (origin, session) = match require_session(&state, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let result = dispatch_authorized(state, key, &session.bearer, body, true).await;
-    with_cors(result, &origin)
+    match require_session(&state, &headers).await {
+        Ok((origin, _)) => with_cors(denied(), &origin),
+        Err(response) => response,
+    }
 }
 
 async fn web_update_record(
@@ -1871,48 +1873,6 @@ async fn web_update_record(
         Err(_) => super::unavailable(),
     };
     with_cors(out, &origin)
-}
-
-async fn web_planning_approve(
-    State(state): State<Arc<StateData>>,
-    Path(key): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let (origin, session) = match require_session(&state, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let result = super::planning_dispatch_authorized(
-        state,
-        key,
-        &session.bearer,
-        body,
-        super::PlanningOp::Approve,
-    )
-    .await;
-    with_cors(result, &origin)
-}
-
-async fn web_planning_reject(
-    State(state): State<Arc<StateData>>,
-    Path(key): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let (origin, session) = match require_session(&state, &headers).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let result = super::planning_dispatch_authorized(
-        state,
-        key,
-        &session.bearer,
-        body,
-        super::PlanningOp::Reject,
-    )
-    .await;
-    with_cors(result, &origin)
 }
 
 async fn web_access_inspect(
