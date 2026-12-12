@@ -243,8 +243,8 @@ describe('project knowledge tab (AWR-OBS-009)', () => {
     expect(await screen.findByTestId('knowledge-citing-works')).toHaveProperty('textContent', '引用它的工作项: Support filter · Support filter');
     const links = screen.getAllByRole('link', { name: 'Support filter' });
     expect(links.map((link) => link.getAttribute('href'))).toEqual([
-      '/projects/demo?tab=plan&work=W%2F1%20%3F',
-      '/projects/demo?tab=plan&work=W%2F2%20%3F',
+      '/tasks/W%2F1%20%3F?scope=demo',
+      '/tasks/W%2F2%20%3F?scope=demo',
     ]);
   });
 
@@ -425,7 +425,7 @@ describe('project knowledge tab (AWR-OBS-009)', () => {
     const spec = specFor();
     setupKnowledge({ snapshots: { W1: snapshotFor('W1'), W2: snapshotFor('W2') } });
     renderApp('/projects/demo?tab=knowledge');
-    const input = await screen.findByPlaceholderText(/按名称筛选/);
+    const input = await screen.findByPlaceholderText(/搜索文档和经验/);
     const user = userEvent.setup();
     await user.type(input, 'SUPPORT.MD');
     expect(screen.getByTestId(sourceTestId(spec))).toBeTruthy();
@@ -460,7 +460,7 @@ describe('project knowledge tab (AWR-OBS-009)', () => {
     expect(await screen.findAllByText('没有收到正文')).not.toHaveLength(0);
     // the filter finds a document by the name it is shown under as well as by its path
     const user = userEvent.setup();
-    await user.type(screen.getByPlaceholderText(/按名称筛选/), 'team glossary');
+    await user.type(screen.getByPlaceholderText(/搜索文档和经验/), 'team glossary');
     expect(screen.getByTestId(`knowledge-source-${reference.path}-${reference.sha256.slice(0, 12)}`)).toBeTruthy();
     expect(screen.queryByTestId(sourceTestId(spec))).toBeNull();
   });
@@ -474,7 +474,7 @@ describe('project knowledge tab (AWR-OBS-009)', () => {
     expect(screen.getAllByText('文档 1')).toHaveLength(2);
     expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('page-knowledge')))).toEqual([]);
     const user = userEvent.setup();
-    await user.type(screen.getByPlaceholderText(/按名称筛选/), 'a.b.c');
+    await user.type(screen.getByPlaceholderText(/搜索文档和经验/), 'a.b.c');
     expect(screen.getByTestId(sourceTestId(spec))).toBeTruthy();
   });
 

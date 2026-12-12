@@ -115,10 +115,10 @@ describe('project status from a phase update and program facts', () => {
     expect(deriveProjectListItem(entry(), model({ input, periodUpdates: { coverage: 'complete', items: [old] } }), 'UTC').health).toBe('ok');
   });
 
-  it('shows facts only when the read model has no phase-update source', () => {
+  it('leaves an unqueried report unknown until its own read completes', () => {
     const result = deriveProjectListItem(entry(), model());
-    expect(result.health).toBe('none');
-    expect(result.summary.kind).toBe('facts');
+    expect(result.health).toBe('unknown');
+    expect(result.summary.kind).toBe('unknown');
     expect(result.updatedAtUnixMs).toBeNull();
     expect(result.late).toBe(false);
   });
@@ -267,10 +267,13 @@ describe('completion and summary count/detail equality', () => {
     expect(summary.risk.items).toEqual([risk]);
     expect(summary.noUpdate.count).toBeNull();
     expect(summary.takeover.count).toBeNull();
-    const knownZero = summarizeProjects([deriveProjectListItem(entry(), model())]);
+    const noReport = summarizeProjects([deriveProjectListItem(entry(), model({ periodUpdates: { coverage: 'complete', items: [] } }))]);
+    expect(noReport.risk.count).toBeNull();
+    expect(noReport.noUpdate.count).toBe(1);
+    const knownZero = summarizeProjects([deriveProjectListItem(entry(), model({ periodUpdates: { coverage: 'complete', items: [update({ status: 'ok' })] } }))]);
     expect(knownZero.risk.count).toBe(0);
     expect(knownZero.risk.items).toEqual([]);
-    expect(knownZero.noUpdate.count).toBe(1);
+    expect(knownZero.noUpdate.count).toBe(0);
     expect(knownZero.takeover.count).toBe(0);
   });
 });

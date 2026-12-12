@@ -9,6 +9,7 @@ import {
   DEMO_PROJECTS,
   demoWorkSnapshot,
   renderApp,
+  mockViewport,
 } from './test-utils';
 
 expect.extend(toHaveNoViolations);
@@ -24,7 +25,10 @@ const OVERVIEW = {
     business_roles: ['observer'],
     can_manage_members: false,
     can_read_project_audit: false,
-    membership_action_ceiling: ['work.read'],
+    membership_action_ceiling: ['work.read', 'review.decide'],
+    project_actions: ['work.read'],
+    person_id: 'verified-member',
+    person_display_name: 'Lin Li',
   },
   mcp_url: 'http://127.0.0.1:9000/v1/projects/demo/mcp',
   interaction_mode: 'mcp',
@@ -43,13 +47,13 @@ const PROJECTS = {
   },
 };
 
-function setupAccount() {
+function setupAccount(overview = OVERVIEW) {
   const calls: Array<{ url: string; init?: RequestInit }> = [];
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     calls.push({ url, init });
     if (url.includes('/api/team/projects')) return jsonResponse(PROJECTS);
-    if (url.includes('/api/team/overview')) return jsonResponse(OVERVIEW);
+    if (url.includes('/api/team/overview')) return jsonResponse(overview);
     if (url.includes('/api/team/session/revoke') || url.includes('/api/team/logout')) return jsonResponse({ ok: true });
     if (url.includes('/api/team/read')) {
       const request = JSON.parse(String(init?.body)) as { query: { op: string; work_id?: string } };
@@ -76,13 +80,24 @@ describe('agent-connect page (AWR-OBS-008)', () => {
     await waitFor(() => expect(screen.getByTestId('connect-allowed').textContent).toBe('查看授权的任务'));
     expect(screen.getByText('开发者')).toBeTruthy();
     expect(screen.getByText('观察者')).toBeTruthy();
-    expect(screen.getByTestId('connect-not-included').textContent).toBe('批准计划、做出评审结论、管理项目成员与权限、查看项目活动与审计记录');
+    expect(card.textContent).toContain('Lin Li');
+    expect(card.textContent).not.toContain('做出评审结论');
+    expect(card.textContent).not.toContain('verified-member');
     expect(findForbiddenVisibleText(defaultVisibleText(card))).toEqual([]);
     for (const hidden of ['lin-agent-x', 'lin-grok-x', 'work.read']) expect(defaultVisibleText(card)).not.toContain(hidden);
     expect(document.querySelector('[data-testid="technical-details"]')).toBeNull();
     for (const exact of ['lin-agent-x', 'lin-grok-x', 'work.read']) expect(card.textContent).not.toContain(exact);
     // Identity comes from the overview only: no work.next read for it.
     expect(calls.filter((call) => String(call.init?.body ?? '').includes('work.next')).length).toBe(0);
+  });
+
+  it('shows a duty identical to the account role only once', async () => {
+    setupAccount({ ...OVERVIEW, identity: { ...OVERVIEW.identity, business_roles: ['developer'] } });
+    renderApp('/agent-connect?scope=demo');
+    const card = await screen.findByTestId('connect-capabilities');
+    expect(screen.getAllByText('开发者')).toHaveLength(1);
+    expect(card.textContent).not.toContain('项目职责');
+    expect(screen.getByTestId('connect-allowed').textContent).toBe('查看授权的任务');
   });
 
   it('shows no self-reported agent name in the identity card', async () => {
@@ -231,7 +246,7 @@ describe('account page (AWR-OBS-008)', () => {
 });
 
 describe('agent-connect and account review round 2', () => {
-  it('lists what the member may and may not do from the two flags as well as from the ceiling', async () => {
+  it('lists only project permissions confirmed for the current account', async () => {
     const custom = {
       ...OVERVIEW,
       identity: { ...OVERVIEW.identity, can_manage_members: true, can_read_project_audit: false },
@@ -246,14 +261,15 @@ describe('agent-connect and account review round 2', () => {
     renderApp('/agent-connect?scope=demo');
     await screen.findByTestId('connect-capabilities');
     await waitFor(() => expect(screen.getByTestId('connect-allowed').textContent).toBe('查看授权的任务、管理项目成员与权限'));
-    expect(screen.getByTestId('connect-not-included').textContent).toBe('批准计划、做出评审结论、查看项目活动与审计记录');
+    expect(screen.queryByTestId('connect-not-included')).toBeNull();
   });
 
   it.each([
-    ['an operation nobody has words for is counted, never shown', { membership_action_ceiling: ['work.read', 'future.thing'] }, '查看授权的任务、另有 1 项其他操作'],
-    ['an empty ceiling says nothing is allowed', { membership_action_ceiling: [] }, '没有授权任何操作'],
-    ['the read-audit flag adds its operation', { can_read_project_audit: true }, '查看授权的任务、查看项目活动与审计记录'],
-    ['a missing ceiling and flags say not provided', { membership_action_ceiling: undefined, can_manage_members: undefined, can_read_project_audit: undefined }, '未提供'],
+    ['unknown project actions are counted without exposing identifiers', { project_actions: ['work.read', 'future.thing'] }, '查看授权的任务、另有 1 项其他操作'],
+    ['a role ceiling alone confirms nothing', { project_actions: undefined }, '尚未确认项目级操作'],
+    ['no project actions does not imply denied task access', { project_actions: [] }, '尚未确认项目级操作'],
+    ['an explicit negative flag is not contradicted by a stale listing', { project_actions: ['access.manage_project'] }, '尚未确认项目级操作'],
+    ['older services may still confirm audit permission', { project_actions: undefined, can_read_project_audit: true }, '查看项目活动与审计记录'],
   ])('%s', async (_name, identity, expected) => {
     const custom = { ...OVERVIEW, identity: { ...OVERVIEW.identity, ...identity } };
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
@@ -265,7 +281,7 @@ describe('agent-connect and account review round 2', () => {
     renderApp('/agent-connect?scope=demo');
     await waitFor(() => expect(screen.getByTestId('connect-allowed').textContent).toBe(expected));
     expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('connect-capabilities')))).toEqual([]);
-    if (expected === '未提供') expect(screen.queryByTestId('connect-not-included')).toBeNull();
+    expect(screen.queryByTestId('connect-not-included')).toBeNull();
   });
 
   it('reads in English with nothing for the guard to flag', async () => {
@@ -274,7 +290,7 @@ describe('agent-connect and account review round 2', () => {
     await screen.findByTestId('connect-capabilities');
     await act(() => i18n.changeLanguage('en-US'));
     await waitFor(() => expect(screen.getByTestId('connect-allowed').textContent).toBe('View authorized work'));
-    expect(screen.getByTestId('connect-not-included').textContent).toBe('Approve plans, Decide reviews, Manage project members and access, Read project activity and audit');
+    expect(screen.queryByTestId('connect-not-included')).toBeNull();
     expect(screen.getByTestId('connect-revocation-note').textContent).toContain('View and disconnect existing connections');
     expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('page-agent-connect')))).toEqual([]);
     await act(() => i18n.changeLanguage('zh-CN'));
@@ -284,6 +300,7 @@ describe('agent-connect and account review round 2', () => {
     setupAccount();
     renderApp('/account?scope=demo');
     await screen.findByTestId('account-session-card');
+    await screen.findByTestId('account-connections');
     expect(document.querySelectorAll('[data-testid="page-account"] .ant-card').length).toBe(2);
     expect(screen.getByRole('link', { name: '连接我的 Agent' })).toBeTruthy();
     expect(screen.getByLabelText('访问口令')).toBeTruthy();
@@ -333,5 +350,128 @@ describe('agent-connect and account review round 2', () => {
     expect(document.querySelector('[data-testid="technical-details"]')).toBeNull();
     expect(document.body.textContent).not.toContain('OAuth');
     expect(document.body.textContent).not.toContain('client_id');
+  });
+});
+
+describe('personal connection recovery', () => {
+  it.each(['/account', '/agent-connect'])('omits browser account actions for a bound project identity on %s', async (path) => {
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requests.push(url);
+      if (url.includes('/api/team/projects')) return jsonResponse({
+        ok: true, projects: [DEMO_PROJECTS.projects[0]], browser_access: false,
+      });
+      if (url.startsWith('/api/team/overview?')) return jsonResponse(OVERVIEW);
+      return jsonResponse({ ok: false, error: { code: 'Unsupported' } });
+    }));
+    renderApp(path + '?scope=demo');
+    await screen.findByText(i18n.t('agentConnect.boundAccount'));
+    expect(requests).not.toContain('/api/team/connections/list');
+    expect(screen.queryByTestId('account-session-card')).toBeNull();
+    expect(screen.queryByTestId('account-revoke-all-mine')).toBeNull();
+    expect(screen.queryByLabelText('访问口令')).toBeNull();
+    if (path === '/agent-connect') {
+      expect(screen.getByText(i18n.t('agentConnect.unverified'))).toBeTruthy();
+      expect(screen.getByText(OVERVIEW.mcp_url)).toBeTruthy();
+    }
+  });
+
+  function setup(projects = DEMO_PROJECTS.projects, overview: object = OVERVIEW, connections: object = { items: [], next_cursor: null }) {
+    const reads: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/team/projects')) return jsonResponse({ ...PROJECTS, projects });
+      if (url.startsWith('/api/team/overview?')) return jsonResponse(overview);
+      if (url === '/api/team/connections/list') {
+        reads.push(JSON.parse(String(init?.body)).project);
+        return jsonResponse({ ok: true, data: connections });
+      }
+      return jsonResponse({ ok: false, error: { code: 'NoRoute' } });
+    }));
+    return reads;
+  }
+
+  it.each(['/account', '/agent-connect'])('requires an explicit choice at %s when there are several projects', async (path) => {
+    const reads = setup();
+    const user = userEvent.setup();
+    renderApp(path);
+    const chooser = await screen.findByTestId('connection-project');
+    expect(reads).toEqual([]);
+    await user.click(chooser.querySelectorAll('button')[1]);
+    await waitFor(() => expect(reads).toEqual(['docs']));
+    expect(document.querySelector('[data-agent-connection-address]')).toBeNull();
+  });
+
+  it.each(['/account', '/agent-connect'])('keeps switching available on a compact %s page without a shell switcher', async (path) => {
+    const viewport = mockViewport(390);
+    try {
+      const reads = setup();
+      const user = userEvent.setup();
+      renderApp(path + '?scope=demo');
+      await waitFor(() => expect(reads).toEqual(['demo']));
+      expect(await screen.findByText('Team mainline')).toBeTruthy();
+      await user.click(screen.getByRole('button', { name: '切换项目' }));
+      const chooser = await screen.findByTestId('connection-project');
+      await user.click(chooser.querySelectorAll('button')[1]);
+      await waitFor(() => expect(reads).toEqual(['demo', 'docs']));
+    } finally {
+      viewport.restore();
+    }
+  });
+
+  it.each(['/account?scope=gone', '/agent-connect?scope=gone', '/agent-connect?project=gone', '/agent-connect?scope=demo&project=gone', '/agent-connect?scope=demo&scope=gone'])('keeps a stale or ambiguous link from opening another project at %s', async (path) => {
+    const reads = setup([DEMO_PROJECTS.projects[0]]);
+    renderApp(path);
+    await screen.findByText(i18n.t('agentConnect.lostAccess'));
+    expect(reads).toEqual([]);
+    expect(document.querySelector('[data-agent-connection-address]')).toBeNull();
+  });
+
+  it.each(['en-US', 'zh-CN'])('uses the only project, separates browser and agent access and returns to the same item on a narrow screen in %s', async (language) => {
+    const viewport = mockViewport(390);
+    await act(() => i18n.changeLanguage(language));
+    try {
+      const reads = setup([DEMO_PROJECTS.projects[0]], OVERVIEW, { items: [{ kind: 'browser', state: 'active' }], next_cursor: null });
+      const original = '/inbox?scope=demo&detail=return%3A123';
+      renderApp('/agent-connect?returnTo=' + encodeURIComponent(original));
+      expect(await screen.findByText(i18n.t('agentConnect.noGrant'))).toBeTruthy();
+      expect(reads).toEqual(['demo']);
+      expect(screen.getByRole('link', { name: i18n.t('agentConnect.returnTo') }).getAttribute('href')).toBe(original);
+      expect(screen.getByText(i18n.t('agentConnect.separate'))).toBeTruthy();
+      expect(screen.getByTestId('connect-capabilities').textContent).toContain('Lin Li');
+    } finally {
+      viewport.restore();
+      await act(() => i18n.changeLanguage('zh-CN'));
+    }
+  });
+
+  it.each(['https://team.example/v1/projects/other/mcp', 'https://team.example/v1/projects/demo/mcp?secret=hidden',
+    'https://fake:secret@team.example/v1/projects/demo/mcp', 'http://team.example/v1/projects/demo/mcp'])('rejects an unsafe or mismatched service address %s', async (mcp_url) => {
+    setup(undefined, { ...OVERVIEW, mcp_url });
+    renderApp('/agent-connect?scope=demo');
+    await screen.findByText(i18n.t('agentConnect.unavailable'));
+    expect(document.querySelector('[data-agent-connection-address]')).toBeNull();
+    expect(document.body.textContent).not.toContain(mcp_url);
+  });
+
+  it('does not confuse expired access or an unfinished list with confirmed access, or return to a different project', async () => {
+    setup(undefined, OVERVIEW, { items: [{ kind: 'agent', state: 'active', expires_at_ms: 1 }], next_cursor: 'more' });
+    renderApp('/agent-connect?scope=demo&returnTo=' + encodeURIComponent('/inbox?scope=docs&detail=private'));
+    await screen.findByText(i18n.t('agentConnect.unverified'));
+    expect(screen.queryByText(i18n.t('agentConnect.returnTo'))).toBeNull();
+    expect(screen.queryByText(i18n.t('agentConnect.noGrant'))).toBeNull();
+    expect(document.querySelector('[data-agent-connection-address]')).toBeTruthy();
+  });
+
+  it('keeps setup available without repeating it when an active authorization exists', async () => {
+    setup(undefined, OVERVIEW, { items: [{ kind: 'agent', state: 'active', expires_at_ms: Date.now() + 3600000 }], next_cursor: null });
+    renderApp('/agent-connect?scope=demo');
+    await screen.findByText(i18n.t('agentConnect.hasGrant'));
+    const setupDetails = screen.getByText(i18n.t('agentConnect.another')).closest('details')!;
+    expect(setupDetails.open).toBe(false);
+    await userEvent.setup().click(setupDetails.querySelector('summary')!);
+    expect(setupDetails.open).toBe(true);
+    expect(setupDetails.textContent).toContain(OVERVIEW.mcp_url);
   });
 });

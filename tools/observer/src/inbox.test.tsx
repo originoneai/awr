@@ -163,7 +163,7 @@ describe('ordinary project questions', () => {
     expect(screen.queryByText('No questions awaiting an answer')).toBeNull();
     expect(calls).toHaveLength(1);
     expect(calls[0].op).toBe('decisions.list');
-    expect(screen.getByRole('link', { name: 'Open the workbench' }).getAttribute('href')).toBe('/workbench?scope=demo&tab=needs-me');
+    expect(screen.getByRole('link', { name: i18n.t('inbox.openWorkbench') }).getAttribute('href')).toBe('/workbench?scope=demo&tab=needs-me');
   });
 
   it('retries failed question reads without showing raw service messages', async () => {

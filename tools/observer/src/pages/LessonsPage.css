@@ -6,11 +6,6 @@
   min-width: 0;
 }
 
-.lessons-loading {
-  padding: var(--ant-padding-lg);
-  text-align: center;
-}
-
 .lessons-knowledge-link {
   color: var(--craft-color-accent);
   font-size: var(--ant-font-size);
@@ -22,4 +17,77 @@
 .lessons-knowledge-link:focus-visible {
   text-decoration: underline;
   text-underline-offset: var(--ant-padding-xxs);
+}
+
+.project-resources,
+.project-lessons,
+.lessons-page {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.project-resources .ant-input-search {
+  max-width: 480px;
+}
+
+.project-resources .ant-card-head-title,
+.project-lessons .ant-card-head-title {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding-block: 8px;
+}
+
+.project-resources .ant-card-head-wrapper {
+  column-gap: 16px;
+}
+
+@media (max-width: 899px) {
+  .project-resources :is(.ant-btn, .ant-input-affix-wrapper, .ant-tabs-tab, .ant-tabs-tab-btn,
+    .ant-tabs-nav, .ant-tabs-nav-wrap, .ant-tabs-nav-list, .ant-tabs-nav-more),
+  .lessons-page .ant-btn {
+    min-height: 44px;
+  }
+
+  .project-resources .ant-input-search .ant-input-clear-icon {
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-block: -8px;
+    margin-inline-end: -8px;
+  }
+
+  .project-resources .ant-card-head-wrapper {
+    flex-wrap: wrap;
+  }
+
+  .project-resources .ant-card-head-title {
+    flex-basis: 100%;
+  }
+
+  .project-resources .ant-card-extra {
+    margin-inline-start: 0;
+  }
+
+  .project-resources .ant-card a,
+  .lessons-page .lessons-knowledge-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    max-width: 100%;
+  }
+
+  .project-resources .ant-tabs-nav-list {
+    gap: 16px;
+  }
+
+  .project-resources .ant-tabs-tab-btn {
+    min-width: 44px;
+    justify-content: center;
+  }
+
+  .project-resources .ant-tabs-tab + .ant-tabs-tab {
+    margin-left: 0;
+  }
 }

@@ -8,7 +8,7 @@ import i18n from '../i18n';
 import { createAppQueryClient, revokeObservationReads } from '../lib/queries';
 import { RevocationProvider } from '../lib/revocation';
 import type { DependencyObservation } from '../lib/types';
-import { DependencyDetails, DependencyObservations } from './DependencyObservations';
+import { DependencyDetails, DependencyObservations, DownstreamObservations } from './DependencyObservations';
 import { WorkResponsibility } from './WorkResponsibility';
 
 const AT = 1793534400000;
@@ -61,6 +61,53 @@ function expectProductOnly(container: HTMLElement) {
 afterEach(async () => { vi.unstubAllGlobals(); await i18n.changeLanguage('zh-CN'); });
 
 describe('dependency observation', () => {
+  it.each(['zh-CN', 'en-US'])('shows only readable direct consumers, their owners and gaps in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const { container, calls } = mount(<DownstreamObservations project="portal" workId="instructions" input={{
+      tasks: { coverage: 'complete', items: [
+        { projectId: 'portal', id: 'publish', title: 'Prepare store copies', ownerPersonId: 'private-member' },
+        { projectId: 'other', id: 'hidden', title: 'Unrelated project' },
+      ] },
+      members: { coverage: 'complete', items: [{ personId: 'private-member', displayName: 'Lin Chen' }] },
+      dependencies: { coverage: 'partial', reason: 'truncated', items: [
+        { providerTaskId: 'instructions', consumerTaskId: 'publish', satisfied: false },
+        { providerTaskId: 'instructions', consumerTaskId: 'hidden', satisfied: true },
+      ] },
+    }} />, () => error('Unsupported'));
+    expect(screen.getByRole('link', { name: 'Prepare store copies' }).getAttribute('href')).toBe('/tasks/publish?scope=portal');
+    expect(container.textContent).toContain('Lin Chen');
+    expect(container.textContent).toContain(i18n.t('collaboration.downstreamPartial'));
+    expect(container.textContent).toContain(i18n.t('collaboration.needsAttention'));
+    expect(container.textContent).not.toMatch(/private-member|Unrelated project/);
+    expect(calls).toEqual([]);
+  });
+
+  it('does not silently switch to the first dependency when the selection disappears', async () => {
+    let removed = false;
+    const { client } = mount(<DependencyObservations project="portal" />, () => response({
+      items: removed ? [edge()] : [edge(), edge({ provider_work_id: 'refunds', provider_title: 'Prepare refunds' })],
+      total: removed ? 1 : 2, next_cursor: null, as_of: { at_unix_ms: AT },
+    }));
+    await userEvent.setup().click(await screen.findByRole('button', { name: /Prepare refunds/ }));
+    expect(screen.getByTestId('dependency-detail').textContent).toContain('Prepare refunds');
+    removed = true;
+    await client.refetchQueries();
+    await screen.findByText(i18n.t('collaboration.selectionChanged'));
+    expect(screen.queryByTestId('dependency-detail')).toBeNull();
+    expect(screen.queryByRole('button', { name: '刷新记录' })).toBeNull();
+  });
+
+  it.each([null, { ...VERSION, receipt_id: null }, { ...VERSION, contract_hash: '' }])(
+    'keeps missing counterpart versions distinct from an explicit version change', (available) => {
+    const { container } = mount(<DependencyDetails project="portal" item={edge({
+      review_assurance: 'simulated_member_independent', available_version: available,
+      validity: 'unavailable', reason: 'completion_unavailable',
+    })} />, () => response({}));
+    expect(container.textContent).toContain('模拟成员复核');
+    expect(container.textContent).toContain(i18n.t('collaboration.adoptedUnavailable'));
+    expect(container.textContent).not.toContain(i18n.t('collaboration.otherDelivery'));
+  });
+
   it.each(['zh-CN', 'en-US'])('presents version relationships and only sends read operations in %s', async (language) => {
     await i18n.changeLanguage(language);
     const { container, calls } = mount(<DependencyObservations project="portal" />, () => response({
@@ -99,7 +146,7 @@ describe('dependency observation', () => {
     mount(<DependencyDetails project="portal" item={edge({ adopted_version: null, consumed_version: null,
       adoption_valid: null, review_assurance: null })} />, () => response({}));
     const detail = screen.getByTestId('dependency-detail');
-    expect(detail.textContent).toContain('已有通过验收的成果');
+    expect(detail.textContent).toContain('已有符合任务约定的成果');
     expect(detail.textContent).toContain('尚无采用记录');
     expect(detail.textContent).toContain('尚无执行使用记录');
   });

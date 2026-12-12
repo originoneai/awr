@@ -28,6 +28,10 @@ export const WORK_PLAN_FILTERS = ['all', 'open', 'review', 'claimed', 'done'] as
 export type WorkPlanFilterId = (typeof WORK_PLAN_FILTERS)[number];
 
 export interface ProjectGoalEntry {
+  kind?: 'goal' | 'orphan_work';
+  task_total?: number;
+  hidden_task_count?: number;
+  tasks_next_cursor?: string | null;
   goal_id: string;
   project_id?: string;
   title: string;
@@ -43,17 +47,12 @@ export interface ProjectGoalsData {
   truncated?: boolean;
 }
 
-export interface WorkPlanGoalRef {
-  id: string;
-  title: string;
-}
-
 export interface WorkPlanPendingBreakdown {
   goalTitle: string | null;
   taskCount: number | null;
   authorName: string | null;
   proposedAtUnixMs: number | null;
-  inboxDetailKey: string | null;
+  inboxDetailKey: string;
 }
 
 export interface WorkPlanTaskRow {
@@ -86,7 +85,6 @@ export interface WorkPlanModel {
   visibleGroups: WorkPlanGroup[];
   totalVisibleTasks: number;
   pendingBreakdown: WorkPlanPendingBreakdown | null;
-  goal: WorkPlanGoalRef | null;
   activeStreamId: string | null;
   activeStreamTitle: string | null;
   coverage: {
@@ -106,14 +104,14 @@ export function asWorkPlanFilter(value: string | null): WorkPlanFilterId {
     : 'all';
 }
 
-export function projectGoalsQueryOptions(project: string, revoked: boolean) {
+export function projectGoalsQueryOptions(project: string, revoked: boolean, cursor: string | null = null) {
   return {
-    queryKey: ['team', 'goals.list', project] as const,
+    queryKey: ['team', 'goals.list', project, ...(cursor ? [cursor] : [])] as const,
     meta: { failureScope: 'object' },
     queryFn: ({ signal }: { signal: AbortSignal }) =>
       apiPost<TeamReadResponse<ProjectGoalsData>>(
         '/api/team/read',
-        { project, query: { protocol_version: 1, op: 'goals.list', limit: 20, max_context_bytes: 262144 } },
+        { project, query: { protocol_version: 1, op: 'goals.list', limit: 20, max_context_bytes: 262144, ...(cursor ? { cursor } : {}) } },
         signal,
       ),
     enabled: Boolean(project) && !revoked,
@@ -185,6 +183,8 @@ function completionCountsForTasks(
 
 function isPendingCandidate(item: PlanningCandidatesData['items'][number]): boolean {
   return item.state === 'drafting'
+    && item.baseline.matches_current
+    && !item.rejection?.value
     && !item.approval.value
     && !item.publication.value
     && !item.activation.value;
@@ -194,42 +194,39 @@ function derivePendingBreakdown({
   projectKey,
   planningCandidates,
   approvals,
+  viewer,
   nowUnixMs,
 }: {
   projectKey: string;
   planningCandidates?: PlanningCandidatesData;
   approvals: readonly OverviewApproval[];
+  viewer: string | null;
   nowUnixMs: number | null;
 }): WorkPlanPendingBreakdown | null {
-  const candidate = planningCandidates?.items.find(isPendingCandidate) ?? null;
-  const approval = approvals.find((entry) =>
-    entry.kind === 'plan-approval' && (entry.projectId == null || entry.projectId === projectKey)) ?? null;
+  if (!viewer || !planningCandidates) return null;
+  // Only a unique, current approval addressed to the viewer can link into their inbox.
+  // The server identifies a planning approval as plan:<candidate_id>.
+  const mine = approvals.filter((entry) => entry.kind === 'plan-approval'
+    && entry.projectId === projectKey && entry.recipientPersonId === viewer);
+  if (mine.length !== 1) return null;
+  const [approval] = mine;
+  const matching = planningCandidates.items.filter((item) => item.candidate_id
+    && approval.id === `plan:${item.candidate_id}`);
+  if (matching.length !== 1 || !isPendingCandidate(matching[0])) return null;
+  const [candidate] = matching;
 
-  if (!candidate && !approval) return null;
-
-  const candidateTitle = candidate && 'title' in candidate
+  const candidateTitle = 'title' in candidate
     ? cleanText((candidate as { title?: unknown }).title)
     : null;
   const approvalTitle = extractBreakdownGoalTitle(cleanText(approval?.title));
   const goalTitle = candidateTitle ?? approvalTitle ?? null;
 
-  let taskCount: number | null = null;
-  if (candidate) {
-    const added = candidate.current_diff.counts.added;
-    const itemLen = candidate.current_diff.items.length;
-    if (added > 0) taskCount = added;
-    else if (itemLen > 0) taskCount = itemLen;
-  }
-
-  const authorName = cleanName(candidate?.author?.display_name);
-  const proposedAtUnixMs = validTimestamp(candidate?.updated_at_unix_ms, nowUnixMs ?? undefined)
-    ?? validTimestamp(approval?.sinceUnixMs, nowUnixMs ?? undefined);
-
-  const approvalId = cleanText(approval?.id);
-  const recipientId = cleanText(approval?.recipientPersonId);
-  const inboxDetailKey = approvalId && recipientId
-    ? `plan-approval:${approvalId}:${recipientId}`
-    : null;
+  const added = candidate.current_diff.counts.added;
+  const taskCount = added > 0 ? added : null;
+  const authorName = cleanName(candidate.author.display_name);
+  const proposedAtUnixMs = validTimestamp(candidate.updated_at_unix_ms, nowUnixMs ?? undefined)
+    ?? validTimestamp(approval.sinceUnixMs, nowUnixMs ?? undefined);
+  const inboxDetailKey = `plan-approval:${approval.id}:${viewer}`;
 
   return {
     goalTitle,
@@ -238,16 +235,6 @@ function derivePendingBreakdown({
     proposedAtUnixMs,
     inboxDetailKey,
   };
-}
-
-function deriveGoalRef(goals?: readonly ProjectGoalEntry[]): WorkPlanGoalRef | null {
-  if (!Array.isArray(goals)) return null;
-  for (const goal of goals) {
-    const id = cleanText(goal?.goal_id);
-    const title = cleanText(goal?.title);
-    if (id && title) return { id, title };
-  }
-  return null;
 }
 
 function buildRowFromWork(
@@ -303,7 +290,6 @@ export function deriveWorkPlan({
   overview,
   model,
   planningCandidates,
-  goals,
   streamFilter = null,
   activeFilter = 'all',
   referenceUnixMs = null,
@@ -312,7 +298,6 @@ export function deriveWorkPlan({
   overview?: TeamOverviewResponse;
   model?: ProjectListModel;
   planningCandidates?: PlanningCandidatesData;
-  goals?: readonly ProjectGoalEntry[];
   streamFilter?: string | null;
   activeFilter?: WorkPlanFilterId;
   referenceUnixMs?: number | null;
@@ -443,17 +428,16 @@ export function deriveWorkPlan({
   const visibleGroups = groups.filter((group) => group.visibleTasks.length > 0);
   const totalVisibleTasks = visibleGroups.reduce((sum, group) => sum + group.visibleTasks.length, 0);
 
-  const approvals = usableModel?.input.approvals.coverage === 'unread'
+  const approvals = usableModel?.input.approvals.coverage !== 'complete' || orderingIncomparable
     ? []
     : (usableModel?.input.approvals.items ?? []);
   const pendingBreakdown = derivePendingBreakdown({
     projectKey,
     planningCandidates,
     approvals,
+    viewer: cleanText(usableModel?.input.options.views?.me?.personId),
     nowUnixMs,
   });
-
-  const goal = deriveGoalRef(goals);
 
   const trackedParts = OVERVIEW_PARTS.filter((part) => part !== 'approvals');
   const modelPartialParts = usableModel
@@ -479,7 +463,6 @@ export function deriveWorkPlan({
     visibleGroups,
     totalVisibleTasks,
     pendingBreakdown,
-    goal,
     activeStreamId,
     activeStreamTitle,
     coverage: {

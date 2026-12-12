@@ -128,14 +128,16 @@
   display: inline-flex;
   align-items: center;
   gap: var(--craft-gap-tag);
-  height: var(--craft-height-tag);
+  min-height: var(--craft-height-tag);
+  max-width: 100%;
   padding: 0 var(--ant-padding-xs);
   border-radius: var(--craft-radius-tag);
   background: var(--craft-color-raised);
   color: var(--craft-color-secondary);
   font-size: var(--ant-font-size-sm);
   line-height: var(--craft-leading-body);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .acceptance-check-icon {
@@ -206,7 +208,8 @@
 
 /* Expanded work delivery & evidence detail panel (opened by clicking any row or via ?work=). */
 .acceptance-detail {
-  margin-top: var(--ant-padding-lg);
+  margin-bottom: var(--ant-padding-lg);
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: var(--ant-padding-sm);
@@ -222,6 +225,7 @@
 
 .acceptance-detail-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--ant-padding-sm);
 }
@@ -240,7 +244,48 @@
   overflow-wrap: anywhere;
 }
 
-@media (max-width: 860px) {
+.acceptance-detail .ant-card .ant-card-head-title {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.acceptance-compact {
+  display: grid;
+  gap: var(--ant-padding-xs);
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 899px) {
+  .acceptance-page button,
+  .acceptance-page .ant-pagination-simple .ant-pagination-simple-pager input {
+    min-height: 44px;
+    min-width: 44px;
+    height: auto;
+    white-space: normal;
+  }
+
+  .acceptance-lead-link,
+  .acceptance-count-link {
+    display: inline-block;
+  }
+
+  .acceptance-page .acceptance-table .obs-data-table .ant-table {
+    min-width: 0;
+  }
+
+  .acceptance-page .acceptance-sm,
+  .acceptance-page .acceptance-review-meta,
+  .acceptance-page .acceptance-pnote {
+    font-size: var(--ant-font-size);
+    line-height: var(--craft-leading-body);
+  }
+
+  .acceptance-detail .ant-tag {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
   .acceptance-lead {
     font-size: calc(var(--ant-font-size-heading-4) - var(--ant-line-width-bold));
     line-height: calc(var(--craft-leading-title) - var(--ant-line-width-bold));

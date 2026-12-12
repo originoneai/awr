@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Alert, Button, Descriptions, Empty, Flex, List, Space, Spin, Typography } from 'antd';
+import { Alert, Button, Descriptions, Flex, List, Space, Spin, Typography } from 'antd';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { deriveOwner, ownerCellText, readsAsName } from '../core/observation';
@@ -67,7 +67,7 @@ export function WorkResponsibility({ project, workId, snapshot }: { project: str
       {handoffs.error ? isAuthError(handoffs.error) ? <ObservationForbidden />
         : <Alert type="warning" showIcon message={t('collaboration.handoffsFailed')} description={t('collaboration.recover')} /> : null}
       {!handoffs.error && data ? <>
-        {data.items.length === 0 ? <Empty description={t('collaboration.noHandoffs')} /> : <List dataSource={data.items}
+        {data.total === 0 && !data.next_cursor ? <p>{t('collaboration.noHandoffs')}</p> : <List dataSource={data.items}
           rowKey="handoff_id" renderItem={(item) => <List.Item>
             <Flex vertical gap={4}>
               <Typography.Text>{t('collaboration.handoffPeople', { from: name(item.from_display_name), to: name(item.to_display_name) })}</Typography.Text>
@@ -84,9 +84,9 @@ export function WorkResponsibility({ project, workId, snapshot }: { project: str
       </> : null}
     </div>
     <Space wrap>
-      {cursors.length > 1 ? <Button size="small" onClick={() => setCursors(cursors.slice(0, -1))}>{t('plan.observation.previous')}</Button> : null}
+      {!isAuthError(handoffs.error) && cursors.length > 1 ? <Button size="small" onClick={() => setCursors(cursors.slice(0, -1))}>{t('plan.observation.previous')}</Button> : null}
       {!handoffs.error && data?.next_cursor ? <Button size="small" onClick={() => setCursors([...cursors, data.next_cursor])}>{t('plan.observation.next')}</Button> : null}
-      <Button size="small" onClick={refresh}>{t('collaboration.refresh')}</Button>
+      {handoffs.isError && !isAuthError(handoffs.error) ? <Button loading={handoffs.isFetching} onClick={refresh}>{t('collaboration.refresh')}</Button> : null}
     </Space>
   </Flex>;
 }

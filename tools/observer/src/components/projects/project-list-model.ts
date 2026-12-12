@@ -1,3 +1,4 @@
+import { readsAsName } from '../../core/observation/owner';
 import type { HealthStatus } from '../display/StatusTag';
 import type { CompletionCounts } from '../display/CompletionBar';
 import {
@@ -173,10 +174,7 @@ function completionOf(input: OverviewInput): ProjectCompletion {
 
 function statusOf(model: ProjectListModel, nowUnixMs: number, timeZone: string): Pick<ProjectListItem, 'health' | 'summary' | 'late' | 'updatedAtUnixMs' | 'updateId'> {
   const updates = model.periodUpdates;
-  if (updates === undefined) {
-    return { health: 'none', summary: { kind: 'facts' }, late: false, updatedAtUnixMs: null, updateId: null };
-  }
-  if (updates.coverage !== 'complete') {
+  if (model.ordering === 'incomparable' || updates?.coverage !== 'complete') {
     return { health: 'unknown', summary: { kind: 'unknown' }, late: false, updatedAtUnixMs: null, updateId: null };
   }
   const today = localDateKey(nowUnixMs, timeZone);
@@ -248,11 +246,13 @@ export function deriveProjectListItem(
   const status = model && Number.isFinite(nowUnixMs)
     ? statusOf(model, nowUnixMs as number, timeZone)
     : { health: 'unknown' as const, summary: { kind: 'unknown' as const }, late: false, updatedAtUnixMs: null, updateId: null };
-  const lead = (model?.input.members.items ?? []).find((member) => member.personId === entry.leadPersonId);
+  const lead = entry.leadPersonId && model?.input.members.coverage !== 'unread'
+    ? model?.input.members.items?.find((member) => member.personId === entry.leadPersonId)
+    : undefined;
   return {
     entry,
     ...status,
-    leadName: typeof lead?.displayName === 'string' && lead.displayName.trim() ? lead.displayName.trim() : null,
+    leadName: typeof lead?.displayName === 'string' && readsAsName(lead.displayName.trim()) ? lead.displayName.trim() : null,
     groupName: typeof entry.groupName === 'string' && entry.groupName.trim() ? entry.groupName.trim() : null,
     showTakeoverCompletion: false,
     completion,
@@ -266,7 +266,10 @@ export function summarizeProjects(items: readonly ProjectListItem[]): ProjectSum
   );
   return {
     all: unknownDetails([...items], []),
-    risk: category((item) => item.health === 'risk'),
+    risk: unknownDetails(
+      items.filter((item) => item.health === 'risk'),
+      items.filter((item) => !['risk', 'ok', 'off'].includes(item.health)).map(() => issue('risk-unassessed')),
+    ),
     noUpdate: category((item) => item.health === 'none'),
     takeover: unknownDetails(
       items.filter((item) => item.health === 'info'),
@@ -303,7 +306,7 @@ export function mergePeriodUpdatesModel(
 ): ProjectListModel | undefined {
   if (!model || model.periodUpdates !== undefined) return model;
   const data = response?.result?.data;
-  if (!data || !Array.isArray(data.items)) return model;
+  if (!data || data.project_id !== model.project || !Array.isArray(data.items)) return model;
   const items: ProjectPeriodUpdate[] = data.items
     .filter((item) => item.current)
     .map((item) => ({
@@ -319,7 +322,7 @@ export function mergePeriodUpdatesModel(
     }));
   return {
     ...model,
-    periodUpdates: data.truncated
+    periodUpdates: data.truncated || data.next_cursor != null || response?.ordering === 'incomparable'
       ? { coverage: 'partial', items, reason: 'truncated' }
       : { coverage: 'complete', items },
   };

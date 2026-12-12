@@ -1,9 +1,8 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useSearchParams } from 'react-router';
 import type { ChainNode } from '../../core/overview';
 import { absoluteTimeText } from '../../core/observation';
-import { copyText, handbackVocabulary } from '../../lib/agent-handback';
 import { PerspectiveLimitationNote } from '../../lib/perspective/PerspectiveLimitationNote';
 import { projectPath } from '../../lib/project-path';
 import type {
@@ -30,18 +29,13 @@ import {
   RowList,
   SegmentedControl,
   StatusLamp,
-  TodoRail,
   healthLampState,
   type DataTableColumn,
   type DataTableRow,
-  type TodoItem,
 } from '../display';
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
-  CircleCheckIcon,
-  CopyIcon,
-  TerminalIcon,
 } from '../icons/prototype-icons';
 import {
   type DepartmentMetric,
@@ -82,63 +76,11 @@ function SmallAvatar({ name }: { name: string }) {
   );
 }
 
-/** Local read-only handback card for a department pending item. Never submits any action. */
-function DepartmentHandback({ item }: { item: PortfolioPendingItem }) {
-  const { t, i18n } = useTranslation();
-  const [status, setStatus] = useState<'idle' | 'copied' | 'fallback'>('idle');
-  const textRef = useRef<HTMLSpanElement | null>(null);
-  const line = item.copy_text?.trim() || t('workbench.department.handbackFallback', {
-    project: item.project_title ?? item.project_key,
-    title: item.title,
-  });
-  const guidance = item.agent_guidance?.trim() || t('workbench.department.handbackGuidanceDefault');
-
-  async function copyLine() {
-    const result = await copyText(line);
-    if (result.ok) {
-      setStatus('copied');
-      return;
-    }
-    if (textRef.current) {
-      const selection = window.getSelection();
-      const range = document.createRange();
-      range.selectNodeContents(textRef.current);
-      selection?.removeAllRanges();
-      selection?.addRange(range);
-    }
-    setStatus('fallback');
-  }
-
-  return (
-    <div className="obs-agent-handback" data-testid="agent-handback" data-language={i18n.language}>
-      <div className="obs-agent-handback-title">
-        <DisplayIcon icon={TerminalIcon} />
-        <span>{t('workbench.home.handbackTitle')}</span>
-      </div>
-      <p>{guidance}</p>
-      <div className="obs-agent-handback-line">
-        <span ref={textRef}>{line}</span>
-        <button type="button" onClick={copyLine}>
-          <DisplayIcon icon={CopyIcon} />
-          {t('workbench.home.handbackCopy')}
-        </button>
-      </div>
-      <div className="obs-agent-handback-note">{t('workbench.home.handbackReadOnly')}</div>
-      {status === 'idle' ? null : (
-        <div className="obs-agent-handback-status" role="status">
-          {status === 'copied' ? t('workbench.home.handbackCopied') : t('workbench.home.handbackCopyFailed')}
-        </div>
-      )}
-    </div>
-  );
-}
-
 /** Read-only Department Projects workbench (prototype VIEWS[2] & unitRows()). */
 export function DepartmentWorkbench({ model, freshness, referenceUnixMs, state }: DepartmentWorkbenchProps) {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const handbackWords = handbackVocabulary(i18n.language);
 
   const activeChainIndex = validIndex(searchParams.get('chain'), model.chains.length);
   const activeChain: PortfolioChainFact | undefined = model.chains[activeChainIndex];
@@ -157,9 +99,11 @@ export function DepartmentWorkbench({ model, freshness, referenceUnixMs, state }
   }
 
   function openPendingItem(item: PortfolioPendingItem) {
-    const scope = encodeURIComponent(item.project_key);
-    const suffix = item.id ? `&item=${encodeURIComponent(item.id)}` : '';
-    navigate(`/inbox?scope=${scope}${suffix}`);
+    if (!item.id || !item.project_key) return;
+    const kind = item.kind === 'answer' ? 'decision' : item.kind === 'lesson' ? 'lesson-confirmation'
+      : item.kind === 'assignment' ? 'handoff' : item.kind;
+    const params = new URLSearchParams({ scope: item.project_key, item: item.id, kind });
+    navigate('/inbox?' + params, { state: { from: '/workbench?' + searchParams } });
   }
 
   function projectMetaText(row: DepartmentProjectRow): string {
@@ -226,20 +170,6 @@ export function DepartmentWorkbench({ model, freshness, referenceUnixMs, state }
   function openChainNode(node: ChainNode) {
     const fact = chainNodeMap.get(node.id);
     if (fact?.to) navigate(fact.to);
-  }
-
-  function pendingTodoItem(item: PortfolioPendingItem, index: number): TodoItem {
-    const kindLabel = handbackWords.kind[item.kind] ?? handbackWords.kind.decision;
-    const age = item.days !== null ? t('workbench.home.pendingAgeDays', { count: item.days }) : undefined;
-    return {
-      key: `${item.id}-${index}`,
-      kind: kindLabel,
-      title: workbenchDisplayText(item.title, t('workbench.home.unnamedPending')),
-      detail: item.description ? workbenchDisplayText(item.description, '', 240) : undefined,
-      from: item.from ? workbenchDisplayText(item.from, t('workbench.home.pendingFromUnknown')) : undefined,
-      age,
-      onOpen: () => openPendingItem(item),
-    };
   }
 
   // Projects table (prototype unitRows())
@@ -416,7 +346,7 @@ export function DepartmentWorkbench({ model, freshness, referenceUnixMs, state }
       key: `pending-${pending.id}-${index}`,
       title: workbenchDisplayText(pending.title, t('workbench.home.unnamedPending')),
       meta: pending.from ?? pending.project_title ?? t('workbench.home.taskOpenFallback'),
-      onOpen: () => openPendingItem(pending),
+      onOpen: pending.id && pending.project_key ? () => openPendingItem(pending) : undefined,
     };
   }
 
@@ -628,7 +558,6 @@ export function DepartmentWorkbench({ model, freshness, referenceUnixMs, state }
             )}
             empty={(
               <div className="obs-workbench-calm">
-                <DisplayIcon icon={CircleCheckIcon} />
                 <div>
                   <strong>{t('workbench.home.emptyChainTitle')}</strong>
                   <p>{t('workbench.home.emptyChainDescription')}</p>
@@ -653,27 +582,19 @@ export function DepartmentWorkbench({ model, freshness, referenceUnixMs, state }
               </>
             ) : undefined}
           />
-          <TodoRail
-            title={t('workbench.home.railTitle')}
-            items={model.pending.items.map(pendingTodoItem)}
-            count={model.pending.count}
-            onFirstAgent={() => updateParams({ agent: searchParams.get('agent') === '1' ? null : '1' })}
-            firstAccessory={searchParams.get('agent') === '1' && model.pending.items[0]
-              ? <DepartmentHandback item={model.pending.items[0]} />
-              : undefined}
-            onViewAll={() => navigate('/inbox')}
-            empty={model.pending.count === null ? (
-              <EmptyState
-                title={t('workbench.home.railUnknownTitle')}
-                description={t('workbench.home.railUnknownDescription')}
-              />
-            ) : (
-              <EmptyState
-                title={t('workbench.home.railEmptyTitle')}
-                description={t('workbench.home.railEmptyDescription')}
-              />
-            )}
-          />
+          <aside className="obs-workbench-pending">
+            <h2>{t('workbench.today.group.decide')}</h2>
+            <RowList
+              items={model.pending.items.map((item, index) => ({
+                key: item.id + index,
+                title: item.title || t('workbench.home.unnamedPending'),
+                meta: [item.project_title, item.from, item.description].filter(Boolean).join(' · '),
+                onOpen: item.id && item.project_key ? () => openPendingItem(item) : undefined,
+              }))}
+              empty={<EmptyState title={t(model.pending.count === null
+                ? 'workbench.home.railUnknownTitle' : 'workbench.home.railEmptyTitle')} />}
+            />
+          </aside>
         </div>
       </section>
       <div data-block="detail">{detailContent}</div>

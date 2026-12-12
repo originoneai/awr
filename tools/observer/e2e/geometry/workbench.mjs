@@ -4,15 +4,25 @@ import { settle } from './shared.mjs';
 export async function workbenchGeometry(page) {
   return page.evaluate(() => {
     const title = getComputedStyle(document.querySelector('.obs-page-title'));
-    const panel = getComputedStyle(document.querySelector('.obs-detail-panel'));
-    const body = getComputedStyle(document.querySelector('.obs-workbench-body'));
-    const rail = document.querySelector('.obs-todo-rail').getBoundingClientRect();
+    const panel = getComputedStyle(document.querySelector('.obs-today-group'));
+    const rows = [...document.querySelectorAll('.obs-today-row')];
     return {
       titleSize: title.fontSize,
       titleLeading: title.lineHeight,
       panelRadius: panel.borderTopLeftRadius,
-      bodyColumns: body.gridTemplateColumns.split(' ').length,
-      railWidth: Math.round(rail.width),
+      rows: rows.map((row) => {
+        const style = getComputedStyle(row);
+        const name = getComputedStyle(row.querySelector('h3'));
+        return {
+          columns: style.gridTemplateColumns.split(' ').length,
+          gap: style.columnGap,
+          padding: style.padding,
+          nameSize: name.fontSize,
+          links: [...row.querySelectorAll('a')].map((link) => link.getBoundingClientRect().height),
+          clipped: [...row.querySelectorAll('h3, .obs-today-action, .obs-today-meta, .obs-today-gaps li')]
+            .some((element) => element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight),
+        };
+      }),
       overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
     };
   });
@@ -21,48 +31,67 @@ export async function workbenchGeometry(page) {
 export function checkWorkbenchGeometry(geometry, viewportWidth) {
   assert.deepEqual([geometry.titleSize, geometry.titleLeading, geometry.panelRadius], ['22px', '28px', '16px']);
   assert.equal(geometry.overflow, false, 'workbench has no horizontal overflow');
-  if (viewportWidth >= 1240) {
-    assert.equal(geometry.bodyColumns, 2);
-    assert.equal(geometry.railWidth, 348);
-  } else {
-    assert.equal(geometry.bodyColumns, 1);
+  const compact = viewportWidth < 900;
+  assert.ok(geometry.rows.length, 'today has visible work');
+  for (const row of geometry.rows) {
+    assert.deepEqual([row.columns, row.gap, row.padding, row.nameSize], [compact ? 1 : 2, compact ? '0px' : '24px', '20px', '16px']);
+    assert.equal(row.clipped, false, 'deliverables, owners and next actions fit their rows');
+    assert.equal(row.links.length, 2, 'each item has a project and one next step');
+    assert.ok(row.links.every((height) => height >= (compact ? 44 : 20)), 'visible project and detail links');
   }
 }
 
 export async function workbenchQueue(page) {
   await page.getByTestId('workbench-frame').waitFor();
-  assert.equal(await page.locator('.obs-kpi').count(), 4, 'workbench has four KPI cells');
-  assert.equal(await page.locator('.obs-workbench-instrument').count(), 1, 'workbench has one verdict instrument');
-  assert.equal(await page.locator('.obs-detail-panel').count(), 1, 'workbench has one detail panel');
-  assert.ok(await page.locator('.obs-chain-node-root').count() <= 1, 'one visible chain has at most one root');
-  if (await page.locator('.obs-chain-node-root').count()) {
-    assert.equal(await page.locator('.obs-chain-node-root .obs-lamp[data-lamp="blocked"]').count(), 1, 'chain root is red');
-  }
-  const geometry = await workbenchGeometry(page);
-  checkWorkbenchGeometry(geometry, page.viewportSize().width);
-  await page.locator('.obs-kpi').first().click();
-  await page.getByTestId('workbench-metric-detail').waitFor();
-  const detailCount = Number(await page.getByTestId('workbench-metric-detail').getAttribute('data-count'));
-  assert.equal(await page.locator('#workbench-metric-detail, [data-testid="workbench-metric-detail"]').locator('.obs-row-item').count(), detailCount,
-    'KPI detail rows equal the number');
-  await page.getByRole('button', { name: /返回工作台|Back to workbench/ }).click();
-  await page.getByRole('tab', { name: /我在等|Waiting on others/ }).click();
+  await settle(page);
+  checkWorkbenchGeometry(await workbenchGeometry(page), page.viewportSize().width);
+  assert.equal(await page.locator('.obs-kpi, .obs-todo-rail, .obs-workbench-instrument').count(), 0);
+  assert.deepEqual(await page.locator('.obs-today-group .obs-section-title').allInnerTexts(),
+    ['等我决定', '可以继续', '还在等待']);
+  assert.deepEqual(await page.locator('.obs-today-row h3').allInnerTexts(), [
+    '空状态检查', '读多写少的查询接口先加缓存层', '导出按钮的权限判断', '订单页面联调', '导出功能',
+  ], 'decisions come first, with one row for each deliverable');
+  assert.match(await page.locator('.obs-today-continue').innerText(), /已指派给你，等你接手/);
+  assert.match(await page.locator('.obs-today-waiting .obs-today-gaps').first().innerText(), /接口第 3 版.*由陈宇提供/);
+  assert.deepEqual(await page.locator('.obs-today-action a').evaluateAll((links) => links.map((link) => link.getAttribute('href'))), [
+    '/inbox?scope=P-001&item=Q-001&kind=decision',
+    '/inbox?scope=P-001&item=A-002&kind=lesson-confirmation',
+    '/inbox?scope=P-001&item=H-001&kind=handoff',
+    '/tasks/T-103?scope=P-001',
+    '/tasks/T-111?scope=P-001',
+  ]);
+  const home = page.url();
+  await page.locator('.obs-today-continue .obs-today-action a').press('Enter');
+  await page.getByTestId('inbox-focus').waitFor();
+  assert.match(await page.getByTestId('inbox-focus').innerText(), /导出按钮的权限判断/);
+  await page.locator('.inbox-page > a').press('Enter');
+  await page.waitForURL(home);
+  // Returning can show rows before the current work recommendations have arrived.
+  await page.locator('[data-testid="workbench-frame"][data-state="data"]').waitFor();
+  await settle(page);
+  await page.locator('.obs-today-waiting .obs-today-action a').first().press('Enter');
+  await page.getByTestId('page-task-detail').waitFor();
+  await settle(page);
+  assert.equal(await page.locator('main h1').innerText(), '订单页面联调');
+  await page.locator('.obs-page-back').press('Enter');
+  await page.waitForURL(home);
+  await page.getByTestId('workbench-frame').waitFor();
   await settle(page);
 }
 
-/* The canonical variant exists so the workbench can be compared with the prototype with
-   every fact known. The server promises are asserted, and so are the page's four KPI
-   numbers: under the canonical variant they must equal the prototype's [2, 1, 2, 3]; a
-   red number assertion means the page or the derivation regressed. */
 export async function recordCanonicalWorkbench(page) {
   await settle(page);
   await page.getByTestId('workbench-frame').waitFor();
-  const pageNumbers = await page.evaluate(() =>
-    [...document.querySelectorAll('.obs-kpis .obs-kpi-value')]
-      .map((element) => (element.textContent ?? '').trim())
-      .map((text) => (/^(\d+)/.exec(text) ?? [])[0] ?? null));
-  assert.deepEqual(pageNumbers, ['2', '1', '2', '3'],
-    'the canonical workbench KPI numbers must equal the prototype [2, 1, 2, 3]');
+  assert.equal(await page.getByTestId('workbench-frame').getAttribute('data-state'), 'data');
+  const switcherHeights = await page.locator('.shell-perspective-option').evaluateAll((options) =>
+    options.map((option) => option.getBoundingClientRect().height));
+  assert.deepEqual(switcherHeights, page.viewportSize().width < 900 ? [44, 44] : [28, 28]);
+  const sectionCounts = await page.locator('.obs-today-group').evaluateAll((groups) =>
+    groups.map((group) => group.querySelectorAll('.obs-today-row').length));
+  assert.deepEqual(sectionCounts, [2, 1, 2], 'decision, continuation and waiting counts');
+  assert.deepEqual(await page.locator('.obs-today-gaps li').allInnerTexts(), [
+    '接口第 3 版：提交与错误反馈 · 通过复核的版本 · 由陈宇提供', '确认导出字段 · 等甲方答复',
+  ]);
   const response = await page.request
     .get(new URL('/api/team/overview-model?project=P-001', page.url()).href);
   assert.equal(response.status(), 200);
@@ -93,8 +122,7 @@ export async function recordCanonicalWorkbench(page) {
     'the demo clock keeps the fixture time of day');
   return {
     route: '/workbench?scope=P-001&perspective=me',
-    prototypeNumbers: [2, 1, 2, 3],
-    pageNumbers,
+    sectionCounts,
     modelReadAtUnixMs: model.read_at_unix_ms,
     modelNowUnixMs: model.input.options.nowUnixMs,
   };
@@ -104,15 +132,28 @@ export default {
   name: 'workbench',
   routeActions: {
     workbench: workbenchQueue,
+    'workbench-denied': async (page) => {
+      await page.getByTestId('state-forbidden').waitFor();
+      assert.equal(await page.locator('.obs-today-row').count(), 0);
+    },
+    'workbench-stale': async (page) => {
+      await page.getByTestId('workbench-ordering-unknown').waitFor();
+      assert.match(await page.getByTestId('workbench-frame').innerText(), /最新进展尚未确认/);
+      assert.equal(await page.getByTestId('workbench-frame').getAttribute('data-state'), 'unknown');
+    },
+    'workbench-all': async (page) => {
+      await page.getByTestId('workbench-frame').waitFor();
+      await settle(page);
+      assert.equal(await page.getByTestId('workbench-frame').getAttribute('data-state'), 'data');
+      assert.equal(await page.locator('.obs-today .obs-page-actions a').count(), 0);
+      await workbenchQueue(page);
+    },
   },
   canonical: {
     reportKey: 'canonicalWorkbenchRecords',
     route: {
       name: 'workbench-canonical',
       path: '/workbench?scope=P-001&perspective=me',
-      // Record the default tab first (where the KPI numbers live), then take the
-      // same queue-and-detail walk the full variant uses, so the shared body checks
-      // see the same settled state they already guard for the full variant.
       run: async (page, recordCanonical) => {
         await settle(page);
         recordCanonical(await recordCanonicalWorkbench(page));

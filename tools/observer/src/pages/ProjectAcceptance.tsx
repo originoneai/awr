@@ -3,7 +3,7 @@ import { Button, Card, List, Pagination, Space, Table, Tag, Typography, theme } 
 import type { TFunction } from 'i18next';
 import { useMemo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useSearchParams } from 'react-router';
+import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { ArtifactReader } from '../components/ArtifactReader';
 import { DeliverySteps, type DeliveryStep } from '../components/DeliverySteps';
 import { FreshnessBadge } from '../components/FreshnessBadge';
@@ -16,6 +16,8 @@ import { Section } from '../components/display/Section';
 import { StatusLamp, type TaskLampState } from '../components/display/StatusTag';
 import { ArrowLeftIcon, ArrowRightIcon, CheckIcon, CircleXIcon, ClockIcon } from '../components/icons/prototype-icons';
 import {
+  acceptanceReadPage,
+  ACCEPTANCE_PAGE_SIZE,
   deriveProjectAcceptance,
   hasDeliveredOutcome,
   normalizeAcceptanceDetail,
@@ -29,6 +31,9 @@ import type { ProjectListModel } from '../components/projects/project-list-model
 import { ObservationForbidden } from '../components/states';
 import { checkLabel, workLabel } from '../core/observation';
 import { formatObservationValue, notProvided } from '../i18n/craft';
+import { deriveDeliveryFacts, humanApprovalForDecision } from '../lib/delivery';
+import { useProjectNavigation } from '../lib/project-navigation';
+import { useMediaQuery } from '../lib/viewport';
 import { isAuthError } from '../lib/api';
 import { readClockOffsetUnixMs, referenceNowUnixMs } from '../lib/display-clock';
 import { asArray, asObject, asText, at } from '../lib/json';
@@ -43,8 +48,6 @@ import { useRevocation } from '../lib/revocation';
 import { taskPath } from '../lib/task-path';
 import type { ReviewRoundsData, TeamFreshness, WorkSnapshotData } from '../lib/types';
 import './ProjectAcceptance.css';
-
-const PAGE_SIZE = 60;
 
 const FAILED_FRESHNESS: TeamFreshness = {
   report_received: { status: 'failed' },
@@ -123,7 +126,10 @@ export function ProjectAcceptance({ project }: { project: string }) {
   const { t, i18n } = useTranslation();
   const language = i18n.language;
   const { token } = theme.useToken();
+  const { open } = useProjectNavigation(project);
+  const location = useLocation();
   const navigate = useNavigate();
+  const compact = useMediaQuery('(max-width: 899px)');
   const { revoked } = useRevocation();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -137,11 +143,12 @@ export function ProjectAcceptance({ project }: { project: string }) {
   const works = overview.data?.works ?? [];
   const requestedWork = searchParams.get('work');
   const activeDetail = normalizeAcceptanceDetail(searchParams.get('detail'));
-  const requestedIndex = requestedWork ? works.findIndex((work) => work.key === requestedWork) : -1;
-  const lastPage = Math.max(1, Math.ceil(works.length / PAGE_SIZE));
-  const requestedPage = validPage(searchParams.get('page'));
-  const page = requestedIndex >= 0 ? Math.floor(requestedIndex / PAGE_SIZE) + 1 : Math.min(requestedPage, lastPage);
-  const visibleWorks = works.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+  // Old links use work-list positions. New pages enumerate likely outcomes first.
+  const legacyPage = searchParams.has('page') && !searchParams.has('outcomePage');
+  const requestedPage = validPage(searchParams.get(legacyPage ? 'page' : 'outcomePage'));
+  const { page, total, knownEmpty, visibleWorks } = useMemo(() => acceptanceReadPage(
+    works, modelData, activeDetail, requestedWork, requestedPage, legacyPage,
+  ), [works, modelData, activeDetail, requestedWork, requestedPage, legacyPage]);
 
   const snapshots = useQueries({
     queries: visibleWorks.map((work) => (
@@ -162,16 +169,20 @@ export function ProjectAcceptance({ project }: { project: string }) {
     }),
   });
 
-  const selectedWork = requestedWork ? visibleWorks.find((work) => work.key === requestedWork) : undefined;
+  const linked = requestedWork && searchParams.getAll('work').length === 1
+    ? works.filter((work) => work.key === requestedWork) : [];
+  const selectedWork = linked.length === 1 ? linked[0] : undefined;
   const selectedSnapshot = useQuery(workSnapshotQueryOptions(
     project, selectedWork?.key ?? '', selectedWork?.workstream_id ?? '', revoked,
   ));
-  const snapshotData = selectedSnapshot?.data?.result.data;
+  const requestedSnapshot = selectedSnapshot.data?.result.data;
+  const snapshotData = requestedSnapshot?.work_id === selectedWork?.key && !selectedSnapshot.isError
+    ? requestedSnapshot : undefined;
   const collaboration = snapshotData?.observation?.collaboration;
   const currentRound = collaboration?.review?.id;
   const selectedRound = searchParams.get('round') ?? currentRound;
   const workId = selectedWork?.key ?? '';
-  const enabled = Boolean(selectedWork);
+  const enabled = Boolean(selectedWork && snapshotData);
 
   const review = useQuery(outcomeQueryOptions(project, 'review.inspect', {
     work_id: workId, review_round_id: selectedRound ?? '',
@@ -179,7 +190,9 @@ export function ProjectAcceptance({ project }: { project: string }) {
   const currentReview = useQuery(outcomeQueryOptions(project, 'review.inspect', {
     work_id: workId, review_round_id: currentRound ?? '',
   }, revoked, enabled && Boolean(currentRound)));
-  const reviewObject = asObject(at(review.data?.result.data, ['review']));
+  const selectedReview = asObject(at(review.data?.result.data, ['review']));
+  const reviewObject = selectedReview?.round_id === selectedRound && selectedReview?.work_id === workId && !review.isError
+    ? selectedReview : null;
   const currentReviewObject = asObject(at(currentReview.data?.result.data, ['review']));
   const evidenceId = asText(reviewObject?.evidence_id);
   const executionId = asText(reviewObject?.execution_id);
@@ -198,8 +211,6 @@ export function ProjectAcceptance({ project }: { project: string }) {
     work_id: workId,
   }, revoked, enabled && Boolean(selectedCompletionId)));
   const delivery = useQuery(outcomeQueryOptions(project, 'delivery.inspect', { work_id: workId }, revoked, enabled));
-  const neutral = useQuery(outcomeQueryOptions(project, 'delivery.neutral.inspect', { work_id: workId }, revoked, enabled));
-  const submission = useQuery(outcomeQueryOptions(project, 'delivery.submission.describe', { work_id: workId }, revoked, enabled));
   const integrationId = collaboration?.integration?.id;
   const integration = useQuery(outcomeQueryOptions(project, 'delivery.integration.inspect', {
     work_id: workId, request_id: integrationId ?? '',
@@ -207,9 +218,6 @@ export function ProjectAcceptance({ project }: { project: string }) {
   const source = useQuery(outcomeQueryOptions(project, 'delivery.source.status', {
     work_id: workId,
   }, revoked, enabled && Boolean(collaboration?.source_state)));
-  const exports = useQuery(outcomeQueryOptions(project, 'delivery.exports', {
-    work_id: workId, limit: 20,
-  }, revoked, enabled));
 
   const derived = useMemo(() => {
     const snapshotsByKey = new Map<string, WorkSnapshotData | undefined>();
@@ -220,20 +228,20 @@ export function ProjectAcceptance({ project }: { project: string }) {
     for (let index = 0; index < visibleWorks.length; index += 1) {
       const work = visibleWorks[index];
       const snapQuery = snapshots[index];
-      if (snapQuery?.data?.result?.data) {
+      if (snapQuery?.data?.result?.data?.work_id === work.key && !snapQuery.isError) {
         snapshotsByKey.set(work.key, snapQuery.data.result.data);
         snapshotStatusByKey.set(work.key, 'ready');
-      } else if (snapQuery?.isError) {
+      } else if (snapQuery?.isError || snapQuery?.isSuccess) {
         snapshotStatusByKey.set(work.key, 'failed');
       } else {
         snapshotStatusByKey.set(work.key, 'loading');
       }
 
       const roundQuery = reviewRoundQueries[index];
-      if (roundQuery?.data?.result?.data) {
+      if (roundQuery?.data?.result?.data?.work_id === work.key && !roundQuery.isError) {
         reviewRoundsByKey.set(work.key, roundQuery.data.result.data);
         reviewRoundsStatusByKey.set(work.key, 'ready');
-      } else if (roundQuery?.isError) {
+      } else if (roundQuery?.isError || roundQuery?.isSuccess) {
         reviewRoundsStatusByKey.set(work.key, isAuthError(roundQuery.error) ? 'forbidden' : 'failed');
       } else if (roundQuery?.isFetching) {
         reviewRoundsStatusByKey.set(work.key, 'loading');
@@ -246,6 +254,8 @@ export function ProjectAcceptance({ project }: { project: string }) {
       projectKey: project,
       overview: overview.data,
       visibleWorks,
+      knownEmpty,
+      overviewFailed: overview.isError,
       snapshotsByKey,
       snapshotStatusByKey,
       snapshotFreshness: selectedSnapshot?.data?.freshness,
@@ -257,6 +267,8 @@ export function ProjectAcceptance({ project }: { project: string }) {
   }, [
     project,
     overview.data,
+    overview.isError,
+    knownEmpty,
     visibleWorks,
     snapshots,
     reviewRoundQueries,
@@ -278,7 +290,7 @@ export function ProjectAcceptance({ project }: { project: string }) {
   if (revoked || isAuthError(overview.error)) return <ObservationForbidden />;
 
   function retryReads() {
-    if (overview.isError) void overview.refetch();
+    if (overview.isError || derived.coverage.overviewPartial) void overview.refetch();
     for (const query of snapshots) if (query.isError) void query.refetch();
     for (const query of reviewRoundQueries) if (query.isError) void query.refetch();
   }
@@ -288,18 +300,21 @@ export function ProjectAcceptance({ project }: { project: string }) {
     next.set('tab', 'acceptance');
     next.set('work', key);
     next.delete('round');
-    const index = works.findIndex((work) => work.key === key);
-    const targetPage = Math.floor(Math.max(0, index) / PAGE_SIZE) + 1;
-    if (targetPage > 1) next.set('page', String(targetPage));
-    else next.delete('page');
-    setSearchParams(next);
+    setSearchParams(next, {
+      replace: Boolean(requestedWork),
+      state: requestedWork ? location.state : { ...location.state, fromOutcomes: project },
+    });
   }
 
   function closeDetail() {
+    if (location.state?.fromOutcomes === project) {
+      navigate(-1);
+      return;
+    }
     const next = new URLSearchParams(searchParams);
     next.delete('work');
     next.delete('round');
-    setSearchParams(next);
+    setSearchParams(next, { replace: true, state: location.state });
   }
 
   function selectFilter(filter: AcceptanceDetailFilter) {
@@ -307,9 +322,11 @@ export function ProjectAcceptance({ project }: { project: string }) {
     next.set('tab', 'acceptance');
     next.delete('work');
     next.delete('round');
+    next.delete('page');
+    next.delete('outcomePage');
     if (filter === 'all') next.delete('detail');
     else next.set('detail', filter);
-    setSearchParams(next);
+    setSearchParams(next, { state: { projectList: location.state?.projectList } });
   }
 
   function selectRound(round: string) {
@@ -317,7 +334,7 @@ export function ProjectAcceptance({ project }: { project: string }) {
     next.set('work', workId);
     if (round === currentRound) next.delete('round');
     else next.set('round', round);
-    setSearchParams(next);
+    setSearchParams(next, { replace: true, state: location.state, preventScrollReset: true });
   }
 
   if (overview.isPending) {
@@ -348,23 +365,21 @@ export function ProjectAcceptance({ project }: { project: string }) {
     );
   }
 
-  // Detail view calculations (preserved verbatim from AWR-OBS-006 / AWR-OBS-042).
+  // Historical review selection only changes the displayed evidence.
   let detailView: ReactNode = null;
   if (selectedWork) {
     const reviewCandidateCurrent = reviewObject?.candidate_current ?? at(reviewObject, ['submission', 'candidate_current']);
-    const currentCandidateCurrent = currentReviewObject?.candidate_current ?? at(currentReviewObject, ['submission', 'candidate_current']);
-    const reportOnly = collaboration?.delivery_required === false
-      && at(currentReviewObject, ['submission', 'delivery_required']) === false
-      && !collaboration?.candidate && !integrationId;
-    const reviewIsCurrent = (currentCandidateCurrent === true
-        || (reportOnly && at(currentReviewObject, ['evidence_provenance', 'review_contract_matches_current']) === true))
-      && at(currentReviewObject, ['evidence_provenance', 'review_contract_matches_current']) === true;
-    const completionData = selectedCompletionId ? completion.data?.result.data : undefined;
-    const completionObject = asObject(completionData?.completion);
-    const completionReceipt = asText(completionObject?.receipt_id);
-    const completionSelected = asText(completionData?.selected_completion_id);
-    const completionReviewRound = at(completionObject, ['approved_by', 'review_round_id']) ?? completionObject?.review_round_id;
-    const completionReviewKind = asText(at(completionObject, ['approved_by', 'independence_kind']));
+    const {
+      completionKnown, completionConfirmed, completionConflict, completionBindingMissing, completionReviewKind,
+      integrationUnknown, integrationIsHistorical, integrationConfirmed, integrationRejected, integrationPrepared,
+      reviewApproved, reviewState, simulatedReview, humanApproval, humanIndependentReview, deliveryComplete,
+    } = deriveDeliveryFacts({
+      snapshot: snapshotData,
+      currentReview: currentReview.isError ? undefined : currentReview.data?.result.data,
+      completion: completion.isError ? undefined : completion.data?.result.data,
+      delivery: delivery.isError ? undefined : delivery.data?.result.data,
+      integration: integration.isError ? undefined : integration.data?.result.data,
+    });
     const completionReviewLabels: Record<string, string> = {
       team_independent: t('outcomeReviews.roles.independent_reviewer'),
       personal_self_review: t('outcomeReviews.roles.author_reviewer'),
@@ -372,28 +387,6 @@ export function ProjectAcceptance({ project }: { project: string }) {
       simulated_member_independent: value('simulated_member_independent', 'independence_kind'),
     };
 
-    const deliveryObject = asObject(at(delivery.data?.result.data, ['delivery']));
-    const deliverySelected = asText(at(deliveryObject, ['awr_acceptance', 'selected_completion_id']));
-    const completionBindingsPresent = [
-      completionObject?.receipt_id, completionData?.selected_completion_id, selectedCompletionId,
-      at(deliveryObject, ['awr_acceptance', 'selected_completion_id']),
-      completionObject?.contract_hash, snapshotData?.contract_hash, currentReviewObject?.contract_hash,
-      completionObject?.evidence_id, currentReviewObject?.evidence_id,
-      completionReviewRound, currentRound, currentReviewObject?.round_id,
-    ].every((binding) => typeof binding === 'string' && binding.trim() !== '')
-      // Human-reviewed reports can explicitly record a null execution.
-      && completionObject != null && Object.hasOwn(completionObject, 'execution_id')
-      && currentReviewObject != null && Object.hasOwn(currentReviewObject, 'execution_id');
-    const completionBindingsMatch = completionReceipt === completionSelected
-      && completionSelected === selectedCompletionId && deliverySelected === completionSelected
-      && completionObject?.contract_hash === snapshotData?.contract_hash
-      && currentReviewObject?.contract_hash === snapshotData?.contract_hash
-      && completionObject?.evidence_id === currentReviewObject?.evidence_id
-      && completionObject?.execution_id === currentReviewObject?.execution_id
-      && completionReviewRound === currentRound && currentReviewObject?.round_id === currentRound
-      && (completionObject?.review_round_id == null || completionObject.review_round_id === completionReviewRound);
-    const completionConflict = Boolean(completionData && completionBindingsPresent && !completionBindingsMatch);
-    const completionBindingMissing = Boolean(completionData && !completionBindingsPresent);
     const integrationData = integration.data?.result.data;
     const observedAt = at(integrationData, ['confirmation', 'envelope', 'record', 'data', 'provenance', 'observed_at_unix_ms']);
     const recordedAt = at(integrationData, ['confirmation', 'envelope', 'record', 'data', 'provenance', 'recorded_at_unix_ms']);
@@ -417,39 +410,18 @@ export function ProjectAcceptance({ project }: { project: string }) {
       ?? [];
 
     const candidatePresent = collaboration?.candidate != null || collaboration?.review != null || currentReviewObject != null;
-    const reviewState = asText(currentReviewObject?.state ?? collaboration?.review?.state);
-    const reviewApproved = reviewState === 'approved' && reviewIsCurrent;
     const reviewIsHistorical = (reviewCandidateCurrent === false && at(reviewObject, ['submission', 'delivery_required']) !== false)
       || at(reviewObject, ['evidence_provenance', 'review_contract_matches_current']) === false;
-    const integrationState = asText(integrationData?.state ?? collaboration?.integration?.state);
-    const integrationOutcome = asText(at(integrationData, ['confirmation', 'envelope', 'record', 'data', 'outcome']));
-    const integrationMatches = Boolean(integrationId) && integrationData?.integration_id === integrationId;
-    const integrationIsCurrent = integrationMatches
-      && collaboration?.integration?.current_binding === true && integrationData?.current_binding === true;
-    const integrationIsHistorical = integrationMatches
-      && collaboration?.integration?.current_binding === false && integrationData?.current_binding === false;
-    const integrationPrepared = Boolean(integrationId) && !integrationIsHistorical;
-    const integrationConfirmed = integrationIsCurrent && integrationData?.confirmation_current === true
-      && integrationState === 'confirmed' && integrationOutcome === 'applied';
-    const integrationRejected = integrationIsCurrent && (integrationState === 'rejected' || integrationOutcome === 'rejected');
-    const integrationUnknown = Boolean(integrationId) && (
-      (!integrationIsCurrent && !integrationIsHistorical)
-      || integrationState === 'unknown'
-      || (integrationIsHistorical && integrationState === 'dispatched')
-      || (integrationIsCurrent && integrationState === 'confirmed' && integrationData?.confirmation_current !== true)
-    );
-    const deliveryComplete = at(deliveryObject, ['awr_acceptance', 'complete']) === true
-      && at(deliveryObject, ['awr_acceptance', 'runtime_state']) === 'completed';
-    const completionKnown = completionBindingsPresent && completionBindingsMatch;
     const snapshotLoading = selectedSnapshot == null || selectedSnapshot.isPending;
-    const snapshotFailed = selectedSnapshot?.isError === true;
+    const snapshotFailed = selectedSnapshot.isError || (selectedSnapshot.isSuccess && !snapshotData);
     const reviewLoading = Boolean(currentRound) && currentReview.isPending;
     const integrationLoading = Boolean(integrationId) && integration.isPending;
     const completionLoading = Boolean(selectedCompletionId) && completion.isPending;
-    const acceptanceLoading = snapshotLoading || reviewLoading || integrationLoading || completionLoading || delivery.isPending;
+    const acceptanceLoading = snapshotLoading || reviewLoading || integrationLoading || completionLoading || (enabled && delivery.isPending);
     const acceptanceUnknown = snapshotFailed || currentReview.isError || integration.isError || completion.isError || delivery.isError || completionBindingMissing;
-    const integrationSatisfied = integrationConfirmed || reportOnly;
-    const completionConfirmed = deliveryComplete && completionKnown && integrationSatisfied && reviewApproved;
+    const showIntegration = collaboration?.delivery_required === true || Boolean(integrationId);
+    const reviewMethod = simulatedReview ? t('acceptance.simulatedReview')
+      : humanIndependentReview ? t('acceptance.humanIndependentReview') : null;
 
     const steps: DeliveryStep[] = [
       {
@@ -477,9 +449,9 @@ export function ProjectAcceptance({ project }: { project: string }) {
           : snapshotFailed || currentReview.isError
             ? t('acceptance.statusUnknown')
             : reviewApproved
-              ? t('acceptance.statusApproved')
-              : reviewState === 'approved' && currentCandidateCurrent == null
-                ? t('acceptance.statusUnknown')
+              ? reviewMethod ? t('projectAcceptance.reviewBy', { method: reviewMethod }) : t('acceptance.statusApproved')
+              : reviewState === 'approved'
+                ? reviewIsHistorical ? t('acceptance.historical') : t('acceptance.statusUnknown')
                 : reviewState === 'open'
                   ? t('acceptance.statusReviewPending')
                   : reviewState
@@ -494,16 +466,14 @@ export function ProjectAcceptance({ project }: { project: string }) {
           ? t('common.loading')
           : snapshotFailed || integration.isError || integrationUnknown
             ? t('acceptance.statusUnknown')
-            : reportOnly
-              ? t('acceptance.integrationNotRequired')
-              : integrationConfirmed
-                ? t('acceptance.statusIntegrated')
-                : integrationRejected
-                  ? t('acceptance.statusIntegrationRejected')
-                  : integrationPrepared
-                    ? t('acceptance.statusIntegrationPending')
-                    : t('acceptance.statusIntegrationNotPrepared'),
-        tone: snapshotLoading || integrationLoading ? 'neutral' : snapshotFailed || integration.isError || integrationUnknown ? 'warning' : reportOnly ? 'neutral' : integrationConfirmed ? 'positive' : integrationRejected ? 'negative' : integrationPrepared ? 'warning' : 'neutral',
+            : integrationConfirmed
+              ? t('acceptance.statusIntegrated')
+              : integrationRejected
+                ? t('acceptance.statusIntegrationRejected')
+                : integrationPrepared
+                  ? t('acceptance.statusIntegrationPending')
+                  : t('acceptance.statusIntegrationNotPrepared'),
+        tone: snapshotLoading || integrationLoading ? 'neutral' : snapshotFailed || integration.isError || integrationUnknown ? 'warning' : integrationConfirmed ? 'positive' : integrationRejected ? 'negative' : integrationPrepared ? 'warning' : 'neutral',
         testId: integrationRejected && !snapshotFailed && !integration.isError ? 'acceptance-integration-rejected' : undefined,
       },
       {
@@ -516,14 +486,15 @@ export function ProjectAcceptance({ project }: { project: string }) {
               ? t('acceptance.statusUnknown')
               : completionConfirmed
                 ? t('acceptance.statusCompleted')
-                : deliveryComplete
+                : deliveryComplete || completionKnown
                   ? t('acceptance.statusCompletionUnconfirmed')
-                  : completionKnown
-                    ? t('acceptance.statusIntegrationPending')
-                    : t('acceptance.noCompletionReceipt'),
+                  : t('acceptance.noCompletionReceipt'),
         tone: completionConflict ? 'negative' : acceptanceUnknown ? 'warning' : acceptanceLoading ? 'neutral' : completionConfirmed ? 'positive' : deliveryComplete || completionKnown ? 'warning' : 'neutral',
         testId: completionConflict ? 'acceptance-completion-conflict' : undefined,
       },
+      // Team's closure receipt does not attest business sign-off or external receipt.
+      { key: 'business', title: t('acceptance.businessConfirmation'), text: t('acceptance.unconfirmed'), tone: 'neutral' },
+      { key: 'external', title: t('acceptance.externalDelivery'), text: t('acceptance.unconfirmed'), tone: 'neutral' },
     ];
 
     const currentVersionText = collaboration?.candidate?.current === false
@@ -555,7 +526,7 @@ export function ProjectAcceptance({ project }: { project: string }) {
               type="button"
               className="acceptance-link-btn"
               data-testid="acceptance-detail-task-link"
-              onClick={() => navigate(taskPath(project, selectedWork.key))}
+              onClick={() => open(taskPath(project, selectedWork.key))}
             >
               {t('projectAcceptance.detailOpenTask')}
               <DisplayIcon icon={ArrowRightIcon} />
@@ -573,7 +544,7 @@ export function ProjectAcceptance({ project }: { project: string }) {
         </div>
 
         <Card size="small" title={selectedTitle}>
-          <DeliverySteps steps={steps} testId="acceptance-evidence-chain" />
+          <DeliverySteps steps={steps.filter((step) => showIntegration || step.key !== 'integration')} testId="acceptance-evidence-chain" />
           {integrationId ? (
             <Space wrap data-testid="acceptance-times">
               <Typography.Text type="secondary">{t('acceptance.externalObserved')} <RecordedTime value={observedAt} /></Typography.Text>
@@ -631,7 +602,7 @@ export function ProjectAcceptance({ project }: { project: string }) {
             ) : null}
             {reviewIsHistorical ? <Tag color="warning">{t('acceptance.historical')}</Tag> : null}
             <Typography.Text type="secondary">{t('acceptance.reviewChangeNote')}</Typography.Text>
-            {selectedRound === currentRound && completionKnown && at(completionObject, ['approved_by', 'independence_kind']) ? (
+            {selectedRound === currentRound && completionKnown && completionReviewKind ? (
               <Typography.Text type="secondary" data-testid="completion-independence">
                 {completionReviewLabels[completionReviewKind ?? ''] ?? t('outcomeReviews.methodUnknown')}
               </Typography.Text>
@@ -644,9 +615,11 @@ export function ProjectAcceptance({ project }: { project: string }) {
                   <>
                     {reviewDecisions.map((decision, index) => (
                       <Space direction="vertical" size={4} key={asText(at(decision, ['decision_id'])) ?? index} data-testid="review-explanation" style={{ width: '100%' }}>
-                        {typeof at(decision, ['human_approval']) === 'boolean' ? (
+                        {humanApprovalForDecision(decision) !== null ? (
                           <Typography.Text type="secondary" data-testid="decision-human-approval">
-                            {t(at(decision, ['human_approval']) === true ? 'acceptance.humanApproved' : 'acceptance.noHumanApproval')}
+                            {humanApprovalForDecision(decision) === false ? t('acceptance.noHumanApproval')
+                              : selectedRound !== currentRound || humanApproval === true ? t('acceptance.humanApproved')
+                                : t('acceptance.unconfirmed')}
                           </Typography.Text>
                         ) : null}
                         <Typography.Text strong>{t('acceptance.reviewReason')}</Typography.Text>
@@ -734,10 +707,8 @@ export function ProjectAcceptance({ project }: { project: string }) {
         {integration.isError ? readError('acceptance-integration-error') : null}
         {source.isError ? readError('acceptance-source-error') : null}
         {delivery.isError ? readError('acceptance-delivery-error') : null}
-        {neutral.isError ? readError('acceptance-connectors-error') : null}
-        {exports.isError ? readError('acceptance-exports-error') : null}
         {selectedSnapshot?.isError ? readError('acceptance-snapshot-error') : null}
-        {selectedSnapshot?.isPending || reviewLoading || (Boolean(evidenceId) && evidence.isPending) || (Boolean(executionId) && execution.isPending) || (Boolean(claimId) && claim.isPending) || completionLoading || integrationLoading || delivery.isPending || neutral.isPending || submission.isPending || (Boolean(collaboration?.source_state) && source.isPending) || exports.isPending ? loadingText : null}
+        {acceptanceLoading || (enabled && ((Boolean(evidenceId) && evidence.isPending) || (Boolean(executionId) && execution.isPending) || (Boolean(claimId) && claim.isPending) || (Boolean(collaboration?.source_state) && source.isPending))) ? loadingText : null}
         {!acceptanceLoading && !acceptanceUnknown && !selectedRound && !selectedCompletionId ? emptyText : null}
       </section>
     );
@@ -753,11 +724,14 @@ export function ProjectAcceptance({ project }: { project: string }) {
   );
   const showUnknown = !coverage.snapshotsLoading && !coverage.allSnapshotsFailed && !isPartial && coverage.hasUnknownFacts;
 
+  const commonUnknownIntegration = showUnknown && visibleRows.length > 1
+    && visibleRows.every((row) => row.integration === 'unknown');
+  const showIntegrationColumn = !commonUnknownIntegration && visibleRows.some((row) => row.integration !== 'not_required');
   const tableRows: DataTableRow[] = visibleRows.map((row) => {
     const titleText = workLabel(row.rawTitle, { language, recordedTitle: true }).text;
-    const submitterText = row.submitterName
-      ? t('projectAcceptance.submittedBy', { name: row.submitterName })
-      : t('projectAcceptance.submitterUnknown');
+    const ownerText = row.ownerName
+      ? t('projectAcceptance.owner', { name: row.ownerName })
+      : t('projectAcceptance.ownerUnknown');
     const reviewMeta = formatReviewMeta(row, t, language);
     const reviewStateLabel = t(`projectAcceptance.roundStates.${row.latestReview.state}`);
 
@@ -769,7 +743,8 @@ export function ProjectAcceptance({ project }: { project: string }) {
       cells: [
         <div>
           <div className="acceptance-task-title">{titleText}</div>
-          <div className="acceptance-sm">{submitterText}</div>
+          <div className="acceptance-sm">{ownerText}</div>
+          {row.hasClosureRecord ? <div className="acceptance-sm">{t('projectAcceptance.closureRecord')}</div> : null}
         </div>,
         formatVersion(row, t),
         row.checks.length > 0 ? (
@@ -797,7 +772,8 @@ export function ProjectAcceptance({ project }: { project: string }) {
           </span>
           {reviewMeta ? <div className="acceptance-review-meta">{reviewMeta}</div> : null}
         </div>,
-        <span className="acceptance-sm">{t(`projectAcceptance.integration.${row.integration}`)}</span>,
+        !showIntegrationColumn || row.integration === 'not_required' ? null
+          : <span className="acceptance-sm">{t(`projectAcceptance.integration.${row.integration}`)}</span>,
       ],
     };
   });
@@ -837,6 +813,14 @@ export function ProjectAcceptance({ project }: { project: string }) {
 
   return (
     <div className="acceptance-page" data-testid="acceptance-page">
+      {requestedWork !== null && !selectedWork ? (
+        <div role="status" className="acceptance-state" data-testid="acceptance-unavailable">
+          {t('projectAcceptance.unavailable')}
+        </div>
+      ) : null}
+
+      {detailView}
+
       {coverage.allSnapshotsFailed ? (
         <Notice
           tone="warning"
@@ -862,7 +846,7 @@ export function ProjectAcceptance({ project }: { project: string }) {
       {showUnknown ? (
         <Notice
           tone="info"
-          title={t('projectAcceptance.unknownTitle')}
+          title={t(commonUnknownIntegration ? 'projectAcceptance.integrationUnconfirmed' : 'projectAcceptance.unknownTitle')}
           className="acceptance-notice"
         >
           <span data-testid="acceptance-unknown">{t('projectAcceptance.unknownDescription')}</span>
@@ -872,14 +856,14 @@ export function ProjectAcceptance({ project }: { project: string }) {
       <p className="acceptance-lead" data-testid="acceptance-lead">
         {coverage.snapshotsLoading ? (
           <span data-testid="acceptance-loading">{t('projectAcceptance.loading')}</span>
-        ) : (
+        ) : coverage.paginated && tableRows.length > 0 ? (
+          <span data-testid="acceptance-partial-page">{t('projectAcceptance.partialPage', { count: tableRows.length })}</span>
+        ) : counts.total.count === null ? null : (
           <>
             {renderLeadCount(
               'all',
               counts.total.count,
-              counts.total.count === null
-                ? t('projectAcceptance.leadTotalUnknown')
-                : t('projectAcceptance.leadTotal', { count: counts.total.count }),
+              t('projectAcceptance.leadTotal', { count: counts.total.count }),
             )}
             <span className="acceptance-lead-rest">
               {sep}
@@ -915,17 +899,30 @@ export function ProjectAcceptance({ project }: { project: string }) {
         ) : tableRows.length > 0 ? (
           <div className="acceptance-table" data-testid="acceptance-table" data-filter={activeDetail}>
             <DataTable
-              columns={[
+              columns={compact ? [{ key: 'outcome' }] : [
                 { key: 'task', title: t('projectAcceptance.columns.task'), width: '26%' },
                 { key: 'version', title: t('projectAcceptance.columns.version'), width: 80 },
                 { key: 'checks', title: t('projectAcceptance.columns.checks') },
                 { key: 'latestReview', title: t('projectAcceptance.columns.latestReview'), width: '26%' },
-                { key: 'integration', title: t('projectAcceptance.columns.integration'), width: 160, hideOnSmall: true },
+                ...(showIntegrationColumn ? [{ key: 'integration', title: t('projectAcceptance.columns.integration'), width: 144 }] : []),
               ]}
-              rows={tableRows}
+              rows={compact ? tableRows.map((row) => ({
+                ...row,
+                cells: [<div className="acceptance-compact">
+                  {row.cells[0]}
+                  {row.cells[1]}
+                  {row.cells[3]}
+                  {row.cells[2]}
+                  {row.cells[4]}
+                </div>],
+              })) : tableRows}
               navigationWidth={36}
               stickyNavigation={false}
             />
+          </div>
+        ) : activeCountSlice.count === null || isPartial ? (
+          <div className="acceptance-empty" role="status" data-testid="acceptance-incomplete">
+            {coverage.paginated ? t('projectAcceptance.emptyPage') : t('projectAcceptance.incomplete')}
           </div>
         ) : (
           <div className="acceptance-empty" data-testid={activeDetail === 'all' ? 'acceptance-empty' : 'acceptance-filter-empty'}>
@@ -933,21 +930,23 @@ export function ProjectAcceptance({ project }: { project: string }) {
           </div>
         )}
 
-        {tableRows.length > 0 && works.length > PAGE_SIZE ? (
+        {total > ACCEPTANCE_PAGE_SIZE ? (
           <div className="acceptance-pagination" data-testid="acceptance-pagination">
             <Pagination
               current={page}
-              total={works.length}
-              pageSize={PAGE_SIZE}
+              total={total}
+              simple={compact}
+              pageSize={ACCEPTANCE_PAGE_SIZE}
               showSizeChanger={false}
               hideOnSinglePage
               onChange={(nextPage) => {
                 const next = new URLSearchParams(searchParams);
-                if (nextPage > 1) next.set('page', String(nextPage));
-                else next.delete('page');
+                const pageKey = legacyPage ? 'page' : 'outcomePage';
+                if (nextPage > 1 || legacyPage) next.set(pageKey, String(nextPage));
+                else next.delete(pageKey);
                 next.delete('work');
                 next.delete('round');
-                setSearchParams(next);
+                setSearchParams(next, { state: { projectList: location.state?.projectList } });
               }}
             />
           </div>
@@ -958,11 +957,9 @@ export function ProjectAcceptance({ project }: { project: string }) {
         </div>
       </Section>
 
-      {detailView}
-
       <footer className="acceptance-coverage-footer" data-testid="acceptance-coverage">
         <div data-testid="acceptance-from-works">
-          {t('projectAcceptance.coverageFromWorks', { count: coverage.snapshotsLoaded, total: works.length })}
+          {t('projectAcceptance.coverageFromWorks', { count: coverage.snapshotsLoaded + coverage.knownEmpty, total: works.length })}
         </div>
         {freshness ? <FreshnessBadge freshness={freshness} /> : null}
       </footer>

@@ -121,6 +121,7 @@ const LIVE_HISTORY_RESPONSE = {
 };
 
 interface DocumentMockOptions {
+  resourcePage?: (query: Record<string, unknown>) => Response | undefined;
   documentsList?: Response | (() => Response);
   documentHistory?: Response | (() => Response);
   sourceContent?: Response | (() => Response);
@@ -137,6 +138,7 @@ function setupDocumentMock(options: DocumentMockOptions = {}) {
   const calls: Array<{ op?: string; query?: Record<string, unknown> }> = [];
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    if (url.includes('/api/team/shell')) return json({ ok: true, source: 'demo', perspective: null });
     if (url.includes('/api/team/projects')) {
       return resolveMock(options.projects, () => json(DEMO_PROJECTS));
     }
@@ -144,6 +146,8 @@ function setupDocumentMock(options: DocumentMockOptions = {}) {
       const parsed = init?.body ? (JSON.parse(String(init.body)) as { query?: Record<string, unknown> }) : {};
       const query = parsed.query ?? {};
       calls.push({ op: typeof query.op === 'string' ? query.op : undefined, query });
+      const resource = options.resourcePage?.(query);
+      if (resource) return resource;
       if (query.op === 'documents.list') {
         return resolveMock(options.documentsList, () => json(makeDocumentsList()));
       }
@@ -251,6 +255,82 @@ describe('DocumentDetailPage', () => {
     await waitFor(() => expect(page.textContent).toContain('订单协作平台的目标'));
     expect(router.state.location.pathname).toBe('/documents/DOC-001');
   });
+
+  it('returns to the original project search after opening a matching document', async () => {
+    setupDocumentMock();
+    const user = userEvent.setup();
+    const { router } = renderApp('/projects/demo?tab=knowledge');
+    const name = i18n.t('projectResources.search');
+    await user.type(await screen.findByRole('searchbox', { name }), '订单{Enter}');
+    await screen.findByRole('tab', { name: i18n.t('projectResources.results') });
+    const locationKey = router.state.location.key;
+    await user.click(await screen.findByTestId('library-open-document-detail'));
+    await screen.findByTestId('document-content-viewer');
+    await user.click(screen.getByRole('button', { name: /返回项目资料/ }));
+    expect((await screen.findByRole<HTMLInputElement>('searchbox', { name })).value).toBe('订单');
+    expect(router.state.location.key).toBe(locationKey);
+  });
+
+  it('restores both result pages and the exact selected document after returning from its detail', async () => {
+    const { calls } = setupDocumentMock({
+      resourcePage(query) {
+        if (query.op === 'lessons.list') return json({ ok: true, result: { data: {
+          items: [{ lesson_id: 'example', stage: 'project', state: 'active',
+            title: query.cursor ? '订单改期经验' : '订单交付经验' }],
+          next_cursor: query.cursor ? null : 'lesson-page-two', truncated: !query.cursor,
+        } } });
+        if (query.op === 'documents.list' && query.search === '订单') return json(query.cursor
+          ? makeDocumentsList([makeDoc({ name: '订单交付', path: 'docs/other.md', document_position: 21 }),
+            makeDoc({ document_position: 22 })])
+          : makeDocumentsList([makeDoc({ name: '订单延期', path: 'docs/deferred.md' })], true));
+      },
+    });
+    const { router } = renderApp('/projects/demo?tab=knowledge');
+    const user = userEvent.setup();
+    const search = await screen.findByRole('searchbox', { name: i18n.t('projectResources.search') });
+    await user.type(search, '订单{Enter}');
+    await user.click(await screen.findByRole('button', { name: i18n.t('knowledge.nextDocuments') }));
+    await user.click(await screen.findByRole('button', { name: /订单协作平台的目标/ }));
+    await user.click(await screen.findByRole('button', { name: i18n.t('projectResources.next') }));
+    await screen.findByText('订单改期经验');
+    const listUrl = router.state.location.search;
+    expect(decodeURIComponent(listUrl)).not.toMatch(/订单|cursor-2|lesson-page-two/);
+    await user.click(screen.getByTestId('library-open-document-detail'));
+    await screen.findByTestId('document-content-viewer');
+    const beforeReturn = calls.length;
+    await user.click(screen.getByRole('button', { name: /返回项目资料/ }));
+    await screen.findByText('订单改期经验');
+    const selected = await screen.findByRole('button', { name: /订单协作平台的目标/ });
+    expect(selected.getAttribute('aria-pressed')).toBe('true');
+    expect(router.state.location.search).toBe(listUrl);
+    expect(calls.slice(beforeReturn).map((call) => call.query?.cursor)).toEqual(expect.arrayContaining(['lesson-page-two', 'cursor-2']));
+    expect(screen.queryByText('订单交付经验')).toBeNull();
+    await user.click(screen.getByRole('button', { name: i18n.t('knowledge.previousDocuments') }));
+    await screen.findByRole('button', { name: /订单延期/ });
+    expect(screen.getByText('订单改期经验')).toBeTruthy();
+  });
+
+  it('waits for the project of an unscoped bookmark and retains the document path', async () => {
+    const { calls } = setupDocumentMock();
+    const { router } = renderApp('/documents/alpha?path=docs%2Falpha.md');
+    const link = await screen.findByRole('link', { name: 'Docs stream' });
+    expect(calls.some(({ op }) => op === 'documents.list')).toBe(false);
+    await userEvent.click(link);
+    await screen.findByTestId('document-content-viewer');
+    expect(new URLSearchParams(router.state.location.search).get('scope')).toBe('docs');
+    expect(new URLSearchParams(router.state.location.search).get('path')).toBe('docs/alpha.md');
+  });
+
+  it.each(['/documents/alpha?scope=demo', '/documents/alpha?scope=demo&path=alpha', '/documents/1?scope=demo'])(
+    'does not replace an ambiguous or missing target with a similarly named document for %s', async (path) => {
+      const { calls } = setupDocumentMock({
+        documentsList: () => json(makeDocumentsList([makeDoc(), makeDoc({ document_position: 2, path: 'rules/alpha.md' })])),
+      });
+      renderApp(path);
+      await screen.findByTestId('document-not-found');
+      expect(calls.some(({ op }) => op === 'source.content' || op === 'document.history')).toBe(false);
+    },
+  );
 
   it('handles demo mode cleanly when document.history returns Unsupported and matches by stem', async () => {
     setupDocumentMock({

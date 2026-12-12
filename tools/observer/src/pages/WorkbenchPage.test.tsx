@@ -1,12 +1,13 @@
 import { QueryClientProvider } from '@tanstack/react-query';
-import { render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { OVERVIEW_PARTS, type OverviewInput } from '../core/overview';
 import i18n from '../i18n';
 import { CraftThemeProvider } from '../components/CraftThemeProvider';
 import { DisplayTimeZoneProvider } from '../lib/display-clock';
-import { defaultVisibleText, findForbiddenVisibleText } from '../lib/human-language-guard';
+import { readWorkSuggestions } from '../components/workbench/today-queries';
 import { PerspectiveProvider } from '../lib/perspective/PerspectiveProvider';
 import { unknownPerspectiveFacts } from '../lib/perspective/types';
 import { createAppQueryClient, revokeObservationReads } from '../lib/queries';
@@ -18,10 +19,14 @@ import { WorkbenchPage } from './WorkbenchPage';
 
 const PROJECT = { key: 'demo', title: 'Synthetic Project', role: 'developer' };
 
-function responseFor(input: OverviewInput) {
+function responseFor(source: OverviewInput, key = 'demo') {
+  const input = structuredClone(source);
+  input.tasks = { ...input.tasks, items: input.tasks.items?.map((item) => ({ ...item, projectId: key })) ?? [] };
+  input.approvals = { ...input.approvals, items: input.approvals.items?.map((item) => ({ ...item, projectId: key })) ?? [] };
+  input.options.views = { ...input.options.views, me: { personId: input.options.views?.me?.personId, projectId: key } };
   return {
     ok: true,
-    project: 'demo',
+    project: key,
     read_at_unix_ms: input.options.nowUnixMs,
     input,
     coverage: Object.fromEntries(OVERVIEW_PARTS.map((part) => [part, {
@@ -31,7 +36,7 @@ function responseFor(input: OverviewInput) {
     }])),
     freshness: {
       report_received: { status: 'not_measured' },
-      authoritative: { status: 'measured', at_unix_ms: input.options.nowUnixMs },
+      authoritative: { status: 'measured', project_revision: '42', at_unix_ms: input.options.nowUnixMs },
       page_read: { status: 'measured', at_unix_ms: input.options.nowUnixMs },
     },
   };
@@ -49,12 +54,12 @@ function emptyInput() {
   });
 }
 
-function renderWorkbench(queryClient = createAppQueryClient({ retry: false }), pinnedZone: string | null = null) {
+function renderWorkbench(queryClient = createAppQueryClient({ retry: false }), pinnedZone: string | null = null, entry = '/workbench') {
   const utils = render(
     <QueryClientProvider client={queryClient}>
       <CraftThemeProvider>
         <RevocationProvider>
-          <MemoryRouter initialEntries={['/workbench']}>
+          <MemoryRouter initialEntries={[entry]}>
             <ScopeProvider>
               <PerspectiveProvider facts={unknownPerspectiveFacts()}>
                 <DisplayTimeZoneProvider timeZone={pinnedZone}>
@@ -70,9 +75,22 @@ function renderWorkbench(queryClient = createAppQueryClient({ retry: false }), p
   return { queryClient, ...utils };
 }
 
+function suggestions(overrides: Record<string, unknown> = {}) {
+  return {
+    ok: true, result: {
+      project_revision: '42', protocol_version: 1,
+      data: {
+        identity: { person_id: 'person-a' }, items: [], next_cursor: null, execution_authorized: false,
+        coverage: { items_complete: true, resume_complete: true }, ...overrides,
+      },
+    },
+  };
+}
+
 function stubModel(input: OverviewInput, extra: Record<string, unknown> = {}) {
   return stubFetch({
     '/api/team/overview-model': { ...responseFor(input), ...extra },
+    '/api/team/read': suggestions(),
     '/api/team/projects': { ok: true, projects: [PROJECT] },
   });
 }
@@ -87,13 +105,12 @@ describe('WorkbenchPage seven read states in Chinese and English', () => {
     stubModel(myWorkInput());
     const populated = renderWorkbench();
     expect(await screen.findByTestId('workbench-frame')).toBeTruthy();
-    expect(screen.getByTestId('workbench-frame').getAttribute('data-state')).toBe('data');
-    expect(screen.getByTestId('freshness-badge')).toBeTruthy();
+    await waitFor(() => expect(screen.getByTestId('workbench-frame').getAttribute('data-state')).toBe('data'));
     populated.unmount();
 
     stubModel(emptyInput());
     const empty = renderWorkbench();
-    expect((await screen.findByTestId('workbench-frame')).getAttribute('data-state')).toBe('empty');
+    await waitFor(() => expect(screen.getByTestId('workbench-frame').getAttribute('data-state')).toBe('empty'));
     expect(screen.getAllByTestId('obs-empty-state').length).toBeGreaterThan(0);
     empty.unmount();
 
@@ -109,47 +126,6 @@ describe('WorkbenchPage seven read states in Chinese and English', () => {
     expect((await screen.findByTestId('workbench-frame')).getAttribute('data-state')).toBe('unknown');
     expect(screen.getByTestId('workbench-ordering-unknown')).toBeTruthy();
     unknown.unmount();
-  });
-
-  it.each([
-    [20_000, '刚刚'],
-    [5 * 60_000, '5 分钟前'],
-  ])('reads the generated source age against the clock at render, %i ms after the read', async (afterReadMs, expected) => {
-    const input = myWorkInput();
-    // The reply carries page_read.at_unix_ms equal to read_at_unix_ms, so a reference taken from the reply would
-    // make every page read 刚刚 however old the read is; the reference is the clock at render, like the activity page.
-    stubModel(input);
-    vi.useFakeTimers({ toFake: ['Date'] });
-    try {
-      vi.setSystemTime(input.options.nowUnixMs + afterReadMs);
-      renderWorkbench();
-      expect(await screen.findByTestId('workbench-frame')).toBeTruthy();
-      expect(screen.getByText(`按你名下的任务和 Agent 的报告算出 · ${expected}`)).toBeTruthy();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it.each([
-    ['a derivation clock ten minutes ahead of the read', -10 * 60_000],
-    ['a fixture clock a day and a half behind the read, like the canonical demo', 36 * 60 * 60_000],
-  ])('counts the source line from the read itself with %s', async (_case, readAfterNowMs) => {
-    const input = myWorkInput();
-    // The display clock rides the reply's derivation clock, so a displayed age is the real time
-    // since the read: five minutes after the read the byline says five minutes, whichever side of
-    // the read the derivation clock sits. A fixture clock behind the read must not turn the read
-    // moment into a date in the future (it printed the real clock's date instead of 刚刚).
-    const readAt = input.options.nowUnixMs + readAfterNowMs;
-    stubModel(input, { read_at_unix_ms: readAt });
-    vi.useFakeTimers({ toFake: ['Date'] });
-    try {
-      vi.setSystemTime(readAt + 5 * 60_000);
-      renderWorkbench();
-      expect(await screen.findByTestId('workbench-frame')).toBeTruthy();
-      expect(screen.getByText('按你名下的任务和 Agent 的报告算出 · 5 分钟前')).toBeTruthy();
-    } finally {
-      vi.useRealTimers();
-    }
   });
 
   it.each([
@@ -200,28 +176,6 @@ describe('WorkbenchPage seven read states in Chinese and English', () => {
     }
   });
 
-  it('formats the generated source line in the deployment\'s pinned display zone', async () => {
-    const input = myWorkInput();
-    // Three hours after the read the byline is a same-day calendar time, and its wall-clock
-    // reading depends on the zone: UTC+14 and UTC-11 read twenty-five hours apart.
-    stubModel(input);
-    const wallClock = (zone: string) => new Intl.DateTimeFormat('en-GB', {
-      timeZone: zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-    }).format(input.options.nowUnixMs);
-    vi.useFakeTimers({ toFake: ['Date'] });
-    try {
-      vi.setSystemTime(input.options.nowUnixMs + 3 * 60 * 60_000);
-      for (const zone of ['Pacific/Kiritimati', 'Pacific/Pago_Pago']) {
-        const view = renderWorkbench(createAppQueryClient({ retry: false }), zone);
-        expect(await screen.findByTestId('workbench-frame')).toBeTruthy();
-        expect(screen.getByText(`按你名下的任务和 Agent 的报告算出 · 今天 ${wallClock(zone)}`)).toBeTruthy();
-        view.unmount();
-      }
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it('ages the frame\'s rows against the display clock, not the read\'s answer moment', async () => {
     const input = myWorkInput();
     // The read answered three days after the derivation clock it carries, and real time is twenty
@@ -233,7 +187,7 @@ describe('WorkbenchPage seven read states in Chinese and English', () => {
       vi.setSystemTime(input.options.nowUnixMs + 3 * 86_400_000 + 20_000);
       renderWorkbench();
       expect(await screen.findByTestId('workbench-frame')).toBeTruthy();
-      expect(screen.getAllByText('1 分钟前').length).toBeGreaterThan(0);
+      expect(screen.getAllByText(/上次汇报 · 1 分钟前/).length).toBeGreaterThan(0);
       expect(screen.queryByText('3 天前')).toBeNull();
     } finally {
       vi.useRealTimers();
@@ -251,7 +205,7 @@ describe('WorkbenchPage seven read states in Chinese and English', () => {
     }));
     const loading = renderWorkbench();
     expect(await screen.findByTestId('workbench-loading')).toBeTruthy();
-    expect(screen.getByTestId('freshness-badge')).toBeTruthy();
+    expect(screen.queryByTestId('obs-empty-state')).toBeNull();
     loading.unmount();
 
     stubFetch({
@@ -270,7 +224,7 @@ describe('WorkbenchPage seven read states in Chinese and English', () => {
     const { queryClient } = renderWorkbench();
     expect(await screen.findByTestId('workbench-frame')).toBeTruthy();
     const callsBefore = vi.mocked(fetch).mock.calls.length;
-    revokeObservationReads(queryClient);
+    act(() => { revokeObservationReads(queryClient); });
     expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
     expect(screen.queryByTestId('workbench-frame')).toBeNull();
     expect(document.body.textContent).not.toContain('Synthetic mine-running');
@@ -299,91 +253,112 @@ describe('project scope selection', () => {
     expect(String(modelCall?.[0])).toContain('project=demo');
   });
 
-  it('asks for one project instead of fanning out across several projects', async () => {
+  it('shows same-id work in distinct projects without a picker or default project', async () => {
     stubFetch({
-      '/api/team/shell': { ok: true, source: 'live', perspective: null },
-      '/api/team/projects': {
-        ok: true,
-        can_create_project: true,
-        projects: [PROJECT, { key: 'second', title: 'Second Synthetic Project' }],
-      },
+      '/api/team/projects': { ok: true, projects: [PROJECT, { key: 'second', title: 'Another project' }] },
+      'overview-model?project=demo': responseFor(myWorkInput()),
+      'overview-model?project=second': responseFor(myWorkInput(), 'second'),
+      '/api/team/read': suggestions(),
     });
     renderWorkbench();
-    const picker = await screen.findByTestId('workbench-select-project');
-    expect(picker).toBeTruthy();
-    expect(screen.queryByTestId('freshness-badge')).toBeNull();
-    expect(screen.getAllByTestId('workbench-project-choice').length).toBe(2);
-    expect(screen.getByRole('link', { name: '去选择项目' })).toBeTruthy();
-    expect(screen.getByTestId('create-project-trigger')).toBeTruthy();
-    expect(findForbiddenVisibleText(defaultVisibleText(picker))).toEqual([]);
-    expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).includes('/api/team/overview-model'))).toBe(false);
+    await waitFor(() => expect(screen.queryAllByText('Synthetic mine-decision').length).toBe(2));
+    await userEvent.setup().click(await screen.findByRole('button', { name: '再显示 4 项' }));
+    expect(screen.getAllByText('Synthetic mine-running')).toHaveLength(2);
+    expect(screen.queryByTestId('workbench-select-project')).toBeNull();
+    const paths = screen.getAllByRole('link', { name: /Which synthetic option/ })
+      .map((link) => link.getAttribute('href'));
+    expect(paths).toEqual([
+      '/inbox?scope=demo&item=decision-mine-decision&kind=decision',
+      '/inbox?scope=second&item=decision-mine-decision&kind=decision',
+    ]);
   });
 
-  it('shows quick navigation actions in calm state when no items are waiting for the viewer', async () => {
-    const base = myWorkInput();
-    stubModel({
-      ...base,
-      decisions: { coverage: 'complete', items: [] },
-      reviewRounds: { coverage: 'complete', items: [] },
-      handoffs: { coverage: 'complete', items: [] },
-      approvals: { coverage: 'complete', items: [] },
+  it('respects an explicit scope and never falls back to the sole readable project', async () => {
+    const calls = stubModel(myWorkInput());
+    renderWorkbench(undefined, null, '/workbench?scope=no-such-project');
+    expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
+    expect(calls.mock.calls.some(([url]) => String(url).includes('overview-model'))).toBe(false);
+  });
+
+  it('keeps other projects readable on a local denial and never shows the denied name', async () => {
+    stubFetch({
+      '/api/team/projects': { ok: true, projects: [PROJECT, { key: 'second', title: 'Restricted project' }] },
+      'overview-model?project=demo': responseFor(myWorkInput()),
+      'overview-model?project=second': { ok: false, error: { code: 'Forbidden', message: 'Server detail' } },
+      '/api/team/read': suggestions(),
     });
     renderWorkbench();
-    expect(await screen.findByTestId('workbench-frame')).toBeTruthy();
-    const actions = screen.getByTestId('workbench-quick-actions');
-    expect(actions.textContent).toContain('查看项目任务');
-    expect(actions.textContent).toContain('接入我的 Agent');
-    expect(actions.textContent).toContain('浏览全部项目');
+    expect(await screen.findByText('Synthetic mine-running')).toBeTruthy();
+    expect(await screen.findByText(/部分项目已无法查看/)).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/Server detail|Restricted project|今天没有/);
   });
 
+  it('fails closed on an unexpected project response and retries the read only', async () => {
+    const user = userEvent.setup();
+    stubModel(myWorkInput(), { project: 'another' });
+    renderWorkbench();
+    const retry = await screen.findByRole('button', { name: '重新读取' });
+    expect(screen.queryByText('Synthetic mine-running')).toBeNull();
+    const calls = stubModel(myWorkInput());
+    await user.click(retry);
+    expect(await screen.findByText('Synthetic mine-running')).toBeTruthy();
+    expect(calls.mock.calls.some(([url]) => String(url).includes('/command'))).toBe(false);
+  });
+
+  it('never gives an all-clear on a partial, stale or unidentifiable read', async () => {
+    for (const scenario of ['stale', 'identity', 'unread']) {
+      const input = emptyInput();
+      if (scenario === 'identity') input.options.views!.me!.personId = null;
+      if (scenario === 'unread') input.approvals = { coverage: 'unread', reason: 'permission-restricted' };
+      stubModel(input, scenario === 'stale' ? { freshness: { authoritative: { status: 'stale' } } } : {});
+      const view = renderWorkbench();
+      expect(await screen.findByTestId('workbench-frame')).toBeTruthy();
+      expect(screen.queryByTestId('obs-empty-state')).toBeNull();
+      expect(document.body.textContent).not.toContain('今天没有需要你处理的事');
+      view.unmount();
+    }
+  });
+
+  it('uses the bound project and identity when the service suggests available work', async () => {
+    const input = emptyInput();
+    input.tasks = { coverage: 'complete', items: [{ id: 'draft', ownerPersonId: null, title: 'Write a guide' }] };
+    stubFetch({
+      '/api/team/projects': { ok: true, projects: [PROJECT] },
+      '/api/team/overview-model': responseFor(input),
+      '/api/team/read': suggestions({ items: [{
+        work_id: 'draft', suggested_action: 'try_claim', dependency_blocked: false, navigation: 'prepare',
+        responsibility: { relation: 'pool', owner: null, member_person_id: 'person-a', coordination_allowed_advisory: true,
+          current_executor_matches_client: true },
+      }] }),
+    });
+    renderWorkbench();
+    expect(await screen.findByText('Write a guide')).toBeTruthy();
+    expect(screen.getByText(/可请助手尝试认领/)).toBeTruthy();
+    expect(screen.queryByRole('button')).toBeNull();
+    const body = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith('/read'))?.[1]?.body;
+    expect(JSON.parse(String(body))).toEqual({
+      project: 'demo', query: { op: 'work.next', limit: 50, protocol_version: 1 },
+    });
+  });
 });
 
-describe('member identity from the composition only', () => {
-  function expectNoWorkNextRead() {
-    const workNextCalls = vi.mocked(fetch).mock.calls.filter(([input]) => String(input).includes('/api/team/read'));
-    expect(workNextCalls).toEqual([]);
-  }
-
-  it('uses a supplied id that matches a member and never issues a second identity read', async () => {
-    stubModel(myWorkInput());
-    const { container } = renderWorkbench();
-    expect(await screen.findByTestId('workbench-frame')).toBeTruthy();
-    expect(screen.queryByText('当前成员还不能确定')).toBeNull();
-    expect(container.querySelectorAll('.obs-chain-node-root').length).toBeGreaterThan(0);
-    expectNoWorkNextRead();
-  });
-
-  it('keeps a supplied id that matches no member unknown and draws no chains', async () => {
-    const base = myWorkInput();
-    const input = {
-      ...base,
-      options: {
-        ...base.options,
-        views: { ...base.options.views, me: { personId: 'person-missing', projectId: 'project-one' } },
-      },
-    };
-    stubModel(input);
-    const { container } = renderWorkbench();
-    expect(await screen.findByTestId('workbench-frame')).toBeTruthy();
-    expect(screen.getByText('当前成员还不能确定')).toBeTruthy();
-    expect(container.querySelectorAll('.obs-chain-node').length).toBe(0);
-    expectNoWorkNextRead();
-  });
-
-  it('keeps an absent id unknown and draws no chains or identity fallback', async () => {
-    const base = myWorkInput();
-    const input = {
-      ...base,
-      options: {
-        ...base.options,
-        views: { ...base.options.views, me: { personId: null, projectId: 'project-one' } },
-      },
-    };
-    stubModel(input);
-    const { container } = renderWorkbench();
-    expect(await screen.findByTestId('workbench-frame')).toBeTruthy();
-    expect(screen.getByText('当前成员还不能确定')).toBeTruthy();
-    expect(container.querySelectorAll('.obs-chain-node').length).toBe(0);
-    expectNoWorkNextRead();
+describe('navigation coverage', () => {
+  it('follows an empty first page with a cursor and never mixes identities or project revisions', async () => {
+    const start = suggestions({ items: [], next_cursor: 'second', coverage: { items_complete: false, resume_complete: true } });
+    for (const scenario of ['stable', 'identity', 'revision', 'cursor-loop']) {
+      const end = suggestions({
+        items: [{ work_id: 'later' }], coverage: { items_complete: false, resume_complete: true },
+        identity: { person_id: scenario === 'identity' ? 'other' : 'person-a' },
+        next_cursor: scenario === 'cursor-loop' ? 'second' : null,
+      });
+      if (scenario === 'revision') end.result.project_revision = '43';
+      const calls = vi.fn().mockResolvedValueOnce(Response.json(start)).mockResolvedValueOnce(Response.json(end));
+      vi.stubGlobal('fetch', calls);
+      const result = await readWorkSuggestions('demo', 'person-a', '42', new AbortController().signal);
+      expect(calls).toHaveBeenCalledTimes(2);
+      expect(result.complete).toBe(scenario === 'stable');
+      if (scenario === 'stable') expect(result.items).toEqual([{ work_id: 'later' }]);
+      if (scenario === 'identity' || scenario === 'revision') expect(result.items).toEqual([]);
+    }
   });
 });

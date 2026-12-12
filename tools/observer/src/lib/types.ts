@@ -54,6 +54,7 @@ export interface TeamAuthSessionResponse {
 export interface TeamProjectsResponse {
   ok: boolean;
   projects: TeamProject[];
+  browser_access?: boolean;
   session?: { session_id: string; expires_at_ms: number; created_at_ms?: number; last_seen_ms?: number };
   view?: string;
   can_create_project?: boolean;
@@ -121,6 +122,9 @@ export interface TeamOverviewResponse {
     business_roles?: string[];
     can_manage_members?: boolean;
     can_read_project_audit?: boolean;
+    person_id?: string | null;
+    person_display_name?: string | null;
+    project_actions?: string[];
     membership_action_ceiling?: string[];
   };
   mcp_url?: string;
@@ -590,13 +594,22 @@ export type WorkNavigation =
   | 'prepare';
 
 export interface WorkNextItem {
+  /** Advisory only. A historical prepare response does not establish availability. */
+  suggested_action?: 'resume' | 'accept_assignment' | 'try_claim' | 'observe' | 'handoff_required'
+    | 'waiting_dependency' | 'waiting_external' | 'recovery_required' | 'waiting_admission' | 'waiting_context';
+  dependency_blocked?: boolean;
+  definition_state?: string;
   navigation: WorkNavigation;
   work_id: string;
   workstream_id: string;
   state: 'claimed' | null;
   title: string;
   responsibility: {
-    relation: 'owned_by_me' | 'pool';
+    relation: 'owned_by_me' | 'pool' | 'assigned_to_me' | 'owned_by_other' | 'assigned_to_other'
+      | 'responsibility_pending' | 'handoff_required';
+    member_person_id?: string | null;
+    current_executor_matches_client?: boolean;
+    coordination_allowed_advisory?: boolean;
     owner: string | null;
     version: string;
   };
@@ -612,7 +625,8 @@ export interface WorkResumeItem {
 }
 
 export interface WorkNextData {
-  identity: { actor_id: string; role: string; business_roles: string[] };
+  identity: { actor_id: string; role: string; business_roles: string[]; person_id?: string | null };
+  coverage?: { items_complete: boolean; resume_complete: boolean };
   items: WorkNextItem[];
   resume: WorkResumeItem[];
   next_cursor: unknown;

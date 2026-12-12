@@ -3,7 +3,7 @@ import { Button } from 'antd';
 import type { TFunction } from 'i18next';
 import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useSearchParams } from 'react-router';
+import { useLocation, useSearchParams } from 'react-router';
 import { DependencyObservations } from '../components/DependencyObservations';
 import { FreshnessBadge } from '../components/FreshnessBadge';
 import { RecordedTime } from '../components/RecordedTime';
@@ -42,6 +42,7 @@ import {
   overviewQueryOptions,
   readQueryDefaults,
 } from '../lib/queries';
+import { useProjectNavigation } from '../lib/project-navigation';
 import { useRevocation } from '../lib/revocation';
 import { taskPath } from '../lib/task-path';
 import type { HandoffListData, TeamFreshness, TeamReadResponse } from '../lib/types';
@@ -399,7 +400,8 @@ function ProjectHandoffsView({
 export function ProjectDependencies({ project }: { project: string }) {
   const { t, i18n } = useTranslation();
   const language = i18n.language;
-  const navigate = useNavigate();
+  const { open } = useProjectNavigation(project);
+  const location = useLocation();
   const { revoked } = useRevocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const [cursors, setCursors] = useState<Array<string | null>>([null]);
@@ -442,7 +444,7 @@ export function ProjectDependencies({ project }: { project: string }) {
       if (value === null) next.delete(key);
       else next.set(key, value);
     }
-    setSearchParams(next);
+    setSearchParams(next, { state: { ...location.state, projectList: { ...location.state?.projectList, first: false } } });
   }
 
   function setView(nextView: DependenciesView) {
@@ -451,15 +453,15 @@ export function ProjectDependencies({ project }: { project: string }) {
   }
 
   function openTask(workId: string) {
-    navigate(taskPath(project, workId));
+    open(taskPath(project, workId));
   }
 
   function openPerson(personId: string) {
-    navigate(`/${PERSON_ROUTE_BASE}/${encodeURIComponent(personId)}?${scopeQuery}`);
+    open(`/${PERSON_ROUTE_BASE}/${encodeURIComponent(personId)}?${scopeQuery}`);
   }
 
   function openGoal(goalId: string) {
-    navigate(`/goals/${encodeURIComponent(goalId)}?${scopeQuery}`);
+    open(`/goals/${encodeURIComponent(goalId)}?${scopeQuery}`);
   }
 
   function openPlan() {
@@ -467,7 +469,7 @@ export function ProjectDependencies({ project }: { project: string }) {
     next.set('tab', 'plan');
     next.delete('view');
     next.delete('chain');
-    setSearchParams(next);
+    setSearchParams(next, { state: { ...location.state, projectList: { ...location.state?.projectList, first: false } } });
   }
 
   function retryFailed() {

@@ -1,21 +1,9 @@
-/**
- * The cross-project inbox read model (AWR-PPO-030): the waits that really sit with one
- * member — decisions they can answer, plan breakdowns awaiting their approval, work
- * assigned to them and not yet accepted, and candidate lessons awaiting their
- * confirmation. Chain blockers (review queues, upstream dependencies, outside parties)
- * never enter the inbox; they stay on the chain views.
- *
- * Pure derivation over already-read overview models; no I/O, no wall clock, no identity
- * guesses. The viewer is only ever `options.views.me.personId` — never an actor id, an
- * owner field, or any other plane.
- */
 import { deriveOverview, OVERVIEW_PARTS } from '../core/overview';
 import type { DerivedTask, DerivedWait, OverviewInput, OverviewPart, OverviewTask, PersonRef } from '../core/overview';
-import type { HandbackKind } from '../i18n/handback';
 import { taskPath } from './task-path';
 import type { PlaneFreshness, TeamFreshness, TeamOverviewModelResponse } from './types';
 
-export type InboxKind = HandbackKind;
+export type InboxKind = 'decision' | 'answer' | 'review' | 'assignment' | 'plan-approval' | 'lesson';
 export type InboxBasisTone = 'ok' | 'bad' | 'info';
 
 /** A basis fact the page words through the vocabulary; never a raw record. */
@@ -36,7 +24,7 @@ export interface InboxEntry {
   kind: InboxKind;
   /** True when this entry waits for the viewer; only those enter the queue. */
   mine: boolean;
-  /** Untrusted display text from the records; the page owns fallbacks and truncation. */
+  /** Untrusted display text from the records. */
   title: string | null;
   /** A recorded focus description, when the composed read supplies one; the page otherwise uses its template. */
   description: string | null;
@@ -65,7 +53,7 @@ export interface InboxEntry {
   /** Owner of the task a decision waits on; used to tell an answer from a decision. */
   taskOwner: PersonRef | null;
   basis: InboxBasisItem[];
-  /** The derived wait, present for the answer and decision kinds. */
+  /** The derived decision or review, when present. */
   wait: DerivedWait | null;
 }
 
@@ -108,8 +96,11 @@ export function isUsableInboxModel(value: unknown): value is TeamOverviewModelRe
   const input = model.input as Partial<Record<OverviewPart, unknown>> & { options?: unknown } | undefined;
   if (input == null || typeof input !== 'object') return false;
   for (const part of OVERVIEW_PARTS) {
-    const slice = input[part] as { coverage?: unknown } | undefined;
-    if (slice == null || typeof slice !== 'object' || typeof slice.coverage !== 'string') return false;
+    const slice = input[part] as { coverage?: unknown; items?: unknown } | undefined;
+    if (slice == null || typeof slice !== 'object') return false;
+    if (slice.coverage === 'unread') continue;
+    if (slice.coverage !== 'complete' && slice.coverage !== 'partial') return false;
+    if (!Array.isArray(slice.items) || slice.items.some((item) => item == null || typeof item !== 'object')) return false;
   }
   const options = input.options as { nowUnixMs?: unknown; stalledAfterDays?: unknown } | undefined;
   return options != null && typeof options === 'object'
@@ -201,29 +192,39 @@ function projectEntries(model: TeamOverviewModelResponse, projectName: string | 
   const clockOffsetUnixMs = Number.isFinite(model.read_at_unix_ms)
     ? input.options.nowUnixMs - model.read_at_unix_ms : 0;
   const projectKey = validId(model.project) ?? '';
-  const viewerPersonId = validId(input.options.views?.me?.personId);
+  const viewer = input.options.views?.me;
+  const viewerPersonId = validId(viewer?.personId);
+  if (!projectKey || !viewerPersonId || viewer?.projectId !== projectKey) {
+    return { entries: [], pendingPlanesIncomplete: true, pendingPlanesAllUnread: true };
+  }
   const members = input.members.coverage === 'unread' ? [] : input.members.items;
   const tasksById = new Map<string, DerivedTask>();
   for (const task of derived.tasks) {
     if (task.id != null && !tasksById.has(task.id)) tasksById.set(task.id, task);
   }
   const inputTaskById = new Map<string, OverviewTask>();
+  const entries: InboxEntry[] = [];
+  let attributionGap = false;
   if (input.tasks.coverage !== 'unread') {
     for (const task of input.tasks.items) {
       const id = validId(task?.id);
-      if (id != null && !inputTaskById.has(id)) inputTaskById.set(id, task);
+      if (!id || task.projectId !== projectKey || inputTaskById.has(id)) {
+        if (id) tasksById.delete(id);
+        attributionGap = true;
+        continue;
+      }
+      inputTaskById.set(id, task);
+      if ((task.definitionState && task.definitionState !== 'enabled')
+        || ['completed', 'cancelled', 'archived'].includes(task.runtimeState ?? '')
+        || tasksById.get(id)?.status === 'verified') tasksById.delete(id);
     }
   }
 
-  const entries: InboxEntry[] = [];
-  let attributionGap = false;
-
-  // Decisions the responder can answer: an "answer" on the responder's own task,
-  // a "decision" on somebody else's. Review, external and dependency waits are chain
-  // blockers and never enter the inbox.
+  // Keep only explicit recipients. A review queue without a named reviewer cannot be assigned here.
   for (const wait of derived.waits) {
-    if (wait.kind !== 'decision') continue;
-    if (wait.waitingOnUnknown || wait.waitingOn.length === 0) {
+    if (wait.kind !== 'decision' && wait.kind !== 'review') continue;
+    if (!wait.task.id || !tasksById.has(wait.task.id)) continue;
+    if (validId(wait.sourceId) == null || wait.waitingOnUnknown || wait.waitingOn.length === 0) {
       attributionGap = true;
       continue;
     }
@@ -232,18 +233,18 @@ function projectEntries(model: TeamOverviewModelResponse, projectName: string | 
       if (responderId == null) continue;
       const task = wait.task;
       const taskId = task.id;
-      const owner = taskOwner(task, responderId);
-      const kind: InboxKind = owner === true ? 'answer' : owner === false ? 'decision' : 'decision';
+      const kind: InboxKind = wait.kind === 'review' ? 'review'
+        : task.owner?.id === responderId ? 'answer' : 'decision';
       const inputTask = taskId == null ? undefined : inputTaskById.get(taskId);
       const agentName = task.agentName;
-      const basis: InboxBasisItem[] = taskId == null || task.title == null ? [] : [{ tone: 'info', fact: { fact: 'task', title: task.title } }];
+      const basis: InboxBasisItem[] = kind === 'review' || taskId == null || task.title == null ? [] : [{ tone: 'info', fact: { fact: 'task', title: task.title } }];
       basis.push(...reportBasis(inputTask, agentName, input.options.stalledAfterDays, input.options.nowUnixMs));
-      const record = decisionRecord(input, wait);
+      const record = wait.kind === 'decision' ? decisionRecord(input, wait) : undefined;
       entries.push({
-        key: `${kind}:${wait.sourceId ?? `task:${taskId ?? 'unknown'}`}:${responderId}`,
+        key: `${kind}:${wait.sourceId}:${responderId}`,
         kind,
         mine: responderId === viewerPersonId,
-        title: wait.what,
+        title: wait.kind === 'review' ? task.title : wait.what,
         description: decisionDescription(record),
         projectName,
         projectKey,
@@ -268,24 +269,31 @@ function projectEntries(model: TeamOverviewModelResponse, projectName: string | 
 
   // Work assigned to a member and not yet accepted.
   if (input.handoffs.coverage !== 'unread') {
-    for (const [index, handoff] of input.handoffs.items.entries()) {
-      if (handoff?.pending == null || validId(handoff.toPersonId) == null) {
+    for (const handoff of input.handoffs.items) {
+      if (handoff?.pending === false) continue;
+      if (handoff?.pending !== true || validId(handoff.id) == null || validId(handoff.toPersonId) == null) {
         attributionGap = true;
         continue;
       }
-      if (handoff.pending !== true) continue;
       const recipientId = validId(handoff.toPersonId)!;
       const taskId = validId(handoff.taskId);
       const task = taskId == null ? null : tasksById.get(taskId) ?? null;
-      const dependencyWaits = derived.waits.filter((wait) => wait.kind === 'dependency' && wait.task.id === taskId);
-      const blocked = dependencyWaits.length;
-      const basis: InboxBasisItem[] = task?.title != null ? [{ tone: 'info', fact: { fact: 'task', title: task.title } }] : [];
-      basis.push(blocked === 0
-        ? { tone: 'ok', fact: { fact: 'independentStart' } }
-        : { tone: 'bad', fact: { fact: 'blockedByDependencies', count: blocked } });
+      if (!task) {
+        attributionGap = true;
+        continue;
+      }
+      const basis: InboxBasisItem[] = [];
+      if (input.dependencies.coverage === 'complete') {
+        const dependencies = input.dependencies.items.filter((item) => item.consumerTaskId === taskId);
+        const blocked = dependencies.filter((item) => item.satisfied === false).length;
+        if (blocked > 0) basis.push({ tone: 'bad', fact: { fact: 'blockedByDependencies', count: blocked } });
+        else if (dependencies.every((item) => item.satisfied === true)) {
+          basis.push({ tone: 'ok', fact: { fact: 'independentStart' } });
+        }
+      }
       const fromId = validId(handoff.fromPersonId);
       entries.push({
-        key: `assignment:${validId(handoff.id) ?? `task:${taskId ?? index}`}:${recipientId}`,
+        key: `assignment:${handoff.id}:${recipientId}`,
         kind: 'assignment',
         mine: recipientId === viewerPersonId,
         title: task?.title ?? null,
@@ -313,8 +321,10 @@ function projectEntries(model: TeamOverviewModelResponse, projectName: string | 
 
   // Plan breakdowns awaiting approval and candidate lessons awaiting confirmation.
   if (input.approvals.coverage !== 'unread') {
-    for (const [index, approval] of input.approvals.items.entries()) {
-      if (approval == null || (approval.kind !== 'plan-approval' && approval.kind !== 'lesson-confirmation')) {
+    for (const approval of input.approvals.items) {
+      // Some responses repeat organization-wide rows. Only the owning project can establish visibility.
+      if (approval?.projectId != null && approval.projectId !== projectKey) continue;
+      if (validId(approval?.id) == null || !approval.projectId || (approval.kind !== 'plan-approval' && approval.kind !== 'lesson-confirmation')) {
         attributionGap = true;
         continue;
       }
@@ -326,13 +336,13 @@ function projectEntries(model: TeamOverviewModelResponse, projectName: string | 
       const kind: InboxKind = approval.kind === 'lesson-confirmation' ? 'lesson' : 'plan-approval';
       const title = typeof approval.title === 'string' && approval.title.trim() !== '' ? approval.title : null;
       entries.push({
-        key: `${kind}:${validId(approval.id) ?? `item:${index}`}:${recipientId}`,
+        key: `${kind}:${approval.id}:${recipientId}`,
         kind,
         mine: recipientId === viewerPersonId,
         title,
         description: null,
         projectName,
-        projectKey: validId(approval.projectId) ?? projectKey,
+        projectKey,
         taskName: title,
         taskId: null,
         sourceId: validId(approval.id),
@@ -352,27 +362,20 @@ function projectEntries(model: TeamOverviewModelResponse, projectName: string | 
     }
   }
 
-  const planes = [input.decisions.coverage, input.handoffs.coverage, input.approvals.coverage];
+  const planes = [input.decisions.coverage, input.reviewRounds.coverage, input.handoffs.coverage, input.approvals.coverage];
   return {
     entries,
-    pendingPlanesIncomplete: attributionGap || planes.some((coverage) => coverage !== 'complete'),
+    pendingPlanesIncomplete: attributionGap || input.tasks.coverage !== 'complete' || planes.some((coverage) => coverage !== 'complete'),
     pendingPlanesAllUnread: planes.every((coverage) => coverage === 'unread'),
   };
-}
-
-/** True when the task is the responder's own; null keeps the honest "decision" label. */
-function taskOwner(task: DerivedTask, responderId: string): boolean | null {
-  const ownerId = task.owner?.id;
-  if (ownerId == null) return null;
-  return ownerId === responderId;
 }
 
 type InboxDecisionRecord = NonNullable<OverviewInput['decisions']['items']>[number];
 
 function decisionRecord(input: OverviewInput, wait: DerivedWait): InboxDecisionRecord | undefined {
   if (input.decisions.coverage === 'unread') return undefined;
-  return input.decisions.items.find((item) => validId(item?.id) != null && validId(item.id) === wait.sourceId)
-    ?? input.decisions.items.find((item) => validId(item?.taskId) != null && validId(item.taskId) === wait.task.id);
+  return input.decisions.items.find((item) => item.id === wait.sourceId && item.taskId === wait.task.id
+    && item.current === true && item.state === 'open');
 }
 
 function decisionImpact(record: InboxDecisionRecord | undefined): string | null {
@@ -405,24 +408,28 @@ export function buildInboxModel({
   const projectTitle = new Map(projects.map((project) => [project.key, project.title]));
   const perProject = usable.map((model) => projectEntries(model, projectTitle.get(model.project) ?? null));
 
-  const viewerPersonId = validId(usable.find((model) => validId(model.input.options.views?.me?.personId) != null)
+  const viewerPersonId = validId(usable.find((model) => model.input.options.views?.me?.projectId === model.project
+    && validId(model.input.options.views?.me?.personId) != null)
     ?.input.options.views?.me?.personId);
-  const viewerMembers = usable.flatMap((model) => (model.input.members.coverage === 'unread' ? [] : model.input.members.items));
+  const viewerMembers = usable.flatMap((model) => (model.input.members.coverage === 'unread'
+    || model.input.options.views?.me?.personId !== viewerPersonId ? [] : model.input.members.items));
 
-  const byKey = new Map<string, InboxEntry>();
+  // Conflicting records for one address cannot be disambiguated by array order.
+  const byKey = new Map<string, InboxEntry | null>();
   for (const { entries } of perProject) {
     for (const entry of entries) {
-      if (!byKey.has(entry.key)) byKey.set(entry.key, entry);
+      const address = JSON.stringify([entry.projectKey, entry.key]);
+      byKey.set(address, byKey.has(address) ? null : entry);
     }
   }
-  const allEntries = [...byKey.values()].sort(compareEntries);
+  const allEntries = [...byKey.values()].filter((entry) => entry !== null).sort(compareEntries);
   const entries = viewerPersonId == null ? [] : allEntries.filter((entry) => entry.mine);
 
-  const basisKnown = failedReads === 0
-    && (perProject.length === 0 || perProject.some((project) => !project.pendingPlanesAllUnread));
-  const count = viewerPersonId == null || !basisKnown ? null : entries.length;
-  const partial = viewerPersonId != null && basisKnown
-    && perProject.some((project) => project.pendingPlanesIncomplete);
+  const basisKnown = perProject.some((project) => !project.pendingPlanesAllUnread);
+  const partial = failedReads > 0 || usable.length < models.length || allEntries.length !== byKey.size
+    || usable.some((model) => !validId(model.input.options.views?.me?.personId))
+    || perProject.some((project) => project.pendingPlanesIncomplete);
+  const count = viewerPersonId == null || !basisKnown || (partial && entries.length === 0) ? null : entries.length;
 
   return {
     viewer: viewerPersonId == null ? null : personNamed(viewerMembers, viewerPersonId),
@@ -442,18 +449,31 @@ export function inboxPendingLabel(model: InboxModel): string | null {
   return `${model.count}${model.partial ? '+' : ''}`;
 }
 
-/** Resolves the linked entry, or falls back to the first queue row; bogus values never throw. */
-export function resolveInboxSelection(model: InboxModel, requested: string | null): InboxEntry | null {
-  if (requested != null) {
-    const linked = model.allEntries.find((entry) => entry.key === requested);
-    if (linked) return linked;
-  }
-  return model.entries[0] ?? null;
+/** The two historical links carry either the full entry key or the source ID. Never parse composite IDs. */
+export function resolveInboxSelection(model: InboxModel, requested: URLSearchParams | string | null): InboxEntry | null {
+  if (requested == null || model.viewerUnknown) return null;
+  const params = typeof requested === 'string' ? new URLSearchParams({ detail: requested }) : requested;
+  if (['detail', 'item', 'scope', 'kind'].some((key) => params.getAll(key).length > 1)) return null;
+  const detail = params.get('detail');
+  const item = params.get('item');
+  const project = params.get('scope');
+  const kind = params.get('kind');
+  if ((detail != null) === (item != null) || !validId(detail ?? item)) return null;
+  // An unscoped link could also match a project we could not read.
+  if (project == null && model.failedReads > 0) return null;
+  const matches = model.allEntries.filter((entry) => {
+    if (project != null && project !== entry.projectKey) return false;
+    const sourceKind = entry.kind === 'answer' ? 'decision' : entry.kind === 'assignment' ? 'handoff'
+      : entry.kind === 'lesson' ? 'lesson-confirmation' : entry.kind;
+    if (kind != null && kind !== sourceKind) return false;
+    return detail != null ? entry.key === detail : entry.mine && entry.sourceId === item;
+  });
+  return matches.length === 1 ? matches[0] : null;
 }
 
-/** Every task link goes through the one task-path encoder. */
-export function inboxTaskPath(workId: string): string {
-  return taskPath(null, workId);
+export function inboxTaskPath(workId: string, project: string, roundId?: string | null): string {
+  const path = taskPath(project, workId);
+  return roundId ? `${path}&round=${encodeURIComponent(roundId)}` : path;
 }
 
 const FRESHNESS_SEVERITY = { measured: 0, stale: 1, not_measured: 2, failed: 3 } as const;

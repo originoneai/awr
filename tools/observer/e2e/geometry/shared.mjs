@@ -10,7 +10,8 @@ export function parseMetricNumber(value) {
 
 export function createEqual(failures) {
   return (actual, expected, label) => {
-    if (Math.abs(parseMetricNumber(actual) - expected) > 0.01) {
+    const value = parseMetricNumber(actual);
+    if (!Number.isFinite(value) || !Number.isFinite(expected) || Math.abs(value - expected) > 0.01) {
       failures.push(`${label}: expected ${expected}, got ${actual}`);
     }
   };

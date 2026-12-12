@@ -3,7 +3,7 @@ import { Button, Input, Pagination, Tag } from 'antd';
 import type { TFunction } from 'i18next';
 import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useSearchParams } from 'react-router';
+import { useLocation, useSearchParams } from 'react-router';
 import { FreshnessBadge } from '../components/FreshnessBadge';
 import { PlanningChanges, SourceReadiness } from '../components/PlanObservations';
 import { CompletionBar, CompletionLegend } from '../components/display/CompletionBar';
@@ -17,7 +17,6 @@ import { mergeProjectFreshness } from '../components/projects/project-overview-m
 import {
   asWorkPlanFilter,
   deriveWorkPlan,
-  projectGoalsQueryOptions,
   WORK_PLAN_FILTERS,
   type WorkPlanFilterId,
   type WorkPlanPendingBreakdown,
@@ -41,6 +40,7 @@ import {
   overviewQueryOptions,
   planningCandidatesQueryOptions,
 } from '../lib/queries';
+import { useProjectNavigation } from '../lib/project-navigation';
 import { useRevocation } from '../lib/revocation';
 import { taskPath } from '../lib/task-path';
 import type { TeamFreshness } from '../lib/types';
@@ -96,16 +96,21 @@ function formatPendingBreakdownDetail(
   return t('workPlan.pendingBreakdown.fallback');
 }
 
-/** Prototype pPlan(): pending-breakdown callout, filter bar with goal link & completion legend,
- * grouped-by-workstream task table, preserved plan changes & document readiness, and quiet coverage footer. */
+/** Task details grouped by workstream, with filters preserved when returning from a task. */
 export function WorkPlanPage({ project }: { project: string }) {
   const { t, i18n } = useTranslation();
   const language = i18n.language;
-  const navigate = useNavigate();
+  const { open } = useProjectNavigation(project);
+  const location = useLocation();
   const { revoked } = useRevocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [groupPages, setGroupPages] = useState<Record<string, number>>({});
-  const [searchText, setSearchText] = useState('');
+  const groupPages: Record<string, number> = location.state?.planPages ?? {};
+  const searchText: string = location.state?.planSearch ?? '';
+  function rememberPlan(planSearch: string, planPages: Record<string, number>) {
+    setSearchParams(searchParams, {
+      replace: true, preventScrollReset: true, state: { ...location.state, planSearch, planPages },
+    });
+  }
   const [diagnosticsExpanded, setDiagnosticsExpanded] = useState<boolean | null>(null);
   const displayTimeZone = useDisplayTimeZone();
 
@@ -115,7 +120,6 @@ export function WorkPlanPage({ project }: { project: string }) {
   const overview = useQuery(overviewQueryOptions(project, revoked));
   const modelQuery = useQuery(overviewModelQueryOptions(project || null, revoked));
   const planningQuery = useQuery(planningCandidatesQueryOptions(project, null, null, revoked));
-  const goalsQuery = useQuery(projectGoalsQueryOptions(project, revoked));
 
   const modelData = modelQuery.data?.project === project && modelQuery.data.input && modelQuery.data.input.options
     ? (modelQuery.data as ProjectListModel)
@@ -126,12 +130,11 @@ export function WorkPlanPage({ project }: { project: string }) {
     projectKey: project,
     overview: overview.data,
     model: modelData,
-    planningCandidates: planningQuery.data?.result.data,
-    goals: goalsQuery.data?.result.data?.items,
+    planningCandidates: planningQuery.isSuccess && modelQuery.isSuccess ? planningQuery.data?.result.data : undefined,
     streamFilter: streamParam,
     activeFilter,
     referenceUnixMs: nowUnixMs,
-  }), [project, overview.data, modelData, planningQuery.data, goalsQuery.data, streamParam, activeFilter, nowUnixMs]);
+  }), [project, overview.data, modelData, planningQuery.data, planningQuery.isSuccess, modelQuery.isSuccess, streamParam, activeFilter, nowUnixMs]);
 
   if (
     revoked
@@ -171,7 +174,7 @@ export function WorkPlanPage({ project }: { project: string }) {
     const next = new URLSearchParams(searchParams);
     if (nextFilter === 'all') next.delete('f');
     else next.set('f', nextFilter);
-    setSearchParams(next);
+    setSearchParams(next, { state: { ...location.state, projectList: { ...location.state?.projectList, first: false } } });
   }
 
   function focusWorkstream(streamId: string | null) {
@@ -179,7 +182,7 @@ export function WorkPlanPage({ project }: { project: string }) {
     if (streamId) next.set('stream', streamId);
     else next.delete('stream');
     next.delete('f');
-    setSearchParams(next);
+    setSearchParams(next, { state: { ...location.state, projectList: { ...location.state?.projectList, first: false } } });
   }
 
   function retryFailed() {
@@ -237,9 +240,6 @@ export function WorkPlanPage({ project }: { project: string }) {
 
   // Pending breakdown callout
   const pendingBreakdown = derived.pendingBreakdown;
-  const inboxTarget = pendingBreakdown?.inboxDetailKey
-    ? `/inbox?${scopeQuery}&detail=${encodeURIComponent(pendingBreakdown.inboxDetailKey)}`
-    : `/inbox?${scopeQuery}`;
 
   // Grouped-by-workstream body
   let groupedBody: ReactNode;
@@ -329,7 +329,7 @@ export function WorkPlanPage({ project }: { project: string }) {
           key: task.id,
           testId: `work-plan-row-${task.id}`,
           highlighted: task.highlighted,
-          onOpen: () => navigate(taskPath(project, task.id)),
+          onOpen: () => open(taskPath(project, task.id)),
           cells,
         };
       });
@@ -384,7 +384,7 @@ export function WorkPlanPage({ project }: { project: string }) {
                   size="small"
                   allowClear
                   value={searchText}
-                  onChange={(e) => { setSearchText(e.target.value); setGroupPages((p) => ({ ...p, [group.id]: 1 })); }}
+                  onChange={(e) => { rememberPlan(e.target.value, {}); }}
                   placeholder={t('workPlan.searchPlaceholder')}
                   className="work-plan-search-input"
                 />
@@ -405,7 +405,7 @@ export function WorkPlanPage({ project }: { project: string }) {
                   pageSize={PLAN_PAGE_SIZE}
                   showSizeChanger={false}
                   showTotal={(total, range) => `${range[0]}-${range[1]} / ${total}`}
-                  onChange={(nextPage) => setGroupPages((prev) => ({ ...prev, [group.id]: nextPage }))}
+                  onChange={(nextPage) => rememberPlan(searchText, { ...groupPages, [group.id]: nextPage })}
                 />
               </div>
             ) : null}
@@ -451,7 +451,7 @@ export function WorkPlanPage({ project }: { project: string }) {
             type="button"
             className="work-plan-callout-btn"
             data-testid="work-plan-pending-open"
-            onClick={() => navigate(inboxTarget)}
+            onClick={() => open(`/inbox?${scopeQuery}&detail=${encodeURIComponent(pendingBreakdown.inboxDetailKey)}`)}
           >
             {t('workPlan.pendingBreakdown.open')}
           </button>
@@ -493,17 +493,6 @@ export function WorkPlanPage({ project }: { project: string }) {
                 fallback: humanText('workstreamUnnamed', language),
               }).text,
             })}
-          </button>
-        ) : null}
-
-        {derived.goal ? (
-          <button
-            type="button"
-            className="work-plan-goal-link"
-            data-testid="work-plan-goal-link"
-            onClick={() => navigate(`/goals/${encodeURIComponent(derived.goal!.id)}?${scopeQuery}`)}
-          >
-            {t('workPlan.goalPrefix', { title: derived.goal.title })}
           </button>
         ) : null}
 

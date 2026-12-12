@@ -1,11 +1,11 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { defaultVisibleText } from './lib/human-language-guard';
 import { demoOverviewModelResponse } from './test-fixtures/overview-model';
 import { DEMO_OVERVIEW, DEMO_PROJECTS, renderApp, stubFetch } from './test-utils';
 
-const TAB_LABELS = ['概览', '工作计划', '依赖', '成果与验收', '项目知识'];
+const TAB_LABELS = ['进展', '成果', '资料'];
 
 const RICH_PROJECTS = {
   ...DEMO_PROJECTS,
@@ -59,7 +59,7 @@ function setup(path: string) {
 }
 
 describe('ProjectShell', () => {
-  it('renders the prototype header with status tag, lead link, group, task count and workstream count without internal keys', async () => {
+  it('keeps the lead, group and date with the project while reporting risk only once', async () => {
     const user = userEvent.setup();
     const { router } = setup('/projects/demo');
     await waitFor(() => expect(screen.getByTestId('project-title').textContent).toBe('Team mainline'));
@@ -68,7 +68,8 @@ describe('ProjectShell', () => {
     const header = screen.getByTestId('project-header');
     const visible = defaultVisibleText(header);
     expect(visible).toContain('Team mainline');
-    expect(visible).toContain('有风险');
+    expect(visible).toContain('交付日期待确认');
+    expect(screen.getByTestId('project-verdict-word').textContent).toContain('有风险');
     expect(visible).toContain('负责人');
     expect(visible).toContain('周宁');
     expect(visible).toContain('应用小组');
@@ -85,19 +86,20 @@ describe('ProjectShell', () => {
     expect(router.state.location.pathname).toBe('/people/M-001');
   });
 
-  it('shows task and workstream counts in the shell header on non-overview tabs', async () => {
+  it('keeps project facts on a legacy plan link inside progress', async () => {
     setup('/projects/demo?tab=plan');
     await waitFor(() => expect(screen.getByTestId('project-title').textContent).toBe('Team mainline'));
     await waitFor(() => {
       const headerText = defaultVisibleText(screen.getByTestId('project-header'));
-      expect(headerText).toMatch(/\d+\s*件任务/);
-      expect(headerText).toMatch(/\d+\s*条工作线/);
+      expect(headerText).toContain('交付日期待确认');
+      expect(screen.getByRole('tab', { name: '进展' }).getAttribute('aria-selected')).toBe('true');
+      expect(screen.getByTestId('work-plan-page')).toBeTruthy();
     });
   });
 
-  it('renders the five tabs in exact order', async () => {
+  it('keeps three permanent views in the project', async () => {
     setup('/projects/demo');
-    await waitFor(() => expect(screen.getByRole('tab', { name: '概览' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('tab', { name: '进展' })).toBeTruthy());
     const tabs = screen.getAllByRole('tab').map((el) => el.textContent?.trim());
     expect(tabs).toEqual(TAB_LABELS);
   });
@@ -105,20 +107,61 @@ describe('ProjectShell', () => {
   it('keeps the active tab in the URL search params and clears overview detail params on switch', async () => {
     const user = userEvent.setup();
     const { router } = setup('/projects/demo?tab=overview&detail=verified');
-    await waitFor(() => expect(screen.getByRole('tab', { name: '工作计划' })).toBeTruthy());
-    await user.click(screen.getByRole('tab', { name: '工作计划' }));
-    expect(router.state.location.search).toContain('tab=plan');
+    await waitFor(() => expect(screen.getByRole('tab', { name: '资料' })).toBeTruthy());
+    await user.click(screen.getByRole('tab', { name: '资料' }));
+    expect(router.state.location.search).toContain('tab=knowledge');
     expect(router.state.location.search).not.toContain('detail=');
     await waitFor(() =>
-      expect(document.querySelector('.ant-tabs-tab-active')?.textContent).toContain('工作计划'),
+      expect(document.querySelector('.ant-tabs-tab-active')?.textContent).toContain('资料'),
     );
   });
 
   it('restores the active tab from the URL', async () => {
     setup('/projects/demo?tab=knowledge');
     await waitFor(() =>
-      expect(document.querySelector('.ant-tabs-tab-active')?.textContent).toContain('项目知识'),
+      expect(document.querySelector('.ant-tabs-tab-active')?.textContent).toContain('资料'),
     );
+  });
+
+  it('keeps a scoped legacy work link on the requested task without selecting a replacement', async () => {
+    const { router } = setup('/projects/demo?tab=plan&work=missing%25key');
+    await waitFor(() => expect(router.state.location.pathname).toBe('/tasks/missing%25key'));
+    expect(router.state.location.search).toBe('?scope=demo');
+    expect(await screen.findByText('无法查看这条记录，请核对链接或联系项目负责人')).toBeTruthy();
+  });
+
+  it('redirects an older review link before starting any disposable project reads', async () => {
+    const fetchMock = stubFetch({ '/api/team/projects': RICH_PROJECTS, '/api/team/overview': DEMO_OVERVIEW });
+    const { router } = renderApp('/projects/demo?tab=plan&work=order&review_round_id=review%2F4');
+    await waitFor(() => expect(router.state.location.pathname).toBe('/tasks/order'));
+    expect(router.state.location.search).toBe('?scope=demo&round=review%2F4');
+    await screen.findByTestId('page-task-detail');
+    const requests = fetchMock.mock.calls.map(([url]) => String(url));
+    expect(requests.filter((url) => url.includes('/api/team/overview?'))).toHaveLength(1);
+    expect(requests.filter((url) => url.includes('/api/team/overview-model?'))).toHaveLength(1);
+    expect(requests.some((url) => url.includes('/api/team/updates'))).toBe(false);
+    const goalRequests = vi.mocked(fetch).mock.calls.filter(([url, init]) =>
+      String(url).includes('/api/team/read') && JSON.parse(String(init?.body)).query.op === 'goals.list');
+    expect(goalRequests).toHaveLength(1);
+  });
+
+  it('does not read a task from the first project on an unscoped legacy link', async () => {
+    const fetchMock = stubFetch({ '/api/team/projects': DEMO_PROJECTS, '/api/team/overview': DEMO_OVERVIEW });
+    renderApp('/tasks/missing');
+    expect(await screen.findByText('请选择这条记录所属的项目')).toBeTruthy();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/team/overview?'))).toBe(false);
+  });
+
+  it('opens the swimlane and dependency map on demand under progress', async () => {
+    const user = userEvent.setup();
+    const { router } = setup('/projects/demo');
+    await user.click(await screen.findByTestId('project-map-link'));
+    await screen.findByTestId('project-map-drawing');
+    expect(router.state.location.search).toContain('tab=deps');
+    expect(router.state.location.search).toContain('view=map');
+    await user.click(screen.getByRole('button', { name: '返回进展' }));
+    await screen.findByTestId('project-plan-link');
+    expect(router.state.location.search).not.toContain('view=');
   });
 
   it('renders all three shared maps and opens readable work details from the dependencies tab', async () => {

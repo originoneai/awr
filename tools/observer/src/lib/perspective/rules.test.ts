@@ -29,6 +29,16 @@ function personalFacts(): PerspectiveFacts {
 }
 
 describe('perspective authorization rules', () => {
+  it('filters restored and suggested destinations without treating support as authorization', () => {
+    const views = ['me', 'dept'] as const;
+    const facts = fullFacts();
+    facts.pending = { me: 0, lead: 5, dept: 2, top: 1 };
+    expect(resolvePerspective(facts, 'lead', null, views)).toBe('dept');
+    expect(resolvePerspective(facts, null, 'top', views)).toBe('dept');
+    expect(derivePerspectives(personalFacts(), views).available).toEqual(['me']);
+    expect(derivePerspectives(facts).available).toEqual(['me', 'lead', 'dept', 'top']);
+  });
+
   it('gives a member with only personal tasks My work', () => {
     expect(derivePerspectives(personalFacts())).toEqual({ available: ['me'], limitations: [] });
   });

@@ -98,6 +98,31 @@ afterEach(async () => {
 });
 
 describe('Dedicated standalone /login page and live auth gate', () => {
+  it('keeps a failed live session check out of private pages and retries the original link', async () => {
+    window.__AWR_AUTH_MODE__ = 'live';
+    let reads = 0;
+    const fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/team/auth/providers') return Response.json({ ok: true, providers: [] });
+      reads++;
+      if (reads < 3) throw new Error('offline');
+      return Response.json({ ok: true, mode: 'live', authenticated: false });
+    });
+    vi.stubGlobal('fetch', fetch);
+    const user = userEvent.setup();
+    const { router } = renderApp('/workbench?scope=demo');
+    const retry = await screen.findByRole('button', { name: '重新连接' });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('请在这里重新连接。如果登录已过期，登录后会回到原页面。')).toBeTruthy();
+    expect(screen.queryByTestId('awr-brand')).toBeNull();
+    await user.click(retry);
+    await waitFor(() => expect(router.state.location.pathname).toBe('/login'));
+    await screen.findByTestId('page-login');
+    expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
+      '/api/team/auth/session', '/api/team/auth/session', '/api/team/auth/session', '/api/team/auth/providers',
+    ]);
+    expect(new URLSearchParams(router.state.location.search).get('return_to')).toBe('/workbench?scope=demo');
+  });
+
   it('redirects unauthenticated live visitors straight to standalone /login without AppShell or forbidden walls', async () => {
     const { calls } = liveAuthFetch({
       initialAuthenticated: false,
@@ -172,7 +197,7 @@ describe('Dedicated standalone /login page and live auth gate', () => {
     const user = userEvent.setup();
     const { router } = renderApp('/account?scope=demo');
 
-    await screen.findByText(/Team mainline/);
+    await screen.findByTestId('scope-switcher');
     await user.click(screen.getByRole('button', { name: '退出登录' }));
 
     await waitFor(() => {

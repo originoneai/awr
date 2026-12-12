@@ -1,11 +1,16 @@
-import { useQueries, useQuery } from '@tanstack/react-query';
-import { Button, Card, Empty, Flex, Spin, Tag, Typography } from 'antd';
+import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Alert, Button, Card, Flex, Typography } from 'antd';
+import pLimit from 'p-limit';
+import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link, useSearchParams } from 'react-router';
+import { Link, useLocation, useSearchParams } from 'react-router';
 import { EmptyState, PageHeader } from '../components/display';
 import { LessonCardList } from '../components/LessonCardList';
-import { ObservationForbidden, PartialFailure } from '../components/states';
-import { isAuthError } from '../lib/api';
+import { ObservationForbidden } from '../components/states';
+import { readableNarrative } from '../core/observation';
+import { ApiError, isAuthError } from '../lib/api';
+import { projectLabel } from '../lib/project-label';
+import { projectPath } from '../lib/project-path';
 import {
   lessonsListQueryOptions,
   overviewQueryOptions,
@@ -17,149 +22,220 @@ import { useScope } from '../lib/scope';
 import type { LessonItem } from '../lib/types';
 import './LessonsPage.css';
 
-const LIVE_LESSON_WORK_LIMIT = 12;
+// The live service only supports reads scoped to one work. Page through those
+// reads and their continuations without polling every work in a large project.
+const WORKS_PER_PAGE = 12;
+const limitRead = pLimit(4);
+type LessonRead = { workId: string | null; cursor: string | null };
+type LessonPosition = { offset: number; continuations: LessonRead[] };
 
-function ProjectLessonsSection({ project, revoked }: { project: string; revoked: boolean }) {
-  const { t } = useTranslation();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const selectedItemId = searchParams.get('item');
-
-  const shell = useQuery(shellQueryOptions(revoked));
-  const isDemo = shell.data?.source === 'demo';
-  const isLive = shell.data?.source === 'live';
-
-  const demoLessons = useQuery(lessonsListQueryOptions(project, null, revoked, isDemo));
-  const overview = useQuery({
-    ...overviewQueryOptions(project, revoked),
-    enabled: Boolean(project) && isLive && !revoked,
-  });
-  const liveWorks = isLive ? (overview.data?.works ?? []).slice(0, LIVE_LESSON_WORK_LIMIT) : [];
-  const liveLessonQueries = useQueries({
-    queries: liveWorks.map((work) => lessonsListQueryOptions(project, work.key, revoked, isLive)),
-  });
-
-  if (shell.isPending) {
-    return (
-      <Card data-testid="lessons-list-section" title={t('plan.detail.lessonsProjectSectionTitle')}>
-        <div className="lessons-loading"><Spin /></div>
-      </Card>
-    );
+function visibleLesson(item: LessonItem, language: string, source?: string): LessonItem {
+  if (item.status === 'revoked' || item.state === 'revoked') {
+    return { lesson_id: item.lesson_id, stage: item.stage, status: 'revoked' };
   }
-  if (!isDemo && !isLive) {
-    return null;
-  }
-
-  let isPending = false;
-  let allUnsupported = false;
-  let firstErrorCode: string | undefined;
-  let allItems: LessonItem[] = [];
-
-  if (isDemo) {
-    isPending = demoLessons.isPending;
-    const errorCode = (demoLessons.error as { code?: string } | null)?.code;
-    allUnsupported = errorCode === 'Unsupported';
-    if (demoLessons.isError && !allUnsupported) firstErrorCode = errorCode;
-    allItems = demoLessons.data?.result.data.items ?? [];
-  } else {
-    isPending = overview.isPending || (liveWorks.length > 0 && liveLessonQueries.every((q) => q.isPending));
-    const settledErrors = liveLessonQueries.filter((q) => q.isError);
-    allUnsupported = liveLessonQueries.length > 0
-      && settledErrors.length === liveLessonQueries.length
-      && settledErrors.every((q) => (q.error as { code?: string } | null)?.code === 'Unsupported');
-    if (!allUnsupported && liveLessonQueries.length > 0 && settledErrors.length === liveLessonQueries.length) {
-      firstErrorCode = (settledErrors[0].error as { code?: string } | null)?.code;
-    }
-    const seen = new Map<string, LessonItem>();
-    for (const q of liveLessonQueries) {
-      for (const item of q.data?.result.data.items ?? []) {
-        if (!seen.has(item.lesson_id)) seen.set(item.lesson_id, item);
-      }
-    }
-    allItems = [...seen.values()];
-  }
-
-  const matchedItem = selectedItemId ? allItems.find((item) => item.lesson_id === selectedItemId) : null;
-  const visibleItems = matchedItem ? [matchedItem] : allItems;
-
-  return (
-    <Card
-      data-testid="lessons-list-section"
-      title={(
-        <Flex align="center" gap={8} wrap>
-          <span>{t('plan.detail.lessonsProjectSectionTitle')}</span>
-          {!isPending && !firstErrorCode && !allUnsupported && allItems.length > 0 ? (
-            <Tag>{t('plan.detail.lessonsCount', { count: allItems.length })}</Tag>
-          ) : null}
-        </Flex>
-      )}
-      extra={matchedItem ? (
-        <Button
-          size="small"
-          onClick={() => {
-            const next = new URLSearchParams(searchParams);
-            next.delete('item');
-            setSearchParams(next, { replace: true });
-          }}
-        >
-          {t('plan.detail.lessonsShowAll')}
-        </Button>
-      ) : null}
-    >
-      {isPending ? (
-        <div className="lessons-loading"><Spin /></div>
-      ) : allUnsupported ? (
-        <Empty data-testid="lessons-list-unavailable" description={t('plan.detail.lessonsUnavailable')} />
-      ) : firstErrorCode ? (
-        <PartialFailure errorCode={firstErrorCode}><div /></PartialFailure>
-      ) : visibleItems.length === 0 ? (
-        <Empty data-testid="lessons-list-empty" description={t('plan.detail.lessonsProjectEmpty')} />
-      ) : (
-        <Flex vertical gap={8}>
-          {matchedItem ? (
-            <Typography.Text type="secondary" data-testid="lessons-selected-banner">
-              {t('plan.detail.lessonsSelectedFilter')}
-            </Typography.Text>
-          ) : null}
-          <LessonCardList items={visibleItems} testId="lessons-page-list" />
-        </Flex>
-      )}
-    </Card>
-  );
+  const text = (value?: string | null) => value ? readableNarrative(value, language) ?? undefined : undefined;
+  return {
+    lesson_id: item.lesson_id, stage: item.stage,
+    title: text(item.content?.title ?? item.title),
+    applicable_when: text(item.content?.when_to_use ?? item.applicable_when),
+    not_applicable_when: text(item.content?.not_applicable ?? item.not_applicable_when),
+    result: text(item.content?.observed_result ?? item.result),
+    source_title: text(item.source_title ?? source),
+    author: { display_name: text(item.author?.display_name) },
+    recheck_required: item.recheck_required, recheck_reason: text(item.recheck_reason),
+    not_applicable_count: item.not_applicable_count, disposition: text(item.disposition),
+  };
 }
 
+function LessonResults({ project, works, incomplete, search }: {
+  project: string;
+  works: Map<string | null, string | undefined>;
+  incomplete: boolean;
+  search: string;
+}) {
+  const { t, i18n } = useTranslation();
+  const location = useLocation();
+  const [params, setParams] = useSearchParams();
+  const selected = params.get('item');
+  const { revoked } = useRevocation();
+  const client = useQueryClient();
+  const workIds = [...works.keys()];
+  const scope = JSON.stringify([project, search, selected, workIds]);
+  const saved = location.state?.resourceLessons;
+  const previous: LessonPosition[] = saved?.scope === scope ? saved.previous : [];
+  function remember(pages: LessonPosition[]) {
+    setParams(params, { replace: true, preventScrollReset: true, state: {
+      ...location.state, resourceLessons: pages.length ? { scope, previous: pages } : null,
+    } });
+  }
+  // Store only the offset and outstanding cursors, never a copy of lesson
+  // content or every remaining work on every page.
+  const { offset, continuations } = previous.at(-1) ?? { offset: 0, continuations: [] };
+  const end = Math.min(workIds.length, offset + WORKS_PER_PAGE - continuations.length);
+  const batch = [...continuations, ...workIds.slice(offset, end).map((workId) => ({ workId, cursor: null }))];
+  const queries = useQueries({
+    queries: batch.map(({ workId, cursor }) => {
+      const read = lessonsListQueryOptions(project, workId, revoked, true, cursor);
+      return {
+        ...read, refetchOnMount: 'always' as const,
+        queryFn: ({ signal }: { signal: AbortSignal }) => limitRead(() => {
+          signal.throwIfAborted();
+          return read.queryFn({ signal });
+        }),
+      };
+    }),
+  });
+  const seen = new Map<string, LessonItem>();
+  const next: LessonRead[] = [];
+  const denied: Array<string | null> = [];
+  const failures: number[] = [];
+  let unsupported = false;
+  let loading = false;
+  let expired = false;
+  queries.forEach((query, index) => {
+    const { workId, cursor } = batch[index];
+    if (query.isError) {
+      if (cursor && query.error instanceof ApiError && query.error.code === 'CursorExpired') expired = true;
+      else if (isAuthError(query.error)) denied.push(workId);
+      else if (query.error instanceof ApiError && query.error.code === 'Unsupported') unsupported = true;
+      else failures.push(index);
+      return;
+    }
+    if (!query.isFetchedAfterMount) {
+      loading = true;
+      return;
+    }
+    const page = query.data?.result?.data;
+    if (!Array.isArray(page?.items) || (workId && page.work_id !== workId)
+      || page.items.some((item) => workId && item.work_id !== workId)
+      || (page.truncated && !page.next_cursor) || (cursor && page.next_cursor === cursor)) {
+      failures.push(index);
+      return;
+    }
+    for (const item of page.items) {
+      const lesson = visibleLesson(item, i18n.language, works.get(workId));
+      if (!seen.has(item.lesson_id) || lesson.status === 'revoked') seen.set(item.lesson_id, lesson);
+    }
+    if (page.next_cursor) next.push({ workId, cursor: page.next_cursor });
+  });
+  const hasNext = next.length > 0 || end < workIds.length;
+
+  // An object-scoped denial does not revoke other authorized work. Evict all
+  // pages of just that work, including pages the reader already left.
+  useEffect(() => {
+    for (const workId of denied) {
+      client.removeQueries({ queryKey: ['team', 'lessons.list', project, workId] });
+    }
+    if (expired) client.removeQueries({ queryKey: ['team', 'lessons.list', project] });
+    if (expired || continuations.some(({ workId }) => denied.includes(workId))) {
+      setParams(params, { replace: true, state: { ...location.state, resourceLessons: null } });
+    }
+  }, [client, denied, expired, project, params, setParams, location.state, continuations]);
+  if (expired) return <span role="status">{t('common.loading')}</span>;
+
+  const needle = search.toLowerCase();
+  const visible = [...seen.values()].filter((item) => {
+    if (selected !== null) return item.lesson_id === selected;
+    return !needle || [item.title, item.applicable_when, item.not_applicable_when, item.result,
+      item.source_title, item.author?.display_name, item.disposition, item.recheck_reason]
+      .some((value) => value?.toLowerCase().includes(needle));
+  });
+  const paged = previous.length > 0 || hasNext;
+  const complete = !paged && !incomplete && !unsupported && !loading && !failures.length && !denied.length;
+
+  return <Flex vertical gap={16}>
+    {selected !== null ? <Flex align="center" justify="space-between" wrap gap={8}>
+      {visible.length > 0 ? <Typography.Text type="secondary" data-testid="lessons-selected-banner">
+        {t('plan.detail.lessonsSelectedFilter')}
+      </Typography.Text> : null}
+      <Button onClick={() => {
+        const nextParams = new URLSearchParams(params);
+        nextParams.delete('item');
+        setParams(nextParams, { replace: true, state: { ...location.state, resourceLessons: null } });
+      }}>{t('plan.detail.lessonsShowAll')}</Button>
+    </Flex> : null}
+    {denied.length > 0 ? <Alert type="warning" title={t('projectResources.denied')} /> : null}
+    {failures.length > 0 ? <Alert type="warning" title={t('projectResources.lessonsFailed')}
+      action={<Button onClick={() => failures.forEach((index) => void queries[index].refetch())}>{t('knowledge.retry')}</Button>} /> : null}
+    {unsupported ? <Typography.Text data-testid="lessons-list-unavailable">{t('plan.detail.lessonsUnavailable')}</Typography.Text> : null}
+    {incomplete ? <Typography.Text type="warning">{t('projectResources.partial')}</Typography.Text> : null}
+    {visible.length > 0 ? <LessonCardList items={visible} testId="lessons-page-list" /> : null}
+    {loading ? <span role="status">{t('common.loading')}</span> : null}
+    {complete && !visible.length ? <Typography.Text data-testid="lessons-list-empty">
+      {selected !== null ? t('projectResources.unavailable') : search ? t('projectResources.noLessons') : t('plan.detail.lessonsProjectEmpty')}
+    </Typography.Text> : null}
+    {paged ? <Flex align="center" wrap gap={8}>
+      <Typography.Text type="secondary">{t('projectResources.page')}</Typography.Text>
+      {previous.length > 0 ? <Button onClick={() => remember(previous.slice(0, -1))}>{t('projectResources.previous')}</Button> : null}
+      {hasNext ? <Button disabled={loading} onClick={() => remember([...previous, { offset: end, continuations: next }])}>{t('projectResources.next')}</Button> : null}
+    </Flex> : null}
+  </Flex>;
+}
+
+export function ProjectLessonsSection({ project, search = '' }: { project: string; search?: string }) {
+  const { t } = useTranslation();
+  const { revoked } = useRevocation();
+  const shell = useQuery(shellQueryOptions(revoked));
+  const live = shell.data?.source === 'live';
+  const overview = useQuery({
+    ...overviewQueryOptions(project, revoked),
+    enabled: Boolean(project) && live && !revoked && !shell.isError,
+    refetchOnMount: 'always',
+  });
+  if (revoked || isAuthError(shell.error) || isAuthError(overview.error)) return <ObservationForbidden />;
+  const pending = shell.isPending || (live && !shell.isError && !overview.isError && !overview.isFetchedAfterMount);
+  const failed = shell.isError || (live
+    ? overview.isError || overview.data?.project !== project || !Array.isArray(overview.data.works)
+    : shell.data?.source !== 'demo');
+  const coverage = overview.data?.coverage;
+  const incomplete = live && (!coverage || coverage.scope?.status !== 'succeeded'
+    || coverage.truncated || coverage.scope.truncated || coverage.failed > 0
+    || coverage.streams?.some((part) => part.status === 'failed' || part.truncated)
+    || (coverage.works_total != null && coverage.works_total > (overview.data?.works.length ?? 0)));
+  const works = new Map<string | null, string | undefined>();
+  if (live && !failed) {
+    for (const work of overview.data?.works ?? []) works.set(work.key, work.title);
+  } else if (!live) works.set(null, undefined);
+
+  return <Card size="small" className="project-lessons" data-testid="lessons-list-section"
+    title={t('plan.detail.lessonsProjectSectionTitle')}>
+    {pending ? <span role="status">{t('common.loading')}</span>
+      : failed ? <Alert type="warning" title={t('projectResources.lessonsFailed')} action={
+        <Button onClick={() => void (live && !shell.isError ? overview.refetch() : shell.refetch())}>{t('knowledge.retry')}</Button>
+      } /> : <LessonResults key={JSON.stringify([project, search, ...works.keys()])}
+        project={project} works={works} incomplete={incomplete} search={search} />}
+  </Card>;
+}
+
+/** Existing bookmarks may specify a lesson without specifying its project. */
 export function LessonsPage() {
   const { t } = useTranslation();
   const { projectKey } = useScope();
+  const [params] = useSearchParams();
   const { revoked } = useRevocation();
   const projects = useQuery(projectsQueryOptions(revoked));
+  if (revoked || isAuthError(projects.error)) return <ObservationForbidden />;
+  const available = projects.data?.projects ?? [];
+  const project = projectKey ?? (available.length === 1 ? available[0].key : null);
+  const lesson = params.get('item');
 
-  if (revoked || isAuthError(projects.error)) {
-    return <ObservationForbidden />;
-  }
-
-  const effectiveProject = projectKey || projects.data?.projects?.[0]?.key || null;
-
-  return (
-    <div className="lessons-page" data-testid="page-lessons">
-      <PageHeader
-        title={t('nav.lessons')}
-        subtitle={t('plan.detail.lessonsPageSubtitle')}
-        actions={effectiveProject ? (
-          <Link
-            to={`/projects/${encodeURIComponent(effectiveProject)}?tab=knowledge`}
-            className="lessons-knowledge-link"
-          >
-            {t('plan.detail.lessonsViewKnowledge')}
-          </Link>
-        ) : undefined}
-      />
-      {projects.isPending ? (
-        <div className="lessons-loading"><Spin /></div>
-      ) : effectiveProject ? (
-        <ProjectLessonsSection project={effectiveProject} revoked={revoked} />
-      ) : (
-        <EmptyState />
-      )}
-    </div>
-  );
+  return <div className="lessons-page" data-testid="page-lessons">
+    <PageHeader title={t('nav.lessons')} />
+    {projects.isPending ? <span role="status">{t('common.loading')}</span>
+      : projects.isError ? <Alert type="warning" title={t('projectResources.projectsFailed')}
+        action={<Button onClick={() => void projects.refetch()}>{t('knowledge.retry')}</Button>} />
+      : project !== null && !available.some((entry) => entry.key === project) ? <ObservationForbidden />
+      : project ? <>
+        <Link to={`${projectPath(project)}?tab=knowledge`} className="lessons-knowledge-link">{t('plan.detail.lessonsViewKnowledge')}</Link>
+        <ProjectLessonsSection key={project} project={project} />
+      </> : available.length ? <>
+        <Typography.Text>{t('projectResources.chooseProject')}</Typography.Text>
+        {available.map((entry, index) => {
+          const next = new URLSearchParams({ tab: 'knowledge', knowledge: 'lessons' });
+          if (lesson !== null) next.set('item', lesson);
+          return <Link className="lessons-knowledge-link" key={entry.key}
+            to={`${projectPath(entry.key)}?${next}`}>{projectLabel(entry, index + 1)}</Link>;
+        })}
+      </> : <EmptyState />}
+  </div>;
 }

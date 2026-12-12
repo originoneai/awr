@@ -6,7 +6,7 @@
   --projects-completion-in-progress: color-mix(in srgb, color-mix(in srgb, color-mix(in srgb, var(--craft-color-page) 7.415578%, var(--craft-color-raised)) 59.405242%, var(--craft-color-secondary)) 97.216778%, var(--craft-color-accent));
   --projects-completion-not-started: color-mix(in srgb, color-mix(in srgb, color-mix(in srgb, var(--craft-color-page) 43.303424%, var(--craft-color-surface)) 98.639854%, var(--craft-chart-series-2)) 90.324477%, var(--craft-completion-verified));
   --projects-column-project: 22%;
-  --projects-column-status: 112px;
+  --projects-column-status: 138px;
   --projects-column-completion: 232px;
   --projects-column-updated: 124px;
   --projects-lead-font-size: 20px;
@@ -108,12 +108,13 @@
   text-decoration: none;
 }
 
-.projects-ellipsis {
+.projects-project-cell {
+  overflow-wrap: anywhere;
+}
+
+.projects-project-name {
   display: block;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
 }
 
 .projects-project-meta {
@@ -236,17 +237,30 @@
   --obs-seg-color: var(--projects-completion-not-started) !important;
 }
 
-/* One-line clamping preserves the prototype's normal white-space value and still truncates untrusted titles. */
-.projects-ellipsis {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 1;
-  white-space: normal;
-}
-
 @media (max-width: 860px) {
   .projects-page {
     --projects-lead-font-size: 18px;
     --projects-lead-line-height: 26px;
+  }
+}
+
+.projects-search.ant-input-affix-wrapper {
+  width: min(100%, var(--ant-control-height) * 12);
+  margin-bottom: var(--ant-padding-md);
+}
+
+@media (max-width: 860px) {
+  .projects-search.ant-input-affix-wrapper,
+  .projects-page :is(.projects-project-name, .projects-lead-link, .projects-section-count-link) {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    max-width: 100%;
+  }
+
+  .projects-project-cell .projects-summary-text {
+    margin-top: var(--ant-padding-xs);
+    color: var(--craft-color-secondary);
+    font-size: var(--craft-text-small);
   }
 }

@@ -1,10 +1,10 @@
 import { ProjectQuestions } from '../components/ProjectQuestions';
 import { ObservationValue } from '../components/ObservationValue';
 import { useQueries, useQuery } from '@tanstack/react-query';
-import { Button, Card, Col, Input, List, Pagination, Row, Space, Tabs, Tag, Typography, theme } from 'antd';
-import { useState } from 'react';
+import { Alert, Button, Card, Col, Flex, Input, List, Pagination, Row, Space, Tabs, Tag, Typography, theme } from 'antd';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link, useSearchParams } from 'react-router';
+import { Link, useLocation, useSearchParams } from 'react-router';
 import { StampIcon } from '../components/icons/prototype-icons';
 import { ObservationEmpty, ObservationForbidden } from '../components/states';
 
@@ -20,6 +20,9 @@ import { OBSERVATION_PAGE_SIZE, validObservationPage } from '../lib/pagination';
 import { contractGroups } from '../lib/contract-groups';
 import { overviewQueryOptions, readableSourceRef, sourceContentQueryOptions, workSnapshotQueryOptions } from '../lib/queries';
 import { ProjectDocumentLibrary } from './ProjectDocumentLibrary';
+import { ProjectLessonsSection } from './LessonsPage';
+import { useProjectNavigation } from '../lib/project-navigation';
+import { taskPath } from '../lib/task-path';
 import { useRevocation } from '../lib/revocation';
 import { useTextDigest, type DigestCheck } from '../lib/text-digest';
 import { craftSelectionStyle } from '../theme';
@@ -54,27 +57,74 @@ const DIGEST_LABEL = {
 } as const satisfies Record<DigestCheck, string>;
 
 export function ProjectKnowledge({ project }: { project: string }) {
+  const { revoked } = useRevocation();
+  const { state } = useLocation();
+  const [params, setParams] = useSearchParams();
+  useEffect(() => {
+    if (revoked && (state?.resourceSearch || state?.resourceDocuments || state?.resourceLessons)) {
+      setParams(params, { replace: true, state: {
+        ...state, resourceSearch: null, resourceDocuments: null, resourceLessons: null,
+      } });
+    }
+  }, [revoked, params, setParams, state]);
+  return revoked ? <ObservationForbidden /> : <ProjectResources key={project} project={project} />;
+}
+
+function ProjectResources({ project }: { project: string }) {
   const { t } = useTranslation();
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab = searchParams.get('knowledge') === 'confirmations' ? 'confirmations' : 'documents';
-  return <Tabs destroyOnHidden activeKey={activeTab} onChange={(key) => {
+  const view = searchParams.get('knowledge');
+  // Keep the query in the current history entry so a return from a detail
+  // restores it without sharing private search terms in a link.
+  const saved = location.state?.resourceSearch;
+  const search: string = saved?.project === project && typeof saved.text === 'string' ? saved.text : '';
+  const [draft, setDraft] = useState(search);
+  useEffect(() => setDraft(search), [search]);
+  const activeTab = view === 'confirmations' || view === 'lessons' ? view : 'documents';
+  function changeView(key: string, text = '') {
     const next = new URLSearchParams(searchParams);
     next.set('knowledge', key);
     next.delete('page');
-    setSearchParams(next);
-  }} items={[
-    { key: 'documents', label: t('knowledge.sources'), children: <ProjectDocumentLibrary key={project} project={project} unsupportedFallback={<WorkDocumentReferences project={project} />} /> },
-    { key: 'confirmations', label: t('knowledge.confirmations'), children: <ProjectQuestions key={project} project={project} confirmedOnly /> },
-  ]} />;
+    next.delete('item');
+    setDraft(text);
+    setSearchParams(next, {
+      replace: true,
+      state: {
+        ...location.state, resourceSearch: text ? { project, text } : null,
+        resourceDocuments: null, resourceLessons: null,
+      },
+    });
+  }
+  return <Flex vertical gap={16} className="project-resources">
+    {activeTab !== 'confirmations' ? <Input.Search
+      placeholder={t('projectResources.search')} aria-label={t('projectResources.search')}
+      value={draft} onChange={(event) => setDraft(event.target.value)}
+      allowClear maxLength={512} enterButton={t('shell.search')}
+      onSearch={(text) => changeView('documents', text.trim())}
+    /> : null}
+    <Tabs destroyOnHidden animated={false} activeKey={activeTab} onChange={(key) => changeView(key)} items={[
+      { key: 'documents', label: search ? t('projectResources.results') : t('knowledge.sources'),
+        children: <Flex vertical gap={16}>
+          {search ? <ProjectLessonsSection project={project} search={search} /> : null}
+          <ProjectDocumentLibrary key={search} project={project} search={search}
+            unsupportedFallback={<WorkDocumentReferences project={project} filter={draft.trim()} />} />
+        </Flex> },
+      { key: 'lessons', label: t('nav.lessons'), children: <ProjectLessonsSection project={project} /> },
+      { key: 'confirmations', label: t('knowledge.confirmations'), children: <ProjectQuestions project={project} confirmedOnly /> },
+    ]} />
+  </Flex>;
 }
 
 /** Compatibility for services that have not published project document discovery. */
-function WorkDocumentReferences({ project }: { project: string }) {
+function WorkDocumentReferences({ project, filter }: { project: string; filter: string }) {
   const { t, i18n } = useTranslation();
   const { token } = theme.useToken();
   const { revoked } = useRevocation();
   const overview = useQuery(overviewQueryOptions(project, revoked));
-  const works = overview.data?.works ?? [];
+  const works = !overview.isError && overview.data?.project === project ? overview.data.works : [];
+  const { detailState } = useProjectNavigation(project);
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const page = Math.min(
     validObservationPage(searchParams.get('page')),
@@ -87,7 +137,6 @@ function WorkDocumentReferences({ project }: { project: string }) {
       refetchOnMount: 'always' as const,
     })),
   });
-  const [filter, setFilter] = useState('');
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
   const failedReads = snapshots.filter((query) => query.isError).length;
@@ -160,7 +209,7 @@ function WorkDocumentReferences({ project }: { project: string }) {
   const visibleEntries = allEntries.filter((entry) => (
     (entry.path ?? '').toLowerCase().includes(needle) || (names.get(entry.key) ?? '').toLowerCase().includes(needle)
   ));
-  const selected = visibleEntries.find((entry) => entry.key === selectedKey) ?? visibleEntries[0];
+  const selected = selectedKey === null ? visibleEntries[0] : visibleEntries.find((entry) => entry.key === selectedKey);
   const loadedCount = snapshots.filter((query) => query.isFetchedAfterMount && !query.isError && query.data).length;
   const otherVersions = selected ? allEntries.filter((entry) => entry.path === selected.path) : [];
   const groups = [
@@ -178,9 +227,9 @@ function WorkDocumentReferences({ project }: { project: string }) {
   const selectedTruncated = Boolean(
     selected?.text && selected.byteLength != null && utf8ByteLength(selected.text) !== selected.byteLength,
   );
-  const needsFullRead = Boolean(selected) && (!selected.contentIncluded || selectedTruncated);
+  const needsFullRead = selected !== undefined && (!selected.contentIncluded || selectedTruncated);
   const refReadable = readableSourceRef(selected?.path, selected?.sha256);
-  const readRequested = Boolean(selected) && requestedKeys.has(selected.key);
+  const readRequested = selected !== undefined && requestedKeys.has(selected.key);
   const contentRead = useQuery({
     ...sourceContentQueryOptions(
       project,
@@ -217,26 +266,29 @@ function WorkDocumentReferences({ project }: { project: string }) {
   const showingReadResult = readRequested && (readData != null || contentRead.isError);
 
   if (revoked || isAuthError(overview.error) || isAuthError(contentRead.error)) return <ObservationForbidden />;
+  if (overview.isError || overview.data && overview.data.project !== project) {
+    return <Alert type="warning" title={t('knowledge.libraryFailed')}
+      action={<Button onClick={() => void overview.refetch()}>{t('knowledge.retry')}</Button>} />;
+  }
+  const coverage = overview.data?.coverage;
+  const partial = works.length > visibleWorks.length || coverage?.truncated || coverage?.failed
+    || coverage?.scope?.status === 'failed' || coverage?.streams?.some((part) => part.truncated || part.status === 'failed');
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }} data-testid="page-knowledge">
       <Card size="small">
         <Space size={16} wrap>
-          <Input.Search
-            placeholder={t('knowledge.filterPlaceholder')}
-            style={{ maxWidth: 320 }}
-            onChange={(event) => setFilter(event.target.value)}
-            allowClear
-          />
           <Typography.Text type="secondary" data-testid="knowledge-from-works">
             {t('knowledge.fromWorks', { count: loadedCount, total: works.length })}
           </Typography.Text>
+          {partial ? <Typography.Text type="secondary">{t('projectResources.documentsPartial')}</Typography.Text> : null}
           {failedReads > 0 ? (
             <Typography.Text type="warning">{t('knowledge.failedReads', { count: failedReads })}</Typography.Text>
           ) : null}
         </Space>
       </Card>
       <Pagination
+        hideOnSinglePage
         current={page}
         total={works.length}
         pageSize={OBSERVATION_PAGE_SIZE}
@@ -245,14 +297,15 @@ function WorkDocumentReferences({ project }: { project: string }) {
           const next = new URLSearchParams(searchParams);
           if (nextPage > 1) next.set('page', String(nextPage));
           else next.delete('page');
-          setSearchParams(next);
+          setSelectedKey(null);
+          setSearchParams(next, { state: location.state, replace: true });
         }}
         style={{ display: 'flex', justifyContent: 'flex-end' }}
       />
-      {allEntries.length === 0 && (overview.isPending || snapshots.some((query) => query.isPending || !query.isFetchedAfterMount && !query.isError)) ? (
+      {visibleEntries.length === 0 && (overview.isPending || snapshots.some((query) => query.isPending || !query.isFetchedAfterMount && !query.isError)) ? (
         <Typography.Text type="secondary">{t('common.loading')}</Typography.Text>
-      ) : allEntries.length === 0 ? (
-        failedReads > 0 ? null : <ObservationEmpty />
+      ) : visibleEntries.length === 0 ? (
+        failedReads > 0 || partial ? null : filter ? <Typography.Text>{t('projectResources.noDocuments')}</Typography.Text> : <ObservationEmpty />
       ) : (
         <Row gutter={[16, 16]} style={{ width: '100%' }}>
           <Col xs={24} lg={8}>
@@ -265,17 +318,21 @@ function WorkDocumentReferences({ project }: { project: string }) {
                   dataSource={group.entries}
                   rowKey={(entry) => entry.key}
                   renderItem={(entry) => (
-                    <List.Item
-                      data-testid={`knowledge-source-${entry.path ?? ''}-${(entry.sha256 ?? '').slice(0, 12)}`}
-                      onClick={() => setSelectedKey(entry.key)}
-                      style={craftSelectionStyle(token, Boolean(selected && selected.key === entry.key))}
-                    >
-                      <Space direction="vertical" size={2} style={{ minWidth: 0 }}>
-                        <Typography.Text strong style={{ overflowWrap: 'anywhere' }}>{names.get(entry.key)}</Typography.Text>
-                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                          {t('knowledge.citedBy', { count: entry.citingWorks.length })}
-                        </Typography.Text>
-                      </Space>
+                    <List.Item>
+                      <Button type="text" block
+                        data-testid={`knowledge-source-${entry.path ?? ''}-${(entry.sha256 ?? '').slice(0, 12)}`}
+                        onClick={() => setSelectedKey(entry.key)}
+                        aria-pressed={selected?.key === entry.key}
+                        style={{ ...craftSelectionStyle(token, selected?.key === entry.key),
+                          height: 'auto', textAlign: 'start', whiteSpace: 'normal' }}
+                      >
+                        <Space direction="vertical" size={4} style={{ minWidth: 0 }}>
+                          <Typography.Text strong style={{ overflowWrap: 'anywhere' }}>{names.get(entry.key)}</Typography.Text>
+                          <Typography.Text type="secondary">
+                            {t('knowledge.citedBy', { count: entry.citingWorks.length })}
+                          </Typography.Text>
+                        </Space>
+                      </Button>
                     </List.Item>
                   )}
                 />
@@ -363,7 +420,7 @@ function WorkDocumentReferences({ project }: { project: string }) {
                     {selected.citingWorks.map((work, index) => (
                       <span key={work.key}>
                         {index > 0 ? ' · ' : ''}
-                        <Link to={`/projects/${project}?tab=plan&work=${encodeURIComponent(work.key)}`}>{workLabel(work.title, { language: i18n.language, recordedTitle: true }).text}</Link>
+                        <Link state={detailState} to={taskPath(project, work.key)}>{workLabel(work.title, { language: i18n.language, recordedTitle: true }).text}</Link>
                       </span>
                     ))}
                   </Typography.Text>

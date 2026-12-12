@@ -98,9 +98,9 @@ function makeModel(overrides: Partial<ProjectListModel> = {}): ProjectListModel 
       coverage: 'complete',
       items: [
         {
-          id: 'A-004',
+          id: 'plan:PC-001',
           kind: 'plan-approval',
-          recipientPersonId: 'M-001',
+          recipientPersonId: 'M-002',
           projectId: 'P-001',
           title: '“完善异常恢复”拆成了 4 件事',
           sinceUnixMs: NOW - 3 * 3_600_000,
@@ -166,7 +166,6 @@ describe('deriveWorkPlan', () => {
       overview: makeOverview(),
       model: makeModel(),
       planningCandidates: makePlanningCandidates(),
-      goals: [{ goal_id: 'GOAL-001', project_id: 'P-001', title: '订单从查询到提交在一个页面完成' }],
       activeFilter: 'all',
       referenceUnixMs: NOW,
     });
@@ -209,12 +208,34 @@ describe('deriveWorkPlan', () => {
       taskCount: 4,
       authorName: '陈宇的 Agent',
       proposedAtUnixMs: Date.UTC(2026, 10, 19, 9, 10, 0),
-      inboxDetailKey: 'plan-approval:A-004:M-001',
+      inboxDetailKey: 'plan-approval:plan:PC-001:M-002',
     });
 
-    // Goal link resolved from goals.list.
-    expect(result.goal).toEqual({ id: 'GOAL-001', title: '订单从查询到提交在一个页面完成' });
     expect(result.coverage.hasUnknownFacts).toBe(false);
+  });
+
+  it('binds a single viewer approval to its own current proposal, regardless of order', () => {
+    const planningCandidates = makePlanningCandidates();
+    const candidate = planningCandidates.items[0];
+    const other = { ...candidate, candidate_id: 'other', author: { display_name: 'Another person' } };
+    planningCandidates.items = [other, candidate];
+    planningCandidates.total = 2;
+    const model = makeModel();
+    const result = () => deriveWorkPlan({ projectKey: 'P-001', model, planningCandidates }).pendingBreakdown;
+    expect(result()?.authorName).toBe('陈宇的 Agent');
+    planningCandidates.items = [other];
+    expect(result()).toBeNull();
+    planningCandidates.items = [candidate, candidate];
+    expect(result()).toBeNull();
+    planningCandidates.items = [candidate];
+    candidate.baseline.matches_current = false;
+    expect(result()).toBeNull();
+    candidate.baseline.matches_current = true;
+    model.input.approvals = {
+      coverage: 'complete',
+      items: [{ ...model.input.approvals.items![0], recipientPersonId: 'M-003' }],
+    };
+    expect(result()).toBeNull();
   });
 
   it('hides workstreams that have zero tasks under the active filter', () => {
@@ -364,6 +385,7 @@ describe('deriveWorkPlan', () => {
     const result = deriveWorkPlan({
       projectKey: 'P-001',
       overview,
+      model: makeModel(),
       planningCandidates: candidates,
       activeFilter: 'all',
       referenceUnixMs: NOW,

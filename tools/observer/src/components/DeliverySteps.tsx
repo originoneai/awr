@@ -1,6 +1,8 @@
-import { Steps, Typography } from 'antd';
+import type { SemanticTone } from '../core/observation';
+import { ToneBadge } from './ToneBadge';
+import './DeliverySteps.css';
 
-export type DeliveryTone = 'positive' | 'warning' | 'negative' | 'neutral' | 'accent';
+export type DeliveryTone = SemanticTone;
 export interface DeliveryStep {
   key: string;
   title: string;
@@ -9,26 +11,18 @@ export interface DeliveryStep {
   testId?: string;
 }
 
-/** Prototype-shaped five-step delivery status, with no service-state inference. */
+/** These are independent observations. A later result does not prove an earlier one. */
 export function DeliverySteps({ steps, testId }: { steps: DeliveryStep[]; testId: string }) {
   return (
-    <Steps
-      data-testid={testId}
-      orientation="horizontal"
-      labelPlacement="vertical"
-      size="small"
-      items={steps.map((step) => ({
-        key: step.key,
-        title: <Typography.Text>{step.title}</Typography.Text>,
-        content: (
-          <span data-testid={`delivery-step-${step.key}`}>
-            <Typography.Text data-testid={step.testId} type={step.tone === 'positive' ? 'success' : step.tone === 'negative' ? 'danger' : step.tone === 'warning' ? 'warning' : 'secondary'}>
-              {step.text}
-            </Typography.Text>
-          </span>
-        ),
-        status: step.tone === 'positive' ? 'finish' : step.tone === 'negative' ? 'error' : step.tone === 'neutral' ? 'wait' : 'process',
-      }))}
-    />
+    <dl className="delivery-facts" data-testid={testId}>
+      {steps.map((step) => (
+        <div key={step.key}>
+          <dt>{step.title}</dt>
+          <dd data-testid={`delivery-step-${step.key}`}>
+            <ToneBadge testId={step.testId} tone={step.tone} text={step.text} />
+          </dd>
+        </div>
+      ))}
+    </dl>
   );
 }

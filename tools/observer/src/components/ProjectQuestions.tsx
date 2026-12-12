@@ -7,12 +7,15 @@ import { ObservationForbidden } from './states';
 import { documentTitle, readableNarrative, workLabel } from '../core/observation';
 import { ApiError, isAuthError } from '../lib/api';
 import { formatUnixMs } from '../lib/format';
+import { useProjectNavigation } from '../lib/project-navigation';
 import { ordinaryDecisionsQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
+import { taskPath } from '../lib/task-path';
 import type { OrdinaryDecision } from '../lib/types';
 
 function QuestionCard({ item, project }: { item: OrdinaryDecision; project: string }) {
   const { t, i18n } = useTranslation();
+  const { detailState } = useProjectNavigation(project);
   const text = (value: string | null, fallback: string) => readableNarrative(value ?? '', i18n.language) ?? fallback;
   const name = (value: string | null, fallback: string) => {
     const label = documentTitle(value, null, { language: i18n.language, position: 1 });
@@ -27,7 +30,7 @@ function QuestionCard({ item, project }: { item: OrdinaryDecision; project: stri
     styles={{ title: { whiteSpace: 'normal', overflowWrap: 'anywhere' }, header: { paddingTop: 16, paddingBottom: 16 } }}
     extra={<Tag color={status === 'replied' ? 'success' : status === 'cancelled' ? 'default' : 'warning'}>{t(`inbox.status.${status}`)}</Tag>}>
     <Space orientation="vertical" size={16} style={{ width: '100%' }}>
-      <Link to={`/projects/${encodeURIComponent(project)}?tab=plan&work=${encodeURIComponent(item.work_id)}`}>
+      <Link state={detailState} to={taskPath(project, item.work_id)}>
         {workName.kind === 'named' ? workName.text : t('inbox.workMissing')}
       </Link>
       {changed ? <Alert type="warning" showIcon title={t('inbox.changed')} /> : null}
@@ -95,22 +98,22 @@ export function ProjectQuestions({ project, confirmedOnly = false }: { project: 
       {confirmedOnly ? <Typography.Text type="secondary">{t('knowledge.confirmationsDescription')}</Typography.Text> : <Tabs activeKey={view} style={{ minWidth: 240 }} items={[
         { key: 'open', label: t('inbox.pending') }, { key: 'all', label: t('inbox.all') },
       ]} onChange={(key) => { setView(key as 'open' | 'all'); setPaging({ cursor: null, previous: [] }); }} />}
-      <Button aria-label={t(labels.refresh)} loading={questions.isFetching} onClick={refresh}>{t(labels.refresh)}</Button>
+      {!confirmedOnly ? <Button aria-label={t(labels.refresh)} loading={questions.isFetching} onClick={refresh}>{t(labels.refresh)}</Button> : null}
     </Flex>
     {questions.isError ? <Alert type="warning" showIcon title={t(labels.failed)} action={<Button onClick={refresh}>{t('inbox.retry')}</Button>} /> : null}
     {questions.isPending || !questions.isFetchedAfterMount && !questions.isError ? <Typography.Text type="secondary">{t('common.loading')}</Typography.Text> : null}
-    {data?.items.length === 0 ? <Empty description={t(labels.empty)} /> : null}
+    {data?.items.length === 0 && !data.next_cursor && !data.truncated && !paging.cursor ? <Empty description={t(labels.empty)} /> : null}
     {data?.items.map((item) => <QuestionCard key={item.decision_id} project={project} item={item} />)}
     {data ? <Flex justify="space-between" align="center" gap={12} wrap>
       <Typography.Text type="secondary">{t('inbox.updated', { time: formatUnixMs(data.as_of.at_unix_ms, i18n.language) })}</Typography.Text>
-      <Space wrap>
+      {paging.previous.length > 0 || data.next_cursor ? <Space wrap>
         <Button disabled={paging.previous.length === 0} onClick={() => setPaging({
           cursor: paging.previous.at(-1) ?? null, previous: paging.previous.slice(0, -1),
         })}>{t(labels.previous)}</Button>
         <Button disabled={!data.next_cursor} onClick={() => setPaging({
           cursor: data.next_cursor, previous: [...paging.previous, paging.cursor],
         })}>{t(labels.next)}</Button>
-      </Space>
+      </Space> : null}
     </Flex> : null}
   </Space>;
 }

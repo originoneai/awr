@@ -15,8 +15,7 @@
 .activity-segment {
   min-width: 0;
   max-width: 100%;
-  overflow-x: auto;
-  white-space: nowrap;
+  flex-wrap: wrap;
 }
 
 .activity-state {
@@ -90,9 +89,7 @@
 }
 
 .activity-scope-line,
-.activity-retention,
-.activity-self-filter-note,
-.activity-fold-note {
+.activity-retention {
   margin-top: var(--ant-padding-xs);
 }
 
@@ -114,10 +111,6 @@
   flex: none;
 }
 
-.activity-freshness {
-  min-width: 0;
-}
-
 .activity-partial {
   padding: var(--ant-padding-sm) var(--ant-padding-md) 0;
 }
@@ -126,19 +119,68 @@
   padding: 0 var(--ant-padding-md) var(--ant-padding-sm);
 }
 
-/* Below 860px the prototype's zero-width action column wraps one character per line and
-   makes rows 100 to 200px tall (the prototype's own phone table). The product clamps each
-   cell to one line so phone rows stay bounded, keeping the prototype's computed
-   white-space value (the same technique as the projects page) and the exact text in the
-   cell title. Desktop keeps the prototype's wrapping cells. */
-@media (max-width: 860px) {
-  .activity-ellipsis {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+.activity-filters .ant-input-affix-wrapper,
+.activity-filters > .ant-input {
+  width: var(--craft-width-filter-field);
+  max-width: 100%;
+}
+
+.activity-action {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--craft-color-accent);
+  cursor: pointer;
+  text-align: start;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+
+.activity-action:hover,
+.activity-action:focus-visible {
+  text-decoration: underline;
+}
+
+@media (max-width: 899px) {
+  .activity-page :is(button, input[type="date"], .ant-input-affix-wrapper, .activity-task-link) {
+    min-height: var(--craft-height-mobile-control);
+  }
+
+  .activity-drawer .ant-drawer-close {
+    width: var(--craft-height-mobile-control);
+    height: var(--craft-height-mobile-control);
+  }
+
+  .activity-task-link {
+    display: flex;
+    align-items: center;
+  }
+
+  .activity-filters .ant-input-affix-wrapper,
+  .activity-filters > .ant-input {
+    width: 100%;
+  }
+
+  .activity-table :is(table, tbody) {
+    display: block;
+  }
+
+  .activity-table :is(thead, colgroup, .ant-table-measure-row, .obs-table-arrow-column) {
+    display: none;
+  }
+
+  .activity-table tr.ant-table-row {
+    display: grid;
+    padding: var(--ant-padding-xs) var(--ant-padding-md);
+    border-top: var(--ant-line-width) solid var(--craft-color-hairline);
+  }
+
+  .activity-table .obs-data-table .ant-table-tbody tr.ant-table-row > td {
+    border: 0;
+    padding: 0;
+    width: auto;
+    text-align: start;
     white-space: normal;
+    overflow-wrap: anywhere;
   }
 }

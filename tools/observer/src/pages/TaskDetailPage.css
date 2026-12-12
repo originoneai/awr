@@ -1,4 +1,5 @@
 .task-detail-page {
+  overflow-wrap: anywhere;
   width: 100%;
   min-width: 0;
   display: flex;
@@ -13,8 +14,8 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 12px;
-  font-size: 13px;
+  gap: 8px 16px;
+  font-size: 14px;
   line-height: 20px;
   color: var(--craft-color-secondary);
 }
@@ -22,7 +23,8 @@
 .task-detail-meta-item {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  flex-wrap: wrap;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -55,7 +57,8 @@
 .task-detail-agent-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
+  min-width: 0;
   padding: 1px 8px;
   border: var(--ant-line-width) solid var(--craft-color-hairline);
   border-radius: var(--craft-radius-tag);
@@ -68,4 +71,27 @@
 .task-detail-loading {
   padding: 32px;
   text-align: center;
+}
+
+@media (width < 900px) {
+  .task-detail-meta-sep {
+    display: none;
+  }
+
+  .task-detail-page .obs-page-header[data-variant="detail"] {
+    padding-block: 8px;
+    max-width: 100%;
+  }
+
+  .task-detail-meta {
+    gap: 0 8px;
+  }
+
+  .task-detail-meta-link,
+  .task-detail-page .obs-page-back {
+    display: inline-flex;
+    align-items: center;
+    min-width: 44px;
+    min-height: 44px;
+  }
 }

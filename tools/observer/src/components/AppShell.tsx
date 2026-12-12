@@ -1,7 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import {
   Avatar,
-  Badge,
   Breadcrumb,
   Button,
   Dropdown,
@@ -25,9 +24,7 @@ import { PerspectiveProvider } from '../lib/perspective/PerspectiveProvider';
 import { PerspectiveSwitcher } from '../lib/perspective/PerspectiveSwitcher';
 import { PERSPECTIVE_IDS, unknownPerspectiveFacts, type PerspectiveFacts, type PerspectiveId } from '../lib/perspective/types';
 import { projectLabel } from '../lib/project-label';
-import { inboxPendingLabel } from '../lib/inbox-model';
-import { useInboxModel } from '../lib/inbox-queries';
-import { overviewQueryOptions, projectsQueryOptions, shellQueryOptions } from '../lib/queries';
+import { capabilitiesQueryOptions, overviewQueryOptions, projectsQueryOptions, shellQueryOptions } from '../lib/queries';
 import { useProjectEvents } from '../lib/useProjectEvents';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
@@ -38,11 +35,8 @@ import type { ShellSource } from './DataSourceToggle';
 import { SearchPanel } from './SearchPanel';
 import {
   ActivityIcon,
-  BellIcon,
-  BookIcon,
   BuildingIcon,
   HomeIcon,
-  InboxIcon,
   MoonIcon,
   SearchIcon,
   SlidersIcon,
@@ -54,11 +48,11 @@ import { useCompactViewport, useMediaQuery } from '../lib/viewport';
 const { Header, Sider, Content } = Layout;
 const COMPACT_SEARCH_QUERY = '(max-width: 1240px)';
 
+// Show only destinations with a working dashboard, without changing the user's authorization facts.
+const WORKBENCH_VIEWS = ['me', 'dept'] as const;
 const PRIMARY_NAVIGATION = [
   { path: '/workbench', icon: HomeIcon, label: 'workbench' },
   { path: '/projects', icon: FolderIcon, label: 'projects' },
-  { path: '/inbox', icon: InboxIcon, label: 'inbox' },
-  { path: '/lessons', icon: BookIcon, label: 'lessons' },
 ] as const;
 
 const ADMIN_NAVIGATION = [
@@ -78,10 +72,7 @@ interface Crumb {
 }
 
 function selectedNavigation(pathname: string): NavigationPath {
-  if (matchPath({ path: '/members/*', end: true }, pathname)
-    || matchPath({ path: '/people/*', end: true }, pathname)
-    || matchPath({ path: '/account', end: true }, pathname)
-    || matchPath({ path: '/agent-connect', end: true }, pathname)) return '/members';
+  if (matchPath('/lessons/*', pathname) || matchPath('/people/*', pathname)) return '/projects';
   if (PROJECT_DETAIL_PATHS.some((path) => matchPath({ path, end: true }, pathname))) return '/projects';
   return NAVIGATION.find(({ path }) => matchPath({ path: `${path}/*`, end: true }, pathname))?.path
     ?? '/workbench';
@@ -94,14 +85,16 @@ function NavigationIcon({ icon: Icon }: { icon: LucideIcon }) {
 function currentMemberName(overview: TeamOverviewResponse | undefined): string | null {
   if (!overview) return null;
   const identity = overview.identity as unknown as Record<string, unknown> | undefined;
-  const identityName = identity?.display_name;
+  const identityName = identity?.person_display_name ?? identity?.display_name;
   if (typeof identityName === 'string' && readsAsName(identityName)) return identityName.trim();
-  const actorId = identity?.actor_id;
-  if (typeof actorId !== 'string') return null;
-  for (const member of overview.members ?? []) {
-    const matches = ['actor_id', 'person_id', 'id'].some((key) => member[key] === actorId);
-    const name = member.display_name ?? member.name;
-    if (matches && typeof name === 'string' && readsAsName(name)) return name.trim();
+  const person = identity?.person_id;
+  const actor = identity?.actor_id;
+  const matches = (overview.members ?? []).filter((member) =>
+    typeof person === 'string' && person ? member.person_id === person
+      : typeof actor === 'string' && actor && member.actor_id === actor);
+  if (matches.length === 1) {
+    const name = matches[0].display_name ?? matches[0].name;
+    if (typeof name === 'string' && readsAsName(name)) return name.trim();
   }
   return null;
 }
@@ -145,45 +138,27 @@ function shellFactsFrom(reply: TeamShellResponse | undefined): {
   return { source, organizationName, perspective, displayTimeZone };
 }
 
-function ShellNavigation({ selectedKey, pendingLabel }: { selectedKey: NavigationPath; pendingLabel: string | null }) {
+type AdminItem = (typeof ADMIN_NAVIGATION)[number];
+
+function ShellNavigation({ selectedKey, management, scope }: {
+  selectedKey: NavigationPath;
+  management: AdminItem[];
+  scope: string;
+}) {
   const { t } = useTranslation();
-  const { projectKey } = useScope();
-  const scopeSearch = projectKey ? `?scope=${encodeURIComponent(projectKey)}` : '';
-  const items = (navigation: typeof PRIMARY_NAVIGATION | typeof ADMIN_NAVIGATION): MenuProps['items'] => (
+  const items = (navigation: readonly (typeof NAVIGATION)[number][]): MenuProps['items'] => (
     navigation.map((item) => ({
       key: item.path,
       icon: <NavigationIcon icon={item.icon} />,
       style: { paddingInline: 12 },
       label: (
         <NavLink
-          to={`${item.path}${scopeSearch}`}
+          to={item.path === '/workbench' || item.path === '/projects' ? item.path : item.path + scope}
           style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}
         >
           <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {t(`nav.${item.label}`)}
           </span>
-          {item.path === '/inbox' && pendingLabel !== null && pendingLabel !== '0' ? (
-            <span
-              data-testid="inbox-count"
-              style={{
-                flex: '0 0 auto',
-                minWidth: 20,
-                height: 20,
-                marginLeft: 'auto',
-                padding: '0 6px',
-                borderRadius: 10,
-                background: 'var(--craft-color-accent)',
-                color: 'var(--craft-color-on-accent)',
-                fontFamily: craftTokens.font.meta,
-                fontSize: 12,
-                fontVariantNumeric: 'tabular-nums',
-                lineHeight: '20px',
-                textAlign: 'center',
-              }}
-            >
-              {pendingLabel}
-            </span>
-          ) : null}
         </NavLink>
       ),
     }))
@@ -201,6 +176,7 @@ function ShellNavigation({ selectedKey, pendingLabel }: { selectedKey: Navigatio
           style={menuStyle}
         />
       </nav>
+      {management.length > 0 && <>
       <div
         className="shell-side-label"
         style={{ padding: '24px 12px 8px', color: 'var(--craft-color-muted)', fontSize: 12, lineHeight: '16px' }}
@@ -211,11 +187,12 @@ function ShellNavigation({ selectedKey, pendingLabel }: { selectedKey: Navigatio
         <Menu
           mode="inline"
           className="shell-nav"
-          items={items(ADMIN_NAVIGATION)}
+          items={items(management)}
           selectedKeys={[selectedKey]}
           style={menuStyle}
         />
       </nav>
+      </>}
     </div>
   );
 }
@@ -240,19 +217,28 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
   // The source is the bridge's own fact, never guessed from the deployment URL: a failed
   // or incomplete read leaves it unknown and the control says so instead of assuming.
   const { source: shellSource, organizationName, perspective: shellPerspective, displayTimeZone } = shellFactsFrom(shell.data);
-  const activeEventProject = projectKey ?? projects.data?.projects?.[0]?.key ?? null;
-  useProjectEvents(activeEventProject, shellSource === 'live' && !revoked);
-  // Shell indicators subscribe to reads the open page already owns; they never add another source.
-  const overview = useQuery({ ...overviewQueryOptions(projectKey, revoked), enabled: false });
-  // The pending pill, the bell dot and the inbox queue share this one read-model source
-  // (AWR-PPO-030): the member's pending entries across projects.
-  const inbox = useInboxModel();
+  const projectItems = revoked || projects.isError ? [] : (projects.data?.projects ?? []);
+  const selectedProject = projectItems.find((project) => project.key === projectKey);
+  const activeProject = selectedProject?.key
+    ?? (!projectKey && projectItems.length === 1 ? projectItems[0].key : null);
+  useProjectEvents(activeProject, shellSource === 'live' && !revoked);
+  // A role name or an action ceiling cannot establish a project privilege.
+  const permissions = useQuery({
+    ...capabilitiesQueryOptions(activeProject ?? '', revoked),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
+    meta: { failureScope: 'object' },
+  });
+  const identity = activeProject && !permissions.isError && permissions.isFetchedAfterMount
+    ? permissions.data?.result?.identity : undefined;
+  const management = ADMIN_NAVIGATION.filter((item) => item.path === '/activity'
+    ? identity?.can_read_project_audit === true : identity?.can_manage_members === true);
+  const adminScope = activeProject ? '?scope=' + encodeURIComponent(activeProject) : '';
+  const overview = useQuery({ ...overviewQueryOptions(activeProject, revoked), enabled: false });
   const compactNavigation = useCompactViewport();
   const compactSearch = useMediaQuery(COMPACT_SEARCH_QUERY);
   const selectedKey = selectedNavigation(location.pathname);
 
-  const projectItems = revoked ? [] : (projects.data?.projects ?? []);
-  const selectedProject = projectItems.find((project) => project.key === projectKey);
   const selectedProjectIndex = selectedProject ? projectItems.indexOf(selectedProject) + 1 : 1;
   const selectedProjectLabel = selectedProject
     ? projectLabel(selectedProject, selectedProjectIndex)
@@ -261,45 +247,56 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
   // reads the bridge's organization name and falls back to the authorization wording
   // when this deployment does not establish a name.
   const organizationLabel = organizationName ?? t('shell.scope');
-  const scopeLabel = selectedProject ? selectedProjectLabel : organizationLabel;
+  const scopeLabel = selectedProject || projectKey ? selectedProjectLabel : organizationLabel;
   const scopeSearch = projectKey ? `?scope=${encodeURIComponent(projectKey)}` : '';
-  const inboxPath = `/inbox${scopeSearch}`;
   const scopeMenu: MenuProps = {
+    className: 'shell-popup',
     items: [
       { key: '__org__', label: organizationLabel },
       ...projectItems.map((project, index) => ({ key: project.key, label: projectLabel(project, index + 1) })),
     ],
     selectedKeys: [projectKey ?? '__org__'],
-    onClick: ({ key }) => setProjectKey(key === '__org__' ? null : key),
+    onClick: ({ key }) => {
+      if (key === projectKey) return;
+      if (location.pathname === '/projects' && key !== '__org__') navigate('/projects/' + encodeURIComponent(key));
+      else setProjectKey(key === '__org__' ? null : key);
+    },
   };
   const accountMenu: MenuProps = {
+    className: 'shell-popup',
+    'aria-label': t('shell.accountNavigation'),
     items: [
       { key: 'account', label: <Link to={`/account${scopeSearch}`}>{t('nav.account')}</Link> },
       { key: 'agent-connect', label: <Link to={`/agent-connect${scopeSearch}`}>{t('nav.agentConnect')}</Link> },
       { type: 'divider' },
+      ...(compactNavigation ? management.map((item) => ({
+        key: item.path, label: <Link to={item.path + adminScope}>{t(('nav.' + item.label) as 'nav.members' | 'nav.activity' | 'nav.settings')}</Link>,
+      })) : []),
       { key: 'zh-CN', label: '中文' },
       { key: 'en-US', label: 'English' },
     ],
     selectedKeys: [i18n.language],
-    onClick: ({ key }) => {
-      if (key === 'zh-CN' || key === 'en-US') void i18n.changeLanguage(key);
+    onClick: ({ key, domEvent }) => {
+      if (key === 'zh-CN' || key === 'en-US') {
+        void i18n.changeLanguage(key);
+        return;
+      }
+      // Ant's roving focus may land on the menu item instead of its link.
+      if (domEvent.target instanceof Element && domEvent.target.closest('a')) return;
+      if (key === 'account' || key === 'agent-connect') navigate('/' + key + scopeSearch);
+      else if (management.some((entry) => entry.path === key)) navigate(key + adminScope);
     },
   };
 
-  const pendingLabel = inboxPendingLabel(inbox.model);
-  const pendingCount = pendingLabel === null ? null : inbox.model.count;
-  const memberName = currentMemberName(overview.data) ?? t('shell.you');
+  const personName = identity?.person_display_name;
+  const memberName = typeof personName === 'string' && readsAsName(personName) ? personName
+    : (!revoked && !overview.isError && overview.data?.project === activeProject
+      ? currentMemberName(overview.data) : null) ?? t('shell.you');
   const MobileThemeIcon = mode === 'dark' ? SunIcon : MoonIcon;
   const mobileThemeLabel = t(mode === 'dark' ? 'shell.switchToLight' : 'shell.switchToDark');
-  // Pending counts stay the composition layer's facts: the shell read leaves them unknown,
-  // and the one count this shell already owns (the member's pending inbox) fills its own slot.
-  const factsFromShell: PerspectiveFacts | null = shellPerspective !== null ? {
-    ...shellPerspective,
-    pending: { ...shellPerspective.pending, me: shellPerspective.pending.me ?? pendingCount },
-  } : null;
-  const perspectiveFacts = revoked
+  const authorizedFacts = revoked
     ? unknownPerspectiveFacts()
-    : suppliedPerspectiveFacts ?? factsFromShell ?? unknownPerspectiveFacts(pendingCount);
+    : suppliedPerspectiveFacts ?? shellPerspective ?? unknownPerspectiveFacts();
   const requestedPerspective = new URLSearchParams(location.search).get('perspective');
   const changePerspective = useCallback((next: PerspectiveId) => {
     const params = new URLSearchParams(location.search);
@@ -341,16 +338,16 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
   const avatarMenu = (
     <Dropdown
       menu={accountMenu}
+      getPopupContainer={(trigger) => trigger.closest<HTMLElement>('nav, header') ?? trigger.parentElement!}
       trigger={['click']}
       placement="bottomRight"
-      popupRender={(menu) => <nav aria-label={t('shell.accountNavigation')}>{menu}</nav>}
     >
       <Button
         type="text"
         className="shell-avatar-button"
         data-testid="avatar-menu-trigger"
         aria-label={t('shell.avatarMenu', { name: memberName })}
-        style={{ width: 28, height: 28, padding: 0, borderRadius: '50%', flex: '0 0 auto' }}
+        style={{ width: compactNavigation ? 44 : 28, height: compactNavigation ? 44 : 28, padding: 0, borderRadius: '50%', flex: '0 0 auto' }}
       >
         <Avatar
           aria-hidden
@@ -369,23 +366,17 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
     </Dropdown>
   );
 
-  const tab = new URLSearchParams(location.search).get('tab');
-  const tabKey = tab && ['plan', 'deps', 'acceptance', 'knowledge'].includes(tab)
-    ? tab as 'plan' | 'deps' | 'acceptance' | 'knowledge'
-    : null;
-  const projectPath = projectKey ? `/projects/${encodeURIComponent(projectKey)}` : '/projects';
+  const projectPath = selectedProject ? '/projects/' + encodeURIComponent(selectedProject.key) : '/projects';
   const projectCrumbs: Crumb[] = selectedProject
-    ? [{ label: t('nav.projects'), to: `/projects${scopeSearch}` }, { label: selectedProjectLabel, to: projectPath }]
-    : [{ label: t('nav.projects'), to: `/projects${scopeSearch}` }];
+    ? [{ label: selectedProjectLabel, to: projectPath }]
+    : [{ label: t('nav.projects'), to: '/projects' }];
   let crumbs: Crumb[];
-  if (matchPath({ path: '/projects/:project', end: true }, location.pathname)) {
-    crumbs = [
-      { label: t('nav.projects'), to: `/projects${scopeSearch}` },
-      { label: selectedProjectLabel, to: tabKey ? projectPath : undefined },
-    ];
-    if (tabKey) crumbs.push({ label: t(`project.tabs.${tabKey}`) });
-  } else if (matchPath({ path: '/projects', end: true }, location.pathname)) {
-    crumbs = [{ label: t('nav.projects') }];
+  if (matchPath('/projects/*', location.pathname) || matchPath('/workbench', location.pathname)) {
+    crumbs = [];
+  } else if (matchPath('/lessons', location.pathname)) {
+    crumbs = [{ label: t('nav.lessons') }];
+  } else if (matchPath('/inbox', location.pathname)) {
+    crumbs = [];
   } else if (matchPath({ path: '/tasks/:task', end: true }, location.pathname)) {
     crumbs = [...projectCrumbs, { label: t('nav.task') }];
   } else if (matchPath({ path: '/goals/:goal', end: true }, location.pathname)) {
@@ -396,13 +387,13 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
     crumbs = [...projectCrumbs, { label: t('nav.update') }];
   } else if (matchPath({ path: '/members/:member', end: true }, location.pathname)
     || matchPath({ path: '/people/:id', end: true }, location.pathname)) {
-    crumbs = [{ label: t('nav.members'), to: `/members${scopeSearch}` }, { label: t('nav.person') }];
-  } else if (matchPath({ path: '/takeover/:result?', end: true }, location.pathname)) {
+    crumbs = [{ label: t('nav.person') }];
+  } else if (matchPath('/takeover/:result?', location.pathname)) {
     crumbs = [...projectCrumbs, { label: t('nav.takeover') }];
-  } else if (matchPath({ path: '/account', end: true }, location.pathname)) {
-    crumbs = [{ label: t('nav.members'), to: `/members${scopeSearch}` }, { label: t('nav.account') }];
-  } else if (matchPath({ path: '/agent-connect', end: true }, location.pathname)) {
-    crumbs = [{ label: t('nav.members'), to: `/members${scopeSearch}` }, { label: t('nav.agentConnect') }];
+  } else if (matchPath('/account', location.pathname)) {
+    crumbs = [];
+  } else if (matchPath('/agent-connect', location.pathname)) {
+    crumbs = [];
   } else {
     const current = NAVIGATION.find((item) => item.path === selectedKey) ?? PRIMARY_NAVIGATION[0];
     crumbs = [{ label: t(`nav.${current.label}`) }];
@@ -412,7 +403,8 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
 
   return (
     <PerspectiveProvider
-      facts={perspectiveFacts}
+      facts={authorizedFacts}
+      supported={WORKBENCH_VIEWS}
       loading={perspectiveLoading}
       requestedPerspective={requestedPerspective}
       onChange={changePerspective}
@@ -432,7 +424,7 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
         >
           <div className="shell-sider-inner">
             {brand()}
-            <ShellNavigation selectedKey={selectedKey} pendingLabel={pendingLabel} />
+            <ShellNavigation selectedKey={selectedKey} management={management} scope={adminScope} />
             <ThemeToggle />
             {/* Prototype .side-foot .side-note; only the demo variants carry the notice. */}
             {shellSource === 'demo' ? (
@@ -450,29 +442,14 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
           }}
         >
           {brand(true)}
-          <select
-            aria-label={t('shell.pageSelector')}
-            data-testid="page-selector"
-            value={selectedKey}
-            onChange={(event) => navigate(`${event.target.value}${scopeSearch}`)}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              maxWidth: '100%',
-              height: 32,
-              padding: '0 28px 0 12px',
-              border: `1px solid ${token.colorBorder}`,
-              borderRadius: 8,
-              background: 'var(--craft-color-surface)',
-              color: 'var(--craft-color-ink)',
-              fontFamily: 'inherit',
-              fontSize: 13,
-            }}
-          >
-            {NAVIGATION.map((item) => (
-              <option key={item.path} value={item.path}>{t(`nav.${item.label}`)}</option>
+          <div className="shell-mobile-links">
+            {PRIMARY_NAVIGATION.map((item) => (
+              <Link key={item.path} to={item.path} aria-current={selectedKey === item.path ? 'page' : undefined}>
+                {t(item.label === 'workbench' ? 'nav.workbench' : 'nav.projects')}
+              </Link>
             ))}
-          </select>
+          </div>
+          {avatarMenu}
           <Button
             type="text"
             aria-label={mobileThemeLabel}
@@ -505,10 +482,14 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
               whiteSpace: 'nowrap',
             }}
             items={[
-              {
+              ...(!PROJECT_DETAIL_PATHS.some((path) => matchPath(path, location.pathname)) && !(
+                compactNavigation && (location.pathname === '/agent-connect' || location.pathname === '/account')
+              ) ? [{
                 title: (
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                     <BuildingIcon size={16} strokeWidth={1.5} aria-hidden />
+                    {projectItems.length > 0 && !matchPath('/people/*', location.pathname)
+                      && !matchPath('/members/:member', location.pathname) && location.pathname !== '/inbox' ? (
                     <Dropdown menu={scopeMenu} trigger={['click']}>
                       <Button
                         type="text"
@@ -519,9 +500,10 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
                         <span className="shell-scope-label">{scopeLabel}</span>
                       </Button>
                     </Dropdown>
+                    ) : <span data-testid="scope-label" className="shell-scope-label">{scopeLabel}</span>}
                   </span>
                 ),
-              },
+              }] : []),
               ...crumbs.map((crumb, index) => ({
                 title: crumb.to ? (
                   <Link to={crumb.to} style={{ whiteSpace: 'nowrap' }}>{crumb.label}</Link>
@@ -547,7 +529,7 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
               })),
             ]}
           />
-          {compactNavigation ? avatarMenu : null}
+          {compactNavigation && shellSource === 'demo' && <span className="shell-demo-note" data-testid="shell-demo-note">{t('shell.demoNote')}</span>}
           <SearchPanel
             projectKey={projectKey}
             renderTrigger={(openSearch) => !compactNavigation && !compactSearch ? (
@@ -578,24 +560,9 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
               </Button>
             ) : null}
           />
-          <PerspectiveSwitcher alignEnd={compactSearch} />
-          {!compactNavigation ? (
-            <>
-              <Badge dot={pendingCount !== null && pendingCount > 0} color="var(--craft-color-accent)">
-                <Button
-                  type="text"
-                  data-testid="inbox-bell"
-                  aria-label={pendingCount === null
-                    ? t('nav.inbox')
-                    : t('shell.pendingNotifications', { count: pendingCount })}
-                  onClick={() => navigate(inboxPath)}
-                  icon={<BellIcon size={18} strokeWidth={1.5} aria-hidden />}
-                  style={{ width: 32, height: 32, padding: 0 }}
-                />
-              </Badge>
-              {avatarMenu}
-            </>
-          ) : null}
+          {compactSearch && !compactNavigation && <span className="shell-header-spacer" />}
+          {location.pathname === '/workbench' && <PerspectiveSwitcher />}
+          {!compactNavigation && avatarMenu}
         </Header>
         <Content className="shell-content">
           <DisplayTimeZoneProvider timeZone={displayTimeZone}>{children}</DisplayTimeZoneProvider>

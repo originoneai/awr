@@ -60,11 +60,11 @@ describe('router configuration', () => {
   });
 
   it.each([
-    ['overview', '概览'],
-    ['plan', '工作计划'],
-    ['deps', '依赖'],
-    ['acceptance', '成果与验收'],
-    ['knowledge', '项目知识'],
+    ['overview', '进展'],
+    ['plan', '进展'],
+    ['deps', '进展'],
+    ['acceptance', '成果'],
+    ['knowledge', '资料'],
   ])('routes the project %s page', async (tab, title) => {
     const { renderApp, stubFetch, DEMO_PROJECTS } = await import('./test-utils');
     stubFetch({ '/api/team/projects': DEMO_PROJECTS });

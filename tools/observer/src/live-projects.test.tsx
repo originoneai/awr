@@ -22,7 +22,7 @@ describe('live project discovery without display metadata', () => {
     await waitFor(() => expect(router.state.location.pathname).toBe('/projects/second-private'));
     expect(screen.getByTestId('scope-switcher').textContent).toBe(second);
     expect(screen.getByTestId('project-title').textContent).toBe(second);
-    await user.click(screen.getByTestId('scope-switcher'));
+    await user.click(await screen.findByTestId('scope-switcher'));
     expect(await screen.findByRole('menuitem', { name: first })).toBeTruthy();
     expect(await screen.findByRole('menuitem', { name: second })).toBeTruthy();
     expect(document.body.textContent).not.toContain('client_obs_658');
@@ -54,8 +54,8 @@ describe('live project discovery without display metadata', () => {
       '/api/team/overview': { ...DEMO_OVERVIEW, project: 'support-workspace' },
     });
     const { router } = renderApp('/workbench');
-    await user.click(screen.getByTestId('scope-switcher'));
-    await user.click(await screen.findByText('support-workspace'));
+    await user.click(await screen.findByTestId('scope-switcher'));
+    await user.click(await screen.findByRole('menuitem', { name: 'support-workspace' }));
 
     await waitFor(() => expect(router.state.location.search).toBe('?scope=support-workspace'));
     expect(screen.getByTestId('scope-switcher').textContent).toBe('support-workspace');

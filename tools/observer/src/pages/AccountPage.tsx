@@ -9,11 +9,12 @@ import { ObservationForbidden } from '../components/states';
 import { humanText } from '../i18n/human-language';
 import { apiGet, apiPost } from '../lib/api';
 import { useAuthSession } from '../lib/auth-session';
+import { connectionLinks } from '../lib/connection-links';
 import { formatUnixMs } from '../lib/format';
 import { projectsQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
-import type { TeamAuthProvider, TeamAuthProvidersResponse } from '../lib/types';
+import type { TeamAuthProvider, TeamAuthProvidersResponse, TeamProjectsResponse } from '../lib/types';
 import './AccountPage.css';
 
 function ActionError() {
@@ -49,11 +50,13 @@ function RevokeAllMineButton() {
 }
 
 /** Read-only sign-in observation and sign-out actions (AWR-OBS-008). */
-function AccountSessionColumn({ onLogout, loggingOut }: { onLogout: () => void; loggingOut: boolean }) {
+function AccountSessionColumn({ onLogout, loggingOut, session }: {
+  onLogout: () => void;
+  loggingOut: boolean;
+  session: TeamProjectsResponse['session'];
+}) {
   const { t, i18n } = useTranslation();
   const { revoked } = useRevocation();
-  const projects = useQuery(projectsQueryOptions(revoked));
-  const session = projects.data?.session;
 
   if (revoked) {
     // A revoked session clears observation details while keeping the sign-in
@@ -121,6 +124,9 @@ export function AccountPage() {
   const queryClient = useQueryClient();
   const { projectKey } = useScope();
   const { revoked, revoke, resume } = useRevocation();
+  const projects = useQuery(projectsQueryOptions(revoked));
+  const loading = !revoked && projects.isPending;
+  const browserAccess = projects.data?.browser_access !== false;
   const authSession = useAuthSession();
   const [bearer, setBearer] = useState('');
   const [providers, setProviders] = useState<TeamAuthProvider[]>([]);
@@ -128,6 +134,7 @@ export function AccountPage() {
   // Public SSO providers are needed before sign-in and after sign-out, so keep
   // them outside the observation QueryClient that revocation clears.
   useEffect(() => {
+    if (loading || !browserAccess) return;
     let active = true;
     apiGet<TeamAuthProvidersResponse>('/api/team/auth/providers')
       .then((res) => {
@@ -139,7 +146,7 @@ export function AccountPage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [loading, browserAccess]);
 
   const ssoErrorCode = searchParams.get('sso_error');
   const ssoErrorMessage =
@@ -156,9 +163,9 @@ export function AccountPage() {
   }
 
   const login = useMutation({
-    mutationFn: () => apiPost('/api/team/login', { bearer }),
+    mutationFn: () => apiPost('/api/team/login', { bearer: bearer.trim() }),
+    onSettled: () => setBearer(''),
     onSuccess: async () => {
-      setBearer('');
       revoke();
       authSession.markAuthenticated();
       resume();
@@ -180,12 +187,10 @@ export function AccountPage() {
     onError: showError,
   });
 
-  const connectHref = projectKey
-    ? `/agent-connect?scope=${encodeURIComponent(projectKey)}`
-    : '/agent-connect';
-  const workbenchHref = projectKey
+  const { connect: connectHref, returnTo } = connectionLinks(projectKey, searchParams.get('returnTo'));
+  const workbenchHref = returnTo ?? (projectKey
     ? `/workbench?scope=${encodeURIComponent(projectKey)}`
-    : '/workbench';
+    : '/workbench');
 
   return (
     <div className="account-page" data-testid="page-account">
@@ -194,7 +199,7 @@ export function AccountPage() {
         actions={!revoked ? (
           <div className="account-header-actions">
             <Link to={workbenchHref} className="account-resume-link">
-              {t('account.resumeEntry')}
+              {t(returnTo ? 'agentConnect.returnTo' : 'account.resumeEntry')}
             </Link>
             <Button
               type="primary"
@@ -211,10 +216,12 @@ export function AccountPage() {
         ) : undefined}
       />
 
+      {loading ? <div role="status">{t('common.loading')}</div> : !browserAccess
+        ? <Alert type="info" showIcon title={t('agentConnect.boundAccount')} /> : <>
       <Card title={t('account.accessSectionTitle')} className="account-access-card">
         <Row gutter={[16, 16]}>
           <Col xs={24} lg={14}>
-            <AccountSessionColumn onLogout={() => logout.mutate()} loggingOut={logout.isPending} />
+            <AccountSessionColumn onLogout={() => logout.mutate()} loggingOut={logout.isPending} session={projects.data?.session} />
           </Col>
           <Col xs={24} lg={10}>
             <div className="account-login-block">
@@ -234,7 +241,7 @@ export function AccountPage() {
                   <div className="account-sso-providers" data-testid="account-sso-providers">
                     {providers.map((provider) => {
                       const separator = provider.start_path.includes('?') ? '&' : '?';
-                      const href = `${provider.start_path}${separator}return_to=${encodeURIComponent(workbenchHref)}`;
+                      const href = `${provider.start_path}${separator}return_to=${encodeURIComponent(returnTo ? connectHref : workbenchHref)}`;
                       return (
                         <Button
                           key={provider.id}
@@ -259,6 +266,9 @@ export function AccountPage() {
               </Typography.Paragraph>
               <Space.Compact className="account-login-input">
                 <Input.Password
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={login.isPending}
                   placeholder={t('account.loginBearer')}
                   value={bearer}
                   onChange={(e) => setBearer(e.target.value)}
@@ -269,6 +279,7 @@ export function AccountPage() {
                 />
                 <Button
                   type="primary"
+                  disabled={!bearer.trim()}
                   loading={login.isPending}
                   onClick={() => login.mutate()}
                 >
@@ -281,6 +292,7 @@ export function AccountPage() {
       </Card>
 
       <AccountConnections />
+      </>}
     </div>
   );
 }

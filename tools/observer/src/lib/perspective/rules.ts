@@ -15,7 +15,7 @@ function countAtLeast(value: number | null, minimum: number): boolean {
  * Implements docs/dev/reference/perspective-rules.md. Every rule is additive and every
  * unknown fact fails closed. In particular, an all-projects URL request is not an input here.
  */
-export function derivePerspectives(facts: PerspectiveFacts): PerspectiveDerivation {
+export function derivePerspectives(facts: PerspectiveFacts, supported?: readonly PerspectiveId[]): PerspectiveDerivation {
   const available: PerspectiveId[] = ['me'];
   const limitations: PerspectiveLimitation[] = [];
   const directoryComplete = facts.directory.groupsRegistered === true
@@ -49,12 +49,13 @@ export function derivePerspectives(facts: PerspectiveFacts): PerspectiveDerivati
     if (facts.canViewAllProjects === null) limitations.push('allProjectsUnknown');
   }
 
-  return { available, limitations };
+  // A client can only narrow the server-backed choices. Personal work is the safe fallback.
+  return { available: supported ? available.filter((id) => id === 'me' || supported.includes(id)) : available, limitations };
 }
 
 /** Narrowest height with a known positive pending count, otherwise the narrowest available. */
-export function defaultPerspective(facts: PerspectiveFacts): PerspectiveId {
-  const { available } = derivePerspectives(facts);
+export function defaultPerspective(facts: PerspectiveFacts, supported?: readonly PerspectiveId[]): PerspectiveId {
+  const { available } = derivePerspectives(facts, supported);
   return available.find((id) => countAtLeast(facts.pending[id], 1)) ?? available[0] ?? PERSPECTIVE_IDS[0];
 }
 
@@ -66,9 +67,10 @@ export function resolvePerspective(
   facts: PerspectiveFacts,
   requested: string | null,
   remembered: PerspectiveId | null,
+  supported?: readonly PerspectiveId[],
 ): PerspectiveId {
-  const { available } = derivePerspectives(facts);
-  const fallback = defaultPerspective(facts);
+  const { available } = derivePerspectives(facts, supported);
+  const fallback = defaultPerspective(facts, supported);
   if (requested !== null) {
     return isPerspectiveId(requested) && available.includes(requested) ? requested : fallback;
   }

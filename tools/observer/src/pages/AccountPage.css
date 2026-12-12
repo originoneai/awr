@@ -122,3 +122,27 @@
     border-top: var(--ant-line-width) solid var(--craft-color-hairline);
   }
 }
+
+.account-page .ant-typography,
+.account-page .ant-btn {
+  overflow-wrap: anywhere;
+  white-space: normal;
+  height: auto;
+}
+
+@media (max-width: 899px) {
+  .account-page .ant-btn,
+  .account-page .ant-input-affix-wrapper,
+  .account-page .account-resume-link {
+    min-height: 44px;
+  }
+
+  .account-resume-link {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .account-page .ant-card-head-title {
+    white-space: normal;
+  }
+}

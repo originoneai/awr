@@ -49,11 +49,13 @@ test.beforeEach(async ({ page }, testInfo) => {
   }, mode);
 });
 
-test('owner brand mark matches the prototype brand geometry', async ({ page }, testInfo) => {
+test('the desktop brand matches the owner mark and wordmark geometry', async ({ page }, testInfo) => {
   const mode = testInfo.project.name === 'desktop-dark' ? 'dark' : 'light';
   await page.goto(`${baseUrl}/workbench?scope=P-001`);
   const brand = page.locator('.shell-sider').getByTestId('awr-brand');
-  await brand.waitFor();
+  await expect(page.getByTestId('awr-brand')).toHaveCount(1);
+  await expect(brand.getByTestId('brand-wordmark')).toHaveText('AWR');
+  await expect(brand).toHaveCSS('height', '32px');
   const color = brand.getByTestId('brand-mark-color');
   const white = brand.getByTestId('brand-mark-white');
   const visible = mode === 'light' ? color : white;
@@ -72,9 +74,12 @@ test('owner brand mark matches the prototype brand geometry', async ({ page }, t
     const wordmark = element.querySelector('[data-testid="brand-wordmark"]');
     if (!mark || !wordmark) throw new Error('The visible brand mark or wordmark is missing');
     const markBox = mark.getBoundingClientRect();
+    const row = element.getBoundingClientRect();
     const wordmarkBox = wordmark.getBoundingClientRect();
     const wordmarkStyles = getComputedStyle(wordmark);
     return {
+      rowHeight: row.height,
+      markInset: markBox.left - row.left,
       markWidth: markBox.width,
       markHeight: markBox.height,
       markToWordmarkGap: wordmarkBox.left - markBox.right,
@@ -87,6 +92,8 @@ test('owner brand mark matches the prototype brand geometry', async ({ page }, t
       naturalWidth: (mark as HTMLImageElement).naturalWidth,
     };
   });
+  expect(metrics.rowHeight).toBe(32);
+  expect(metrics.markInset).toBe(12);
   expect(metrics.markWidth).toBe(24);
   expect(metrics.markHeight).toBe(18.75);
   expect(metrics.markToWordmarkGap).toBe(10);
@@ -96,11 +103,55 @@ test('owner brand mark matches the prototype brand geometry', async ({ page }, t
   expect(metrics.currentSrc).toBe(`${baseUrl}/awr-logo-${mode === 'light' ? 'color' : 'white'}-72.png`);
   expect(metrics.naturalWidth).toBe(72);
 
-  await page.waitForFunction(() => document.querySelectorAll('.ant-spin-spinning').length === 0);
+  await expect(page.getByRole('heading', { name: '等我决定' })).toBeVisible();
   await page.screenshot({
     path: path.join(evidence, `shell-${mode}-1440x900.png`),
     animations: 'disabled',
   });
   await writeFile(path.join(evidence, `brand-metrics-${mode}.json`), `${JSON.stringify(metrics, null, 2)}\n`);
   console.log(`brand-logo ${mode}: ${JSON.stringify(metrics)}`);
+});
+
+test('the compact brand makes room for both destinations and follows the selected theme', async ({ page }, testInfo) => {
+  const dark = testInfo.project.name === 'desktop-dark';
+  await page.setViewportSize({ width: 401, height: 844 });
+  await page.goto(`${baseUrl}/workbench?scope=P-001`);
+  const nav = page.getByTestId('mobile-navigation');
+  const brand = nav.getByTestId('awr-brand');
+  const mark = brand.getByTestId(dark ? 'brand-mark-white' : 'brand-mark-color');
+  const alternate = brand.getByTestId(dark ? 'brand-mark-color' : 'brand-mark-white');
+  const wordmark = brand.getByTestId('brand-wordmark');
+  await expect(mark).toBeVisible();
+  await mark.evaluate((image: HTMLImageElement) => image.decode());
+  await expect(mark).toHaveCSS('object-fit', 'contain');
+  await expect(alternate).toBeHidden();
+  await expect(wordmark).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  expect(await mark.boundingBox()).toEqual({ x: 16, y: 23, width: 22, height: 22 });
+  expect(await wordmark.boundingBox()).toMatchObject({ x: 48, y: 24, height: 20 });
+  const width = (await wordmark.boundingBox())!.width;
+  expect(width).toBeGreaterThan(0);
+  expect((await brand.boundingBox())!.width).toBeCloseTo(22 + 10 + width, 1);
+
+  for (const viewport of [400, 390]) {
+    await page.setViewportSize({ width: viewport, height: 844 });
+    await expect(wordmark).toHaveCSS('display', 'none');
+    expect(await brand.boundingBox()).toEqual({ x: 16, y: 18, width: 22, height: 32 });
+    await expect(nav.getByRole('link')).toHaveText(['我的工作', '项目']);
+    await expect(nav.getByRole('link').first()).toBeInViewport({ ratio: 1 });
+    await expect(nav.getByRole('link').last()).toBeInViewport({ ratio: 1 });
+  }
+
+  const before = await mark.boundingBox();
+  await nav.getByTestId('mobile-theme-toggle').click();
+  await expect(mark).toBeHidden();
+  await expect(alternate).toBeVisible();
+  await alternate.evaluate((image: HTMLImageElement) => image.decode());
+  expect(await alternate.boundingBox()).toEqual(before);
+  expect(await alternate.evaluate((image: HTMLImageElement) => image.currentSrc))
+    .toBe(`${baseUrl}/awr-logo-${dark ? 'color' : 'white'}-72.png`);
+  await page.screenshot({
+    path: path.join(evidence, `shell-${dark ? 'light' : 'dark'}-390x844.png`),
+    animations: 'disabled',
+  });
 });

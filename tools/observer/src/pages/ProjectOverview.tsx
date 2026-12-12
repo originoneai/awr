@@ -3,7 +3,7 @@ import { Button, Tag } from 'antd';
 import type { TFunction } from 'i18next';
 import { useMemo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useSearchParams } from 'react-router';
+import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { FreshnessBadge, freshnessIsHealthy } from '../components/FreshnessBadge';
 import { CompletionBar, CompletionLegend } from '../components/display/CompletionBar';
 import { DataTable, type DataTableRow } from '../components/display/DataTable';
@@ -28,6 +28,7 @@ import {
   type ProjectOverviewModel,
   type ProjectPeriodUpdateView,
 } from '../components/projects/project-overview-model';
+import { projectGoalsQueryOptions } from '../components/projects/work-plan-model';
 import { ObservationForbidden } from '../components/states';
 import {
   absoluteTimeText,
@@ -48,11 +49,13 @@ import { formatUnixMs } from '../lib/format';
 import { freshnessWord } from '../lib/freshness';
 import {
   activityQueryOptions,
+  capabilitiesQueryOptions,
   overviewModelQueryOptions,
   overviewQueryOptions,
   periodUpdatesQueryOptions,
   projectsQueryOptions,
 } from '../lib/queries';
+import { useProjectNavigation } from '../lib/project-navigation';
 import { useRevocation } from '../lib/revocation';
 import { taskPath } from '../lib/task-path';
 import type { TeamFreshness } from '../lib/types';
@@ -163,10 +166,7 @@ function formatVerdictSentence(
   if (verdict.kind === 'update' && verdict.latestUpdate?.summary) {
     return { text: verdict.latestUpdate.summary, reporterText: true };
   }
-  if (verdict.kind === 'stale-update' && verdict.daysSinceLastUpdate !== null) {
-    return { text: t('projectOverview.verdictStaleSay', { days: verdict.daysSinceLastUpdate }), reporterText: false };
-  }
-  if (verdict.kind === 'facts') {
+  if (verdict.kind === 'facts' || verdict.kind === 'stale-update') {
     const { total, verified, review, decisions } = verdict.factCounts;
     if (total !== null && verified !== null && review !== null && decisions !== null) {
       return {
@@ -174,7 +174,13 @@ function formatVerdictSentence(
         reporterText: false,
       };
     }
-    return { text: t('projectOverview.verdictFactsSayPartial'), reporterText: false };
+    const confirmed = [
+      total === null ? null : t('projects.factSummary', { total }),
+      verified === null ? null : t('projectViews.verified', { count: verified }),
+      review === null ? null : t('projectViews.review', { count: review }),
+      decisions === null ? null : t('projectViews.questions', { count: decisions }),
+    ].filter(Boolean);
+    return { text: confirmed.join(' · ') || t('projectOverview.verdictFactsSayPartial'), reporterText: false };
   }
   return { text: t('projectOverview.verdictUnknownSay'), reporterText: false };
 }
@@ -183,12 +189,13 @@ function partNames(parts: readonly OverviewPart[], t: TFunction): string {
   return parts.map((part) => t(`workbench.home.coverageParts.${part}`)).join(t('common.listSeparator'));
 }
 
-/** Prototype pOverview(): instrument card (verdict + 4 KPIs + workstreams + waiting rail),
- * two-column lower grid (recent activity + past updates + reconciliation), and quiet coverage footer. */
+/** Delivery progress, recent changes and reports retain their own read coverage. */
 export function ProjectOverview({ project }: { project: string }) {
   const { t, i18n } = useTranslation();
   const language = i18n.language;
   const navigate = useNavigate();
+  const { open } = useProjectNavigation(project);
+  const location = useLocation();
   const { revoked } = useRevocation();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -196,6 +203,22 @@ export function ProjectOverview({ project }: { project: string }) {
   const overview = useQuery(overviewQueryOptions(project, revoked));
   const modelQuery = useQuery(overviewModelQueryOptions(project || null, revoked));
   const activity = useQuery(activityQueryOptions(project, revoked));
+  const permissions = useQuery({
+    ...capabilitiesQueryOptions(project, revoked),
+    staleTime: 0, refetchOnWindowFocus: true, meta: { failureScope: 'object' },
+  });
+  const canReadAudit = !permissions.isError && permissions.isFetchedAfterMount
+    && permissions.data?.result?.identity?.can_read_project_audit === true;
+  const goalCursors: string[] = location.state?.goalCursors ?? [];
+  const goals = useQuery(projectGoalsQueryOptions(project, revoked, goalCursors.at(-1)));
+  const goalPage = goals.isSuccess ? goals.data.result?.data : undefined;
+  const visibleGoals = (goalPage?.items ?? []).filter((goal) => goal.kind !== 'orphan_work' && goal.goal_id && goal.title);
+  const singleGoalInHeader = visibleGoals.length === 1 && visibleGoals[0].goal_id !== visibleGoals[0].title
+    && !goalPage?.next_cursor && !goalPage?.truncated && !goalCursors.length;
+  const hasGoalPage = visibleGoals.length > 0 || Boolean(goalPage?.next_cursor) || goalCursors.length > 0;
+  function pageGoals(next: string[]) {
+    setSearchParams(searchParams, { replace: true, preventScrollReset: true, state: { ...location.state, goalCursors: next } });
+  }
 
   const displayTimeZone = useDisplayTimeZone();
   const projectEntries = projects.data?.projects as ProjectListEntry[] | undefined;
@@ -224,7 +247,7 @@ export function ProjectOverview({ project }: { project: string }) {
   }), [project, projectEntry, overview.data, modelData, displayTimeZone, nowUnixMs]);
 
   const foldedActivity = useMemo(() => foldOperations(
-    activity.data?.data.items ?? [],
+    activity.data?.data?.items ?? [],
     { language, gapThresholdMs: 30 * 60 * 1000 },
   ), [activity.data, language]);
 
@@ -264,13 +287,16 @@ export function ProjectOverview({ project }: { project: string }) {
   const partialFailure = !primaryLoading && !primaryFailed && (
     overview.isError
     || modelQuery.isError
-    || Boolean(overview.data && overview.data.coverage.failed > 0)
+    || periodUpdatesQuery.isError
+    || Boolean(overview.data && (overview.data.coverage.failed > 0 || overview.data.coverage.truncated || overview.data.coverage.scope.status === 'failed'))
     || derived.coverage.modelPartialParts.length > 0
   );
   const isEmpty = !primaryLoading && !primaryFailed && !partialFailure && !derived.coverage.orderingIncomparable
     && (overview.data?.works.length ?? 0) === 0
     && (overview.data?.workstreams.length ?? 0) === 0
-    && (derived.taskCount.count === 0 || derived.taskCount.count === null)
+    && overview.isSuccess && modelQuery.isSuccess && activity.isSuccess && !activity.data?.data.next_cursor
+    && derived.taskCount.count === 0 && derived.kpis.decisions.count === 0
+    && derived.recentUpdates.coverage === 'complete' && !hasGoalPage
     && derived.recentUpdates.items.length === 0
     && derived.kpis.decisions.items.length === 0
     && (foldedActivity.uniqueEvents.length === 0);
@@ -284,7 +310,7 @@ export function ProjectOverview({ project }: { project: string }) {
     const next = new URLSearchParams(searchParams);
     if (nextDetail === null) next.delete('detail');
     else next.set('detail', nextDetail);
-    setSearchParams(next);
+    setSearchParams(next, { state: { ...location.state, projectList: { ...location.state?.projectList, first: false } } });
   }
 
   function openTab(tab: string, extra?: Record<string, string>) {
@@ -293,28 +319,29 @@ export function ProjectOverview({ project }: { project: string }) {
     next.delete('detail');
     next.delete('page');
     next.delete('work');
+    next.delete('view');
     if (extra) {
       for (const [k, v] of Object.entries(extra)) next.set(k, v);
     } else {
       next.delete('stream');
     }
-    setSearchParams(next);
+    setSearchParams(next, { state: { ...location.state, projectList: { ...location.state?.projectList, first: false } } });
   }
 
   function openDecision(decision: ProjectOpenDecision) {
     if (decision.inboxDetailKey) {
-      navigate(`/inbox?${scopeQuery}&detail=${encodeURIComponent(decision.inboxDetailKey)}`);
+      open(`/inbox?${scopeQuery}&detail=${encodeURIComponent(decision.inboxDetailKey)}`);
       return;
     }
     if (decision.taskId) {
-      navigate(taskPath(project, decision.taskId));
+      open(taskPath(project, decision.taskId));
       return;
     }
-    openTab('knowledge');
+    if (decision.id) open(`/inbox?${scopeQuery}&item=${encodeURIComponent(decision.id)}`);
   }
 
   function openTask(task: DerivedTask) {
-    if (task.id) navigate(taskPath(project, task.id));
+    if (task.id) open(taskPath(project, task.id));
   }
 
   function actorText(event: OperationEvent): string {
@@ -376,8 +403,8 @@ export function ProjectOverview({ project }: { project: string }) {
     ? undefined
     : derived.verdict.health;
   const verdictLamp = derived.verdict.health === 'unknown' ? 'none' : healthLampState(derived.verdict.health);
-  const verdictWord = derived.verdict.health === 'unknown'
-    ? t('projectOverview.unknownStatus')
+  const verdictWord = derived.verdict.health === 'unknown' || derived.verdict.health === 'none'
+    ? t('projectViews.riskUnassessed')
     : t(`display.healthStatus.${derived.verdict.health}.label`);
 
   // 4 KPI metrics (counts share the exact items arrays used by the detail panel)
@@ -471,6 +498,39 @@ export function ProjectOverview({ project }: { project: string }) {
     },
   ];
 
+  // A goal only inherits counts from tasks explicitly linked by the project.
+  const taskById = new Map(derived.taskCount.items.map((task) => [task.id, task]));
+  const waitingIds = new Set(derived.derived?.waits.map((wait) => wait.task.id));
+  const goalRows: RowListItem[] = visibleGoals.map((goal) => {
+    const linked = (goal.tasks ?? []).flatMap((link) => {
+      const task = taskById.get(link.work_id ?? '') ?? taskById.get(link.key ?? '');
+      return task ? [task] : [];
+    });
+    const complete = !goal.tasks_next_cursor && !goal.hidden_task_count && goal.tasks
+      && new Set(linked.map((task) => task.id)).size === linked.length
+      && linked.length === (goal.task_total ?? goal.tasks.length)
+      && !derived.coverage.orderingIncomparable && linked.every((task) => task.status !== 'unknown');
+    const owners = new Set(linked.flatMap((task) => {
+      const name = task.owner?.displayName;
+      return name && readsAsName(name) ? [name] : [];
+    }));
+    const waiting = linked.filter((task) => task.id && waitingIds.has(task.id)).length;
+    const progress = !complete ? t('projectViews.tasksPartial')
+      : linked.length === 0 ? t('projectViews.noGoalTasks')
+        : t('projectViews.goalTasks', { verified: linked.filter((task) => task.status === 'verified').length, total: linked.length });
+    return {
+      key: goal.goal_id,
+      title: goal.title === goal.goal_id ? t('projectViews.goalUnknown')
+        : workLabel(goal.title, { language, recordedTitle: true, fallback: t('projectViews.goalUnknown') }).text,
+      meta: [
+        progress,
+        waiting && complete ? t('projectViews.goalWaiting', { count: waiting }) : null,
+        owners.size ? t('projectViews.goalOwners', { names: [...owners].join(listSep) }) : null,
+      ].filter(Boolean).join(' · '),
+      onOpen: () => open(`/goals/${encodeURIComponent(goal.goal_id)}?${scopeQuery}`),
+    };
+  });
+
   // Workstreams table rows
   const workstreamRows: DataTableRow[] = derived.workstreams.map((stream) => {
     const streamLabel = workLabel(stream.title ?? stream.id, {
@@ -483,7 +543,8 @@ export function ProjectOverview({ project }: { project: string }) {
         .slice(0, BLOCKED_TITLES_LIMIT)
         .map((task) => shortTaskTitle(overviewWorkTitleById.get(task.id ?? '') ?? task.title, language, t('projectOverview.taskUnnamed')))
         .join(listSep)
-      : t('projectOverview.noBlocked');
+      : stream.counts === null || partialFailure || derived.coverage.modelUnreadParts.length
+        ? t('projectOverview.countUnknown') : t('projectOverview.noBlocked');
 
     return {
       key: stream.id,
@@ -519,7 +580,7 @@ export function ProjectOverview({ project }: { project: string }) {
           key: item.id ?? `decision-${idx}`,
           title: item.question ?? t('projectOverview.questionFallback'),
           meta: t('projectOverview.waitingMeta', { who, age }),
-          onOpen: () => openDecision(item),
+          onOpen: item.id || item.inboxDetailKey || item.taskId ? () => openDecision(item) : undefined,
         };
       });
       detailPanel = (
@@ -565,7 +626,7 @@ export function ProjectOverview({ project }: { project: string }) {
       const listItems: RowListItem[] = tasks.map((task, idx) => ({
         key: task.id ?? `${activeDetail}-${idx}`,
         title: fullTaskTitle(overviewWorkTitleById.get(task.id ?? '') ?? task.title, language, t('projectOverview.taskUnnamed')),
-        meta: task.owner?.displayName ?? undefined,
+        meta: task.owner?.displayName && readsAsName(task.owner.displayName) ? task.owner.displayName : undefined,
         trailing: <TaskStatusTag status={task.status} />,
         onOpen: task.id ? () => openTask(task) : undefined,
       }));
@@ -623,6 +684,8 @@ export function ProjectOverview({ project }: { project: string }) {
         {t('activity.readFailed')}
       </div>
     );
+  } else if (activityEvents.length === 0 && activity.data?.data.next_cursor != null) {
+    activityBody = null;
   } else if (activityEvents.length === 0) {
     activityBody = <div className="project-overview-empty" data-testid="activity-empty">{t('projectOverview.noActivity')}</div>;
   } else {
@@ -665,7 +728,7 @@ export function ProjectOverview({ project }: { project: string }) {
                 <button
                   type="button"
                   className="project-activity-control"
-                  onClick={() => navigate(taskPath(project, event.work_id!))}
+                  onClick={() => open(taskPath(project, event.work_id!))}
                 >
                   {inner}
                 </button>
@@ -685,7 +748,7 @@ export function ProjectOverview({ project }: { project: string }) {
     leading: <StatusLamp lamp={healthLampState(update.status === 'unknown' ? 'none' : update.status)} />,
     title: <span data-reporter-text="">{update.summary ?? t('projectOverview.updateSummaryFallback')}</span>,
     meta: formatUpdateRowMeta(update, t, language, nowUnixMs, displayTimeZone) ?? undefined,
-    onOpen: update.id ? () => navigate(`/updates/${encodeURIComponent(update.id!)}?${scopeQuery}`) : undefined,
+    onOpen: update.id ? () => open(`/updates/${encodeURIComponent(update.id!)}?${scopeQuery}`) : undefined,
   }));
 
   // Coverage & freshness footer disclosures (preserving all existing read coverage testIds)
@@ -713,7 +776,7 @@ export function ProjectOverview({ project }: { project: string }) {
         <Notice
           tone="warning"
           title={t('projectOverview.partialTitle')}
-          extra={overview.isError || modelQuery.isError ? (
+          extra={overview.isError || modelQuery.isError || periodUpdatesQuery.isError ? (
             <Button size="small" onClick={retryFailed}>{t('projectOverview.retry')}</Button>
           ) : undefined}
           className="project-overview-notice"
@@ -725,7 +788,6 @@ export function ProjectOverview({ project }: { project: string }) {
       {showUnknownNotice ? (
         <Notice
           tone="info"
-          title={t('projectOverview.unknownTitle')}
           className="project-overview-notice"
         >
           <span data-testid="project-overview-unknown">{t('projectOverview.unknownDescription')}</span>
@@ -756,45 +818,75 @@ export function ProjectOverview({ project }: { project: string }) {
             >
               {verdictSentence.text}
             </p>
-            <div className="project-verdict-by" data-testid="project-verdict-byline">
-              {verdictByline}
-            </div>
+            {derived.verdict.kind !== 'unknown' ? (
+              <div className="project-verdict-by" data-testid="project-verdict-byline">
+                {derived.recentUpdates.total === 0 ? t('projectViews.noReport') : verdictByline}
+              </div>
+            ) : null}
           </div>
         </div>
 
-        <KpiStrip items={kpiItems} />
-
         <div className="project-inst-body">
           <div className="project-why" data-testid="project-workstreams">
-            <div className="project-why-head">
-              <h2 data-testid="project-workstreams-title">
-                {derived.workstreamCount !== null
-                  ? t('projectOverview.streamsTitle', { count: derived.workstreamCount })
-                  : t('projectOverview.streamsTitleUnknown')}
-              </h2>
-              <CompletionLegend />
-            </div>
-            <div className="project-why-table" data-testid="project-progress-table">
-              <DataTable
-                columns={[
-                  { key: 'stream', width: 120 },
-                  { key: 'completion' },
-                  { key: 'blocked', width: 220, hideOnSmall: true },
-                ]}
-                rows={workstreamRows}
-                navigationWidth={36}
-                stickyNavigation={false}
-                empty={<div className="project-overview-empty">{t('projectOverview.streamsEmpty')}</div>}
-              />
-            </div>
+            {hasGoalPage ? (
+              <div data-testid="project-delivery-goals">
+                {singleGoalInHeader ? (
+                  <p className="project-goal-progress">{goalRows[0].meta}</p>
+                ) : (
+                  <>
+                    <div className="project-why-head"><h2>{t('projectViews.goals')}</h2></div>
+                    <RowList items={goalRows} empty={goals.isPending ? t('common.loading') : t('projectViews.goalPartial')} />
+                  </>
+                )}
+                {goals.isError ? <Button onClick={() => void goals.refetch()}>{t('projects.retry')}</Button> : null}
+                {goalCursors.length > 0 ? (
+                  <Button onClick={() => pageGoals(goalCursors.slice(0, -1))}>{t('projectViews.goalPrevious')}</Button>
+                ) : null}
+                {goalPage?.next_cursor && !goalCursors.includes(goalPage.next_cursor) ? (
+                  <Button onClick={() => pageGoals([...goalCursors, goalPage.next_cursor!])}>{t('projectViews.goalMore')}</Button>
+                ) : null}
+              </div>
+            ) : workstreamRows.length ? (
+              <>
+                <div className="project-why-head">
+                  <h2 data-testid="project-workstreams-title">
+                    {derived.workstreamCount !== null
+                      ? t('projectOverview.streamsTitle', { count: derived.workstreamCount })
+                      : t('projectOverview.streamsTitleUnknown')}
+                  </h2>
+                  {derived.workstreams.some((stream) => stream.counts) ? <CompletionLegend /> : null}
+                </div>
+                <div className="project-why-table" data-testid="project-progress-table">
+                  <DataTable
+                    columns={[
+                      { key: 'stream', width: 120 },
+                      { key: 'completion' },
+                      { key: 'blocked', width: 220, hideOnSmall: true },
+                    ]}
+                    rows={workstreamRows}
+                    navigationWidth={36}
+                    stickyNavigation={false}
+                    empty={<div className="project-overview-empty">{t('projectOverview.streamsEmpty')}</div>}
+                  />
+                </div>
+              </>
+            ) : null}
             <div className="project-why-foot">
+              <button type="button" className="project-link-btn" data-testid="project-plan-link" onClick={() => openTab('plan')}>
+                {t('projectViews.plan')}
+                <DisplayIcon icon={ArrowRightIcon} />
+              </button>
+              <button type="button" className="project-link-btn" data-testid="project-map-link" onClick={() => openTab('deps', { view: 'map' })}>
+                {t('projectViews.map')}
+                <DisplayIcon icon={ArrowRightIcon} />
+              </button>
               <button
                 type="button"
                 className="project-link-btn"
                 data-testid="project-deps-link"
                 onClick={() => openTab('deps')}
               >
-                {t('projectOverview.streamsFooterLink')}
+                {t('projectViews.blockers')}
                 <DisplayIcon icon={ArrowRightIcon} />
               </button>
             </div>
@@ -829,6 +921,7 @@ export function ProjectOverview({ project }: { project: string }) {
                     type="button"
                     className="project-answer-card"
                     data-testid="project-waiting-answer-item"
+                    disabled={!decision.id && !decision.inboxDetailKey && !decision.taskId}
                     onClick={() => openDecision(decision)}
                   >
                     <div className="project-answer-title">
@@ -843,17 +936,21 @@ export function ProjectOverview({ project }: { project: string }) {
             )}
           </aside>
         </div>
+        <details className="project-stats" open={activeDetail ? true : undefined}>
+          <summary>{t('projectViews.metrics')}</summary>
+          <KpiStrip items={kpiItems} />
+        </details>
       </section>
 
       {detailPanel}
 
-      <div className="project-overview-cols">
+      <div className="project-overview-cols" data-reports={updateItems.length > 0}>
         <div className="project-overview-stack">
           <div data-testid="project-activity">
             <Section
-              title={t('projectOverview.recentActivityTitle')}
+              title={t('projectViews.changes')}
               className="project-overview-section"
-              extra={(
+              extra={canReadAudit && (foldedActivity.uniqueEvents.length > RECENT_ACTIVITY_LIMIT || activity.data?.data.next_cursor) ? (
                 <button
                   type="button"
                   className="project-link-btn"
@@ -863,7 +960,7 @@ export function ProjectOverview({ project }: { project: string }) {
                   {t('projectOverview.viewAll')}
                   <DisplayIcon icon={ArrowRightIcon} />
                 </button>
-              )}
+              ) : undefined}
             >
               {activityBody}
               {activity.isError && activityEvents.length > 0 ? (
@@ -885,30 +982,23 @@ export function ProjectOverview({ project }: { project: string }) {
           </div>
         </div>
 
-        <div className="project-overview-stack">
+        {updateItems.length > 0 ? (
           <div className="project-updates-list" data-testid="project-updates">
             <Section
               title={t('projectOverview.pastUpdatesTitle')}
               count={derived.recentUpdates.total ?? undefined}
               className="project-overview-section"
+              extra={derived.recentUpdates.total === null || derived.recentUpdates.total > updateItems.length ? (
+                <button type="button" className="project-link-btn" onClick={() => open(`/updates?${scopeQuery}`)}>
+                  {t('projectViews.history')}
+                  <DisplayIcon icon={ArrowRightIcon} />
+                </button>
+              ) : undefined}
             >
-              {derived.recentUpdates.coverage === 'unread' ? (
-                <div className="project-overview-empty" data-testid="project-updates-unread">
-                  {t('projectOverview.updatesUnread')}
-                </div>
-              ) : (
-                <RowList
-                  items={updateItems}
-                  empty={
-                    <div className="project-overview-empty" data-testid="project-updates-empty">
-                      {t('projectOverview.noUpdates')}
-                    </div>
-                  }
-                />
-              )}
+              <RowList items={updateItems} />
             </Section>
           </div>
-        </div>
+        ) : null}
       </div>
 
       {failedStreams.length > 0

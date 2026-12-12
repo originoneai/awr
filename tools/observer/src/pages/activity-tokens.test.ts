@@ -12,6 +12,8 @@ describe('activity named prototype tokens', () => {
     });
     expect(craftThemes.dark.activity).toEqual(craftThemes.light.activity);
     const variables = craftCssVariables('light');
+    expect(variables['--craft-height-mobile-control']).toBe('44px');
+    expect(variables['--craft-width-filter-field']).toBe('200px');
     expect(variables['--craft-activity-column-time']).toBe('168px');
     expect(variables['--craft-activity-column-actor']).toBe('232px');
     expect(variables['--craft-activity-column-task']).toBe('24%');

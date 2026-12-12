@@ -173,6 +173,8 @@ function setupOverview({
   model = makeRichModel(),
   activity = makeRichActivity(),
   gate,
+  audit = false,
+  goals,
 }: {
   path?: string;
   projects?: unknown;
@@ -180,10 +182,18 @@ function setupOverview({
   model?: unknown;
   activity?: unknown;
   gate?: Promise<void>;
+  audit?: boolean;
+  goals?: unknown;
 } = {}) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
     const url = String(input);
     if (gate) await gate;
+    if (url.includes('/api/team/read') && JSON.parse(String(_init?.body)).query.op === 'capabilities') {
+      return json({ ok: true, result: { identity: { can_read_project_audit: audit } } });
+    }
+    if (goals && url.includes('/api/team/read') && JSON.parse(String(_init?.body)).query.op === 'goals.list') {
+      return json({ ok: true, result: { data: goals } });
+    }
     if (url.includes('/api/team/projects')) return json(projects);
     if (url.includes('/api/team/overview-model')) return json(model);
     if (url.includes('/api/team/overview')) return json(overview);
@@ -201,7 +211,7 @@ afterEach(async () => {
 
 describe('ProjectOverview prototype structure and interactions', () => {
   it('renders verdict band, 4 KPIs, workstream bars, waiting answers rail, recent 6 activity, recent 3 updates and empty reconciliation', async () => {
-    const { fetchMock } = setupOverview();
+    const { fetchMock } = setupOverview({ audit: true });
     await waitFor(() => expect(screen.getByTestId('project-verdict-sentence').textContent).toBe('接口第 3 版的复核拖了两天，页面联调在等。'));
 
     expect(screen.getByTestId('project-verdict-word').textContent).toContain('有风险');
@@ -211,6 +221,7 @@ describe('ProjectOverview prototype structure and interactions', () => {
     expect(screen.queryByTestId('project-verdict-basis-btn')).toBeNull();
 
     // 4 KPIs
+    await userEvent.click(screen.getByText('查看任务统计'));
     const kpiGroup = screen.getByRole('group', { name: '关键数字' });
     const kpiButtons = within(kpiGroup).getAllByRole('button');
     expect(kpiButtons).toHaveLength(4);
@@ -233,7 +244,7 @@ describe('ProjectOverview prototype structure and interactions', () => {
     expect(screen.getByTestId('workstream-row-WS-FE').textContent).toContain('订单页面联调、空状态检查');
     expect(screen.getByTestId('workstream-row-WS-BE').textContent).toContain('后端');
     expect(screen.getByTestId('workstream-row-WS-BE').textContent).toContain('接口第 3 版');
-    expect(screen.getByTestId('project-deps-link').textContent).toContain('卡在哪：看依赖');
+    expect(screen.getByTestId('project-deps-link').textContent).toContain('查看依赖');
 
     // Waiting answers rail
     expect(screen.getByTestId('project-waiting-answers-count').textContent).toBe('2');
@@ -248,8 +259,8 @@ describe('ProjectOverview prototype structure and interactions', () => {
 
     // Past updates capped at 3 (4th excluded)
     const updatesBlock = screen.getByTestId('project-updates');
-    const updateButtons = within(updatesBlock).getAllByRole('button');
-    expect(updateButtons).toHaveLength(3);
+    expect(updatesBlock.querySelectorAll('.obs-row-item')).toHaveLength(3);
+    expect(within(updatesBlock).getByRole('button', { name: '全部报告' })).toBeTruthy();
     expect(updatesBlock.textContent).not.toContain('更早一期不应显示在概览最近三条');
 
     // Dead static reconciliation placeholder card is removed
@@ -260,6 +271,42 @@ describe('ProjectOverview prototype structure and interactions', () => {
     const methods = fetchMock.mock.calls.map(([, init]) => (init?.method ?? 'GET').toUpperCase());
     expect(methods.every((m) => m === 'GET' || m === 'POST')).toBe(true);
     expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/api/team/write'))).toBe(false);
+  });
+
+  it('names a single goal once and avoids zero-day or empty fractions when no work is linked', async () => {
+    setupOverview({
+      goals: { items: [{ goal_id: 'g', title: '发布订单页', tasks: [] }] },
+      model: makeRichModel({ periodUpdates: { coverage: 'complete', items: [{
+        startsOn: '2026-11-02', endsOn: '2026-11-08', recordedAtUnixMs: NOW - 120000, status: 'ok',
+      }] } }),
+    });
+    expect(await screen.findByTestId('project-goal-link')).toBeTruthy();
+    expect((await screen.findByTestId('project-delivery-goals')).textContent).toContain('尚未关联任务');
+    expect(screen.getAllByText(/发布订单页/)).toHaveLength(1);
+    expect(screen.queryByTestId('project-activity-all')).toBeNull();
+    expect(screen.getByTestId('project-verdict-sentence').textContent).toContain('共 6 件任务');
+    expect(screen.getByTestId('page-project').textContent).not.toMatch(/0 天前|0 \/ 0/);
+  });
+
+  it('shows the responsible people and verified work for each goal, without mixing hidden or orphan records', async () => {
+    const { router } = setupOverview({ goals: {
+      items: [
+        { goal_id: 'first', title: '发布订单页', tasks: [{ work_id: 'T-101' }, { work_id: 'T-103' }] },
+        { goal_id: 'second', title: '上线前复核', tasks: [{ work_id: 'T-106' }], hidden_task_count: 1 },
+        { kind: 'orphan_work', goal_id: 'hidden', title: 'Hidden orphan' },
+      ],
+      next_cursor: null,
+    } });
+    const list = await screen.findByTestId('project-delivery-goals');
+    const rows = within(list).getAllByRole('button');
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toContain('已核验 1 / 2 件任务');
+    expect(rows[0].textContent).toContain('任务负责人 陈宇、林悦');
+    expect(rows[1].textContent).toContain('部分关联任务暂不可见');
+    expect(rows[1].textContent).not.toContain('0 / 1');
+    expect(screen.queryByTestId('project-goal-link')).toBeNull();
+    await userEvent.click(rows[1]);
+    expect(router.state.location.pathname).toBe('/goals/second');
   });
 
   it('shows at most four waiting answers in the rail while the count says how many there are', async () => {
@@ -293,6 +340,7 @@ describe('ProjectOverview prototype structure and interactions', () => {
     const { router } = setupOverview();
     await waitFor(() => expect(screen.getByTestId('project-verdict-sentence').textContent).toContain('接口第 3 版'));
 
+    await userEvent.click(screen.getByText('查看任务统计'));
     const kpiGroup = screen.getByRole('group', { name: '关键数字' });
     const expectedCounts = [1, 1, 1, 2];
     for (let i = 0; i < expectedCounts.length; i += 1) {
@@ -321,7 +369,10 @@ describe('ProjectOverview prototype structure and interactions', () => {
     // Without period updates: deterministic program-fact verdict without a redundant basis button
     vi.unstubAllGlobals();
     setupOverview({ model: makeRichModel({ periodUpdates: { coverage: 'complete', items: [] } }) });
-    await waitFor(() => expect(screen.getByTestId('project-verdict-sentence').textContent).toContain('还没有一期更新'));
+    await waitFor(() => expect(screen.getByTestId('project-verdict-sentence').textContent).toContain('共 6 件任务'));
+    expect(screen.queryByTestId('project-updates')).toBeNull();
+    expect(screen.getByTestId('project-verdict-word').textContent).toContain('风险未评估');
+    expect(screen.getByTestId('project-verdict-byline').textContent).toContain('暂无本期报告');
     expect(screen.getByTestId('project-verdict-sentence').hasAttribute('data-reporter-text')).toBe(false);
     expect(screen.queryByTestId('project-verdict-basis-btn')).toBeNull();
     expect(screen.queryByTestId('project-verdict-basis')).toBeNull();

@@ -8,9 +8,9 @@ import { DEMO_OVERVIEW, DEMO_PROJECTS, mockViewport, renderApp } from './test-ut
 const REFERENCE = `agent_${'a'.repeat(64)}`;
 const rows = [
   { connection_id: REFERENCE, kind: 'agent', client_name: 'Grok Build', state: 'active',
-    created_at_ms: 1794700000000, expires_at_ms: 1794786400000, can_revoke: true, revocation_scope: 'connection_family' },
+    created_at_ms: 1794700000000, expires_at_ms: Date.now() + 3600000, can_revoke: true, revocation_scope: 'connection_family' },
   { connection_id: `browser_${'b'.repeat(64)}`, kind: 'browser', is_current: true, state: 'active',
-    created_at_ms: 1794700000000, expires_at_ms: 1794786400000, can_revoke: true, revocation_scope: 'connection' },
+    created_at_ms: 1794700000000, expires_at_ms: Date.now() + 3600000, can_revoke: true, revocation_scope: 'connection' },
   { connection_id: `access_${'c'.repeat(64)}`, kind: 'shared_access', state: 'active',
     expires_at_ms: null, can_revoke: true, revocation_scope: 'shared_account_access' },
 ];
@@ -154,7 +154,7 @@ describe('connection management', () => {
     const row = (await screen.findByText('Grok Build')).closest('tr')!;
     await user.click(within(row).getByRole('button', { name: '断开访问' }));
     await user.click(within(await screen.findByRole('tooltip')).getByRole('button', { name: '断开访问' }));
-    expect(await screen.findByText('尚未确认是否断开，请刷新连接查看')).toBeTruthy();
+    expect(await screen.findByText('尚未确认是否断开，正在核对连接记录')).toBeTruthy();
     expect(screen.queryByText('访问已断开')).toBeNull();
     expect(document.body.textContent).not.toContain('private_transport_failure');
     expect(document.body.textContent).not.toContain('/private/internal/path');

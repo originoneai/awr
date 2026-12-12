@@ -224,7 +224,32 @@ describe('project document library', () => {
     expect(globalThis.document.body.textContent).not.toContain('Unverified private replacement');
   });
 
-  it('searches across the project, navigates pages and returns to the first page after refresh', async () => {
+  it('keeps a selected version across reordering and does not substitute a replacement at the same position', async () => {
+    await i18n.changeLanguage('en-US');
+    const other = { name: 'Store policy', path: 'docs/store-policy.md' };
+    let items = [document(1), document(2, other)];
+    const { client } = setup(() => catalog(items));
+    await userEvent.click(await screen.findByRole('button', { name: /Store policy/ }));
+    items = [document(1, other), document(2)];
+    await act(async () => { await client.refetchQueries({ queryKey: ['team', 'documents.list'] }); });
+    await waitFor(() => expect(screen.getByRole('button', { name: /Store policy/ }).getAttribute('aria-pressed')).toBe('true'));
+    expect(screen.getByTestId('library-open-document-detail').getAttribute('href')).toContain('store-policy');
+    items = [document(1, { ...other, sha256: 'f'.repeat(64) }), document(2)];
+    await act(async () => { await client.refetchQueries({ queryKey: ['team', 'documents.list'] }); });
+    await screen.findByText(i18n.t('projectResources.documentChanged'));
+    expect(screen.queryByTestId('library-open-document-detail')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Read the full text' })).toBeNull();
+  });
+
+  it('offers the next document page when an empty page still has a cursor', async () => {
+    await i18n.changeLanguage('en-US');
+    setup((query) => query.cursor ? catalog() : catalog([], 1, 'later'));
+    await userEvent.click(await screen.findByRole('button', { name: 'Next' }));
+    await screen.findByRole('button', { name: /Delivery guide/ });
+    expect(screen.queryByTestId('state-empty')).toBeNull();
+  });
+
+  it('searches across the project and returns to the first page when the search changes', async () => {
     await i18n.changeLanguage('en-US');
     const { calls } = setup((query) => {
       if (query.search) return catalog([document(1, { name: 'Release guide' })]);
@@ -234,9 +259,8 @@ describe('project document library', () => {
     await userEvent.click(await screen.findByRole('button', { name: 'Next' }));
     await screen.findByRole('button', { name: /Support guide/ });
     expect(calls.at(-1)?.cursor).toBe('private-next-page');
-    await userEvent.click(screen.getByRole('button', { name: 'Refresh documents' }));
-    await screen.findByRole('button', { name: /Delivery guide 1 / });
-    const search = screen.getByRole('searchbox', { name: 'Search project documents' });
+    expect(screen.queryByRole('button', { name: 'Refresh documents' })).toBeNull();
+    const search = screen.getByRole('searchbox', { name: 'Search documents and lessons' });
     await userEvent.type(search, 'Release{Enter}');
     await screen.findByRole('button', { name: /Release guide/ });
     expect(calls.at(-1)?.search).toBe('Release');

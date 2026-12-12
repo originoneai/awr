@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ProjectListModel } from './project-list-model';
 import {
+  acceptanceReadPage,
   deriveProjectAcceptance,
   hasDeliveredOutcome,
   normalizeAcceptanceDetail,
@@ -108,6 +109,36 @@ function makeModel(overrides: Partial<ProjectListModel> = {}): ProjectListModel 
 }
 
 describe('project-acceptance-model', () => {
+  it('prioritizes a later review before paging and keeps unmeasured work reachable', () => {
+    const works = Array.from({ length: 695 }, (_, index) => makeWork(`item-${index}`, 'Store guide'));
+    const model = makeModel();
+    model.input.reviewRounds.items = [{ id: 'round-a', taskId: 'item-641', current: true, state: 'approved' }];
+    const first = acceptanceReadPage(works, model, 'approved', null, 1, false);
+    expect(first.visibleWorks[0].key).toBe('item-641');
+    expect(first.visibleWorks).toHaveLength(60);
+    expect(first.total).toBe(695);
+    const legacy = acceptanceReadPage(works, model, 'all', null, 11, true);
+    expect(legacy.visibleWorks[41].key).toBe('item-641');
+    const direct = acceptanceReadPage(works, undefined, 'all', 'item-641', 1, false);
+    expect(direct.page).toBe(11);
+    expect(direct.visibleWorks[41].key).toBe('item-641');
+  });
+
+  it('distinguishes a selected receipt from an empty collaboration and an unread tail from zero outcomes', () => {
+    expect(hasDeliveredOutcome({ observation: { runtime: { selected_completion_id: 'receipt' } } })).toBe(true);
+    const overview = makeOverview([]);
+    overview.coverage.works_total = 2;
+    for (const pending of [{ next_cursor: 'more' }, { works_total: 2 }]) {
+      overview.coverage.streams = [{ status: 'succeeded', works_enumerated: 0, ...pending }];
+      const model = deriveProjectAcceptance({
+        projectKey: 'P-001', overview, visibleWorks: [], snapshotsByKey: new Map(),
+        snapshotStatusByKey: new Map(), reviewRoundsByKey: new Map(), reviewRoundsStatusByKey: new Map(), nowUnixMs: NOW,
+      });
+      expect(model.coverage.overviewPartial).toBe(true);
+      expect(model.counts.total.count).toBeNull();
+    }
+  });
+
   it('normalizes detail filter values strictly', () => {
     expect(normalizeAcceptanceDetail('approved')).toBe('approved');
     expect(normalizeAcceptanceDetail('open')).toBe('open');
@@ -230,15 +261,15 @@ describe('project-acceptance-model', () => {
     expect(r101.latestReview.reasonFirstLine).toBe('加缓存层后达标');
 
     expect(r102.version).toEqual({ kind: 'numbered', number: 3 });
-    expect(r102.integration).toBe('awaiting_review');
+    expect(r102.integration).toBe('unknown');
     expect(r102.latestReview.waitDays).toBe(2);
     expect(r102.latestReview.reviewerName).toBe('许宁');
     expect(r102.latestReview.reviewerRole).toBe('independent_reviewer');
 
     expect(r105.highlighted).toBe(true);
-    expect(r105.integration).toBe('not_integrated');
+    expect(r105.integration).toBe('unknown');
     expect(r105.latestReview.reasonFirstLine).toBe('错误提示分支没有验证');
-    expect(result.coverage.hasUnknownFacts).toBe(false);
+    expect(result.coverage.hasUnknownFacts).toBe(true);
   });
 
   it('keeps aggregate counts unknown (null) when any work snapshot fails or overview is partial', () => {
@@ -318,7 +349,7 @@ describe('project-acceptance-model', () => {
       nowUnixMs: NOW,
     });
 
-    expect(result.rows[0].submitterName).toBeNull();
+    expect(result.rows[0].ownerName).toBeNull();
     expect(result.rows[0].latestReview.restricted).toBe(true);
     expect(result.rows[0].latestReview.reviewerName).toBeNull();
     expect(result.rows[0].latestReview.reasonFirstLine).toBeNull();
@@ -407,7 +438,7 @@ describe('project-acceptance-model', () => {
     expect(result.freshness?.authoritative.status).toBe('measured');
   });
 
-  it('keeps an approved outcome awaiting_integration until a current confirmed integration is recorded', () => {
+  it('does not infer a repository state from an approval', () => {
     const works = [
       makeWork('T-APP-NO-INT', '支付重试逻辑', '陈宇'),
       makeWork('T-APP-HIST-INT', '对账批处理', '陈宇'),
@@ -456,12 +487,12 @@ describe('project-acceptance-model', () => {
 
     expect(result.rows).toHaveLength(2);
     expect(result.rows[0].latestReview.state).toBe('approved');
-    expect(result.rows[0].integration).toBe('awaiting_integration');
+    expect(result.rows[0].integration).toBe('unknown');
     expect(result.rows[1].latestReview.state).toBe('approved');
-    expect(result.rows[1].integration).toBe('awaiting_integration');
+    expect(result.rows[1].integration).toBe('unknown');
   });
 
-  it('selects the highest round_index as latest when review.rounds does not match snapshot review id', () => {
+  it('never attributes a different round to a named current review', () => {
     const works = [
       makeWork('T-MULTI-ASC', '退款流水校验', '陈宇'),
       makeWork('T-MULTI-DESC', '通知重试队列', '陈宇'),
@@ -542,17 +573,17 @@ describe('project-acceptance-model', () => {
     });
 
     const [ascRow, descRow] = result.rows;
-    expect(ascRow.latestReview.roundIndex).toBe(2);
-    expect(ascRow.latestReview.reasonFirstLine).toBe('第二轮补齐测试后通过');
+    expect(ascRow.latestReview.roundIndex).toBeNull();
+    expect(ascRow.latestReview.reasonFirstLine).toBeNull();
     expect(ascRow.latestReview.state).toBe('approved');
 
     expect(descRow.latestReview.roundIndex).toBe(2);
     expect(descRow.latestReview.reasonFirstLine).toBe('第二轮补齐测试后通过');
     expect(descRow.latestReview.state).toBe('approved');
-    expect(descRow.integration).toBe('awaiting_integration');
+    expect(descRow.integration).toBe('unknown');
   });
 
-  it('treats an invalidated review as not_integrated rather than awaiting_review', () => {
+  it('keeps invalidation separate from integration', () => {
     const works = [makeWork('T-INV', '导出限流策略', '陈宇')];
     const snapshotsByKey = new Map<string, WorkSnapshotData | undefined>([
       ['T-INV', makeSnapshot('T-INV', {
@@ -604,7 +635,7 @@ describe('project-acceptance-model', () => {
 
     expect(result.rows).toHaveLength(1);
     expect(result.rows[0].latestReview.state).toBe('invalidated');
-    expect(result.rows[0].integration).toBe('not_integrated');
+    expect(result.rows[0].integration).toBe('unknown');
     expect(result.rows[0].highlighted).toBe(false);
     expect(result.counts.total.count).toBe(1);
     expect(result.counts.approved.count).toBe(0);

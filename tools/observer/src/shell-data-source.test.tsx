@@ -46,11 +46,11 @@ afterEach(async () => {
 });
 
 describe('shell data source and demo facts', () => {
-  it('derives all four perspective buttons from canonical facts without rendering a redundant data-source button', async () => {
+  it('offers only implemented perspectives from canonical facts without rendering a redundant data-source button', async () => {
     setup(CANONICAL_SHELL);
     expect((await screen.findByTestId('shell-demo-note')).textContent).toBe('示例数据，全部是合成的');
     expect(screen.getByText('视角', { selector: '.shell-perspective-caption > span' })).toBeTruthy();
-    expect(screen.getAllByRole('button', { name: /^(做事的人|小组负责人|部门负责人|最高层)$/ })).toHaveLength(4);
+    expect(screen.getAllByRole('button', { name: /^(做事的人|小组负责人|部门负责人|最高层)$/ })).toHaveLength(2);
     expect(screen.queryByTestId('data-source-trigger')).toBeNull();
     expect(screen.queryByText('数据来源')).toBeNull();
   });

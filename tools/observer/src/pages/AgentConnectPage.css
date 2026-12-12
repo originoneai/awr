@@ -49,3 +49,28 @@
   text-decoration: underline;
   text-underline-offset: var(--ant-padding-xxs);
 }
+
+.agent-connect-page .ant-card-head-title,
+.agent-connect-page .ant-btn,
+.agent-connect-page .ant-descriptions-item-content {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.agent-connect-page .ant-btn {
+  height: auto;
+}
+
+.agent-connect-page summary {
+  cursor: pointer;
+  color: var(--craft-color-accent);
+  padding-block: 8px;
+}
+
+@media (max-width: 899px) {
+  .agent-connect-page :is(.ant-btn, summary, a) {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+}

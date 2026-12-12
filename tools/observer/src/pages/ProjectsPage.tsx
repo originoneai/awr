@@ -1,9 +1,9 @@
 import { useQueries, useQuery, type UseQueryResult } from '@tanstack/react-query';
-import { Button } from 'antd';
+import { Button, Input } from 'antd';
 import type { TFunction } from 'i18next';
-import { Fragment, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link, useNavigate, useSearchParams } from 'react-router';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router';
 import { FreshnessBadge } from '../components/FreshnessBadge';
 import { CompletionBar, CompletionLegend } from '../components/display/CompletionBar';
 import { DataTable, type DataTableRow } from '../components/display/DataTable';
@@ -11,7 +11,7 @@ import { EmptyState } from '../components/display/EmptyState';
 import { Notice } from '../components/display/Notice';
 import { PageHeader } from '../components/display/PageHeader';
 import { Section } from '../components/display/Section';
-import { HealthTag, StatusLamp } from '../components/display/StatusTag';
+import { HealthTag } from '../components/display/StatusTag';
 import { ObservationForbidden } from '../components/states';
 import {
   deriveProjectListItem,
@@ -21,7 +21,6 @@ import {
   type ProjectListEntry,
   type ProjectListItem,
   type ProjectListModel,
-  type ProjectSummaryCounts,
 } from '../components/projects/project-list-model';
 import { absoluteTimeText } from '../core/observation';
 import { isAuthError } from '../lib/api';
@@ -41,6 +40,7 @@ import {
   shellQueryOptions,
 } from '../lib/queries';
 import { CreateProjectModal } from '../components/projects/CreateProjectModal';
+import { useCompactViewport } from '../lib/viewport';
 import { useRevocation } from '../lib/revocation';
 import type { TeamFreshness, TeamOverviewModelResponse } from '../lib/types';
 import './ProjectsPage.css';
@@ -65,31 +65,18 @@ function matchingModel(entry: ProjectListEntry, query: ModelQuery | undefined): 
   return data?.project === entry.key && data.input && data.input.options ? data : undefined;
 }
 
-function SummaryCount({ detail, count, label, prefix }: {
+function SummaryCount({ detail, label, prefix }: {
   detail: ProjectDetailFilter;
-  count: number | null;
   label: string;
   prefix?: string;
 }) {
+  const location = useLocation();
   return (
     <span data-testid={`projects-summary-${detail}`}>
       {prefix}
-      {count === null ? label : (
-        <Link className="projects-lead-link" data-testid={`projects-summary-${detail}-link`} to={projectsDetailPath(detail)}>
-          {label}
-        </Link>
-      )}
-    </span>
-  );
-}
-
-function ProjectStatus({ item }: { item: ProjectListItem }) {
-  const { t } = useTranslation();
-  if (item.health !== 'unknown') return <HealthTag status={item.health} />;
-  return (
-    <span className="obs-tag" title={t('projects.unknownStatusMeaning')}>
-      <StatusLamp lamp="none" />
-      {t('projects.unknownStatus')}
+      <Link className="projects-lead-link" data-testid={`projects-summary-${detail}-link`} to={projectsDetailPath(detail)} state={location.state}>
+        {label}
+      </Link>
     </span>
   );
 }
@@ -98,35 +85,20 @@ function destinationOf(item: ProjectListItem): string {
   return item.entry.takeover ? takeoverResultPath(item.entry.takeover.resultId) : projectPath(item.entry.key);
 }
 
-function ownerAndGroup(item: ProjectListItem, t: TFunction): string {
-  if (item.entry.takeover) return t('display.healthStatus.info.label');
-  const owner = item.leadName ?? t('projects.ownerUnknown');
-  const group = item.groupName ?? t('projects.groupUnknown');
-  if (!item.leadName && !item.groupName) return t('projects.ownerGroupUnknown');
-  return `${owner} · ${group}`;
-}
-
-function factSummary(item: ProjectListItem, t: TFunction): string {
-  const total = item.completion.all.count;
-  return total === null ? t('projects.factSummaryUnknown') : t('projects.factSummary', { total });
-}
-
-function summaryOf(item: ProjectListItem, t: TFunction): string {
+function summaryOf(item: ProjectListItem, t: TFunction): string | null {
   const summary = item.summary;
   if (summary.kind === 'update') return summary.text.replace(/。$/, '');
-  if (summary.kind === 'last-update') return t('projects.lastUpdate', { days: summary.days });
-  if (summary.kind === 'facts') return factSummary(item, t);
-  if (summary.kind === 'unknown') return t('projects.updateUnknown');
-  return t('projects.takeoverSummary', {
-    workstreams: summary.workstreams ?? '—',
-    verified: summary.verified ?? '—',
-    questions: summary.questions ?? '—',
-  });
+  if (summary.kind === 'takeover') {
+    if (summary.workstreams === null || summary.verified === null || summary.questions === null) return null;
+    return t('projects.takeoverSummary', { ...summary });
+  }
+  const total = item.completion.all.count;
+  return total === null ? null : t('projects.factSummary', { total });
 }
 
 function updatedText(item: ProjectListItem, nowUnixMs: number | undefined, language: string, t: TFunction): string {
   const value = item.updatedAtUnixMs;
-  if (value === null) return t('projects.notRecorded');
+  if (value === null) return '';
   if (nowUnixMs === undefined || !Number.isFinite(nowUnixMs) || value > nowUnixMs) {
     return absoluteTimeText(value, { language }).text;
   }
@@ -144,12 +116,17 @@ function StateNotice({ testId, children, action }: { testId: string; children: R
   );
 }
 
-/** Prototype projects(): title, summary, and one read-only all-projects table. */
+/** Only publish a risk total when every project has a current assessment. */
 export function ProjectsPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const { revoked } = useRevocation();
+  const location = useLocation();
+  const compact = useCompactViewport();
   const [searchParams] = useSearchParams();
+  const search: string = location.state?.projectSearch ?? '';
+  const query = search.trim().toLocaleLowerCase();
+  const projectList = { first: true, search: location.search, projectSearch: search };
   const detail = normalizeProjectDetail(searchParams.get('detail'));
   const shell = useQuery(shellQueryOptions(revoked));
   const projects = useQuery(projectsQueryOptions(revoked));
@@ -187,9 +164,12 @@ export function ProjectsPage() {
     referenceNowUnixMs(readClockOffsetUnixMs(effectiveModels[index])),
   ));
   const summary = summarizeProjects(items);
-  const visibleItems = detail === 'all' ? items
+  const categoryItems = detail === 'all' ? items
     : items.filter((item) => detail === 'risk' ? item.health === 'risk'
       : detail === 'no-update' ? item.health === 'none' : item.health === 'info');
+  const visibleItems = !query ? categoryItems : categoryItems.filter((item) =>
+    [projectLabel(item.entry, entries.indexOf(item.entry) + 1), item.leadName, item.groupName]
+      .some((field) => field?.toLocaleLowerCase().includes(query)));
   const models = relevant.flatMap(({ entry, query }) => {
     const model = matchingModel(entry, query);
     return model ? [model] : [];
@@ -202,9 +182,11 @@ export function ProjectsPage() {
   const projectFailure = projects.isError && !projects.data;
   const factsFailure = relevant.length > 0 && relevant.every(({ query }) => query?.isError && !query.data);
   const initialLoading = projects.isPending;
-  const factsLoading = relevant.some(({ query }) => query?.isPending);
+  const factsLoading = relevant.some(({ query }) => query?.isPending)
+    || periodUpdateQueries.some((query) => query.isLoading);
   const partialRead = Boolean(projects.isError && projects.data)
-    || relevant.some(({ query }) => query?.isError && !factsFailure);
+    || relevant.some(({ query }) => query?.isError && !factsFailure)
+    || periodUpdateQueries.some((query) => query.isError);
   const hasUnknown = items.some((item) => item.health === 'unknown' || (!item.showTakeoverCompletion && item.completion.counts === null))
     || models.some((model) => model.freshness.authoritative.status === 'not_measured');
   const showUnknown = hasUnknown && !factsLoading && !partialRead && !factsFailure && !projectFailure && !initialLoading;
@@ -221,42 +203,54 @@ export function ProjectsPage() {
   }
 
   function retry() {
-    if (projectFailure) return void projects.refetch();
+    if (projects.isError) void projects.refetch();
+    for (const query of periodUpdateQueries) if (query.isError) void query.refetch();
     for (const { query } of relevant) if (query?.isError) void query.refetch();
   }
 
-  const selectedCount = detail === 'no-update' ? summary.noUpdate.count : summary[detail].count;
-  const sectionCount = selectedCount === null ? <span data-testid="projects-section-count">—</span> : (
+  const selectedCount = query || (detail === 'risk' && visibleItems.length)
+    ? visibleItems.length : detail === 'no-update' ? summary.noUpdate.count : summary[detail].count;
+  const sectionCount = selectedCount === null ? undefined : (
     <span data-testid="projects-section-count">
-      <Link className="projects-section-count-link" data-testid="projects-section-count-link" to={projectsDetailPath(detail)}>{selectedCount}</Link>
+      <Link className="projects-section-count-link" data-testid="projects-section-count-link" to={projectsDetailPath(detail)} state={location.state}>{selectedCount}</Link>
     </span>
   );
-  const summaryLabel = (key: Exclude<keyof ProjectSummaryCounts, 'all'>) => t(`projects.summary.${key}`, { count: summary[key].count ?? '—' });
+  const partialRisk = summary.risk.count === null && summary.risk.items.length > 0;
+  const showStatus = visibleItems.some((item) => item.health !== 'none' && item.health !== 'unknown');
+  const showCompletion = visibleItems.some((item) => item.showTakeoverCompletion || item.completion.counts);
+  const showUpdated = visibleItems.some((item) => item.updatedAtUnixMs !== null);
+  const showSummary = visibleItems.some((item) => summaryOf(item, t));
+  const hasProgressBar = visibleItems.some((item) => item.completion.counts);
   const rows: DataTableRow[] = visibleItems.map((item) => {
     const projectIndex = entries.indexOf(item.entry);
     const title = projectLabel(item.entry, projectIndex + 1);
     const href = destinationOf(item);
+    const people = [item.leadName, item.groupName].filter(Boolean).join(' · ');
+    const sentence = summaryOf(item, t);
+    const status = item.health === 'none' || item.health === 'unknown' ? null : <HealthTag status={item.health} />;
     return {
       key: item.entry.key,
       highlighted: item.health === 'risk',
-      onOpen: () => navigate(href),
+      onOpen: () => navigate(href, { state: { projectList } }),
       cells: [
         <div className="projects-project-cell">
-          <Link className="projects-project-name projects-ellipsis" to={href} title={title}>{title}</Link>
-          <div className="projects-project-meta projects-ellipsis" title={ownerAndGroup(item, t)}>{ownerAndGroup(item, t)}</div>
+          <Link className="projects-project-name" to={href} state={{ projectList }} title={title}>{title}</Link>
+          {people ? <div className="projects-project-meta">{people}</div> : null}
+          {compact && sentence ? <div className="projects-summary-text">{sentence}</div> : null}
         </div>,
-        <ProjectStatus item={item} />,
-        <span className="projects-summary-text" data-reporter-text={item.summary.kind === 'update' || undefined}>
-          {summaryOf(item, t)}
-        </span>,
-        item.showTakeoverCompletion ? (
-          <Link className="projects-no-verified" to={href}>{t('projects.noVerifiedAfterTakeover')}</Link>
-        ) : item.completion.counts ? <CompletionBar counts={item.completion.counts} />
-          : <span className="projects-completion-unknown">{t('projects.completionUnknown')}</span>,
-        <div className="projects-updated" data-late={item.late || undefined}>
+        ...(showStatus ? [status] : []),
+        ...(showSummary ? [<span className="projects-summary-text" data-reporter-text={item.summary.kind === 'update' || undefined}>
+          {sentence}
+        </span>] : []),
+        ...(showCompletion ? [item.showTakeoverCompletion ? (
+          <Link className="projects-no-verified" to={href} state={{ projectList }}>{t('projects.noVerifiedAfterTakeover')}</Link>
+        ) : item.completion.counts ? <CompletionBar counts={item.completion.counts} /> : null] : []),
+        ...(showUpdated ? [<div className="projects-updated" data-late={item.late || undefined}>
           <div className="projects-update-time">{updatedText(item, commonNow, i18n.language, t)}</div>
-          {item.late ? <div className="projects-update-note">{t('projects.needsUpdate')}</div> : null}
-        </div>,
+          {item.health === 'none' && item.updatedAtUnixMs !== null ? (
+            <div className="projects-update-note">{t(item.late ? 'projects.needsUpdate' : 'projects.previousReport')}</div>
+          ) : null}
+        </div>] : []),
       ],
     };
   });
@@ -265,18 +259,20 @@ export function ProjectsPage() {
     <div className="projects-table" data-testid="projects-table">
       <DataTable
         columns={[
-          { key: 'project', title: t('projects.columns.project'), width: COLUMN_WIDTH.project },
-          { key: 'status', title: t('projects.columns.status'), width: COLUMN_WIDTH.status },
-          { key: 'sentence', title: t('projects.columns.sentence') },
-          { key: 'completion', title: t('projects.columns.completion'), width: COLUMN_WIDTH.completion },
-          { key: 'updated', title: t('projects.columns.updated'), width: COLUMN_WIDTH.updated, hideOnSmall: true, align: 'right' },
+          { key: 'project', title: t('projects.columns.project'), width: compact || !showSummary ? undefined : COLUMN_WIDTH.project },
+          ...(showStatus ? [{ key: 'status', title: t('projects.columns.status'), width: COLUMN_WIDTH.status }] : []),
+          ...(showSummary ? [{ key: 'sentence', title: t('projects.columns.sentence'), hideOnSmall: true }] : []),
+          ...(showCompletion ? [{ key: 'completion', title: t('projects.columns.completion'), width: COLUMN_WIDTH.completion, hideOnSmall: true }] : []),
+          ...(showUpdated ? [{ key: 'updated', title: t('projects.columns.updated'), width: COLUMN_WIDTH.updated, hideOnSmall: true, align: 'right' as const }] : []),
         ]}
         rows={rows}
       />
     </div>
   ) : (
     <div className="projects-table" data-testid="projects-table">
-      <EmptyState title={t('projects.emptyDetail')} />
+      {factsLoading ? t('projects.loading')
+        : hasFailure || hasUnknown || selectedCount === null ? t('projectViews.unknownMatches')
+          : <EmptyState title={query ? t('projectViews.noMatches') : t('projects.emptyDetail')} />}
     </div>
   );
 
@@ -302,42 +298,49 @@ export function ProjectsPage() {
     );
   }
 
-  const readyCount = models.length;
-  const coverage = !projects.data ? t('projects.loading')
-    : readyCount === relevant.length ? t('projects.coverageAll', { projects: entries.length })
-      : readyCount === 0 ? t('projects.coverageNone')
-        : t('projects.coveragePartial', { projects: entries.length, ready: readyCount });
-
+  const riskCount = partialRisk ? summary.risk.items.length : summary.risk.count;
   const canCreateProject = shell.data?.source === 'live' && projects.data?.can_create_project === true && !revoked;
 
   return (
     <div className="projects-page" data-testid="page-projects">
       <PageHeader
         title={t('projects.title')}
-        subtitle={t('projects.visibleCount', { count: summary.all.count ?? '—' })}
         actions={canCreateProject ? <CreateProjectModal /> : undefined}
       />
-      <p className="projects-lead" data-testid="projects-lead">
-        <SummaryCount detail="all" count={summary.all.count} label={t('projects.summary.total', { count: summary.all.count ?? '—' })} />
+      {projects.data && entries.length > 0 ? <p className="projects-lead" data-testid="projects-lead">
+        <SummaryCount detail="all" label={t('projects.summary.total', { count: entries.length })} />
         <span className="projects-lead-rest">
-          {(['risk', 'noUpdate', 'takeover'] as const).map((key) => (
-            <Fragment key={key}>
-              <SummaryCount detail={key === 'noUpdate' ? 'no-update' : key} count={summary[key].count} label={summaryLabel(key)} prefix={t('projects.separator')} />
-            </Fragment>
-          ))}
+          {riskCount !== null ? (
+            <SummaryCount detail="risk" label={t(partialRisk ? 'projectViews.riskLowerBound' : 'projects.summary.risk', { count: riskCount })} prefix={t('projects.separator')} />
+          ) : null}
+          {summary.noUpdate.count ? (
+            <SummaryCount detail="no-update" label={t('projects.summary.noUpdate', { count: summary.noUpdate.count })} prefix={t('projects.separator')} />
+          ) : null}
+          {summary.takeover.count ? (
+            <SummaryCount detail="takeover" label={t('projects.summary.takeover', { count: summary.takeover.count })} prefix={t('projects.separator')} />
+          ) : null}
         </span>
-      </p>
+      </p> : null}
+      {entries.length > 1 ? (
+        <Input
+          className="projects-search"
+          allowClear
+          aria-label={t('projectViews.search')}
+          placeholder={t('projectViews.search')}
+          value={search}
+          onChange={(event) => navigate({ search: location.search }, {
+            replace: true, preventScrollReset: true, state: { projectSearch: event.target.value },
+          })}
+        />
+      ) : null}
       <Section
         className="projects-section"
         title={t('projects.allProjects')}
         count={projects.data ? sectionCount : undefined}
-        extra={<CompletionLegend />}
+        extra={!compact && hasProgressBar ? <CompletionLegend /> : undefined}
       >
         {content}
-        <div className="projects-footer">
-          <div data-testid="projects-coverage">{coverage}</div>
-          <div className="projects-freshness"><FreshnessBadge freshness={freshness} /></div>
-        </div>
+        {freshness ? <div className="projects-footer"><FreshnessBadge freshness={freshness} /></div> : null}
       </Section>
     </div>
   );

@@ -77,6 +77,7 @@ const sharedCraftTokens = {
   // Named geometry for the metric strip, status tags and chain (review round 2, R7).
   height: {
     tag: 22,
+    mobileControl: 44,
     chainNode: 104,
   },
   gap: {
@@ -84,6 +85,7 @@ const sharedCraftTokens = {
   },
   width: {
     lampRing: 1.5,
+    filterField: 200,
   },
   canvas: {
     // The chain's dotted canvas grid square.
@@ -432,6 +434,8 @@ export function craftCssVariables(mode: CraftThemeMode): Record<string, string> 
     '--craft-brand-wordmark-font-size': `${brand.wordmarkFontSize}px`,
     '--craft-brand-wordmark-font-weight': String(brand.wordmarkFontWeight),
     '--craft-brand-wordmark-line-height': `${brand.wordmarkLineHeight}px`,
+    '--craft-height-mobile-control': `${height.mobileControl}px`,
+    '--craft-width-filter-field': `${width.filterField}px`,
     '--craft-height-tag': `${height.tag}px`,
     '--craft-height-chain-node': `${height.chainNode}px`,
     '--craft-gap-tag': `${gap.tag}px`,

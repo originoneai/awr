@@ -112,8 +112,11 @@ export function projectsQueryOptions(revoked = false) {
 export function overviewQueryOptions(project: string | null, revoked = false) {
   return {
     queryKey: queryKeys.overview(project),
-    queryFn: () =>
-      apiGet<TeamOverviewResponse>(`/api/team/overview?project=${encodeURIComponent(project ?? '')}`),
+    queryFn: async () => {
+      const data = await apiGet<TeamOverviewResponse>('/api/team/overview?project=' + encodeURIComponent(project ?? ''));
+      if (data.project !== project) throw new ApiError('InvalidResponse', 'Unexpected overview project');
+      return data;
+    },
     enabled: Boolean(project) && !revoked,
     ...readQueryDefaults,
     refetchInterval: SHELL_POLL_INTERVAL_MS,
@@ -140,6 +143,7 @@ export function overviewModelQueryOptions(project: string | null, revoked = fals
       );
       signal.throwIfAborted();
       if (state.revoked) throw new DOMException('Observation access revoked', 'AbortError');
+      if (incoming.project !== key) throw new ApiError('InvalidResponse', 'Unexpected work summary project');
       const held = ordering.held;
       if (held) {
         const verdict = compareAuthoritative(held.freshness.authoritative, incoming.freshness.authoritative);
@@ -278,15 +282,17 @@ export function lessonsListQueryOptions(
   workId: string | null,
   revoked = false,
   enabled = true,
+  cursor: string | null = null,
 ) {
   return {
-    queryKey: queryKeys.lessonsList(project, workId),
+    queryKey: queryKeys.lessonsList(project, workId, cursor),
     meta: { failureScope: 'object' },
     queryFn: ({ signal }: { signal: AbortSignal }) => teamRead<LessonsListData>(project ?? '', {
       protocol_version: 1,
       op: 'lessons.list',
       limit: 20,
       max_context_bytes: 262144,
+      ...(cursor ? { cursor } : {}),
       ...(workId ? { work_id: workId } : {}),
     }, signal),
     enabled: Boolean(project) && enabled && !revoked,
@@ -460,10 +466,56 @@ export function workNextQueryOptions(project: string | null, revoked = false) {
 export function workInboxQueryOptions(project: string | null, enabled: boolean, revoked = false) {
   return {
     queryKey: queryKeys.workInbox(project),
-    queryFn: ({ signal }: { signal: AbortSignal }) =>
-      teamRead<WorkInboxData>(project ?? '', { protocol_version: 1, op: 'work.inbox' }, signal),
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
+      type Page = WorkInboxData & { identity: { actor_id: string; client_id: string } };
+      const items = new Map<string, WorkInboxData['items'][number]>();
+      const seen = new Set<string>();
+      let cursor: string | undefined;
+      let first: TeamReadResponse<Page> | undefined;
+      // Team advances through eligible work slots, including empty pages.
+      for (let page = 0; page < 100; page += 1) {
+        signal.throwIfAborted();
+        const response = await teamRead<Page>(project ?? '', {
+          protocol_version: 1, op: 'work.inbox', ...(cursor ? { cursor } : {}),
+        }, signal);
+        signal.throwIfAborted();
+        first ??= response;
+        const { result } = response;
+        const { data } = result;
+        if (data.identity.actor_id !== first.result.data.identity.actor_id
+          || data.identity.client_id !== first.result.data.identity.client_id) {
+          throw new ApiError('Unauthenticated', 'Inbox identity changed during the read');
+        }
+        if (result.source_snapshot_id !== first.result.source_snapshot_id
+          || result.coordinator_epoch !== first.result.coordinator_epoch
+          || result.project_revision !== first.result.project_revision) {
+          throw new ApiError('SourceChanged', 'Inbox changed during the read');
+        }
+        for (const item of data.items) {
+          const prior = items.get(item.item_key);
+          if (prior && (prior.work_id !== item.work_id || prior.workstream_id !== item.workstream_id
+            || prior.contract_hash !== item.contract_hash)) {
+            throw new ApiError('InvalidResponse', 'Inconsistent inbox item');
+          }
+          items.set(item.item_key, item);
+        }
+        if (data.next_cursor === null) {
+          return { ...first, result: { ...first.result, data: { ...first.result.data, items: [...items.values()], next_cursor: null } } };
+        }
+        if (!isBoundedCursor(data.next_cursor) || seen.has(data.next_cursor)) {
+          throw new ApiError('InvalidResponse', 'Invalid inbox continuation');
+        }
+        cursor = data.next_cursor;
+        seen.add(cursor);
+      }
+      throw new ApiError('ResponseTooLarge', 'Inbox read reached its page limit');
+    },
     enabled: Boolean(project) && enabled && !revoked,
     ...readQueryDefaults,
+    // Each retry starts at the first page, so expired cursors are never reused.
+    retry: (count, error) => count < 1 && !isAuthError(error)
+      && !(error instanceof ApiError && ['InvalidResponse', 'ResponseTooLarge'].includes(error.code)),
+    refetchInterval: SNAPSHOT_POLL_INTERVAL_MS,
   } satisfies UseQueryOptions<TeamReadResponse<WorkInboxData>>;
 }
 

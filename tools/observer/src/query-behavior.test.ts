@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from './lib/api';
-import { activityQueryOptions, createAppQueryClient, overviewQueryOptions, POLL_INTERVAL_MS, queryKeys, readQueryDefaults, reviewQueryOptions, workNextQueryOptions } from './lib/queries';
+import { activityQueryOptions, createAppQueryClient, overviewQueryOptions, overviewModelQueryOptions, POLL_INTERVAL_MS, queryKeys, readQueryDefaults, reviewQueryOptions, workNextQueryOptions } from './lib/queries';
 
 describe('observation query behavior', () => {
   it('uses a five-second polling interval rather than the per-read timeout', () => {
@@ -39,7 +39,7 @@ describe('observation query behavior', () => {
   it('encodes the selected project in the overview query string', () => {
     const options = overviewQueryOptions('demo /?&=');
     expect(options.queryFn).toBeDefined();
-    const fetchMock = vi.fn(async (_input: RequestInfo | URL) => new Response(JSON.stringify({ ok: true }), {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL) => new Response(JSON.stringify({ ok: true, project: 'demo /?&=' }), {
       status: 200,
       headers: { 'content-type': 'application/json' },
     }));
@@ -47,6 +47,16 @@ describe('observation query behavior', () => {
     return Promise.resolve(options.queryFn!()).then(() => {
       expect(fetchMock.mock.calls[0][0]).toBe('/api/team/overview?project=demo%20%2F%3F%26%3D');
     });
+  });
+
+  it('rejects an overview or work summary for a different project before caching it', async () => {
+    const client = createAppQueryClient();
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ok: true, project: 'other' })));
+    for (const options of [overviewQueryOptions('mine'), overviewModelQueryOptions('mine')]) {
+      await expect(client.fetchQuery<unknown>({ queryKey: options.queryKey, queryFn: options.queryFn, retry: false }))
+        .rejects.toThrow(/Unexpected/);
+      expect(client.getQueryData(options.queryKey)).toBeUndefined();
+    }
   });
 
   it('keeps project query keys isolated by scope', () => {

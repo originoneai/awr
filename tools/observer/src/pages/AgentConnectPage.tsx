@@ -1,125 +1,133 @@
 import { useQuery } from '@tanstack/react-query';
-import { Button, Card, Col, Descriptions, Row, Typography } from 'antd';
+import { Alert, Button, Card, Col, Descriptions, Row, Typography } from 'antd';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
+import { connectionExpired, useProjectConnections } from '../components/AccountConnections';
+import { ConnectionProject } from '../components/ConnectionProject';
 import { PageHeader } from '../components/display';
 import { ObservationValue } from '../components/ObservationValue';
 import { ObservationForbidden } from '../components/states';
 import { actionWords } from '../core/observation';
+import { readsAsName } from '../core/observation/owner';
 import { humanText } from '../i18n/human-language';
-import { overviewQueryOptions, projectsQueryOptions } from '../lib/queries';
+import { connectionAddress, connectionLinks } from '../lib/connection-links';
+import { overviewQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
-import { useScope } from '../lib/scope';
+import type { TeamIdentity } from '../lib/types';
 import './AgentConnectPage.css';
 
-function humanOther(count: number, language: string): string {
-  return humanText('actionsOther', language).replace('{{count}}', String(count));
+function projectPermissions(identity: TeamIdentity, language: string) {
+  const actions = new Set<string>(Array.isArray(identity.project_actions) ? identity.project_actions : []);
+  // Older versions confirm only two project permissions. A role ceiling cannot fill in the rest.
+  const confirmed = {
+    'access.manage_project': identity.can_manage_members,
+    'audit.read_project': identity.can_read_project_audit,
+  };
+  for (const [name, flag] of Object.entries(confirmed)) {
+    if (flag === true) actions.add(name);
+    if (flag === false) actions.delete(name);
+  }
+  const { shown, other } = actionWords([...actions], { language });
+  if (other) shown.push(humanText('actionsOther', language).replace('{{count}}', String(other)));
+  return shown;
 }
 
-/**
- * The connect-your-agent page (prototype 12), verified sources only:
- * the service address from the overview's mcp_url, the identity's effective
- * permissions, and the separate account connection-management entry.
- * No bearer or credential value is ever rendered.
- */
-export function AgentConnectPage() {
+function ProjectGuide({ project, label, browserAccess }: { project: string; label: string; browserAccess: boolean }) {
   const { t, i18n } = useTranslation();
-  const { projectKey } = useScope();
   const { revoked } = useRevocation();
-  const projects = useQuery(projectsQueryOptions(revoked));
-  const project = projectKey ?? projects.data?.projects?.[0]?.key ?? null;
+  const [params] = useSearchParams();
+  const { account, returnTo } = connectionLinks(project, params.get('returnTo'));
   const overview = useQuery(overviewQueryOptions(project, revoked));
+  const connections = useProjectConnections(browserAccess ? project : '');
+  const [copied, setCopied] = useState<string | null>(null);
   const identity = overview.data?.identity;
-  const mcpUrl = overview.data?.mcp_url;
-  const [copied, setCopied] = useState(false);
-  const projectTitle = projects.data?.projects?.find((entry) => entry.key === project)?.title;
+  if (overview.isPending) return <div role="status">{t('common.loading')}</div>;
+  if (overview.isError || overview.data?.project !== project || !identity?.actor_id || !identity.client_id) {
+    return <Alert type="warning" showIcon title={t('agentConnect.cannotVerify')}
+      action={<Button onClick={() => void overview.refetch()}>{t('members.retry')}</Button>}
+      description={<Link to={account}>{t('account.title')}</Link>} />;
+  }
 
-  // What this connection may do, in words: the service's own list, plus the two things it states as flags.
-  const ceiling = identity?.membership_action_ceiling;
-  const allowedNames = new Set<string>(Array.isArray(ceiling) ? ceiling.filter((name): name is string => typeof name === 'string') : []);
-  if (identity?.can_manage_members === true) allowedNames.add('access.manage_project');
-  if (identity?.can_read_project_audit === true) allowedNames.add('audit.read_project');
-  const known = Array.isArray(ceiling) || identity?.can_manage_members === true || identity?.can_read_project_audit === true;
-  const allowed = actionWords([...allowedNames], { language: i18n.language });
-  const notIncluded = actionWords(
-    known ? ['planning.approve', 'review.decide', 'access.manage_project', 'audit.read_project'].filter((name) => !allowedNames.has(name)) : [],
-    { language: i18n.language },
-  );
-  const allowedText = !known
-    ? t('common.notProvided')
-    : [...allowed.shown, ...(allowed.other > 0 ? [humanOther(allowed.other, i18n.language)] : [])].join(t('common.listSeparator')) || t('agentConnect.noActions');
+  const address = connectionAddress(overview.data.mcp_url, project);
+  const member = identity.person_id && typeof identity.person_display_name === 'string'
+    && readsAsName(identity.person_display_name) ? identity.person_display_name : null;
+  const allowed = projectPermissions(identity, i18n.language);
+  const duties = Array.isArray(identity.business_roles)
+    ? [...new Set(identity.business_roles.filter((role) => role !== identity.role))] : [];
+  const page = connections.isSuccess ? connections.data.data : undefined;
+  const hasGrant = page?.items.some((item) => item.kind === 'agent' && item.state === 'active' && !connectionExpired(item));
+  const accessMessage = !browserAccess ? 'agentConnect.unverified'
+    : connections.isPending ? 'common.loading'
+    : hasGrant ? 'agentConnect.hasGrant'
+      : !page || page.next_cursor !== null ? 'agentConnect.unverified'
+        : 'agentConnect.noGrant';
 
+  const setup = <div className="agent-connect-instructions">
+    {address ? <>
+      <Typography.Text>{t('agentConnect.start')}</Typography.Text>
+      <div className="agent-connect-address-row">
+        <Typography.Text code className="agent-connect-address" data-agent-connection-address>
+          {address}
+        </Typography.Text>
+        <Button onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(address);
+            setCopied(address);
+          } catch {
+            setCopied('');
+          }
+        }}>{copied === address ? t('account.copied') : t('account.copy')}</Button>
+      </div>
+      {copied === '' && <Typography.Text role="alert">{t('agentConnect.copyFailed')}</Typography.Text>}
+      <Typography.Text data-testid="credential-row">{t('agentConnect.credentialRow')}</Typography.Text>
+    </> : <Alert type="info" showIcon title={t('agentConnect.unavailable')} />}
+    <Typography.Text type="secondary">{t('agentConnect.recovery')}</Typography.Text>
+  </div>;
+
+  return <Row gutter={[16, 16]}>
+    <Col xs={24} lg={10}>
+      <Card title={t('agentConnect.capabilities')} data-testid="connect-capabilities">
+        <Descriptions size="small" column={1} items={[
+          { key: 'project', label: t('agentConnect.project'), children: label },
+          { key: 'member', label: t('agentConnect.member'), children: member ?? t('agentConnect.unknownMember') },
+          { key: 'role', label: t('account.role'), children: <ObservationValue value={identity.role} field="role" /> },
+          ...(duties.length ? [{
+            key: 'roles', label: t('agentConnect.businessRoles'),
+            children: <ObservationValue value={duties} field="business_roles" />,
+          }] : []),
+          { key: 'allowed', label: t('agentConnect.allowedActions'), children: <span data-testid="connect-allowed">
+            {allowed.join(t('common.listSeparator')) || t('agentConnect.noActions')}
+          </span> },
+        ]} />
+        <Typography.Text type="secondary">{t('agentConnect.separate')}</Typography.Text>
+      </Card>
+    </Col>
+    <Col xs={24} lg={14}>
+      <Card title={t('agentConnect.instructions')} data-testid="connect-instructions">
+        <div className="agent-connect-instructions">
+          <Typography.Text role="status">{t(accessMessage)}</Typography.Text>
+          {hasGrant ? <details><summary>{t('agentConnect.another')}</summary>{setup}</details> : setup}
+          <div className="agent-connect-footer">
+            <Typography.Text type="secondary" data-testid="connect-revocation-note">
+              {t(browserAccess ? 'agentConnect.revocationNote' : 'agentConnect.boundAccount')}
+            </Typography.Text>
+            {browserAccess && <Link to={account} className="agent-connect-account-link">{t('account.title')}</Link>}
+          </div>
+          {returnTo && <Link to={returnTo} className="agent-connect-account-link">{t('agentConnect.returnTo')}</Link>}
+        </div>
+      </Card>
+    </Col>
+  </Row>;
+}
+
+export function AgentConnectPage() {
+  const { t } = useTranslation();
+  const { revoked } = useRevocation();
   if (revoked) return <ObservationForbidden />;
-
-  const accountHref = project ? `/account?scope=${encodeURIComponent(project)}` : '/account';
-
-  return (
-    <div className="agent-connect-page" data-testid="page-agent-connect">
-      <PageHeader title={t('nav.agentConnect')} />
-      <Row gutter={[16, 16]}>
-        <Col xs={24} lg={14}>
-          <Card title={t('agentConnect.instructions')} data-testid="connect-instructions">
-            <div className="agent-connect-instructions">
-              <Typography.Text strong>{t('agentConnect.serviceAddress')}</Typography.Text>
-              <div className="agent-connect-address-row">
-                <Typography.Text code className="agent-connect-address" data-agent-connection-address>
-                  {mcpUrl ?? t('common.notProvided')}
-                </Typography.Text>
-                <Button
-                  type="primary"
-                  size="small"
-                  disabled={!mcpUrl}
-                  onClick={async () => {
-                    if (!mcpUrl) return;
-                    try {
-                      // Copies the service address only, never any credential value (AWR-OBS-008).
-                      await navigator.clipboard.writeText(mcpUrl);
-                      setCopied(true);
-                    } catch {
-                      setCopied(false);
-                    }
-                  }}
-                >
-                  {copied ? t('account.copied') : t('account.copy')}
-                </Button>
-              </div>
-              <Typography.Text type="secondary" data-testid="credential-row">
-                {t('agentConnect.credentialRow')}
-              </Typography.Text>
-              <div className="agent-connect-footer">
-                <Typography.Text type="secondary" data-testid="connect-revocation-note">
-                  {t('agentConnect.revocationNote')}
-                </Typography.Text>
-                <Link to={accountHref} className="agent-connect-account-link">
-                  {t('account.title')}
-                </Link>
-              </div>
-            </div>
-          </Card>
-        </Col>
-        <Col xs={24} lg={10}>
-          <Card title={t('agentConnect.capabilities')} data-testid="connect-capabilities">
-            <Descriptions
-              size="small"
-              column={1}
-              items={[
-                { key: 'project', label: t('agentConnect.project'), children: projectTitle ?? <ObservationValue value={project} /> },
-                { key: 'role', label: t('account.role'), children: <ObservationValue value={identity?.role} field="role" /> },
-                {
-                  key: 'roles',
-                  label: t('agentConnect.businessRoles'),
-                  children: <ObservationValue value={identity?.business_roles} field="business_roles" />,
-                },
-                { key: 'allowed', label: t('agentConnect.allowedActions'), children: <span data-testid="connect-allowed">{allowedText}</span> },
-                ...(notIncluded.shown.length > 0
-                  ? [{ key: 'missing', label: t('agentConnect.notIncluded'), children: <span data-testid="connect-not-included">{notIncluded.shown.join(t('common.listSeparator'))}</span> }]
-                  : []),
-              ]}
-            />
-          </Card>
-        </Col>
-      </Row>
-    </div>
-  );
+  return <div className="agent-connect-page" data-testid="page-agent-connect">
+    <PageHeader title={t('nav.agentConnect')} />
+    <ConnectionProject>{(project, label, browserAccess) =>
+      <ProjectGuide key={project} project={project} label={label} browserAccess={browserAccess} />}</ConnectionProject>
+  </div>;
 }

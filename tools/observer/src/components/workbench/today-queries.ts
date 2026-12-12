@@ -1,0 +1,86 @@
+import { useQueries, type QueryFunctionContext } from '@tanstack/react-query';
+import pLimit from 'p-limit';
+import { ApiError, apiPost } from '../../lib/api';
+import { inboxProjectReadQueryOptions } from '../../lib/inbox-queries';
+import { isObservationReadRevoked, readQueryDefaults, SHELL_POLL_INTERVAL_MS } from '../../lib/queries';
+import type { TeamProject, TeamReadResponse, WorkNextData, WorkNextItem } from '../../lib/types';
+
+const readLimit = pLimit(4);
+const PAGE_BUDGET = 20;
+
+export interface WorkSuggestions {
+  items: WorkNextItem[];
+  complete: boolean;
+}
+
+/** Navigation is advisory. Discard a torn read rather than mixing identities or revisions. */
+export async function readWorkSuggestions(
+  project: string, personId: string, revision: string, signal: AbortSignal,
+): Promise<WorkSuggestions> {
+  const items: WorkNextItem[] = [];
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  for (let page = 0; page < PAGE_BUDGET; page++) {
+    const response = await readLimit(() => {
+      signal.throwIfAborted();
+      return apiPost<TeamReadResponse<WorkNextData>>('/api/team/read', {
+        project, query: { protocol_version: 1, op: 'work.next', limit: 50, ...(cursor ? { cursor } : {}) },
+      }, signal);
+    });
+    signal.throwIfAborted();
+    const data = response.result?.data;
+    if (response.result?.protocol_version !== 1 || data?.execution_authorized !== false
+      || data.identity?.person_id !== personId || response.result.project_revision !== revision
+      || !Array.isArray(data.items) || data.items.length > 50 || !data.coverage) {
+      return { items: [], complete: false };
+    }
+    items.push(...data.items);
+    if (data.next_cursor === null) {
+      // The last page of a multi-page result is never a complete page by itself.
+      return { items, complete: (page > 0 || data.coverage.items_complete === true) && data.coverage.resume_complete === true };
+    }
+    if (typeof data.next_cursor !== 'string' || !data.next_cursor || cursors.has(data.next_cursor)) break;
+    cursor = data.next_cursor;
+    cursors.add(cursor);
+  }
+  return { items, complete: false };
+}
+
+export function useTodayReads(projects: TeamProject[], revoked: boolean) {
+  const reads = useQueries({
+    queries: projects.map(({ key }) => {
+      const options = inboxProjectReadQueryOptions(key, revoked);
+      return {
+        ...options,
+        queryFn: (context: Parameters<typeof options.queryFn>[0]) => readLimit(() => options.queryFn(context)),
+        gcTime: 0,
+      };
+    }),
+  });
+  const navigation = useQueries({
+    queries: projects.map(({ key }, index) => {
+      const read = reads[index]?.data;
+      const person = read?.ok ? read.input.options.views?.me?.personId : null;
+      const authority = read?.ok ? read.freshness?.authoritative : null;
+      const revision = authority?.project_revision;
+      return {
+        ...readQueryDefaults,
+        queryKey: ['team', 'workbench-next', key, person, revision] as const,
+        enabled: !revoked && !!person && authority?.status === 'measured' && typeof revision === 'string' && !!revision,
+        queryFn: async ({ signal, client }: QueryFunctionContext) => {
+          if (revoked || isObservationReadRevoked(client)) throw new DOMException('Access revoked', 'AbortError');
+          try {
+            return await readWorkSuggestions(key, person!, revision as string, signal);
+          } catch (error) {
+            // A per-project navigation denial invalidates its previous suggestions, not other projects.
+            if (error instanceof ApiError && error.code === 'Forbidden') return { items: [], complete: false };
+            throw error;
+          }
+        },
+        gcTime: 0,
+        refetchInterval: SHELL_POLL_INTERVAL_MS,
+      };
+    }),
+  });
+  return { reads, navigation };
+}

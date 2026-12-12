@@ -56,7 +56,7 @@ describe.each([
   { path: '/projects', restrictedText: /Team mainline/, pageTestId: 'page-projects' },
   { path: '/workbench?scope=demo', restrictedText: /Synthetic mine-running/, pageTestId: 'workbench-frame' },
   { path: '/projects/demo?tab=overview', restrictedText: /Build the filter API/, pageTestId: 'page-project' },
-  { path: '/projects/demo?tab=plan&work=W1&review_round_id=round-1', restrictedText: /Build the filter API/, pageTestId: 'page-project' },
+  { path: '/projects/demo?tab=plan&work=W1&review_round_id=round-1', restrictedText: /Build the filter API/, pageTestId: 'page-task-detail' },
 ])('rendered revocation on $path', ({ path, restrictedText, pageTestId }) => {
   it('clears restricted content, shows forbidden, and stops reads for 10 seconds', async () => {
     vi.useFakeTimers();
@@ -65,8 +65,9 @@ describe.each([
     const fetchMock = revocationFetch(calls, revoked);
     const { queryClient } = renderApp(path);
 
+    // The personal view waits for the authorized directory before requesting its project.
     await advance(0);
-    await advance(0);
+    await advance(10);
     expect(screen.getAllByText(restrictedText)).not.toHaveLength(0);
     expect(screen.getByTestId(pageTestId)).toBeTruthy();
     revoked.value = true;
@@ -100,12 +101,23 @@ describe('an in-flight work.next read at the moment of revocation', () => {
     const workNextGate = new Promise<Response>((resolve) => {
       releaseWorkNext = resolve;
     });
+    const projectModel = demoOverviewModelResponse();
+    const measured = {
+      ...projectModel,
+      freshness: {
+        ...projectModel.freshness,
+        authoritative: { ...projectModel.freshness.authoritative, project_revision: '1' },
+      },
+    };
+    let pendingSignal: AbortSignal | null | undefined;
     const restrictedWorkNext = {
       ...DEMO_WORK_NEXT,
       result: {
         ...DEMO_WORK_NEXT.result,
         data: {
           ...DEMO_WORK_NEXT.result.data,
+          identity: { ...DEMO_WORK_NEXT.result.data.identity, person_id: projectModel.input.options.views?.me?.personId },
+          coverage: { items_complete: true, resume_complete: true },
           items: [{
             ...DEMO_WORK_NEXT.result.data.items[0],
             work_id: 'secret-1',
@@ -130,9 +142,13 @@ describe('an in-flight work.next read at the moment of revocation', () => {
           headers: { 'content-type': 'application/json' },
         });
       }
+      if (url.includes('/api/team/overview-model?project=demo')) return Response.json(measured);
       if (url.includes('/api/team/read')) {
-        const request = JSON.parse(String(init?.body)) as { query: { op: string } };
-        if (request.query.op === 'work.next') return workNextGate;
+        const request = JSON.parse(String(init?.body)) as { project: string; query: { op: string } };
+        if (request.query.op === 'work.next' && request.project === 'demo') {
+          pendingSignal = init?.signal;
+          return workNextGate;
+        }
       }
       return new Response(JSON.stringify({ ok: false, error: { code: 'NoRoute', message: url } }), {
         status: 200,
@@ -143,12 +159,16 @@ describe('an in-flight work.next read at the moment of revocation', () => {
     const { queryClient } = renderApp('/workbench?scope=demo');
 
     await advance(0);
-    expect(screen.getByText(/Team mainline/)).toBeTruthy();
+    await advance(10);
+    await advance(10);
+    expect(pendingSignal?.aborted).toBe(false);
+    expect(screen.getAllByText(/Team mainline/).length).toBeGreaterThan(0);
     revoked.value = true;
     await act(async () => {
       await queryClient.refetchQueries({ queryKey: ['team', 'projects'] });
     });
     expect(screen.getByTestId('state-forbidden')).toBeTruthy();
+    expect(pendingSignal?.aborted).toBe(true);
 
     await act(async () => {
       releaseWorkNext(

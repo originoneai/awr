@@ -1,4 +1,5 @@
 import i18n from '../i18n';
+import { taskPath } from './task-path';
 import { STATUS_LABELS } from '../i18n/human-language';
 import type { OverviewMember, OverviewTask } from '../core/overview/types';
 import type { SearchItem, SearchKind, SearchSource } from './search-index';
@@ -61,7 +62,7 @@ function taskItems(
       kind: 'task' as const,
       title: recordedTitle(task.title, id) ?? i18n.t('shell.searchUnnamed.task', { number: index + 1 }),
       meta: `${name} · ${owner}`,
-      path: `/projects/${encodeURIComponent(project)}?tab=plan&work=${encodeURIComponent(id)}`,
+      path: taskPath(project, id),
     }];
   });
 }

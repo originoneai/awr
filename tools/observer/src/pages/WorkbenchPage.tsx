@@ -1,11 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { Spin } from 'antd';
-import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link } from 'react-router';
-import { deriveOverview } from '../core/overview';
 import { EmptyState, Notice, PageHeader } from '../components/display';
-import { ArrowRightIcon, BotIcon, FolderIcon } from '../components/icons/prototype-icons';
 import { CreateProjectModal } from '../components/projects/CreateProjectModal';
 import { ObservationForbidden } from '../components/states';
 import { FreshnessBadge } from '../components/FreshnessBadge';
@@ -16,24 +12,15 @@ import {
   portfolioReadMomentUnixMs,
 } from '../components/workbench/department-model';
 import { WorkbenchFrame, type WorkbenchFrameState } from '../components/workbench/WorkbenchFrame';
-import {
-  buildMyWorkModel,
-  workbenchInputOptions,
-  type WorkbenchPeriodUpdate,
-} from '../components/workbench/model';
+import { useTodayReads } from '../components/workbench/today-queries';
 import { isAuthError } from '../lib/api';
-import { readClockOffsetUnixMs, readMomentUnixMs, referenceNowUnixMs, useDisplayTimeZone } from '../lib/display-clock';
+import { referenceNowUnixMs, useDisplayTimeZone } from '../lib/display-clock';
 import { usePerspective } from '../lib/perspective/PerspectiveProvider';
 import { projectLabel } from '../lib/project-label';
-import { overviewModelQueryOptions, portfolioQueryOptions, projectsQueryOptions, shellQueryOptions } from '../lib/queries';
+import { portfolioQueryOptions, projectsQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
-import type { TeamFreshness, TeamOverviewModelResponse } from '../lib/types';
-
-interface WorkbenchOverviewResponse extends TeamOverviewModelResponse {
-  /** Reserved for AWR-PPD-012. No period-update read is issued by this page. */
-  latestPeriodUpdate?: WorkbenchPeriodUpdate | null;
-}
+import type { TeamFreshness } from '../lib/types';
 
 const FAILED_FRESHNESS: TeamFreshness = {
   report_received: { status: 'not_measured' },
@@ -67,7 +54,7 @@ function StatePage({ children, testId, freshness, heading, summary, actions, sho
 /** Read-only panorama home: scope + composed model + one shared derivation, never page-owned facts. */
 export function WorkbenchPage() {
   const { t, i18n } = useTranslation();
-  const { projectKey, setProjectKey } = useScope();
+  const { projectKey } = useScope();
   const { selected } = usePerspective();
   const { revoked } = useRevocation();
   // Display clock (AWR-PPO-079): the deployment's pinned zone, and the model read's own
@@ -77,47 +64,12 @@ export function WorkbenchPage() {
   const isDepartment = selected === 'dept';
   const isMe = selected === 'me';
 
-  const shell = useQuery({
-    ...shellQueryOptions(revoked),
-    enabled: !revoked && !isDepartment,
-  });
-  const projects = useQuery({
-    ...projectsQueryOptions(revoked),
-    enabled: !revoked && !isDepartment,
-  });
-  const canCreateProject = shell.data?.source === 'live' && projects.data?.can_create_project === true;
-  const projectItems = projects.data?.projects;
-  const onlyProject = projectItems?.length === 1 ? projectItems[0].key : null;
-  const effectiveProject = projectKey ?? onlyProject;
-  const invalidScope = Boolean(!isDepartment && projectKey && projectItems && !projectItems.some((project) => project.key === projectKey));
-  const needsSelection = !isDepartment && !projectKey && (projectItems?.length ?? 0) > 1;
-  const modelQuery = useQuery({
-    ...overviewModelQueryOptions(effectiveProject, revoked),
-    enabled: isMe && Boolean(effectiveProject) && !invalidScope && !needsSelection && !revoked,
-  });
-  // Department projects uses a single composed portfolio read (AWR-PPD-060) and never fans out per project.
+  const projects = useQuery({ ...projectsQueryOptions(revoked), enabled: !revoked && isMe });
+  const allowed = projects.data?.projects;
+  const visible = !isMe || revoked || projects.isError || !Array.isArray(allowed) ? []
+    : allowed.filter((project) => projectKey === null || project.key === projectKey);
+  const { reads, navigation } = useTodayReads(visible, revoked);
   const portfolioQuery = useQuery(portfolioQueryOptions(revoked, isDepartment));
-
-  const modelResponse = modelQuery.data as WorkbenchOverviewResponse | undefined;
-  const modelInput = modelResponse?.input;
-  const personId = modelInput?.options?.views?.me?.personId ?? null;
-
-  const derived = useMemo(() => {
-    if (!isMe || !modelInput?.options || !effectiveProject) return null;
-    const input = {
-      ...modelInput,
-      options: workbenchInputOptions(modelInput.options, effectiveProject, personId),
-    };
-    return deriveOverview(input);
-  }, [effectiveProject, isMe, modelInput, personId]);
-
-  const projectTitles = useMemo(() => {
-    const titles: Record<string, string> = {};
-    for (const project of projectItems ?? []) {
-      if (typeof project.title === 'string' && project.title.trim()) titles[project.key] = project.title;
-    }
-    return titles;
-  }, [projectItems]);
 
   if (isDepartment) {
     const deptHeading = t('workbench.department.heading');
@@ -163,161 +115,63 @@ export function WorkbenchPage() {
     );
   }
 
-  if (revoked || invalidScope || isAuthError(projects.error) || isAuthError(modelQuery.error)) {
-    return <ObservationForbidden />;
-  }
+  if (revoked || isAuthError(projects.error) || reads.some((read) => isAuthError(read.error))
+    || navigation.some((read) => isAuthError(read.error))) return <ObservationForbidden />;
   if (!isMe) {
     return (
-      <StatePage testId="workbench-not-open" freshness={modelResponse?.freshness}>
+      <StatePage testId="workbench-not-open" showFreshness={false}>
         <EmptyState title={t('workbench.home.notOpenTitle')} description={t('workbench.home.notOpenDescription')} />
       </StatePage>
     );
   }
-  if (needsSelection) {
-    const count = projectItems?.length ?? 0;
-    return (
-      <StatePage
-        testId="workbench-select-project"
-        showFreshness={false}
-        summary={t('workbench.home.selectProjectDescription')}
-        actions={
-          <div className="obs-workbench-header-actions">
-            {canCreateProject ? <CreateProjectModal /> : null}
-            <Link className="obs-workbench-action" to="/agent-connect">
-              <BotIcon size={14} aria-hidden />
-              <span>{t('workbench.home.quickActionsConnectAgent')}</span>
-            </Link>
-            <Link className="obs-workbench-action" to="/projects">
-              <FolderIcon size={14} aria-hidden />
-              <span>{t('workbench.home.chooseProject')}</span>
-            </Link>
-          </div>
-        }
-      >
-        <section
-          className="obs-workbench-instrument obs-workbench-picker-panel"
-          aria-labelledby="workbench-picker-heading"
-          data-testid="workbench-project-picker"
-        >
-          <header className="obs-workbench-picker-head">
-            <h2 id="workbench-picker-heading" className="obs-workbench-picker-title">
-              {t('workbench.home.selectProjectTitle')}
-            </h2>
-            <span className="obs-workbench-picker-count">
-              {t('projects.summary.total', { count })}
-            </span>
-          </header>
-          {projectItems && projectItems.length > 0 ? (
-            <div className="obs-workbench-project-list">
-              {projectItems.map((project, index) => (
-                <button
-                  key={project.key}
-                  type="button"
-                  className="obs-workbench-project-row"
-                  data-testid="workbench-project-choice"
-                  onClick={() => setProjectKey(project.key)}
-                >
-                  <span className="obs-workbench-project-row-main">
-                    <span className="obs-workbench-project-emblem" aria-hidden>
-                      <FolderIcon size={17} />
-                    </span>
-                    <span className="obs-workbench-project-row-text">
-                      <span className="obs-workbench-project-row-title">
-                        {projectLabel(project, index + 1)}
-                      </span>
-                      <span className="obs-workbench-project-row-sub">
-                        {t('workbench.home.quickActionsPlan')}
-                      </span>
-                    </span>
-                  </span>
-                  <span className="obs-workbench-project-row-cta">
-                    <span>{t('workbench.home.selectProjectOpen')}</span>
-                    <ArrowRightIcon size={15} className="obs-workbench-project-row-arrow" aria-hidden />
-                  </span>
-                </button>
-              ))}
-            </div>
-          ) : null}
-        </section>
-      </StatePage>
-    );
-  }
-  if (projectItems?.length === 0) {
-    return (
-      <StatePage
-        testId="workbench-no-projects"
-        showFreshness={false}
-        actions={
-          <div className="obs-workbench-header-actions">
-            {canCreateProject ? <CreateProjectModal /> : null}
-            <Link className="obs-workbench-action" to="/agent-connect">
-              <BotIcon size={14} aria-hidden />
-              <span>{t('workbench.home.quickActionsConnectAgent')}</span>
-            </Link>
-          </div>
-        }
-      >
-        <section className="obs-workbench-instrument obs-workbench-empty-panel">
-          <span className="obs-workbench-project-emblem" aria-hidden>
-            <FolderIcon size={18} />
-          </span>
-          <h2 className="obs-workbench-empty-title">{t('workbench.home.noProjectsTitle')}</h2>
-          <p className="obs-workbench-empty-desc">{t('workbench.home.noProjectsDescription')}</p>
-        </section>
-      </StatePage>
-    );
-  }
-  if (projects.isPending || (effectiveProject && modelQuery.isPending)) {
-    return (
-      <StatePage testId="workbench-loading" freshness={modelResponse?.freshness}>
-        <Spin aria-label={t('workbench.home.loading')} />
-      </StatePage>
-    );
-  }
-  if (projects.isError || modelQuery.isError || !modelResponse || !derived) {
-    return (
-      <StatePage testId="workbench-failed" freshness={modelResponse?.freshness}>
-        <Notice tone="warning" title={t('workbench.home.failedTitle')}>{t('workbench.home.failedDescription')}</Notice>
-      </StatePage>
-    );
-  }
 
-  // Display clock (AWR-PPO-079): the reference is this read's derivation clock
-  // (input.options.nowUnixMs) walked forward from its own read time, so displayed ages
-  // ride the read's clock instead of the wall clock; the reply's page_read time equals
-  // its read time and never serves as "now".
-  const referenceUnixMs = referenceNowUnixMs(readClockOffsetUnixMs(modelResponse));
-  const model = buildMyWorkModel(derived, i18n.language, {
-    personId,
-    projectId: effectiveProject,
-    // The model counts every age it derives (the source line, the oldest pending wait) from
-    // the read moment in the display clock's own time system: on a demo whose fixture clock
-    // sits behind the real read time, the real read time would print a date in the future
-    // and run durations a day long.
-    readAtUnixMs: readMomentUnixMs(modelResponse),
-    referenceUnixMs,
-    timeZone: displayTimeZone,
-    latestPeriodUpdate: modelResponse.latestPeriodUpdate ?? null,
-    inputTasks: modelInput?.tasks?.items,
+  const confirmed = reads.flatMap(({ data, isError }, index) => {
+    if (isError || !data?.ok) return [];
+    const next = navigation[index];
+    return [{
+      name: projectLabel(visible[index], index + 1),
+      read: data,
+      suggestions: next.isError ? undefined : next.data,
+    }];
   });
-  const state: WorkbenchFrameState = modelResponse.ordering === 'incomparable'
-    ? 'unknown'
-    : derived.tasks.length === 0
-      ? 'empty'
-      : model.coverage.incompleteFacts ? 'partial' : 'data';
-  const projectName = projectItems?.find((project) => project.key === effectiveProject)?.title
-    ?? t('workbench.home.periodUnknown');
+  const loading = projects.isPending || reads.some((read) => read.isPending);
+  if (loading && !confirmed.length) {
+    return (
+      <StatePage testId="workbench-loading" showFreshness={false}>
+        <div className="obs-today-loading" role="status"><Spin />{t('workbench.today.loading')}</div>
+      </StatePage>
+    );
+  }
+  const denied = reads.some(({ data }) => data?.ok === false && data.error.code === 'Forbidden');
+  const unknown = reads.some(({ data }) => data?.ok === false && data.error.code === 'OrderingIncomparable');
+  const failed = reads.filter(({ data, isError }) => isError || (data?.ok === false
+    && !['Forbidden', 'OrderingIncomparable'].includes(data.error.code)));
+  const failures = [...failed, ...navigation.filter((next) => next.isError)];
+  const retry = () => {
+    if (projects.isError || !Array.isArray(allowed)) void projects.refetch();
+    else failures.forEach((read) => { void read.refetch(); });
+  };
+  if (projects.isError || !Array.isArray(allowed) || (failed.length > 0 && failed.length === reads.length)) {
+    return (
+      <StatePage testId="workbench-failed" showFreshness={false}>
+        <Notice tone="warning" extra={<button type="button" className="obs-workbench-action" onClick={retry}>
+          {t('workbench.today.retry')}
+        </button>}>{t('workbench.today.failed')}</Notice>
+      </StatePage>
+    );
+  }
+  if ((projectKey !== null && !visible.length) || (denied && !confirmed.length)) return <ObservationForbidden />;
+  if (!allowed.length) {
+    return (
+      <StatePage testId="workbench-no-projects" showFreshness={false}
+        actions={projects.data?.can_create_project === true ? <CreateProjectModal /> : undefined}>
+        <EmptyState title={t('workbench.today.noProjects')} description={t('workbench.today.join')} />
+      </StatePage>
+    );
+  }
   return (
-    <WorkbenchFrame
-      model={model}
-      projectKey={effectiveProject!}
-      projectName={projectName}
-      projectTitles={projectTitles}
-      projectTaskCount={derived.tasks.length}
-      freshness={modelResponse.freshness}
-      readAtUnixMs={modelResponse.read_at_unix_ms}
-      referenceUnixMs={referenceUnixMs}
-      state={state}
-    />
+    <WorkbenchFrame projects={confirmed} loading={loading || navigation.some((next) => next.isLoading)}
+      failed={failed.length > 0} denied={denied} unknown={unknown}
+      scoped={projectKey !== null && allowed.length > 1} retry={failures.length > 0 ? retry : undefined} />
   );
 }

@@ -341,7 +341,8 @@ describe('shared product labels across project pages', () => {
       const visible = document.body.textContent + [...document.querySelectorAll('[title],[aria-label]')]
         .flatMap((node) => [node.getAttribute('title'), node.getAttribute('aria-label')]).join(' ');
       expect(visible).not.toMatch(/synthetic-work-title|synthetic-workstream-title|payload|secret/);
-      if (tab !== 'knowledge' && tab !== 'workbench') expect(visible).toContain(language === 'zh-CN' ? '某条工作线' : 'A workstream');
+      if (tab === 'plan') expect(document.querySelector('[data-testid="page-task-detail"]')).not.toBeNull();
+      if (tab === 'overview') expect(visible).toContain(language === 'zh-CN' ? '某条工作线' : 'A workstream');
     },
   );
 });

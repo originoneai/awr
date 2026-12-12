@@ -5,10 +5,12 @@ import { useTranslation } from 'react-i18next';
 import { readsAsName } from '../core/observation/owner';
 import { FORBIDDEN_VISIBLE_PATTERNS } from '../i18n/human-language';
 import { ApiError, apiPost } from '../lib/api';
+import { referenceNowUnixMs } from '../lib/display-clock';
 import { formatUnixMs } from '../lib/format';
-import { projectsQueryOptions } from '../lib/queries';
-import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
+import { useCompactViewport } from '../lib/viewport';
+import { ConnectionProject } from './ConnectionProject';
+import { useRevocation } from '../lib/revocation';
 
 interface Connection {
   connection_id: string;
@@ -29,22 +31,12 @@ interface ConnectionsResponse {
 
 /** Account operations have a separate entry from project work observation. */
 export function AccountConnections() {
-  const { revoked } = useRevocation();
-  const { projectKey } = useScope();
-  const projects = useQuery(projectsQueryOptions(revoked));
-  const project = projectKey ?? projects.data?.projects?.[0]?.key ?? null;
-  return <ProjectConnections key={project ?? ''} project={project} projectsLoading={projects.isPending} />;
+  return <ConnectionProject>{(project, label) => <ProjectConnections key={project} project={project} label={label} />}</ConnectionProject>;
 }
 
-function ProjectConnections({ project, projectsLoading }: { project: string | null; projectsLoading: boolean }) {
-  const { t, i18n } = useTranslation();
-  const { message } = App.useApp();
-  const { revoked, revoke } = useRevocation();
-  const screens = Grid.useBreakpoint();
-  const client = useQueryClient();
-  const [pages, setPages] = useState<string[]>([]);
-  const cursor = pages.at(-1);
-  const connections = useQuery({
+export function useProjectConnections(project: string, cursor?: string) {
+  const { revoked } = useRevocation();
+  return useQuery({
     queryKey: ['team', 'connections', project, cursor ?? null],
     queryFn: async ({ signal }) => {
       const response = await apiPost<ConnectionsResponse>('/api/team/connections/list', { project, limit: 20, ...(cursor ? { cursor } : {}) }, signal);
@@ -57,9 +49,25 @@ function ProjectConnections({ project, projectsLoading }: { project: string | nu
     enabled: Boolean(project) && !revoked,
     gcTime: 0,
     refetchOnMount: 'always',
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: 'always',
     retry: false,
   });
+}
+
+export function connectionExpired(connection: Connection) {
+  return connection.expires_at_ms != null && connection.expires_at_ms <= referenceNowUnixMs(null);
+}
+
+function ProjectConnections({ project, label }: { project: string; label: string }) {
+  const { t, i18n } = useTranslation();
+  const { message } = App.useApp();
+  const { revoked, revoke } = useRevocation();
+  const screens = Grid.useBreakpoint();
+  const compact = useCompactViewport();
+  const { projectKey } = useScope();
+  const client = useQueryClient();
+  const [pages, setPages] = useState<string[]>([]);
+  const connections = useProjectConnections(project, pages.at(-1));
   const disconnect = useMutation({
     mutationFn: async (connection: Connection) => {
       const result = await apiPost<{ data: { connection_id: string; state: string; ends_current?: boolean } }>(
@@ -96,26 +104,30 @@ function ProjectConnections({ project, projectsLoading }: { project: string | nu
     return (
       <Popconfirm title={t('connections.confirm')} description={t(connection.kind === 'shared_access' ? 'connections.confirmShared' : 'connections.confirmConnection')}
         okText={t('connections.disconnect')} cancelText={t('connections.cancel')} onConfirm={() => disconnect.mutateAsync(connection).catch(() => undefined)}>
-        <Button danger size="small" loading={disconnect.isPending && disconnect.variables?.connection_id === connection.connection_id} disabled={disconnect.isPending}>{t('connections.disconnect')}</Button>
+        <Button danger loading={disconnect.isPending && disconnect.variables?.connection_id === connection.connection_id} disabled={disconnect.isPending}>{t('connections.disconnect')}</Button>
       </Popconfirm>
     );
   }
 
   function status(connection: Connection) {
+    if (connection.state === 'active' && connectionExpired(connection)) return t('connections.expired');
     return t(connection.state === 'active' ? 'connections.active' : connection.state === 'revoked' ? 'connections.revoked' : 'connections.unknownState');
   }
 
   const items = connections.isError ? [] : connections.data?.data.items ?? [];
   return (
-    <Card title={t('connections.title')} data-testid="account-connections" extra={
+    <Card title={t('connections.title')} data-testid="account-connections" extra={connections.isError && (
       <Button onClick={() => void connections.refetch()} loading={connections.isFetching} disabled={!project}>
         {t('connections.refresh')}
       </Button>
-    }>
+    )}>
       <Space orientation="vertical" size={16} style={{ width: '100%' }}>
+        {(compact || projectKey !== project) && <Typography.Text strong>{label}</Typography.Text>}
         <Typography.Paragraph type="secondary" style={{ margin: 0 }}>{t('connections.description')}</Typography.Paragraph>
-        {connections.isError ? <Alert type="warning" showIcon title={t('connections.unavailable')} /> : screens.md === false ? (
-          <List<Connection> dataSource={items} loading={projectsLoading || (connections.isPending && Boolean(project))}
+        {connections.isError ? <Alert type="warning" showIcon title={t('connections.unavailable')} />
+          : connections.isPending ? <div role="status">{t('common.loading')}</div>
+          : screens.md === false ? (
+          <List<Connection> dataSource={items}
             locale={{ emptyText: t('connections.empty') }} renderItem={(row) => (
               <List.Item key={row.connection_id}>
                 <Space orientation="vertical" size={12} style={{ width: '100%' }}>
@@ -133,7 +145,7 @@ function ProjectConnections({ project, projectsLoading }: { project: string | nu
               </List.Item>
             )} />
         ) : (
-          <Table<Connection> rowKey="connection_id" dataSource={items} loading={projectsLoading || (connections.isPending && Boolean(project))}
+          <Table<Connection> rowKey="connection_id" dataSource={items}
             pagination={false} scroll={{ x: 640 }} locale={{ emptyText: <Empty description={t('connections.empty')} image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
             columns={[
               { title: t('connections.name'), key: 'name', render: (_, row) => <Space orientation="vertical" size={4}>

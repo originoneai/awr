@@ -1,5 +1,4 @@
 import { screen, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it } from 'vitest';
 import i18n from './i18n';
 import { DEMO_PROJECTS, DEMO_WORK_NEXT, renderApp, stubFetch } from './test-utils';
@@ -12,7 +11,7 @@ describe('i18n', () => {
   it('defaults to zh-CN nav labels', () => {
     stubFetch({ '/api/team/projects': DEMO_PROJECTS, '/api/team/read': DEMO_WORK_NEXT });
     renderApp('/workbench');
-    expect(screen.getByRole('menuitem', { name: /工作台/ })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: /我的工作/ })).toBeTruthy();
   });
 
   it('switches rendered nav labels with the language', async () => {
@@ -20,18 +19,17 @@ describe('i18n', () => {
     renderApp('/workbench');
     await i18n.changeLanguage('en-US');
     await waitFor(() =>
-      expect(screen.getByRole('menuitem', { name: /Workbench/ })).toBeTruthy(),
+      expect(screen.getByRole('menuitem', { name: /My work/ })).toBeTruthy(),
     );
-    expect(screen.getByRole('menuitem', { name: /Inbox/ })).toBeTruthy();
-    expect(screen.queryByRole('menuitem', { name: /工作台/ })).toBeNull();
+    expect(screen.getByRole('menuitem', { name: /Projects/ })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: /我的工作/ })).toBeNull();
   });
 
-  it('opens the new lessons destination with translated shell labels', async () => {
+  it('keeps previous links to lessons readable without duplicating navigation', async () => {
     stubFetch({ '/api/team/projects': DEMO_PROJECTS, '/api/team/read': DEMO_WORK_NEXT });
-    const user = userEvent.setup();
-    const { router } = renderApp('/workbench');
+    const { router } = renderApp('/lessons');
     await i18n.changeLanguage('en-US');
-    await user.click(await screen.findByRole('link', { name: 'Lessons' }));
+    expect(screen.queryByRole('menuitem', { name: 'Lessons' })).toBeNull();
     await screen.findByTestId('page-lessons');
     expect(router.state.location.pathname).toBe('/lessons');
     expect(screen.getByText('Lessons', { selector: '[aria-current="page"]' })).toBeTruthy();

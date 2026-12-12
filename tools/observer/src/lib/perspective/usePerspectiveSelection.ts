@@ -24,10 +24,10 @@ export function writeRememberedPerspective(value: PerspectiveId, storage?: Stora
   }
 }
 
-export function usePerspectiveSelection(facts: PerspectiveFacts, requested: string | null) {
-  const derivation = useMemo(() => derivePerspectives(facts), [facts]);
+export function usePerspectiveSelection(facts: PerspectiveFacts, requested: string | null, supported?: readonly PerspectiveId[]) {
+  const derivation = useMemo(() => derivePerspectives(facts, supported), [facts, supported]);
   const [remembered, setRemembered] = useState<PerspectiveId | null>(() => readRememberedPerspective());
-  const selected = resolvePerspective(facts, requested, remembered);
+  const selected = resolvePerspective(facts, requested, remembered, supported);
 
   const select = useCallback((next: PerspectiveId): boolean => {
     // This second check keeps programmatic calls from persisting a height the facts do not allow.

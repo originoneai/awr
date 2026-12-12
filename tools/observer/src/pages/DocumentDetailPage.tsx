@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Button, Drawer } from 'antd';
+import { Alert, Button, Drawer } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
@@ -21,6 +21,8 @@ import { readsAsName } from '../core/observation/owner';
 import { FORBIDDEN_VISIBLE_PATTERNS } from '../i18n/human-language';
 import { ApiError, apiPost, isAuthError } from '../lib/api';
 import { useDisplayTimeZone } from '../lib/display-clock';
+import { useProjectNavigation } from '../lib/project-navigation';
+import { projectLabel } from '../lib/project-label';
 import { projectPath } from '../lib/project-path';
 import {
   projectDocumentsQueryOptions,
@@ -97,27 +99,23 @@ function isControlledPath(value: string | null | undefined): value is string {
   return ![/^\//, /\.\./, /\\/, /:/, /[\x00-\x1f\x7f]/].some((pattern) => pattern.test(value));
 }
 
-function matchDocument(items: readonly ProjectDocument[], rawParam: string): ProjectDocument | null {
+function matchDocument(items: readonly ProjectDocument[], rawParam: string, exactOnly: boolean): ProjectDocument | null {
   if (!rawParam) return null;
-  const exactPath = items.find((item) => item.path === rawParam);
-  if (exactPath) return exactPath;
+  const exactPath = items.filter((item) => item.path === rawParam);
+  if (exactOnly || rawParam.includes('/') || exactPath.length) return exactPath.length === 1 ? exactPath[0] : null;
 
+  // Older bookmarks used a filename or title. A non-unique alias or a list
+  // position cannot establish which document the original reader opened.
   const lower = rawParam.toLowerCase();
-  const stemMatch = items.find((item) => {
+  const aliases = items.filter((item) => {
     if (!item.path) return false;
     const filename = item.path.split('/').at(-1) ?? '';
     const stem = filename.replace(/\.[^.]+$/, '');
-    return item.path.toLowerCase() === lower
+    return item.name === rawParam
       || filename.toLowerCase() === lower
       || stem.toLowerCase() === lower;
   });
-  if (stemMatch) return stemMatch;
-
-  const positionMatch = items.find((item) => String(item.document_position) === rawParam);
-  if (positionMatch) return positionMatch;
-
-  const nameMatch = items.find((item) => item.name === rawParam);
-  return nameMatch ?? null;
+  return aliases.length === 1 ? aliases[0] : null;
 }
 
 function humanDocumentLocation(path: string | null | undefined, language: string): string | null {
@@ -236,7 +234,6 @@ function DocumentContentBody({ content }: { content: string }) {
 
 export function DocumentDetailPage() {
   const { t } = useTranslation();
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { document: docParam } = useParams();
   const [searchParams] = useSearchParams();
@@ -244,15 +241,17 @@ export function DocumentDetailPage() {
   const { revoked } = useRevocation();
 
   const pathQueryParam = searchParams.get('path') ?? '';
-  const rawParam = pathQueryParam || (docParam && docParam !== 'by-path' ? docParam : '');
+  const exactOnly = searchParams.has('path');
+  const rawParam = exactOnly ? pathQueryParam : (docParam && docParam !== 'by-path' ? docParam : '');
   const projects = useQuery(projectsQueryOptions(revoked));
   const projectList = projects.data?.projects ?? [];
-  const defaultProject = projectList[0]?.key ?? '';
-  const project = projectKey || searchParams.get('scope') || defaultProject || '';
+  const project = projectKey ?? (projectList.length === 1 ? projectList[0].key : '');
+  const { back } = useProjectNavigation(project);
 
   const scopeKey = `${project}\0${rawParam}`;
   const [deniedScope, setDeniedScope] = useState<string | null>(null);
-  const denied = revoked || isAuthError(projects.error) || deniedScope === scopeKey;
+  const denied = revoked || isAuthError(projects.error) || deniedScope === scopeKey
+    || Boolean(project && projects.isSuccess && !projectList.some((entry) => entry.key === project));
 
   useEffect(() => {
     if (!denied) return;
@@ -272,7 +271,7 @@ export function DocumentDetailPage() {
         <PageHeader
           variant="detail"
           title={t('documentDetail.fallbackTitle')}
-          onBack={() => navigate(backHref)}
+          onBack={() => back(backHref)}
           backLabel={backLabel}
         />
         <ObservationForbidden />
@@ -280,10 +279,22 @@ export function DocumentDetailPage() {
     );
   }
 
+  if (projects.isError) return <Alert type="warning" title={t('projectResources.projectsFailed')}
+    action={<Button onClick={() => void projects.refetch()}>{t('knowledge.retry')}</Button>} />;
+  if (!project && projectList.length) return <div className="document-detail-page" data-testid="page-document">
+    <PageHeader title={t('projectResources.chooseProject')} />
+    {projectList.map((entry, index) => {
+      const next = new URLSearchParams(searchParams);
+      next.set('scope', entry.key);
+      return <Link key={entry.key} to={{ search: next.toString() }}>{projectLabel(entry, index + 1)}</Link>;
+    })}
+  </div>;
   return (
     <DocumentDetailContent
-      project={project}
+      key={scopeKey}
+      project={projects.isPending ? '' : project}
       rawParam={rawParam}
+      exactOnly={exactOnly}
       projectsPending={projects.isPending}
       onDenied={() => setDeniedScope(scopeKey)}
     />
@@ -293,17 +304,20 @@ export function DocumentDetailPage() {
 function DocumentDetailContent({
   project,
   rawParam,
+  exactOnly,
   projectsPending,
   onDenied,
 }: {
   project: string;
   rawParam: string;
+  exactOnly: boolean;
   projectsPending: boolean;
   onDenied: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const language = i18n.language;
   const navigate = useNavigate();
+  const { back } = useProjectNavigation(project);
   const queryClient = useQueryClient();
   const { revoked } = useRevocation();
   const displayTimeZone = useDisplayTimeZone();
@@ -323,8 +337,8 @@ function DocumentDetailContent({
     ? catalogQuery.data?.result?.data
     : undefined;
   const firstPageMatch = useMemo(
-    () => matchDocument(catalogData?.items ?? [], rawParam),
-    [catalogData, rawParam],
+    () => matchDocument(catalogData?.items ?? [], rawParam, exactOnly || Boolean(catalogData?.truncated)),
+    [catalogData, rawParam, exactOnly],
   );
 
   const needsSearchFallback = Boolean(
@@ -341,12 +355,12 @@ function DocumentDetailContent({
     meta: { failureScope: 'object' },
   });
 
-  const searchData = searchQuery.isFetchedAfterMount && !searchQuery.isError
+  const searchData = needsSearchFallback && searchQuery.isFetchedAfterMount && !searchQuery.isError
     ? searchQuery.data?.result?.data
     : undefined;
   const matchedDoc: ProjectDocument | null = useMemo(
-    () => firstPageMatch ?? matchDocument(searchData?.items ?? [], rawParam),
-    [firstPageMatch, rawParam, searchData],
+    () => firstPageMatch ?? matchDocument(searchData?.items ?? [], rawParam, exactOnly || Boolean(searchData?.truncated)),
+    [firstPageMatch, rawParam, searchData, exactOnly],
   );
 
   const catalogUnsupported = catalogQuery.error instanceof ApiError && catalogQuery.error.code === 'Unsupported';
@@ -374,6 +388,7 @@ function DocumentDetailContent({
         signal,
       ),
     enabled: Boolean(project) && isControlledPath(resolvedSourcePath) && !revoked && !accessDenied,
+    refetchOnMount: 'always',
     meta: { failureScope: 'object' },
     ...readQueryDefaults,
     refetchInterval: SNAPSHOT_POLL_INTERVAL_MS,
@@ -404,6 +419,8 @@ function DocumentDetailContent({
       matchedDoc?.content_work_id,
     ),
     enabled: canReadContent,
+    refetchOnMount: 'always',
+    staleTime: 0,
     meta: { failureScope: 'object' },
   });
 
@@ -430,7 +447,7 @@ function DocumentDetailContent({
     queryClient.removeQueries({ queryKey });
   }, [contentForbidden, project, queryClient]);
 
-  const contentData = !contentQuery.isError ? contentQuery.data?.result?.data : undefined;
+  const contentData = canReadContent && contentQuery.isFetchedAfterMount && !contentQuery.isError ? contentQuery.data?.result?.data : undefined;
   const rawContentText = typeof contentData?.text === 'string' ? contentData.text : null;
   const digestVerdict = useTextDigest(rawContentText, matchedDoc?.sha256 ?? null);
   const contentJudgment = rawContentText === null || digestVerdict === 'pending'
@@ -442,7 +459,7 @@ function DocumentDetailContent({
       more: false,
     });
 
-  const historyData = !historyQuery.isError ? historyQuery.data?.result?.data : undefined;
+  const historyData = historyQuery.isFetchedAfterMount && !historyQuery.isError ? historyQuery.data?.result?.data : undefined;
   const historyEntries = historyData?.items ?? [];
 
   const backHref = project ? `${projectPath(project)}?tab=knowledge` : '/projects';
@@ -463,7 +480,7 @@ function DocumentDetailContent({
         <PageHeader
           variant="detail"
           title={t('documentDetail.fallbackTitle')}
-          onBack={() => navigate(backHref)}
+          onBack={() => back(backHref)}
           backLabel={backLabel}
         />
         <ObservationForbidden />
@@ -475,17 +492,17 @@ function DocumentDetailContent({
   const resolved = Boolean(matchedDoc || hasHistoryFallback);
 
   const isLoading = projectsPending
-    || (Boolean(project) && catalogQuery.isPending && !catalogData && !catalogQuery.isError)
-    || (needsSearchFallback && searchQuery.isPending && !searchData)
-    || (catalogUnsupported && isControlledPath(rawParam) && historyQuery.isPending && !historyData);
+    || (Boolean(project) && !catalogQuery.isFetchedAfterMount && !catalogQuery.isError)
+    || (needsSearchFallback && !searchQuery.isFetchedAfterMount && !searchQuery.isError)
+    || (catalogUnsupported && isControlledPath(rawParam) && !historyQuery.isFetchedAfterMount && !historyQuery.isError);
 
   const noProject = !projectsPending && !project;
   const isUnsupported = !isLoading && !noProject && catalogUnsupported && !hasHistoryFallback
     && (!isControlledPath(rawParam) || historyUnsupported);
   const isNotFound = !isLoading && !noProject && !isUnsupported && !resolved
-    && (Boolean(catalogData) || historyNotFound);
+    && ((!needsSearchFallback && Boolean(catalogData)) || Boolean(searchData && !searchData.truncated) || historyNotFound);
   const isReadError = !isLoading && !noProject && !isUnsupported && !isNotFound && !resolved
-    && (catalogQuery.isError || searchQuery.isError || historyQuery.isError);
+    && (catalogQuery.isError || searchQuery.isError || historyQuery.isError || searchData?.truncated);
 
   const titleText = matchedDoc
     ? documentTitle(matchedDoc.name, matchedDoc.path, { language, position: matchedDoc.document_position }).text
@@ -623,7 +640,7 @@ function DocumentDetailContent({
         </div>
       );
     }
-    if (contentQuery.isPending || digestVerdict === 'pending') {
+    if (contentQuery.isPending || !contentQuery.isFetchedAfterMount || digestVerdict === 'pending') {
       return <span className="document-detail-state-text">{t('documentDetail.contentLoading')}</span>;
     }
     if (rawContentText === null) {
@@ -771,7 +788,7 @@ function DocumentDetailContent({
         variant="detail"
         title={titleText}
         meta={headerMeta}
-        onBack={() => navigate(backHref)}
+        onBack={() => back(backHref)}
         backLabel={backLabel}
       />
 
@@ -792,7 +809,6 @@ function DocumentDetailContent({
           <Notice tone="info" title={t('documentDetail.unsupportedTitle')}>
             {t('documentDetail.unsupportedDescription')}
           </Notice>
-          <Button onClick={() => navigate(backHref)}>{backLabel}</Button>
         </div>
       ) : isNotFound ? (
         <div className="document-detail-state-card" data-testid="document-not-found">
@@ -800,7 +816,6 @@ function DocumentDetailContent({
             title={t('documentDetail.notFoundTitle')}
             description={t('documentDetail.notFoundDescription')}
           />
-          <Button onClick={() => navigate(backHref)}>{backLabel}</Button>
         </div>
       ) : isReadError ? (
         <div className="document-detail-state-card" data-testid="document-error">

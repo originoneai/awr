@@ -8,7 +8,7 @@ import i18n from './i18n';
 import { formatUnixMs } from './lib/format';
 import { revokeObservationReads } from './lib/queries';
 import * as observationQueries from './lib/queries';
-import { DEMO_OVERVIEW, DEMO_PROJECTS, renderApp } from './test-utils';
+import { DEMO_OVERVIEW, DEMO_PROJECTS, mockViewport, renderApp } from './test-utils';
 
 // Verbatim service replies used by the review-regression cases:
 // service-completion-inspect-api-run09.json,
@@ -176,6 +176,7 @@ function setupAcceptance({ failOps = [], failWith = {}, works = WORKS }: { failO
       if (failOps.includes(String(query.op))) return json({ ok: false, error: { code: failWith[String(query.op)] ?? 'ReadTimeout', message: 'slow' } });
       let data: unknown;
       switch (query.op) {
+        case 'goals.list': data = { items: [], next_cursor: null, truncated: false }; break;
         case 'work.snapshot': data = snapshots[query.work_id as keyof typeof snapshots]; break;
         case 'review.inspect': data = { review: reviews[query.work_id as keyof typeof reviews] }; break;
         case 'review.rounds': data = { work_id: query.work_id, items: rounds[String(query.work_id)], total: rounds[String(query.work_id)].length, next_cursor: null, as_of: { at_unix_ms: 1793518656287 } }; break;
@@ -258,7 +259,7 @@ async function expectLiveCompletionConflict(mutate: (payloads: AcceptancePayload
   await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
   expect(await screen.findByTestId('acceptance-completion-conflict')).toBeTruthy();
   expect(screen.queryByTestId('acceptance-completion')).toBeNull();
-  expect(screen.getByTestId('delivery-step-acceptance').textContent).not.toContain('业务验收已完成');
+  expect(screen.getByTestId('delivery-step-acceptance').textContent).not.toContain('已按约定结项');
   expect(screen.queryByTestId('completion-independence')).toBeNull();
 }
 
@@ -266,6 +267,80 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   await act(async () => { await i18n.changeLanguage('zh-CN'); });
+});
+
+describe('authorized outcome discovery', () => {
+  function setupLargeProject(summary: boolean) {
+    const works = Array.from({ length: 695 }, (_, index) => {
+      const hit = index === 641;
+      const work = hit ? WORKS[0] : { ...WORKS[1], key: `entry-${index}`, title: `Guidance ${index}` };
+      if (!summary) return work;
+      return {
+        ...work, status: hit ? 'completed' : 'unknown',
+        observation_summary: {
+          version: 1,
+          runtime: hit ? { value: 'completed' } : { value: null, reason: 'no_runtime' },
+          outcome: { value: null, reason: 'no_reported_outcome' },
+        },
+      };
+    });
+    const { calls, payloads } = setupAcceptance({ works });
+    for (const work of works) {
+      if (work.key === WORK) continue;
+      Object.assign(payloads.snapshots, {
+        [work.key]: { work_id: work.key, observation: { collaboration: { delivery_required: false, review: null, verification: [] } } },
+      });
+    }
+    return calls;
+  }
+
+  it('finds the only closure in 695 tasks before pagination with one snapshot', async () => {
+    const calls = setupLargeProject(true);
+    await renderAcceptance('/projects/demo?tab=acceptance');
+    expect(screen.getByTestId(`acceptance-work-${WORK}`).textContent).toContain('有结项记录');
+    expect(screen.getByTestId('acceptance-section-count').textContent).toBe('1');
+    expect(screen.queryByTestId('acceptance-empty')).toBeNull();
+    expect(screen.queryByTestId('acceptance-pagination')).toBeNull();
+    expect(calls.filter((call) => call.query?.op === 'work.snapshot')).toHaveLength(1);
+  });
+
+  it.each(['zh-CN', 'en-US'])('keeps empty first pages navigable at 390px in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const viewport = mockViewport(390);
+    try {
+      const calls = setupLargeProject(false);
+      const view = await renderAcceptance('/projects/demo?tab=acceptance');
+      expect(screen.queryByTestId('acceptance-empty')).toBeNull();
+      expect(screen.getByTestId('acceptance-incomplete').textContent).toContain(language === 'zh-CN' ? '其他页' : 'other pages');
+      expect(screen.getByTestId('acceptance-pagination')).toBeTruthy();
+      expect(calls.filter((call) => call.query?.op === 'work.snapshot')).toHaveLength(60);
+      await act(async () => { await view.router.navigate('/projects/demo?tab=acceptance&page=11'); });
+      await waitForAcceptanceReads(view.queryClient);
+      const row = screen.getByTestId(`acceptance-work-${WORK}`);
+      expect(row.querySelector('.acceptance-compact')).toBeTruthy();
+      expect(row.textContent).toContain(language === 'zh-CN' ? '模拟成员复核' : 'Simulated member review');
+      expect(screen.getByTestId('acceptance-partial-page')).toBeTruthy();
+      expect(screen.getByTestId('acceptance-section-count').textContent).toBe('—');
+      expect(calls.filter((call) => call.query?.op === 'work.snapshot')).toHaveLength(120);
+    } finally {
+      viewport.restore();
+    }
+  });
+
+  it('opens a late exact work link and never substitutes a different result when the link expires', async () => {
+    const calls = setupLargeProject(false);
+    const view = await renderAcceptance(`/projects/demo?tab=acceptance&work=${WORK}`);
+    expect(screen.getByTestId('delivery-step-review').textContent).toBe('模拟成员复核通过');
+    expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe('已按约定结项');
+    expect(screen.getByTestId('delivery-step-business').textContent).toBe('尚不能确认');
+    expect(screen.getByTestId('delivery-step-external').textContent).toBe('尚不能确认');
+    expect(calls.filter((call) => call.query?.op === 'work.snapshot')).toHaveLength(60);
+    await act(async () => { await view.router.navigate('/projects/demo?tab=acceptance&work=expired'); });
+    await waitForAcceptanceReads(view.queryClient);
+    expect(screen.getByTestId('acceptance-unavailable')).toBeTruthy();
+    expect(screen.queryByTestId('acceptance-detail')).toBeNull();
+    expect(calls.some((call) => call.query?.work_id === 'expired')).toBe(false);
+  });
 });
 
 describe('project acceptance evidence (AWR-OBS-006)', () => {
@@ -310,17 +385,46 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
       if (field === 'delivery') delete (payloads.deliveryByWork[WORK].delivery.awr_acceptance as Record<string, unknown>).selected_completion_id;
       if (field === 'currentContract') delete (payloads.reviews[WORK] as unknown as Record<string, unknown>).contract_hash;
       await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
-      expect(screen.getByTestId('delivery-step-acceptance').textContent).not.toContain('已完成');
+      expect(screen.getByTestId('delivery-step-acceptance').textContent).not.toContain('已按约定结项');
       expect(screen.getByTestId('delivery-step-acceptance').textContent).toMatch(/结果未知|待核对|记录不一致/);
       expect(screen.queryByTestId('completion-independence')).toBeNull();
     },
   );
 
+  it.each(['bundle', 'candidate', 'target', 'contract', 'snapshot'] as const)(
+    'does not use contradictory %s evidence to claim closure',
+    async (which) => {
+      const { payloads } = setupAcceptance();
+      if (which === 'bundle') payloads.reviews[WORK].bundle_hash = 'different';
+      if (which === 'candidate') payloads.reviews[WORK].candidate_digest = 'different';
+      if (which === 'target') payloads.integration.target_changed = true;
+      if (which === 'contract') payloads.reviews[WORK].evidence_provenance.review_contract_matches_current = false;
+      if (which === 'snapshot') payloads.snapshots[WORK].observation.collaboration.candidate.current = false;
+      await renderAcceptance(`/projects/demo?tab=acceptance&work=${WORK}`);
+      expect(screen.getByTestId('delivery-step-acceptance').textContent).not.toContain('已按约定结项');
+      expect(screen.getByTestId('delivery-step-business').textContent).toBe('尚不能确认');
+    },
+  );
+
+  it('requires consistent human identity and approval evidence even when a flag claims human approval', async () => {
+    const { payloads } = setupAcceptance();
+    payloads.reviews[WORK].decisions[0].human_approval = true;
+    payloads.completion.completion.approved_by.human_approval = true;
+    await i18n.changeLanguage('en-US');
+    await renderAcceptance(`/projects/demo?tab=acceptance&work=${WORK}`);
+    const chain = screen.getByTestId('acceptance-evidence-chain');
+    expect(chain.textContent).toContain('Simulated member review passed');
+    expect(chain.textContent).not.toContain('Independent human review passed');
+    expect(screen.queryByText('Human approval recorded')).toBeNull();
+    expect(screen.getByTestId('delivery-step-business').textContent).toBe('Not yet confirmed');
+    expect(screen.getByTestId('delivery-step-external').textContent).toBe('Not yet confirmed');
+  });
+
   it('keeps a denied history read local to that panel', async () => {
     setupAcceptance({ failOps: ['review.rounds'], failWith: { 'review.rounds': 'Forbidden' } });
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
     expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
-    expect(screen.getByTestId('acceptance-evidence-chain').textContent).toContain('业务验收已完成');
+    expect(screen.getByTestId('acceptance-evidence-chain').textContent).toContain('任务结项已按约定结项');
   });
 
   it('accepts an explicitly recorded human-reviewed report without an execution', async () => {
@@ -338,16 +442,22 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     payloads.reviews[WORK].decisions[0].human_approval = true;
     payloads.reviews[WORK].decisions[0].independence_kind = 'team_independent';
     payloads.reviews[WORK].decisions[0].approval_basis = 'human_independent_review';
+    payloads.reviews[WORK].decisions[0].team_independent_acceptance = true;
+    payloads.completion.completion.independence_kind = 'team_independent';
     payloads.completion.completion.approved_by.human_approval = true;
+    payloads.completion.completion.approved_by.team_independent_acceptance = true;
     Object.assign(payloads.completion.completion.approved_by, { independence_kind: 'team_independent' });
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
-    expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe('已完成');
+    expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe('已按约定结项');
+    expect(screen.getByTestId('delivery-step-review').textContent).toBe('真人独立复核通过');
+    expect(screen.getByTestId('delivery-step-business').textContent).toBe('尚不能确认');
+    expect(screen.getByTestId('delivery-step-external').textContent).toBe('尚不能确认');
   });
 
   it('discards a cached completion after work is returned for another review', async () => {
     const { payloads } = setupAcceptance();
     const { queryClient } = await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
-    expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe('已完成');
+    expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe('已按约定结项');
     Object.assign(payloads.snapshots[WORK].observation.runtime, { state: 'claimed', selected_completion_id: null });
     Object.assign(payloads.snapshots[WORK].observation.collaboration.review, { id: PAGE_ROUND, state: 'open' });
     Object.assign(payloads.reviews[WORK], { round_id: PAGE_ROUND, state: 'open' });
@@ -366,7 +476,7 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
       : original(input, init));
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
     expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
-    expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe('已完成');
+    expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe('已按约定结项');
     expect(document.body.textContent).not.toContain('private-activity-denial');
   });
 
@@ -392,7 +502,7 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
   });
 
   it('accepts report-only work without requiring repository integration or a repository candidate', async () => {
-    const { payloads } = setupAcceptance();
+    const { payloads, calls } = setupAcceptance();
     const collaboration = payloads.snapshots[WORK].observation.collaboration;
     collaboration.delivery_required = false;
     collaboration.candidate = null as never;
@@ -401,9 +511,11 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     payloads.reviews[WORK].submission.candidate_current = false;
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
     expect(screen.getByTestId(`acceptance-work-${WORK}`)).toBeTruthy();
-    expect(screen.getByTestId('acceptance-evidence-chain').textContent).toContain('业务验收已完成');
+    expect(screen.getByTestId('acceptance-evidence-chain').textContent).toContain('任务结项已按约定结项');
     expect(screen.queryByTestId('acceptance-review-history')).toBeNull();
-    expect(screen.getByTestId('delivery-step-integration').textContent).toContain('无需并入代码仓库');
+    expect(screen.queryByTestId('delivery-step-integration')).toBeNull();
+    expect(calls.some(({ query }) => ['delivery.neutral.inspect', 'delivery.submission.describe',
+      'delivery.integration.inspect', 'delivery.exports'].includes(String(query?.op)))).toBe(false);
   });
 
   it('keeps current completion separate from the historical review being read', async () => {
@@ -423,7 +535,7 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     await renderAcceptance(`/projects/demo?tab=acceptance&work=${WORK}&round=${earlier}`);
     expect(screen.getByTestId(`acceptance-review-${earlier}`)).toBeTruthy();
     expect(screen.queryByTestId('acceptance-completion-conflict')).toBeNull();
-    expect(screen.getByTestId('acceptance-evidence-chain').textContent).toContain('业务验收已完成');
+    expect(screen.getByTestId('acceptance-evidence-chain').textContent).toContain('任务结项已按约定结项');
     expect(calls.some(call => call.query?.op === 'review.inspect' && call.query.review_round_id === ROUND)).toBe(true);
   });
 
@@ -454,7 +566,7 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
     expect(document.querySelector('[data-testid="technical-details"]')).toBeNull();
     for (const value of [EVIDENCE, CLAIM, CONTRACT, CANDIDATE, COMPLETION]) expect(document.body.textContent).not.toContain(value);
-    expect(screen.getByTestId('acceptance-evidence-chain').textContent).toContain('业务验收已完成');
+    expect(screen.getByTestId('acceptance-evidence-chain').textContent).toContain('任务结项已按约定结项');
   });
 
   it('does not call a completion accepted before mainline integration is applied', async () => {
@@ -463,17 +575,17 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     confirmation.envelope.record.data.outcome = 'recorded';
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
     const chain = await screen.findByTestId('acceptance-evidence-chain');
-    expect(chain.textContent).toContain('待并入主线');
+    expect(screen.getByTestId('delivery-step-integration').textContent).toContain('结果未知');
     expect(chain.textContent).toContain('完成记录待核对');
     expect(chain.textContent).not.toContain('已并入主线');
-    expect(chain.textContent).not.toContain('已完成');
+    expect(chain.textContent).not.toContain('已按约定结项');
   });
 
-  it('marks business acceptance unknown when the integration read fails', async () => {
+  it('marks task closure unknown when the integration read fails', async () => {
     setupAcceptance({ failOps: ['delivery.integration.inspect'] });
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
     await screen.findByTestId('acceptance-evidence-chain');
-    const step = screen.getByText('业务验收').closest('.ant-steps-item');
+    const step = screen.getByTestId('delivery-step-acceptance');
     expect(step?.textContent).toContain('结果未知');
   });
 
@@ -481,7 +593,7 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     setupAcceptance({ failOps: ['delivery.integration.inspect'] });
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
     await screen.findByTestId('acceptance-evidence-chain');
-    const step = screen.getByText('仓库集成').closest('.ant-steps-item');
+    const step = screen.getByTestId('delivery-step-integration');
     expect(step?.textContent).toContain('结果未知');
     expect(step?.textContent).not.toContain('待并入主线');
     expect(step?.textContent).not.toContain('还没准备');
@@ -515,7 +627,7 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     await waitFor(() => expect(calls.some(call => call.query?.op === 'completion.inspect')).toBe(true));
     for (const op of ['evidence.inspect', 'execution.inspect', 'claim.inspect', 'completion.inspect', 'delivery.integration.inspect', 'delivery.source.status']) expect(calls.some(call => call.query?.op === op)).toBe(true);
     for (const value of [EVIDENCE, EXECUTION, CLAIM, COMPLETION, INTEGRATION, CONTRACT]) expect(document.body.textContent).not.toContain(value);
-    expect(screen.getByTestId('acceptance-evidence-chain').textContent).toContain('业务验收已完成');
+    expect(screen.getByTestId('acceptance-evidence-chain').textContent).toContain('任务结项已按约定结项');
   });
 
   it('describes a verification check without its internal operation name', async () => {
@@ -677,8 +789,9 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
   it('shows self-report and non-independence without inventing automatic sync', async () => {
     setupAcceptance();
     await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
-    expect((await screen.findAllByText(/由提交者自己说明/)).length).toBeGreaterThan(0);
-    expect((await screen.findAllByText(/尚未由他人独立检查/)).length).toBeGreaterThan(0);
+    expect(await screen.findByText('执行结果由提交者自己说明。')).toBeTruthy();
+    expect(await screen.findByText('仅凭执行记录，无法确认他人是否独立检查过执行结果。')).toBeTruthy();
+    expect(screen.getByTestId('delivery-step-review').textContent).toBe('模拟成员复核通过');
     expect(screen.queryByText(/后台自动同步/)).toBeNull();
     expect(screen.getByTestId('acceptance-times')).toBeTruthy();
   });
@@ -788,12 +901,12 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
   });
 
   describe('integration version binding', () => {
-    it('shows the current confirmed integration and matching completion as delivered', async () => {
+    it('keeps applied integration and task closure separate from sign-off and delivery', async () => {
       setupAcceptance();
       await renderAcceptance('/projects/demo?tab=acceptance&work=issue-filter-api');
       const chain = screen.getByTestId('acceptance-evidence-chain');
       expect(chain.textContent).toContain('已并入主线');
-      expect(chain.textContent).toContain('业务验收已完成');
+      expect(chain.textContent).toContain('任务结项已按约定结项');
       expect(screen.queryByTestId('acceptance-integration-history')).toBeNull();
     });
 
@@ -817,7 +930,7 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
       expect(Boolean(screen.queryByTestId('acceptance-integration-history'))).toBe(historical);
       // The original attempt remains inspectable even when it cannot decide the current version.
       expect(screen.getByTestId('delivery-step-integration').textContent).toBeTruthy();
-      expect(chain.textContent).not.toContain('已完成');
+      expect(chain.textContent).not.toContain('已按约定结项');
     });
 
     it('treats a mismatched inspected request as unknown even when both replies claim current', async () => {
@@ -1081,30 +1194,30 @@ describe('project acceptance prototype parity and states (AWR-PPO-044)', () => {
     // Verify table cells match prototype content
     const appRow = screen.getByTestId('acceptance-work-T-APP');
     expect(appRow.textContent).toContain('订单查询接口');
-    expect(appRow.textContent).toContain('陈宇 提交');
+    expect(appRow.textContent).toContain('负责人 陈宇');
     expect(appRow.textContent).toContain('第 2 版');
     expect(appRow.textContent).toContain('单元测试');
     expect(appRow.textContent).toContain('压测');
     expect(appRow.textContent).toContain('通过');
     expect(appRow.textContent).toContain('第 2 轮 · 许宁（独立复核）· 加缓存层后达标');
-    expect(appRow.textContent).toContain('已合入');
+    expect(appRow.textContent).toContain('有合入记录');
     expect(appRow.className).not.toContain('obs-table-highlighted-row');
 
     const openRow = screen.getByTestId('acceptance-work-T-OPEN');
     expect(openRow.textContent).toContain('第 3 版');
     expect(openRow.textContent).toContain('等结论');
     expect(openRow.textContent).toContain('第 1 轮 · 许宁（独立复核）· 还没有结论，等了 2 天');
-    expect(openRow.textContent).toContain('复核通过后才能合入');
+    expect(openRow.textContent).toContain('结果未知');
 
     const rejRow = screen.getByTestId('acceptance-work-T-REJ');
     expect(rejRow.textContent).toContain('退回');
     expect(rejRow.textContent).toContain('第 1 轮 · 许宁（独立复核）· 错误提示分支没有验证');
-    expect(rejRow.textContent).toContain('没有合入');
+    expect(rejRow.textContent).toContain('结果未知');
     expect(rejRow.className).toContain('obs-table-highlighted-row');
 
     // Independent review footnote verbatim
     expect(screen.getByTestId('acceptance-independent-note').textContent).toBe(
-      '“独立复核”指复核的人不是提交的人，也不是提交人自己的第二个 Agent。这个身份是服务端记录的，不是页面推断的。',
+      '模拟成员复核不能代替真人批准。任务结项后，仍需分别核实业务负责人是否确认、收件人是否收到。',
     );
 
     // Every summary number opens its matching detail list whose row count equals the number
@@ -1130,11 +1243,14 @@ describe('project acceptance prototype parity and states (AWR-PPO-044)', () => {
     expect(rowCount()).toBe(3);
 
     // Clicking a row opens the preserved delivery detail panel; back closes it
+    await user.click(screen.getByTestId('acceptance-summary-approved'));
     await user.click(screen.getByTestId('acceptance-work-T-APP'));
     expect(await screen.findByTestId('acceptance-detail')).toBeTruthy();
     expect(screen.getByTestId('acceptance-evidence-chain')).toBeTruthy();
     await user.click(screen.getByTestId('acceptance-detail-back'));
     expect(screen.queryByTestId('acceptance-detail')).toBeNull();
+    expect(screen.getByTestId('acceptance-table').getAttribute('data-filter')).toBe('approved');
+    expect(rowCount()).toBe(1);
   });
 
   it.each(['zh-CN', 'en-US'] as const)('renders all 7 states cleanly in %s with coverage and freshness', async (language) => {
@@ -1367,19 +1483,21 @@ describe('project acceptance prototype parity and states (AWR-PPO-044)', () => {
     const appWaitRow = await screen.findByTestId('acceptance-work-T-APP-WAIT');
     await waitFor(() => expect(appWaitRow.textContent).toContain('重试边界已验证'));
     expect(appWaitRow.textContent).toContain('通过');
-    expect(appWaitRow.textContent).toContain('待合入');
+    expect(screen.getByText('暂时无法确认下列成果是否已合入。')).toBeTruthy();
+    expect(screen.queryByRole('columnheader', { name: '合入' })).toBeNull();
+    expect(appWaitRow.textContent).not.toContain('结果未知');
     expect(appWaitRow.textContent).not.toContain('已合入');
 
     const multiRow = screen.getByTestId('acceptance-work-T-MULTI');
-    await waitFor(() => expect(multiRow.textContent).toContain('第二轮补齐测试后通过'));
-    expect(multiRow.textContent).toContain('第 2 轮');
+    expect(multiRow.textContent).not.toContain('第二轮补齐测试后通过');
+    expect(multiRow.textContent).not.toContain('第 2 轮');
     expect(multiRow.textContent).not.toContain('第 1 轮');
     expect(multiRow.textContent).not.toContain('第一轮边界测试缺失');
 
     const invRow = screen.getByTestId('acceptance-work-T-INV');
     await waitFor(() => expect(invRow.textContent).toContain('新提交覆盖了本轮候选'));
     expect(invRow.textContent).toContain('已失效');
-    expect(invRow.textContent).toContain('没有合入');
+    expect(invRow.textContent).not.toContain('结果未知');
     expect(invRow.textContent).not.toContain('复核通过后才能合入');
 
     const resRow = screen.getByTestId('acceptance-work-T-RES-OPEN');

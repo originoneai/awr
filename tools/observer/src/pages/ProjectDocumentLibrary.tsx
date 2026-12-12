@@ -1,14 +1,15 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Alert, Button, Card, Col, Input, List, Row, Space, Tag, Typography, theme } from 'antd';
+import { Alert, Button, Card, Col, List, Row, Space, Tag, Typography, theme } from 'antd';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link } from 'react-router';
+import { Link, useLocation, useSearchParams } from 'react-router';
 import { ObservationEmpty, ObservationForbidden } from '../components/states';
 import { documentDetailPath } from './DocumentDetailPage';
 import { documentTitle, judgeContentRead, utf8ByteLength } from '../core/observation';
 import { formatObservationValue } from '../i18n/craft';
 import { ApiError, isAuthError } from '../lib/api';
 import { formatUnixMs } from '../lib/format';
+import { useProjectNavigation } from '../lib/project-navigation';
 import { projectDocumentsQueryOptions, sourceContentQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import { useTextDigest } from '../lib/text-digest';
@@ -120,15 +121,36 @@ function DocumentText({ project, document }: { project: string; document: Projec
   </Space>;
 }
 
+function documentKey(item: ProjectDocument) {
+  return JSON.stringify([item.path ?? item.document_position, item.sha256, item.content_work_id]);
+}
+
+interface DocumentPosition {
+  cursor: string | null;
+  previous: Array<string | null>;
+  selection: string | null;
+}
+
 /** A project-wide library, independent of how many work summaries are loaded. */
-export function ProjectDocumentLibrary({ project, unsupportedFallback }: { project: string; unsupportedFallback?: ReactNode }) {
+export function ProjectDocumentLibrary({ project, search, unsupportedFallback }: {
+  project: string; search: string; unsupportedFallback?: ReactNode;
+}) {
   const { t, i18n } = useTranslation();
   const { token } = theme.useToken();
   const queryClient = useQueryClient();
   const { revoked } = useRevocation();
-  const [search, setSearch] = useState('');
-  const [paging, setPaging] = useState<{ cursor: string | null; previous: Array<string | null> }>({ cursor: null, previous: [] });
-  const [selection, setSelection] = useState<number | null>(null);
+  const { detailState } = useProjectNavigation(project);
+  const { state } = useLocation();
+  const [params, setParams] = useSearchParams();
+  const saved = state?.resourceDocuments;
+  const paging: DocumentPosition = saved?.project === project && saved.search === search
+    ? saved : { cursor: null, previous: [], selection: null };
+  const { selection } = paging;
+  function remember(position: DocumentPosition) {
+    setParams(params, { replace: true, preventScrollReset: true, state: {
+      ...state, resourceDocuments: { project, search, ...position },
+    } });
+  }
   const library = useQuery(projectDocumentsQueryOptions(project, search, paging.cursor, revoked));
   const expired = library.error instanceof ApiError && library.error.code === 'CursorExpired';
   // A cursor can expire after permission narrowing. Hide retained data in the same render.
@@ -140,44 +162,36 @@ export function ProjectDocumentLibrary({ project, unsupportedFallback }: { proje
       void queryClient.cancelQueries({ queryKey });
       queryClient.removeQueries({ queryKey });
     }
-    setSelection(null);
-    setPaging({ cursor: null, previous: [] });
-  }, [expired, paging.cursor, project, queryClient]);
+    setParams(params, { replace: true, preventScrollReset: true, state: { ...state, resourceDocuments: null } });
+  }, [expired, paging.cursor, project, queryClient, params, setParams, state]);
   const documents = data?.items ?? [];
-  const selected = documents.find((item) => item.document_position === selection) ?? documents[0];
+  const selected = selection ? documents.find((item) => documentKey(item) === selection) : documents[0];
   const name = (item: ProjectDocument) => documentTitle(item.name, item.path, {
     language: i18n.language, position: item.document_position,
   }).text;
-  const reset = () => {
-    setPaging({ cursor: null, previous: [] });
-    setSelection(null);
-    if (!paging.cursor) void library.refetch();
-  };
 
   if (revoked || isAuthError(library.error)) return <ObservationForbidden />;
   if (library.error instanceof ApiError && library.error.code === 'Unsupported' && unsupportedFallback) return unsupportedFallback;
   return <Space orientation="vertical" size={16} style={{ width: '100%' }} data-testid="project-document-library">
-    <Card size="small">
+    {data ? (
       <Space size={16} wrap>
-        <Input.Search placeholder={t('knowledge.librarySearch')} aria-label={t('knowledge.librarySearch')}
-          allowClear maxLength={512} style={{ maxWidth: 320 }} onSearch={(value) => {
-            setSearch(value.trim()); setPaging({ cursor: null, previous: [] }); setSelection(null);
-          }} />
-        {data ? <Typography.Text type="secondary">{t('knowledge.libraryCount', { count: data.total })}</Typography.Text> : null}
-        <Button onClick={reset} aria-label={t('knowledge.refreshLibrary')} loading={library.isFetching}>{t('knowledge.refreshLibrary')}</Button>
+        <Typography.Text type="secondary">{data.total === 1 ? t('projectResources.oneDocument') : t('knowledge.libraryCount', { count: data.total })}</Typography.Text>
+        {data.as_of?.at_unix_ms != null ? <Typography.Text type="secondary">
+          {t('knowledge.libraryUpdated', { time: formatUnixMs(data.as_of.at_unix_ms, i18n.language) })}
+        </Typography.Text> : null}
       </Space>
-      {data?.as_of?.at_unix_ms != null ? <Typography.Paragraph type="secondary" style={{ marginBottom: 0, marginTop: 12 }}>
-        {t('knowledge.libraryUpdated', { time: formatUnixMs(data.as_of.at_unix_ms, i18n.language) })}
-      </Typography.Paragraph> : null}
-    </Card>
-    {library.isError ? <Alert type="warning" showIcon title={t('knowledge.libraryFailed')} /> : null}
+    ) : null}
+    {library.isError && !(expired && paging.cursor) ? <Alert type="warning" title={t('knowledge.libraryFailed')}
+      action={<Button loading={library.isFetching} onClick={() => void library.refetch()}>{t('knowledge.refreshLibrary')}</Button>} /> : null}
     {library.isPending || !library.isFetchedAfterMount && !library.isError ? <Typography.Text type="secondary">{t('common.loading')}</Typography.Text> : null}
-    {data && documents.length === 0 ? <ObservationEmpty readAtUnixMs={data.as_of?.at_unix_ms} /> : null}
-    {documents.length > 0 ? <Row gutter={[16, 16]} style={{ width: '100%' }}>
+    {data && selection && !selected ? <Alert type="warning" title={t('projectResources.documentChanged')} /> : null}
+    {data && documents.length === 0 && !data.next_cursor && !data.truncated && !paging.cursor
+      ? search ? <Typography.Text>{t('projectResources.noDocuments')}</Typography.Text> : <ObservationEmpty readAtUnixMs={data.as_of?.at_unix_ms} /> : null}
+    {data && (documents.length > 0 || data.next_cursor || paging.cursor) ? <Row gutter={[16, 16]} style={{ width: '100%' }}>
       <Col xs={24} lg={8}>
         <Card size="small" title={t('knowledge.sources')}>
-          <List dataSource={documents} rowKey={(item) => item.document_position} renderItem={(item) => <List.Item>
-            <Button type="text" block onClick={() => setSelection(item.document_position)}
+          <List locale={{ emptyText: t('projectResources.documentsPartial') }} dataSource={documents} rowKey={(item) => item.document_position} renderItem={(item) => <List.Item>
+            <Button type="text" block onClick={() => remember({ ...paging, selection: documentKey(item) })}
               aria-pressed={selected?.document_position === item.document_position}
               style={{ ...craftSelectionStyle(token, selected?.document_position === item.document_position),
                 height: 'auto', textAlign: 'start', whiteSpace: 'normal' }}>
@@ -187,14 +201,14 @@ export function ProjectDocumentLibrary({ project, unsupportedFallback }: { proje
               </Space>
             </Button>
           </List.Item>} />
-          <Space style={{ width: '100%', justifyContent: 'flex-end', marginTop: 12 }}>
+          {paging.previous.length || data.next_cursor ? <Space style={{ width: '100%', justifyContent: 'flex-end', marginTop: 16 }}>
             <Button disabled={paging.previous.length === 0} onClick={() => {
-              setPaging({ cursor: paging.previous.at(-1) ?? null, previous: paging.previous.slice(0, -1) }); setSelection(null);
+              remember({ cursor: paging.previous.at(-1) ?? null, previous: paging.previous.slice(0, -1), selection: null });
             }}>{t('knowledge.previousDocuments')}</Button>
             <Button disabled={!data?.next_cursor} onClick={() => {
-              setPaging({ cursor: data?.next_cursor ?? null, previous: [...paging.previous, paging.cursor] }); setSelection(null);
+              remember({ cursor: data?.next_cursor ?? null, previous: [...paging.previous, paging.cursor], selection: null });
             }}>{t('knowledge.nextDocuments')}</Button>
-          </Space>
+          </Space> : null}
         </Card>
       </Col>
       {selected ? <Col xs={24} lg={16}>
@@ -202,7 +216,7 @@ export function ProjectDocumentLibrary({ project, unsupportedFallback }: { proje
           size="small"
           title={formatObservationValue(name(selected), i18n.language)}
           extra={selected.path ? (
-            <Link to={documentDetailPath(project, selected)} data-testid="library-open-document-detail">
+            <Link state={detailState} to={documentDetailPath(project, selected)} data-testid="library-open-document-detail">
               {t('documentDetail.openDetail')}
             </Link>
           ) : null}
@@ -214,7 +228,7 @@ export function ProjectDocumentLibrary({ project, unsupportedFallback }: { proje
                 style: 'unit', unit: 'kilobyte', maximumFractionDigits: 1,
               }).format(selected.byte_length / 1024) })}
             </Typography.Text> : null}
-            {selected.readable ? <DocumentText key={`${selected.path}:${selected.sha256}`} project={project} document={selected} />
+            {selected.readable ? <DocumentText key={documentKey(selected)} project={project} document={selected} />
               : <Typography.Text type="secondary">{t(`knowledge.documentStatus.${selected.status}`)}</Typography.Text>}
           </Space>
         </Card>

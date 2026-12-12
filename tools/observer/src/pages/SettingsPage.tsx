@@ -1,31 +1,15 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Button, Tabs } from 'antd';
-import { useState, type ReactNode } from 'react';
+import { Button } from 'antd';
+import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link } from 'react-router';
-
-import { FreshnessBadge } from '../components/FreshnessBadge';
-import { useCraftTheme } from '../components/CraftThemeProvider';
-import {
-  DataTable,
-  DisplayIcon,
-  EmptyState,
-  HealthTag,
-  Notice,
-  PageHeader,
-  Section,
-  TaskStatusTag,
-  type DataTableRow,
-  type HealthStatus,
-} from '../components/display';
+import { DataTable, DisplayIcon, EmptyState, Notice, PageHeader, Section, type DataTableRow } from '../components/display';
 import { BuildingIcon, CheckIcon } from '../components/icons/prototype-icons';
 import { ObservationForbidden } from '../components/states';
 import { readableNarrative } from '../core/observation';
-import type { DerivedTaskStatus } from '../core/overview/types';
 import { apiPost, isAuthError } from '../lib/api';
-import { capabilitiesQueryOptions, overviewModelQueryOptions, projectsQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
-import { useScope } from '../lib/scope';
+import { useMediaQuery } from '../lib/viewport';
+import { AdminProject, dutyLabel } from './AdminProject';
 import './SettingsPage.css';
 
 interface DirectoryDepartment {
@@ -95,7 +79,7 @@ function parseDutyPresets(presets: DutyCapabilities['business_role_presets'] | u
   const emptyCeilings = new Map<string, ReadonlySet<string>>();
   if (!presets || !isPlainObject(presets)) return { roles: [], ceilings: emptyCeilings, status: 'missing' };
   if (!Array.isArray(presets.roles)) return { roles: [], ceilings: emptyCeilings, status: 'missing' };
-  const roles = presets.roles.filter((role): role is string => typeof role === 'string' && role.length > 0);
+  const roles = [...new Set(presets.roles.filter((role): role is string => typeof role === 'string' && role.trim().length > 0))];
   if (roles.length === 0) return { roles: [], ceilings: emptyCeilings, status: 'empty' };
   if (presets.action_ceilings === undefined) return { roles, ceilings: emptyCeilings, status: 'missing' };
   if (!isPlainObject(presets.action_ceilings)) return { roles: [], ceilings: emptyCeilings, status: 'malformed' };
@@ -179,48 +163,25 @@ function buildDepartmentTree(departments: readonly DirectoryDepartment[]): Built
   return { roots, hasHierarchy, invalidHierarchy: false };
 }
 
-type SettingsReadState = 'data' | 'loading' | 'empty' | 'failed' | 'partial' | 'unknown';
-
-const TASK_STATUSES: readonly Exclude<DerivedTaskStatus, 'unknown'>[] = [
-  'verified', 'claimed', 'returned', 'review', 'running', 'stalled', 'waiting', 'ready', 'planned',
-];
-const HEALTH_STATUSES: readonly Exclude<HealthStatus, 'info'>[] = ['ok', 'risk', 'off', 'none'];
-
-function connectionPath(page: 'account' | 'agent-connect', project: string) {
-  return project ? `/${page}?scope=${encodeURIComponent(project)}` : `/${page}`;
-}
-
-function ReadNotice({ state, onRetry }: { state: 'failed' | 'partial' | 'unknown'; onRetry: () => void }) {
-  const { t } = useTranslation();
-  return (
-    <div data-testid={`settings-read-${state}`}>
-      <Notice
-        tone="warning"
-        title={t(`settings.${state}Title`)}
-        extra={<Button onClick={onRetry}>{t('settings.retry')}</Button>}
-      >
-        {t(`settings.${state}Description`)}
-      </Notice>
-    </div>
-  );
-}
-
 function TableReadState({ children, testId }: { children: ReactNode; testId: string }) {
   return <div data-testid={testId}><EmptyState title={children as string} /></div>;
 }
 
-/** Prototype settings(): one explanatory strip, two columns and five bordered sections. */
 export function SettingsPage() {
+  return <AdminProject permission="can_manage_members">
+    {(project, name, result) => <ProjectSettings key={project} project={project} projectName={name} duties={result as DutyCapabilities} />}
+  </AdminProject>;
+}
+
+function ProjectSettings({ project, projectName, duties }: {
+  project: string;
+  projectName: string;
+  duties: DutyCapabilities;
+}) {
   const { t, i18n } = useTranslation();
-  const { mode: themeMode, toggle: toggleTheme } = useCraftTheme();
-  const [activeTab, setActiveTab] = useState<'overview' | 'status'>('overview');
+  const compact = useMediaQuery('(max-width: 899px)');
   const { revoked } = useRevocation();
-  const { projectKey } = useScope();
   const queryClient = useQueryClient();
-  const projects = useQuery(projectsQueryOptions(revoked));
-  const project = projectKey ?? projects.data?.projects[0]?.key ?? '';
-  const capabilities = useQuery(capabilitiesQueryOptions(project, revoked));
-  const model = useQuery(overviewModelQueryOptions(project || null, revoked));
   const directoryQuery = useQuery({
     queryKey: ['team', 'directory', project],
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
@@ -240,57 +201,26 @@ export function SettingsPage() {
     retry: false,
   });
 
-  if (revoked || isAuthError(projects.error) || isAuthError(capabilities.error)
-    || isAuthError(model.error) || isAuthError(directoryQuery.error)) {
-    return <ObservationForbidden />;
-  }
+  if (revoked || isAuthError(directoryQuery.error)) return <ObservationForbidden />;
 
-  const directory = directoryQuery.isFetchedAfterMount && !directoryQuery.isError && !isAuthError(directoryQuery.error)
-    ? directoryQuery.data?.data : undefined;
-  const noProjects = projects.data?.projects.length === 0;
-  const loading = projects.isPending || Boolean(project) && (capabilities.isPending || model.isPending || directoryQuery.isPending);
-
-  const dutyPending = Boolean(project) && capabilities.isPending;
-  const dutyResult = capabilities.isSuccess && capabilities.isFetchedAfterMount && !capabilities.isError
-    ? capabilities.data?.result as DutyCapabilities | undefined : undefined;
-  const parsedDuties = parseDutyPresets(dutyResult?.business_role_presets);
-  const dutyMalformed = Boolean(dutyResult) && parsedDuties.status === 'malformed';
-  const dutyFailed = projects.isError || capabilities.isError
-    || (!dutyPending && Boolean(project) && !capabilities.data)
-    || dutyMalformed;
-  const dutyEmpty = !dutyFailed && (noProjects || (!dutyPending && parsedDuties.status === 'empty'));
-  const dutyMissing = !dutyFailed && !dutyEmpty && !dutyPending && parsedDuties.status === 'missing';
-  const dutyPartial = !dutyFailed && !dutyEmpty && !dutyMissing && !dutyPending && parsedDuties.status === 'partial';
-  const dutyRoles = dutyFailed ? [] : parsedDuties.roles;
-
-  const departments = collectDepartments(directory);
-  const departmentTree = buildDepartmentTree(departments);
-  const organizationFailed = projects.isError || directoryQuery.isError
-    || (!directoryQuery.isPending && Boolean(project) && !directory)
+  const directory = directoryQuery.isFetchedAfterMount && directoryQuery.isSuccess ? directoryQuery.data?.data : undefined;
+  const parsedDuties = parseDutyPresets(duties.business_role_presets);
+  const { roles: dutyRoles, status: dutyStatus } = parsedDuties;
+  const departmentTree = buildDepartmentTree(collectDepartments(directory));
+  const organizationFailed = directoryQuery.isError || (!directoryQuery.isPending && !directory)
     || departmentTree.invalidHierarchy;
-
-  const anyFailure = projects.isError || capabilities.isError || model.isError || directoryQuery.isError
-    || dutyMalformed || dutyPartial || departmentTree.invalidHierarchy;
-  const totalFailure = !loading && (projects.isError && !project
-    || Boolean(project) && (capabilities.isError || dutyMalformed) && model.isError
-    && (directoryQuery.isError || departmentTree.invalidHierarchy));
-  const unknown = !loading && !totalFailure && model.data?.ordering === 'incomparable';
-  const empty = !anyFailure && (noProjects || directory?.configured === false);
-  const state: SettingsReadState = loading ? 'loading'
-    : totalFailure ? 'failed'
-      : unknown ? 'unknown'
-        : anyFailure ? 'partial'
-          : empty ? 'empty' : 'data';
-
+  const state = directoryQuery.isPending ? 'loading'
+    : organizationFailed || ['malformed', 'missing', 'partial'].includes(dutyStatus) ? 'partial'
+      : directory?.configured === false ? 'empty' : 'data';
   const dutyColumns = [
     { key: 'ability', title: <span aria-hidden="true" /> },
     ...dutyRoles.map((role) => ({
       key: role,
-      title: t(`settings.duties.roles.${role}`, { defaultValue: t('settings.dutyUnknown') }),
+      title: dutyLabel(role, t),
       width: 'var(--settings-duty-column)',
     })),
   ];
-  const dutyRows: DataTableRow[] = !dutyFailed && !dutyEmpty && !dutyMissing && !dutyPending
+  const dutyRows: DataTableRow[] = dutyStatus === 'complete' || dutyStatus === 'partial'
     ? DUTY_ABILITY_ROWS.map((ability) => ({
       key: ability.key,
       testId: `settings-duty-row-${ability.key}`,
@@ -339,13 +269,11 @@ export function SettingsPage() {
       ],
     }))
     : [];
-  const dutyState = dutyEmpty ? (
+  const dutyState = dutyStatus === 'empty' ? (
     <TableReadState testId="settings-duty-empty">{t('settings.dutiesEmpty')}</TableReadState>
-  ) : dutyFailed ? (
+  ) : dutyStatus === 'malformed' ? (
     <TableReadState testId="settings-duty-read-failed">{t('settings.dutyReadFailed')}</TableReadState>
-  ) : dutyPending ? (
-    <TableReadState testId="settings-loading">{t('settings.loading')}</TableReadState>
-  ) : dutyMissing ? (
+  ) : dutyStatus === 'missing' ? (
     <TableReadState testId="settings-duty-definitions-missing">{t('settings.dutyDefinitionsMissing')}</TableReadState>
   ) : null;
 
@@ -368,7 +296,7 @@ export function SettingsPage() {
           return (
             <li key={department.key}>
               <span className="nd settings-org-node">
-                <span className="settings-org-node-label" data-truncate={department.name.length > 80 || undefined}>
+                <span className="settings-org-node-label">
                   {label}
                 </span>
               </span>
@@ -380,141 +308,52 @@ export function SettingsPage() {
     );
   };
 
-  const statusRows: DataTableRow[] = [
-    ...TASK_STATUSES.map((status) => ({
-      key: status,
-      cells: [
-        <TaskStatusTag key="status" status={status} label={t(`settings.taskStatus.${status}.label`)} meaning={t(`settings.taskStatus.${status}.meaning`)} />,
-        t(`settings.taskStatus.${status}.meaning`),
-      ],
-    })),
-    ...HEALTH_STATUSES.map((status) => ({
-      key: status,
-      cells: [
-        <HealthTag key="status" status={status} label={t(`settings.healthStatus.${status}.label`)} meaning={t(`settings.healthStatus.${status}.meaning`)} />,
-        t(`settings.healthStatus.${status}.meaning`),
-      ],
-    })),
-  ];
-
-  const coverage = state === 'loading' ? t('settings.coverageUnread')
-    : state === 'partial' || state === 'failed' || dutyMissing || dutyPartial ? t('settings.coveragePartial')
-      : t('settings.coverageComplete');
-  const retry = () => {
-    void Promise.all([
-      projects.refetch(),
-      ...(project ? [capabilities.refetch(), model.refetch(), directoryQuery.refetch()] : []),
-    ]);
-  };
-
-  const overviewTabContent = (
-    <div className="settings-tab-body">
-      <Section title={t('settings.preferencesTitle')} className="settings-preferences" padded>
-        <div data-testid="settings-preferences" className="settings-preferences-row">
-          <div className="settings-preferences-group">
-            <span>{t('settings.themeLabel')}</span>
-            <Button size="small" onClick={toggleTheme}>
-              {themeMode === 'dark' ? t('settings.themeDarkAction') : t('settings.themeLightAction')}
-            </Button>
-          </div>
-          <div className="settings-preferences-group">
-            <span>{t('settings.languageLabel')}</span>
-            <Button size="small" type={i18n.language.startsWith('zh') ? 'primary' : 'default'} onClick={() => void i18n.changeLanguage('zh-CN')}>中文</Button>
-            <Button size="small" type={!i18n.language.startsWith('zh') ? 'primary' : 'default'} onClick={() => void i18n.changeLanguage('en-US')}>English</Button>
-          </div>
-        </div>
-      </Section>
-      <div className="settings-columns">
-        <div className="settings-left" data-testid="settings-left">
-          <Section title={t('settings.dutiesTitle')} className="settings-duties">
-            <div className="settings-duty-table" data-testid="settings-duty-table">
-              <DataTable columns={dutyColumns} rows={dutyRows} empty={dutyState} />
-            </div>
-            <div className="settings-pnote settings-duty-note" data-testid="settings-duty-note">{t('settings.dutyNote')}</div>
-          </Section>
-        </div>
-        <div className="settings-right" data-testid="settings-right">
-          <Section title={t('settings.organizationTitle')} className="settings-organization">
-            {noProjects || directory?.configured === false ? (
-              <div className="settings-org-state" data-testid="settings-organization-empty">{t('settings.organizationEmpty')}</div>
-            ) : projects.isError && !directory ? (
-              <div className="settings-org-state" data-testid="settings-organization-read-failed">{t('settings.organizationReadFailed')}</div>
-            ) : directoryQuery.isPending && !directory ? (
-              <div className="settings-org-state" data-testid="settings-loading">{t('settings.loading')}</div>
-            ) : organizationFailed || !directory ? (
-              <div className="settings-org-state" data-testid="settings-organization-read-failed">{t('settings.organizationReadFailed')}</div>
-            ) : (
-              <div
-                className="settings-org"
-                data-testid="settings-organization-tree"
-                data-hierarchy={departmentTree.hasHierarchy ? 'true' : 'false'}
-              >
-                <ul>
-                  <li>
-                    <span className="nd settings-org-node">
-                      <DisplayIcon icon={BuildingIcon} />
-                      <span className="settings-org-node-label" data-truncate={organizationName.length > 80 || undefined}>{organizationName}</span>
-                    </span>
-                    {renderDepartmentNodes(departmentTree.roots)}
-                  </li>
-                </ul>
-              </div>
-            )}
-            <div className="settings-pnote settings-organization-note" data-testid="settings-organization-note">
-              {directory && !organizationFailed && departmentTree.hasHierarchy
-                ? t('settings.organizationHierarchyNote')
-                : directory && !organizationFailed && departmentTree.roots.length === 0
-                  ? t('settings.organizationNoDepartments')
-                  : t('settings.organizationNote')}
-            </div>
-          </Section>
-        </div>
-      </div>
-    </div>
-  );
-
-  const statusTabContent = (
-    <div className="settings-tab-body">
-      <Section title={t('settings.statusTitle')} className="settings-status">
-        <div className="settings-status-table" data-testid="settings-status-table">
-          <DataTable
-            columns={[
-              { key: 'label', title: t('settings.statusLabelHeader'), width: 'var(--settings-status-label-column)' },
-              { key: 'meaning', title: t('settings.statusMeaningHeader') },
-            ]}
-            rows={statusRows}
-          />
-        </div>
-      </Section>
-    </div>
-  );
-
   return (
     <div className="settings-page" data-testid="page-settings" data-state={state}>
-      <PageHeader title={t('nav.settings')} subtitle={directory ? organizationName : t('settings.organizationUnknown')} />
-      <div data-testid="settings-scope-notice">
-        <Notice className="settings-scope-notice" title={t('settings.noticeTitle')}>
-          {t('settings.noticeBefore')}
-          <Link className="settings-inline-link" aria-label={t('nav.account')} to={connectionPath('account', project)}>{t('settings.noticeAccount')}</Link>
-          {t('settings.noticeListSeparator')}
-          <Link className="settings-inline-link" aria-label={t('nav.agentConnect')} to={connectionPath('agent-connect', project)}>{t('settings.noticeAgent')}</Link>
-          {t('settings.noticeAfter')}
-        </Notice>
-      </div>
-      {state === 'failed' || state === 'partial' || state === 'unknown' ? <ReadNotice state={state} onRetry={retry} /> : null}
-      <Tabs
-        className="settings-tabs"
-        activeKey={activeTab}
-        animated={false}
-        onChange={(key) => setActiveTab(key as 'overview' | 'status')}
-        items={[
-          { key: 'overview', label: t('settings.tabOverview'), children: overviewTabContent },
-          { key: 'status', label: t('settings.tabStatusGuide'), children: statusTabContent },
-        ]}
-      />
-      <div className="settings-read-status">
-        <span data-testid="settings-read-coverage">{coverage}</span>
-        <FreshnessBadge freshness={model.data?.freshness} />
+      <PageHeader title={t('settings.title')} subtitle={projectName} />
+      <div className="settings-columns">
+        <Section title={t('settings.dutiesTitle')} className="settings-duties">
+          <div className="settings-pnote" data-testid="settings-duty-note">{t('settings.dutyNote')}</div>
+          <div className="settings-duty-table" data-testid="settings-duty-table">
+            {compact ? dutyState ?? <dl className="settings-duty-list">
+              {dutyRoles.map((role) => {
+                const ceiling = parsedDuties.ceilings.get(role);
+                const abilities = DUTY_ABILITY_ROWS.filter((row) => row.actions.every((action) => ceiling?.has(action)));
+                return <div key={role}>
+                  <dt>{dutyLabel(role, t)}</dt>
+                  <dd>{!ceiling ? t('settings.duties.cellUnknown') : abilities.length
+                    ? <ul>{abilities.map(({ key }) => <li key={key}>{t(`settings.duties.abilities.${key}`)}</li>)}</ul>
+                    : t('settings.duties.notIncluded')}</dd>
+                </div>;
+              })}
+            </dl> : <DataTable columns={dutyColumns} rows={dutyRows} empty={dutyState} />}
+          </div>
+        </Section>
+        <Section title={t('settings.organizationTitle')} className="settings-organization">
+          {directoryQuery.isPending ? (
+            <div className="settings-org-state" data-testid="settings-loading">{t('settings.loading')}</div>
+          ) : organizationFailed || !directory ? (
+            <div className="settings-org-state" data-testid="settings-organization-read-failed">
+              <Notice tone="warning" extra={<Button onClick={() => void directoryQuery.refetch()}>{t('settings.retry')}</Button>}>
+                {t('settings.organizationReadFailed')}
+              </Notice>
+            </div>
+          ) : !directory.configured ? (
+            <div className="settings-org-state" data-testid="settings-organization-empty">{t('settings.organizationEmpty')}</div>
+          ) : (
+            <div className="settings-org" data-testid="settings-organization-tree" data-hierarchy={departmentTree.hasHierarchy}>
+              <ul>
+                <li>
+                  <span className="nd settings-org-node">
+                    <DisplayIcon icon={BuildingIcon} />
+                    <span className="settings-org-node-label">{organizationName}</span>
+                  </span>
+                  {renderDepartmentNodes(departmentTree.roots)}
+                </li>
+              </ul>
+            </div>
+          )}
+        </Section>
       </div>
     </div>
   );

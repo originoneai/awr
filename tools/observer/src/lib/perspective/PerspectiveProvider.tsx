@@ -13,6 +13,7 @@ const PerspectiveContext = createContext<PerspectiveContextValue | null>(null);
 
 interface PerspectiveProviderProps {
   facts: PerspectiveFacts;
+  supported?: readonly PerspectiveId[];
   /** True while the shell fact read is still pending; keeps the URL request until facts settle. */
   loading?: boolean;
   /** The URL value is a request, never an authorization fact. */
@@ -24,12 +25,13 @@ interface PerspectiveProviderProps {
 
 export function PerspectiveProvider({
   facts,
+  supported,
   loading = false,
   requestedPerspective = null,
   onChange,
   children,
 }: PerspectiveProviderProps) {
-  const { available, limitations, selected, select: persistSelection } = usePerspectiveSelection(facts, requestedPerspective);
+  const { available, limitations, selected, select: persistSelection } = usePerspectiveSelection(facts, requestedPerspective, supported);
 
   const select = useCallback((next: PerspectiveId) => {
     if (persistSelection(next)) onChange?.(next);

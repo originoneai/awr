@@ -1,606 +1,234 @@
-import { QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { deriveOverview } from '../../core/overview';
-import type { OverviewTask } from '../../core/overview';
-import { approval, complete, reviewRound } from '../../core/overview/__tests__/factories';
+import { beforeEach, describe, expect, it } from 'vitest';
+import type { OverviewInput } from '../../core/overview';
+import { approval, baseTask, complete, decision, dependency, makeInput, reviewRound, startedTask } from '../../core/overview/__tests__/factories';
 import i18n from '../../i18n';
-import { PerspectiveProvider } from '../../lib/perspective/PerspectiveProvider';
-import { unknownPerspectiveFacts } from '../../lib/perspective/types';
-import { createAppQueryClient } from '../../lib/queries';
-import { RevocationProvider } from '../../lib/revocation';
+import { defaultVisibleText, findForbiddenVisibleText } from '../../lib/human-language-guard';
+import type { TeamOverviewModelResponse, WorkNextItem } from '../../lib/types';
+import { demoOverviewModelResponse } from '../../test-fixtures/overview-model';
+import { myWorkInput, WORKBENCH_NOW } from '../../test-fixtures/workbench';
 import { CraftThemeProvider } from '../CraftThemeProvider';
 import { WorkbenchFrame } from './WorkbenchFrame';
-import { buildMyWorkModel, type WorkbenchPeriodUpdate } from './model';
-import { myWorkInput, WORKBENCH_NOW } from '../../test-fixtures/workbench';
+import { buildToday, type TodayProject } from './today';
 
-function LocationProbe() {
-  const location = useLocation();
-  return <output data-testid="location" data-path={location.pathname} data-search={location.search} />;
+function project(input: Partial<OverviewInput>, hints: WorkNextItem[] = []): TodayProject {
+  const facts = makeInput({ ...input, options: myWorkInput().options });
+  return {
+    name: 'Retail operations',
+    read: demoOverviewModelResponse(facts) as unknown as TeamOverviewModelResponse,
+    suggestions: { complete: true, items: hints },
+  };
 }
 
-function renderFrame(
-  input = myWorkInput(),
-  initialEntry = '/workbench?scope=project-one',
-  latestPeriodUpdate: WorkbenchPeriodUpdate | null = null,
-) {
-  const queryClient = createAppQueryClient({ retry: false });
-  const model = buildMyWorkModel(deriveOverview(input), i18n.language, {
-    personId: input.options.views?.me?.personId ?? null,
-    latestPeriodUpdate,
-    readAtUnixMs: WORKBENCH_NOW,
-    referenceUnixMs: WORKBENCH_NOW,
-    inputTasks: input.tasks.items,
-  });
+function Status() {
+  const { pathname, search, state } = useLocation();
+  return <output data-testid="location" data-path={pathname + search} data-from={state?.from} />;
+}
+
+function renderFrame(input: Partial<OverviewInput>, hints: WorkNextItem[] = []) {
   return render(
-    <QueryClientProvider client={queryClient}>
-      <CraftThemeProvider>
-        <RevocationProvider>
-          <MemoryRouter initialEntries={[initialEntry]}>
-            <PerspectiveProvider facts={unknownPerspectiveFacts()}>
-              <WorkbenchFrame
-                model={model}
-                projectKey="project-one"
-                projectName="Synthetic Project"
-                projectTitles={{ 'project-one': 'Synthetic Project' }}
-                readAtUnixMs={WORKBENCH_NOW}
-              />
-              <LocationProbe />
-            </PerspectiveProvider>
-          </MemoryRouter>
-        </RevocationProvider>
-      </CraftThemeProvider>
-    </QueryClientProvider>,
+    <CraftThemeProvider>
+      <MemoryRouter initialEntries={['/workbench?scope=demo']}>
+        <WorkbenchFrame projects={[project(input, hints)]} />
+        <Status />
+      </MemoryRouter>
+    </CraftThemeProvider>,
   );
 }
 
-beforeEach(async () => {
-  await i18n.changeLanguage('zh-CN');
-});
+function suggestion(id: string, relation: WorkNextItem['responsibility']['relation'], action: WorkNextItem['suggested_action']): WorkNextItem {
+  return {
+    work_id: id, title: id, workstream_id: 'retail', state: null, navigation: 'prepare',
+    responsibility: {
+      relation, owner: null, version: '1', member_person_id: 'person-a', current_executor_matches_client: true,
+      coordination_allowed_advisory: true,
+    },
+    suggested_action: action, dependency_blocked: false,
+    next_query: { protocol_version: 1, op: 'work.prepare', work_id: id, workstream_id: 'retail' },
+  };
+}
 
-describe('shared workbench frame and My Work', () => {
-  it('uses the shared chain control with focus-only navigation, Tab and activation', async () => {
-    const user = userEvent.setup();
-    renderFrame();
-    const group = screen.getByRole('group', { name: '链路' });
-    expect(group.classList.contains('obs-segmented-control')).toBe(true);
-    const buttons = within(group).getAllByRole('button');
-    expect(buttons.length).toBeGreaterThan(1);
-    buttons[0].focus();
-    await user.keyboard('{End}');
-    expect(document.activeElement).toBe(buttons.at(-1));
-    expect(buttons[0].getAttribute('aria-pressed')).toBe('true');
-    await user.keyboard('{Home}{ArrowLeft}{ArrowRight}');
-    expect(document.activeElement).toBe(buttons[0]);
-    await user.tab();
-    expect(document.activeElement).toBe(buttons[1]);
-    await user.tab({ shift: true });
-    expect(document.activeElement).toBe(buttons[0]);
-    await user.keyboard('{End}');
-    await user.tab();
-    expect(group.contains(document.activeElement)).toBe(false);
-    buttons[1].focus();
-    await user.keyboard(' ');
-    expect(buttons[1].getAttribute('aria-pressed')).toBe('true');
-    expect(screen.getByTestId('location').getAttribute('data-search')).toContain('chain=1');
-  });
+beforeEach(async () => { await i18n.changeLanguage('zh-CN'); });
 
-  it('keeps the prototype block order, verdict, four numbers, chain, rail and tabs', () => {
-    const { container } = renderFrame();
-    const page = container.querySelector('[data-testid="workbench-frame"]')!;
-    const blocks = [...page.children].map((child) => child.getAttribute('data-block'));
-    expect(blocks).toEqual(['heading', 'freshness', 'instrument', 'detail']);
-    expect(screen.getByRole('heading', { level: 1, name: '我的工作' })).toBeTruthy();
-    expect(screen.getByText('等你')).toBeTruthy();
-    expect(container.querySelector('.obs-workbench-verdict-top')?.getAttribute('data-health')).toBe('risk');
-    expect(screen.getByText('按你名下的任务和 Agent 的报告算出 · 刚刚')).toBeTruthy();
-    expect(screen.queryByRole('button', { name: /这句话的依据/ })).toBeNull();
-    expect(container.querySelectorAll('.obs-kpi')).toHaveLength(4);
-    expect(screen.getByRole('heading', { name: '卡在哪' })).toBeTruthy();
-    expect(screen.getByRole('heading', { name: '等你的事' })).toBeTruthy();
-    const tabs = container.querySelector('.obs-detail-tabs') as HTMLElement;
-    expect(within(tabs).getByRole('tab', { name: /我的 Agent/ })).toBeTruthy();
-    expect(within(tabs).getByRole('tab', { name: /我在等/ })).toBeTruthy();
-    expect(within(tabs).getByRole('tab', { name: /经验/ })).toBeTruthy();
-    expect(container.querySelector('.obs-chain-node-root .obs-lamp[data-lamp="blocked"]')).not.toBeNull();
-    expect(container.querySelector('.obs-todo-card:not(.obs-todo-min) .obs-todo-detail')).not.toBeNull();
-    expect(container.querySelectorAll('.obs-todo-min')).toHaveLength(2);
-    expect(screen.getByRole('button', { name: /还有 1 件/ })).toBeTruthy();
-  });
-
-  it('selects the first viewer-waiting chain by default after applying My Work order', () => {
-    const input = myWorkInput({
-      reviewRounds: complete([reviewRound('other-review', 'open', { reviewerPersonId: 'person-b' })]),
-    });
+describe('My work uses the current business object as its unit', () => {
+  it.each(['zh-CN', 'en-US'])('orders decisions, work in progress and waits in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const input = myWorkInput({ handoffs: complete([]) });
     const { container } = renderFrame(input);
-    const buttons = within(screen.getByRole('group', { name: '链路' })).getAllByRole('button');
-    expect(buttons[0].textContent).toBe('等你回答');
-    expect(buttons[0].getAttribute('aria-pressed')).toBe('true');
-    expect(container.querySelector('.obs-chain-node-root .obs-chain-title')?.textContent).toBe('等你回答一个问题');
+    const groups = screen.getAllByRole('heading', { level: 2 });
+    expect(groups.map((element) => element.textContent)).toEqual(language === 'zh-CN'
+      ? ['等我决定', '可以继续', '还在等待']
+      : ['Needs my decision', 'Work I can continue', 'Still waiting']);
+    expect(screen.getByText('Which synthetic option should be used?')).toBeTruthy();
+    expect(screen.getByText('The next synthetic task can continue.')).toBeTruthy();
+    expect(screen.getAllByText('Synthetic mine-decision')).toHaveLength(1);
+    expect(screen.getByText('Synthetic mine-running')).toBeTruthy();
+    expect(screen.queryByText('Synthetic mine-verified')).toBeNull();
+    expect(container.querySelector('.obs-kpi, .obs-chain, .obs-todo-rail, table, .lucide-circle-check')).toBeNull();
+    expect(container.textContent).not.toMatch(/我的 Agent|My Agents|复制|Copy/);
+    expect(findForbiddenVisibleText(defaultVisibleText(container))).toEqual([]);
   });
 
-  it('uses the question and prototype wording for answer, assignment and lesson cards', () => {
-    const input = myWorkInput({
-      reviewRounds: complete([reviewRound('mine-verified', 'approved')]),
-      approvals: complete([approval('lesson-confirmation', 'person-a', {
-        title: 'Synthetic lesson title', sinceUnixMs: WORKBENCH_NOW - 6 * 86_400_000,
-      })]),
-    });
-    const { container } = renderFrame(input);
-    expect(container.querySelector('.obs-page-subtitle')?.textContent).toBe('Owner One · 今天，11 月 19 日');
-    const cards = Array.from(container.querySelectorAll('.obs-todo-card'));
-    expect(cards).toHaveLength(3);
-    expect(cards.map((card) => card.querySelector('.obs-tag')?.textContent)).toEqual(['回答', '接任务', '确认经验']);
-    expect(cards[0].querySelector('.obs-todo-title')?.textContent).toBe('Which synthetic option should be used?');
-    expect(cards[0].querySelector('.obs-todo-first-meta')?.textContent).toContain('你的 Agent「Agent Two」在问');
-    expect(cards[0].querySelector('.obs-todo-age')?.textContent).toBe('等了 2 天');
-    expect(cards[1].querySelector('.obs-todo-age')?.textContent).toBe('1 天前');
-    expect(cards[2].querySelector('.obs-todo-age')?.textContent).toBe('6 天前');
-  });
-
-  it('omits the viewer name from the subtitle when the member record has no name', () => {
-    const base = myWorkInput();
-    const input = {
-      ...base,
-      members: complete((base.members.items ?? []).map((member) => member.personId === 'person-a'
-        ? { ...member, displayName: null }
-        : member)),
-    };
-    const { container } = renderFrame(input);
-    expect(container.querySelector('.obs-page-subtitle')?.textContent).toBe('今天，11 月 19 日');
-    expect(container.querySelector('.obs-page-subtitle')?.textContent).not.toContain('·');
-  });
-
-  it('uses decision and breakdown wording without replacing the recorded title', () => {
-    const base = myWorkInput({
-      decisions: complete([]), handoffs: complete([]), reviewRounds: complete([]),
-      approvals: complete([approval('plan-approval', 'person-a', { title: 'Synthetic breakdown title' })]),
-    });
-    const plan = renderFrame(base);
-    expect(plan.container.querySelector('.obs-todo-card .obs-tag')?.textContent).toBe('批准拆解');
-    expect(plan.container.querySelector('.obs-todo-title')?.textContent).toBe('Synthetic breakdown title');
-    plan.unmount();
-
-    const withDecision = myWorkInput({ handoffs: complete([]), reviewRounds: complete([]), approvals: complete([]) });
-    const input = {
-      ...withDecision,
-      tasks: complete((withDecision.tasks.items ?? []).map((task) => task.id === 'mine-decision'
-        ? { ...task, ownerPersonId: 'person-c' }
-        : task)),
-    };
-    const decision = renderFrame(input);
-    expect(decision.container.querySelector('.obs-todo-card .obs-tag')?.textContent).toBe('决定');
-    expect(decision.container.querySelector('.obs-todo-title')?.textContent).toBe('Which synthetic option should be used?');
-  });
-
-  it('uses only supported footer facts for each My Work chain kind', async () => {
-    const user = userEvent.setup();
-    const { container } = renderFrame();
-    const cases = [
-      ['等你回答', '你回答之后，后面 1 件事可以接着走。'],
-      ['等复核', '这一环不在你手里。'],
-      ['等Example Client', '这一环在项目外。谁去催，可以请小组负责人定。'],
-    ];
-    for (const [label, sentence] of cases) {
-      await user.click(screen.getByRole('button', { name: label }));
-      const footer = container.querySelector('.obs-chain-footer')!;
-      expect(footer.textContent).toBe(sentence);
-      expect(footer.children).toHaveLength(1);
-    }
-  });
-
-  it('keeps the no-update verdict when no fact waits for the viewer', () => {
-    const input = myWorkInput({
-      decisions: complete([]), handoffs: complete([]), approvals: complete([]),
-      reviewRounds: complete([reviewRound('other-review', 'open', { reviewerPersonId: 'person-b' })]),
-    });
-    const { container } = renderFrame(input);
-    expect(screen.getByText('没有更新', { selector: '.obs-workbench-health-word' })).toBeTruthy();
-    expect(container.querySelector('.obs-workbench-verdict-top')?.getAttribute('data-health')).toBe('none');
-  });
-
-  it('marks an empty chain with the flat plain-state attribute', () => {
-    const { container } = renderFrame(myWorkInput({ tasks: { coverage: 'complete', items: [] } }));
-    expect(container.querySelector('.obs-chain-block')?.getAttribute('data-empty')).toBe('true');
-  });
-
-  it('switches between multiple blocker chains and keeps exactly one red root', async () => {
-    const user = userEvent.setup();
-    const { container } = renderFrame();
-    const group = screen.getByRole('group', { name: '链路' });
-    const buttons = within(group).getAllByRole('button');
-    expect(buttons.length).toBeGreaterThan(1);
-    const firstTitle = container.querySelector('.obs-chain-node-root .obs-chain-title')?.textContent;
-    await user.click(buttons[1]);
-    expect(container.querySelector('.obs-chain-node-root .obs-chain-title')?.textContent).not.toBe(firstTitle);
-    expect(container.querySelectorAll('.obs-chain-node-root')).toHaveLength(1);
-    expect(container.querySelector('.obs-chain-node-root .obs-lamp[data-lamp="blocked"]')).not.toBeNull();
-  });
-
-  it('clamps invalid chain, tab and detail URL parameters to the first safe view', () => {
-    const { container } = renderFrame(myWorkInput(), '/workbench?scope=project-one&chain=99&tab=zzz&detail=bogus');
-    const chainButtons = within(screen.getByRole('group', { name: '链路' })).getAllByRole('button');
-    expect(chainButtons[0].getAttribute('aria-pressed')).toBe('true');
-    expect(container.querySelector('.obs-detail-tabs .ant-tabs-tab-active')?.textContent).toContain('我的 Agent');
-    expect(screen.queryByTestId('workbench-metric-detail')).toBeNull();
-  });
-
-  it.each(['99', '-1', 'abc'])('clamps chain=%s onto the first chain', (value) => {
-    renderFrame(myWorkInput(), `/workbench?scope=project-one&chain=${value}`);
-    const chainButtons = within(screen.getByRole('group', { name: '链路' })).getAllByRole('button');
-    expect(chainButtons[0].getAttribute('aria-pressed')).toBe('true');
-  });
-
-  it.each(['pending', 'verified'])('shows the tabs when detail=%s names a metric whose total is unknown', (metric) => {
-    const base = myWorkInput();
-    const input = metric === 'pending'
-      ? myWorkInput({ approvals: { coverage: 'unread', reason: 'not-read' } })
-      : myWorkInput({ options: { ...base.options, views: { ...base.options.views!, currentWeek: undefined } } });
-    const { container } = renderFrame(input, `/workbench?scope=project-one&detail=${metric}`);
-    expect(container.querySelector('.obs-detail-tabs')).not.toBeNull();
-    expect(screen.queryByTestId('workbench-metric-detail')).toBeNull();
-  });
-
-  it('prints an unknown KPI total as an em dash in a plain cell and a known zero as a clickable 0', () => {
-    const unread = renderFrame(myWorkInput({ approvals: { coverage: 'unread', reason: 'not-read' } }));
-    const unreadCells = Array.from(unread.container.querySelectorAll('.obs-kpis .obs-kpi'));
-    const pendingCell = unreadCells.find((cell) => cell.textContent?.includes('等你处理'));
-    expect(pendingCell?.textContent).toContain('—');
-    expect(pendingCell?.textContent).not.toContain('0');
-    // a cell with an unknown total is a plain div, not a button
-    expect(pendingCell?.tagName).toBe('DIV');
-    const railCount = unread.container.querySelector('.obs-todo-count');
-    expect(railCount?.textContent).toBe('—');
-    expect(railCount?.getAttribute('data-unknown')).toBe('true');
-    // the rail still lists the confirmed items while the total stays unknown
-    expect(unread.container.querySelectorAll('.obs-todo-card').length).toBeGreaterThan(0);
-    unread.unmount();
-
-    const zero = renderFrame(myWorkInput({
-      approvals: { coverage: 'complete', items: [] },
-      handoffs: { coverage: 'complete', items: [] },
-      decisions: { coverage: 'complete', items: [] },
-      reviewRounds: { coverage: 'complete', items: [] },
+  it('shows five distinct prerequisites under one deliverable and keeps the supplier of each', () => {
+    const providers = Array.from({ length: 5 }, (_, i) => baseTask('part' + i, {
+      title: 'Policy example ' + i, ownerPersonId: i === 4 ? null : 'person-c',
     }));
-    const zeroCells = Array.from(zero.container.querySelectorAll('.obs-kpis .obs-kpi'));
-    const zeroPending = zeroCells.find((cell) => cell.textContent?.includes('等你处理'));
-    expect(zeroPending?.querySelector('.obs-kpi-value')?.textContent).toContain('0');
-    // a known total opens its items, also at zero
-    expect(zeroPending?.tagName).toBe('BUTTON');
-  });
-
-  it('encodes a task link whose id contains a space, slash and question mark', async () => {
-    const user = userEvent.setup();
-    const base = myWorkInput();
-    const input = {
-      ...base,
-      tasks: {
-        ...base.tasks,
-        items: (base.tasks.items ?? []).map((task: OverviewTask) => task.id === 'mine-external' ? { ...task, id: 'external /?' } : task),
-      },
-    };
-    const { container } = renderFrame(input);
-    await user.click(screen.getByRole('button', { name: '等Example Client' }));
-    const taskNode = container.querySelector('.obs-chain-node[data-node-kind="task"]')!;
-    await user.click(taskNode);
-    expect(screen.getByTestId('location').getAttribute('data-path')).toBe('/tasks/external%20%2F%3F');
-  });
-
-  it('encodes the same hostile work id from a table row and a pending card', async () => {
-    const user = userEvent.setup();
-    const base = myWorkInput();
-    const input = {
-      ...base,
-      tasks: {
-        ...base.tasks,
-        items: (base.tasks.items ?? []).map((task: OverviewTask) => task.id === 'mine-running' ? { ...task, id: 'row /?' } : task),
-      },
-      decisions: {
-        ...base.decisions,
-        items: (base.decisions.items ?? []).map((decision) => ({ ...decision, id: 'decision /?' })),
-      },
-    };
-    const { container } = renderFrame(input);
-    const row = Array.from(container.querySelectorAll('tr[data-openable="true"]'))
-      .find((element) => element.textContent?.includes('Synthetic mine-running'));
-    expect(row).toBeTruthy();
-    await user.click(row!);
-    expect(screen.getByTestId('location').getAttribute('data-path')).toBe('/tasks/row%20%2F%3F');
-
-    const decisionCard = Array.from(container.querySelectorAll('.obs-todo-card'))
-      .find((element) => element.textContent?.includes('Which synthetic option should be used?'));
-    expect(decisionCard).toBeTruthy();
-    await user.click(decisionCard!);
-    expect(screen.getByTestId('location').getAttribute('data-path')).toBe('/inbox');
-    expect(screen.getByTestId('location').getAttribute('data-search')).toContain('item=decision%20%2F%3F');
-  });
-
-  it('truncates a hostile title in chain nodes and pending cards and renders it as text', () => {
-    const longTitle = `${'外部依赖的长标题 '.repeat(20)}<img src=x onerror=alert(1)>`;
-    const base = myWorkInput();
-    const input = {
-      ...base,
-      tasks: {
-        ...base.tasks,
-        items: (base.tasks.items ?? []).map((task: OverviewTask) => task.id === 'other-review' ? { ...task, title: longTitle } : task),
-      },
-    };
-    const { container } = renderFrame(input);
-    const chainTitles = Array.from(container.querySelectorAll('.obs-chain-title'));
-    expect(chainTitles.length).toBeGreaterThan(0);
-    for (const title of chainTitles) {
-      expect(title.textContent!.length).toBeLessThanOrEqual(120);
-    }
-    expect(container.querySelector('.obs-chain-block img')).toBeNull();
-    const cardTitles = Array.from(container.querySelectorAll('.obs-todo-title'));
-    expect(cardTitles.length).toBeGreaterThan(0);
-    for (const title of cardTitles) {
-      expect(title.textContent!.length).toBeLessThanOrEqual(120);
-    }
-    expect(cardTitles.some((title) => title.textContent?.includes('…'))).toBe(true);
-    expect(container.querySelector('.obs-todo-rail img')).toBeNull();
-    expect(container.textContent).not.toContain(longTitle);
-  });
-
-  it('omits the redundant verdict basis button and inline basis box', () => {
-    renderFrame();
-    expect(screen.queryByRole('button', { name: /这句话的依据/ })).toBeNull();
-    expect(screen.queryByTestId('workbench-verdict-basis')).toBeNull();
-  });
-
-  it.each([
-    ['本周通过核验', 1],
-    ['Agent 在跑', 1],
-    ['我在等', 2],
-    ['等你处理', 4],
-  ])('opens %s into exactly %i detail rows from the same array', async (label, count) => {
-    const user = userEvent.setup();
-    const { container } = renderFrame();
-    await user.click(screen.getByRole('button', { name: new RegExp(label) }));
-    const detail = await screen.findByTestId('workbench-metric-detail');
-    expect(detail.querySelectorAll('.obs-row-item')).toHaveLength(count);
-    expect(detail.getAttribute('data-count')).toBe(String(count));
-    await user.click(screen.getByRole('button', { name: '返回工作台' }));
-    expect(screen.queryByTestId('workbench-metric-detail')).toBeNull();
-    expect(container.querySelector('.obs-detail-panel')).not.toBeNull();
-  });
-
-  it('uses a quiet info note for unread-only coverage and warning for partial reads', () => {
-    const unread = renderFrame(myWorkInput({ approvals: { coverage: 'unread', reason: 'not-read' } }));
-    expect(unread.container.querySelector('[data-testid="workbench-partial"] .obs-notice')?.getAttribute('data-tone')).toBe('info');
-    unread.unmount();
-    const partial = renderFrame(myWorkInput({ dependencies: { coverage: 'partial', reason: 'read-failed', items: [] } }));
-    expect(partial.container.querySelector('[data-testid="workbench-partial"] .obs-notice')?.getAttribute('data-tone')).toBe('warning');
-  });
-
-  it('shows the generic review-responsibility role instead of guessing a person', () => {
-    const baseInput = myWorkInput({
-      reviewRounds: { coverage: 'complete', items: [{
-        id: 'review-unknown', taskId: 'other-review', roundIndex: 1, state: 'open', current: true,
-        independent: true, authorPersonId: 'person-c', reviewerPersonId: null,
-        authorActorId: 'actor-c', reviewerActorId: null, openedAtUnixMs: Date.parse('2026-11-17T12:00:00Z'),
-      }] },
+    const dependencies = providers.map((provider) => dependency('guide', provider.id!, { what: provider.title }));
+    renderFrame({
+      tasks: complete([startedTask('guide', { title: 'Return policy' }), ...providers]),
+      dependencies: complete([...dependencies, dependencies[0]]),
     });
-    const input = {
-      ...baseInput,
-      tasks: {
-        ...baseInput.tasks,
-        items: (baseInput.tasks.items ?? []).map((task: OverviewTask) => task.id === 'other-review' ? { ...task, ownerPersonId: 'person-a' } : task),
-      },
-    };
-    const { container } = renderFrame(input, '/workbench?scope=project-one&tab=waits');
-    const panel = container.querySelector('.obs-detail-panel')!;
-    expect(panel.textContent).toContain('有复核职责的成员');
-    expect(panel.textContent).not.toContain('Owner Three → Owner Three');
+    const row = screen.getByText('Return policy').closest('li')!;
+    expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(1);
+    expect(within(row).getAllByRole('listitem')).toHaveLength(5);
+    expect(within(row).getByText('尚缺 5 项')).toBeTruthy();
+    providers.forEach((provider) => expect(row.textContent).toContain(provider.title));
+    expect(within(row).getAllByText(/Owner Three/)).toHaveLength(4);
+    expect(row.textContent).toContain('提供人待确认');
+    expect(within(row).getByRole('link', { name: /查看进展/ }).getAttribute('href')).toBe('/tasks/guide?scope=demo');
   });
 
-  it('shows an unread lessons state and never offers a business mutation', async () => {
+  it('keeps distinct questions for one work together and opens only the indicated record', async () => {
     const user = userEvent.setup();
-    renderFrame();
-    await user.click(screen.getByText('在你的 Agent 里处理', { selector: '.obs-todo-agent-control' }));
-    await user.click(screen.getByRole('tab', { name: /经验/ }));
-    expect(screen.getByText('经验还没读取')).toBeTruthy();
-    for (const action of ['派发', '批准', '提交复核', '回答问题', '合入', '提交']) {
-      expect(screen.queryByRole('button', { name: new RegExp(`^${action}$`) })).toBeNull();
-    }
-    expect(screen.getByRole('button', { name: '复制这句话' })).toBeTruthy();
-  });
-
-  it('opens the item from the whole first card and toggles its handback with H', async () => {
-    const user = userEvent.setup();
-    const first = renderFrame();
-    await user.click(first.container.querySelector('.obs-todo-title')!);
-    expect(screen.getByTestId('location').getAttribute('data-path')).toBe('/inbox');
-    first.unmount();
-
-    const second = renderFrame();
-    const card = second.container.querySelector('.obs-todo-card') as HTMLElement;
-    card.focus();
-    await user.keyboard('h');
-    expect(screen.getByTestId('agent-handback')).toBeTruthy();
-    expect(screen.getByTestId('location').getAttribute('data-path')).toBe('/workbench');
-  });
-
-  it('copies the handback locally without a request', async () => {
-    const user = userEvent.setup();
-    const writeText = vi.fn(async (_text: string) => undefined);
-    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
-    const fetchSpy = vi.spyOn(globalThis, 'fetch');
-    renderFrame();
-    await user.click(screen.getByText('在你的 Agent 里处理', { selector: '.obs-todo-agent-control' }));
-    await user.click(screen.getByRole('button', { name: '复制这句话' }));
-    expect(writeText).toHaveBeenCalledTimes(1);
-    const sentence = writeText.mock.calls[0]?.[0] ?? '';
-    expect(sentence.length).toBeLessThanOrEqual(240);
-    expect(fetchSpy).not.toHaveBeenCalled();
-  });
-
-  it('shows a structured title as stored plain text, not as markup', () => {
-    const base = myWorkInput();
-    const title = 'client[secret]=synthetic-work-title';
-    const input = {
-      ...base,
-      tasks: {
-        ...base.tasks,
-        items: (base.tasks.items ?? []).map((task: OverviewTask) => task.id === 'mine-running' ? { ...task, title } : task),
-      },
-    };
-    const { container } = renderFrame(input);
-    const taskCell = container.querySelector('.obs-data-table tbody tr td:nth-child(2)')!;
-    expect(taskCell.textContent).toBe(title);
-    expect(taskCell.querySelector('img, script, iframe, object')).toBeNull();
-  });
-
-  it('reads the recorded report fact into the latest-report and age columns', () => {
-    const base = myWorkInput();
-    const input = {
-      ...base,
-      tasks: {
-        ...base.tasks,
-        items: (base.tasks.items ?? []).map((task: OverviewTask) => task.id === 'mine-running'
-          ? { ...task, agentName: 'Claude 桌面（林悦的 Agent）', report: { completed: true, reportedAtUnixMs: WORKBENCH_NOW - 60_000 } }
-          : task),
-      },
-    };
-    const { container } = renderFrame(input);
-    const agentCell = container.querySelector('.obs-data-table tbody tr td:first-child')!;
-    expect(agentCell.textContent).toBe('Claude 桌面');
-    // The unread-reason tooltips only explain the em dashes; a recorded report prints its
-    // completion declaration, and the age column counts from the read's fixed "now".
-    expect(container.querySelector('thead th:nth-child(3) span')?.getAttribute('title')).toBe('报告还没有读到');
-    expect(container.querySelector('thead th:nth-child(5) span')?.getAttribute('title')).toBe('报告时间还没有读到');
-    expect(container.querySelector('tbody tr td:nth-child(3)')?.textContent).toBe('报告说做完了');
-    expect(container.querySelector('tbody tr td:nth-child(5)')?.textContent).toBe('1 分钟前');
-    const twoDays = container.querySelectorAll('.obs-data-table tbody tr')[1] as HTMLElement;
-    expect(within(twoDays).getAllByText('报告说还在做').length).toBeGreaterThan(0);
-    expect(within(twoDays).getByText('2 天前')).toBeTruthy();
-    const withoutReport = container.querySelectorAll('.obs-data-table tbody tr')[2] as HTMLElement;
-    expect(within(withoutReport).getAllByText('—')).toHaveLength(2);
-  });
-
-  it('never prints a report that is newer than the read it belongs to', () => {
-    const base = myWorkInput();
-    const input = {
-      ...base,
-      tasks: {
-        ...base.tasks,
-        items: (base.tasks.items ?? []).map((task: OverviewTask) => task.id === 'mine-running'
-          ? { ...task, report: { completed: false, reportedAtUnixMs: WORKBENCH_NOW + 60_000 } }
-          : task),
-      },
-    };
-    const { container } = renderFrame(input);
-    expect(container.querySelector('tbody tr td:nth-child(5)')?.textContent).toBe('—');
-  });
-
-  it('truncates untrusted long text and never treats markup as an element', () => {
-    const baseInput = myWorkInput();
-    const longTitle = `${'Long synthetic name '.repeat(40)}<img src=x onerror=alert(1)>`;
-    const input = {
-      ...baseInput,
-      tasks: {
-        ...baseInput.tasks,
-        items: (baseInput.tasks.items ?? []).map((task: OverviewTask) => task.id === 'mine-running' ? { ...task, title: longTitle } : task),
-      },
-    };
-    const { container } = renderFrame(input);
-    const taskCell = container.querySelector('.obs-data-table tbody tr td:nth-child(2)')!;
-    expect(taskCell.textContent!.length).toBeLessThanOrEqual(120);
-    expect(taskCell.textContent).toContain('…');
-    expect(taskCell.querySelector('img')).toBeNull();
-    expect(container.textContent).not.toContain(longTitle);
-  });
-
-  it('opens task nodes at the corresponding read-only destination', async () => {
-    const user = userEvent.setup();
-    const { container } = renderFrame();
-    const taskNode = container.querySelector('.obs-chain-node[data-node-kind="task"]')!;
-    await user.click(taskNode);
-    expect(screen.getByTestId('location').getAttribute('data-path')).toMatch(/^\/tasks\//);
-  });
-
-  it('names commitment nodes from the projects read and neutral goal wording, never raw keys', async () => {
-    const user = userEvent.setup();
-    const { container } = renderFrame();
-    const titles: string[] = [];
-    const buttons = within(screen.getByRole('group', { name: '链路' })).getAllByRole('button');
-    for (const button of buttons) {
-      await user.click(button);
-      container.querySelectorAll('.obs-chain-node[data-node-kind="commitment"]').forEach((node) => {
-        titles.push(node.querySelector('.obs-chain-title')?.textContent ?? '');
-      });
-    }
-    expect(titles).toContain('Synthetic Project');
-    expect(titles).toContain('目标（还没有名称）');
-    expect(titles).not.toContain('project-one');
-    expect(titles).not.toContain('goal-one');
-    expect(titles).not.toContain('Week 47 commitment');
-    expect(container.textContent).not.toMatch(/\bgoal-one\b/);
-  });
-
-  it('falls back to neutral project wording when the projects read carries no name', async () => {
-    const user = userEvent.setup();
-    const queryClient = createAppQueryClient({ retry: false });
-    const input = myWorkInput();
-    const model = buildMyWorkModel(deriveOverview(input), i18n.language, {
-      personId: 'person-a',
-      readAtUnixMs: WORKBENCH_NOW,
-      inputTasks: input.tasks.items,
+    renderFrame({
+      tasks: complete([baseTask('one', { title: 'Return terms' })]),
+      decisions: complete([
+        decision('one', { id: 'old', current: false, question: 'Superseded version' }),
+        decision('one', { id: 'first', question: 'How many days?' }),
+        decision('one', { id: 'two /?&', question: 'What about members?' }),
+      ]),
     });
-    const { container } = render(
-      <QueryClientProvider client={queryClient}>
-        <CraftThemeProvider>
-          <RevocationProvider>
-            <MemoryRouter initialEntries={['/workbench?scope=project-one']}>
-              <PerspectiveProvider facts={unknownPerspectiveFacts()}>
-                <WorkbenchFrame model={model} projectKey="project-one" projectName="Synthetic Project" />
-              </PerspectiveProvider>
-            </MemoryRouter>
-          </RevocationProvider>
-        </CraftThemeProvider>
-      </QueryClientProvider>,
-    );
-    const titles: string[] = [];
-    const buttons = within(screen.getByRole('group', { name: '链路' })).getAllByRole('button');
-    for (const button of buttons) {
-      await user.click(button);
-      container.querySelectorAll('.obs-chain-node[data-node-kind="commitment"]').forEach((node) => {
-        titles.push(node.querySelector('.obs-chain-title')?.textContent ?? '');
-      });
+    expect(screen.getAllByText('Return terms')).toHaveLength(1);
+    expect(screen.queryByText('Superseded version')).toBeNull();
+    const link = screen.getByRole('link', { name: /What about members/ });
+    link.focus();
+    await user.keyboard('{Enter}');
+    const location = screen.getByTestId('location');
+    expect(location.getAttribute('data-path')).toBe('/inbox?scope=demo&item=two+%2F%3F%26&kind=decision');
+    expect(location.getAttribute('data-from')).toBe('/workbench?scope=demo');
+  });
+
+  it('preserves each source type, plan prefix and review round without a first-row fallback', () => {
+    const input = myWorkInput({
+      approvals: complete([approval('plan-approval', 'person-a', { id: 'plan:second' })]),
+    });
+    renderFrame(input);
+    const hrefs = screen.getAllByRole('link').map((anchor) => anchor.getAttribute('href'));
+    expect(hrefs).toEqual(expect.arrayContaining([
+      '/inbox?scope=demo&item=plan%3Asecond&kind=plan-approval',
+      '/inbox?scope=demo&item=round-other-review-open&kind=review',
+      '/inbox?scope=demo&item=handoff-one&kind=handoff',
+    ]));
+    expect(hrefs).not.toContain('/inbox');
+  });
+
+  it('falls back to the exact task for a missing source id and never uses a raw id as a label', () => {
+    const id = 'work /?';
+    renderFrame({
+      tasks: complete([baseTask(id, { title: 'A business question' })]),
+      decisions: complete([decision(id, { id: null, question: 'Which channel?' })]),
+    });
+    const link = screen.getByRole('link', { name: /Which channel/ });
+    expect(link.getAttribute('href')).toBe('/tasks/work%20%2F%3F?scope=demo');
+    expect(document.body.textContent).not.toContain(id);
+  });
+
+  it('does not attribute a role-only review to the viewer or invent a reviewer', () => {
+    renderFrame({
+      tasks: complete([startedTask('draft', { title: 'Draft' })]),
+      reviewRounds: complete([reviewRound('draft', 'open', { reviewerPersonId: null })]),
+    });
+    expect(screen.queryByText('等我决定')).toBeNull();
+    expect(screen.getByText('等待复核')).toBeTruthy();
+    expect(screen.queryByText(/Reviewer Two/)).toBeNull();
+  });
+
+  it('keeps hundreds of past tasks off the home page and discards preparations with no explicit permission', () => {
+    const past = Array.from({ length: 694 }, (_, i) => startedTask('history' + i, { runtimeState: 'completed' }));
+    const tasks = complete([...past, baseTask('legacy'), baseTask('other'), baseTask('taken', { ownerPersonId: 'person-c' }),
+      baseTask('occupied', { ownerPersonId: null }), baseTask('off', { definitionState: 'archived' }),
+      baseTask('mine'), baseTask('assigned'), baseTask('free', { ownerPersonId: null }), baseTask('waiting')]);
+    const result = buildToday([project({ tasks }, [
+      suggestion('legacy', 'owned_by_me', undefined), suggestion('other', 'owned_by_other', 'resume'),
+      suggestion('taken', 'pool', 'try_claim'), { ...suggestion('occupied', 'pool', 'try_claim'), state: 'claimed' },
+      suggestion('off', 'owned_by_me', 'resume'), suggestion('free', 'pool', 'try_claim'),
+      suggestion('assigned', 'assigned_to_me', 'accept_assignment'), suggestion('mine', 'owned_by_me', 'resume'),
+      { ...suggestion('waiting', 'owned_by_me', 'resume'), dependency_blocked: true },
+    ])]);
+    expect(result.sections.continue.map((row) => row.taskId)).toEqual(['mine', 'assigned', 'free']);
+    expect(result.sections.waiting.map((row) => row.taskId)).toEqual(['waiting']);
+    expect(result.partial).toBe(true);
+  });
+
+  it('requires matching identity, advisory rights, executor and navigation before offering work', () => {
+    const hint = suggestion('mine', 'owned_by_me', 'resume');
+    const input = { tasks: complete([startedTask('mine')]) };
+    for (const changed of [
+      { ...hint, navigation: 'held' as const },
+      { ...hint, navigation: 'observe' as const },
+      { ...hint, responsibility: { ...hint.responsibility, member_person_id: undefined } },
+      { ...hint, responsibility: { ...hint.responsibility, member_person_id: 'person-c' } },
+      { ...hint, responsibility: { ...hint.responsibility, coordination_allowed_advisory: undefined } },
+      { ...hint, responsibility: { ...hint.responsibility, current_executor_matches_client: undefined } },
+      { ...hint, responsibility: { ...hint.responsibility, current_executor_matches_client: false } },
+    ]) {
+      const result = buildToday([project(input, [changed])]);
+      expect(result.partial).toBe(true);
+      expect(result.sections.continue).toEqual([]);
     }
-    expect(titles).toContain('项目（还没有名称）');
-    expect(titles).not.toContain('project-one');
+    expect(buildToday([project({}, [hint])]).partial).toBe(true);
   });
 
-  it('renders a recorded period update with author, time and health without a redundant basis button', () => {
-    const update: WorkbenchPeriodUpdate = {
-      id: 'update-one', health: 'risk', sentence: 'A synthetic lead wrote this period update.',
-      authorName: 'Project Lead', writtenAtUnixMs: WORKBENCH_NOW,
-    };
-    renderFrame(myWorkInput(), '/workbench?scope=project-one', update);
-    expect(screen.getByText('有风险')).toBeTruthy();
-    expect(screen.getByText(update.sentence)).toBeTruthy();
-    expect(document.querySelector('.obs-workbench-byline')?.textContent).toContain('Project Lead');
-    expect(document.querySelector('.obs-workbench-byline')?.textContent).toContain('2026');
-    expect(screen.queryByRole('button', { name: /这句话的依据/ })).toBeNull();
+  it('shows the missing deliverable and provider even before an assigned task starts', () => {
+    const need = dependency('guide', 'policy', { what: 'Signed copy' });
+    renderFrame({
+      tasks: complete([baseTask('guide'), baseTask('policy', { title: 'Policy', ownerPersonId: 'person-c' })]),
+      dependencies: complete([need, need]),
+    }, [{
+      ...suggestion('guide', 'assigned_to_me', 'waiting_dependency'),
+      navigation: 'waiting_dependency', dependency_blocked: true,
+    }]);
+    expect(screen.queryByText('可以继续')).toBeNull();
+    const row = screen.getByText('Synthetic guide').closest('li')!;
+    expect(within(row).getAllByRole('listitem')).toHaveLength(1);
+    expect(row.textContent).toContain('Policy · Signed copy · 由Owner Three提供');
   });
-});
 
-describe('English rendering', () => {
-  it('uses the same structure with product-language labels', async () => {
-    await i18n.changeLanguage('en-US');
-    const { container } = renderFrame();
-    expect(screen.getByRole('heading', { level: 1, name: 'My work' })).toBeTruthy();
-    expect(screen.getByText('Waiting for you', { selector: '.obs-workbench-health-word' })).toBeTruthy();
-    expect(screen.getByText('Calculated from your tasks and Agent reports · Just now')).toBeTruthy();
-    expect(container.querySelectorAll('.obs-kpi')).toHaveLength(4);
-    expect(screen.getByRole('heading', { name: 'Where work is stuck' })).toBeTruthy();
-    expect(screen.getByRole('heading', { name: 'Waiting for you' })).toBeTruthy();
-    expect(container.textContent).toContain('Report says the work is ongoing');
-    expect(container.textContent).toContain('1 min ago');
-    expect(container.textContent).toContain('Synthetic Project');
-    expect(document.body.textContent).not.toMatch(/\b(?:undefined|null|NaN)\b/);
+  it('shows the confirmed deliverable and its gaps together when a decision blocks the same work', () => {
+    renderFrame({
+      tasks: complete([startedTask('guide'), baseTask('example', { ownerPersonId: 'person-c' })]),
+      decisions: complete([decision('guide')]), dependencies: complete([dependency('guide', 'example')]),
+    });
+    expect(screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent)).toEqual(['等我决定']);
+    expect(screen.getByText('Synthetic guide')).toBeTruthy();
+    expect(document.body.textContent).toContain('Synthetic example');
+  });
+
+  it('retains full business text, never exposes diagnostic data, and distinguishes checkpoints from reports', () => {
+    const title = 'Returns '.repeat(35) + 'not approved for version 3';
+    const { container } = renderFrame({
+      tasks: complete([baseTask('save', {
+        title, report: null, lastCheckpointAtUnixMs: WORKBENCH_NOW - 9000,
+      }), baseTask('bad', { title: '{"session_id":"private"}' })]),
+    }, [suggestion('save', 'owned_by_me', 'resume'), suggestion('bad', 'owned_by_me', 'resume')]);
+    expect(container.textContent).toContain(title);
+    expect(container.textContent).not.toMatch(/session_id|private|上次汇报/);
+    expect(container.textContent).toContain('上次保存');
+  });
+
+  it('keeps the keyboard expansion state in the return URL without changing the selection', async () => {
+    const user = userEvent.setup();
+    const tasks = Array.from({ length: 7 }, (_, i) => baseTask('item-' + i));
+    renderFrame({ tasks: complete(tasks) }, tasks.map((task) => suggestion(task.id!, 'owned_by_me', 'resume')));
+    expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(4);
+    const more = screen.getByRole('button', { name: '再显示 3 项' });
+    await user.click(more);
+    expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(7);
+    expect(screen.getByTestId('location').getAttribute('data-path')).toBe('/workbench?scope=demo&more=continue');
+    expect(document.activeElement).toBe(more);
+    await user.keyboard('{Enter}');
+    expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(4);
   });
 });

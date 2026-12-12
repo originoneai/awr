@@ -178,6 +178,17 @@
 }
 
 @media (max-width: 860px) {
+  .project-shell :is(.project-back, .project-lead-link, .project-link-btn, .project-stats summary),
+  .project-tabs > .ant-tabs-nav :is(.ant-tabs-nav-wrap, .ant-tabs-nav-list, .ant-tabs-tab, .ant-tabs-tab-btn),
+  .project-tabs.ant-tabs > .ant-tabs-nav {
+    min-height: 44px;
+  }
+
+  .project-tabs > .ant-tabs-nav .ant-tabs-tab-btn {
+    min-width: 44px;
+    justify-content: center;
+  }
+
   .project-hero {
     flex-direction: column;
     gap: calc(var(--ant-padding-xs) + var(--ant-padding-xxs));
@@ -193,4 +204,16 @@
   .project-tabs .ant-tabs-tab {
     transition: none;
   }
+}
+
+.project-back.project-return {
+  margin: 0 0 var(--ant-padding-sm);
+  color: var(--craft-color-accent);
+}
+
+.project-meta > .project-lead-link {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: start;
+  color: var(--craft-color-accent);
 }

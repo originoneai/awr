@@ -10,12 +10,13 @@ import {
 import { apiGet } from './api';
 import type { TeamAuthSessionResponse } from './types';
 
-export type AuthGateStatus = 'checking' | 'unauthenticated' | 'authenticated' | 'bypass';
+export type AuthGateStatus = 'checking' | 'unauthenticated' | 'authenticated' | 'unavailable' | 'bypass';
 export type AuthGateMode = 'live' | 'demo' | 'unknown';
 
 interface AuthSessionValue {
   status: AuthGateStatus;
   mode: AuthGateMode;
+  retry: () => void;
   markAuthenticated: () => void;
   markUnauthenticated: () => void;
 }
@@ -51,7 +52,7 @@ export function buildLoginPath(pathname: string, search: string): string {
   const full = `${pathname}${search}`;
   const isDefaultEntry =
     pathname === '/'
-    || pathname === '/workbench'
+    || (pathname === '/workbench' && !search)
     || pathname === '/login'
     || (pathname === '/account' && (search === '' || Boolean(ssoError)));
   if (!isDefaultEntry && !ssoError) {
@@ -71,34 +72,55 @@ export function AuthSessionProvider({ children }: { children: ReactNode }) {
     initialLiveHint ? 'live' : 'unknown',
   );
 
+  const [attempt, setAttempt] = useState(0);
+  const retry = useCallback(() => {
+    setStatus('checking');
+    setAttempt((previous) => previous + 1);
+  }, []);
+
   useEffect(() => {
     let active = true;
-    apiGet<TeamAuthSessionResponse>('/api/team/auth/session')
-      .then((res) => {
+    const controller = new AbortController();
+    const unavailable = () => {
+      if (!active) return;
+      // Only a deployment without a live gate can support the legacy demo bridge.
+      setMode(initialLiveHint ? 'live' : 'unknown');
+      setStatus(initialLiveHint ? 'unavailable' : 'bypass');
+    };
+    async function inspect() {
+      for (let read = 0; read < (initialLiveHint ? 2 : 1); read++) {
         if (!active) return;
-        if (res?.mode === 'live' && typeof res.authenticated === 'boolean') {
-          setMode('live');
-          setStatus(res.authenticated ? 'authenticated' : 'unauthenticated');
-          return;
+        try {
+          const res = await apiGet<TeamAuthSessionResponse>('/api/team/auth/session', controller.signal);
+          if (!active) return;
+          if (res?.ok === true && res.mode === 'live' && typeof res.authenticated === 'boolean') {
+            setMode('live');
+            setStatus(res.authenticated ? 'authenticated' : 'unauthenticated');
+            return;
+          }
+          if (!initialLiveHint && res?.mode === 'demo') {
+            setMode('demo');
+            setStatus('bypass');
+            return;
+          }
+        } catch {
+          // A failed session read says nothing about credentials. Retry reads only.
         }
-        if (res?.mode === 'demo') {
-          setMode('demo');
-          setStatus('bypass');
-          return;
-        }
-        setMode('unknown');
-        setStatus('bypass');
-      })
-      .catch(() => {
-        if (!active) return;
-        // Unit tests and older bridges without /api/team/auth/session fall back cleanly.
-        setMode('unknown');
-        setStatus('bypass');
-      });
+      }
+      unavailable();
+    }
+    const timer = window.setTimeout(() => {
+      controller.abort();
+      unavailable();
+      active = false;
+    }, 15000);
+    void inspect().finally(() => window.clearTimeout(timer));
     return () => {
       active = false;
+      window.clearTimeout(timer);
+      controller.abort();
     };
-  }, []);
+  }, [initialLiveHint, attempt]);
 
   const markAuthenticated = useCallback(() => {
     setStatus((prev) => (prev === 'bypass' ? 'bypass' : 'authenticated'));
@@ -109,8 +131,8 @@ export function AuthSessionProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<AuthSessionValue>(
-    () => ({ status, mode, markAuthenticated, markUnauthenticated }),
-    [status, mode, markAuthenticated, markUnauthenticated],
+    () => ({ status, mode, retry, markAuthenticated, markUnauthenticated }),
+    [status, mode, retry, markAuthenticated, markUnauthenticated],
   );
 
   return <AuthSessionContext.Provider value={value}>{children}</AuthSessionContext.Provider>;
@@ -122,6 +144,7 @@ export function useAuthSession(): AuthSessionValue {
     return {
       status: 'bypass',
       mode: 'unknown',
+      retry: () => {},
       markAuthenticated: () => {},
       markUnauthenticated: () => {},
     };

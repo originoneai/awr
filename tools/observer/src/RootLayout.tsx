@@ -1,4 +1,4 @@
-import { App as AntdApp, ConfigProvider } from 'antd';
+import { App as AntdApp, Button, ConfigProvider, Result } from 'antd';
 import enUS from 'antd/locale/en_US';
 import zhCN from 'antd/locale/zh_CN';
 import { useEffect, useState } from 'react';
@@ -15,6 +15,15 @@ function RootShellGate() {
   const [searchParams] = useSearchParams();
   const { revoked } = useRevocation();
   const auth = useAuthSession();
+  const { t } = useTranslation();
+
+  if (auth.status === 'checking') {
+    return <div className="auth-checking-canvas" role="status" data-testid="auth-checking">{t('login.checking')}</div>;
+  }
+  if (auth.status === 'unavailable') {
+    return <Result status="warning" title={t('login.unavailable')}
+      subTitle={t('login.retryHint')} extra={<Button type="primary" onClick={auth.retry}>{t('login.retry')}</Button>} />;
+  }
 
   if (location.pathname === '/login') {
     if (auth.status === 'authenticated' && !revoked) {
@@ -30,10 +39,6 @@ function RootShellGate() {
 
   if (auth.status === 'unauthenticated') {
     return <Navigate to={buildLoginPath(location.pathname, location.search)} replace />;
-  }
-
-  if (auth.status === 'checking') {
-    return <div className="auth-checking-canvas" data-testid="auth-checking" />;
   }
 
   return (

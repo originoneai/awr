@@ -3,7 +3,7 @@ import { Button, Select } from 'antd';
 import type { TFunction } from 'i18next';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
+import { Link, useParams, useSearchParams } from 'react-router';
 import { FreshnessBadge, freshnessIsHealthy } from '../components/FreshnessBadge';
 import { DataTable, type DataTableRow } from '../components/display/DataTable';
 import { EmptyState } from '../components/display/EmptyState';
@@ -36,6 +36,7 @@ import {
   readQueryDefaults,
   SNAPSHOT_POLL_INTERVAL_MS,
 } from '../lib/queries';
+import { useProjectNavigation } from '../lib/project-navigation';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
 import { taskPath } from '../lib/task-path';
@@ -219,7 +220,6 @@ function formatWaitDuration(days: number | null, t: TFunction): string {
 
 export function PersonDetailPage() {
   const { t } = useTranslation();
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { id, member } = useParams();
   const [searchParams] = useSearchParams();
@@ -233,7 +233,7 @@ export function PersonDetailPage() {
 
   const projects = useQuery(projectsQueryOptions(revoked));
   const projectList = projects.data?.projects ?? [];
-  const defaultProject = projectList[0]?.key ?? null;
+  const defaultProject = projectList.length === 1 ? projectList[0].key : null;
   const validSelected = selectedProject && projectList.some((entry) => entry.key === selectedProject)
     ? selectedProject
     : null;
@@ -255,6 +255,7 @@ export function PersonDetailPage() {
     }
   }, [activeProject, denied, queryClient]);
 
+  const { back, fromProject } = useProjectNavigation(activeProject);
   const backHref = explicitProject ? `/members?scope=${encodeURIComponent(explicitProject)}` : '/members';
 
   if (denied) {
@@ -263,8 +264,8 @@ export function PersonDetailPage() {
         <PageHeader
           variant="detail"
           title={t('personDetail.fallbackTitle')}
-          onBack={() => navigate(backHref)}
-          backLabel={t('personDetail.backToMembers')}
+          onBack={() => back(backHref)}
+          backLabel={fromProject ? t('projectViews.return') : t('personDetail.backToMembers')}
         />
         <ObservationForbidden />
       </div>
@@ -312,10 +313,10 @@ function PersonDetailContent({
 }) {
   const { t, i18n } = useTranslation();
   const language = i18n.language;
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { revoked } = useRevocation();
 
+  const { back, fromProject, detailState, open } = useProjectNavigation(activeProject);
   const [explicitFilter, setExplicitFilter] = useState<TaskFilter | null>(null);
 
   useEffect(() => {
@@ -697,8 +698,8 @@ function PersonDetailContent({
         <PageHeader
           variant="detail"
           title={t('personDetail.fallbackTitle')}
-          onBack={() => navigate(backHref)}
-          backLabel={t('personDetail.backToMembers')}
+          onBack={() => back(backHref)}
+          backLabel={fromProject ? t('projectViews.return') : t('personDetail.backToMembers')}
         />
         <ObservationForbidden />
       </div>
@@ -773,7 +774,7 @@ function PersonDetailContent({
 
     const cells = [
       href ? (
-        <Link className="person-detail-link" to={href} title={title} data-testid={`person-task-link-${index}`}>
+        <Link className="person-detail-link" to={href} state={detailState} title={title} data-testid={`person-task-link-${index}`}>
           {title}
         </Link>
       ) : (
@@ -798,7 +799,7 @@ function PersonDetailContent({
     return {
       key: task.id ?? `task-${index}`,
       testId: `person-task-row-${index}`,
-      onOpen: href ? () => navigate(href) : undefined,
+      onOpen: href ? () => open(href) : undefined,
       cells,
     };
   });
@@ -807,13 +808,13 @@ function PersonDetailContent({
     {
       key: item.key,
       testId: `person-attention-row-${index}`,
-      onOpen: item.href ? () => navigate(item.href!) : undefined,
+      onOpen: item.href ? () => open(item.href!) : undefined,
       cells: [
         <span className={item.category === 'blocked' ? 'person-detail-kind-pill person-detail-kind-pill--blocked' : 'person-detail-kind-pill'}>
           {item.kindLabel}
         </span>,
         item.href ? (
-          <Link className="person-detail-link" to={item.href} title={item.title}>
+          <Link className="person-detail-link" to={item.href} state={detailState} title={item.title}>
             {item.title}
           </Link>
         ) : (
@@ -1036,14 +1037,16 @@ function PersonDetailContent({
         variant="detail"
         title={headerTitle}
         actions={projectChooserControl}
-        onBack={() => navigate(backHref)}
-        backLabel={t('personDetail.backToMembers')}
+        onBack={() => back(backHref)}
+        backLabel={fromProject ? t('projectViews.return') : t('personDetail.backToMembers')}
       />
 
       {initialLoading ? (
         <div className="person-detail-state-card" data-testid="person-loading">
           <span className="person-detail-state-text">{t('personDetail.loading')}</span>
         </div>
+      ) : multiProject && projectList.length > 1 ? (
+        <div className="person-detail-state-card"><EmptyState title={t('projectViews.pickProject')} /></div>
       ) : noProjectsAvailable ? (
         <div className="person-detail-state-card" data-testid="person-empty">
           <EmptyState title={t('personDetail.noProjects')} />
@@ -1067,7 +1070,7 @@ function PersonDetailContent({
             title={t('personDetail.notFoundTitle')}
             description={t('personDetail.notFoundDescription')}
           />
-          <Button onClick={() => navigate(backHref)}>{t('personDetail.backToMembers')}</Button>
+          <Button onClick={() => back(backHref)}>{fromProject ? t('projectViews.return') : t('personDetail.backToMembers')}</Button>
         </div>
       ) : partialFailure ? (
         <PartialFailure confirmedAtUnixMs={confirmedAtUnixMs}>

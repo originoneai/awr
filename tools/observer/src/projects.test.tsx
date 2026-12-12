@@ -45,7 +45,7 @@ function model(project = 'project-a', options: {
     },
     freshness: {
       report_received: { status: 'not_measured' },
-      authoritative: { status: 'measured', at_unix_ms: NOW },
+      authoritative: { status: 'measured', at_unix_ms: NOW, source_snapshot_id: 'fixture', coordinator_epoch: '1', project_revision: '1' },
       page_read: { status: 'measured', at_unix_ms: NOW },
     },
     ...(options.periodUpdates === undefined ? {} : { periodUpdates: options.periodUpdates }),
@@ -84,7 +84,9 @@ function installFetch(options: {
         ? json({ ok: false, error: { code: projects.error, message: 'synthetic read failure' } })
         : json({ ok: true, projects, view: 'team' });
     }
-    if (url.includes('/api/team/overview')) return json(DEMO_OVERVIEW);
+    if (url.includes('/api/team/overview')) return json({
+      ...DEMO_OVERVIEW, project: new URL(url, 'http://synthetic.invalid').searchParams.get('project'),
+    });
     if (options.shell !== undefined && url.includes('/api/team/shell')) return json(options.shell);
     return json({ ok: false, error: { code: 'NoRoute', message: 'unexpected synthetic read' } });
   }));
@@ -124,9 +126,9 @@ describe('project navigation and reads', () => {
   it('keeps project tabs in their contractual order', async () => {
     stubFetch({ '/api/team/projects': DEMO_PROJECTS, '/api/team/overview': DEMO_OVERVIEW });
     renderApp('/projects/demo');
-    await screen.findByRole('tab', { name: '概览' });
+    await screen.findByRole('tab', { name: '进展' });
     expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual([
-      '概览', '工作计划', '依赖', '成果与验收', '项目知识',
+      '进展', '成果', '资料',
     ]);
   });
 });
@@ -160,16 +162,16 @@ describe('project list prototype and count details', () => {
     renderApp('/projects');
     await screen.findByRole('link', { name: 'Project Alpha' });
     expect(screen.getByRole('heading', { level: 1, name: '项目' })).toBeTruthy();
-    expect(screen.getByText('你能看到的 4 个')).toBeTruthy();
-    expect(screen.getByTestId('projects-lead').textContent).toBe('4 个项目，1 个有风险，1 个没有更新，1 个刚接管');
+    expect(screen.getByRole('textbox', { name: '搜索项目、负责人或小组' })).toBeTruthy();
+    expect(screen.getByTestId('projects-lead').textContent).toBe('4 个项目，至少 1 个有风险，1 个暂无本期报告，1 个刚接管');
     expect(screen.getByRole('heading', { level: 2, name: '全部项目' })).toBeTruthy();
     expect([...screen.getByTestId('projects-table').querySelectorAll('thead th')].map((cell) => cell.textContent)).toEqual([
-      '项目', '状态', '一句话', '完成得怎么样', '更新', '',
+      '项目', '状态', '进展摘要', '任务进度', '上次报告', '',
     ]);
     expect(rows()).toHaveLength(4);
     expect(screen.getByRole('link', { name: 'Project Alpha' }).closest('tr')?.className).toContain('obs-table-highlighted-row');
-    expect(screen.getByText('该更新了')).toBeTruthy();
-    expect(screen.getByText('上一次更新是 12 天前')).toBeTruthy();
+    expect(screen.getByText('报告超过一周')).toBeTruthy();
+    expect(screen.getByText('12 天前')).toBeTruthy();
     const takeover = screen.getByRole('link', { name: '接管后还没有按验收核验过的任务' });
     expect(takeover.getAttribute('href')).toBe('/takeover/synthetic-result');
     expect(screen.getByText('读到 4 条工作线，按验收核验过的是 0 项，有 4 个问题要回答')).toBeTruthy();
@@ -193,6 +195,30 @@ describe('project list prototype and count details', () => {
     await user.click(screen.getByTestId('projects-section-count-link'));
     expect(router.state.location.pathname).toBe('/projects');
     expect(rows()).toHaveLength(4);
+  });
+
+  it('restores list search and risk filter when returning from a project', async () => {
+    installFourProjects();
+    const user = userEvent.setup();
+    const { router } = renderApp('/projects?detail=risk');
+    const search = await screen.findByRole('textbox', { name: '搜索项目、负责人或小组' });
+    await user.type(search, 'alpha');
+    const origin = router.state.location;
+    await user.click(await screen.findByRole('link', { name: 'Project Alpha' }));
+    await user.click(await screen.findByTestId('project-back'));
+    await waitFor(() => expect(router.state.location.key).toBe(origin.key));
+    expect(router.state.location.search).toBe('?detail=risk');
+    expect((await screen.findByRole('textbox', { name: '搜索项目、负责人或小组' }) as HTMLInputElement).value).toBe('alpha');
+    await waitFor(() => expect(rows()).toHaveLength(1));
+  });
+
+  it('does not turn a missing risk assessment into zero risks', async () => {
+    installFetch({ models: { 'project-a': model('project-a', { periodUpdates: { coverage: 'complete', items: [] } }) } });
+    renderApp('/projects');
+    expect(await screen.findByText('1 个暂无本期报告')).toBeTruthy();
+    expect(screen.queryByTestId('projects-summary-risk')).toBeNull();
+    expect(screen.getByTestId('projects-lead').textContent).not.toContain('—');
+    expect(screen.queryByTestId('projects-summary-risk-link')).toBeNull();
   });
 
   it('opens a project from its row and from the keyboard', async () => {
@@ -221,7 +247,7 @@ describe('project list prototype and count details', () => {
     expect(screen.getByTestId('projects-section-count').textContent).toBe('4');
   });
 
-  it('shows unknown summary numbers as a non-clickable dash and a known zero as zero', async () => {
+  it('omits unknown counts and empty takeover filters', async () => {
     installFetch({
       projects: [entry('project-a', 'Project Alpha'), entry('project-b', 'Project Beta')],
       models: {
@@ -231,24 +257,24 @@ describe('project list prototype and count details', () => {
     });
     renderApp('/projects');
     await screen.findByRole('link', { name: 'Project Alpha' });
-    expect(screen.getByTestId('projects-summary-risk').textContent).toBe('，— 个有风险');
+    expect(screen.queryByTestId('projects-summary-risk')).toBeNull();
     expect(screen.queryByTestId('projects-summary-risk-link')).toBeNull();
-    expect(screen.getByTestId('projects-summary-no-update').textContent).toContain('—');
-    expect(screen.getByTestId('projects-summary-takeover').textContent).toContain('0 个刚接管');
-    expect(screen.getByTestId('projects-summary-takeover-link')).toBeTruthy();
+    expect(screen.queryByTestId('projects-summary-no-update')).toBeNull();
+    expect(screen.queryByTestId('projects-summary-takeover')).toBeNull();
+    expect(screen.getByTestId('projects-lead').textContent).toBe('2 个项目');
   });
 
-  it('keeps untrusted titles as truncated text, never markup or an exposed project key', async () => {
+  it('wraps long titles as plain text without exposing the project key', async () => {
     const longTitle = 'Long synthetic project title '.repeat(12).trim();
     installFetch({ projects: [entry('secret-project-key', longTitle)] });
     renderApp('/projects');
     const link = await screen.findByRole('link', { name: longTitle });
-    expect(link.className).toContain('projects-ellipsis');
+    expect(link.textContent).toBe(longTitle);
     expect(link.getAttribute('title')).toBe(longTitle);
     expect(link.querySelector('b')).toBeNull();
     expect(screen.getByTestId('page-projects').textContent).not.toContain('secret-project-key');
     const css = readFileSync('src/pages/ProjectsPage.css', 'utf8');
-    expect(css).toMatch(/\.projects-ellipsis\s*\{[^}]*-webkit-line-clamp:\s*1;[^}]*white-space:\s*normal;/s);
+    expect(css).toMatch(/\.projects-project-cell\s*\{[^}]*overflow-wrap:\s*anywhere;/s);
   });
   it('highlights only rows whose recorded health is risk', async () => {
     installFourProjects();
@@ -271,7 +297,8 @@ describe('project list prototype and count details', () => {
       const { unmount } = renderApp('/projects');
       await screen.findByRole('link', { name: 'Project Taken Over' });
       expect(screen.queryByRole('link', { name: '接管后还没有按验收核验过的任务' })).toBeNull();
-      expect(screen.getByText('完成度还没有读全')).toBeTruthy();
+      expect(screen.queryByText('完成度还没有读全')).toBeNull();
+      expect(screen.queryByText('任务进度')).toBeNull();
       unmount();
     }
   });
@@ -290,10 +317,24 @@ describe('project list prototype and count details', () => {
     const projectA = await screen.findByRole('link', { name: 'Project Alpha' });
     const rowA = projectA.closest('tr');
     expect(rowA?.textContent).not.toContain('Mismatched project B risk');
-    expect(rowA?.textContent).toContain('结果未知');
-    expect(rowA?.textContent).toContain('完成度还没有读全');
-    expect(screen.getByTestId('projects-summary-risk').textContent).toBe('，— 个有风险');
+    expect(rowA?.textContent).not.toMatch(/结果未知|还没有读全/);
+    expect(await screen.findByTestId('projects-partial')).toBeTruthy();
+    expect(screen.queryByTestId('projects-summary-risk')).toBeNull();
     expect(screen.queryByTestId('projects-summary-risk-link')).toBeNull();
+  });
+
+  it('distinguishes a report written today about a past period from a current report', async () => {
+    installFetch({
+      projects: [entry('project-a', 'Project Alpha')],
+      models: { 'project-a': model('project-a', { periodUpdates: { coverage: 'complete', items: [{
+        ...currentUpdate('risk'), startsOn: '2026-11-02', endsOn: '2026-11-08', recordedAtUnixMs: NOW - 10_000,
+      }] } }) },
+    });
+    renderApp('/projects');
+    const note = await screen.findByText('非本期报告');
+    expect(note.closest('td')?.textContent).toBe('今天非本期报告');
+    expect(screen.getByText('1 个暂无本期报告')).toBeTruthy();
+    expect(screen.queryByTestId('projects-summary-risk')).toBeNull();
   });
 
   it('floors update-column elapsed time in whole days', async () => {
@@ -362,9 +403,9 @@ describe('seven designed read states in Chinese and English', () => {
     { state: 'loading', testId: 'projects-loading', zh: '正在读取项目', en: 'Loading projects' },
     { state: 'empty', testId: 'projects-empty', zh: '还没有可查看的项目', en: 'No projects are available to view' },
     { state: 'error', testId: 'projects-read-error', zh: '项目清单暂时读取不到', en: 'Projects cannot be loaded right now' },
-    { state: 'partial', testId: 'projects-partial', zh: '部分项目的事实暂时读取不到', en: 'Some project facts cannot be loaded' },
+    { state: 'partial', testId: 'projects-partial', zh: '部分项目的进展暂时无法查看', en: 'Some project details are unavailable' },
     { state: 'revoked', testId: 'state-forbidden', zh: '暂时无法查看', en: 'Access unavailable' },
-    { state: 'unknown', testId: 'projects-unknown', zh: '部分结果还不能确定', en: 'Some outcomes are not known yet' },
+    { state: 'unknown', testId: 'projects-unknown', zh: '部分项目缺少进展或报告', en: 'Some project updates or reports are unavailable' },
   ] as const;
 
   it.each(cases.flatMap((item) => (['zh-CN', 'en-US'] as const).map((language) => ({ ...item, language }))))(
@@ -387,7 +428,7 @@ describe('seven designed read states in Chinese and English', () => {
       const element = await screen.findByTestId(testId);
       await waitFor(() => expect(element.textContent).toContain(language === 'zh-CN' ? zh : en));
       expect(element.textContent).not.toMatch(/undefined|null|NaN|ReadTimeout|Unauthenticated|periodUpdates|recordedAtUnixMs/);
-      if (state !== 'revoked') expect(screen.getByTestId('freshness-badge')).toBeTruthy();
+      if (!['revoked', 'loading', 'empty'].includes(state)) expect(await screen.findByTestId('freshness-badge')).toBeTruthy();
     },
   );
 });

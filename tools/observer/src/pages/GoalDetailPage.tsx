@@ -31,6 +31,7 @@ import {
   revokeObservationReads,
   SNAPSHOT_POLL_INTERVAL_MS,
 } from '../lib/queries';
+import { useProjectNavigation } from '../lib/project-navigation';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
 import { taskPath } from '../lib/task-path';
@@ -113,9 +114,9 @@ function mapRawTaskStatus(status: string | null | undefined): DerivedTaskStatus 
   const normalized = (status ?? '').trim().toLowerCase();
   switch (normalized) {
     case 'verified':
+      return 'verified';
     case 'completed':
     case 'done':
-      return 'verified';
     case 'claimed':
       return 'claimed';
     case 'returned':
@@ -282,7 +283,6 @@ function formatTaskWaitSummary(wait: DerivedWait, language: string, t: TFunction
 
 export function GoalDetailPage() {
   const { t } = useTranslation();
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { goal } = useParams();
   const [searchParams] = useSearchParams();
@@ -292,7 +292,7 @@ export function GoalDetailPage() {
   const goalId = goal ?? '';
   const projects = useQuery(projectsQueryOptions(revoked));
   const projectList = projects.data?.projects ?? [];
-  const defaultProject = projectList[0]?.key ?? '';
+  const defaultProject = projectList.length === 1 ? projectList[0].key : '';
   const project = projectKey || searchParams.get('scope') || defaultProject || '';
 
   const scopeKey = `${project}\0${goalId}`;
@@ -315,8 +315,9 @@ export function GoalDetailPage() {
   const projectEntryIndex = projectList.findIndex((entry: TeamProject) => entry.key === project);
   const projectEntry = projectEntryIndex >= 0 ? projectList[projectEntryIndex] : undefined;
   const currentProjectLabel = projectEntry ? projectLabel(projectEntry, projectEntryIndex + 1) : null;
+  const { back, fromProject } = useProjectNavigation(project);
   const backHref = project ? projectPath(project) : '/projects';
-  const backLabel = currentProjectLabel
+  const backLabel = fromProject ? t('projectViews.return') : currentProjectLabel
     ? t('goalDetail.backToProject', { project: currentProjectLabel })
     : t('goalDetail.backToProjects');
 
@@ -326,7 +327,7 @@ export function GoalDetailPage() {
         <PageHeader
           variant="detail"
           title={t('goalDetail.fallbackTitle')}
-          onBack={() => navigate(backHref)}
+          onBack={() => back(backHref)}
           backLabel={backLabel}
         />
         <ObservationForbidden />
@@ -372,14 +373,17 @@ function GoalDetailContent({
   const loadMoreEpochRef = useRef(0);
 
   const [extraTasks, setExtraTasks] = useState<GoalTaskRecord[]>([]);
-  const [pageCursor, setPageCursor] = useState<string | null>(null);
+  // undefined starts at the first page. A null continuation means the last page was read.
+  const [pageCursor, setPageCursor] = useState<string | null>();
+  const [pageFailed, setPageFailed] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
 
   useEffect(() => {
     activeScopeRef.current = scopeKey;
     loadMoreEpochRef.current += 1;
     setExtraTasks([]);
-    setPageCursor(null);
+    setPageCursor(undefined);
+    setPageFailed(false);
     setLoadingMore(false);
   }, [scopeKey]);
 
@@ -462,7 +466,8 @@ function GoalDetailContent({
     if (!accessDenied) return;
     loadMoreEpochRef.current += 1;
     setExtraTasks([]);
-    setPageCursor(null);
+    setPageCursor(undefined);
+    setPageFailed(false);
     setLoadingMore(false);
     onDenied();
   }, [accessDenied, onDenied]);
@@ -480,17 +485,18 @@ function GoalDetailContent({
     return null;
   }, [goalId, listData]);
 
-  const rawGoal: RawGoalRecord | null = inspectData?.goal ?? listGoalMatch ?? null;
+  const rawGoal: RawGoalRecord | null = inspectData?.goal?.goal_id === goalId ? inspectData.goal : listGoalMatch;
   const orphanWork: GoalOrphanRecord[] = inspectData?.orphan_work ?? [];
   const asOf = inspectData?.as_of ?? listData?.as_of;
   const freshness = goalInspectQuery.data?.freshness ?? goalsListQuery.data?.freshness ?? overviewQuery.data?.freshness;
-  const nextCursor = pageCursor !== null ? pageCursor : (inspectData?.next_cursor ?? null);
+  const nextCursor = pageCursor === undefined ? inspectData?.next_cursor : pageCursor;
   const truncated = Boolean(nextCursor);
 
   const { overviewTasksById, waitsByTaskId } = useMemo(() => {
     const tasksMap = new Map<string, DerivedTask>();
     const waitsMap = new Map<string, DerivedWait>();
-    const data = !isAuthError(overviewQuery.error) && overviewQuery.data?.project === project && overviewQuery.data.input
+    const data = !overviewQuery.isError && overviewQuery.data?.ordering !== 'incomparable'
+      && overviewQuery.data?.project === project && overviewQuery.data.input
       ? overviewQuery.data
       : undefined;
     if (!data) return { overviewTasksById: tasksMap, waitsByTaskId: waitsMap };
@@ -511,7 +517,7 @@ function GoalDetailContent({
       // Ignore malformed optional overview enrichment; goal.inspect remains primary.
     }
     return { overviewTasksById: tasksMap, waitsByTaskId: waitsMap };
-  }, [overviewQuery.data, overviewQuery.error, project]);
+  }, [overviewQuery.data, overviewQuery.isError, project]);
 
   const supportingTasks = useMemo(() => {
     const initial = rawGoal?.tasks ?? [];
@@ -535,8 +541,9 @@ function GoalDetailContent({
   const currentProjectLabel = projectEntry
     ? projectLabel(projectEntry, projectEntryIndex + 1)
     : null;
+  const { back, fromProject, detailState, open } = useProjectNavigation(project);
   const backHref = project ? projectPath(project) : '/projects';
-  const backLabel = currentProjectLabel
+  const backLabel = fromProject ? t('projectViews.return') : currentProjectLabel
     ? t('goalDetail.backToProject', { project: currentProjectLabel })
     : t('goalDetail.backToProjects');
 
@@ -545,6 +552,7 @@ function GoalDetailContent({
     const requestScope = scopeKey;
     const requestEpoch = loadMoreEpochRef.current;
     setLoadingMore(true);
+    setPageFailed(false);
     try {
       const response = await apiPost<TeamReadResponse<GoalInspectData>>(
         '/api/team/read',
@@ -560,21 +568,28 @@ function GoalDetailContent({
         },
       );
       if (activeScopeRef.current !== requestScope || loadMoreEpochRef.current !== requestEpoch) return;
-      const more = response.result?.data?.goal?.tasks ?? [];
+      const page = response.result?.data;
+      if (page?.goal?.goal_id !== goalId || page.next_cursor === nextCursor
+        || page.as_of?.project_revision !== inspectData?.as_of?.project_revision
+        || page.as_of?.source_snapshot_id !== inspectData?.as_of?.source_snapshot_id) {
+        setPageFailed(true);
+        return;
+      }
+      const more = page.goal.tasks ?? [];
       setExtraTasks((current) => [...current, ...more]);
-      setPageCursor(response.result?.data?.next_cursor ?? null);
+      setPageCursor(page.next_cursor ?? null);
     } catch (error) {
       if (activeScopeRef.current !== requestScope || loadMoreEpochRef.current !== requestEpoch) return;
       if (isAuthError(error)) {
         setExtraTasks([]);
-        setPageCursor(null);
+        setPageCursor(undefined);
         if (error instanceof ApiError && (error.code === 'Unauthenticated' || error.code === 'SessionExpired')) {
           revokeObservationReads(queryClient);
         }
         onDenied();
         return;
       }
-      // Keep already-loaded rows visible for transient read failures so the user can retry.
+      setPageFailed(true);
     } finally {
       if (activeScopeRef.current === requestScope && loadMoreEpochRef.current === requestEpoch) {
         setLoadingMore(false);
@@ -585,7 +600,8 @@ function GoalDetailContent({
   const retryLoad = () => {
     loadMoreEpochRef.current += 1;
     setExtraTasks([]);
-    setPageCursor(null);
+    setPageCursor(undefined);
+    setPageFailed(false);
     setLoadingMore(false);
     void Promise.all([
       goalInspectQuery.refetch(),
@@ -601,7 +617,7 @@ function GoalDetailContent({
         <PageHeader
           variant="detail"
           title={t('goalDetail.fallbackTitle')}
-          onBack={() => navigate(backHref)}
+          onBack={() => back(backHref)}
           backLabel={backLabel}
         />
         <ObservationForbidden />
@@ -615,7 +631,7 @@ function GoalDetailContent({
 
   const notFoundFromError = (goalInspectQuery.error instanceof ApiError
     && (goalInspectQuery.error.code === 'NotFound' || goalInspectQuery.error.code === 'InvalidInput'))
-    || !validGoalId;
+    || !validGoalId || Boolean(inspectData?.goal && inspectData.goal.goal_id !== goalId);
 
   const notFoundFromList = shouldProbeGoalsList
     && goalsListQuery.isSuccess
@@ -676,10 +692,10 @@ function GoalDetailContent({
     return {
       key: item.work_id,
       testId: `goal-task-row-${index}`,
-      onOpen: () => navigate(href),
+      onOpen: () => open(href),
       cells: [
         <div className="goal-detail-task-cell">
-          <Link className="goal-detail-link" to={href} title={title} data-testid={`goal-task-link-${index}`}>
+          <Link className="goal-detail-link" to={href} state={detailState} title={title} data-testid={`goal-task-link-${index}`}>
             {title}
           </Link>
           {waitNote ? (
@@ -700,13 +716,13 @@ function GoalDetailContent({
   for (const { derivedStatus } of enrichedTasks) {
     if (derivedStatus === 'verified') {
       counts.verified += 1;
-    } else if (derivedStatus === 'review' || derivedStatus === 'claimed') {
+    } else if (derivedStatus === 'claimed') {
       counts.reported += 1;
       activeMovingCount += 1;
     } else if (isBlockedTaskStatus(derivedStatus)) {
       counts.inProgress += 1;
       blockedCount += 1;
-    } else if (derivedStatus === 'running') {
+    } else if (derivedStatus === 'running' || derivedStatus === 'review') {
       counts.inProgress += 1;
       activeMovingCount += 1;
     } else {
@@ -716,6 +732,9 @@ function GoalDetailContent({
 
   const visibleTaskTotal = inspectData?.total ?? rawGoal?.task_total ?? supportingTasks.length;
   const hiddenTaskCount = rawGoal?.hidden_task_count ?? 0;
+  const complete = !truncated && !hiddenTaskCount && Boolean(rawGoal?.tasks)
+    && visibleTaskTotal === supportingTasks.length
+    && enrichedTasks.every(({ derivedStatus }) => derivedStatus !== 'unknown');
 
   const structuredCriteria: AcceptanceItem[] = (rawGoal?.criteria ?? []).map((item, index) => ({
     key: item.criterion_id ?? `criterion-${index}`,
@@ -782,15 +801,17 @@ function GoalDetailContent({
         ) : null}
 
         <div className="goal-detail-facts" data-testid="goal-facts-strip">
-          {supportingTasks.length > 0 ? (
+          {complete && supportingTasks.length > 0 ? (
             <div className="goal-detail-bar-wrap">
               <CompletionBar counts={counts} showSummary={false} />
             </div>
           ) : null}
-          <span className="goal-detail-fact" data-testid="goal-fact-verified">
-            {t('goalDetail.facts.verified', { verified: counts.verified, total: visibleTaskTotal })}
-          </span>
-          {activeMovingCount > 0 ? (
+          {complete && visibleTaskTotal > 0 ? (
+            <span className="goal-detail-fact" data-testid="goal-fact-verified">
+              {t('goalDetail.facts.verified', { verified: counts.verified, total: visibleTaskTotal })}
+            </span>
+          ) : null}
+          {complete && activeMovingCount > 0 ? (
             <>
               <span className="goal-detail-fact-sep" aria-hidden="true">·</span>
               <span className="goal-detail-fact" data-testid="goal-fact-in-progress">
@@ -798,7 +819,7 @@ function GoalDetailContent({
               </span>
             </>
           ) : null}
-          {blockedCount > 0 ? (
+          {complete && blockedCount > 0 ? (
             <>
               <span className="goal-detail-fact-sep" aria-hidden="true">·</span>
               <span className="goal-detail-fact goal-detail-fact--blocked" data-testid="goal-fact-blocked">
@@ -815,7 +836,7 @@ function GoalDetailContent({
           {sourceDocHref && sourceDocTitle ? (
             <>
               <span className="goal-detail-fact-sep" aria-hidden="true">·</span>
-              <Link className="goal-detail-source-link" to={sourceDocHref} data-testid="goal-source-pointer">
+              <Link className="goal-detail-source-link" to={sourceDocHref} state={detailState} data-testid="goal-source-pointer">
                 {t('goalDetail.facts.sourceDocument', { title: sourceDocTitle })}
               </Link>
             </>
@@ -848,11 +869,15 @@ function GoalDetailContent({
             </div>
           ) : null}
 
-          {truncated ? (
+          {pageFailed ? (
+            <Notice tone="warning">{t('projectViews.goalPageFailed')}</Notice>
+          ) : truncated ? (
             <div className="goal-detail-table-note">{t('goalDetail.truncatedNotice')}</div>
           ) : null}
 
-          {nextCursor ? (
+          {pageFailed ? (
+            <Button onClick={retryLoad}>{t('projects.retry')}</Button>
+          ) : nextCursor ? (
             <div className="goal-detail-load-more">
               <Button loading={loadingMore} onClick={() => void loadMoreTasks()}>
                 {loadingMore ? t('goalDetail.loadingMoreTasks') : t('goalDetail.loadMoreTasks')}
@@ -895,7 +920,7 @@ function GoalDetailContent({
         variant="detail"
         title={goalTitle}
         meta={statusTag}
-        onBack={() => navigate(backHref)}
+        onBack={() => back(backHref)}
         backLabel={backLabel}
       />
 
@@ -904,7 +929,13 @@ function GoalDetailContent({
           <span className="goal-detail-state-text">{t('goalDetail.loading')}</span>
         </div>
       ) : noProject ? (
-        <div className="goal-detail-state-card" data-testid="goal-empty">
+        projectList.length > 1 ? (
+          <Notice tone="info" title={t('projectViews.pickProject')}>
+            {projectList.map((entry, index) => (
+              <p key={entry.key}><Link to={{ search: new URLSearchParams({ scope: entry.key }).toString() }}>{projectLabel(entry, index + 1)}</Link></p>
+            ))}
+          </Notice>
+        ) : <div className="goal-detail-state-card" data-testid="goal-empty">
           <EmptyState
             title={t('goalDetail.noProjectTitle')}
             description={t('goalDetail.noProjectDescription')}
@@ -916,7 +947,7 @@ function GoalDetailContent({
           <Notice tone="info" title={t('goalDetail.unsupportedTitle')}>
             {t('goalDetail.unsupportedDescription')}
           </Notice>
-          <Button onClick={() => navigate(backHref)}>{backLabel}</Button>
+          <Button onClick={() => back(backHref)}>{backLabel}</Button>
         </div>
       ) : isNotFound ? (
         <div className="goal-detail-state-card" data-testid="goal-not-found">
@@ -924,7 +955,7 @@ function GoalDetailContent({
             title={t('goalDetail.notFoundTitle')}
             description={t('goalDetail.notFoundDescription')}
           />
-          <Button onClick={() => navigate(backHref)}>{backLabel}</Button>
+          <Button onClick={() => back(backHref)}>{backLabel}</Button>
         </div>
       ) : isReadError ? (
         <div className="goal-detail-state-card" data-testid="goal-error">

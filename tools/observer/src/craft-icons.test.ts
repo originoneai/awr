@@ -14,15 +14,12 @@ describe('craft icon rules', () => {
   it('pins shell icons to the prototype size set and one stroke without decorative fill', () => {
     const shell = readFileSync('src/components/AppShell.tsx', 'utf8');
     expect(themeConfig.components?.Menu?.iconSize).toBe(16);
-    // The prototype shell uses exactly three icon sizes: the 16px default, 14px chevrons
-    // (icon('chev', 14), breadcrumb separators) and 18px for the bell (icon('bell', 18)).
-    // Any other size is drift.
-    expect(shell).not.toMatch(/size=\{(13|15|17|19|20|22|24)\}/);
+    expect(shell).not.toMatch(/size=\{(13|15|17|18|19|20|22|24)\}/);
     expect(shell).not.toContain('strokeWidth={1.8}');
     expect(shell).not.toContain('fillOpacity');
     expect(shell).toContain('strokeWidth={1.5}');
     expect(shell).toContain('<ChevronRightIcon size={14}');
-    expect(shell).toContain('<BellIcon size={18}');
+    expect(shell).not.toContain('<BellIcon');
   });
 
   it('draws the shell from the prototype registry, not from direct icon imports', () => {
@@ -33,7 +30,7 @@ describe('craft icon rules', () => {
     // the shell no longer draws ChevronDownIcon.
     const shell = readFileSync('src/components/AppShell.tsx', 'utf8');
     expect(shell).toContain("from './icons/prototype-icons'");
-    for (const name of ['HomeIcon', 'FolderIcon', 'InboxIcon', 'BookIcon', 'UsersIcon', 'ActivityIcon', 'SlidersIcon', 'BellIcon', 'SearchIcon', 'BuildingIcon', 'MoonIcon', 'SunIcon', 'ChevronRightIcon']) {
+    for (const name of ['HomeIcon', 'FolderIcon', 'UsersIcon', 'ActivityIcon', 'SlidersIcon', 'SearchIcon', 'BuildingIcon', 'MoonIcon', 'SunIcon', 'ChevronRightIcon']) {
       expect(shell).toMatch(new RegExp(`\\b${name}\\b`));
     }
     // The header's data-source control draws its layers glyph from the same registry.

@@ -142,7 +142,25 @@ function withTaylorDecisionWaits(model: TeamOverviewModelResponse): TeamOverview
   return model;
 }
 
+const accessData = {
+  items: [{
+    actor_id: 'synthetic-author', display_name: 'Morgan', business_roles: ['reviewer'],
+    membership_action_ceiling: ['access.manage_project', 'execution.request_and_report_own'],
+    clients_truncated: false, clients: [{
+      actor_id: 'synthetic-author', client_id: 'synthetic-client',
+      grants: [{
+        workstream_id: 'synthetic-stream', authority_version: '3', active: true, read: true, write: false, manage: false,
+      }],
+    }],
+  }],
+  next_cursor: null,
+  workstreams: [{ id: 'synthetic-stream', external_key: 'Retail', authority_version: '3', write: true }],
+};
+
 function setup() {
+  let accessResponse: unknown = { ok: true, data: accessData };
+  let nextPage: unknown;
+  let canManage = true;
   let directoryResponse: unknown = { ok: true, data: DIRECTORY };
   let overviewResponse: unknown = overviewModel();
   let connectionsResponse: unknown = {
@@ -160,6 +178,16 @@ function setup() {
   const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
     if (path.includes('/api/team/projects')) return Response.json(DEMO_PROJECTS);
+    const identity = {
+      actor_id: 'viewer', client_id: 'synthetic-viewer', role: 'project_admin', business_roles: ['administrator'],
+      can_manage_members: canManage, membership_action_ceiling: ['access.manage_project'],
+    };
+    if (path === '/api/team/read') return Response.json({ ok: true, result: { identity } });
+    if (path.startsWith('/api/team/overview?')) return Response.json({ ok: true, identity, project: 'demo', workstreams: [] });
+    if (path === '/api/team/access/inspect') {
+      const body = JSON.parse(String(init?.body));
+      return Response.json(body.payload.cursor ? nextPage : accessResponse);
+    }
     if (path === '/api/team/directory') {
       reads.push(String(init?.body));
       if (directoryBarrier) await directoryBarrier;
@@ -173,6 +201,8 @@ function setup() {
   return {
     fetch,
     reads,
+    revoke: () => { canManage = false; },
+    setAccess: (value: unknown, more?: unknown) => { accessResponse = value; nextPage = more; },
     setDirectoryResponse: (value: unknown) => { directoryResponse = value; },
     setOverviewResponse: (value: unknown) => { overviewResponse = value; },
     setConnectionsResponse: (value: unknown) => { connectionsResponse = value; },
@@ -197,9 +227,9 @@ describe('members and Agents panorama', () => {
     await loaded();
     const page = screen.getByTestId('page-members');
     expect(within(page).getByRole('heading', { level: 1, name: i18n.t('members.title') })).toBeTruthy();
-    expect(screen.getByTestId('members-summary')).toHaveTextContent(i18n.t('members.summary', { members: 3, groups: 2 }));
+    expect(await screen.findByTestId('managed-members')).toHaveTextContent('Morgan');
     expect(screen.getByTestId('member-table')).toBeTruthy();
-    expect(screen.getByTestId('members-flat-note')).toHaveTextContent(i18n.t('members.flatHierarchy'));
+    expect(screen.queryByTestId('members-flat-note')).toBeNull();
     expect(screen.getByTestId('member-doing-person-taylor')).toHaveTextContent('A very long task title');
     expect(screen.getByTestId('member-pending-person-taylor')).toHaveTextContent('3');
     // The prototype's quiet zero is the words 没有 / None, pinned literally: reading the catalog here would follow any edit of it.
@@ -207,9 +237,8 @@ describe('members and Agents panorama', () => {
     expect(screen.getByTestId('member-pending-unknown-2')).toHaveTextContent('—');
     expect(screen.getByTestId('member-row-person-taylor')).toHaveAttribute('data-highlighted', 'true');
     expect(screen.getAllByText(i18n.t('members.roleMissing')).length).toBeGreaterThan(0);
-    expect(screen.getByTestId('freshness-badge')).toBeTruthy();
-    expect(within(page).getByRole('link', { name: i18n.t('members.viewConnections') })).toHaveAttribute('href', '/account?scope=demo');
-    expect(within(page).getByRole('link', { name: i18n.t('members.connectAgent') })).toHaveAttribute('href', '/agent-connect?scope=demo');
+    expect(screen.queryByTestId('freshness-badge')).toBeNull();
+    expect(page.querySelector('a[href*="/account"],a[href*="/agent-connect"]')).toBeNull();
     expect(page.querySelector('details')).toBeNull();
     expect(page.textContent).not.toMatch(/person-taylor|actor-taylor|task \/ \?|agent_111|connection_id|agentActive/);
     expect(findHumanLanguageViolations(page)).toEqual([]);
@@ -430,19 +459,14 @@ describe('members and Agents panorama', () => {
     expect(screen.queryByTestId('members-detail')).toBeNull();
   });
 
-  it('lists an organization member\'s projects with their names as the cell title', async () => {
-    const { setDirectoryResponse, setOverviewResponse } = setup();
-    setDirectoryResponse({ ok: true, data: { ...DIRECTORY, members: DIRECTORY.members.map((member, index) => ({
-      ...member,
-      projects: index === 0 ? [{ key: 'demo', name: 'Team mainline' }, { key: 'docs', name: 'Docs stream' }]
-        : [{ key: 'demo', name: 'Team mainline' }],
-    })) } });
-    const model = overviewModel();
-    model.project = '';
-    setOverviewResponse(model);
-    renderApp('/members');
-    await loaded();
-    expect(screen.getByTestId('member-projects-person-taylor')).toHaveAttribute('title', 'Team mainline、Docs stream');
+  it.each(['/members', '/members?scope=missing', '/members?scope=docs&scope=demo'])('does not assume a project for %s', async (url) => {
+    const { reads, fetch } = setup();
+    renderApp(url);
+    if (url === '/members') await screen.findByText(i18n.t('members.chooseProject'));
+    else await screen.findByTestId('state-forbidden');
+    expect(reads).toEqual([]);
+    expect(fetch.mock.calls.some(([path]) => path === '/api/team/access/inspect')).toBe(false);
+    expect(screen.queryByTestId('members-invite-btn')).toBeNull();
   });
 
   it('clamps unknown detail parameters and opens person pages by click and keyboard', async () => {
@@ -466,50 +490,93 @@ describe('members and Agents panorama', () => {
     expect(link).toHaveAttribute('title', expect.stringContaining('A very long task title'));
   });
 
-  it('requests one organization directory without merging project rows in the page', async () => {
-    const { reads, setDirectoryResponse, setOverviewResponse } = setup();
-    setDirectoryResponse({ ok: true, data: { ...DIRECTORY, members: DIRECTORY.members.map((member, index) => ({
-      ...member,
-      duty: index === 0 ? '小组负责人' : undefined,
-      projects: index === 0 ? [{ key: 'demo', name: 'Team mainline' }, { key: 'docs', name: 'Docs stream' }]
-        : [{ key: 'demo', name: 'Team mainline' }],
-    })) } });
-    const model = overviewModel();
-    model.project = '';
-    setOverviewResponse(model);
-    renderApp('/members');
-    await loaded();
-    expect(reads).toEqual(['{}']);
-    expect(document.querySelectorAll('.members-table tbody tr.ant-table-row')).toHaveLength(3);
-    const first = screen.getByTestId('member-row-person-taylor');
-    expect(within(first).getByText('小组负责人')).toBeTruthy();
-    expect(screen.getByTestId('member-projects-person-taylor')).toHaveTextContent('Team mainline、Docs stream');
-    expect(screen.getAllByRole('link', { name: 'Team mainline' })[0]).toHaveAttribute('href', '/projects/demo');
-    expect(screen.getByRole('link', { name: 'Docs stream' })).toHaveAttribute('href', '/projects/docs');
-    const page = screen.getByTestId('page-members');
-    expect(within(page).getByRole('link', { name: i18n.t('members.viewConnections') })).toHaveAttribute('href', '/account');
-    expect(within(page).getByRole('link', { name: i18n.t('members.connectAgent') })).toHaveAttribute('href', '/agent-connect');
+  it.each(['zh-CN', 'en-US'])('manages members without a directory and keeps grant evidence separate from duties in %s', async (language) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    const { setDirectoryResponse, fetch } = setup();
+    setDirectoryResponse({ ok: false, error: { code: 'Unsupported' } });
+    const { queryClient } = renderApp('/members?scope=demo');
+    const access = await screen.findByTestId('managed-members');
+    expect(access.textContent).toContain('Morgan');
+    expect(access.textContent).toContain(i18n.t('settings.duties.roles.reviewer'));
+    expect(access.textContent).toContain(i18n.t('members.grants.read'));
+    expect(access.textContent).not.toContain(i18n.t('members.grants.write'));
+    expect(access.textContent).not.toContain(i18n.t('members.grants.manage'));
+    expect(access.textContent).not.toMatch(/synthetic-|membership_action_ceiling/);
+    expect(JSON.stringify(queryClient.getQueryData(['team', 'managed-members', 'demo']))).not.toMatch(/client_id|membership_action_ceiling/);
+    expect(await screen.findByTestId('members-invite-btn')).toBeTruthy();
+    expect(fetch.mock.calls.some(([path]) => path === '/api/team/connections/list')).toBe(false);
+    expect(findHumanLanguageViolations(screen.getByTestId('page-members'))).toEqual([]);
   });
 
-  it('falls back to the existing project chooser when organization directories are unsupported', async () => {
-    const { reads, fetch, setDirectoryResponse } = setup();
-    setDirectoryResponse({ ok: false, error: { code: 'Unsupported' } });
-    renderApp('/members');
-    expect(await screen.findByText('Team mainline')).toBeTruthy();
-    expect(screen.getByTestId('page-members')).toHaveTextContent(i18n.t('members.chooseProject'));
-    expect(reads).toEqual(['{}']);
-    // The organization scope exists only behind an organization directory; an unsupported one
-    // leaves no empty-scope composed read behind (the shell's per-project indicators still read).
-    const organizationModelReads = fetch.mock.calls
-      .filter(([input]) => String(input).endsWith('/api/team/overview-model?project='));
-    expect(organizationModelReads).toHaveLength(0);
-    expect(fetch.mock.calls.filter(([input]) => String(input).includes('/api/team/connections/list'))).toHaveLength(0);
-    setDirectoryResponse({ ok: true, data: DIRECTORY });
-    await userEvent.setup().click(screen.getAllByRole('button', { name: '查看成员' })[0]);
-    await loaded();
-    expect(reads).toEqual(['{}', JSON.stringify({ project: 'demo' })]);
-    expect(document.querySelectorAll('.members-table tbody tr.ant-table-row')).toHaveLength(3);
-    expect(screen.queryByText('Docs stream')).toBeNull();
+  it('stops membership reads and removes authorized names immediately on permission loss', async () => {
+    const { revoke, fetch } = setup();
+    const { queryClient } = renderApp('/members?scope=demo');
+    await screen.findByTestId('members-invite-btn');
+    revoke();
+    await act(async () => { await queryClient.refetchQueries({ queryKey: queryKeys.capabilities('demo') }); });
+    await screen.findByTestId('state-forbidden');
+    expect(screen.queryByTestId('members-invite-btn')).toBeNull();
+    expect(screen.queryByText('Morgan')).toBeNull();
+    expect(screen.queryByText('Taylor')).toBeNull();
+    expect(fetch.mock.calls.filter(([url]) => url === '/api/team/access/inspect')).toHaveLength(1);
+  });
+
+  it('never uses the project admin role in place of a positive permission', async () => {
+    const { revoke, fetch } = setup();
+    revoke();
+    renderApp('/members?scope=demo');
+    await screen.findByTestId('state-forbidden');
+    expect(fetch.mock.calls.some(([url]) => url === '/api/team/access/inspect' || url === '/api/team/directory')).toBe(false);
+  });
+
+  it('does not display an active grant when its version, owner or status no longer matches', async () => {
+    const { setAccess } = setup();
+    const member = accessData.items[0];
+    const client = member.clients[0];
+    const grant = client.grants[0];
+    setAccess({ ok: true, data: { ...accessData, items: [{ ...member, clients: [
+      { ...client, actor_id: 'someone-else' },
+      { ...client, grants: [{ ...grant, authority_version: '2' }, { ...grant, active: false }] },
+    ] }] } });
+    renderApp('/members?scope=demo');
+    const list = await screen.findByTestId('managed-members');
+    expect(list).toHaveTextContent(i18n.t('members.incomplete'));
+    expect(list.textContent).not.toContain('Retail');
+    expect(list.textContent).not.toContain(i18n.t('members.noGrants'));
+  });
+
+  it('offers further pages even when a managed member page is empty', async () => {
+    const { setAccess } = setup();
+    setAccess({ ok: true, data: { ...accessData, items: [], next_cursor: 'more' } }, { ok: true, data: accessData });
+    renderApp('/members?scope=demo');
+    const list = await screen.findByTestId('managed-members');
+    expect(list).toHaveTextContent(i18n.t('members.morePossible'));
+    await userEvent.setup().click(within(list).getByRole('button', { name: i18n.t('members.loadMore') }));
+    await within(list).findByText('Morgan');
+    expect(list.textContent).not.toContain(i18n.t('members.loadMore'));
+  });
+
+  it('clears the member cache on a project-level denial after an earlier success', async () => {
+    const { setAccess } = setup();
+    const { queryClient } = renderApp('/members?scope=demo');
+    await screen.findByTestId('members-invite-btn');
+    const queryKey = ['team', 'managed-members', 'demo'];
+    expect(JSON.stringify(queryClient.getQueryData(queryKey))).toContain('Morgan');
+    setAccess({ ok: false, error: { code: 'Forbidden' } });
+    await act(async () => { await queryClient.refetchQueries({ queryKey }); });
+    await screen.findByTestId('state-forbidden');
+    expect(queryClient.getQueryData(queryKey)).toBeFalsy();
+    expect(screen.queryByTestId('members-invite-btn')).toBeNull();
+    expect(document.body.textContent).not.toContain('Morgan');
+  });
+
+  it('withholds member controls and directory details after a denied inspection', async () => {
+    const { setAccess } = setup();
+    setAccess({ ok: false, error: { code: 'Forbidden' } });
+    renderApp('/members?scope=demo');
+    await screen.findByTestId('state-forbidden');
+    expect(screen.queryByTestId('member-table')).toBeNull();
+    expect(screen.queryByTestId('members-invite-btn')).toBeNull();
   });
 
   it('shows a recorded duty and keeps the existing missing-duty fallback', async () => {
@@ -542,15 +609,15 @@ describe('members and Agents panorama', () => {
 
   it('retains confirmed directory facts after a failed refresh and replaces them after recovery', async () => {
     const { setDirectoryResponse } = setup();
-    renderApp('/members?scope=demo');
+    const { queryClient } = renderApp('/members?scope=demo');
     await loaded();
     setDirectoryResponse({ ok: false, error: { code: 'BadGateway', message: 'private-diagnostics' } });
-    await userEvent.setup().click(screen.getByRole('button', { name: '刷新成员' }));
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ['team', 'directory', 'demo'] }); });
     expect(await screen.findByText(i18n.t('members.refreshFailed'))).toBeTruthy();
     expect(screen.getByTestId('member-row-person-taylor')).toBeTruthy();
     expect(screen.queryByText('private-diagnostics')).toBeNull();
     setDirectoryResponse({ ok: true, data: { ...DIRECTORY, organization: 'Updated company' } });
-    await userEvent.setup().click(screen.getByRole('button', { name: '刷新成员' }));
+    await userEvent.setup().click(screen.getByRole('button', { name: i18n.t('members.retry') }));
     await waitFor(() => expect(screen.getByTestId('page-members')).toHaveTextContent('Updated company'));
     expect(screen.queryByText(i18n.t('members.refreshFailed'))).toBeNull();
   });
@@ -581,8 +648,9 @@ describe('members and Agents panorama', () => {
       configured: false, organization: null, departments: [], updated_at_ms: null, members: [],
     } });
     renderApp('/members?scope=demo');
-    expect(await screen.findByTestId('members-empty')).toHaveTextContent(i18n.t('members.notRegistered'));
-    expect(screen.getByTestId('members-empty')).toHaveTextContent(i18n.t('members.registrationHelp'));
+    expect(await screen.findByTestId('managed-members')).toHaveTextContent('Morgan');
+    expect(await screen.findByTestId('members-invite-btn')).toBeTruthy();
+    expect(screen.queryByTestId('members-empty')).toBeNull();
     expect(findHumanLanguageViolations(screen.getByTestId('page-members'))).toEqual([]);
   });
 
@@ -618,7 +686,7 @@ describe('members and Agents panorama', () => {
     expect(await screen.findByTestId('state-forbidden')).toBeTruthy();
     expect(screen.queryByText('Taylor')).toBeNull();
     setDirectoryResponse({ ok: true, data: DIRECTORY });
-    await userEvent.setup().click(screen.getByRole('button', { name: i18n.t('members.refresh') }));
+    await userEvent.setup().click(screen.getByRole('button', { name: i18n.t('members.retry') }));
     await loaded();
     expect(screen.queryByTestId('state-forbidden')).toBeNull();
   });
@@ -809,7 +877,7 @@ describe('members and Agents panorama', () => {
     await waitFor(() => expect(order()).toEqual(['Zoe', 'Alpha', 'Morgan']));
   });
 
-  it('matches member search case insensitively', async () => {
+  it('hides unnecessary filters for a short list', async () => {
     const { setDirectoryResponse, setOverviewResponse } = setup();
     setDirectoryResponse({ ok: true, data: { ...DIRECTORY, members: [
       { personId: 'person-taylor', name: 'Owner A', available: true, departments: [{ key: 'engineering', name: 'Engineering' }] },
@@ -821,7 +889,7 @@ describe('members and Agents panorama', () => {
     setOverviewResponse(model);
     renderApp('/members?scope=demo');
     await loaded();
-    await userEvent.setup().type(screen.getByRole('textbox', { name: i18n.t('members.search') }), 'owner');
+    expect(screen.queryByRole('textbox', { name: i18n.t('members.search') })).toBeNull();
     expect(screen.getByTestId('member-row-person-taylor')).toBeTruthy();
     expect(screen.getByTestId('members-section-count')).toHaveTextContent('1');
   });
@@ -856,8 +924,8 @@ describe('members and Agents panorama', () => {
     ] };
     setOverviewResponse(model);
     const { router } = renderApp('/members?scope=demo&detail=members');
-    const detailLink = await screen.findByTestId('members-detail-row');
-    expect(detailLink).toHaveAttribute('href', '/people/a%2Fb%3Fc%20d');
+    await screen.findByTestId('members-detail-row');
+    await waitFor(() => expect(screen.getByTestId('members-detail-row')).toHaveAttribute('href', '/people/a%2Fb%3Fc%20d?scope=demo'));
     await userEvent.setup().click(screen.getByRole('button', { name: i18n.t('members.closeDetail') }));
     fireEvent.keyDown(screen.getByTestId(`member-row-${personId}`), { key: 'Enter' });
     await waitFor(() => expect(router.state.location.pathname).toBe('/people/a%2Fb%3Fc%20d'));
@@ -892,13 +960,15 @@ describe('members and Agents panorama', () => {
     expect(screen.getByTestId('page-members')).not.toHaveTextContent('3 件');
   });
 
-  it('marks a connection list with another page as partial', async () => {
-    const { setConnectionsResponse } = setup();
-    setConnectionsResponse({ ok: true, data: { items: [], next_cursor: `agent_${'3'.repeat(64)}` } });
+  it('shows incomplete directory context without repeating technical coverage statistics', async () => {
+    const { setOverviewResponse } = setup();
+    const model = overviewModel();
+    model.coverage.tasks.status = 'partial';
+    setOverviewResponse(model);
     renderApp('/members?scope=demo');
     await loaded();
     expect(await screen.findByTestId('members-partial')).toHaveTextContent(i18n.t('members.partialCoverage'));
-    expect(screen.getByTestId('members-coverage')).toHaveTextContent(i18n.t('members.coveragePartial'));
+    expect(screen.queryByTestId('members-coverage')).toBeNull();
   });
 
   it('distinguishes unreadable names from absent names without exposing references', async () => {

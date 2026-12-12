@@ -1,37 +1,10 @@
-.settings-preferences-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--ant-margin);
-  align-items: center;
-  justify-content: space-between;
-}
-
-.settings-preferences-group {
-  display: flex;
-  align-items: center;
-  gap: var(--ant-margin-xs);
-}
-
 .settings-page {
-  --settings-rail-width: 368px;
-  --settings-duty-column: 72px;
-  --settings-duty-min-width: 600px;
-  --settings-status-label-column: 176px;
-  --settings-large-icon: 18px;
+  --settings-rail-width: 312px;
+  --settings-duty-column: 96px;
   --settings-org-indent: 24px;
   --settings-org-node-height: 32px;
   width: 100%;
   min-width: 0;
-}
-
-.settings-scope-notice .ant-alert-icon {
-  margin: 0;
-}
-
-.settings-scope-notice .obs-display-icon {
-  width: var(--settings-large-icon);
-  height: var(--settings-large-icon);
-  margin-top: var(--ant-line-width-bold);
 }
 
 .settings-page .obs-section .ant-card-head {
@@ -43,28 +16,6 @@
   white-space: normal;
 }
 
-.settings-inline-link {
-  color: inherit;
-  text-decoration: none;
-}
-
-.settings-inline-link:hover,
-.settings-inline-link:focus-visible {
-  color: inherit;
-  text-decoration: underline;
-  text-underline-offset: var(--ant-padding-xxs);
-}
-
-.settings-tabs {
-  margin-top: var(--ant-padding-sm);
-}
-
-.settings-tab-body {
-  display: flex;
-  flex-direction: column;
-  gap: var(--ant-padding-lg);
-}
-
 .settings-columns {
   display: grid;
   grid-template-columns: minmax(0, 1fr) var(--settings-rail-width);
@@ -72,32 +23,36 @@
   align-items: start;
 }
 
-.settings-left,
-.settings-right {
-  display: grid;
-  gap: var(--ant-padding-lg);
+.settings-columns > * {
   min-width: 0;
+}
+
+.settings-duty-list {
+  margin: 0;
+  padding: var(--ant-padding-md);
+}
+
+.settings-duty-list div + div {
+  margin-top: var(--ant-padding-md);
+}
+
+.settings-duty-list dt {
+  font-weight: var(--ant-font-weight-strong);
+}
+
+.settings-duty-list dd,
+.settings-duty-list ul {
+  margin: 0;
+  padding-inline-start: var(--ant-padding-xs);
 }
 
 .settings-pnote {
   padding: calc(var(--ant-padding-xs) + var(--ant-padding-xxs)) var(--ant-padding-md);
   border-top: var(--ant-line-width) solid var(--craft-color-hairline);
   color: var(--craft-color-muted);
-  font-size: var(--ant-font-size-sm);
+  font-size: var(--ant-font-size);
   line-height: var(--craft-leading-tight);
   overflow-wrap: anywhere;
-}
-
-.settings-page .obs-row-item {
-  border-top: 0;
-}
-
-.settings-page .obs-row-item + .obs-row-item .obs-row-control {
-  border-top: var(--ant-line-width) solid var(--craft-color-hairline);
-}
-
-.settings-page .obs-row-trailing {
-  padding-top: 0;
 }
 
 .settings-page .obs-data-table table {
@@ -114,6 +69,18 @@
 
 .settings-duty-table .ant-table-content {
   overflow-x: auto;
+}
+
+.settings-duty-table .obs-data-table .ant-table-thead > tr > th,
+.settings-duty-table .obs-data-table .ant-table-tbody > tr > td {
+  padding-inline: var(--ant-padding-xxs);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.settings-duty-table .obs-data-table .ant-table-thead > tr > th:first-child,
+.settings-duty-table .obs-data-table .ant-table-tbody > tr > td:first-child {
+  padding-inline: var(--ant-padding-md);
 }
 
 .settings-duty-table .ant-table-cell:first-child {
@@ -159,7 +126,7 @@
   align-items: center;
   gap: var(--ant-padding-xs);
   max-width: 100%;
-  height: var(--settings-org-node-height);
+  min-height: var(--settings-org-node-height);
   padding: 0 calc(var(--ant-padding-xs) + var(--ant-padding-xxs));
   border-radius: var(--craft-radius-control);
   background: var(--craft-color-raised);
@@ -171,36 +138,14 @@
   white-space: normal;
 }
 
-.settings-org-node-label[data-truncate="true"] {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .settings-org-state {
   padding: var(--ant-padding-sm) var(--ant-padding-md);
   color: var(--craft-color-muted);
   font-size: var(--craft-text-small);
 }
 
-.settings-read-status {
-  display: flex;
-  align-items: flex-start;
-  flex-wrap: wrap;
-  gap: var(--ant-padding-xs) var(--ant-padding-sm);
-  margin-top: var(--ant-padding-lg);
-  color: var(--craft-color-muted);
-  font-size: var(--ant-font-size-sm);
-}
-
-@media (max-width: 1100px) {
+@media (max-width: 1360px) {
   .settings-columns {
     grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 860px) {
-  .settings-duty-table table {
-    min-width: var(--settings-duty-min-width);
   }
 }

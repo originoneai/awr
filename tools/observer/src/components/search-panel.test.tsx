@@ -267,7 +267,7 @@ describe('search panel in the real shell', () => {
 
   it.each(['Control', 'Meta'])('opens with %s+K and returns focus to the keyboard trigger', async (modifier) => {
     const { user } = { user: userEvent.setup(), ...renderSearchApp() };
-    const keyboardTrigger = await screen.findByRole('button', { name: '待处理' });
+    const keyboardTrigger = await screen.findByTestId('avatar-menu-trigger');
     keyboardTrigger.focus();
     await user.keyboard(`{${modifier}>}k{/${modifier}}`);
     const input = await screen.findByRole('combobox', { name: '搜索' });

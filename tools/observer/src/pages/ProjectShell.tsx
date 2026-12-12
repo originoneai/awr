@@ -1,8 +1,8 @@
 import { useQuery } from '@tanstack/react-query';
-import { Tabs, Typography } from 'antd';
+import { Button, Tabs, Typography } from 'antd';
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useParams, useSearchParams } from 'react-router';
+import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { DisplayIcon } from '../components/display/DisplayIcon';
 import { HealthTag, StatusLamp } from '../components/display/StatusTag';
 import { ArrowLeftIcon } from '../components/icons/prototype-icons';
@@ -12,6 +12,11 @@ import {
   type ProjectListModel,
 } from '../components/projects/project-list-model';
 import { deriveProjectOverview } from '../components/projects/project-overview-model';
+import { projectGoalsQueryOptions } from '../components/projects/work-plan-model';
+import { Notice } from '../components/display/Notice';
+import { workLabel } from '../core/observation';
+import { useProjectNavigation } from '../lib/project-navigation';
+import { taskPath } from '../lib/task-path';
 import { ObservationForbidden } from '../components/states';
 import { isAuthError } from '../lib/api';
 import { readClockOffsetUnixMs, referenceNowUnixMs, useDisplayTimeZone } from '../lib/display-clock';
@@ -31,19 +36,33 @@ import { ProjectOverview } from './ProjectOverview';
 import { WorkPlanPage } from './WorkPlanPage';
 import './ProjectShell.css';
 
-const TAB_KEYS = ['overview', 'plan', 'deps', 'acceptance', 'knowledge'] as const;
+const TAB_KEYS = ['overview', 'acceptance', 'knowledge'] as const;
 type ProjectTab = (typeof TAB_KEYS)[number];
 
 function asTab(value: string | null): ProjectTab {
   return (TAB_KEYS as readonly string[]).includes(value ?? '') ? (value as ProjectTab) : 'overview';
 }
 
-/** Prototype project() header + five tabs; overview/model queries share the cache with child tabs. */
+/** Plan and dependency links open inside progress, including links shared before the change. */
 export function ProjectShell() {
-  const { t } = useTranslation();
-  const navigate = useNavigate();
   const { project = '' } = useParams();
+  const [params] = useSearchParams();
+  const location = useLocation();
+  const work = params.get('tab') === 'plan' ? params.get('work') : null;
+  if (work) {
+    const round = params.get('round') || params.get('review_round_id');
+    const target = taskPath(project, work) + (round ? `&round=${encodeURIComponent(round)}` : '');
+    return <Navigate replace to={target} state={location.state} />;
+  }
+  return <ProjectViews project={project} />;
+}
+
+function ProjectViews({ project }: { project: string }) {
+  const { t, i18n } = useTranslation();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const location = useLocation();
+  const { open } = useProjectNavigation(project);
   const { revoked } = useRevocation();
   const displayTimeZone = useDisplayTimeZone();
 
@@ -54,7 +73,23 @@ export function ProjectShell() {
   const projectEntries = projects.data?.projects as ProjectListEntry[] | undefined;
   const metaIndex = projectEntries ? projectEntries.findIndex((item) => item.key === project) : -1;
   const meta = metaIndex >= 0 && projectEntries ? projectEntries[metaIndex] : undefined;
-  const activeTab = asTab(searchParams.get('tab'));
+  const view = searchParams.get('tab');
+  const activeTab = asTab(view);
+  const drilldown = view === 'plan' || view === 'deps';
+  const goals = useQuery(projectGoalsQueryOptions(project, revoked));
+  const goalPage = goals.isSuccess ? goals.data.result?.data : undefined;
+  const namedGoals = (goalPage?.items ?? []).filter((item) => item.kind !== 'orphan_work' && item.goal_id && item.title);
+  const singleGoal = namedGoals.length === 1 && !goalPage?.next_cursor && !goalPage?.truncated ? namedGoals[0] : null;
+  const listState = location.state?.projectList;
+  const fromList = listState?.first === true && !location.search;
+  const listSearch = typeof listState?.search === 'string' ? listState.search : '';
+  const tabState = { projectList: { ...listState, first: false } };
+  function showView(key: ProjectTab) {
+    const next = new URLSearchParams();
+    next.set('tab', key);
+    if (searchParams.get('scope') === project) next.set('scope', project);
+    setSearchParams(next, { state: tabState });
+  }
 
   const rawModelData = modelQuery.data?.project === project && modelQuery.data.input && modelQuery.data.input.options
     ? (modelQuery.data as ProjectListModel)
@@ -84,8 +119,15 @@ export function ProjectShell() {
     || isAuthError(overview.error)
     || isAuthError(modelQuery.error)
     || isAuthError(periodUpdatesQuery.error)
+    || (projects.isSuccess && !meta)
   ) {
     return <ObservationForbidden />;
+  }
+
+  if (projects.isError && !meta) {
+    return <Notice tone="warning" extra={<Button onClick={() => void projects.refetch()}>{t('projects.retry')}</Button>}>
+      {t('projects.readFailed')}
+    </Notice>;
   }
 
   const title = meta
@@ -98,22 +140,14 @@ export function ProjectShell() {
   const leadHref = leadName
     ? `/${PERSON_ROUTE_BASE}/${encodeURIComponent(headerFacts.lead.id ?? leadName)}?scope=${encodeURIComponent(project)}`
     : null;
-  const groupText = headerFacts.groupName ?? t('project.groupUnknown');
-  const taskCountText = headerFacts.taskCount.count !== null
-    ? t('project.taskCount', { count: headerFacts.taskCount.count })
-    : t('project.taskCountUnknown');
-  const workstreamCountText = headerFacts.workstreamCount !== null
-    ? t('project.workstreamCount', { count: headerFacts.workstreamCount })
-    : t('project.workstreamCountUnknown');
-
-  const statusTag = headerFacts.health !== 'unknown'
+  const goalLabel = singleGoal && singleGoal.goal_id !== singleGoal.title
+    ? workLabel(singleGoal.title, { language: i18n.language, recordedTitle: true, fallback: t('projectViews.goalUnknown') }).text
+    : null;
+  const statusTag = headerFacts.health !== 'unknown' && headerFacts.health !== 'none'
     ? <HealthTag status={headerFacts.health} />
-    : (
-      <span className="obs-tag" data-testid="project-status-unknown" title={t('projectOverview.unknownStatusMeaning')}>
-        <StatusLamp lamp="none" />
-        {t('projectOverview.unknownStatus')}
-      </span>
-    );
+    : <span className="obs-tag" data-testid="project-status-unknown"><StatusLamp lamp="none" />
+        {t('projectViews.riskUnassessed')}
+      </span>;
 
   return (
     <div className="project-shell" data-testid="page-project">
@@ -121,7 +155,7 @@ export function ProjectShell() {
         type="button"
         className="project-back"
         data-testid="project-back"
-        onClick={() => navigate('/projects')}
+        onClick={() => fromList ? navigate(-1) : navigate({ pathname: '/projects', search: listSearch }, { state: { projectSearch: listState?.projectSearch } })}
       >
         <DisplayIcon icon={ArrowLeftIcon} />
         {t('project.backToAll')}
@@ -133,7 +167,18 @@ export function ProjectShell() {
             {title}
           </Typography.Title>
           <div className="project-meta" data-testid="project-meta">
-            {statusTag}
+            {activeTab !== 'overview' || drilldown ? statusTag : null}
+            {singleGoal && goalLabel ? (
+              <button type="button" className="project-lead-link" data-testid="project-goal-link"
+                onClick={() => open(`/goals/${encodeURIComponent(singleGoal.goal_id)}?scope=${encodeURIComponent(project)}`)}>
+                {t('projectViews.goal')} · {goalLabel}
+              </button>
+            ) : (
+              <span data-testid="project-goal-summary">{goals.isPending ? t('common.loading')
+                : goals.isError || !goalPage || goalPage.truncated || goalPage.next_cursor ? t('projectViews.goalUnknown')
+                  : namedGoals.length ? t('projectViews.goalCount', { count: namedGoals.length }) : t('projectViews.goalMissing')}</span>
+            )}
+            <span>{t('projectViews.dueUnknown')}</span>
             {leadName ? (
               <>
                 <span>{t('project.leadLabel')}</span>
@@ -141,7 +186,7 @@ export function ProjectShell() {
                   type="button"
                   className="project-lead-link"
                   data-testid="project-lead-link"
-                  onClick={() => { if (leadHref) navigate(leadHref); }}
+                  onClick={() => { if (leadHref) open(leadHref); }}
                 >
                   <span className="project-avatar" aria-hidden="true">{leadName.slice(0, 1)}</span>
                   {leadName}
@@ -150,11 +195,7 @@ export function ProjectShell() {
             ) : (
               <span data-testid="project-lead-unknown">{t('project.leadUnknown')}</span>
             )}
-            <span data-testid="project-facts-meta">
-              {activeTab === 'overview'
-                ? groupText
-                : `${groupText} · ${taskCountText} · ${workstreamCountText}`}
-            </span>
+            {headerFacts.groupName ? <span data-testid="project-facts-meta">{headerFacts.groupName}</span> : null}
           </div>
         </div>
       </header>
@@ -163,27 +204,27 @@ export function ProjectShell() {
         className="project-tabs"
         activeKey={activeTab}
         animated={false}
-        onChange={(key) => {
-          const next = new URLSearchParams(searchParams);
-          next.set('tab', key);
-          next.delete('page');
-          next.delete('work');
-          next.delete('detail');
-          next.delete('stream');
-          setSearchParams(next);
+        destroyOnHidden
+        onChange={(key) => showView(asTab(key))}
+        onTabClick={(key) => {
+          if (key === 'overview' && drilldown) showView('overview');
         }}
         items={TAB_KEYS.map((key) => ({
           key,
-          label: t(`project.tabs.${key}`),
-          children: key === 'overview'
-            ? <ProjectOverview project={project} />
-            : key === 'plan'
-              ? <WorkPlanPage project={project} />
-              : key === 'knowledge'
-                ? <ProjectKnowledge project={project} />
-                : key === 'acceptance'
-                  ? <ProjectAcceptance project={project} />
-                  : <ProjectDependencies project={project} />,
+          label: t(`projectViews.${key}`),
+          children: key === 'knowledge'
+            ? <ProjectKnowledge project={project} key={project} />
+            : key === 'acceptance'
+              ? <ProjectAcceptance project={project} key={project} />
+              : drilldown ? (
+                <>
+                  <button type="button" className="project-back project-return" onClick={() => showView('overview')}>
+                    <DisplayIcon icon={ArrowLeftIcon} />
+                    {t('projectViews.summary')}
+                  </button>
+                  {view === 'plan' ? <WorkPlanPage key={project} project={project} /> : <ProjectDependencies key={project} project={project} />}
+                </>
+              ) : <ProjectOverview key={project} project={project} />,
         }))}
       />
     </div>

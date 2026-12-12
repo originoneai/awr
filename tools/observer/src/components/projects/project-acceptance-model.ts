@@ -1,4 +1,5 @@
 import { deriveOwner, readsAsName } from '../../core/observation/owner';
+import { at } from '../../lib/json';
 import type { CountDetails, OverviewMember, OverviewReviewRound } from '../../core/overview';
 import type {
   ReviewRoundsData,
@@ -43,9 +44,6 @@ export type AcceptanceVersion =
 
 export type AcceptanceIntegrationStatus =
   | 'integrated'
-  | 'awaiting_review'
-  | 'not_integrated'
-  | 'awaiting_integration'
   | 'dispatching'
   | 'rejected'
   | 'not_required'
@@ -73,7 +71,8 @@ export interface AcceptanceOutcomeRow {
   workKey: string;
   workstreamId: string;
   rawTitle: string;
-  submitterName: string | null;
+  ownerName: string | null;
+  hasClosureRecord: boolean;
   version: AcceptanceVersion;
   checks: AcceptanceCheckItem[];
   latestReview: AcceptanceLatestReview;
@@ -83,6 +82,7 @@ export interface AcceptanceOutcomeRow {
 
 export interface ProjectAcceptanceCoverage {
   snapshotsLoaded: number;
+  knownEmpty: number;
   snapshotsTotal: number;
   snapshotsLoading: boolean;
   snapshotsFailed: number;
@@ -138,12 +138,65 @@ function parseReviewerRole(value: unknown): AcceptanceReviewerRole | null {
 }
 
 export function hasDeliveredOutcome(snapshot: WorkSnapshotData | undefined): boolean {
+  if (cleanText(snapshot?.observation?.runtime?.selected_completion_id)) return true;
   const collab = snapshot?.observation?.collaboration;
   if (!collab) return false;
-  if (collab.candidate != null) return true;
+  if (collab.candidate != null || collab.integration != null) return true;
   if (collab.review != null) return true;
   if (Array.isArray(collab.verification) && collab.verification.length > 0) return true;
   return false;
+}
+
+export const ACCEPTANCE_PAGE_SIZE = 60;
+
+/** Browse the authorized list first. A summary determines read priority, never a positive verdict. */
+export function acceptanceReadPage(
+  works: readonly TeamWork[],
+  model: ProjectListModel | undefined,
+  filter: AcceptanceDetailFilter,
+  requestedWork: string | null,
+  requestedPage: number,
+  legacyPage: boolean,
+) {
+  const rounds = model?.input.reviewRounds;
+  const reviewed = new Set<string>();
+  const matching = new Set<string>();
+  if (rounds && rounds.coverage !== 'unread') {
+    for (const round of rounds.items) {
+      if (!round.taskId) continue;
+      reviewed.add(round.taskId);
+      if (round.state === filter && round.current === true) matching.add(round.taskId);
+    }
+  }
+  const preferred: TeamWork[] = [];
+  const candidates: TeamWork[] = [];
+  const unresolved: TeamWork[] = [];
+  for (const work of works) {
+    const summary = at(work, ['observation_summary']);
+    const runtime = at(summary, ['runtime', 'value']);
+    const phase = at(summary, ['phase', 'value']);
+    const outcome = at(summary, ['outcome', 'value']);
+    if (matching.has(work.key)) preferred.push(work);
+    else if (reviewed.has(work.key) || runtime === 'completed' || work.status === 'completed'
+      || phase === 'delivered' || phase === 'ready_for_review' || at(outcome, ['integration']) != null) {
+      candidates.push(work);
+    } else if (legacyPage || requestedWork === work.key || at(summary, ['version']) !== 1
+      || runtime !== null || at(summary, ['runtime', 'reason']) !== 'no_runtime'
+      || outcome !== null || at(summary, ['outcome', 'reason']) !== 'no_reported_outcome') {
+      // Missing summaries are undecided. Keep them reachable, even on an empty page.
+      unresolved.push(work);
+    }
+  }
+  const queue = legacyPage ? works : [...preferred, ...candidates, ...unresolved];
+  const index = requestedWork ? queue.findIndex((work) => work.key === requestedWork) : -1;
+  const last = Math.max(1, Math.ceil(queue.length / ACCEPTANCE_PAGE_SIZE));
+  const page = index >= 0 ? Math.floor(index / ACCEPTANCE_PAGE_SIZE) + 1 : Math.min(requestedPage, last);
+  return {
+    page,
+    total: queue.length,
+    knownEmpty: works.length - queue.length,
+    visibleWorks: queue.slice((page - 1) * ACCEPTANCE_PAGE_SIZE, page * ACCEPTANCE_PAGE_SIZE),
+  };
 }
 
 function deriveVersion(snapshot: WorkSnapshotData): AcceptanceVersion {
@@ -176,32 +229,14 @@ function deriveChecks(snapshot: WorkSnapshotData): AcceptanceCheckItem[] {
   });
 }
 
-function deriveIntegration(
-  snapshot: WorkSnapshotData,
-  reviewState: AcceptanceReviewState,
-): AcceptanceIntegrationStatus {
+function deriveIntegration(snapshot: WorkSnapshotData): AcceptanceIntegrationStatus {
   const collab = snapshot.observation?.collaboration;
-  if (!collab) return 'unknown';
-  const reportOnly = collab.delivery_required === false && !collab.candidate && !collab.integration;
-  if (reportOnly) return 'not_required';
-  const integ = collab.integration;
-  if (integ) {
-    const state = cleanText(integ.state);
-    if (integ.current_binding === true) {
-      if (state === 'confirmed') return 'integrated';
-      if (state === 'rejected') return 'rejected';
-      if (state === 'dispatched') return 'dispatching';
-      if (state === 'unknown') return 'unknown';
-    } else if (integ.current_binding === false) {
-      if (state === 'dispatched' || state === 'unknown') return 'unknown';
-      // Historical settled integration does not decide the current version.
-    } else {
-      return 'unknown';
-    }
-  }
-  if (reviewState === 'open') return 'awaiting_review';
-  if (reviewState === 'rejected' || reviewState === 'invalidated') return 'not_integrated';
-  if (reviewState === 'approved') return 'awaiting_integration';
+  const integ = collab?.integration;
+  if (collab?.delivery_required !== true && !integ) return 'not_required';
+  if (integ?.current_binding !== true || integ.target_changed === true) return 'unknown';
+  if (integ.state === 'confirmed') return 'integrated';
+  if (integ.state === 'rejected') return 'rejected';
+  if (integ.state === 'dispatched') return 'dispatching';
   return 'unknown';
 }
 
@@ -226,8 +261,7 @@ function latestRoundFromList(
   const items = roundsData?.items;
   if (!Array.isArray(items) || items.length === 0) return null;
   if (currentRoundId) {
-    const matched = items.find((item) => item.round_id === currentRoundId);
-    if (matched) return matched;
+    return items.find((item) => item.round_id === currentRoundId) ?? null;
   }
   return items.reduce((latest, item) => (
     item.round_index >= latest.round_index ? item : latest
@@ -242,8 +276,7 @@ function latestModelRoundForWork(
   const matching = modelRounds.filter((round) => round.taskId === workKey);
   if (matching.length === 0) return null;
   if (currentRoundId) {
-    const exact = matching.find((round) => round.id === currentRoundId);
-    if (exact) return exact;
+    return matching.find((round) => round.id === currentRoundId) ?? null;
   }
   const current = matching.find((round) => round.current === true);
   if (current) return current;
@@ -282,6 +315,8 @@ export function deriveProjectAcceptance({
   projectKey,
   overview,
   visibleWorks,
+  knownEmpty = 0,
+  overviewFailed = false,
   snapshotsByKey,
   snapshotStatusByKey,
   snapshotFreshness,
@@ -293,6 +328,8 @@ export function deriveProjectAcceptance({
   projectKey: string;
   overview?: TeamOverviewResponse;
   visibleWorks: readonly TeamWork[];
+  knownEmpty?: number;
+  overviewFailed?: boolean;
   snapshotsByKey: ReadonlyMap<string, WorkSnapshotData | undefined>;
   snapshotStatusByKey: ReadonlyMap<string, SnapshotReadState>;
   snapshotFreshness?: TeamFreshness;
@@ -353,7 +390,11 @@ export function deriveProjectAcceptance({
 
     // Review state comes from snapshot.collaboration.review.state first, falling back to latest round.
     const rawState = collab?.review?.state ?? (latestRound?.readable ? latestRound.state : null) ?? modelRound?.state;
-    const reviewState = parseReviewState(rawState);
+    const earlierApproval = rawState === 'approved' && (
+      collab?.candidate?.current === false || collab?.review?.current_candidate === false
+      || latestRound?.contract_matches_current === false || modelRound?.current === false
+    );
+    const reviewState = earlierApproval ? 'invalidated' : parseReviewState(rawState);
 
     const roundIndex = typeof latestRound?.round_index === 'number' && Number.isSafeInteger(latestRound.round_index) && latestRound.round_index > 0
       ? latestRound.round_index
@@ -379,7 +420,7 @@ export function deriveProjectAcceptance({
       } else if (modelReviewerPersonId) {
         reviewerName = memberNames.get(modelReviewerPersonId)
           ?? (snapshotIndReviewerId === modelReviewerPersonId ? snapshotIndReviewerName : null);
-      } else if (snapshotIndReviewerName) {
+      } else if (snapshotIndReviewerName && reviewState === 'open') {
         reviewerName = snapshotIndReviewerName;
       }
     }
@@ -387,7 +428,7 @@ export function deriveProjectAcceptance({
     // Reviewer independence role is ONLY from explicit server-recorded role/flag, never inferred from names.
     let reviewerRole: AcceptanceReviewerRole | null = null;
     if (!restricted) {
-      reviewerRole = parseReviewerRole(latestRound?.reviewer_role);
+      reviewerRole = parseReviewerRole(latestRound?.reviewer_role ?? modelRound?.reviewerRole);
       if (reviewerRole === null && reviewState === 'open') {
         if (modelRound?.independent === true || snapshotIndReviewer != null) {
           reviewerRole = 'independent_reviewer';
@@ -406,13 +447,14 @@ export function deriveProjectAcceptance({
       readState: 'ready',
     });
 
-    const integration = deriveIntegration(snapshot, reviewState);
+    const integration = deriveIntegration(snapshot);
 
     rows.push({
       workKey: work.key,
       workstreamId: work.workstream_id,
       rawTitle: work.title,
-      submitterName: owner.name,
+      ownerName: owner.name,
+      hasClosureRecord: Boolean(cleanText(snapshot.observation?.runtime?.selected_completion_id)),
       version: deriveVersion(snapshot),
       checks: deriveChecks(snapshot),
       latestReview: {
@@ -446,15 +488,18 @@ export function deriveProjectAcceptance({
   }
 
   const totalWorks = overview?.works.length ?? visibleWorks.length;
-  const paginated = totalWorks > visibleWorks.length;
+  const paginated = totalWorks > visibleWorks.length + knownEmpty;
   const overviewCoverage = overview?.coverage;
-  const overviewPartial = Boolean(
+  const overviewPartial = overviewFailed || Boolean(
     overviewCoverage
     && (overviewCoverage.scope.status === 'failed'
       || overviewCoverage.failed > 0
+      || (overviewCoverage.works_total != null && overviewCoverage.works_total > totalWorks)
+      || overviewCoverage.scope.next_cursor != null
       || overviewCoverage.truncated
       || overviewCoverage.scope.truncated
-      || overviewCoverage.streams.some((stream) => stream.truncated)),
+      || overviewCoverage.streams.some((stream) => stream.truncated || stream.status === 'failed' || stream.next_cursor != null
+        || (stream.works_total != null && stream.works_enumerated != null && stream.works_total > stream.works_enumerated))),
   );
   const allSnapshotsFailed = visibleWorks.length > 0 && snapshotsFailed === visibleWorks.length;
 
@@ -501,6 +546,7 @@ export function deriveProjectAcceptance({
     },
     coverage: {
       snapshotsLoaded,
+      knownEmpty,
       snapshotsTotal: visibleWorks.length,
       snapshotsLoading,
       snapshotsFailed,

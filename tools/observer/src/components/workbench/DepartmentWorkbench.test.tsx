@@ -301,8 +301,8 @@ describe('Department Projects workbench (AWR-PPO-021)', () => {
     expect(screen.getByTestId('dept-usage-note').textContent).toContain('应用小组');
     expect(screen.getByTestId('dept-usage-note').textContent).toBe('投入只采集到应用小组的用量，另外两个小组的缺失，所以这里不显示费用。');
 
-    // Overdue project marks 该更新了
-    expect(screen.getByText('该更新了')).toBeTruthy();
+    // Overdue project marks 报告超过一周
+    expect(screen.getByText('报告超过一周')).toBeTruthy();
     expect(container.querySelectorAll('.obs-legend')).toHaveLength(1);
 
     // Chain switch between 复核人手 and 甲方账号
@@ -540,17 +540,16 @@ describe('Department Projects workbench (AWR-PPO-021)', () => {
     }
   });
 
-  it('keeps local handback copy completely read-only with zero network writes', async () => {
+  it('opens the exact pending record without offering a copy prompt or a second write path', async () => {
     const user = userEvent.setup();
     const fetchSpy = stubFetch({ '/api/team/portfolio': canonicalPortfolio() });
     renderDeptPage();
     await screen.findByTestId('workbench-frame');
     const callsAfterLoad = fetchSpy.mock.calls.length;
-
-    await user.click(screen.getByText('在你的 Agent 里处理'));
-    const handback = await screen.findByTestId('agent-handback');
-    expect(handback.textContent).toContain('回答周宁在订单协作平台提的决定：能不能多一位复核人');
-    await user.click(within(handback).getByRole('button', { name: /复制这句话/ }));
+    expect(screen.queryByText(/复制这句话|在你的 Agent 里处理/)).toBeNull();
+    await user.click(screen.getByRole('button', { name: /订单协作平台能不能多一位复核人/ }));
+    expect(screen.getByTestId('location').getAttribute('data-path')).toBe('/inbox');
+    expect(screen.getByTestId('location').getAttribute('data-search')).toBe('?scope=P-001&item=Q-003&kind=decision');
     expect(fetchSpy.mock.calls.length).toBe(callsAfterLoad);
   });
 

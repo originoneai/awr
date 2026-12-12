@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -40,6 +40,125 @@ function json(payload: unknown) {
 afterEach(async () => {
   vi.unstubAllGlobals();
   await act(async () => { await i18n.changeLanguage('zh-CN'); });
+});
+
+function renderReport({ receiptRound = 'current', requestedRound = null, human = false, oldContract = false, truncated = false }: {
+  receiptRound?: string;
+  requestedRound?: string | null;
+  human?: boolean;
+  oldContract?: boolean;
+  truncated?: boolean;
+} = {}) {
+  const calls: Array<{ op: string; work_id: string; review_round_id?: string }> = [];
+  const decision = {
+    decision: 'approve', decision_id: 'private-decision', human_approval: human, team_independent_acceptance: human,
+    approval_basis: human ? 'human_independent_review' : 'simulated_member_independent_review',
+    independence_kind: human ? 'team_independent' : 'simulated_member_independent',
+    reason: 'Check the order number before refunding',
+  };
+  const binding = { contract_hash: 'private-contract', evidence_id: 'private-evidence', execution_id: null };
+  const runtime = { state: 'completed', selected_completion_id: 'private-receipt' };
+  let lostReview = false;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes('/api/team/activity')) return json({ ok: true, data: { items: [], next_cursor: null } });
+    const { query } = JSON.parse(String(init?.body));
+    calls.push(query);
+    const data = (payload: unknown) => json({ ok: true, result: { data: payload }, freshness: FRESHNESS });
+    switch (query.op) {
+      case 'work.snapshot':
+        return data({ work_id: WORK.key, contract_hash: binding.contract_hash, observation: {
+          runtime, collaboration: { delivery_required: false, facts_truncated: truncated,
+            review: truncated ? null : { id: 'current', state: 'approved' } },
+        } });
+      case 'review.inspect':
+        if (lostReview) return json({ ok: false, error: { code: 'Forbidden', message: 'private-access' } });
+        return data({ review: {
+          ...binding, work_id: WORK.key, round_id: query.review_round_id, state: 'approved',
+          evidence_provenance: { review_contract_matches_current: !oldContract },
+          submission: { delivery_required: false }, decisions: [decision],
+        } });
+      case 'completion.inspect':
+        return data({ runtime_state: runtime.state, selected_completion_id: runtime.selected_completion_id,
+          completion: { ...binding, receipt_id: runtime.selected_completion_id,
+            approved_by: { ...decision, review_round_id: receiptRound, review_decision_id: decision.decision_id } } });
+      case 'delivery.inspect':
+        return data({ delivery: { work_id: WORK.key, awr_acceptance: {
+          complete: true, runtime_state: runtime.state, selected_completion_id: runtime.selected_completion_id,
+        } } });
+      case 'lessons.list': return data({ items: [] });
+      default: throw new Error('Unexpected task request');
+    }
+  }));
+  const client = createAppQueryClient({ retry: false });
+  const view = render(
+    <QueryClientProvider client={client}><RevocationProvider><MemoryRouter>
+      <WorkDetailPanel project="P-001" work={WORK} reviewRoundId={requestedRound} />
+    </MemoryRouter></RevocationProvider></QueryClientProvider>,
+  );
+  return { ...view, calls, denyReview: async () => {
+    lostReview = true;
+    await act(async () => { await client.refetchQueries({ queryKey: ['team', 'outcome', 'P-001', 'review.inspect'] }); });
+  } };
+}
+
+describe('task delivery evidence', () => {
+  it.each(['zh-CN', 'en-US'])('separates task closure, simulated review and external receipt in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const { calls, container, denyReview } = renderReport();
+    await screen.findByText(i18n.t('acceptance.statusCompleted'));
+    expect(screen.getByTestId('delivery-step-review').textContent).toContain(i18n.t('acceptance.simulatedReview'));
+    expect(screen.getByTestId('delivery-step-human').textContent).toBe(i18n.t('acceptance.statusNoRecord'));
+    expect(screen.getByTestId('delivery-step-business').textContent).toBe(i18n.t('acceptance.unconfirmed'));
+    expect(screen.getByTestId('delivery-step-external').textContent).toBe(i18n.t('acceptance.unconfirmed'));
+    expect(screen.queryByTestId('delivery-step-integration')).toBeNull();
+    expect(screen.getByRole('link', { name: i18n.t('activity.openOutcome') }).getAttribute('href'))
+      .toBe('/projects/P-001?tab=acceptance&work=T-101');
+    expect(calls.every(query => query.work_id === WORK.key)).toBe(true);
+    expect(container.textContent).not.toMatch(/private-|T-101|simulated_member_independent/);
+    expect(findForbiddenVisibleText(defaultVisibleText(container))).toEqual([]);
+    await denyReview();
+    await waitFor(() => expect(screen.queryByText(i18n.t('acceptance.statusCompleted'))).toBeNull());
+    expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe(i18n.t('acceptance.statusUnknown'));
+    expect(container.textContent).not.toMatch(/private-/);
+  });
+
+  it('shows explicit independent human approval without claiming business sign-off', async () => {
+    renderReport({ human: true });
+    await screen.findByText('已按约定结项');
+    expect(screen.getByTestId('delivery-step-human').textContent).toBe('已记录');
+    expect(screen.getByTestId('delivery-step-review').textContent).toContain('真人独立复核');
+    expect(screen.getByTestId('delivery-step-business').textContent).toBe('尚不能确认');
+  });
+
+  it('does not report a missing review when the snapshot omits some facts', async () => {
+    const { calls } = renderReport({ truncated: true });
+    await userEvent.setup().click(screen.getByRole('tab', { name: '评审与记录' }));
+    await screen.findByText(i18n.t('plan.detail.reviewRoundUnavailable'));
+    expect(screen.queryByText(i18n.t('plan.detail.reviewNotSubmitted'))).toBeNull();
+    expect(calls.some(query => query.op === 'review.inspect')).toBe(false);
+  });
+
+  it.each([
+    [{ receiptRound: 'earlier' }, '记录不一致'],
+    [{ oldContract: true }, '完成记录待核对'],
+  ] as const)('withholds a closure for conflicting or superseded approvals %o', async (options, message) => {
+    renderReport(options);
+    await screen.findByText(message);
+    expect(screen.queryByText('已按约定结项')).toBeNull();
+    expect(screen.queryByText('已记录人工批准')).toBeNull();
+  });
+
+  it('opens only the selected historical round, then reads the current round for progress', async () => {
+    const { calls } = renderReport({ requestedRound: 'older' });
+    await screen.findByTestId('plan-historical-review');
+    expect(screen.getByTestId('review-decision').textContent).toContain('模拟成员复核');
+    expect(screen.getByTestId('review-decision').textContent).toContain('未记录人工批准');
+    expect(screen.getByTestId('review-decision').textContent).toContain('Check the order number');
+    expect(calls.filter(query => query.op === 'review.inspect').map(query => query.review_round_id)).toEqual(['older']);
+    await userEvent.setup().click(screen.getByRole('tab', { name: '进展与验收' }));
+    await screen.findByText('已按约定结项');
+    expect(calls.some(query => query.review_round_id === 'current')).toBe(true);
+  });
 });
 
 describe('WorkDetailPanel structured waits, acceptance evidence, and lessons', () => {
@@ -106,7 +225,10 @@ describe('WorkDetailPanel structured waits, acceptance evidence, and lessons', (
                     ],
                   },
                 },
-                required_specs: [],
+                required_specs: [
+                  { path: 'docs/Search guide.md', sha256: 'a'.repeat(64) },
+                  { path: '/private/DOC-001.md', sha256: 'b'.repeat(64) },
+                ],
               },
             },
             freshness: FRESHNESS,
@@ -178,7 +300,7 @@ describe('WorkDetailPanel structured waits, acceptance evidence, and lessons', (
 
     const evidenceSection = screen.getByTestId('work-acceptance-evidence');
     expect(evidenceSection.textContent).toContain('已核验');
-    expect(evidenceSection.textContent).toContain('绑定检查通过且复核已批准');
+    expect(evidenceSection.textContent).toContain('这项标准的检查和复核均已通过');
     expect(evidenceSection.textContent).not.toContain('latency_bench');
     expect(evidenceSection.textContent).not.toContain('bound_checks_passed_and_review_approved');
     // Merged criterion should appear once (not duplicated between contract list and evidence list).
@@ -190,6 +312,9 @@ describe('WorkDetailPanel structured waits, acceptance evidence, and lessons', (
       '评审与记录',
     ]);
     expect(screen.queryByTestId('source-state-card')).toBeNull();
+    expect(screen.getByRole('link', { name: '查看项目资料' }).getAttribute('href')).toBe('/projects/P-001?tab=knowledge');
+    expect(screen.getAllByTestId('required-spec-name').map(item => item.textContent)).toEqual(['Search guide', '文档 2']);
+    expect(screen.getByTestId('work-required-specs').innerHTML).not.toMatch(/private|DOC-001/);
     expect(calls).not.toContain('lessons.list');
     expect(findForbiddenVisibleText(defaultVisibleText(document.body))).toEqual([]);
 

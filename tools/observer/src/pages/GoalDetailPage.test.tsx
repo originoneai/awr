@@ -265,11 +265,12 @@ describe('GoalDetailPage', () => {
     const sourceLink = screen.getByTestId('goal-source-pointer');
     expect(sourceLink.getAttribute('href')).toBe('/documents/GOALS?scope=demo&path=GOALS.md');
 
-    // In-progress task (T-102) sorts ahead of verified/completed task (T-101).
+    // Completed alone is not proof of verification.
+    expect(screen.getByTestId('goal-fact-verified').textContent).toContain('0 / 2');
     const firstTaskLink = screen.getByTestId('goal-task-link-0');
-    expect(firstTaskLink.getAttribute('href')).toBe('/tasks/T-102?scope=demo');
+    expect(firstTaskLink.getAttribute('href')).toBe('/tasks/T-101?scope=demo');
     const secondTaskLink = screen.getByTestId('goal-task-link-1');
-    expect(secondTaskLink.getAttribute('href')).toBe('/tasks/T-101?scope=demo');
+    expect(secondTaskLink.getAttribute('href')).toBe('/tasks/T-102?scope=demo');
 
     const axeResults = await axe(container, { rules: { 'color-contrast': { enabled: false } } });
     expect(axeResults).toHaveNoViolations();
@@ -300,6 +301,20 @@ describe('GoalDetailPage', () => {
 
     await user.click(screen.getByRole('button', { name: /Load more tasks/ }));
     await waitFor(() => expect(page.textContent).toContain('Final verification task'));
+    expect(screen.queryByRole('button', { name: /Load more tasks/ })).toBeNull();
+    expect(screen.queryByTestId('goal-fact-verified')).toBeNull();
+  });
+
+  it('keeps previously loaded tasks when a continuation belongs to a different version', async () => {
+    const changed = structuredClone(LIVE_GOAL_INSPECT_PAGE_2);
+    changed.result.data.as_of.project_revision = '5';
+    setupGoalMock({ goalInspect: (query) => json(query.cursor ? changed : LIVE_GOAL_INSPECT) });
+    renderApp('/goals/ship?scope=demo');
+    await userEvent.click(await screen.findByRole('button', { name: i18n.t('goalDetail.loadMoreTasks') }));
+    expect(await screen.findByText(i18n.t('projectViews.goalPageFailed'))).toBeTruthy();
+    expect(screen.getByText('Visible task')).toBeTruthy();
+    expect(screen.queryByText('Final verification task')).toBeNull();
+    expect(screen.queryByTestId('goal-fact-verified')).toBeNull();
   });
 
   it('shows retired/orphan warning and uncovered warning accurately', async () => {

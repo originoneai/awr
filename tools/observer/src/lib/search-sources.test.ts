@@ -57,6 +57,7 @@ describe('search source adaptation', () => {
     const index = buildSearchIndex(sources);
     expect(searchIndex(index, '未返回的无权任务')).toEqual([]);
     expect(searchIndex(index, '授权任务')).toHaveLength(1);
+    expect(index.items.find((entry) => entry.kind === 'task')?.path).toBe('/tasks/authorized?scope=demo');
     expect(index.items.some((entry) => entry.title === '未返回的无权任务')).toBe(false);
     expect(index.items.filter((entry) => entry.kind === 'project')).toHaveLength(2);
   });

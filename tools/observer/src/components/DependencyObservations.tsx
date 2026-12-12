@@ -1,25 +1,29 @@
 import { useQuery } from '@tanstack/react-query';
-import { Alert, Button, Card, Col, Descriptions, Empty, Flex, List, Row, Space, Spin, Tag, Typography, theme } from 'antd';
+import { Alert, Button, Card, Col, Descriptions, Flex, List, Row, Space, Spin, Tag, Typography } from 'antd';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
-import { workLabel } from '../core/observation';
+import { readsAsName, workLabel } from '../core/observation';
+import type { OverviewInput } from '../core/overview';
 import { isAuthError } from '../lib/api';
 import { dependenciesQueryOptions } from '../lib/collaboration';
+import { useProjectNavigation } from '../lib/project-navigation';
 import { useRevocation } from '../lib/revocation';
+import { taskPath } from '../lib/task-path';
 import type { DependencyObservation, DependencyVersion } from '../lib/types';
 import { RecordedTime } from './RecordedTime';
 import { FreshnessBadge } from './FreshnessBadge';
 import { ObservationForbidden } from './states';
 
 export function sameDelivery(left: DependencyVersion | null, right: DependencyVersion | null) {
-  return Boolean(left?.receipt_id && right?.receipt_id
-    && left.receipt_id === right.receipt_id && left.contract_hash === right.contract_hash);
+  if (!left?.receipt_id || !right?.receipt_id || !left.contract_hash || !right.contract_hash) return null;
+  return left.receipt_id === right.receipt_id && left.contract_hash === right.contract_hash;
 }
 
 /** Version relationships are product facts. Exact identities remain in service records. */
 export function DependencyDetails({ item, project }: { item: DependencyObservation; project: string }) {
   const { t, i18n } = useTranslation();
+  const { detailState } = useProjectNavigation(project);
   function versionLabel(field: 'required_version' | 'available_version' | 'adopted_version' | 'consumed_version') {
     if (!item[field]) {
       if (item.missing[field] === 'permission_restricted') return t('collaboration.restricted');
@@ -29,8 +33,14 @@ export function DependencyDetails({ item, project }: { item: DependencyObservati
     }
     if (field === 'required_version') return t(item.version_policy === 'fixed_delivery' ? 'collaboration.pinnedRequirement' : 'collaboration.currentRequirement');
     if (field === 'available_version') return t('collaboration.acceptedDelivery');
-    if (field === 'adopted_version') return t(sameDelivery(item.adopted_version, item.available_version) ? 'collaboration.matchesAvailable' : 'collaboration.otherDelivery');
-    return t(sameDelivery(item.consumed_version, item.adopted_version) ? 'collaboration.matchesAdopted' : 'collaboration.otherInput');
+    if (field === 'adopted_version') {
+      const matches = sameDelivery(item.adopted_version, item.available_version);
+      return t(matches === null ? 'collaboration.adoptedUnavailable'
+        : matches ? 'collaboration.matchesAvailable' : 'collaboration.otherDelivery');
+    }
+    const matches = sameDelivery(item.consumed_version, item.adopted_version);
+    return t(matches === null ? 'collaboration.usedUnavailable'
+      : matches ? 'collaboration.matchesAdopted' : 'collaboration.otherInput');
   }
   const reasons = {
     permission_restricted: 'restricted', completion_unavailable: 'awaitingDelivery',
@@ -53,8 +63,8 @@ export function DependencyDetails({ item, project }: { item: DependencyObservati
     <Flex vertical gap={16}>
       <Descriptions size="small" column={1} items={[
         { key: 'provider', label: t('collaboration.provider'), children: item.provider_title
-          ? <Link to={`/tasks/${encodeURIComponent(item.provider_work_id)}?scope=${encodeURIComponent(project)}`}>{provider}</Link> : provider },
-        { key: 'consumer', label: t('collaboration.consumer'), children: <Link to={`/tasks/${encodeURIComponent(item.work_id)}?scope=${encodeURIComponent(project)}`}>{workLabel(item.work_title, { language: i18n.language, recordedTitle: true }).text}</Link> },
+          ? <Link state={detailState} to={taskPath(project, item.provider_work_id)}>{provider}</Link> : provider },
+        { key: 'consumer', label: t('collaboration.consumer'), children: <Link state={detailState} to={taskPath(project, item.work_id)}>{workLabel(item.work_title, { language: i18n.language, recordedTitle: true }).text}</Link> },
         { key: 'policy', label: t('collaboration.policy'), children: t(item.version_policy === 'fixed_delivery' ? 'collaboration.fixedPolicy' : 'collaboration.currentPolicy') },
         { key: 'review', label: t('collaboration.review'), children: t(`collaboration.${review}`) },
         { key: 'required', label: t('collaboration.required'), children: versionLabel('required_version') },
@@ -76,13 +86,16 @@ export function DependencyDetails({ item, project }: { item: DependencyObservati
 export function DependencyObservations({ project, workId = null }: { project: string; workId?: string | null }) {
   const { t, i18n } = useTranslation();
   const { revoked } = useRevocation();
-  const { token } = theme.useToken();
   const [cursors, setCursors] = useState<Array<string | null>>([null]);
   const [selected, setSelected] = useState<string | null>(null);
   const query = useQuery(dependenciesQueryOptions(project, workId, cursors.at(-1) ?? null, revoked));
   const data = query.data?.result.data;
   const keyOf = (item: DependencyObservation) => JSON.stringify([item.work_id, item.provider_work_id]);
-  const current = data?.items.find((item) => keyOf(item) === selected) ?? data?.items[0];
+  const current = selected == null ? data?.items[0] : data?.items.find((item) => keyOf(item) === selected);
+  const changePage = (next: Array<string | null>) => {
+    setSelected(null);
+    setCursors(next);
+  };
   const refresh = () => cursors.length > 1 ? setCursors([null]) : void query.refetch();
   if (revoked || isAuthError(query.error)) return <ObservationForbidden />;
 
@@ -90,8 +103,9 @@ export function DependencyObservations({ project, workId = null }: { project: st
     {query.isPending ? <Spin aria-label={t('common.loading')} /> : null}
     {query.error ? <Alert type="warning" showIcon message={t('collaboration.dependenciesFailed')} description={t('collaboration.recover')} /> : null}
     {!query.error && data ? <>
-      <Typography.Text type="secondary">{t('collaboration.visibleDependencies', { count: data.total })}</Typography.Text>
-      {data.items.length === 0 ? <Empty description={t('collaboration.noDependencies')} /> : <Row gutter={[16, 16]}>
+      {data.total > 0 ? <Typography.Text type="secondary">{t('collaboration.visibleDependencies', { count: data.total })}</Typography.Text> : null}
+      {selected && !current ? <Typography.Text type="warning">{t('collaboration.selectionChanged')}</Typography.Text> : null}
+      {data.total === 0 && !data.next_cursor ? <Typography.Text>{t('collaboration.noDependencies')}</Typography.Text> : <Row gutter={[16, 16]}>
         <Col xs={24} xl={12}>
           <List dataSource={data.items} rowKey={keyOf} renderItem={(item) => <List.Item>
             <Flex vertical gap={4} style={{ width: '100%', minWidth: 0 }}>
@@ -99,7 +113,7 @@ export function DependencyObservations({ project, workId = null }: { project: st
                 aria-label={`${workLabel(item.work_title, { language: i18n.language, recordedTitle: true }).text} · ${t('collaboration.dependsOn', {
                   name: item.provider_title ? workLabel(item.provider_title, { language: i18n.language, recordedTitle: true }).text : t('collaboration.restrictedWork'),
                 })}`} onClick={() => setSelected(keyOf(item))}
-                style={{ height: 'auto', minHeight: token.controlHeight, whiteSpace: 'normal', textAlign: 'start', justifyContent: 'start' }}>
+                style={{ height: 'auto', minHeight: 44, whiteSpace: 'normal', textAlign: 'start', justifyContent: 'start' }}>
                 {workLabel(item.work_title, { language: i18n.language, recordedTitle: true }).text}
               </Button>
               <Typography.Text type="secondary">{t('collaboration.dependsOn', {
@@ -117,9 +131,52 @@ export function DependencyObservations({ project, workId = null }: { project: st
       {query.data?.freshness ? <FreshnessBadge freshness={query.data.freshness} /> : null}
     </> : null}
     <Space wrap>
-      {cursors.length > 1 ? <Button onClick={() => setCursors(cursors.slice(0, -1))}>{t('plan.observation.previous')}</Button> : null}
-      {!query.error && data?.next_cursor ? <Button onClick={() => setCursors([...cursors, data.next_cursor])}>{t('plan.observation.next')}</Button> : null}
-      <Button aria-label={t('collaboration.refresh')} loading={query.isFetching} onClick={refresh}>{t('collaboration.refresh')}</Button>
+      {cursors.length > 1 ? <Button onClick={() => changePage(cursors.slice(0, -1))}>{t('plan.observation.previous')}</Button> : null}
+      {!query.error && data?.next_cursor ? <Button onClick={() => changePage([...cursors, data.next_cursor])}>{t('plan.observation.next')}</Button> : null}
+      {query.isError ? <Button loading={query.isFetching} onClick={refresh}>{t('collaboration.refresh')}</Button> : null}
     </Space>
   </Flex>;
+}
+
+/** A work-scoped dependency read covers inputs only. Reverse the already-authorized project edges for consumers. */
+export function DownstreamObservations({ project, workId, input }: {
+  project: string;
+  workId: string;
+  input?: Pick<OverviewInput, 'tasks' | 'dependencies' | 'members'>;
+}) {
+  const { t, i18n } = useTranslation();
+  const { detailState } = useProjectNavigation(project);
+  const dependencies = input?.dependencies;
+  const tasks = new Map(input?.tasks.coverage === 'unread' ? [] : input?.tasks.items
+    .filter(task => !task.projectId || task.projectId === project).map(task => [task.id, task]));
+  const people = new Map(input?.members.coverage === 'unread' ? [] : input?.members.items.map(person => [person.personId, person.displayName]));
+  const consumers = dependencies && dependencies.coverage !== 'unread'
+    ? dependencies.items.filter(edge => edge.providerTaskId === workId) : [];
+  const partial = dependencies?.coverage !== 'complete' || consumers.some(edge => !edge.consumerTaskId || !tasks.has(edge.consumerTaskId));
+  if (!partial && consumers.length === 0) return null;
+  return <section className="work-detail-section" data-testid="work-downstream">
+    <h2 className="work-detail-section-title">{t('acceptance.downstream')}</h2>
+    {partial ? <Typography.Text type="secondary">{t('collaboration.downstreamPartial')}</Typography.Text> : null}
+    <ul className="work-detail-list">
+      {consumers.map((edge) => {
+        const consumer = edge.consumerTaskId ? tasks.get(edge.consumerTaskId) : undefined;
+        if (!consumer?.id) return null;
+        const owner = consumer.ownerPersonId ? people.get(consumer.ownerPersonId) : null;
+        const title = consumer.title && consumer.title !== consumer.id
+          ? workLabel(consumer.title, { language: i18n.language, recordedTitle: true }).text : t('acceptance.relatedWork');
+        return <li key={consumer.id} className="work-detail-list-item">
+          <div className="work-detail-list-row">
+            <Link state={detailState} to={taskPath(project, consumer.id)}>{title}</Link>
+            <Typography.Text type={edge.satisfied === false ? 'warning' : 'secondary'}>
+              {t(edge.satisfied === true ? 'collaboration.deliveryAvailable'
+                : edge.satisfied === false ? 'collaboration.needsAttention' : 'collaboration.unavailable')}
+            </Typography.Text>
+          </div>
+          {owner && readsAsName(owner) && owner !== consumer.ownerPersonId ? (
+            <Typography.Text type="secondary">{t('acceptance.responsible', { name: owner })}</Typography.Text>
+          ) : null}
+        </li>;
+      })}
+    </ul>
+  </section>;
 }

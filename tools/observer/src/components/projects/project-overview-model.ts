@@ -554,7 +554,12 @@ export function deriveProjectOverview({
     };
   }
 
-  const latestUpdate = recentUpdates.items[0] ?? null;
+  const currentUpdate = listItem.updateId
+    ? rawUpdates?.items?.find((update) => update.id === listItem.updateId)
+    : undefined;
+  const latestUpdate = currentUpdate
+    ? normalizeUpdate(currentUpdate, members, nowUnixMs)
+    : recentUpdates.items[0] ?? null;
   let verdictKind: ProjectOverviewVerdict['kind'];
   if (orderingIncomparable || listItem.summary.kind === 'unknown') {
     verdictKind = 'unknown';

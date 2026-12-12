@@ -1,632 +1,346 @@
+// @vitest-environment-options {"url":"https://team.example/"}
 import { createHash } from 'node:crypto';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import i18n from '../i18n';
+import { shareableProjectLink } from '../lib/connection-links';
 import { findHumanLanguageViolations } from '../lib/human-language-guard';
+import type { Invitation } from '../lib/member-invitation';
 import { RevocationProvider } from '../lib/revocation';
+import { mockViewport } from '../test-utils';
 import { MemberInviteButton } from './MemberInviteButton';
 
-const STATE_DIGEST_1 = '1'.repeat(64);
-const PLAN_DIGEST_1 = '2'.repeat(64);
-const STATE_DIGEST_2 = '3'.repeat(64);
-const PLAN_DIGEST_2 = '4'.repeat(64);
+const STREAMS = [
+  { id: '01WS0000000000000000000001', external_key: 'backend', authority_version: '3', write: true },
+  { id: '01WS0000000000000000000002', external_key: 'frontend', authority_version: '2', write: false },
+];
+const identity = { role: 'project_admin', actor_id: 'private_admin', client_id: 'private_device', can_manage_members: true };
+const overview = { ok: true, project: 'alpha', identity, workstreams: STREAMS.map((item) => ({ ...item, title: item.external_key + ' team' })) };
+const existing = { actor_id: 'existing_member', display_name: 'Dave Lin', clients: [], clients_truncated: false };
 
-const LIVE_OVERVIEW = {
-  ok: true,
-  project: 'alpha',
-  mcp_url: 'https://team.example/v1/projects/alpha/mcp',
-  works: [],
-  workstreams: [
-    { id: '01WS0000000000000000000001', external_key: 'backend', title: 'Backend stream' },
-    { id: '01WS0000000000000000000002', external_key: 'frontend', title: 'Frontend stream' },
-  ],
-  coverage: {
-    scope: { status: 'succeeded' },
-    streams: [],
-    works_enumerated: 0,
-    works_total: 0,
-    succeeded: 0,
-    failed: 0,
-    truncated: false,
-  },
-  freshness: {
-    report_received: { status: 'not_measured' },
-    authoritative: { status: 'not_measured' },
-    page_read: { status: 'measured', at_unix_ms: 1761840000000 },
-  },
-};
-
-function renderInviteButton(projectKey: string | null = 'alpha') {
-  const queryClient = new QueryClient({
-    defaultOptions: {
-      queries: { retry: false },
-    },
-  });
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <RevocationProvider>
-        <MemberInviteButton projectKey={projectKey} />
-      </RevocationProvider>
-    </QueryClientProvider>,
-  );
+type Request = Invitation['request'];
+interface Scenario {
+  management?: boolean;
+  denied?: boolean;
+  demo?: boolean;
+  previewMismatch?: boolean;
+  previewExisting?: boolean;
+  duplicateOnPage?: number;
+  conflict?: 'refresh' | 'lost';
+  outcome?: 'unknown' | 'committed' | 'mismatch';
+  receiptMismatch?: boolean;
+  empty?: boolean;
+  repeatedTitle?: boolean;
 }
 
-function assertDialogHumanLanguageClean(dialog: HTMLElement) {
-  const clone = dialog.cloneNode(true) as HTMLElement;
-  clone.querySelectorAll('[data-invite-command]').forEach((node) => node.remove());
-  expect(findHumanLanguageViolations(clone)).toEqual([]);
-  const text = clone.textContent ?? '';
-  expect(text).not.toContain('PostgreSQL');
-  expect(text).not.toContain('access.manage_project');
-  expect(text).not.toContain('state_digest');
-  expect(text).not.toContain('plan_digest');
-  expect(text).not.toContain('Actor ID');
-  expect(text).not.toContain('Client ID');
+function fixture(options: Scenario = {}) {
+  const calls: Array<{ url: string; body: string; headers: Headers }> = [];
+  const plans: Request['plan'][] = [];
+  const applied: Request[] = [];
+  const checked: string[] = [];
+  let inspections = 0;
+  const demo = options.demo === true;
+  const failure = (code: string) => Response.json({ ok: false, error: { code, message: 'private_protocol_error' } });
+  const result = (data: object) => Response.json({ ok: true, data: { ...data, demo } });
+  const receipt = (request: Request) => ({
+    request_id: request.request_id,
+    plan_digest: request.expected_plan,
+    before_digest: request.expected_state,
+    project_id: 'private_project',
+    admin_actor_id: identity.actor_id,
+    admin_client_id: identity.client_id,
+    subject_actor_id: request.plan.subject.id,
+    subject_client_id: request.plan.subject_client_id,
+    state_basis: demo ? 'demo_simulation_only' : 'at_commit',
+  });
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const body = String(init?.body ?? '{}');
+    const request = JSON.parse(body);
+    calls.push({ url, body, headers: new Headers(init?.headers) });
+    if (url === '/api/team/access/inspect') {
+      inspections++;
+      if (options.denied) return failure('Forbidden');
+      const page = request.payload.cursor ? 2 : 1;
+      const workstreams = options.empty ? [] : options.repeatedTitle
+        ? STREAMS.map((stream) => ({ ...stream, title: 'Repeated scope' }))
+        : options.conflict && inspections > 1
+        ? options.conflict === 'lost' ? [STREAMS[1]] : [{ ...STREAMS[0], authority_version: '4' }, STREAMS[1]]
+        : STREAMS;
+      return result({ items: options.duplicateOnPage === page ? [existing] : [],
+        next_cursor: options.duplicateOnPage === 2 && page === 1 ? 'another_page' : null, workstreams });
+    }
+    if (url === '/api/team/access/preview') {
+      plans.push(request.plan);
+      const desired = structuredClone(request.plan);
+      if (desired.credential) delete desired.credential.secret_hash;
+      if (options.previewMismatch) desired.independent_review = true;
+      return result({
+        applied: false, desired,
+        current: { project_id: 'private_project', actor: options.previewExisting ? existing : null, membership: null, grants: [] },
+        state_digest: String(inspections).repeat(64),
+        plan_digest: 'b'.repeat(64),
+      });
+    }
+    if (url === '/api/team/access/apply') {
+      applied.push(request);
+      if (options.conflict && applied.length === 1) return failure('PreconditionsChanged');
+      if (options.outcome) return failure('BadGateway');
+      const record = receipt(request);
+      if (options.receiptMismatch) record.subject_client_id = 'different';
+      return result({ receipt: record });
+    }
+    if (url === '/api/team/access/outcome') {
+      checked.push(request.request_id);
+      if (options.outcome === 'unknown' || !options.outcome) return result({ outcome: 'unknown' });
+      const record = receipt(applied[0]);
+      if (options.outcome === 'mismatch') record.plan_digest = 'a'.repeat(64);
+      return result({ outcome: 'committed', receipt: record });
+    }
+    return failure('NoRoute');
+  }));
+  const user = userEvent.setup();
+  const write = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(['team', 'overview', 'alpha'], overview);
+  const button = (current: typeof identity) => <QueryClientProvider client={client}>
+    <RevocationProvider><MemberInviteButton projectKey="alpha" projectName="Store support" identity={current} /></RevocationProvider>
+  </QueryClientProvider>;
+  const mounted = render(button({ ...identity, can_manage_members: options.management !== false }));
+  async function open() {
+    await user.click(await screen.findByTestId('members-invite-btn'));
+  }
+  async function prepare(role = 'developer', name = '林晓') {
+    await open();
+    await user.type(await screen.findByLabelText(i18n.t('memberInvite.nameLabel')), name);
+    await user.click(screen.getByTestId('members-invite-role-' + role));
+    await user.click(screen.getByLabelText(/backend team/));
+    await user.click(screen.getByTestId('members-invite-preview-btn'));
+  }
+  async function confirm() {
+    await user.click(await screen.findByTestId('members-invite-confirm-btn'));
+  }
+  return { user, write, calls, plans, applied, checked, open, prepare, confirm, client, mounted, button };
 }
 
 afterEach(async () => {
-  await act(async () => {
-    await i18n.changeLanguage('zh-CN');
-  });
+  await act(() => i18n.changeLanguage('zh-CN'));
 });
 
-describe('MemberInviteButton', () => {
-  it('never calls /api/team/access/* automatically on mount', async () => {
-    const calls: Array<{ url: string; init?: RequestInit }> = [];
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      calls.push({ url, init });
-      if (url.startsWith('/api/team/overview')) {
-        return Response.json(LIVE_OVERVIEW);
-      }
-      return Response.json({ ok: true });
-    }));
-
-    renderInviteButton('alpha');
-    await waitFor(() => {
-      expect(calls.some((c) => c.url.startsWith('/api/team/overview'))).toBe(true);
+describe('inviting members with personal access', () => {
+  it.each(['http://team.example', 'https://localhost', 'https://local.localhost.', 'https://127.0.0.2', 'https://[::1]'])(
+    'withholds an insecure or local-only address %s', (origin) => {
+      expect(shareableProjectLink(origin, 'alpha')).toBeNull();
     });
-    expect(calls.some((c) => c.url.includes('/api/team/access'))).toBe(false);
+
+  it('directs a new member to their own team website when this viewer uses a bound identity', async () => {
+    const f = fixture();
+    f.client.setQueryData(['team', 'projects'], { browser_access: false });
+    await f.prepare();
+    await f.confirm();
+    await screen.findByText(i18n.t('memberInvite.openTeamPage', { project: 'Store support' }));
+    expect(screen.queryByTestId('members-invite-link')).toBeNull();
+    expect(screen.getByTestId('members-invite-access')).toBeTruthy();
+    expect(f.write).not.toHaveBeenCalled();
   });
 
-  it('completes the live 2-step preview-and-apply flow cleanly with zero protocol leaks and clears secrets on close', async () => {
-    const calls: Array<{ url: string; method?: string; headers?: Record<string, string>; rawBody?: string }> = [];
+  it('requires verified management access before showing the entry and does not inspect members on mount', async () => {
+    const f = fixture({ management: false });
+    f.mounted.rerender(f.button(identity));
+    expect(screen.getByTestId('members-invite-btn')).toBeTruthy();
+    f.mounted.rerender(f.button({ ...identity, can_manage_members: false }));
+    expect(screen.queryByTestId('members-invite-btn')).toBeNull();
+    expect(f.calls.some((call) => call.url.includes('/access/'))).toBe(false);
+  });
 
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const rawBody = typeof init?.body === 'string' ? init.body : undefined;
-      calls.push({
-        url,
-        method: init?.method,
-        headers: init?.headers as Record<string, string> | undefined,
-        rawBody,
-      });
-
-      if (url.startsWith('/api/team/overview')) {
-        return Response.json(LIVE_OVERVIEW);
+  it.each(['zh-CN', 'en-US'])('issues scoped temporary access separately from a safe project link on mobile in %s', async (language) => {
+    const viewport = mockViewport(390);
+    await act(() => i18n.changeLanguage(language));
+    try {
+      const before = Date.now();
+      const f = fixture();
+      await f.prepare('developer', '林晓');
+      const summary = await screen.findByTestId('members-invite-preview-summary');
+      expect(summary.textContent).toContain('林晓');
+      expect(summary.textContent).toContain('backend team');
+      expect(summary.textContent).not.toContain('frontend team');
+      expect(screen.getByRole('dialog').textContent).toContain('Store support');
+      expect(f.applied).toHaveLength(0);
+      expect(f.write).not.toHaveBeenCalled();
+      expect(findHumanLanguageViolations(screen.getByRole('dialog'))).toEqual([]);
+      await f.confirm();
+      await f.user.click(await screen.findByTestId('members-invite-link'));
+      expect(f.write).toHaveBeenCalledWith(window.location.origin + '/agent-connect?scope=alpha');
+      await f.user.click(screen.getByTestId('members-invite-access'));
+      const access = f.write.mock.calls[1][0];
+      const request = f.applied[0];
+      expect(request.project).toBe('alpha');
+      expect(request.plan).toEqual(f.plans[0]);
+      expect(request.expected_state).toBe('1'.repeat(64));
+      expect(request.expected_plan).toBe('b'.repeat(64));
+      expect(request.plan.credential_project_scoped).toBe(true);
+      expect(request.plan.credential?.expires_at_unix_ms).toBeGreaterThan(before);
+      expect(request.plan.credential?.expires_at_unix_ms).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
+      expect(request.plan.credential?.secret_hash).toBe('sha256:' + createHash('sha256').update('awr-team-credential-v1:' + access).digest('hex'));
+      expect(request.plan.credential?.id).toBe(access.split('.')[1]);
+      expect(request.plan.subject.id).toMatch(/^member-[a-f0-9]{32}$/);
+      expect(request.plan.subject.id).not.toEqual(request.plan.subject_client_id);
+      expect(request.plan.grants).toEqual([{
+        workstream_id: STREAMS[0].id, authority_version: '3', read: true, write: true, manage: false, attest_execution: false, reconcile_execution: false,
+      }]);
+      for (const call of f.calls) {
+        if (call.url.includes('/access/')) expect(call.headers.get('x-awr-observer')).toBe('1');
+        expect(call.url + call.body + JSON.stringify([...call.headers.entries()])).not.toContain(access);
       }
-      if (url === '/api/team/access/inspect') {
-        return Response.json({
-          ok: true,
-          data: {
-            items: [],
-            next_cursor: null,
-            workstreams: [
-              { id: '01WS0000000000000000000001', external_key: 'backend', authority_version: '3', write: true },
-              { id: '01WS0000000000000000000002', external_key: 'frontend', authority_version: '2', write: true },
-            ],
-            actor_id: 'admin',
-            raw_secrets_in_response: false,
-          },
-        });
-      }
-      if (url === '/api/team/access/preview') {
-        const body = JSON.parse(rawBody || '{}');
-        return Response.json({
-          ok: true,
-          data: {
-            applied: false,
-            state_digest: STATE_DIGEST_1,
-            plan_digest: PLAN_DIGEST_1,
-            current: { actor: null, membership: null, grants: [], credentials: [] },
-            desired: {
-              ...body.plan,
-              credential: { id: body.plan.credential.id, expires_at_unix_ms: null },
-            },
-            raw_secrets_in_response: false,
-          },
-        });
-      }
-      if (url === '/api/team/access/apply') {
-        const body = JSON.parse(rawBody || '{}');
-        return Response.json({
-          ok: true,
-          data: {
-            replayed: false,
-            receipt: {
-              request_id: body.request_id,
-              project_revision: '42',
-              subject_actor_id: body.plan.subject.id,
-              subject_client_id: body.plan.subject_client_id,
-            },
-            raw_secrets_in_response: false,
-          },
-        });
-      }
-      return Response.json({ ok: false, error: { code: 'NoRoute' } });
-    }));
+      expect(findHumanLanguageViolations(screen.getByRole('dialog'))).toEqual([]);
+      expect(document.body.innerHTML).not.toContain(access);
+      expect(JSON.stringify(f.client.getQueriesData({}))).not.toContain(access);
+      expect(document.body.textContent).not.toMatch(/awr team join|AWR_TEAM_TOKEN|private_project/);
+      await f.user.click(screen.getByTestId('members-invite-done-btn'));
+      expect(screen.queryByTestId('members-invite-access')).toBeNull();
+      await f.open();
+      expect((await screen.findByLabelText(i18n.t('memberInvite.nameLabel')) as HTMLInputElement).value).toBe('');
+      expect(screen.queryByTestId('members-invite-access')).toBeNull();
+    } finally {
+      viewport.restore();
+    }
+  });
 
-    const user = userEvent.setup();
-    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
-    renderInviteButton('alpha');
-
-    await user.click(screen.getByTestId('members-invite-btn'));
-
-    // Wait for inspect to populate workstreams.
-    await screen.findByText('Backend stream');
-    expect(screen.getByText('Frontend stream')).toBeTruthy();
-
-    const dialog = document.querySelector('dialog.member-invite-dialog') as HTMLElement;
-    assertDialogHumanLanguageClean(dialog);
-
-    // Uncheck frontend so only backend is granted.
-    await user.click(screen.getByLabelText(/Frontend stream/));
-
-    // Configure member details with human-first name + optional advanced identifier.
-    await user.type(screen.getByLabelText(/成员姓名/), 'Dave Lin');
-    await user.click(screen.getByTestId('members-invite-advanced-toggle'));
-    await user.type(screen.getByLabelText(/成员账号标识/), 'dave');
-    await user.click(screen.getByTestId('members-invite-role-developer'));
-
-    // Step 1 -> Step 2 (preview).
-    await user.click(screen.getByTestId('members-invite-preview-btn'));
+  it.each([
+    ['supervisor', 'maintainer', true],
+    ['observer', 'reader', false],
+    ['reviewer', 'reviewer', false],
+  ] as const)('keeps %s within the previewed grants without independent review', async (role, template, write) => {
+    const f = fixture();
+    await f.prepare(role);
     const summary = await screen.findByTestId('members-invite-preview-summary');
-    assertDialogHumanLanguageClean(dialog);
-    expect(summary.textContent).toContain('Dave Lin');
-    expect(summary.textContent).toContain('开发');
-    expect(summary.textContent).toContain('Backend stream');
-    expect(summary.textContent).not.toContain('11111111');
-    expect(summary.textContent).not.toContain('22222222');
-    expect(summary.textContent).not.toContain('inv_dave_');
+    expect(summary.textContent).toContain(i18n.t(`memberInvite.roles.${role}.summary`));
+    expect(f.plans[0]).toMatchObject({ role: template, business_roles: [role], independent_review: false,
+      grants: [expect.objectContaining({ write, manage: false })] });
+    expect(f.plans[0].assignment_grant).toBe(role === 'supervisor' ? true : undefined);
+    if (role === 'reviewer') expect(summary.textContent).toContain('不授予独立复核决定权');
+  });
 
-    // Step 2 -> Step 3 (apply).
-    await user.click(screen.getByTestId('members-invite-confirm-btn'));
-    const commandNode = await screen.findByTestId('members-invite-command');
-    expect(screen.getByTestId('members-invite-onetime-warning')).toBeTruthy();
-    assertDialogHumanLanguageClean(dialog);
-    expect(dialog.textContent).not.toContain('项目版本');
-
-    const commandText = commandNode.textContent || '';
-    const match = /^AWR_TEAM_TOKEN=(awr1\.([A-Za-z0-9_-]+)\.([0-9a-f]{64})) awr team join "([^"]+)"$/.exec(commandText);
-    expect(match, `unexpected command format: ${commandText}`).not.toBeNull();
-    const realBearer = match![1];
-    const credId = match![2];
-    const secretHex = match![3];
-    const joinUrl = new URL(match![4]);
-
-    expect(joinUrl.origin + joinUrl.pathname).toBe('https://team.example/v1/projects/alpha/mcp');
-    expect(joinUrl.searchParams.get('actor_id')).toBe('dave');
-    expect(joinUrl.searchParams.get('client_id')).toBe('dave-cli');
-    expect(joinUrl.searchParams.get('workstream_id')).toBe('01WS0000000000000000000001');
-
-    // Verify SHA-256 hash sent to preview and apply matches awr-team-credential-v1:<bearer> exactly.
-    const expectedHash = `sha256:${createHash('sha256').update(`awr-team-credential-v1:${realBearer}`).digest('hex')}`;
-    const previewCall = calls.find((c) => c.url === '/api/team/access/preview');
-    const applyCall = calls.find((c) => c.url === '/api/team/access/apply');
-    expect(previewCall).toBeDefined();
-    expect(applyCall).toBeDefined();
-    expect(previewCall?.headers?.['x-awr-observer']).toBe('1');
-    expect(applyCall?.headers?.['x-awr-observer']).toBe('1');
-
-    const previewPayload = JSON.parse(previewCall!.rawBody!);
-    const applyPayload = JSON.parse(applyCall!.rawBody!);
-    expect(previewPayload.plan.credential.id).toBe(credId);
-    expect(previewPayload.plan.credential.secret_hash).toBe(expectedHash);
-    expect(previewPayload.plan.credential_project_scoped).toBe(true);
-    expect(previewPayload.plan.grants).toEqual([
-      {
-        workstream_id: '01WS0000000000000000000001',
-        authority_version: '3',
-        read: true,
-        write: true,
-        manage: false,
-        attest_execution: false,
-        reconcile_execution: false,
-      },
-    ]);
-    expect(applyPayload.expected_state).toBe(STATE_DIGEST_1);
-    expect(applyPayload.expected_plan).toBe(PLAN_DIGEST_1);
-    expect(applyPayload.request_id).toMatch(/^inv_req_[0-9a-f]{24}$/);
-    expect(applyPayload.plan).toEqual(previewPayload.plan);
-
-    // CRITICAL SECURITY CHECK: plaintext bearer and secret hex must NEVER appear in any HTTP call.
-    for (const call of calls) {
-      expect(call.rawBody ?? '').not.toContain(realBearer);
-      expect(call.rawBody ?? '').not.toContain(secretHex);
-      expect(JSON.stringify(call.headers ?? {})).not.toContain(realBearer);
-      expect(JSON.stringify(call.headers ?? {})).not.toContain(secretHex);
+  it.each([1, 2])('uses the existing account path instead of inviting a matching name on page %i', async (duplicateOnPage) => {
+    const f = fixture({ duplicateOnPage });
+    await f.open();
+    await f.user.type(await screen.findByLabelText('成员姓名'), 'dave lin');
+    if (duplicateOnPage === 2) {
+      await f.user.click(screen.getByLabelText(/backend team/));
+      await f.user.click(screen.getByTestId('members-invite-preview-btn'));
     }
-
-    // One-click copy writes the exact command.
-    await user.click(screen.getByTestId('members-invite-copy-btn'));
-    expect(writeText).toHaveBeenCalledWith(commandText);
-    expect(screen.getByTestId('members-invite-copy-btn').textContent).toContain('已复制');
-
-    // Closing the dialog wipes plaintext token from state and DOM.
-    await user.click(screen.getByTestId('members-invite-done-btn'));
-    expect(screen.queryByTestId('members-invite-command')).toBeNull();
-    expect(document.body.textContent ?? '').not.toContain(realBearer);
-
-    // Reopening starts clean on Step 1 without any leaked command or token.
-    await user.click(screen.getByTestId('members-invite-btn'));
-    await screen.findByLabelText(/成员姓名/);
-    expect(screen.queryByTestId('members-invite-command')).toBeNull();
-    expect(document.body.textContent ?? '').not.toContain(realBearer);
+    await f.user.click(await screen.findByTestId('members-invite-link'));
+    expect(f.write).toHaveBeenCalledWith(window.location.origin + '/agent-connect?scope=alpha');
+    expect(f.plans).toHaveLength(0);
+    expect(f.applied).toHaveLength(0);
+    expect(screen.queryByTestId('members-invite-access')).toBeNull();
   });
 
-  it('derives valid actor_id for CJK names automatically without opening advanced options', async () => {
-    const previewPlans: Array<Record<string, unknown>> = [];
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.startsWith('/api/team/overview')) return Response.json(LIVE_OVERVIEW);
-      if (url === '/api/team/access/inspect') {
-        return Response.json({
-          ok: true,
-          data: {
-            workstreams: [
-              { id: '01WS0000000000000000000001', external_key: 'backend', authority_version: '1', write: true },
-            ],
-          },
-        });
-      }
-      if (url === '/api/team/access/preview') {
-        const body = JSON.parse(String(init?.body || '{}'));
-        previewPlans.push(body.plan);
-        return Response.json({
-          ok: true,
-          data: {
-            applied: false,
-            state_digest: STATE_DIGEST_1,
-            plan_digest: PLAN_DIGEST_1,
-            current: { actor: null, membership: null, grants: [] },
-            desired: body.plan,
-          },
-        });
-      }
-      return Response.json({ ok: true });
-    }));
-
-    const user = userEvent.setup();
-    renderInviteButton('alpha');
-    await user.click(screen.getByTestId('members-invite-btn'));
-    await screen.findByText(/Backend stream/);
-
-    await user.type(screen.getByLabelText(/成员姓名/), '张伟');
-    await user.click(screen.getByTestId('members-invite-preview-btn'));
-    await screen.findByTestId('members-invite-preview-summary');
-
-    expect(previewPlans[0]).toMatchObject({
-      subject: {
-        id: expect.stringMatching(/^member-[0-9a-f]{6}$/),
-        display_name: '张伟',
-      },
-      subject_client_id: expect.stringMatching(/^member-[0-9a-f]{6}-cli$/),
-    });
+  it.each([{ previewMismatch: true }, { previewExisting: true }])('rejects a changed or pre-existing subject in preview %o', async (options) => {
+    const f = fixture(options);
+    await f.prepare();
+    await screen.findByTestId('members-invite-error');
+    expect(screen.queryByTestId('members-invite-confirm-btn')).toBeNull();
+    expect(f.applied).toEqual([]);
   });
 
-  it('maps supervisor, observer, and reviewer roles to server-valid AdminAccessPlan fields', async () => {
-    const previewPlans: Array<Record<string, unknown>> = [];
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.startsWith('/api/team/overview')) return Response.json(LIVE_OVERVIEW);
-      if (url === '/api/team/access/inspect') {
-        return Response.json({
-          ok: true,
-          data: {
-            workstreams: [
-              { id: '01WS0000000000000000000001', external_key: 'backend', authority_version: '1', write: true },
-            ],
-          },
-        });
-      }
-      if (url === '/api/team/access/preview') {
-        const body = JSON.parse(String(init?.body || '{}'));
-        previewPlans.push(body.plan);
-        return Response.json({
-          ok: true,
-          data: {
-            applied: false,
-            state_digest: STATE_DIGEST_1,
-            plan_digest: PLAN_DIGEST_1,
-            current: { actor: null, membership: null, grants: [] },
-            desired: body.plan,
-          },
-        });
-      }
-      return Response.json({ ok: true });
-    }));
-
-    const user = userEvent.setup();
-    renderInviteButton('alpha');
-
-    for (const [name, role] of [
-      ['sup1', 'supervisor'],
-      ['obs1', 'observer'],
-      ['rev1', 'reviewer'],
-    ] as const) {
-      await user.click(screen.getByTestId('members-invite-btn'));
-      await screen.findByText(/Backend stream/);
-      await user.type(screen.getByLabelText(/成员姓名/), name);
-      await user.click(screen.getByTestId(`members-invite-role-${role}`));
-      await user.click(screen.getByTestId('members-invite-preview-btn'));
-      await screen.findByTestId('members-invite-preview-summary');
-      await user.click(screen.getByTestId('members-invite-close-btn'));
-    }
-
-    expect(previewPlans[0]).toMatchObject({
-      role: 'maintainer',
-      business_roles: ['supervisor'],
-      assignment_grant: true,
-      independent_review: false,
-      grants: [expect.objectContaining({ read: true, write: true, manage: false })],
-    });
-    expect(previewPlans[1]).toMatchObject({
-      role: 'reader',
-      business_roles: ['observer'],
-      independent_review: false,
-      grants: [expect.objectContaining({ read: true, write: false, manage: false })],
-    });
-    expect(previewPlans[2]).toMatchObject({
-      role: 'reviewer',
-      business_roles: ['reviewer'],
-      independent_review: false,
-      grants: [expect.objectContaining({ read: true, write: true, manage: false })],
-    });
-  });
-
-  it('clearly informs non-admin members in plain human language when Forbidden is returned', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.startsWith('/api/team/overview')) return Response.json(LIVE_OVERVIEW);
-      if (url === '/api/team/access/inspect') {
-        return Response.json({ ok: false, error: { code: 'Forbidden', message: 'access denied' } });
-      }
-      return Response.json({ ok: true });
-    }));
-
-    const user = userEvent.setup();
-    renderInviteButton('alpha');
-    await user.click(screen.getByTestId('members-invite-btn'));
-
-    const banner = await screen.findByTestId('members-invite-forbidden');
-    expect(banner.textContent).toContain('项目管理员');
-    expect(banner.textContent).not.toContain('access.manage_project');
-    assertDialogHumanLanguageClean(document.querySelector('dialog.member-invite-dialog') as HTMLElement);
+  it('shows the permission failure without exposing service diagnostics', async () => {
+    const f = fixture({ denied: true });
+    await f.open();
+    expect((await screen.findByTestId('members-invite-forbidden')).textContent).toContain('项目管理权限');
+    expect(document.body.textContent).not.toContain('private_protocol_error');
     expect(screen.queryByTestId('members-invite-preview-btn')).toBeNull();
   });
 
-  it('offers re-preview on state/revision conflict and recovers cleanly', async () => {
-    let inspectCount = 0;
-    let previewCount = 0;
-    let applyCount = 0;
-    const previewVersions: string[] = [];
-    const appliedExpectedStates: string[] = [];
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.startsWith('/api/team/overview')) return Response.json(LIVE_OVERVIEW);
-      if (url === '/api/team/access/inspect') {
-        inspectCount += 1;
-        return Response.json({
-          ok: true,
-          data: {
-            workstreams: [
-              { id: '01WS0000000000000000000001', external_key: 'backend', authority_version: String(inspectCount), write: true },
-            ],
-          },
-        });
-      }
-      if (url === '/api/team/access/preview') {
-        previewCount += 1;
-        const body = JSON.parse(String(init?.body || '{}'));
-        previewVersions.push(body.plan.grants[0].authority_version);
-        return Response.json({
-          ok: true,
-          data: {
-            applied: false,
-            state_digest: previewCount === 1 ? STATE_DIGEST_1 : STATE_DIGEST_2,
-            plan_digest: previewCount === 1 ? PLAN_DIGEST_1 : PLAN_DIGEST_2,
-            current: { actor: null, membership: null, grants: [] },
-            desired: body.plan,
-          },
-        });
-      }
-      if (url === '/api/team/access/apply') {
-        applyCount += 1;
-        const body = JSON.parse(String(init?.body || '{}'));
-        appliedExpectedStates.push(body.expected_state);
-        if (applyCount === 1) {
-          return Response.json({ ok: false, error: { code: 'StateMismatch', message: 'state changed' } });
-        }
-        return Response.json({
-          ok: true,
-          data: {
-            replayed: false,
-            receipt: { request_id: body.request_id, project_revision: '43' },
-          },
-        });
-      }
-      return Response.json({ ok: true });
-    }));
-
-    const user = userEvent.setup();
-    renderInviteButton('alpha');
-    await user.click(screen.getByTestId('members-invite-btn'));
-    await screen.findByText(/Backend stream/);
-    await user.type(screen.getByLabelText(/成员姓名/), 'eve');
-    await user.click(screen.getByTestId('members-invite-preview-btn'));
-    await screen.findByTestId('members-invite-preview-summary');
-
-    await user.click(screen.getByTestId('members-invite-confirm-btn'));
-    expect(await screen.findByTestId('members-invite-conflict')).toBeTruthy();
-
-    await user.click(screen.getByTestId('members-invite-repreview-btn'));
-    await waitFor(() => {
-      expect(previewVersions).toEqual(['1', '2']);
-    });
-
-    await user.click(screen.getByTestId('members-invite-confirm-btn'));
-    const command = await screen.findByTestId('members-invite-command');
-    expect(command.textContent).toMatch(/^AWR_TEAM_TOKEN=awr1\./);
-    expect(appliedExpectedStates).toEqual([STATE_DIGEST_1, STATE_DIGEST_2]);
+  it('does not create an account without a usable workstream', async () => {
+    const f = fixture({ empty: true });
+    await f.open();
+    const button = await screen.findByTestId('members-invite-preview-btn') as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(f.plans).toEqual([]);
   });
 
-  it('recovers an uncertain apply via /api/team/access/outcome', async () => {
-    let appliedRequestId = '';
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.startsWith('/api/team/overview')) return Response.json(LIVE_OVERVIEW);
-      if (url === '/api/team/access/inspect') {
-        return Response.json({
-          ok: true,
-          data: {
-            workstreams: [
-              { id: '01WS0000000000000000000001', external_key: 'backend', authority_version: '1', write: true },
-            ],
-          },
-        });
-      }
-      if (url === '/api/team/access/preview') {
-        const body = JSON.parse(String(init?.body || '{}'));
-        return Response.json({
-          ok: true,
-          data: {
-            applied: false,
-            state_digest: STATE_DIGEST_1,
-            plan_digest: PLAN_DIGEST_1,
-            current: { actor: null, membership: null, grants: [] },
-            desired: body.plan,
-          },
-        });
-      }
-      if (url === '/api/team/access/apply') {
-        appliedRequestId = JSON.parse(String(init?.body || '{}')).request_id;
-        return Response.json({ ok: false, error: { code: 'BadGateway', message: 'proxy timeout' } });
-      }
-      if (url === '/api/team/access/outcome') {
-        const body = JSON.parse(String(init?.body || '{}'));
-        expect(body.request_id).toBe(appliedRequestId);
-        return Response.json({
-          ok: true,
-          data: {
-            outcome: 'committed',
-            receipt: { request_id: body.request_id, project_revision: '44' },
-          },
-        });
-      }
-      return Response.json({ ok: true });
-    }));
-
-    const user = userEvent.setup();
-    renderInviteButton('alpha');
-    await user.click(screen.getByTestId('members-invite-btn'));
-    await screen.findByText(/Backend stream/);
-    await user.type(screen.getByLabelText(/成员姓名/), 'frank');
-    await user.click(screen.getByTestId('members-invite-preview-btn'));
-    await screen.findByTestId('members-invite-preview-summary');
-
-    await user.click(screen.getByTestId('members-invite-confirm-btn'));
-    const outcomeBtn = await screen.findByTestId('members-invite-outcome-btn');
-    await user.click(outcomeBtn);
-
-    const command = await screen.findByTestId('members-invite-command');
-    expect(command.textContent).toMatch(/^AWR_TEAM_TOKEN=awr1\./);
+  it('withholds actions for indistinguishable scope names', async () => {
+    const f = fixture({ repeatedTitle: true });
+    await f.open();
+    await screen.findByText(i18n.t('memberInvite.unclear'));
+    expect(screen.getAllByRole('checkbox').every((box) => (box as HTMLInputElement).disabled)).toBe(true);
+    expect((screen.getByTestId('members-invite-preview-btn') as HTMLButtonElement).disabled).toBe(true);
+    expect(f.plans).toEqual([]);
   });
 
-  it('shows an honest demo simulation banner in both zh-CN and en-US with zero human-language violations', async () => {
-    const requests: string[] = [];
-    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (typeof init?.body === 'string') requests.push(init.body);
-      if (url.startsWith('/api/team/overview')) {
-        return Response.json({ ...LIVE_OVERVIEW, mcp_url: undefined });
-      }
-      if (url === '/api/team/access/inspect') {
-        return Response.json({
-          ok: true,
-          demo: true,
-          persisted: false,
-          data: {
-            demo: true,
-            persisted: false,
-            workstreams: [
-              { id: '01DEMO00000000000000000001', external_key: 'main', title: 'Main workstream', authority_version: '1', write: true },
-            ],
-          },
-        });
-      }
-      if (url === '/api/team/access/preview') {
-        const body = JSON.parse(String(init?.body || '{}'));
-        return Response.json({
-          ok: true,
-          demo: true,
-          persisted: false,
-          data: {
-            applied: false,
-            demo: true,
-            persisted: false,
-            state_digest: STATE_DIGEST_1,
-            plan_digest: PLAN_DIGEST_1,
-            current: { actor: null, membership: null, grants: [] },
-            desired: body.plan,
-          },
-        });
-      }
-      if (url === '/api/team/access/apply') {
-        return Response.json({
-          ok: true,
-          demo: true,
-          persisted: false,
-          data: {
-            replayed: false,
-            demo: true,
-            persisted: false,
-            receipt: { state_basis: 'demo_simulation_only' },
-          },
-        });
-      }
-      return Response.json({ ok: true });
-    }));
-
-    const user = userEvent.setup();
-    await act(async () => {
-      await i18n.changeLanguage('en-US');
-    });
-    renderInviteButton('demo');
-    await user.click(screen.getByTestId('members-invite-btn'));
-
-    const demoBanner = await screen.findByTestId('members-invite-demo-banner');
-    expect(demoBanner.textContent).toContain('Demo mode');
-    expect(demoBanner.textContent).not.toContain('PostgreSQL');
-    const dialog = document.querySelector('dialog.member-invite-dialog') as HTMLElement;
-    assertDialogHumanLanguageClean(dialog);
-
-    await user.type(screen.getByLabelText(/Member name/), 'Guest User');
-    await user.click(screen.getByTestId('members-invite-preview-btn'));
+  it('requires a fresh preview and confirmation after the authority version changes', async () => {
+    const f = fixture({ conflict: 'refresh' });
+    await f.prepare();
+    await f.confirm();
+    await f.user.click(await screen.findByTestId('members-invite-repreview-btn'));
     await screen.findByTestId('members-invite-preview-summary');
-    assertDialogHumanLanguageClean(dialog);
+    expect(f.plans.map((plan) => plan.grants[0].authority_version)).toEqual(['3', '4']);
+    expect(f.applied).toHaveLength(1);
+    await f.confirm();
+    await screen.findByTestId('members-invite-access');
+    expect(f.applied[1].expected_state).toBe('2'.repeat(64));
+  });
 
-    await user.click(screen.getByTestId('members-invite-confirm-btn'));
-    const command = await screen.findByTestId('members-invite-command');
-    assertDialogHumanLanguageClean(dialog);
-    expect(command.textContent).toContain('AWR_TEAM_TOKEN=<DEMO_ONLY_NOT_ISSUED>');
-    expect(command.textContent).not.toContain('awr1.');
-    expect(screen.queryByTestId('members-invite-onetime-warning')).toBeNull();
-    expect(screen.getByTestId('members-invite-demo-banner')).toBeTruthy();
+  it('does not grant another scope when the selected workstream disappears', async () => {
+    const f = fixture({ conflict: 'lost' });
+    await f.prepare();
+    await f.confirm();
+    await f.user.click(await screen.findByTestId('members-invite-repreview-btn'));
+    expect(await screen.findByText(i18n.t('memberInvite.scopeChanged'))).toBeTruthy();
+    expect(f.plans).toHaveLength(1);
+    expect(f.applied).toHaveLength(1);
+    const remaining = screen.getByLabelText(/frontend team/) as HTMLInputElement;
+    expect(remaining.checked).toBe(false);
+    await f.user.click(remaining);
+    await f.user.click(screen.getByTestId('members-invite-preview-btn'));
+    await screen.findByTestId('members-invite-preview-summary');
+    expect(f.plans[1].grants).toMatchObject([{ workstream_id: STREAMS[1].id, write: false }]);
+    expect(f.applied).toHaveLength(1);
+  });
 
-    for (const raw of requests) {
-      expect(raw).not.toMatch(/awr1\.[A-Za-z0-9_-]+\.[0-9a-f]{64}/);
-    }
+  it('reconciles an uncertain write once, using the original request', async () => {
+    const f = fixture({ outcome: 'committed' });
+    await f.prepare();
+    await f.confirm();
+    await screen.findByTestId('members-invite-access');
+    expect(f.applied).toHaveLength(1);
+    expect(f.checked).toEqual([f.applied[0].request_id]);
+  });
+
+  it.each([{ outcome: 'unknown' }, { outcome: 'mismatch' }, { receiptMismatch: true }] as const)('withholds access when the original result is uncertain %o', async (options) => {
+    const f = fixture(options);
+    await f.prepare();
+    await f.confirm();
+    const check = await screen.findByTestId('members-invite-outcome-btn');
+    await waitFor(() => expect(f.checked.length).toBe(1));
+    await f.user.click(check);
+    await waitFor(() => expect(f.checked.length).toBe(2));
+    expect(f.applied).toHaveLength(1);
+    expect(screen.queryByTestId('members-invite-confirm-btn')).toBeNull();
+    expect(screen.queryByTestId('members-invite-access')).toBeNull();
+  });
+
+  it('removes delivery controls when the administrator changes', async () => {
+    const f = fixture();
+    await f.prepare();
+    await f.confirm();
+    await screen.findByTestId('members-invite-access');
+    f.mounted.rerender(f.button({ ...identity, client_id: 'other_client' }));
+    await waitFor(() => expect(screen.queryByTestId('members-invite-access')).toBeNull());
+    expect(f.write).not.toHaveBeenCalled();
+  });
+
+  it('does not create credentials or instructions in a demonstration', async () => {
+    const f = fixture({ demo: true });
+    await f.prepare();
+    await f.confirm();
+    await screen.findByText(i18n.t('memberInvite.demoDone'));
+    expect(f.applied[0].plan.credential).toBeNull();
+    expect(screen.queryByTestId('members-invite-link')).toBeNull();
+    expect(screen.queryByTestId('members-invite-access')).toBeNull();
+    expect(f.write).not.toHaveBeenCalled();
   });
 });

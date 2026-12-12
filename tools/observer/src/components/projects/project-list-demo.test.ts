@@ -67,10 +67,13 @@ describe('the canonical demo drives the project list with the prototype facts', 
     expect(items.filter((item) => item.late).map((item) => item.entry.key)).toEqual(['P-003']);
     const summary = summarizeProjects(items);
     expect(summary.all.count).toBe(4);
-    expect(summary.risk.count).toBe(1);
+    // The two projects without a current assessment make the total unknowable.
+    expect(summary.risk.count).toBeNull();
+    expect(summary.risk.items.map((item) => item.entry.key)).toEqual(['P-001']);
+    expect(summary.risk.unknownItems).toHaveLength(2);
     expect(summary.noUpdate.count).toBe(1);
     expect(summary.takeover.count).toBe(1);
-    for (const group of [summary.all, summary.risk, summary.noUpdate, summary.takeover]) {
+    for (const group of [summary.all, summary.noUpdate, summary.takeover]) {
       expect(group.unknownItems).toEqual([]);
     }
     // The aggregated freshness is measured on every plane after the clock decoupling.

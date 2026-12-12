@@ -27,17 +27,17 @@ afterEach(async () => {
 });
 
 describe('responsive navigation at 860px', () => {
-  it('uses a native select and top theme instead of the sider or a drawer', async () => {
+  it('keeps both destinations visible without opening a selector or drawer', async () => {
     setupNarrow();
-    const entry = await screen.findByRole<HTMLSelectElement>('combobox', { name: '页面' });
-    expect(entry.tagName).toBe('SELECT');
+    const nav = await screen.findByTestId('mobile-navigation');
+    expect(Array.from(nav.querySelectorAll('a')).map((a) => a.textContent)).toEqual(['我的工作', '项目']);
     expect(document.querySelector('.ant-layout-sider')).toBeNull();
     expect(document.querySelector('.ant-layout-sider-zero-width-trigger')).toBeNull();
     expect(document.querySelector('.ant-drawer')).toBeNull();
     const theme = screen.getByTestId('mobile-theme-toggle');
     const themeStyle = getComputedStyle(theme);
-    expect(themeStyle.width).toBe('var(--craft-shell-mobile-theme-button-size)');
-    expect(themeStyle.height).toBe('var(--craft-shell-mobile-theme-button-size)');
+    expect(themeStyle.width).toBe('max(44px, var(--craft-shell-mobile-theme-button-size))');
+    expect(themeStyle.height).toBe('max(44px, var(--craft-shell-mobile-theme-button-size))');
     expect(theme.style.width).toBe('');
     expect(theme.style.height).toBe('');
     expect(screen.getByTestId('avatar-menu-trigger')).toBeTruthy();
@@ -48,26 +48,20 @@ describe('responsive navigation at 860px', () => {
       .toBe('/awr-logo-white-72.png');
   });
 
-  it('navigates directly on selection and preserves the current project', async () => {
+  it('opens all projects in one tap, without carrying a previous task filter', async () => {
     const user = userEvent.setup();
     const { router } = setupNarrow('/workbench?scope=demo');
-    const entry = await screen.findByRole<HTMLSelectElement>('combobox', { name: '页面' });
-    await user.selectOptions(entry, '/lessons');
-    await screen.findByTestId('page-lessons');
-    expect(router.state.location.pathname).toBe('/lessons');
-    expect(router.state.location.search).toBe('?scope=demo');
-    expect(entry.value).toBe('/lessons');
-    expect(document.querySelector('.ant-drawer')).toBeNull();
-    expect(screen.getByTestId('mobile-theme-toggle')).toBeTruthy();
+    const nav = await screen.findByTestId('mobile-navigation');
+    await user.click(nav.querySelector('a[href="/projects"]')!);
+    expect(router.state.location.pathname).toBe('/projects');
+    expect(router.state.location.search).toBe('');
+    expect(nav.querySelector('[aria-current="page"]')?.textContent).toBe('项目');
   });
 
-  it('offers every destination in the native select and marks the current page', async () => {
+  it('maps the earlier lesson link to projects', async () => {
     setupNarrow('/lessons');
-    const entry = await screen.findByRole<HTMLSelectElement>('combobox', { name: '页面' });
-    expect(entry.value).toBe('/lessons');
-    expect(Array.from(entry.options).map((option) => option.textContent)).toEqual([
-      '工作台', '项目', '待处理', '经验', '成员与 Agent', '活动与审计', '管理设置',
-    ]);
+    const nav = await screen.findByTestId('mobile-navigation');
+    expect(nav.querySelector('[aria-current="page"]')?.textContent).toBe('项目');
   });
 
   it('keeps the desktop shell at 861px', async () => {
@@ -75,29 +69,29 @@ describe('responsive navigation at 860px', () => {
     narrowViewport = mockViewport(861);
     renderApp('/workbench');
     await screen.findByTestId('awr-brand');
-    expect(screen.queryByRole('combobox', { name: '页面' })).toBeNull();
+    expect(screen.queryByTestId('mobile-navigation')).toBeNull();
     expect(document.querySelector('.ant-layout-sider')).not.toBeNull();
   });
 
-  it('uses the native page selector at exactly 860px', async () => {
+  it('uses the compact links at exactly 860px', async () => {
     setupNarrow('/workbench', 860);
-    expect(await screen.findByRole('combobox', { name: '页面' })).toBeTruthy();
+    expect(await screen.findByTestId('mobile-navigation')).toBeTruthy();
     expect(document.querySelector('.ant-layout-sider')).toBeNull();
   });
 
-  it('switches between the native selector and sider on resize without creating a drawer', async () => {
+  it('switches between the compact links and sider on resize without creating a drawer', async () => {
     setupNarrow('/workbench', 860);
-    await screen.findByRole('combobox', { name: '页面' });
+    await screen.findByTestId('mobile-navigation');
     const viewport = narrowViewport;
     expect(viewport).not.toBeNull();
 
     await act(async () => viewport?.setWidth(861));
     await waitFor(() => {
       expect(document.querySelector('.ant-layout-sider')).not.toBeNull();
-      expect(screen.queryByRole('combobox', { name: '页面' })).toBeNull();
+      expect(screen.queryByTestId('mobile-navigation')).toBeNull();
     });
     await act(async () => viewport?.setWidth(860));
-    await screen.findByRole('combobox', { name: '页面' });
+    await screen.findByTestId('mobile-navigation');
     expect(document.querySelector('.ant-drawer')).toBeNull();
   });
 
@@ -120,13 +114,12 @@ describe('responsive navigation at 860px', () => {
     await user.click(await screen.findByTestId('avatar-menu-trigger'));
     await user.click(await screen.findByText('English'));
     await waitFor(() => expect(i18n.language).toBe('en-US'));
-    const entry = await screen.findByRole<HTMLSelectElement>('combobox', { name: 'Page' });
-    expect(Array.from(entry.options).map((option) => option.textContent)).toContain('Lessons');
+    expect(await screen.findByRole('link', { name: 'My work' })).toBeTruthy();
   });
 
   it('wraps the top bar and removes fixed-width shell content on narrow screens', async () => {
     setupNarrow();
-    await screen.findByRole('combobox', { name: '页面' });
+    await screen.findByTestId('mobile-navigation');
     const header = document.querySelector<HTMLElement>('.shell-header');
     const content = document.querySelector<HTMLElement>('.shell-content');
     const mobile = screen.getByTestId('mobile-navigation');

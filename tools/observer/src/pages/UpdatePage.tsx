@@ -39,6 +39,7 @@ import {
   periodUpdatesQueryOptions,
   projectsQueryOptions,
 } from '../lib/queries';
+import { useProjectNavigation } from '../lib/project-navigation';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
 import { taskPath } from '../lib/task-path';
@@ -148,6 +149,7 @@ export function UpdatePage() {
   const displayTimeZone = useDisplayTimeZone();
 
   const project = projectKey?.trim() ? projectKey.trim() : null;
+  const { back, open, detailState, fromProject } = useProjectNavigation(project);
   const [extraPages, setExtraPages] = useState<TeamPeriodUpdatesResponse[]>([]);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreFailed, setLoadMoreFailed] = useState(false);
@@ -241,10 +243,10 @@ export function UpdatePage() {
 
   const scopeQuery = project ? `?scope=${encodeURIComponent(project)}` : '';
   const openUpdate = (updateId: string) => {
-    navigate(`/updates/${encodeURIComponent(updateId)}${scopeQuery}`);
+    navigate(`/updates/${encodeURIComponent(updateId)}${scopeQuery}`, fromProject ? { replace: true, state: detailState } : {});
   };
   const goBack = () => {
-    if (project) navigate(`/projects/${encodeURIComponent(project)}`);
+    if (project) back(`/projects/${encodeURIComponent(project)}`);
     else navigate('/projects');
   };
 
@@ -741,7 +743,7 @@ export function UpdatePage() {
                 type="button"
                 className="update-fact-link"
                 data-testid={`update-fact-task-${row.key}-${item.workId}`}
-                onClick={() => navigate(taskPath(project, item.workId))}
+                onClick={() => open(taskPath(project, item.workId))}
               >
                 {item.title}
               </button>
@@ -794,7 +796,7 @@ export function UpdatePage() {
         key: item.key,
         title: item.title,
         meta: item.waitKind ? t(`updatePage.waitKindLabels.${item.waitKind}`) : undefined,
-        onOpen: () => navigate(taskPath(project, item.workId)),
+        onOpen: () => open(taskPath(project, item.workId)),
       }));
       detailPanel = (
         <div

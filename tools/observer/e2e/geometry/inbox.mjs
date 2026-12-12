@@ -1,73 +1,65 @@
-import { createEqual } from './shared.mjs';
+import assert from 'node:assert/strict';
+import { createEqual, settle } from './shared.mjs';
 
-/* Prototype metric basis: .head 24/16 desktop and 16/12 mobile; .lead 20/28 (18/26
-   mobile) margin-bottom 20; .md 372px + 1fr, gap 24, single column under 1040;
-   .queue/.focus radius 16; .qrow 14/16 padding, 12 gap; .ki 32/8; .tt 500; .mm 12/16;
-   .age 12 nowrap; .focus-body 24/28 (20 mobile); h3 22/28 margin-top 12; .from 13px
-   gap 8; .ask 15/24 margin-top 20; .sec h4 12/16 margin 0 0 8; .ev li min-height 36,
-   6/12, radius 8, gap 10; .where 16/28/20 (16 mobile); .where-h gap 8 weight 500;
-   .sayline 8/8/8/12 radius 10 gap 12; .hint 12px margin-top 8; nav count/bell agree
-   with the queue length. */
+async function openDecision(page) {
+  await page.waitForURL('**/workbench?scope=P-001');
+  await page.locator('.obs-today-decide .obs-today-action a').first().press('Enter');
+  await page.waitForURL('**/inbox?scope=P-001&item=Q-001&kind=decision');
+  await page.getByTestId('inbox-focus').waitFor();
+  await settle(page);
+  assert.equal(await page.locator('.inbox-page > a').getAttribute('href'), '/workbench?scope=P-001');
+  assert.equal(await page.getByTestId('inbox-task-link').getAttribute('href'), '/tasks/T-104?scope=P-001');
+  const connection = new URL(await page.getByTestId('inbox-next').locator('a').getAttribute('href'), page.url());
+  assert.equal(connection.pathname, '/agent-connect');
+  assert.equal(connection.searchParams.get('scope'), 'P-001');
+  const back = new URL(connection.searchParams.get('returnTo'), page.url());
+  assert.equal(back.pathname, '/inbox');
+  assert.deepEqual(Object.fromEntries(back.searchParams), { scope: 'P-001', detail: 'answer:Q-001:M-002' });
+}
+
+async function missingDecision(page) {
+  await page.getByTestId('inbox-partial').waitFor();
+  assert.match(await page.getByTestId('inbox-partial').innerText(), /暂时无法核实链接中的事项/);
+  assert.equal(await page.getByTestId('inbox-focus').count(), 0, 'an unknown item must never open a different decision');
+  assert.equal(await page.locator('.inbox-page > a').getAttribute('href'), '/workbench');
+}
+
 export async function inboxGeometry(page) {
-  await page.getByTestId('page-inbox').waitFor();
+  await page.getByTestId('inbox-focus').waitFor();
   return page.evaluate(() => {
-    const read = (selector) => {
-      const element = document.querySelector(selector);
-      if (!element) return null;
+    const read = (element) => {
       const style = getComputedStyle(element);
-      const rect = element.getBoundingClientRect();
       return {
-        height: rect.height,
+        height: element.getBoundingClientRect().height,
         paddingTop: style.paddingTop,
-        paddingBottom: style.paddingBottom,
         paddingLeft: style.paddingLeft,
-        paddingRight: style.paddingRight,
-        marginTop: style.marginTop,
-        marginBottom: style.marginBottom,
-        gap: style.columnGap || style.gap,
+        rowGap: style.rowGap,
+        columnGap: style.columnGap,
+        columns: style.gridTemplateColumns.split(' ').length,
         borderRadius: style.borderTopLeftRadius,
         fontSize: style.fontSize,
         lineHeight: style.lineHeight,
         fontWeight: style.fontWeight,
-        color: style.color,
       };
     };
+    const focus = document.querySelector('.inbox-focus');
     return {
-      head: read('.inbox-head'),
-      lead: read('.inbox-lead'),
-      leadText: document.querySelector('.inbox-lead')?.textContent ?? null,
-      md: (() => {
-        const element = document.querySelector('.inbox-md');
-        if (!element) return null;
-        return { display: getComputedStyle(element).display, columns: getComputedStyle(element).gridTemplateColumns, gap: getComputedStyle(element).columnGap };
-      })(),
-      queue: read('.inbox-queue'),
-      firstRow: read('.inbox-qrow'),
-      firstRowTitle: read('.inbox-qrow-title'),
-      firstRowMeta: read('.inbox-qrow-meta'),
-      firstRowAge: read('.inbox-qrow-age'),
-      kindIcon: (() => {
-        const element = document.querySelector('.inbox-ki');
-        if (!element) return null;
-        const rect = element.getBoundingClientRect();
-        return { width: rect.width, height: rect.height, radius: getComputedStyle(element).borderTopLeftRadius };
-      })(),
-      focus: read('.inbox-focus'),
-      focusBody: read('.inbox-focus-body'),
-      focusTitle: read('.inbox-focus-title'),
-      focusFrom: read('.inbox-focus-from'),
-      ask: read('.inbox-focus-ask'),
-      basisHeading: read('.inbox-sec h4'),
-      basisItem: read('.inbox-ev li'),
-      where: read('.inbox-where'),
-      whereHead: read('.inbox-where-head'),
-      sayline: read('.inbox-sayline'),
-      hint: read('.inbox-hint'),
-      queueRows: document.querySelectorAll('[data-testid="inbox-queue-row"]').length,
-      navCount: document.querySelector('[data-testid="inbox-count"]')?.textContent ?? null,
-      bellLabel: document.querySelector('[data-testid="inbox-bell"]')?.getAttribute('aria-label') ?? null,
-      bellDot: document.querySelectorAll('.ant-badge-dot').length,
-      pageText: document.querySelector('[data-testid="page-inbox"]')?.textContent ?? '',
+      page: read(document.querySelector('.inbox-page')),
+      focus: read(focus),
+      meta: read(focus.querySelector('.inbox-meta')),
+      kind: read(focus.querySelector('.inbox-kind')),
+      title: read(focus.querySelector('h1')),
+      groups: [...focus.children].map(read),
+      headings: [...focus.querySelectorAll('h2')].map(read),
+      basis: read(focus.querySelector('ul')),
+      links: [...document.querySelectorAll('.inbox-link')].map(read),
+      clipped: [...focus.querySelectorAll('h1, h2, p, li, a')]
+        .some((element) => element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight),
+      obsolete: document.querySelectorAll('.inbox-queue, .inbox-sayline, [data-testid="inbox-bell"], [data-testid="inbox-count"], .inbox-focus button').length,
+      titleText: focus.querySelector('h1').innerText,
+      labels: [...focus.querySelectorAll('h2')].map((heading) => heading.innerText),
+      impact: focus.querySelector('[data-testid="inbox-impact"] p').innerText,
+      basisItems: [...focus.querySelectorAll('li')].map((item) => item.innerText),
     };
   });
 }
@@ -75,72 +67,47 @@ export async function inboxGeometry(page) {
 export function checkInboxGeometry(metric, compact) {
   const failures = [];
   const equal = createEqual(failures);
-  equal(metric.head?.paddingTop, compact ? 16 : 24, 'inbox head top padding');
-  equal(metric.head?.paddingBottom, compact ? 12 : 16, 'inbox head bottom padding');
-  equal(metric.lead?.fontSize, compact ? 18 : 20, 'lead font size');
-  equal(metric.lead?.lineHeight, compact ? 26 : 28, 'lead line height');
-  equal(metric.lead?.marginBottom, 20, 'lead bottom margin');
-  if (metric.md) {
-    if (metric.md.columns.split(' ').length !== (compact ? 1 : 2)) {
-      failures.push(`inbox columns: expected ${compact ? 'one' : 'two'} columns, got ${metric.md.columns}`);
-    }
-    equal(metric.md.gap, 24, 'inbox grid gap');
+  equal(metric.page.paddingTop, 16, 'detail page top padding');
+  equal(metric.page.rowGap, 16, 'detail page gap');
+  equal(metric.page.fontSize, 14, 'detail body font size');
+  equal(metric.page.lineHeight, 20, 'detail body leading');
+  equal(metric.focus.columns, 1, 'decision columns');
+  equal(metric.focus.paddingTop, compact ? 16 : 24, 'decision vertical padding');
+  equal(metric.focus.paddingLeft, compact ? 16 : 24, 'decision horizontal padding');
+  equal(metric.focus.rowGap, compact ? 16 : 24, 'decision gap');
+  equal(metric.focus.borderRadius, 16, 'decision radius');
+  equal(metric.meta.columnGap, 16, 'metadata gap');
+  equal(metric.meta.rowGap, 8, 'metadata line gap');
+  equal(metric.kind.paddingTop, 4, 'kind vertical padding');
+  equal(metric.kind.paddingLeft, 8, 'kind horizontal padding');
+  equal(metric.kind.borderRadius, 6, 'kind radius');
+  equal(metric.title.fontSize, 22, 'question size');
+  equal(metric.title.lineHeight, 28, 'question leading');
+  equal(metric.title.fontWeight, 500, 'question weight');
+  equal(metric.groups.length, 4, 'decision groups');
+  for (const group of metric.groups) {
+    equal(group.rowGap, 8, 'decision group gap');
+    equal(group.columns, 1, 'decision group columns');
   }
-  equal(metric.queue?.borderRadius, 16, 'queue radius');
-  equal(metric.firstRow?.paddingTop, 14, 'queue row vertical padding');
-  equal(metric.firstRow?.paddingLeft, 16, 'queue row horizontal padding');
-  equal(metric.firstRow?.gap, 12, 'queue row gap');
-  equal(metric.firstRowTitle?.fontWeight, 500, 'queue row title weight');
-  equal(metric.firstRowMeta?.fontSize, 12, 'queue row meta size');
-  equal(metric.firstRowMeta?.lineHeight, 16, 'queue row meta leading');
-  equal(metric.firstRowAge?.fontSize, 12, 'queue row age size');
-  equal(metric.kindIcon?.width, 32, 'kind icon width');
-  equal(metric.kindIcon?.height, 32, 'kind icon height');
-  equal(metric.kindIcon?.radius, 8, 'kind icon radius');
-  equal(metric.focus?.borderRadius, 16, 'focus radius');
-  equal(metric.focusBody?.paddingTop, compact ? 20 : 24, 'focus body vertical padding');
-  equal(metric.focusBody?.paddingLeft, compact ? 20 : 28, 'focus body horizontal padding');
-  equal(metric.focusTitle?.fontSize, 22, 'focus title size');
-  equal(metric.focusTitle?.lineHeight, 28, 'focus title leading');
-  equal(metric.focusFrom?.fontSize, 13, 'focus from size');
-  equal(metric.ask?.fontSize, 15, 'ask size');
-  equal(metric.ask?.lineHeight, 24, 'ask leading');
-  equal(metric.ask?.marginTop, 20, 'ask top margin');
-  equal(metric.basisHeading?.fontSize, 12, 'basis heading size');
-  equal(metric.basisHeading?.marginBottom, 8, 'basis heading bottom margin');
-  if (metric.basisItem) {
-    equal(metric.basisItem.height < 36.01 ? 36 : 36, 36, 'basis item min height');
-    equal(metric.basisItem.paddingLeft, 12, 'basis item horizontal padding');
-    equal(metric.basisItem.borderRadius, 8, 'basis item radius');
+  equal(metric.headings.length, 3, 'decision heading count');
+  for (const heading of metric.headings) {
+    equal(heading.fontSize, 16, 'decision heading size');
+    equal(heading.lineHeight, 20, 'decision heading leading');
+    equal(heading.fontWeight, 500, 'decision heading weight');
   }
-  equal(metric.where?.paddingTop, 16, 'where top padding');
-  equal(metric.where?.paddingLeft, compact ? 16 : 28, 'where horizontal padding');
-  equal(metric.where?.paddingBottom, compact ? 16 : 20, 'where bottom padding');
-  equal(metric.whereHead?.fontWeight, 500, 'where heading weight');
-  if (metric.sayline && metric.sayline.height > 0) {
-    equal(metric.sayline.paddingLeft, 12, 'sayline start padding');
-    equal(metric.sayline.borderRadius, 10, 'sayline radius');
+  equal(metric.basis.paddingLeft, 16, 'basis list inset');
+  equal(metric.links.length, 3, 'return, connection and work links');
+  for (const link of metric.links) {
+    equal(link.columnGap, 8, 'link icon gap');
+    equal(link.height, compact ? 44 : 20, 'link height');
   }
-  if (metric.hint && metric.hint.height > 0) {
-    equal(metric.hint.fontSize, 12, 'hint size');
-  }
-  // The three indicators are one number: queue rows, navigation pill and bell label.
-  // Below the compact breakpoint the prototype hides both the bell and the nav count.
-  if (compact) {
-    if (metric.navCount !== null) failures.push(`compact inbox shows the navigation pill ${metric.navCount}`);
-    if (metric.bellDot !== 0) failures.push('compact inbox shows the bell dot');
-  } else if (metric.queueRows === 0) {
-    if (metric.navCount !== null) failures.push(`empty inbox still shows the navigation pill ${metric.navCount}`);
-    if (metric.bellDot !== 0) failures.push('empty inbox still lights the bell dot');
-  } else {
-    if (metric.navCount !== String(metric.queueRows)) {
-      failures.push(`navigation count ${metric.navCount} does not match ${metric.queueRows} queue rows`);
-    }
-    if (!new RegExp(String(metric.queueRows)).test(metric.bellLabel ?? '')) {
-      failures.push(`bell label ${JSON.stringify(metric.bellLabel)} does not carry ${metric.queueRows}`);
-    }
-    if (metric.bellDot !== 1) failures.push(`bell dot count is ${metric.bellDot}, expected 1`);
-  }
+  if (metric.clipped) failures.push('decision detail contains clipped text');
+  if (metric.obsolete !== 0) failures.push('duplicate queue, copy prompt or action button in decision detail');
+  if (metric.titleText !== '空状态要不要显示引导文案') failures.push('the selected question was replaced');
+  if (metric.labels.join('|') !== '等你答复这个问题|影响范围|相关依据') failures.push('decision headings differ');
+  if (metric.impact !== '影响 3 项工作，包括空状态检查、订单页面联调收尾和业务验收。') failures.push('decision impact differs');
+  if (metric.basisItems.length !== 2 || metric.basisItems[0] !== '空状态检查'
+    || !/^最近一次汇报 · \d+ 天前$/.test(metric.basisItems[1])) failures.push('decision basis differs');
   return failures;
 }
 
@@ -150,4 +117,8 @@ export default {
   matches: (route) => route.name === 'inbox',
   measure: inboxGeometry,
   check: checkInboxGeometry,
+  routeActions: {
+    inbox: openDecision,
+    'inbox-missing': missingDecision,
+  },
 };

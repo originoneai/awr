@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import i18n from './i18n';
@@ -8,7 +8,7 @@ import { compactTimeText } from './core/observation';
 import { defaultVisibleText, findForbiddenVisibleText } from './lib/human-language-guard';
 import { revokeObservationReads } from './lib/queries';
 import type { TeamActivityActorKind, TeamActivityItem } from './lib/types';
-import { DEMO_PROJECTS, renderApp } from './test-utils';
+import { DEMO_PROJECTS, mockViewport, renderApp } from './test-utils';
 
 const NOW = 1_800_000_000_000;
 const KNOWN_ACTOR = 'synthetic-actor-a';
@@ -147,11 +147,13 @@ function overviewModel(overrides: {
 }
 
 type SetupOptions = {
+  audit?: boolean;
   development?: unknown;
   requests?: unknown;
   developmentPages?: unknown[];
   activityGate?: Promise<void>;
   activityFailure?: { current: boolean };
+  activityDenied?: { current: boolean };
   overview?: unknown;
   overviewFailure?: { current: boolean };
   secondPageFailure?: boolean;
@@ -175,6 +177,7 @@ function setupActivity(options: SetupOptions = {}) {
     }
     if (url.includes('/api/team/activity')) {
       if (options.activityGate) await options.activityGate;
+      if (options.activityDenied?.current) return json({ ok: false, error: { code: 'Forbidden' } });
       if (options.activityFailure?.current) return json({ ok: false, error: { code: 'Unavailable', message: 'synthetic failure' } });
       const parsed = new URL(url, 'http://localhost');
       const params = parsed.searchParams;
@@ -203,7 +206,7 @@ function setupActivity(options: SetupOptions = {}) {
               client_id: 'synthetic-current-client',
               role: 'reader',
               business_roles: ['observer'],
-              can_read_project_audit: true,
+              can_read_project_audit: options.audit ?? true,
             },
           },
         });
@@ -237,8 +240,9 @@ afterEach(async () => {
   await i18n.changeLanguage('zh-CN');
 });
 
-describe('activity prototype structure and product language', () => {
-  it.each(['项目', '类别'])('keeps shared %s filter focus navigation and native activation', async (label) => {
+describe('project audit and product language', () => {
+  it('keeps shared category filter focus navigation and native activation', async () => {
+    const label = '类别';
     const user = userEvent.setup();
     setupActivity();
     renderApp('/activity?project=demo');
@@ -264,23 +268,21 @@ describe('activity prototype structure and product language', () => {
     expect(buttons[1].getAttribute('aria-pressed')).toBe('true');
   });
 
-  it('renders the exact header, two segmented controls, four columns and all seven categories', async () => {
+  it('uses the shared project switcher and shows audit fields and categories', async () => {
     setupActivity();
     renderApp('/activity?project=demo');
     expect(await screen.findByRole('heading', { name: '活动与审计', level: 1 })).toBeTruthy();
-    expect(screen.getByText('谁在什么时候做了什么')).toBeTruthy();
+    expect(screen.getByTestId('page-activity').textContent).toContain('Team mainline');
     expect(screen.getByRole('heading', { name: '发生过什么', level: 2 })).toBeTruthy();
     await waitFor(() => expect(tableRows()).toHaveLength(8));
-    expect(within(screen.getByRole('group', { name: '项目' })).getAllByRole('button').map((button) => button.textContent))
-      .toEqual(['Team mainline', 'Docs stream']);
+    expect(screen.queryByTestId('activity-project-filter')).toBeNull();
     expect(within(screen.getByRole('group', { name: '类别' })).getAllByRole('button').map((button) => button.textContent))
       .toEqual(['全部', '交付', '复核', '决定', '派工', '报告', '拆解', '更新']);
     const headers = [...document.querySelectorAll('.activity-table thead th')].map((header) => header.textContent).filter(Boolean);
     expect(headers).toEqual(['什么时候', '谁', '做了什么', '哪件任务']);
     expect(tableRows()).toHaveLength(8);
     expect(sectionCount()).toBe('8');
-    expect(screen.getByTestId('activity-collection-limits').textContent)
-      .toBe('这里记的是操作，每一条都是某个人通过自己的 Agent 做的。不采集聊天内容，也不采集工具的输入输出。');
+    expect(screen.queryByTestId('activity-collection-limits')).toBeNull();
 
     await userEvent.setup().click(within(screen.getByRole('group', { name: '类别' })).getByRole('button', { name: '交付' }));
     expect(tableRows()).toHaveLength(1);
@@ -289,14 +291,81 @@ describe('activity prototype structure and product language', () => {
     expect(tableRows()[0].textContent).not.toContain('复核决定');
   });
 
-  it('changes projects through the URL and starts a fresh activity read', async () => {
+  it.each(['/activity', '/activity?project=lost', '/activity?project=demo&scope=docs', '/activity?scope=demo&scope=docs'])(
+    'does not read records for a missing or ambiguous project at %s', async (path) => {
+      const { calls } = setupActivity();
+      renderApp(path);
+      if (path === '/activity') await screen.findByText(i18n.t('members.chooseProject'));
+      else await screen.findByTestId('state-forbidden');
+      expect(calls).toHaveLength(0);
+    },
+  );
+
+  it('switches to the requested project through the shell and starts a fresh read', async () => {
     const { calls } = setupActivity();
-    renderApp('/activity?project=demo&category=delivery');
+    const { router } = renderApp('/activity?scope=demo&category=delivery');
     await waitFor(() => expect(tableRows()).toHaveLength(1));
-    await userEvent.setup().click(within(screen.getByRole('group', { name: '项目' })).getByRole('button', { name: 'Docs stream' }));
+    await act(async () => { await router.navigate('/activity?scope=docs'); });
     await waitFor(() => expect(calls.at(-1)?.params.get('project')).toBe('docs'));
     expect(calls.at(-1)?.params.get('cursor')).toBeNull();
-    expect(within(screen.getByRole('group', { name: '类别' })).getByRole('button', { name: '全部' }).getAttribute('aria-pressed')).toBe('true');
+    await waitFor(() => expect(tableRows()).toHaveLength(8));
+  });
+
+  it('discards cached event pages on a denied refresh without clearing unrelated reads', async () => {
+    const activityDenied = { current: false };
+    setupActivity({ activityDenied });
+    const { queryClient } = renderApp('/activity?scope=demo&event=delivery');
+    await screen.findByTestId('activity-event-detail');
+    const queryKey = ['team', 'activity-list', 'demo'];
+    activityDenied.current = true;
+    await act(async () => { await queryClient.refetchQueries({ queryKey }); });
+    await screen.findByTestId('state-forbidden');
+    expect(screen.queryByTestId('activity-event-detail')).toBeNull();
+    expect(tableRows()).toHaveLength(0);
+    expect(queryClient.getQueriesData({ queryKey }).map(([, data]) => data)).toEqual([null]);
+    expect(queryClient.getQueryData(['team', 'projects'])).toBeTruthy();
+  });
+
+  it('does not fetch audit events without confirmed project audit permission', async () => {
+    const { calls } = setupActivity({ audit: false });
+    renderApp('/activity?scope=demo');
+    await screen.findByTestId('state-forbidden');
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each(['zh-CN', 'en-US'])('keeps the task, actor and time visible on a phone and filters loaded records in %s', async (language) => {
+    await changeLanguage(language);
+    const viewport = mockViewport(390);
+    try {
+      setupActivity({ development: activityPayload([...CATEGORY_EVENTS,
+        event('distinguished', 'execution.report', WORK_B, MISSING_ACTOR, 1, { name: 'Morgan' }),
+      ]) });
+      renderApp('/activity?scope=demo');
+      await waitFor(() => expect(tableRows()).toHaveLength(9));
+      fireEvent.change(screen.getByLabelText(i18n.t('activity.findPerson')), { target: { value: 'morgan' } });
+      expect(tableRows()).toHaveLength(1);
+      expect(tableRows()[0].textContent).toContain('Synthetic task beta');
+      expect(tableRows()[0].textContent).toContain('Morgan');
+      fireEvent.change(screen.getByLabelText(i18n.t('activity.findDate')), { target: { value: '2001-01-01' } });
+      expect(tableRows()).toHaveLength(0);
+      expect(screen.getByTestId('activity-empty').textContent).toContain(i18n.t('activity.noMatch'));
+    } finally {
+      viewport.restore();
+    }
+  });
+
+  it('keeps earlier results reachable when the current page has no matching records', async () => {
+    setupActivity({ developmentPages: [
+      activityPayload([CATEGORY_EVENTS[0]], 'synthetic-next-page'), activityPayload([CATEGORY_EVENTS[1]]),
+    ] });
+    renderApp('/activity?project=demo&category=review');
+    expect((await screen.findByTestId('activity-empty')).textContent).toBe(i18n.t('activity.morePossible'));
+    await userEvent.setup().click(screen.getByTestId('activity-load-earlier'));
+    await waitFor(() => expect(tableRows()).toHaveLength(1));
+    await userEvent.setup().click(within(tableRows()[0]).getByRole('button'));
+    await screen.findByTestId('activity-event-detail');
+    await userEvent.setup().click(screen.getByRole('button', { name: i18n.t('members.closeDetail') }));
+    expect(screen.queryByTestId('activity-event-detail')).toBeNull();
   });
 
   it('writes the audit\'s own disclosure: client (name) for agent runs, name (via client) for people, and no raw ids', async () => {
@@ -401,15 +470,11 @@ describe('activity prototype structure and product language', () => {
     expect(document.body.textContent).not.toContain(WORK_B);
   });
 
-  it('ends a completed project read with only the prototype\'s footnote sentence', async () => {
+  it('does not repeat collection or status notes for a complete project read', async () => {
     setupActivity();
     renderApp('/activity?project=demo');
     await waitFor(() => expect(tableRows()).toHaveLength(8));
-    const note = screen.getByTestId('activity-collection-limits').parentElement;
-    expect(note).toBe(screen.getByTestId('page-activity').querySelector('.activity-pnote'));
-    expect(note?.childNodes).toHaveLength(1);
-    expect(note?.textContent)
-      .toBe('这里记的是操作，每一条都是某个人通过自己的 Agent 做的。不采集聊天内容，也不采集工具的输入输出。');
+    expect(screen.queryByTestId('activity-collection-limits')).toBeNull();
     for (const quiet of ['activity-scope', 'activity-coverage', 'activity-retention', 'activity-self-filter-note', 'activity-load-earlier', 'freshness-badge']) {
       expect(screen.queryByTestId(quiet)).toBeNull();
     }
@@ -436,13 +501,13 @@ describe('activity prototype structure and product language', () => {
     retentionView.unmount();
   });
 
-  it('shows the freshness badge only when a context plane is stale or failed', async () => {
+  it('warns when task details may be stale', async () => {
     const stale = overviewModel();
     (stale.freshness as { authoritative?: { status: string } }).authoritative = { status: 'stale' };
     setupActivity({ overview: stale });
     const view = renderApp('/activity?project=demo');
     await waitFor(() => expect(tableRows()).toHaveLength(8));
-    expect(screen.getByTestId('freshness-badge')).toBeTruthy();
+    expect(screen.getByTestId('activity-stale')).toBeTruthy();
     view.unmount();
   });
 
@@ -544,8 +609,8 @@ describe('activity prototype structure and product language', () => {
 
   it('words an unread and a partial context differently and ends a self-scope read with that note alone', async () => {
     const cases: Array<[string, { taskCoverage: string; memberCoverage: string }, string]> = [
-      ['unread tasks', { taskCoverage: 'unread', memberCoverage: 'complete' }, '数据读取情况：任务和成员资料尚未读取；姓名和任务名可能显示为未登记'],
-      ['partial members', { taskCoverage: 'complete', memberCoverage: 'partial' }, '数据读取情况：部分任务或成员资料没有读全；姓名和任务名只按已读取内容翻译'],
+      ['unread tasks', { taskCoverage: 'unread', memberCoverage: 'complete' }, '部分资料尚未读取，姓名或任务名称可能缺失'],
+      ['partial members', { taskCoverage: 'complete', memberCoverage: 'partial' }, '部分资料没有读全，姓名或任务名称可能缺失'],
     ];
     for (const [name, coverage, expected] of cases) {
       setupActivity({ overview: overviewModel(coverage) });
@@ -564,12 +629,12 @@ describe('activity prototype structure and product language', () => {
     expect(screen.getByTestId('activity-scope').parentElement?.textContent).toBe('当前只显示你自己的记录');
   });
 
-  it('shows the freshness badge for a failed plane as well as a stale one', async () => {
+  it('warns about task details after an unsuccessful update', async () => {
     const failed = overviewModel();
     (failed.freshness as { authoritative?: { status: string } }).authoritative = { status: 'failed' };
     setupActivity({ overview: failed });
     renderApp('/activity?project=demo');
-    expect(await screen.findByTestId('freshness-badge')).toBeTruthy();
+    expect(await screen.findByTestId('activity-stale')).toBeTruthy();
   });
 
   it('gives the time column the numeric style and shows no section count before the read', async () => {

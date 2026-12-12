@@ -1,9 +1,9 @@
-import { act, screen } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import i18n from '../i18n';
 import { defaultVisibleText, findForbiddenVisibleText } from '../lib/human-language-guard';
-import { DEMO_OVERVIEW, DEMO_PROJECTS, renderApp } from '../test-utils';
+import { DEMO_OVERVIEW, DEMO_PROJECTS, mockViewport, renderApp } from '../test-utils';
 
 const FRESHNESS = {
   report_received: { status: 'not_measured' },
@@ -21,6 +21,142 @@ function json(payload: unknown) {
 afterEach(async () => {
   vi.unstubAllGlobals();
   await act(async () => { await i18n.changeLanguage('zh-CN'); });
+});
+
+function lessonPage(title: string, workId?: string, next: string | null = null) {
+  return { ok: true, result: { data: {
+    work_id: workId, items: title ? [{
+      lesson_id: workId ?? 'record', title, status: 'active', stage: 'project', work_id: workId,
+      applicable_when: 'After a return request',
+    }] : [], next_cursor: next, truncated: next !== null,
+  } }, freshness: FRESHNESS };
+}
+
+function setupResources(respond: (project: string, workId?: string, cursor?: string) => unknown, works = 0) {
+  const calls: { project: string; query: { op: string; search?: string } }[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input, init) => {
+    const url = String(input);
+    if (url.includes('/api/team/shell')) return json({ ok: true, source: works ? 'live' : 'demo' });
+    if (url.includes('/api/team/projects')) return json(DEMO_PROJECTS);
+    if (url.includes('/api/team/overview')) return json({
+      ...DEMO_OVERVIEW, project: new URL(url, 'https://example.test').searchParams.get('project'),
+      works: Array.from({ length: works }, (_, index) => ({ key: String(index), title: 'Store policy' })),
+    });
+    if (url.includes('/api/team/read')) {
+      const { project, query } = JSON.parse(String(init?.body));
+      calls.push({ project, query });
+      if (query.op === 'lessons.list') return json(await respond(project, query.work_id, query.cursor));
+      if (query.op === 'documents.list' || query.op === 'goals.list') return json({
+        ok: true, result: { data: { items: [], total: 0, next_cursor: null, truncated: false } },
+      });
+    }
+    return json({ ok: false, error: { code: 'Unsupported', message: 'not available' } });
+  }));
+  return calls;
+}
+
+describe('Project resources', () => {
+  it.each(['zh-CN', 'en-US'])('uses one search for documents and lesson applicability on a phone in %s', async (language) => {
+    const viewport = mockViewport(390);
+    try {
+      await i18n.changeLanguage(language);
+      const calls = setupResources(() => lessonPage('Confirm the deadline'));
+      const { router } = renderApp('/projects/demo?tab=knowledge');
+      const search = await screen.findByRole('searchbox', { name: i18n.t('projectResources.search') });
+      await userEvent.type(search, 'Return{Enter}');
+      await screen.findByText('Confirm the deadline');
+      await screen.findByText(i18n.t('projectResources.noDocuments'));
+      expect(calls.some(({ query }) => query.op === 'documents.list' && query.search === 'Return')).toBe(true);
+      expect(router.state.location.search).not.toContain('Return');
+      await act(async () => { await router.navigate('/projects/docs?tab=knowledge'); });
+      expect(screen.queryByText('Confirm the deadline')).toBeNull();
+      expect((await screen.findByRole<HTMLInputElement>('searchbox', { name: i18n.t('projectResources.search') })).value).toBe('');
+      expect(calls.filter(({ project }) => project === 'docs').some(({ query }) => query.search || query.op === 'lessons.list')).toBe(false);
+    } finally { viewport.restore(); }
+  });
+
+  it('retains a legacy lesson target while choosing among several projects', async () => {
+    const calls = setupResources(() => lessonPage('Check applicable dates'));
+    renderApp('/lessons?item=record');
+    const project = await screen.findByRole('link', { name: 'Docs stream' });
+    expect(calls.some(({ query }) => query.op === 'lessons.list')).toBe(false);
+    await userEvent.click(project);
+    await screen.findByTestId('lessons-selected-banner');
+    expect(calls.filter(({ query }) => query.op === 'lessons.list').map(({ project }) => project)).toEqual(['docs']);
+  });
+
+  it('never substitutes another lesson for an unavailable bookmark', async () => {
+    setupResources(() => lessonPage('Other content'));
+    renderApp('/lessons?scope=demo&item=missing');
+    await screen.findByText(i18n.t('projectResources.unavailable'));
+    expect(screen.queryByText('Other content')).toBeNull();
+  });
+
+  it('continues past empty work lists and a lesson cursor without claiming a complete empty result', async () => {
+    const calls = setupResources((_project, workId, cursor) => {
+      if (workId === '0') return cursor ? lessonPage('Later page', workId) : lessonPage('', workId, 'more');
+      return lessonPage(workId === '12' ? 'Another work' : '', workId);
+    }, 13);
+    renderApp('/projects/demo?tab=knowledge&knowledge=lessons');
+    const next = await screen.findByRole('button', { name: i18n.t('projectResources.next') });
+    await waitFor(() => expect(next.hasAttribute('disabled')).toBe(false));
+    expect(calls.filter(({ query }) => query.op === 'lessons.list')).toHaveLength(12);
+    expect(screen.queryByTestId('lessons-list-empty')).toBeNull();
+    await userEvent.click(next);
+    await screen.findByText('Later page');
+    await screen.findByText('Another work');
+    expect(calls.filter(({ query }) => query.op === 'lessons.list')).toHaveLength(14);
+    expect(screen.queryByTestId('lessons-list-empty')).toBeNull();
+  });
+
+  it('discloses a partial failure, hides diagnostic text and recovers only failed reads', async () => {
+    let failed = true;
+    const calls = setupResources((_project, workId) => {
+      if (workId === '1' && failed) return { ok: false, error: { code: 'InvalidInput', message: 'hidden failure' } };
+      return lessonPage(workId === '1' ? 'Recovered result' : 'Known result', workId);
+    }, 2);
+    renderApp('/projects/demo?tab=knowledge&knowledge=lessons');
+    await screen.findByText(i18n.t('projectResources.lessonsFailed'));
+    expect(screen.getByText('Known result')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('hidden failure');
+    expect(screen.queryByTestId('lessons-list-empty')).toBeNull();
+    failed = false;
+    await userEvent.click(screen.getByRole('button', { name: i18n.t('knowledge.retry') }));
+    await screen.findByText('Recovered result');
+    expect(calls.filter(({ query }) => query.op === 'lessons.list')).toHaveLength(3);
+  });
+
+  it('does not reveal withdrawn details through search', async () => {
+    setupResources(() => {
+      const result = lessonPage('Private withdrawn heading');
+      result.result.data.items[0].status = 'revoked';
+      return result;
+    });
+    renderApp('/projects/demo?tab=knowledge&knowledge=lessons');
+    await screen.findByText(i18n.t('plan.detail.lessonsWithdrawnTitle'));
+    expect(screen.queryByText('Private withdrawn heading')).toBeNull();
+    await userEvent.type(screen.getByRole('searchbox', { name: i18n.t('projectResources.search') }), 'withdrawn{Enter}');
+    await screen.findByText(i18n.t('projectResources.noLessons'));
+    expect(screen.queryByText(i18n.t('plan.detail.lessonsWithdrawnTitle'))).toBeNull();
+  });
+
+  it('clears withdrawn content after an object denial while keeping authorized results', async () => {
+    let denied = false;
+    const calls = setupResources((_project, workId) => {
+      if (workId === '0' && denied) return { ok: false, error: { code: 'Forbidden', message: 'hidden diagnostic' } };
+      return lessonPage(workId === '0' ? 'Private record' : 'Public record', workId);
+    }, 2);
+    const { queryClient } = renderApp('/lessons?scope=demo');
+    await screen.findByText('Private record');
+    denied = true;
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ['team', 'lessons.list', 'demo', '0'] }); });
+    await screen.findByText(i18n.t('projectResources.denied'));
+    expect(screen.queryByText('Private record')).toBeNull();
+    expect(screen.getByText('Public record')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('hidden diagnostic');
+    expect(queryClient.getQueriesData({ queryKey: ['team', 'lessons.list', 'demo', '0'] }).some(([, data]) => data)).toBe(false);
+    expect(calls.filter(({ query }) => query.op === 'lessons.list')).toHaveLength(3);
+  });
 });
 
 describe('LessonsPage', () => {
@@ -76,7 +212,7 @@ describe('LessonsPage', () => {
       return json({ ok: false, error: { code: 'NoRoute', message: url } });
     }));
 
-    renderApp('/lessons?item=L-002');
+    renderApp('/lessons?scope=demo&item=L-002');
     const section = await screen.findByTestId('lessons-list-section');
     expect(await screen.findByTestId('lessons-selected-banner')).toBeTruthy();
     expect(section.textContent).toContain('联调前核对接口版本');
@@ -149,7 +285,7 @@ describe('LessonsPage', () => {
       return json({ ok: false, error: { code: 'NoRoute', message: url } });
     }));
 
-    renderApp('/lessons');
+    renderApp('/lessons?scope=demo');
     expect(await screen.findByText('先核对上次结果再重试')).toBeTruthy();
     expect(requestedWorkIds).toEqual(['W-1']);
     expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('lessons-list-section')))).toEqual([]);

@@ -100,7 +100,7 @@ describe('outcome observation product views', () => {
 
   it('uses bounded cursors and refreshes from the first page after a changed history', async () => {
     let changed = false;
-    const { calls } = mount(query => query.cursor && changed
+    const { calls, client } = mount(query => query.cursor && changed
       ? new Response(JSON.stringify({ ok: false, error: { code: 'PreconditionsChanged', message: 'private-cursor-diagnostic' } }))
       : response({ work_id: WORK, items: [round({ round_id: query.cursor ? LATEST : EARLIER, round_index: query.cursor ? 2 : 1 })], total: 2,
         next_cursor: query.cursor ? null : 'private-next-cursor', as_of: { at_unix_ms: AT } }));
@@ -108,12 +108,28 @@ describe('outcome observation product views', () => {
     const user = userEvent.setup();
     await user.click(await panel.findByRole('button', { name: '下一页' }));
     await panel.findByRole('button', { name: /第 2 次复核/ });
+    expect(panel.queryByRole('button', { name: '刷新复核历程' })).toBeNull();
     changed = true;
-    await user.click(panel.getByRole('button', { name: '刷新复核历程' }));
+    await act(async () => { await client.refetchQueries({ type: 'active', queryKey: ['team', 'review-rounds'] }); });
+    await user.click(await panel.findByRole('button', { name: '刷新复核历程' }));
     await panel.findByRole('button', { name: '第 1 次复核' });
     expect(calls.filter(call => call.query?.op === 'review.rounds').map(call => call.query?.cursor)).toContain('private-next-cursor');
     expect(calls.filter(call => call.query?.op === 'review.rounds').at(-1)?.query?.cursor).toBeUndefined();
     expect(document.body.textContent).not.toContain('private-next-cursor');
+  });
+
+  it.each(['zh-CN', 'en-US'])('labels simulated reviews and keeps empty cursor pages navigable in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const zh = language === 'zh-CN';
+    mount(query => response({
+      work_id: WORK, total: 1, as_of: { at_unix_ms: AT }, next_cursor: query.cursor ? null : 'later',
+      items: query.cursor ? [round({ state: 'approved', reviewer_role: 'simulated_member_reviewer' })] : [],
+    }));
+    const next = await screen.findByRole('button', { name: zh ? '下一页' : 'Next page' });
+    expect(screen.queryByText(zh ? '还没有复核记录' : 'No review records yet')).toBeNull();
+    await userEvent.setup().click(next);
+    await screen.findByText(zh ? /模拟成员复核/ : /Simulated member review/);
+    expect(document.body.textContent).not.toMatch(/已记录人工批准|Human approval recorded/);
   });
 
   it.each(['zh-CN', 'en-US'])('explains a failed history read without claiming an empty history in %s', async (language) => {

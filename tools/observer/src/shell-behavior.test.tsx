@@ -49,7 +49,7 @@ describe('prototype shell behavior', () => {
   it('stores scope in the URL and agrees with the project route', async () => {
     const user = userEvent.setup();
     const { router } = setup('/workbench');
-    await user.click(screen.getByTestId('scope-switcher'));
+    await user.click(await screen.findByTestId('scope-switcher'));
     await user.click(await screen.findByRole('menuitem', { name: 'Docs stream' }));
     expect(router.state.location.search).toContain('scope=docs');
     expect(screen.getByTestId('scope-switcher').textContent).toContain('Docs stream');
@@ -58,7 +58,7 @@ describe('prototype shell behavior', () => {
     await waitFor(() => expect(screen.getByTestId('scope-switcher').textContent).toContain('Team mainline'));
     expect(router.state.location.pathname).toBe('/projects/demo');
 
-    await user.click(screen.getByTestId('scope-switcher'));
+    await user.click(await screen.findByTestId('scope-switcher'));
     await user.click(await screen.findByText('全部授权范围'));
     expect(router.state.location.pathname).toBe('/projects');
     expect(router.state.location.search).not.toContain('scope=');
@@ -70,19 +70,19 @@ describe('prototype shell behavior', () => {
     expect(screen.queryByText('示例组织')).toBeNull();
     expect(screen.queryByText('观察者')).toBeNull();
     expect(document.querySelector('.ant-badge-dot')).toBeNull();
-    expect(screen.getByTestId('scope-switcher').textContent).toContain('全部授权范围');
+    expect(screen.getByTestId('scope-label').textContent).toContain('全部授权范围');
   });
 
   it('omits legacy project settings while search opens and perspective falls back safely', async () => {
     setup('/projects/demo');
     await screen.findByTestId('project-title');
     const search = screen.getByRole('button', { name: /搜索/ });
-    const notifications = screen.getByRole('button', { name: '待处理' });
+    const notifications = screen.queryByRole('button', { name: '待处理' });
     expect(search).toHaveProperty('disabled', false);
     expect(screen.queryByRole('button', { name: '项目设置' })).toBeNull();
     expect(screen.queryByTestId('perspective-switcher')).toBeNull();
     expect(document.querySelector('.shell-header .shell-perspective')).toBeNull();
-    expect(notifications).toHaveProperty('disabled', false);
+    expect(notifications).toBeNull();
     expect(screen.getByTestId('current-member-avatar')).toBeTruthy();
   });
 
@@ -90,7 +90,7 @@ describe('prototype shell behavior', () => {
     setup();
     await act(async () => { await i18n.changeLanguage('en-US'); });
     await waitFor(() => expect(window.localStorage.getItem('i18nextLng')).toBe('en-US'));
-    expect(screen.getByRole('menuitem', { name: /Workbench/ })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: /My work/ })).toBeTruthy();
     expect(screen.queryByText('数据来源')).toBeNull();
     expect(screen.queryByText('以谁的身份看')).toBeNull();
   });

@@ -325,6 +325,9 @@ html[data-theme="dark"] .login-brand-mark-white {
 }
 
 .auth-checking-canvas {
+  display: grid;
+  place-items: center;
+  color: var(--craft-color-secondary);
   min-height: 100dvh;
   background: var(--craft-color-page);
 }

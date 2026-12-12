@@ -1,0 +1,40 @@
+.delivery-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 176px), 1fr));
+  gap: 16px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.delivery-facts dt {
+  color: var(--craft-color-secondary);
+}
+
+.delivery-facts dd {
+  margin: 4px 0 0;
+}
+
+@media (width < 900px) {
+  .delivery-facts {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .delivery-facts > div {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    gap: 8px;
+  }
+
+  .delivery-facts dd {
+    margin: 0;
+  }
+
+  .outcome-observations :is(a, button) {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    height: auto;
+    white-space: normal;
+  }
+}

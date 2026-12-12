@@ -15,7 +15,7 @@ document.head.append(shellStyles);
 
 const CURRENT_MEMBER_OVERVIEW = {
   ...DEMO_OVERVIEW,
-  identity: { actor_id: 'member-1', role: 'developer', business_roles: ['developer'] },
+  identity: { actor_id: 'member-actor', person_id: 'member-1', role: 'developer', business_roles: ['developer'] },
   members: [{ person_id: 'member-1', display_name: '陈舟' }],
 };
 
@@ -71,9 +71,11 @@ function json(payload: unknown) {
   return new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } });
 }
 
-function stubShell({ count = 0, partial = false, overview = CURRENT_MEMBER_OVERVIEW }: {
+function stubShell({ count = 0, partial = false, manage = false, audit = false, overview = CURRENT_MEMBER_OVERVIEW }: {
   count?: number;
   partial?: boolean;
+  manage?: boolean;
+  audit?: boolean;
   overview?: typeof CURRENT_MEMBER_OVERVIEW;
 } = {}) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -83,6 +85,10 @@ function stubShell({ count = 0, partial = false, overview = CURRENT_MEMBER_OVERV
     if (url.includes('/api/team/overview')) return json(overview);
     if (url.includes('/api/team/read')) {
       const query = JSON.parse(String(init?.body)).query;
+      if (query.op === 'capabilities') return json({ ok: true, result: { identity: {
+        actor_id: 'member-actor', role: 'project_admin', membership_action_ceiling: ['access.manage_project'],
+        can_manage_members: manage, can_read_project_audit: audit,
+      } } });
       if (query.op === 'work.next') return json(DEMO_WORK_NEXT);
     }
     return json({ ok: false, error: { code: 'NoRoute', message: 'Synthetic missing read' } });
@@ -97,16 +103,14 @@ afterEach(async () => {
 });
 
 describe('AppShell navigation', () => {
-  it('renders the 232px sidebar with primary and administration groups and bottom theme switch', () => {
+  it('offers only personal work and projects without an effective grant', () => {
     stubFetch({ '/api/team/projects': DEMO_PROJECTS, '/api/team/overview': DEMO_OVERVIEW });
     renderApp('/workbench');
     const sider = document.querySelector<HTMLElement>('.shell-sider');
     expect(sider?.style.width).toBe('232px');
     expect(sider?.querySelector('[data-testid="awr-brand"]')).not.toBeNull();
-    for (const label of ['工作台', '项目', '待处理', '经验', '成员与 Agent', '活动与审计', '管理设置']) {
-      expect(screen.getByRole('menuitem', { name: new RegExp(label) })).toBeTruthy();
-    }
-    expect(screen.getByText('管理', { selector: '.shell-side-label' })).toBeTruthy();
+    expect(screen.getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['我的工作', '项目']);
+    expect(screen.queryByText('管理', { selector: '.shell-side-label' })).toBeNull();
     expect(screen.queryByRole('menuitem', { name: /账户与连接|高级工具|知识与技能/ })).toBeNull();
     const inner = document.querySelector('.shell-sider-inner');
     expect(inner?.lastElementChild?.classList.contains('shell-theme')).toBe(true);
@@ -151,10 +155,7 @@ describe('AppShell navigation', () => {
     expect(menu?.style.display).toBe('grid');
     expect(menu?.style.gap).toBe('2px');
     expect(document.querySelector<HTMLElement>('.shell-nav .ant-menu-item')?.style.paddingInline).toBe('12px');
-    const label = document.querySelector<HTMLElement>('.shell-side-label');
-    expect(label?.style.padding).toBe('24px 12px 8px');
-    expect(label?.style.fontSize).toBe('12px');
-    expect(label?.style.lineHeight).toBe('16px');
+    expect(document.querySelector('.shell-side-label')).toBeNull();
   });
 
   it('uses CSS alone to show only the color mark in light and only the white mark in dark', () => {
@@ -186,59 +187,38 @@ describe('AppShell navigation', () => {
     }
   });
 
-  it('uses the shared inbox model count and dot, then opens the inbox from the bell', async () => {
-    stubShell({ count: 2 });
-    const user = userEvent.setup();
-    const { router } = renderApp('/inbox?scope=demo');
-    expect((await screen.findByTestId('inbox-count')).textContent).toBe('2');
-    expect(document.querySelectorAll('.ant-badge-dot')).toHaveLength(1);
-    expect(screen.getByTestId('inbox-queue').textContent).toContain('Synthetic question 1');
-    await user.click(screen.getByRole('link', { name: '工作台' }));
-    await waitFor(() => expect(router.state.location.pathname).toBe('/workbench'));
-    await user.click(screen.getByRole('button', { name: '待处理 2 件' }));
-    expect(router.state.location.pathname).toBe('/inbox');
-    expect(router.state.location.search).toBe('?scope=demo');
+  it('never repeats work or an incomplete count in a second queue', async () => {
+    stubShell({ count: 2, partial: true });
+    renderApp('/workbench?scope=demo');
+    await screen.findByTestId('scope-switcher');
+    expect(screen.queryByTestId('inbox-count')).toBeNull();
+    expect(screen.queryByTestId('inbox-bell')).toBeNull();
+    expect(screen.queryByRole('link', { name: /待处理/ })).toBeNull();
   });
 
-  it('renders the pending count as the prototype accent pill', async () => {
-    stubShell({ count: 2 });
-    renderApp('/inbox?scope=demo');
-    const count = await screen.findByTestId('inbox-count');
-    expect(count.style.minWidth).toBe('20px');
-    expect(count.style.height).toBe('20px');
-    expect(count.style.padding).toBe('0px 6px');
-    expect(count.style.borderRadius).toBe('10px');
-    expect(count.style.background).toBe('var(--craft-color-accent)');
-    expect(count.style.color).toBe('var(--craft-color-on-accent)');
-    expect(count.style.fontSize).toBe('12px');
-    expect(count.style.lineHeight).toBe('20px');
-    expect(count.style.textAlign).toBe('center');
-    expect(count.style.fontVariantNumeric).toBe('tabular-nums');
+  it.each([
+    [false, false, []],
+    [true, false, ['/members', '/settings']],
+    [false, true, ['/activity']],
+  ] as const)('checks current member and audit grants separately (%s, %s)', async (manage, audit, paths) => {
+    stubShell({ manage, audit });
+    const { queryClient } = renderApp('/projects/demo');
+    await waitFor(() => expect(queryClient.getQueryState(['team', 'capabilities', 'demo'])?.status).toBe('success'));
+    await waitFor(() => expect(Array.from(document.querySelectorAll('.shell-sider a'))
+      .map((link) => link.getAttribute('href'))).toEqual(['/workbench', '/projects', ...paths.map((path) => path + '?scope=demo')]));
   });
 
-  it('marks a partially read pending count instead of presenting it as a total', async () => {
-    stubShell({ count: 10, partial: true });
-    renderApp('/inbox?scope=demo');
-    expect((await screen.findByTestId('inbox-count')).textContent).toBe('10+');
-  });
-
-  it('keeps every ancestor breadcrumb clickable and truncates only the current page', async () => {
+  it('keeps the authorized project link on a task without a second project selector', async () => {
     stubShell();
     const user = userEvent.setup();
-    const { router } = renderApp('/projects/demo?tab=plan');
-    await waitFor(() => expect(screen.getByTestId('scope-switcher').textContent).toContain('Team mainline'));
-    const breadcrumbs = screen.getByRole('navigation', { name: '所在位置' });
-    expect(breadcrumbs.querySelector('[data-testid="scope-switcher"]')).not.toBeNull();
-    expect(breadcrumbs.querySelector('a[href="/projects?scope=demo"]')).not.toBeNull();
-    const projectLink = screen.getByRole('link', { name: 'Team mainline' });
+    const { router } = renderApp('/tasks/private-task?scope=demo');
+    const breadcrumbs = await screen.findByRole('navigation', { name: '所在位置' });
+    await waitFor(() => expect(breadcrumbs.querySelector('a[href="/projects/demo"]')?.textContent).toBe('Team mainline'));
+    const projectLink = breadcrumbs.querySelector('a[href="/projects/demo"]')!;
     expect(projectLink.getAttribute('href')).toBe('/projects/demo');
-    const current = screen.getByText<HTMLElement>('工作计划', { selector: '[aria-current="page"]' });
-    expect(current.style.textOverflow).toBe('ellipsis');
-    expect(current.style.overflow).toBe('hidden');
-    expect(current.style.whiteSpace).toBe('nowrap');
+    expect(screen.queryByTestId('scope-switcher')).toBeNull();
     await user.click(projectLink);
     expect(router.state.location.pathname).toBe('/projects/demo');
-    expect(router.state.location.search).toBe('');
   });
 
   it('uses business labels for unresolved detail routes rather than route identifiers', () => {
@@ -254,7 +234,7 @@ describe('AppShell navigation', () => {
     expect(screen.getByRole('button', { name: /搜索/ })).toHaveProperty('disabled', false);
     expect(screen.queryByTestId('perspective-switcher')).toBeNull();
     expect(screen.queryByRole('button', { name: '做事的人' })).toBeNull();
-    expect(screen.getByRole('button', { name: '待处理' })).toHaveProperty('disabled', false);
+    expect(screen.queryByRole('button', { name: '待处理' })).toBeNull();
     expect(screen.queryByTestId('inbox-count')).toBeNull();
     expect(document.querySelector('.ant-badge-dot')).toBeNull();
   });
@@ -287,14 +267,14 @@ describe('AppShell navigation', () => {
       .some((link) => link.getAttribute('href') === '/agent-connect?scope=demo')).toBe(true);
     await user.click(screen.getByText('English'));
     await waitFor(() => expect(i18n.language).toBe('en-US'));
-    expect(screen.getByRole('menuitem', { name: /Workbench/ })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: /My work/ })).toBeTruthy();
   });
 
   it('reads only the shared inbox model for shell indicators and never falls back to an actor identifier', async () => {
     const fetchMock = stubShell({ overview: { ...CURRENT_MEMBER_OVERVIEW, members: [] } });
     renderApp('/workbench?scope=demo');
     const avatar = await screen.findByTestId('current-member-avatar');
-    await screen.findByTestId('freshness-badge');
+    await screen.findByTestId('scope-switcher');
     expect(avatar.textContent).toBe('你');
     expect(avatar.textContent).not.toContain('member-1');
     const urls = fetchMock.mock.calls.map(([input]) => String(input));
@@ -306,24 +286,17 @@ describe('AppShell navigation', () => {
     expect(urls.some((url) => url.includes('/api/team/overview-model?project='))).toBe(true);
   });
 
-  it('keeps page read coverage and freshness inside the unchanged page content', async () => {
+  it('drops detail selectors when changing project and returns to all personal work', async () => {
     stubShell();
-    renderApp('/workbench?scope=demo');
-    const freshness = await screen.findByTestId('freshness-badge');
-    expect(freshness.closest('.shell-content')).not.toBeNull();
-    expect(document.querySelector('.shell-header')?.contains(freshness)).toBe(false);
-  });
-
-  it('preserves the selected project when opening the inbox from a project page', async () => {
-    stubShell({ count: 1 });
     const user = userEvent.setup();
-    const { router } = renderApp('/projects/demo');
-    await waitFor(() => expect(screen.getByTestId('scope-switcher').textContent).toContain('Team mainline'));
-    const inbox = screen.getByRole('link', { name: /待处理/ });
-    expect(inbox.getAttribute('href')).toBe('/inbox?scope=demo');
-    await user.click(inbox);
-    expect(router.state.location.pathname).toBe('/inbox');
-    expect(router.state.location.search).toBe('?scope=demo');
+    const { router } = renderApp('/projects/demo?tab=acceptance&work=old&detail=private&cursor=old');
+    await user.click(await screen.findByTestId('scope-switcher'));
+    await user.click(await screen.findByRole('menuitem', { name: 'Docs stream' }));
+    await waitFor(() => expect(router.state.location.pathname).toBe('/projects/docs'));
+    expect(router.state.location.search).toBe('');
+    await user.click(screen.getByRole('link', { name: '我的工作' }));
+    expect(router.state.location.pathname).toBe('/workbench');
+    expect(router.state.location.search).toBe('');
   });
 });
 
@@ -336,8 +309,6 @@ describe('AppShell icons (prototype glyphs)', () => {
   const PRIMARY_NAV: Array<[string, 'home' | 'folder' | 'inbox' | 'book']> = [
     ['workbench', 'home'],
     ['projects', 'folder'],
-    ['inbox', 'inbox'],
-    ['lessons', 'book'],
   ];
   const ADMIN_NAV: Array<[string, 'users' | 'activity' | 'sliders']> = [
     ['members', 'users'],
@@ -350,9 +321,9 @@ describe('AppShell icons (prototype glyphs)', () => {
   });
 
   it('draws both navigation groups icon by icon from the prototype glyphs', async () => {
-    stubShell();
-    renderApp('/workbench');
-    await screen.findByRole('menuitem', { name: /工作台/ });
+    stubShell({ manage: true, audit: true });
+    renderApp('/workbench?scope=demo');
+    await screen.findByRole('menuitem', { name: /职责与组织/ });
     const groups = document.querySelectorAll('.shell-sider nav');
     expect(groups).toHaveLength(2);
     const expectGroup = (group: Element, slots: Array<[string, PrototypeIconName]>) => {
@@ -366,14 +337,12 @@ describe('AppShell icons (prototype glyphs)', () => {
     expectGroup(groups[1], ADMIN_NAV);
   });
 
-  it('draws the topbar search, bell, building and breadcrumb separator from the prototype glyphs', async () => {
+  it('draws the topbar search and organization scope from the prototype glyphs', async () => {
     stubShell();
     renderApp('/projects/demo?tab=plan');
     await waitFor(() => expect(screen.getByTestId('scope-switcher').textContent).toContain('Team mainline'));
     expectSvgDrawsPrototypeGlyph(document.querySelector('.shell-header .shell-search svg'), 'topbar search', 'search');
-    expectSvgDrawsPrototypeGlyph(document.querySelector('.shell-header .ant-badge button svg'), 'topbar bell', 'bell');
     expectSvgDrawsPrototypeGlyph(document.querySelector('.shell-header nav.ant-breadcrumb svg'), 'breadcrumb scope icon', 'building');
-    expectSvgDrawsPrototypeGlyph(document.querySelector('.shell-header li.ant-breadcrumb-separator svg'), 'breadcrumb separator', 'chev');
   });
 
   it.each([

@@ -1,7 +1,6 @@
 import { useQuery, type UseQueryResult } from '@tanstack/react-query';
 import {
   Alert,
-  Flex,
   List,
   Space,
   Spin,
@@ -11,15 +10,20 @@ import {
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
-import { absoluteTimeText, deriveWorkState, describeProgressReport, documentLabel, workLabel } from '../core/observation';
+import { absoluteTimeText, deriveWorkState, describeProgressReport, documentTitle, readsAsName, workLabel } from '../core/observation';
+import { formatObservationValue } from '../i18n/craft';
+import type { OverviewInput } from '../core/overview';
 import { isAuthError } from '../lib/api';
-import { activityQueryOptions, lessonsListQueryOptions, reviewQueryOptions, workSnapshotQueryOptions } from '../lib/queries';
+import { humanApprovalForDecision } from '../lib/delivery';
+import { asArray, asObject, at } from '../lib/json';
+import { outcomeQueryOptions } from '../lib/outcome';
+import { projectPath } from '../lib/project-path';
+import { activityQueryOptions, lessonsListQueryOptions, workSnapshotQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import type {
   AcceptanceEvidence,
   AcceptanceEvidenceItem,
   LessonsListData,
-  ReviewData,
   StructuredWaits,
   TeamActivityResponse,
   TeamReadResponse,
@@ -27,21 +31,22 @@ import type {
   WorkContractValue,
   WorkSnapshotData,
 } from '../lib/types';
-import { DependencyObservations } from './DependencyObservations';
+import { DependencyObservations, DownstreamObservations } from './DependencyObservations';
 import { DetailPanel, type DetailPanelTab } from './display/DetailPanel';
 import { Notice } from './display/Notice';
 import { LastReportText } from './LastReportText';
 import { LessonCardList } from './LessonCardList';
-import { FieldLabel, ObservationValue } from './ObservationValue';
+import { ObservationValue } from './ObservationValue';
 import { ProgressReport } from './ProgressReport';
 import { RecentChanges } from './RecentChanges';
+import { RecordedTime } from './RecordedTime';
 import { NotReportedYet, ObservationForbidden, PartialFailure } from './states';
-import { WorkProgress } from './WorkProgress';
+import { TaskDeliverySummary } from './TaskDeliverySummary';
+import { hasDeliveredOutcome } from './projects/project-acceptance-model';
 import { WorkResponsibility } from './WorkResponsibility';
 import './WorkDetailPanel.css';
 
 type SnapshotQuery = UseQueryResult<TeamReadResponse<WorkSnapshotData>, unknown>;
-type ReviewQuery = UseQueryResult<TeamReadResponse<ReviewData>, unknown>;
 type ActivityQuery = UseQueryResult<TeamActivityResponse, unknown>;
 type LessonsQuery = UseQueryResult<TeamReadResponse<LessonsListData>, unknown>;
 
@@ -89,18 +94,15 @@ function Measured({ value, testId, field }: { value: unknown; testId?: string; f
   return <ObservationValue value={value} testId={testId} field={field} />;
 }
 
-function GoalValues({ values, project }: { values?: WorkContractValue[]; project: string }) {
+function GoalValues({ values }: { values?: WorkContractValue[] }) {
+  const { t } = useTranslation();
   if (!values || values.length === 0) return null;
   return (
     <div className="work-detail-goals-row">
       {values.map((value, idx) => {
         const text = typeof value === 'string' ? value.trim() : null;
-        if (text && /^[A-Za-z0-9][A-Za-z0-9_.-]{1,64}$/.test(text)) {
-          return (
-            <Link key={`${text}-${idx}`} to={`/goals/${encodeURIComponent(text)}?scope=${encodeURIComponent(project)}`}>
-              <Tag>{text}</Tag>
-            </Link>
-          );
+        if (text && /^(?:[A-Z]+[-_.]\d+|[A-Z0-9]{26})$/.test(text)) {
+          return <span key={idx}>{t('plan.detail.goalFallback', { index: idx + 1 })}</span>;
         }
         return <ObservationValue key={idx} value={value} />;
       })}
@@ -114,8 +116,8 @@ function StructuredWaitsSection({ waits }: { waits?: StructuredWaits | null }) {
   return (
     <section className="work-detail-section" data-testid="work-structured-waits">
       <div className="work-detail-section-head">
-        <h2 className="work-detail-section-title">{t('plan.detail.waitsTitle')}</h2>
-        <span className="work-detail-section-note">{t('plan.detail.waitsDeclaredNote')}</span>
+        <h2 className="work-detail-section-title">{t(waits.contract_matches_current === true ? 'plan.detail.waitsTitle' : 'plan.detail.reportedWaits')}</h2>
+        <span className="work-detail-section-note">{t(waits.contract_matches_current === true ? 'plan.detail.waitsDeclaredNote' : 'plan.detail.waitsNeedReview')}</span>
       </div>
       <ul className="work-detail-list">
         {waits.items.map((item, idx) => {
@@ -127,14 +129,14 @@ function StructuredWaitsSection({ waits }: { waits?: StructuredWaits | null }) {
             <li key={`${item.waiting_on.name}-${idx}`} className="work-detail-list-item">
               <Space size={6} wrap>
                 <Tag color="warning">{t(`plan.detail.waitsKind.${kindKey}`)}</Tag>
-                <Typography.Text strong>{item.waiting_on.name}</Typography.Text>
+                <Typography.Text strong>{readsAsName(item.waiting_on.name) ? item.waiting_on.name : t('collaboration.nameMissing')}</Typography.Text>
                 <Typography.Text type="secondary">
                   {t('plan.detail.waitsSince', { time: sinceLabel })}
                 </Typography.Text>
               </Space>
-              <Typography.Text>{item.what}</Typography.Text>
+              <ObservationValue value={item.what} />
               <Typography.Text type="secondary">
-                {t('plan.detail.waitsReleaseCondition', { condition: item.release_condition })}
+                {t('plan.detail.waitsReleaseCondition', { condition: formatObservationValue(item.release_condition, i18n.language) })}
               </Typography.Text>
             </li>
           );
@@ -232,10 +234,16 @@ function MergedAcceptanceSection({
               </li>
             );
           }
-          const statusKey: AcceptanceStatusKey = item.status in ACCEPTANCE_STATUS_COLORS
+          const supported = evidence?.candidate_current === true && evidence.review_current_candidate === true
+            && evidence.review_state === 'approved' && !evidence.facts_truncated
+            && item.bound_checks.length > 0 && item.bound_checks.every((name) =>
+              item.checks.some((check) => check.check === name && check.outcome === 'passed'))
+            && item.checks.every((check) => check.outcome === 'passed');
+          const statusKey: AcceptanceStatusKey = Object.hasOwn(ACCEPTANCE_STATUS_COLORS, item.status) && (item.status !== 'supported' || supported)
             ? (item.status as AcceptanceStatusKey)
             : 'unknown';
           const reasonText = ACCEPTANCE_REASONS.has(item.reason as AcceptanceReasonKey)
+            && (item.reason !== 'bound_checks_passed_and_review_approved' || statusKey === 'supported')
             ? t(`plan.detail.acceptanceEvidenceReason.${item.reason as AcceptanceReasonKey}`)
             : null;
           const outcomeCounts = new Map<CheckOutcomeKey, number>();
@@ -248,7 +256,7 @@ function MergedAcceptanceSection({
           return (
             <li key={row.key} className="work-detail-list-item">
               <div className="work-detail-list-row">
-                <span className="work-detail-criterion-text">{item.criterion}</span>
+                <span className="work-detail-criterion-text"><ObservationValue value={item.criterion} /></span>
                 <Tag color={ACCEPTANCE_STATUS_COLORS[statusKey]}>
                   {t(`plan.detail.acceptanceEvidenceStatus.${statusKey}`)}
                 </Tag>
@@ -305,6 +313,7 @@ function ProgressTab({
     finished: state.lastReport.finished,
   });
   const runtimeState = data?.runtime?.state ?? data?.observation?.runtime?.state;
+  const finished = runtimeState === 'completed' || runtimeState === 'verified' || runtimeState === 'done';
   const requiredSpecs = data?.required_specs ?? [];
   const showSpecs = requiredSpecs.length > 0 || data?.context_complete === false;
   const showGoals = !hideGoals && Boolean(contract?.goals && contract.goals.length > 0);
@@ -315,7 +324,8 @@ function ProgressTab({
         <div className="work-detail-fact-item">
           <span className="work-detail-fact-label">{t('plan.detail.runtimeState')}</span>
           <div className="work-detail-fact-value">
-            <Measured testId="plan-runtime-state" value={runtimeState} field="runtime_state" />
+            {finished ? <span data-testid="plan-runtime-state">{t('plan.detail.executionEnded')}</span>
+              : <Measured testId="plan-runtime-state" value={runtimeState} field="runtime_state" />}
           </div>
         </div>
         <div className="work-detail-fact-item">
@@ -332,12 +342,17 @@ function ProgressTab({
         <div className="work-detail-fact-item">
           <span className="work-detail-fact-label">{t('plan.detail.lastReport')}</span>
           <div className="work-detail-fact-value">
-            <LastReportText report={state.lastReport} testId={`last-report-${data?.work_id ?? ''}`} />
+            {state.lastReport.atUnixMs != null ? <LastReportText report={state.lastReport} testId="last-report" />
+              : <span>{t('collaboration.noReport')}</span>}
           </div>
         </div>
       </div>
 
       <StructuredWaitsSection waits={data?.observation?.structured_waits} />
+
+      {data?.work_id && (finished || hasDeliveredOutcome(data)) ? (
+        <TaskDeliverySummary project={project} workId={data.work_id} snapshot={data} />
+      ) : null}
 
       <MergedAcceptanceSection
         criteria={contract?.acceptance}
@@ -348,7 +363,7 @@ function ProgressTab({
       {showGoals ? (
         <section className="work-detail-section">
           <h2 className="work-detail-section-title">{t('workbench.detail.goals')}</h2>
-          <GoalValues values={contract?.goals} project={project} />
+          <GoalValues values={contract?.goals} />
         </section>
       ) : null}
 
@@ -361,7 +376,12 @@ function ProgressTab({
 
       {showSpecs ? (
         <section className="work-detail-section" data-testid="work-required-specs">
-          <h2 className="work-detail-section-title">{t('plan.detail.requiredSpecs')}</h2>
+          <div className="work-detail-section-head">
+            <h2 className="work-detail-section-title">{t('plan.detail.requiredSpecs')}</h2>
+            <Link to={`${projectPath(project)}?tab=knowledge`} className="work-detail-spec-link">
+              {t('plan.detail.materialReference')}
+            </Link>
+          </div>
           {data?.context_complete === false ? (
             <Notice tone="warning">{t('plan.detail.materialIncomplete')}</Notice>
           ) : null}
@@ -369,15 +389,8 @@ function ProgressTab({
             <ul className="work-detail-list">
               {requiredSpecs.map((spec, index) => (
                 <li key={`${spec.path}-${index}`} className="work-detail-list-item">
-                  <Link
-                    to={`/projects/${encodeURIComponent(project)}?tab=knowledge`}
-                    className="work-detail-spec-link"
-                    data-testid="required-spec-name"
-                  >
-                    {documentLabel(spec.path, { language: i18n.language, position: index + 1 }).text}
-                  </Link>
-                  <span className="work-detail-section-note" data-testid="required-spec-text">
-                    {t('plan.detail.materialReference')}
+                  <span data-testid="required-spec-name">
+                    {documentTitle(null, spec.path, { language: i18n.language, position: index + 1 }).text}
                   </span>
                 </li>
               ))}
@@ -393,10 +406,12 @@ function CollaborationTab({
   project,
   work,
   snapshot,
+  overview,
 }: {
   project: string;
   work: TeamWork;
   snapshot: SnapshotQuery;
+  overview?: OverviewInput;
 }) {
   const { t } = useTranslation();
   return (
@@ -418,20 +433,27 @@ function CollaborationTab({
         <h2 className="work-detail-section-title">{t('plan.detail.dependenciesTitle')}</h2>
         <DependencyObservations key={work.key} project={project} workId={work.key} />
       </section>
+      <DownstreamObservations project={project} workId={work.key} input={overview} />
     </div>
   );
 }
 
 function ReviewOutcomes({
-  query,
+  project,
+  workId,
   roundId,
   currentRoundId,
 }: {
-  query: ReviewQuery;
+  project: string;
+  workId: string;
   roundId: string | null;
   currentRoundId: string | null;
 }) {
   const { t } = useTranslation();
+  const { revoked } = useRevocation();
+  const query = useQuery(outcomeQueryOptions(project, 'review.inspect', {
+    work_id: workId, review_round_id: roundId ?? '',
+  }, revoked, Boolean(roundId)));
   if (!roundId) {
     return (
       <p className="work-detail-muted" data-testid="review-round-unavailable">
@@ -443,31 +465,46 @@ function ReviewOutcomes({
   if (query.isError) {
     return <PartialFailure errorCode={(query.error as { code?: string }).code}><div /></PartialFailure>;
   }
-  const review = query.data?.result.data.review;
+  const review = asObject(query.data?.result.data.review);
   if (!review) {
     return <p className="work-detail-muted" data-testid="review-absent">{t('plan.detail.reviewAbsent')}</p>;
   }
+  if (review.work_id !== workId || review.round_id !== roundId) {
+    return <p className="work-detail-muted">{t('plan.detail.reviewRoundUnavailable')}</p>;
+  }
+  const historical = currentRoundId !== roundId
+    || at(review, ['evidence_provenance', 'review_contract_matches_current']) === false
+    || (at(review, ['submission', 'delivery_required']) !== false && at(review, ['submission', 'candidate_current']) === false);
+  const decisions = asArray(review.decisions).map(asObject).filter((decision) => decision !== null);
   return (
     <div data-testid="plan-review">
-      {currentRoundId && roundId !== currentRoundId ? (
+      {historical ? (
         <Typography.Paragraph type="secondary" data-testid="plan-historical-review">
           {t('plan.detail.historicalReviewSelected')}
         </Typography.Paragraph>
       ) : null}
-      {review.decisions.length > 0 ? (
+      {decisions.length > 0 ? (
         <List
           size="small"
-          dataSource={review.decisions}
+          dataSource={decisions}
           rowKey="decision_id"
           renderItem={(decision) => (
             <List.Item>
-              <Space wrap data-testid={`review-decision-${decision.decision_id}`}>
-                <ObservationValue testId="review-decision-code" value={decision.decision} field="decision" />
-                <ObservationValue value={decision.approval_basis} field="approval_basis" />
-                <ObservationValue value={decision.independence_kind} field="independence_kind" />
-                <Typography.Text type="secondary">
-                  <FieldLabel field="human_approval" />: <ObservationValue value={decision.human_approval} />
-                </Typography.Text>
+              <Space wrap data-testid="review-decision">
+                <span data-testid="review-decision-code">
+                  {t(decision.decision === 'approve' ? 'outcomeReviews.states.approved'
+                    : decision.decision === 'reject' ? 'outcomeReviews.states.rejected' : 'outcomeReviews.states.unknown')}
+                </span>
+                {decision.independence_kind === 'simulated_member_independent' || decision.approval_basis === 'simulated_member_independent_review'
+                  ? <span>{t('acceptance.simulatedReview')}</span>
+                  : <ObservationValue value={decision.independence_kind} field="independence_kind" />}
+                {decision.decision === 'approve' && humanApprovalForDecision(decision) !== null ? (
+                  <Typography.Text type="secondary">
+                    {t(humanApprovalForDecision(decision) ? 'acceptance.humanApproved' : 'acceptance.noHumanApproval')}
+                  </Typography.Text>
+                ) : null}
+                {decision.decided_at_unix_ms != null ? <RecordedTime value={decision.decided_at_unix_ms} /> : null}
+                {decision.reason ? <ObservationValue value={decision.reason} /> : null}
               </Space>
             </List.Item>
           )}
@@ -528,28 +565,34 @@ function WorkLessons({ query }: { query: LessonsQuery }) {
 }
 
 function RecordsTab({
-  review,
   roundId,
-  currentRoundId,
+  snapshot,
   activity,
   lessons,
   project,
   workId,
 }: {
-  review: ReviewQuery;
   roundId: string | null;
-  currentRoundId: string | null;
+  snapshot: SnapshotQuery;
   activity: ActivityQuery;
   lessons: LessonsQuery;
   project: string;
-  workId: string | null;
+  workId: string;
 }) {
   const { t } = useTranslation();
+  const collaboration = snapshot.data?.result.data.observation?.collaboration;
+  const currentRoundId = collaboration?.review?.id ?? null;
+  const selected = roundId ?? currentRoundId;
+  const incomplete = !selected && (!collaboration || collaboration.facts_truncated || Boolean(collaboration.review));
   return (
     <div className="work-detail-stack">
       <section className="work-detail-section">
         <h2 className="work-detail-section-title">{t('plan.detail.reviewSectionTitle')}</h2>
-        <ReviewOutcomes query={review} roundId={roundId} currentRoundId={currentRoundId} />
+        {snapshot.isPending ? <Spin /> : snapshot.isError || incomplete ? (
+          <p className="work-detail-muted">{t('plan.detail.reviewRoundUnavailable')}</p>
+        ) : (
+          <ReviewOutcomes project={project} workId={workId} roundId={selected} currentRoundId={currentRoundId} />
+        )}
       </section>
       <section className="work-detail-section">
         <h2 className="work-detail-section-title">{t('plan.detail.historySectionTitle')}</h2>
@@ -566,12 +609,14 @@ function RecordsTab({
 export function WorkDetailPanel({
   project,
   work,
+  overview,
   reviewRoundId,
   hideHeader = false,
   hideGoals = false,
 }: {
   project: string;
   work?: TeamWork;
+  overview?: OverviewInput;
   reviewRoundId: string | null;
   /** Hide internal title/status header when TaskDetailPage owns the PageHeader. */
   hideHeader?: boolean;
@@ -580,7 +625,7 @@ export function WorkDetailPanel({
 }) {
   const { t, i18n } = useTranslation();
   const { revoked } = useRevocation();
-  const [activeTab, setActiveTab] = useState<'progress' | 'collaboration' | 'reviews'>('progress');
+  const [activeTab, setActiveTab] = useState<'progress' | 'collaboration' | 'reviews'>(reviewRoundId ? 'reviews' : 'progress');
   const workId = work?.key ?? null;
   const snapshot = useQuery(workSnapshotQueryOptions(
     work ? project : null,
@@ -588,11 +633,6 @@ export function WorkDetailPanel({
     work?.workstream_id ?? '',
     revoked,
   ));
-  const currentRoundId = snapshot.isSuccess && snapshot.data.result.data.work_id === workId
-    ? snapshot.data.result.data.observation?.collaboration?.review?.id ?? null
-    : null;
-  const selectedRoundId = reviewRoundId ?? currentRoundId;
-  const review = useQuery(reviewQueryOptions(work ? project : null, workId, selectedRoundId, revoked));
   const activity = useQuery(activityQueryOptions(work ? project : null, revoked, workId ?? undefined));
   const lessons = useQuery(lessonsListQueryOptions(
     work ? project : null,
@@ -607,6 +647,9 @@ export function WorkDetailPanel({
   // their own tabs as product-language partial failures.
   if (revoked || isAuthError(snapshot.error)) {
     return <ObservationForbidden />;
+  }
+  if (snapshot.isSuccess && snapshot.data.result.data.work_id !== workId) {
+    return <PartialFailure><div /></PartialFailure>;
   }
   if (!work) {
     return (
@@ -625,20 +668,19 @@ export function WorkDetailPanel({
     {
       key: 'collaboration',
       label: t('plan.detail.tabCollaboration'),
-      content: <CollaborationTab project={project} work={work} snapshot={snapshot} />,
+      content: <CollaborationTab project={project} work={work} snapshot={snapshot} overview={overview} />,
     },
     {
       key: 'reviews',
       label: t('plan.detail.tabRecords'),
       content: (
         <RecordsTab
-          review={review}
-          roundId={selectedRoundId}
-          currentRoundId={currentRoundId}
+          roundId={reviewRoundId}
+          snapshot={snapshot}
           activity={activity}
           lessons={lessons}
           project={project}
-          workId={workId}
+          workId={work.key}
         />
       ),
     },
@@ -654,9 +696,6 @@ export function WorkDetailPanel({
           <h1 className="work-detail-standalone-title">
             {workLabel(work.title, { language: i18n.language, recordedTitle: true }).text}
           </h1>
-          <Flex wrap gap={8}>
-            <WorkProgress work={work} query={snapshot} testId="plan-detail-status" />
-          </Flex>
         </div>
       ) : null}
       <DetailPanel

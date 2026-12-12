@@ -44,7 +44,7 @@ function makeRichOverview(overrides: Partial<TeamOverviewResponse> = {}): TeamOv
     project: 'demo',
     freshness: {
       report_received: { status: 'measured', at_unix_ms: NOW - 12 * 60_000 },
-      authoritative: { status: 'measured', at_unix_ms: NOW },
+      authoritative: { status: 'measured', at_unix_ms: NOW, source_snapshot_id: 'fixture', coordinator_epoch: '1', project_revision: '1' },
       page_read: { status: 'measured', at_unix_ms: NOW },
     },
     workstreams: [
@@ -128,9 +128,9 @@ function makeRichModel(overrides: Partial<ProjectListModel> = {}): ProjectListMo
       coverage: 'complete',
       items: [
         {
-          id: 'A-004',
+          id: 'plan:PC-001',
           kind: 'plan-approval',
-          recipientPersonId: 'M-001',
+          recipientPersonId: 'M-002',
           projectId: 'demo',
           title: '“完善异常恢复”拆成了 4 件事',
           sinceUnixMs: NOW - 3 * 3_600_000,
@@ -142,6 +142,7 @@ function makeRichModel(overrides: Partial<ProjectListModel> = {}): ProjectListMo
   const base = demoOverviewModelResponse(input) as unknown as ProjectListModel;
   return {
     ...base,
+    freshness: makeRichOverview().freshness,
     project: 'demo',
     read_at_unix_ms: Date.now(),
     ...overrides,
@@ -197,7 +198,7 @@ function readEnvelope(data: unknown) {
     result: { data },
     freshness: {
       report_received: { status: 'not_measured' },
-      authoritative: { status: 'measured', at_unix_ms: NOW },
+      authoritative: { status: 'measured', at_unix_ms: NOW, source_snapshot_id: 'fixture', coordinator_epoch: '1', project_revision: '1' },
       page_read: { status: 'measured', at_unix_ms: NOW },
     },
   };
@@ -272,7 +273,7 @@ describe('WorkPlanPage (AWR-PPO-042)', () => {
     await waitFor(() => {
       expect(router.state.location.pathname).toBe('/inbox');
       expect(router.state.location.search).toContain('scope=demo');
-      expect(router.state.location.search).toContain('detail=plan-approval%3AA-004%3AM-001');
+      expect(router.state.location.search).toContain('detail=plan-approval%3Aplan%3APC-001%3AM-002');
     });
   });
 
@@ -321,8 +322,8 @@ describe('WorkPlanPage (AWR-PPO-042)', () => {
     expect(screen.getByTestId('work-plan-filters').textContent).toContain('标了完成，没核验');
 
     // Goal link navigates to the goal detail page.
-    const goalLink = screen.getByTestId('work-plan-goal-link');
-    expect(goalLink.textContent).toBe('目标：订单从查询到提交在一个页面完成');
+    const goalLink = screen.getByTestId('project-goal-link');
+    expect(goalLink.textContent).toBe('目标 · 订单从查询到提交在一个页面完成');
     await user.click(goalLink);
     await waitFor(() => {
       expect(router.state.location.pathname).toBe('/goals/GOAL-001');
@@ -338,7 +339,7 @@ describe('WorkPlanPage (AWR-PPO-042)', () => {
     await waitFor(() => {
       expect(queryClient.getQueryState(['team', 'goals.list', 'demo'])?.status).toBe('error');
     });
-    expect(screen.queryByTestId('work-plan-goal-link')).toBeNull();
+    expect(screen.queryByTestId('project-goal-link')).toBeNull();
     expect(screen.queryByTestId('work-plan-failed')).toBeNull();
     expect(screen.queryByTestId('work-plan-partial')).toBeNull();
   });
@@ -383,6 +384,18 @@ describe('WorkPlanPage (AWR-PPO-042)', () => {
       expect(router.state.location.pathname).toBe('/tasks/T-103');
       expect(router.state.location.search).toContain('scope=demo');
     });
+  });
+
+  it('returns to the selected task filter and stream instead of resetting the plan', async () => {
+    const user = userEvent.setup();
+    const { router } = setupPlan({ path: '/projects/demo?tab=plan&stream=WS-001&f=open' });
+    const origin = router.state.location;
+    await user.click(await screen.findByTestId('work-plan-row-T-103'));
+    await user.click(await screen.findByRole('button', { name: '返回上一页' }));
+    await waitFor(() => expect(router.state.location.key).toBe(origin.key));
+    expect(router.state.location.search).toBe(origin.search);
+    expect(await screen.findByTestId('work-plan-row-T-103')).toBeTruthy();
+    expect(screen.queryByTestId('work-plan-row-T-107')).toBeNull();
   });
 
   it('supports keyboard Enter navigation from a task row to its detail page (AC #3)', async () => {

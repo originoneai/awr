@@ -17,18 +17,13 @@ export function ScopeProvider({ children }: { children: ReactNode }) {
   const projectKey = routeProject ?? searchParams.get('scope');
 
   const setProjectKey = useCallback((key: string | null) => {
-    const nextParams = new URLSearchParams(searchParams);
-    if (key) nextParams.set('scope', key);
-    else nextParams.delete('scope');
+    // A work, person, approval or cursor from one project is never a selector in another.
     if (projectMatch) {
-      navigate({
-        pathname: key ? `/projects/${encodeURIComponent(key)}` : '/projects',
-        search: nextParams.toString(),
-      });
+      navigate(key ? '/projects/' + encodeURIComponent(key) : '/projects');
     } else {
-      setSearchParams(nextParams);
+      setSearchParams(key ? { scope: key } : {});
     }
-  }, [navigate, projectMatch, searchParams, setSearchParams]);
+  }, [navigate, projectMatch, setSearchParams]);
 
   const value = useMemo(() => ({ projectKey, setProjectKey }), [projectKey, setProjectKey]);
   return <ScopeContext.Provider value={value}>{children}</ScopeContext.Provider>;

@@ -4,7 +4,7 @@
 
 ## Directory layout
 
-- `../demo-organization-check.mjs`: starts `node server.js --demo` for each variant, registers routes (`fullRoutes`, `variantRoutes`), visits every route at `1440x900` and `390x844`, runs shared shell and product-language assertions, invokes registered page modules, and writes `report.json`.
+- `../demo-organization-check.mjs`: starts `node server.js --demo` for each variant, registers routes (`fullRoutes`, `variantRoutes`), visits every route at `1440x900`, `1280x800` and `390x844`, runs shared shell and product-language assertions, invokes registered page modules, and writes `report.json`.
 - `shared.mjs`: shared `settle`, `parseMetricNumber`, and `createEqual` helpers (excluded from page-module registration).
 - `<page>.mjs`: one module per page (`workbench`, `project-plan`, `project-acceptance`, `project-knowledge`, `activity`, `inbox`, `projects`, `members`).
 - `../geometry.test.mjs`: unit and fault-injection tests for registry synchronization, entrypoint invocation, route action validation, and every page check function.

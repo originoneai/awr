@@ -1,16 +1,14 @@
 import { QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { axe } from 'jest-axe';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { InboxHumanActions } from '../components/InboxHumanActions';
 import i18n from '../i18n';
 import { findHumanLanguageViolations } from '../lib/human-language-guard';
 import { createAppQueryClient } from '../lib/queries';
 import { RevocationProvider } from '../lib/revocation';
 import { ScopeProvider } from '../lib/scope';
-import { hasAbnormalLock, resolveTaskHumanAction, resolveTaskStatus, TaskDetailPage } from './TaskDetailPage';
+import { hasAbnormalLock, resolveTaskStatus, TaskDetailPage } from './TaskDetailPage';
 
 const NOW = 1_795_089_600_000;
 const DAY = 86_400_000;
@@ -290,7 +288,7 @@ afterEach(async () => {
   await act(async () => { await i18n.changeLanguage('zh-CN'); });
 });
 
-describe('TaskDetailPage restraint and conditional human actions', () => {
+describe('TaskDetailPage read-only progress and recovery', () => {
   it('renders zero human action buttons on a verified task and exposes 3 cohesive tabs with PageHeader meta', async () => {
     stubTaskMocks({ workId: 'T-107', title: '订单列表分页', status: 'verified' });
     const { container } = renderTaskDetail('/tasks/T-107?scope=P-001');
@@ -330,99 +328,58 @@ describe('TaskDetailPage restraint and conditional human actions', () => {
     expect(screen.queryByTestId('inbox-tga004-actions')).toBeNull();
   });
 
-  it('shows decision actions and folded secondary lock recovery on a stalled task awaiting viewer input without protocol leaks', async () => {
-    const user = userEvent.setup();
-    stubTaskMocks({ workId: 'T-104', title: '空状态检查', status: 'stalled', viewerId: 'M-002', decisionForViewer: true });
-    const { container } = renderTaskDetail('/tasks/T-104?scope=P-001');
-
-    expect(await screen.findByRole('heading', { level: 1, name: '空状态检查' })).toBeTruthy();
-    const actions = await screen.findByTestId('inbox-tga004-actions');
-    expect(actions.textContent).toContain('空状态要不要显示引导文案');
-    expect(screen.getByTestId('tga004-approve')).toBeTruthy();
-    expect(screen.getByTestId('tga004-return')).toBeTruthy();
-
-    // Danger recovery is collapsed by default inside <details>.
-    const disclosure = screen.getByTestId('human-actions-danger-disclosure') as HTMLDetailsElement;
-    expect(disclosure.open).toBe(false);
-
-    // Expanding and triggering demo reconcile never leaks "Claim" or "--team-url".
-    await user.click(disclosure.querySelector('summary')!);
-    await user.click(screen.getByTestId('tga004-rescue'));
-    const status = await screen.findByTestId('inbox-tga004-result');
-    expect(status.textContent).toContain('已解除异常锁定');
-    expect(status.textContent).not.toMatch(/Claim|--team-url/i);
-    expect(findHumanLanguageViolations(container)).toEqual([]);
+  it.each(['zh-CN', 'en-US'])('keeps outstanding decisions, reviews and recovery read-only in %s', async (language) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    for (const status of ['stalled', 'review'] as const) {
+      stubTaskMocks({
+        workId: 'T-104', title: '空状态检查', status, viewerId: 'M-002',
+        decisionForViewer: status === 'stalled', reviewerId: 'M-002',
+      });
+      const page = renderTaskDetail('/tasks/T-104?scope=P-001' + (status === 'review' ? '&round=round-1' : ''));
+      await screen.findByTestId(status === 'review' ? 'review-absent' : 'work-acceptance-evidence');
+      if (status === 'stalled') expect(await screen.findByText(i18n.t('inbox.page.recovery'))).toBeTruthy();
+      expect(screen.queryByRole('textbox')).toBeNull();
+      expect(screen.queryByTestId('inbox-tga004-actions')).toBeNull();
+      expect(screen.queryByTestId('tga004-rescue')).toBeNull();
+      expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/api/team/action'))).toBe(false);
+      expect(findHumanLanguageViolations(page.container)).toEqual([]);
+      page.unmount();
+    }
   });
 
-  it.each(['zh-CN', 'en-US'])('InboxHumanActions passes human-language guard in %s', async (lang) => {
-    await act(async () => { await i18n.changeLanguage(lang); });
-    const queryClient = createAppQueryClient({ retry: false });
-    const { container } = render(
-      <QueryClientProvider client={queryClient}>
-        <InboxHumanActions
-          allowDecision
-          allowReconcile
-          entry={{
-            key: 'dec-1',
-            kind: 'decision',
-            actionKind: 'review',
-            projectKey: 'P-001',
-            taskId: 'T-102',
-            sourceId: 'round-1',
-          }}
-        />
-      </QueryClientProvider>,
-    );
-    expect(findHumanLanguageViolations(container)).toEqual([]);
+  it.each(['completed', 'done', 'verified', 'claimed', 'delivered'])('does not infer verification or a report from raw %s', (state) => {
+    const input = { workId: 'one', derivedTask: null, derivedOverview: null };
+    expect(resolveTaskStatus({ ...input, fallbackStatus: state })).toBe('unknown');
+    expect(resolveTaskStatus({ ...input, snapshot: { runtime: { state } } })).toBe('unknown');
   });
 
-  it('resolveTaskHumanAction returns null for healthy running tasks', () => {
-    expect(resolveTaskHumanAction({
-      project: 'P-001',
-      workId: 'T-200',
-      reviewRoundId: null,
-      derivedStatus: 'running',
-      derivedOverview: null,
-      inboxEntries: [],
-      viewerPersonId: 'M-002',
-      snapshot: { runtime: { state: 'running' } },
-    })).toBeNull();
+  it('keeps a blocked task distinct from returned work and a reported result distinct from closure', () => {
+    const input = { workId: 'one', derivedTask: null, derivedOverview: null };
+    expect(resolveTaskStatus({ ...input, fallbackStatus: 'blocked' })).toBe('waiting');
+    expect(resolveTaskStatus({ ...input, snapshot: {
+      runtime: { state: 'blocked' },
+      observation: { collaboration: { review: { state: 'rejected', current_candidate: false } } },
+    } })).toBe('waiting');
+    expect(resolveTaskStatus({ ...input, snapshot: { observation: { progress: { phase: 'delivered' } } } })).toBe('claimed');
   });
 
-  it('never guesses waitingOnUnknown review belongs to the viewer without an explicit ?round= link', () => {
-    const mockOverview = {
-      waits: [{
-        kind: 'review' as const,
-        sourceId: 'round-t-102-1',
-        task: { id: 'T-102', owner: { id: 'M-003', displayName: '陈宇' } },
-        waitingOn: [],
-        waitingOnUnknown: true,
-        what: '复核第 3 版',
-      }],
-    } as unknown as Parameters<typeof resolveTaskHumanAction>[0]['derivedOverview'];
-
-    expect(resolveTaskHumanAction({
-      project: 'P-001',
-      workId: 'T-102',
-      reviewRoundId: null,
-      derivedStatus: 'review',
-      derivedOverview: mockOverview,
-      inboxEntries: [],
-      viewerPersonId: 'M-002',
-      snapshot: { runtime: { state: 'claimed' } },
-    })).toBeNull();
-  });
-
-  it('resolveTaskStatus falls back cleanly from unknown overview status to verified and stalled snapshot facts', () => {
+  it('only uses the last progress report when checking the age of a wait', () => {
     const unknownDerived = { status: 'unknown' as const } as Parameters<typeof resolveTaskStatus>[0]['derivedTask'];
 
     expect(resolveTaskStatus({
       workId: 'T-107',
       derivedTask: unknownDerived,
       derivedOverview: null,
-      snapshot: { runtime: { state: 'completed' } },
+      snapshot: {
+        runtime: { state: 'claimed' },
+        observation: {
+          progress: { phase: 'waiting_for_answer' },
+          reporting: { client_reported_at_unix_ms: NOW - 2 * DAY },
+          last_activity_at_unix_ms: NOW - 2 * DAY,
+        },
+      },
       nowUnixMs: NOW,
-    })).toBe('verified');
+    })).toBe('waiting');
 
     expect(resolveTaskStatus({
       workId: 'T-104',
@@ -431,8 +388,8 @@ describe('TaskDetailPage restraint and conditional human actions', () => {
       snapshot: {
         runtime: { state: 'claimed' },
         observation: {
-          progress: { phase: 'waiting_for_answer' },
-          reporting: { client_reported_at_unix_ms: NOW - 2 * DAY },
+          progress: { phase: 'waiting_for_answer', reported_at_unix_ms: NOW - 2 * DAY },
+          reporting: { client_reported_at_unix_ms: NOW },
         },
       },
       nowUnixMs: NOW,

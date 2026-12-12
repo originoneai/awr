@@ -26,7 +26,14 @@ export const registeredPageModules = [
   'members',
 ];
 
+const viewports = [
+  { width: 1440, height: 900 },
+  { width: 1280, height: 800 },
+  { width: 390, height: 844 },
+];
+
 export const fullRoutes = [
+  { name: 'workbench-all', path: '/workbench' },
   { name: 'workbench', path: '/workbench?scope=P-001' },
   { name: 'projects', path: '/projects' },
   { name: 'project-overview', path: '/projects/P-001?tab=overview' },
@@ -38,6 +45,7 @@ export const fullRoutes = [
   { name: 'notify-plan', path: '/projects/P-002?tab=plan&work=T-206' },
   { name: 'onboard-plan', path: '/projects/P-003?tab=plan&work=T-303' },
   { name: 'inbox', path: '/inbox?scope=P-001' },
+  { name: 'inbox-missing', path: '/inbox?scope=P-001&item=missing&kind=decision' },
   { name: 'members', path: '/members?scope=P-001' },
   { name: 'activity-development', path: '/activity?project=P-001&kind=development' },
   { name: 'activity-requests', path: '/activity?project=P-001&kind=requests' },
@@ -45,20 +53,22 @@ export const fullRoutes = [
   { name: 'agent-connect', path: '/agent-connect?scope=P-001' },
   { name: 'lessons', path: '/lessons' },
   { name: 'settings', path: '/settings?scope=P-001' },
-  { name: 'task-detail', path: '/tasks/T-101' },
-  { name: 'goal-detail', path: '/goals/GOAL-001' },
-  { name: 'document-detail', path: '/documents/DOC-001' },
+  { name: 'task-detail', path: '/tasks/T-101', expectedText: '请选择这条记录所属的项目' },
+  { name: 'goal-detail', path: '/goals/GOAL-001', expectedText: '请选择这条记录所属的项目' },
+  { name: 'document-detail', path: '/documents/DOC-001', expectedText: '请选择要查看的项目' },
   { name: 'update', path: '/updates/U-001?scope=P-001' },
-  { name: 'person-detail', path: '/members/M-002' },
+  { name: 'person-detail', path: '/members/M-002', expectedText: '请选择这条记录所属的项目' },
+  { name: 'task-scoped', path: '/tasks/T-101?scope=P-001', expectedText: '订单查询接口' },
+  { name: 'goal-scoped', path: '/goals/GOAL-001?scope=P-001', expectedText: '订单从查询到提交在一个页面完成' },
+  { name: 'document-scoped', path: '/documents/DOC-001?scope=P-001', expectedText: '订单协作平台的目标' },
+  { name: 'person-scoped', path: '/members/M-002?scope=P-001', expectedText: '林悦' },
   { name: 'takeover', path: '/takeover' },
 ];
 
 export const variantRoutes = {
   empty: [
     { name: 'projects', path: '/projects' },
-    // Without a selected project the page first asks for one organization directory; a
-    // service without that read answers Unsupported by design and the chooser remains.
-    { name: 'members-chooser', path: '/members', expectedErrors: ['Unsupported'] },
+    { name: 'members-chooser', path: '/members' },
     { name: 'settings-empty', path: '/settings' },
   ],
   single: [
@@ -66,14 +76,15 @@ export const variantRoutes = {
     { name: 'project-plan', path: '/projects/P-001?tab=plan&work=T-101' },
   ],
   restricted: [
-    // In the restricted variant every composed overview read denies with Forbidden; the
-    // shell's shared inbox indicators read one per visible project by design (AWR-PPO-030).
+    { name: 'workbench-denied', path: '/workbench?scope=P-001', expectedErrors: ['Forbidden'] },
+    // The project list must clear all results when the overview reads deny access.
     { name: 'projects', path: '/projects', expectedErrors: ['Forbidden'] },
     { name: 'project-knowledge-denied', path: '/projects/P-001?tab=knowledge', expectedErrors: ['Forbidden'] },
     { name: 'onboard-denied', path: '/projects/P-003?tab=plan', expectedErrors: ['Forbidden'] },
     { name: 'settings-revoked', path: '/settings?scope=P-001', expectedErrors: ['Forbidden'] },
   ],
   partial: [
+    { name: 'workbench-stale', path: '/workbench?scope=P-001' },
     { name: 'project-plan-partial', path: '/projects/P-001?tab=plan&work=T-101', expectedErrors: ['Unavailable'] },
     { name: 'activity-partial', path: '/activity?project=P-001&kind=development', expectedErrors: ['Unavailable'] },
     { name: 'settings-partial', path: '/settings?scope=P-001', expectedErrors: ['Unavailable'] },
@@ -181,9 +192,12 @@ export function buildPageRegistry(modules, { validRouteNames = allKnownRouteName
 }
 
 async function firstLoadGeometry(page) {
-  await page.locator('.shell-header .ant-breadcrumb > ol > li').first().waitFor();
-  return page.evaluate(() => {
-    const centers = [...document.querySelectorAll('.shell-header .ant-breadcrumb > ol > li')]
+  const compact = page.viewportSize().width < 900;
+  const personal = compact && ['/account', '/agent-connect'].includes(new URL(page.url()).pathname);
+  const anchor = personal ? '.shell-mobile-links a' : '.shell-header .ant-breadcrumb > ol > li';
+  await page.locator(anchor).first().waitFor();
+  return page.evaluate(({ anchor, compact }) => {
+    const centers = [...document.querySelectorAll(anchor)]
       .map((element) => {
         const rect = element.getBoundingClientRect();
         return rect.height > 0 ? rect.top + rect.height / 2 : null;
@@ -192,13 +206,18 @@ async function firstLoadGeometry(page) {
     const switcherHeights = [...document.querySelectorAll('.shell-perspective-option')]
       .map((element) => element.getBoundingClientRect().height);
     const headerText = document.querySelector('.shell-header')?.textContent ?? '';
+    const primary = compact ? '.shell-mobile-links a' : '.shell-sider nav:first-of-type .shell-nav a';
+    const links = [...document.querySelectorAll(primary)];
     return {
+      primaryLinks: links.map((link) => [link.innerText.trim(), link.getAttribute('href')]),
+      primaryHeights: links.map((link) => link.getBoundingClientRect().height),
+      queueIndicators: document.querySelectorAll('[data-testid="inbox-bell"], [data-testid="inbox-count"], nav a[href^="/inbox"]').length,
       centers,
       centerSpread: centers.length > 0 ? Math.max(...centers) - Math.min(...centers) : Number.POSITIVE_INFINITY,
       switcherHeights,
       hasHeaderLimitation: /小组职责与项目关系未知|小组与部门登记情况未知|尚未登记部门|尚未登记小组/.test(headerText),
     };
-  });
+  }, { anchor, compact });
 }
 
 export async function runDemoOrganizationCheck({
@@ -300,10 +319,13 @@ export async function runDemoOrganizationCheck({
       else await settle(page);
       await page.waitForTimeout(350);
       const body = await page.locator('body').innerText();
+      if (route.expectedText && !(await page.locator('main').innerText()).includes(route.expectedText)) {
+        failures.push(`${variant} ${route.path} ${viewport.width}: expected destination text ${route.expectedText}`);
+      }
       const pageGeometryMetrics = {};
       const measuredModules = [];
       for (const mod of registry.geometryModules) {
-        const metric = mod.matches(route) ? await mod.measure(page) : null;
+        const metric = mod.matches(route) ? await mod.measure(page, variant) : null;
         pageGeometryMetrics[mod.reportKey] = metric;
         if (metric) measuredModules.push({ mod, metric });
       }
@@ -329,6 +351,7 @@ export async function runDemoOrganizationCheck({
       const record = {
         variant,
         route: actualPath,
+        displayedRoute: page.url().slice(baseUrl.length),
         intendedPending: route.pending === true,
         pendingBlocks: state.pending,
         viewport: `${viewport.width}x${viewport.height}`,
@@ -349,7 +372,7 @@ export async function runDemoOrganizationCheck({
         missingExpectedKeys,
       };
       results.push(record);
-      const compact = viewport.width <= 860;
+      const compact = viewport.width < 900;
       for (const { mod, metric } of measuredModules) {
         for (const failure of mod.check(metric, compact)) {
           failures.push(`${variant} ${route.path} ${viewport.width}: ${failure}`);
@@ -358,8 +381,12 @@ export async function runDemoOrganizationCheck({
       if (missingExpectedKeys.length) failures.push(`${variant} ${route.path} ${viewport.width}: documented key leaks disappeared; remove the stale exemption ${missingExpectedKeys.join(', ')}`);
       if (!body.trim()) failures.push(`${variant} ${route.path} ${viewport.width}: empty page`);
       if (state.scrollWidth > state.width) failures.push(`${variant} ${route.path} ${viewport.width}: horizontal overflow ${state.scrollWidth}/${state.width}`);
-      if (geometry.centerSpread > 1) failures.push(`${variant} ${route.path} ${viewport.width}: breadcrumb centres differ by ${geometry.centerSpread}px`);
-      if (geometry.switcherHeights.some((height) => Math.abs(height - 28) > 0.01)) failures.push(`${variant} ${route.path} ${viewport.width}: switcher height is not 28px (${geometry.switcherHeights.join(', ')})`);
+      if (geometry.centerSpread > 1) failures.push(`${variant} ${route.path} ${viewport.width}: navigation centres differ by ${geometry.centerSpread}px`);
+      if (JSON.stringify(geometry.primaryLinks) !== JSON.stringify([['我的工作', '/workbench'], ['项目', '/projects']])
+        || geometry.primaryHeights.some((height) => height < (compact ? 44 : 20)) || geometry.queueIndicators !== 0) {
+        failures.push(`${variant} ${route.path} ${viewport.width}: incorrect primary navigation ${JSON.stringify(geometry)}`);
+      }
+      if (geometry.switcherHeights.some((height) => Math.abs(height - (compact ? 44 : 28)) > 0.01)) failures.push(`${variant} ${route.path} ${viewport.width}: switcher height is not ${compact ? 44 : 28}px (${geometry.switcherHeights.join(', ')})`);
       if (geometry.hasHeaderLimitation) failures.push(`${variant} ${route.path} ${viewport.width}: limitation text leaked into the header`);
       if (pageErrors.length) failures.push(`${variant} ${route.path} ${viewport.width}: page errors ${pageErrors.join('; ')}`);
       if (requestFailures.length) failures.push(`${variant} ${route.path} ${viewport.width}: request failures ${requestFailures.join('; ')}`);
@@ -382,7 +409,7 @@ export async function runDemoOrganizationCheck({
       const routes = variant === 'full' ? fullRoutes
         : variant === 'canonical' ? canonicalRoutes
         : variantRoutes[variant];
-      for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+      for (const viewport of viewports) {
         for (const route of routes) await visit(baseUrl, variant, route, viewport);
       }
       await stopServer();
@@ -403,7 +430,7 @@ export async function runDemoOrganizationCheck({
   }));
   const report = {
     basis: 'Real node server.js --demo responses; no browser request stubs',
-    viewports: ['1440x900 light', '390x844 light'],
+    viewports: viewports.map(({ width, height }) => `${width}x${height} light`),
     visited: results.length,
     failures,
     documentedKeyLeaks,

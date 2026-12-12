@@ -158,6 +158,11 @@
   background: var(--craft-color-surface);
 }
 
+.project-goal-progress {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .project-why-head {
   display: flex;
   align-items: center;
@@ -508,4 +513,23 @@ button.project-activity-control:focus-visible {
   button.project-activity-control {
     transition: none;
   }
+}
+
+.project-overview-cols[data-reports="false"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.project-stats {
+  border-top: var(--ant-line-width) solid var(--craft-color-hairline);
+}
+
+.project-stats summary {
+  padding: var(--ant-padding-sm) var(--ant-padding-md);
+  color: var(--craft-color-secondary);
+  font-size: var(--craft-text-small);
+  cursor: pointer;
+}
+
+.project-stats summary:hover {
+  color: var(--craft-color-accent);
 }

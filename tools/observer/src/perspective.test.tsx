@@ -120,7 +120,7 @@ describe('perspective shell integration', () => {
   it('lists only authorized heights and selects the narrowest one with pending work', () => {
     const facts = { ...narrowFacts(), visibleProjectGroupCount: 2, pending: { me: 0, lead: 0, dept: 3, top: null } };
     renderShell(facts);
-    expect(screen.getAllByRole('button', { name: /^(做事的人|小组负责人|部门负责人)$/ })).toHaveLength(3);
+    expect(screen.getAllByRole('button', { name: /^(做事的人|小组负责人|部门负责人)$/ })).toHaveLength(2);
     expect(screen.queryByRole('button', { name: '最高层' })).toBeNull();
     expect(pressed('部门负责人')).toBe('true');
     expect(pressed('做事的人')).toBe('false');
@@ -129,21 +129,21 @@ describe('perspective shell integration', () => {
   it('honors an authorized URL request without treating it as an authorization fact', () => {
     renderShell(fullFacts(), '/workbench?perspective=dept');
     expect(pressed('部门负责人')).toBe('true');
-    expect(pressed('最高层')).toBe('false');
+    expect(screen.queryByRole('button', { name: '最高层' })).toBeNull();
   });
 
   it('remembers a selection across a fresh mount and shares it with the page', async () => {
     const user = userEvent.setup();
     const first = renderShell();
-    await user.click(screen.getByRole('button', { name: '小组负责人' }));
-    expect(window.localStorage.getItem(PERSPECTIVE_STORAGE_KEY)).toBe('lead');
-    expect(first.search()).toContain('perspective=lead');
+    await user.click(screen.getByRole('button', { name: '部门负责人' }));
+    expect(window.localStorage.getItem(PERSPECTIVE_STORAGE_KEY)).toBe('dept');
+    expect(first.search()).toContain('perspective=dept');
     first.unmount();
 
     renderShell();
-    expect(pressed('小组负责人')).toBe('true');
+    expect(pressed('部门负责人')).toBe('true');
     expect(pressed('做事的人')).toBe('false');
-    expect(pagePerspective()).toBe('小组交付');
+    expect(pagePerspective()).toBe('部门项目');
   });
 
   it('uses the default and keeps switching when storage reads and writes are blocked', async () => {
@@ -153,8 +153,8 @@ describe('perspective shell integration', () => {
     const user = userEvent.setup();
     const first = renderShell(facts);
     expect(pressed('部门负责人')).toBe('true');
-    await user.click(screen.getByRole('button', { name: '小组负责人' }));
-    expect(pressed('小组负责人')).toBe('true');
+    await user.click(screen.getByRole('button', { name: '做事的人' }));
+    expect(pressed('做事的人')).toBe('true');
     first.unmount();
 
     renderShell(facts);
@@ -163,7 +163,7 @@ describe('perspective shell integration', () => {
 
   it('shares the safe fallback with the page after a forged URL', async () => {
     const shell = renderShell(narrowFacts(), '/workbench?scope=demo&perspective=top');
-    expect(pressed('做事的人')).toBe('true');
+    expect(screen.queryByTestId('perspective-switcher')).toBeNull();
     expect(pagePerspective()).toBe('我的工作');
     expect(screen.queryByRole('button', { name: '最高层' })).toBeNull();
     expect(screen.getByRole('heading', { name: '工作台' })).toBeTruthy();
@@ -172,9 +172,9 @@ describe('perspective shell integration', () => {
   });
 
   it('updates the page and switcher in the same render on revocation', async () => {
-    window.localStorage.setItem(PERSPECTIVE_STORAGE_KEY, 'top');
-    const shell = renderShell(fullFacts(), '/workbench?perspective=top');
-    expect(pressed('最高层')).toBe('true');
+    window.localStorage.setItem(PERSPECTIVE_STORAGE_KEY, 'dept');
+    const shell = renderShell(fullFacts(), '/workbench?perspective=dept');
+    expect(pressed('部门负责人')).toBe('true');
     act(() => revokeObservationReads(shell.queryClient));
     expect(screen.queryByTestId('perspective-switcher')).toBeNull();
     expect(pagePerspective()).toBe('我的工作');
@@ -185,15 +185,15 @@ describe('perspective shell integration', () => {
   });
 
   it('immediately falls back when a previously known directory fact becomes unknown', async () => {
-    const shell = renderShell(fullFacts(), '/workbench?perspective=top');
-    expect(pressed('最高层')).toBe('true');
+    const shell = renderShell(fullFacts(), '/workbench?perspective=dept');
+    expect(pressed('部门负责人')).toBe('true');
     const unknownDirectory = {
       ...fullFacts(),
       directory: { groupsRegistered: true, departmentsRegistered: null },
     };
     shell.rerenderFacts(unknownDirectory);
     expect(screen.queryByRole('button', { name: '最高层' })).toBeNull();
-    expect(pressed('做事的人')).toBe('true');
+    expect(screen.queryByTestId('perspective-switcher')).toBeNull();
     expect(screen.getByTestId('perspective-limitation-note').textContent).toContain('小组与部门登记情况未知');
     expect(document.querySelector('.shell-header')?.textContent).not.toContain('小组与部门登记情况未知');
     await waitFor(() => expect(shell.search()).toContain('perspective=me'));
@@ -202,11 +202,9 @@ describe('perspective shell integration', () => {
   it('describes a missing department without visible header limitation text', () => {
     const facts = { ...fullFacts(), directory: { groupsRegistered: true, departmentsRegistered: false } };
     renderShell(facts);
-    const switcher = screen.getByTestId('perspective-switcher');
-    expect(switcher.getAttribute('title')).toContain('尚未登记部门');
-    expect(switcher.textContent).not.toContain('尚未登记部门');
+    expect(screen.queryByTestId('perspective-switcher')).toBeNull();
     expect(screen.getByTestId('perspective-limitation-note').textContent).toContain('尚未登记部门');
-    expect(screen.getByRole('button', { name: '小组负责人' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '小组负责人' })).toBeNull();
     expect(screen.queryByRole('button', { name: '部门负责人' })).toBeNull();
     expect(screen.queryByRole('button', { name: '最高层' })).toBeNull();
   });
@@ -217,15 +215,14 @@ describe('perspective shell integration', () => {
     const me = screen.getByRole('button', { name: '做事的人' });
     me.focus();
     await user.keyboard('{ArrowRight}');
-    const lead = screen.getByRole('button', { name: '小组负责人' });
-    expect(document.activeElement).toBe(lead);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '部门负责人' }));
     expect(pressed('做事的人')).toBe('true');
     await user.keyboard('{Enter}');
-    expect(pressed('小组负责人')).toBe('true');
-    await user.keyboard('{ArrowRight}');
-    expect(document.activeElement).toBe(screen.getByRole('button', { name: '部门负责人' }));
-    await user.keyboard('{Space}');
     expect(pressed('部门负责人')).toBe('true');
+    await user.keyboard('{ArrowRight}');
+    expect(document.activeElement).toBe(me);
+    await user.keyboard('{Space}');
+    expect(pressed('做事的人')).toBe('true');
   });
 
   it('uses the shared control with Home/End and a single Tab stop', async () => {
@@ -236,15 +233,15 @@ describe('perspective shell integration', () => {
     const buttons = within(group).getAllByRole('button');
     buttons[0].focus();
     await user.keyboard('{End}');
-    expect(document.activeElement).toBe(buttons[3]);
-    expect(buttons.map((button) => button.tabIndex)).toEqual([-1, -1, -1, 0]);
+    expect(document.activeElement).toBe(buttons[1]);
+    expect(buttons.map((button) => button.tabIndex)).toEqual([-1, 0]);
     expect(buttons[0].getAttribute('aria-pressed')).toBe('true');
     await user.tab();
     expect(group.contains(document.activeElement)).toBe(false);
     await user.tab({ shift: true });
-    expect(document.activeElement).toBe(buttons[3]);
+    expect(document.activeElement).toBe(buttons[1]);
     await user.keyboard('{Home}{ArrowLeft}');
-    expect(document.activeElement).toBe(buttons[3]);
+    expect(document.activeElement).toBe(buttons[1]);
     await user.keyboard('{Home}');
     expect(document.activeElement).toBe(buttons[0]);
   });

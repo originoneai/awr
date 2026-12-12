@@ -49,6 +49,8 @@ export interface OverviewProgressReport {
   /** A deterministic adapter maps the reporter's completion declaration to this fact. */
   completed?: boolean | null;
   reportedAtUnixMs?: number | null;
+  /** A reported next step for the current contract, never an execution grant. */
+  nextAction?: string | null;
 }
 
 export interface OverviewExternalWait {
@@ -78,12 +80,19 @@ export interface OverviewTask {
   /** Verification time used by inclusive period counts; approval/report time is not a substitute. */
   verifiedAtUnixMs?: number | null;
   acceptance?: readonly OverviewCriterion[] | null;
+  /** Count of requirements, independent of evidence or approval. */
+  acceptanceCount?: number;
   report?: OverviewProgressReport | null;
   /** Null means no result was submitted. A review round also establishes a submission. */
   submittedResultAtUnixMs?: number | null;
   /** The reviewed result is integrated; approval alone is not integration. */
   integrated?: boolean | null;
   started?: boolean | null;
+  definitionState?: string | null;
+  runtimeState?: string | null;
+  phase?: string | null;
+  /** A saved checkpoint is distinct from a progress report. */
+  lastCheckpointAtUnixMs?: number | null;
   agentActive?: boolean | null;
   /** Null means no outside wait; an omitted field is not the same fact. */
   externalWait?: OverviewExternalWait | null;
@@ -122,6 +131,7 @@ export interface OverviewReviewRound {
   independent?: boolean | null;
   authorPersonId?: string | null;
   reviewerPersonId?: string | null;
+  reviewerRole?: 'independent_reviewer' | 'author_reviewer' | 'agent_reviewer' | 'simulated_member_reviewer' | null;
   authorActorId?: string | null;
   reviewerActorId?: string | null;
   openedAtUnixMs?: number | null;

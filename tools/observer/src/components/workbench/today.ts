@@ -1,0 +1,231 @@
+import { deriveOverview, type DerivedTask, type OverviewTask, type PersonPendingItem, type WaitKind } from '../../core/overview';
+import type { TeamOverviewModelResponse, WorkNextItem } from '../../lib/types';
+import type { WorkSuggestions } from './today-queries';
+
+export const SECTIONS = ['decide', 'continue', 'waiting'] as const;
+export type Section = (typeof SECTIONS)[number];
+type PendingKind = 'decision' | 'review' | 'handoff' | 'plan-approval' | 'lesson-confirmation';
+type NextStep = 'resume' | 'assigned' | 'available' | 'active' | 'revise' | 'recovery'
+  | 'admission' | 'context' | 'blocked' | 'handover' | 'external' | 'submitted';
+
+export interface Question {
+  kind: PendingKind;
+  source: string | null;
+  text?: string | null;
+  impact?: string | null;
+}
+
+export interface Missing {
+  key: string;
+  kind: WaitKind;
+  what?: string | null;
+  providerTitle?: string | null;
+  suppliers: (string | null)[];
+}
+
+export interface TodayItem {
+  key: string;
+  project: string;
+  projectName: string;
+  taskId: string | null;
+  title?: string | null;
+  owner?: string | null;
+  questions: Question[];
+  missing: Missing[];
+  next: NextStep | null;
+  nextAction?: string | null;
+  reportedAt?: number | null;
+  savedAt?: number | null;
+  clockOffset: number;
+}
+
+export interface TodayProject {
+  name: string;
+  read: TeamOverviewModelResponse;
+  suggestions?: WorkSuggestions;
+}
+
+function inactive(task: OverviewTask | undefined) {
+  return !task || !!task.definitionState && task.definitionState !== 'enabled'
+    || ['completed', 'cancelled', 'archived'].includes(task.runtimeState ?? '');
+}
+
+function nextStep(task: DerivedTask, raw: OverviewTask, hint: WorkNextItem | undefined, viewer: string): NextStep | null {
+  const mine = task.owner?.id === viewer;
+  if (hint) {
+    const role = hint.responsibility;
+    const relation = role?.relation;
+    if (!relation || role.member_person_id !== viewer
+      || (hint.definition_state && hint.definition_state !== 'enabled')
+      || (task.owner && !mine) || relation === 'assigned_to_other' || relation === 'owned_by_other') return null;
+    const assigned = relation === 'assigned_to_me' || relation === 'owned_by_me';
+    if (hint.suggested_action === 'recovery_required' && (mine || assigned)) return 'recovery';
+    if (hint.suggested_action === 'handoff_required' && mine) return 'handover';
+    if (hint.suggested_action === 'waiting_context' && (mine || assigned)) return 'context';
+    if (hint.suggested_action === 'waiting_admission' && (mine || assigned)) return 'admission';
+    if (hint.suggested_action === 'waiting_external' && (mine || assigned)) return 'external';
+    if (hint.dependency_blocked || hint.suggested_action === 'waiting_dependency') return mine || assigned ? 'blocked' : null;
+    if (hint.dependency_blocked !== false || role.coordination_allowed_advisory !== true
+      || role.current_executor_matches_client !== true || (hint.navigation !== 'prepare' && hint.navigation !== 'resume')) return null;
+    if (hint.suggested_action === 'resume' && (relation === 'owned_by_me'
+      || relation === 'pool' && hint.navigation === 'resume')) return 'resume';
+    if (hint.navigation !== 'prepare' || hint.state === 'claimed') return null;
+    if (hint.suggested_action === 'accept_assignment' && relation === 'assigned_to_me') return 'assigned';
+    if (hint.suggested_action === 'try_claim' && relation === 'pool' && !task.owner && !role.owner
+      && task.agentActive !== true) return 'available';
+    return null;
+  }
+  // Older responses can establish progress or a return for revision, never an open assignment.
+  if (!mine) return null;
+  if (task.status === 'returned') return 'revise';
+  if (raw.report?.completed || raw.phase === 'delivered') return 'submitted';
+  if (raw.runtimeState === 'blocked') return 'blocked';
+  return task.status === 'running' ? 'active' : null;
+}
+
+export function todaySection(item: TodayItem): Section {
+  if (item.questions.some((question) => question.kind !== 'handoff' || item.next !== 'assigned')) return 'decide';
+  if (item.missing.length || !item.next || ['recovery', 'admission', 'context', 'blocked', 'handover', 'external', 'submitted'].includes(item.next)) return 'waiting';
+  return 'continue';
+}
+
+function rank(item: TodayItem) {
+  if (item.questions.length) return item.questions.some((question) => question.kind === 'decision') ? 0 : 1;
+  if (item.next === 'available') return 3;
+  if (item.next === 'assigned') return 2;
+  return 1;
+}
+
+export function buildToday(projects: TodayProject[]) {
+  const sections: Record<Section, TodayItem[]> = { decide: [], continue: [], waiting: [] };
+  let partial = false;
+  let missingIdentity = false;
+  let stale = false;
+  for (const { read, name, suggestions } of projects) {
+    const { input, project } = read;
+    const viewer = input.options.views?.me;
+    const person = viewer?.personId;
+    if (!person?.trim() || viewer?.projectId !== project) {
+      missingIdentity = true;
+      continue;
+    }
+    const current = read.freshness?.authoritative?.status === 'measured' && read.ordering !== 'incomparable';
+    stale ||= !current;
+    const derived = deriveOverview(input);
+    // Work is local to this project, including when another project uses the same task id.
+    const rows = new Map<string, TodayItem>();
+    const facts = new Map<string, OverviewTask>();
+    const tasks = new Map<string, DerivedTask>();
+    const hints = new Map<string, WorkNextItem>();
+    const ids = new Set<string>();
+    const ambiguous = new Set<string>();
+    for (const task of input.tasks.coverage === 'unread' ? [] : input.tasks.items) {
+      if (!task.id || task.projectId !== project || ids.has(task.id)) {
+        if (task.id) ambiguous.add(task.id);
+        partial = true;
+        continue;
+      }
+      ids.add(task.id);
+      if (!inactive(task)) facts.set(task.id, task);
+    }
+    for (const task of derived.tasks) {
+      if (task.id && facts.has(task.id) && !ambiguous.has(task.id) && task.status !== 'verified') tasks.set(task.id, task);
+    }
+    partial ||= !suggestions?.complete || derived.views.me.metrics[3].count === null
+      || [input.tasks, input.decisions, input.handoffs, input.approvals, input.reviewRounds, input.dependencies]
+        .some((slice) => slice.coverage !== 'complete');
+    for (const item of current ? suggestions?.items ?? [] : []) {
+      if (!item?.work_id || !ids.has(item.work_id) || !item.suggested_action || hints.has(item.work_id)
+        || !item.responsibility?.relation || item.responsibility.member_person_id !== person) {
+        if (item?.work_id) ambiguous.add(item.work_id);
+        partial = true;
+      } else if (tasks.has(item.work_id)) {
+        hints.set(item.work_id, item);
+      }
+    }
+
+    function row(task: DerivedTask | null, approval?: PersonPendingItem['approval']) {
+      const key = JSON.stringify([project, task ? 'work' : approval?.kind, task?.id ?? approval?.id]);
+      const held = rows.get(key);
+      if (held) return held;
+      const raw = task?.id ? facts.get(task.id) : undefined;
+      const item: TodayItem = {
+        key, project, projectName: name, taskId: task?.id ?? null, title: task?.title ?? approval?.title,
+        owner: task?.owner?.id === person ? null : task?.owner?.displayName,
+        questions: [], missing: [], next: null, nextAction: raw?.report?.nextAction,
+        reportedAt: raw?.report?.reportedAtUnixMs, savedAt: raw?.lastCheckpointAtUnixMs,
+        clockOffset: input.options.nowUnixMs - read.read_at_unix_ms,
+      };
+      rows.set(key, item);
+      return item;
+    }
+
+    const decisions = input.decisions.coverage === 'unread' ? [] : input.decisions.items;
+    for (const pending of derived.views.me.metrics[3].items as PersonPendingItem[]) {
+      const { task, wait, handoff, approval } = pending;
+      if (approval ? !approval.id || approval.projectId !== project : !task?.id || !tasks.has(task.id)) {
+        partial = true;
+        continue;
+      }
+      const kind = approval?.kind ?? (handoff ? 'handoff' : wait?.kind);
+      if (!kind || kind === 'dependency' || kind === 'external') continue;
+      const item = row(task, approval);
+      const source = approval?.id ?? handoff?.id ?? wait?.sourceId ?? null;
+      if (source && item.questions.some((other) => other.kind === kind && other.source === source)) continue;
+      const impact = kind === 'decision' && source
+        ? decisions.find((record) => record.id === source && record.taskId === task?.id)?.impact : null;
+      item.questions.push({ kind, source, text: wait?.what, impact });
+    }
+    const blocked = new Map<string, TodayItem>();
+    for (const [id, task] of tasks) {
+      if (ambiguous.has(id)) continue;
+      const next = nextStep(task, facts.get(id)!, hints.get(id), person);
+      if (next) {
+        const item = row(task);
+        item.next = next;
+        if (next === 'blocked') blocked.set(id, item);
+      } else if (['resume', 'accept_assignment', 'try_claim'].includes(hints.get(id)?.suggested_action ?? '')) partial = true;
+    }
+
+    const present = new Set<string>();
+    for (const wait of derived.waits) {
+      const task = wait.task;
+      if (!task.id || !tasks.has(task.id) || task.owner?.id !== person
+        || wait.kind !== 'dependency' && wait.waitingOn.some((owner) => owner.id === person)) continue;
+      if (wait.providerTask?.id && (!ids.has(wait.providerTask.id) || ambiguous.has(wait.providerTask.id))) {
+        partial = true;
+        continue;
+      }
+      const item = row(task);
+      const key = JSON.stringify([task.id, wait.kind, wait.sourceId ?? wait.providerTask?.id ?? item.missing.length]);
+      if (present.has(key)) continue;
+      present.add(key);
+      item.missing.push({
+        key, kind: wait.kind, what: wait.what, providerTitle: wait.providerTask?.title,
+        suppliers: wait.externalParty ? [wait.externalParty] : wait.waitingOn.map((party) => party.displayName),
+      });
+    }
+    // Overview only counts dependency waits for started tasks. An assigned task can also
+    // be blocked before it starts. Show its confirmed prerequisites next to that assignment.
+    for (const edge of input.dependencies.coverage === 'unread' ? [] : input.dependencies.items) {
+      if (edge.satisfied !== false || !edge.consumerTaskId || !edge.providerTaskId) continue;
+      const id = edge.consumerTaskId;
+      const item = blocked.get(id);
+      if (!item || facts.get(id)?.started === true) continue;
+      const provider = tasks.get(edge.providerTaskId);
+      const key = JSON.stringify([id, 'dependency', edge.id ?? edge.providerTaskId]);
+      if (present.has(key)) continue;
+      present.add(key);
+      item.missing.push({
+        key, kind: 'dependency', what: edge.what, providerTitle: provider?.title,
+        suppliers: provider?.owner?.displayName ? [provider.owner.displayName] : [],
+      });
+    }
+    for (const item of rows.values()) sections[todaySection(item)].push(item);
+  }
+  for (const section of SECTIONS) {
+    sections[section].sort((a, b) => rank(a) - rank(b)
+      || (b.reportedAt ?? b.savedAt ?? 0) - (a.reportedAt ?? a.savedAt ?? 0));
+  }
+  return { sections, partial, missingIdentity, stale };
+}

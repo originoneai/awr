@@ -31,7 +31,7 @@ export const routes: RouteObject[] = [
       { index: true, element: <Navigate to="/workbench" replace /> },
       { path: 'workbench', element: <WorkbenchPage /> },
       { path: 'projects', element: <ProjectsPage /> },
-      // ProjectShell routes all five project pages: overview, plan, dependencies, acceptance and knowledge.
+      // ProjectShell also resolves earlier bookmarks for individual views.
       { path: 'projects/:project', element: <ProjectShell /> },
       { path: 'tasks/:task', element: <TaskDetailPage /> },
       { path: `${PERSON_ROUTE_BASE}/:id`, element: <PersonDetailPage /> },

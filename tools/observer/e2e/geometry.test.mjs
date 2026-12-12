@@ -25,11 +25,13 @@ function validActivityMetric(compact = false) {
     header: { paddingTop: compact ? '16px' : '24px', paddingBottom: compact ? '12px' : '16px' },
     filters: { gap: '12px', marginBottom: '16px' },
     segments: [{ gap: '2px', paddingTop: '2px', borderRadius: '8px' }],
-    options: [{ height: 28, fontSize: '13px', paddingLeft: '10px', paddingRight: '10px', borderRadius: '6px' }],
+    options: Array.from({ length: 8 }, () => ({
+      height: compact ? 44 : 28, fontSize: '13px', paddingLeft: '10px', paddingRight: '10px', borderRadius: '6px',
+    })),
     section: { borderRadius: '16px' },
     sectionHead: { height: 48, paddingLeft: '20px' },
     sectionTitle: { fontSize: '14px', lineHeight: '20px' },
-    tableHead: { height: 40, fontSize: '12px' },
+    tableHead: { height: compact ? 0 : 40, fontSize: '12px' },
     firstTableHead: { paddingLeft: compact ? '16px' : '20px' },
     taskLink: { color: 'rgb(17, 24, 39)', textDecorationLine: 'none' },
     note: { paddingTop: '12px', paddingLeft: '20px', fontSize: '12px', lineHeight: '16px' },
@@ -37,36 +39,31 @@ function validActivityMetric(compact = false) {
     rows: 2,
     rowHeights: [44, 46],
     times: ['今天 09:30', '昨天 16:40'],
-    headers: compact ? ['什么时候', '谁', '做了什么'] : ['什么时候', '谁', '做了什么', '哪件任务'],
+    headers: ['什么时候', '谁', '做了什么', '哪件任务'],
+    cards: Array.from({ length: 2 }, () => ({
+      columns: 1, fields: 4, paddingTop: '8px', paddingLeft: '20px', clipped: false, controls: [44, 44],
+    })),
   };
 }
 
 function validInboxMetric(compact = false) {
+  const inset = compact ? '16px' : '24px';
   return {
-    head: { paddingTop: compact ? '16px' : '24px', paddingBottom: compact ? '12px' : '16px' },
-    lead: { fontSize: compact ? '18px' : '20px', lineHeight: compact ? '26px' : '28px', marginBottom: '20px' },
-    md: { display: 'grid', columns: compact ? '358px' : '372px 748px', gap: '24px' },
-    queue: { borderRadius: '16px' },
-    firstRow: { paddingTop: '14px', paddingLeft: '16px', gap: '12px' },
-    firstRowTitle: { fontWeight: '500' },
-    firstRowMeta: { fontSize: '12px', lineHeight: '16px' },
-    firstRowAge: { fontSize: '12px' },
-    kindIcon: { width: 32, height: 32, radius: '8px' },
-    focus: { borderRadius: '16px' },
-    focusBody: { paddingTop: compact ? '20px' : '24px', paddingLeft: compact ? '20px' : '28px' },
-    focusTitle: { fontSize: '22px', lineHeight: '28px' },
-    focusFrom: { fontSize: '13px' },
-    ask: { fontSize: '15px', lineHeight: '24px', marginTop: '20px' },
-    basisHeading: { fontSize: '12px', marginBottom: '8px' },
-    basisItem: { height: 36, paddingLeft: '12px', borderRadius: '8px' },
-    where: { paddingTop: '16px', paddingLeft: compact ? '16px' : '28px', paddingBottom: compact ? '16px' : '20px' },
-    whereHead: { fontWeight: '500' },
-    sayline: { paddingLeft: '12px', borderRadius: '10px' },
-    hint: { fontSize: '12px' },
-    queueRows: 3,
-    navCount: compact ? null : '3',
-    bellLabel: compact ? null : '3 件待处理',
-    bellDot: compact ? 0 : 1,
+    page: { paddingTop: '16px', rowGap: '16px', fontSize: '14px', lineHeight: '20px' },
+    focus: { columns: 1, paddingTop: inset, paddingLeft: inset, rowGap: inset, borderRadius: '16px' },
+    meta: { columnGap: '16px', rowGap: '8px' },
+    kind: { paddingTop: '4px', paddingLeft: '8px', borderRadius: '6px' },
+    title: { fontSize: '22px', lineHeight: '28px', fontWeight: '500' },
+    groups: Array.from({ length: 4 }, () => ({ rowGap: '8px', columns: 1 })),
+    headings: Array.from({ length: 3 }, () => ({ fontSize: '16px', lineHeight: '20px', fontWeight: '500' })),
+    basis: { paddingLeft: '16px' },
+    links: Array.from({ length: 3 }, () => ({ columnGap: '8px', height: compact ? 44 : 20 })),
+    clipped: false,
+    obsolete: 0,
+    titleText: '空状态要不要显示引导文案',
+    labels: ['等你答复这个问题', '影响范围', '相关依据'],
+    impact: '影响 3 项工作，包括空状态检查、订单页面联调收尾和业务验收。',
+    basisItems: ['空状态检查', '最近一次汇报 · 2 天前'],
   };
 }
 
@@ -80,10 +77,12 @@ function validProjectsMetric(compact = false) {
     sectionTitle: { fontSize: '14px', lineHeight: '20px' },
     tableHead: { height: 40, fontSize: '12px' },
     firstTableHead: { paddingLeft: compact ? '16px' : '20px' },
-    completionUnknown: { fontSize: '12px', lineHeight: '16px' },
+    variant: 'full',
+    summaries: ['共 14 件任务', '共 8 件任务', '共 7 件任务'],
+    search: true,
     count: '3',
     rows: 3,
-    headers: compact ? ['项目', '状态', '一句话', '完成得怎么样'] : ['项目', '状态', '一句话', '完成得怎么样', '更新'],
+    headers: compact ? ['项目'] : ['项目', '进展摘要', '上次报告'],
     freshness: true,
   };
 }
@@ -91,24 +90,27 @@ function validProjectsMetric(compact = false) {
 function validMembersMetric(compact = false) {
   return {
     header: { paddingTop: compact ? '16px' : '24px', paddingBottom: compact ? '12px' : '16px' },
-    lead: { fontSize: compact ? '18px' : '20px', lineHeight: compact ? '26px' : '28px', fontWeight: '500', marginBottom: '20px' },
+    lead: { paddingTop: '8px', paddingLeft: '20px', gap: '8px', fontSize: '14px' },
+    accessRows: 4,
+    controls: [44, 44],
+    cards: Array.from({ length: 8 }, () => ({ columns: 1, padding: '20px', gap: '8px', clipped: false })),
     section: { borderRadius: '16px' },
     sectionHead: { height: 48, paddingLeft: '20px' },
     sectionTitle: { fontSize: '14px', lineHeight: '20px' },
-    tableHead: { height: 40, fontSize: '12px' },
+    tableHead: { height: compact ? 44.5 : 40, fontSize: '12px' },
     firstTableHead: { paddingLeft: compact ? '16px' : '20px' },
     avatar: { width: 28, height: 28 },
     who: { gap: '10px' },
     chip: { height: 22, fontSize: '12px', paddingLeft: '8px', gap: '6px', borderRadius: '6px' },
-    navigation: { width: 36 },
-    note: { paddingTop: '12px', paddingLeft: '20px', fontSize: '12px', lineHeight: '16px' },
+    navigation: { width: compact ? 0 : 36 },
+    note: { paddingTop: '12px', paddingLeft: '20px', fontSize: '14px', lineHeight: '20px' },
     borderCollapse: 'collapse',
     fixedArrows: 0,
-    count: '8',
-    rows: 8,
+    count: '4',
+    rows: 4,
     headers: compact
       ? ['成员', '小组 · 职责', '现在在做', '等本人处理的']
-      : ['成员', '小组 · 职责', '在哪些项目', '现在在做', 'Agent 连接', '等本人处理的'],
+      : ['成员', '小组 · 职责', '现在在做', '参与工作的助手', '等本人处理的'],
   };
 }
 
@@ -268,7 +270,7 @@ test('demo-organization-check runs instead of silently exiting 0 when invoked th
   }
 });
 
-test('route matchers target the exact routes from the monolithic script', () => {
+test('route matchers target only the applicable pages and authorized variants', () => {
   assert.equal(activityModule.matches({ name: 'activity-development' }), true);
   assert.equal(activityModule.matches({ name: 'activity-requests' }), true);
   assert.equal(activityModule.matches({ name: 'activity-partial' }), true);
@@ -278,30 +280,26 @@ test('route matchers target the exact routes from the monolithic script', () => 
   assert.equal(inboxModule.matches({ name: 'inbox-canonical' }), false);
 
   assert.equal(projectsModule.matches({ name: 'projects' }), true);
-  assert.equal(projectsModule.matches({ name: 'projects-canonical' }), false);
+  assert.equal(projectsModule.matches({ name: 'projects-canonical' }), true);
   assert.equal(projectsModule.matches({ name: 'project-overview' }), false);
 
-  assert.equal(membersModule.matches({ name: 'members' }), true);
+  assert.equal(membersModule.matches({ name: 'members' }), false);
   assert.equal(membersModule.matches({ name: 'members-chooser' }), false);
-  assert.equal(membersModule.matches({ name: 'members-canonical' }), false);
+  assert.equal(membersModule.matches({ name: 'members-canonical' }), true);
 });
 
 test('workbench geometry check passes on valid metrics and fails on 1px or layout drift', () => {
-  const desktop = {
-    titleSize: '22px',
-    titleLeading: '28px',
-    panelRadius: '16px',
-    bodyColumns: 2,
-    railWidth: 348,
-    overflow: false,
-  };
+  const row = { columns: 2, gap: '24px', padding: '20px', nameSize: '16px', links: [20, 48], clipped: false };
+  const desktop = { titleSize: '22px', titleLeading: '28px', panelRadius: '16px', rows: [row], overflow: false };
+  const compact = { ...row, columns: 1, gap: '0px', links: [48, 48] };
   checkWorkbenchGeometry(desktop, 1440);
-  checkWorkbenchGeometry({ ...desktop, bodyColumns: 1, railWidth: 358 }, 390);
-
-  assert.throws(() => checkWorkbenchGeometry({ ...desktop, railWidth: 349 }, 1440));
+  checkWorkbenchGeometry({ ...desktop, rows: [compact] }, 390);
   assert.throws(() => checkWorkbenchGeometry({ ...desktop, titleSize: '23px' }, 1440));
-  assert.throws(() => checkWorkbenchGeometry({ ...desktop, bodyColumns: 1 }, 1440));
-  assert.throws(() => checkWorkbenchGeometry({ ...desktop, bodyColumns: 2 }, 390));
+  assert.throws(() => checkWorkbenchGeometry({ ...desktop, rows: [{ ...row, gap: '25px' }] }, 1440));
+  assert.throws(() => checkWorkbenchGeometry({ ...desktop, rows: [compact] }, 1440));
+  assert.throws(() => checkWorkbenchGeometry(desktop, 390));
+  assert.throws(() => checkWorkbenchGeometry({ ...desktop, rows: [{ ...compact, links: [43, 48] }] }, 390));
+  assert.throws(() => checkWorkbenchGeometry({ ...desktop, rows: [{ ...compact, clipped: true }] }, 390));
   assert.throws(() => checkWorkbenchGeometry({ ...desktop, overflow: true }, 1440));
 });
 
@@ -321,6 +319,13 @@ test('activity geometry check passes on valid metrics and catches 1-unit mutatio
   badRow.rowHeights = [47];
   assert.match(checkActivityGeometry(badRow, false)[0], /activity rows exceed 46px/);
 
+  const badCard = validActivityMetric(true);
+  badCard.cards[1].controls[0] = 43;
+  assert.match(checkActivityGeometry(badCard, true)[0], /target below 44px/);
+  const hiddenField = validActivityMetric(true);
+  hiddenField.cards[0].fields = 3;
+  assert.match(checkActivityGeometry(hiddenField, true)[0], /visible fields/);
+
   const badLink = validActivityMetric(false);
   badLink.taskLink.color = 'rgb(0, 0, 0)';
   assert.match(checkActivityGeometry(badLink, false)[0], /task link colour/);
@@ -330,26 +335,23 @@ test('inbox geometry check passes on valid metrics and catches 1-unit mutations'
   assert.deepEqual(checkInboxGeometry(validInboxMetric(false), false), []);
   assert.deepEqual(checkInboxGeometry(validInboxMetric(true), true), []);
 
-  const emptyDesktop = { ...validInboxMetric(false), queueRows: 0, navCount: null, bellDot: 0 };
-  assert.deepEqual(checkInboxGeometry(emptyDesktop, false), []);
-
   const badGap = validInboxMetric(false);
-  badGap.md.gap = '25px';
-  assert.match(checkInboxGeometry(badGap, false)[0], /inbox grid gap: expected 24, got 25px/);
-
-  const badPill = validInboxMetric(false);
-  badPill.navCount = '2';
-  assert.match(checkInboxGeometry(badPill, false)[0], /navigation count 2 does not match 3 queue rows/);
-
-  const badCompactPill = validInboxMetric(true);
-  badCompactPill.navCount = '3';
-  assert.match(checkInboxGeometry(badCompactPill, true)[0], /compact inbox shows the navigation pill 3/);
+  badGap.focus.rowGap = '25px';
+  assert.match(checkInboxGeometry(badGap, false)[0], /decision gap: expected 24, got 25px/);
+  const tooSmall = validInboxMetric(true);
+  tooSmall.links[1].height = 43;
+  assert.match(checkInboxGeometry(tooSmall, true)[0], /link height/);
+  assert.match(checkInboxGeometry({ ...validInboxMetric(), obsolete: 1 }, false)[0], /duplicate queue/);
+  assert.match(checkInboxGeometry({ ...validInboxMetric(), titleText: '其他决定' }, false)[0], /question was replaced/);
+  assert.match(checkInboxGeometry({ ...validInboxMetric(), basisItems: [] }, false)[0], /decision basis/);
 });
 
 test('projects geometry check passes on valid metrics and catches 1-unit mutations', () => {
   assert.deepEqual(checkProjectsGeometry(validProjectsMetric(false), false), []);
   assert.deepEqual(checkProjectsGeometry(validProjectsMetric(true), true), []);
-  assert.deepEqual(checkProjectsGeometry({ forbidden: true }, false), []);
+  assert.deepEqual(checkProjectsGeometry({ variant: 'restricted', forbidden: true, rows: 0 }, false), []);
+  assert.match(checkProjectsGeometry({ variant: 'restricted', forbidden: true, rows: 1 }, false)[0], /restricted projects/);
+  assert.match(checkProjectsGeometry({ ...validProjectsMetric(), lead: null }, false)[0], /got undefined/);
 
   const badTableHead = validProjectsMetric(false);
   badTableHead.tableHead.height = 41;
@@ -363,6 +365,13 @@ test('projects geometry check passes on valid metrics and catches 1-unit mutatio
 test('members geometry check passes on valid metrics and catches 1-unit mutations', () => {
   assert.deepEqual(checkMembersGeometry(validMembersMetric(false), false), []);
   assert.deepEqual(checkMembersGeometry(validMembersMetric(true), true), []);
+
+  const poorTarget = validMembersMetric(true);
+  poorTarget.controls[0] = 43;
+  assert.match(checkMembersGeometry(poorTarget, true)[0], /control below 44px/);
+  const clipped = validMembersMetric(true);
+  clipped.cards[1].clipped = true;
+  assert.match(checkMembersGeometry(clipped, true)[0], /card text is clipped/);
 
   const badArrow = validMembersMetric(false);
   badArrow.navigation.width = 37;

@@ -267,7 +267,7 @@ describe('PersonDetailPage', () => {
       },
     });
     const user = userEvent.setup();
-    const { container, router } = renderApp('/people/person-taylor');
+    const { container, router } = renderApp('/people/person-taylor?scope=demo');
 
     const page = await screen.findByTestId('page-person');
     await waitFor(() => expect(page.textContent).toContain('林岳'));
@@ -289,9 +289,8 @@ describe('PersonDetailPage', () => {
     expect(page.textContent).not.toContain('W-101');
     expect(findHumanLanguageViolations(page)).toEqual([]);
 
-    // Active sidebar navigation & breadcrumb highlight Members & Agents (not Workbench).
-    expect(document.querySelector('.ant-menu-item-selected')?.textContent).toContain('成员与 Agent');
-    expect(document.querySelector('.ant-breadcrumb')?.textContent).toContain('成员与 Agent');
+    expect(document.querySelector('.ant-menu-item-selected')?.textContent).toContain('项目');
+    expect(document.querySelector('.ant-breadcrumb')?.textContent).toContain('成员');
 
     // Self-owned wait (DEC-1 on W-101) is deduplicated in Needs Attention rather than listed twice.
     const attentionRows = page.querySelectorAll('[data-testid^="person-attention-row-"]');
@@ -316,6 +315,14 @@ describe('PersonDetailPage', () => {
     // Back navigation returns to /members.
     await user.click(screen.getByRole('button', { name: /返回成员与 Agent/ }));
     await waitFor(() => expect(router.state.location.pathname).toBe('/members'));
+  });
+
+  it('does not select another project for an unscoped person link', async () => {
+    const fetchMock = setupPersonMock();
+    renderApp('/people/person-taylor');
+    expect(await screen.findByText('请选择这条记录所属的项目')).toBeTruthy();
+    expect(screen.queryByTestId('person-not-found')).toBeNull();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/team/directory'))).toBe(false);
   });
 
   it('supports /members/:member legacy route and live project-scoped reads with handoff.list', async () => {

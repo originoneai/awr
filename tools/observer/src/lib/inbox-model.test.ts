@@ -1,8 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import {
-  buildHandback,
-  handbackVocabulary,
-} from './agent-handback';
 import type { TeamOverviewModelResponse } from './types';
 import type { OverviewInput, OverviewPart } from '../core/overview';
 import {
@@ -111,22 +107,23 @@ const projects = [
 ];
 
 describe('cross-project inbox read model', () => {
-  it('keeps only decisions, assignments, plan approvals and lesson confirmations, never chain waits', () => {
+  it('keeps explicit review duties and decisions, handoffs, plan approvals and lessons', () => {
     const result = buildInboxModel({ models: [model(allKindsInput())], projects });
 
     expect(result.viewer).toEqual({ id: 'person-a', displayName: 'Owner One' });
     expect(result.entries.map((entry) => [entry.kind, entry.title])).toEqual([
       ['answer', 'Should the empty state explain the next step?'],
+      ['review', 'Synthetic review-task'],
       ['plan-approval', 'Recovery work breakdown'],
       ['assignment', 'Synthetic assignment-task'],
       ['lesson', 'Check the interface version first'],
     ]);
-    expect(result.entries.map((entry) => entry.durationDays)).toEqual([2, 1, 0, 6]);
-    expect(result.entries.some((entry) => entry.wait?.kind === 'review')).toBe(false);
+    expect(result.entries.map((entry) => entry.durationDays)).toEqual([2, 2, 1, 0, 6]);
+    expect(result.entries.some((entry) => entry.wait?.kind === 'review')).toBe(true);
     expect(result.entries.some((entry) => entry.wait?.kind === 'external')).toBe(false);
     expect(result.entries.some((entry) => entry.wait?.kind === 'dependency')).toBe(false);
     expect(result.count).toBe(result.entries.length);
-    expect(result.count).toBe(4);
+    expect(result.count).toBe(5);
     expect(result.partial).toBe(false);
 
     const other = result.allEntries.find((entry) => entry.title === 'Should this result be reworked?');
@@ -156,7 +153,7 @@ describe('cross-project inbox read model', () => {
     expect(result.entries.some((entry) => entry.projectName === 'Notification Service'
       && entry.title === 'Should the second project keep the old channel?')).toBe(true);
     expect(result.entries[0].durationDays).toBe(4);
-    expect(result.entries.map((entry) => entry.durationDays).slice(0, 3)).toEqual([4, 2, 1]);
+    expect(result.entries.map((entry) => entry.durationDays).slice(0, 4)).toEqual([4, 2, 2, 1]);
     expect(result.entries.at(-1)!.kind).toBe('lesson');
     expect(result.count).toBe(result.entries.length);
   });
@@ -176,7 +173,7 @@ describe('cross-project inbox read model', () => {
     expect(inboxPendingLabel(result)).toBeNull();
 
     const fixed = buildInboxModel({ models: [model(source)], projects });
-    expect(fixed.entries.map((entry) => entry.durationDays)).toEqual([2, 1, 0, 6]);
+    expect(fixed.entries.map((entry) => entry.durationDays)).toEqual([2, 2, 1, 0, 6]);
   });
 
   it('keeps unknown counts unread, known zero as zero, and partial confirmed counts marked with plus', () => {
@@ -190,13 +187,14 @@ describe('cross-project inbox read model', () => {
     partialInput.handoffs = { coverage: 'partial', items: [], reason: 'read-failed' };
     const partial = buildInboxModel({ models: [model(partialInput)], projects });
     expect(partial.count).toBe(partial.entries.length);
-    expect(partial.count).toBe(3);
+    expect(partial.count).toBe(4);
     expect(partial.partial).toBe(true);
-    expect(inboxPendingLabel(partial)).toBe('3+');
+    expect(inboxPendingLabel(partial)).toBe('4+');
 
     const unreadInput = input({
       tasks: { coverage: 'unread', reason: 'not-read' },
       decisions: { coverage: 'unread', reason: 'not-read' },
+      reviewRounds: { coverage: 'unread', reason: 'not-read' },
       handoffs: { coverage: 'unread', reason: 'not-read' },
       approvals: { coverage: 'unread', reason: 'not-read' },
     });
@@ -230,41 +228,79 @@ describe('cross-project inbox read model', () => {
     expect(result.entries.every((entry) => entry.durationDays === null || Number.isFinite(entry.durationDays))).toBe(true);
   });
 
-  it('resolves a linked non-mine item but clamps a bogus detail to the first queue entry', () => {
+  it('preserves exact recipient keys and refuses missing, contradictory or ambiguous addresses', () => {
+    const project = 'project-one';
     const result = buildInboxModel({ models: [model(allKindsInput())], projects });
     const other = result.allEntries.find((entry) => !entry.mine)!;
-    expect(resolveInboxSelection(result, other.key)?.key).toBe(other.key);
-    expect(resolveInboxSelection(result, 'bogus')?.key).toBe(result.entries[0].key);
-    expect(resolveInboxSelection(result, '99')?.key).toBe(result.entries[0].key);
-    expect(resolveInboxSelection(result, '-1')?.key).toBe(result.entries[0].key);
+    expect(resolveInboxSelection(result, other.key)).toEqual(other);
+    for (const invalid of [null, '', 'bogus', '99', '-1']) {
+      expect(resolveInboxSelection(result, invalid)).toBeNull();
+    }
+    for (const invalid of [
+      'item=answer-record&scope=project-two', 'item=answer-record&kind=review',
+      'detail=answer:answer-record:person-a&item=answer-record',
+      'item=answer-record&item=other-record', 'item=answer-record&scope=project-one&scope=project-two',
+      'item=other-record', 'item=&scope=project-one',
+    ]) expect(resolveInboxSelection(result, new URLSearchParams(invalid)), invalid).toBeNull();
+    const shared = buildInboxModel({
+      models: [model(allKindsInput()), model(allKindsInput('project-two'), 'project-two')], projects,
+    });
+    expect(resolveInboxSelection(shared, 'answer:answer-record:person-a')).toBeNull();
+    expect(resolveInboxSelection(shared, new URLSearchParams({ item: 'answer-record' }))).toBeNull();
+    for (const entry of shared.entries.filter((row) => row.projectKey === project)) {
+      const params = new URLSearchParams({ item: entry.sourceId!, scope: project });
+      expect(resolveInboxSelection(shared, params)).toEqual(entry);
+      expect(resolveInboxSelection(shared, new URLSearchParams({ detail: entry.key, scope: project }))).toEqual(entry);
+    }
   });
 
-  it('encodes every task link through one helper and uses the existing handback builder', () => {
-    expect(inboxTaskPath('folder/task ?Which one')).toBe('/tasks/folder%2Ftask%20%3FWhich%20one');
-    const result = buildInboxModel({ models: [model(allKindsInput())], projects });
-    const answer = result.entries.find((entry) => entry.kind === 'answer')!;
-    const item = {
-      kind: answer.kind,
-      projectName: answer.projectName,
-      taskName: answer.taskName,
-      question: answer.question,
-    };
-    // Rule 1 names the Agent only when the task's execution Agent is one of the member's
-    // connections; the page passes the connections it has actually read.
-    const named = buildHandback(item, {
-      person: { agentConnections: [{ name: 'Desk Agent', kind: null, lastSeenUnixMs: null }] },
-      task: { executionAgentName: answer.executionAgentName },
-    }, 'zh-CN');
-    expect(named.sentence).toContain('Should the empty state explain the next step?');
-    expect(named.agent.name).toBe('Desk Agent');
-    expect(named.where).toBe('在你的「Desk Agent」里说这一句');
-    const unnamed = buildHandback(item, {
-      person: { agentConnections: [] },
-      task: { executionAgentName: answer.executionAgentName },
-    }, 'zh-CN');
-    expect(unnamed.agent.name).toBeNull();
-    expect(unnamed.where).toBe('在你的任意一个 Agent 里说一句');
-    expect(handbackVocabulary('en-US').kind[answer.kind]).toBe('Answer a question');
+  it('does not assign a row index, a task reference or the first record to a missing or conflicting source', () => {
+    const source = allKindsInput();
+    source.approvals = complete([
+      approval('plan-approval', 'person-a', { id: null }),
+      approval('lesson-confirmation', 'person-a', { id: 'plan:shared' }),
+      approval('plan-approval', 'person-a', { id: 'plan:shared' }),
+      approval('plan-approval', 'person-a', { id: 'duplicate', title: 'Original version' }),
+      approval('plan-approval', 'person-a', { id: 'duplicate', title: 'Changed version' }),
+    ]);
+    source.decisions = complete([decision('answer-task', { id: null })]);
+    source.handoffs = complete([{ pending: true, toPersonId: 'person-a', taskId: 'assignment-task' }]);
+    const result = buildInboxModel({ models: [model(source)], projects });
+    expect(result.partial).toBe(true);
+    expect(result.entries.some((entry) => !entry.sourceId)).toBe(false);
+    expect(resolveInboxSelection(result, 'plan-approval:duplicate:person-a')).toBeNull();
+    expect(resolveInboxSelection(result, 'plan-approval:item:0:person-a')).toBeNull();
+    expect(resolveInboxSelection(result, new URLSearchParams({ item: 'plan:shared' }))).toBeNull();
+    expect(resolveInboxSelection(result, new URLSearchParams({ item: 'plan:shared', kind: 'lesson-confirmation' }))?.kind)
+      .toBe('lesson');
+  });
+
+  it('requires the original authorized project, one active task and a current pending record', () => {
+    for (const change of ['other-project', 'no-viewer', 'duplicate', 'completed', 'cancelled']) {
+      const source = allKindsInput();
+      if (source.tasks.coverage !== 'complete') throw new Error('Expected task fixture');
+      const item = source.tasks.items[0];
+      if (change === 'other-project') item.projectId = 'project-two';
+      else if (change === 'no-viewer') source.options.views = {};
+      else if (change === 'duplicate') source.tasks = complete([...source.tasks.items, { ...item }]);
+      else item.runtimeState = change;
+      const result = buildInboxModel({ models: [model(source)], projects });
+      expect(resolveInboxSelection(result, 'answer:answer-record:person-a'), change).toBeNull();
+    }
+  });
+
+  it('checks unresolved dependencies for handoffs before work has started', () => {
+    const source = allKindsInput();
+    source.dependencies = complete([{ id: 'pre', consumerTaskId: 'assignment-task', providerTaskId: 'answer-task', satisfied: false }]);
+    const read = () => buildInboxModel({ models: [model(source)], projects }).entries.find((row) => row.kind === 'assignment');
+    expect(read()?.basis).toContainEqual({ tone: 'bad', fact: { fact: 'blockedByDependencies', count: 1 } });
+    source.dependencies = { coverage: 'unread', reason: 'read-failed' };
+    expect(read()?.basis).toEqual([]);
+  });
+
+  it('retains the project and exact review round when opening a related task', () => {
+    expect(inboxTaskPath('folder/task ?Which one', 'project / two', 'round#1'))
+      .toBe('/tasks/folder%2Ftask%20%3FWhich%20one?scope=project%20%2F%20two&round=round%231');
   });
 
   it('keeps a blank viewer or recipient id unknown instead of matching blanks', () => {
@@ -288,7 +324,7 @@ describe('cross-project inbox read model', () => {
     // Contrast: a real viewer id on the same model is identified and the entries appear.
     const contrast = buildInboxModel({ models: [model(allKindsInput())], projects });
     expect(contrast.viewer).toEqual({ id: 'person-a', displayName: 'Owner One' });
-    expect(contrast.entries.map((entry) => entry.kind)).toEqual(['answer', 'plan-approval', 'assignment', 'lesson']);
+    expect(contrast.entries.map((entry) => entry.kind)).toEqual(['answer', 'review', 'plan-approval', 'assignment', 'lesson']);
   });
 
   it('an incomparable ordering contributes no entries and never identifies the viewer', () => {
@@ -305,7 +341,7 @@ describe('cross-project inbox read model', () => {
 
     // (a) Only the comparable project's entries reach the queue.
     const result = buildInboxModel({ models: [model(allKindsInput()), outOfOrder], projects });
-    expect(result.entries.map((entry) => entry.kind)).toEqual(['answer', 'plan-approval', 'assignment', 'lesson']);
+    expect(result.entries.map((entry) => entry.kind)).toEqual(['answer', 'review', 'plan-approval', 'assignment', 'lesson']);
     expect(result.allEntries.some((entry) => entry.title === 'Should the out-of-order project surface its question?')).toBe(false);
 
     // (b) The viewer id lives only in the incomparable reply: the viewer stays unknown.
@@ -395,6 +431,7 @@ describe('cross-project inbox read model', () => {
     // The six-day lesson is the oldest entry of all, and still comes after every wait.
     expect(result.entries.map((entry) => [entry.kind, entry.durationDays])).toEqual([
       ['answer', 2],
+      ['review', 2],
       ['plan-approval', 1],
       ['assignment', 0],
       ['plan-approval', null],
