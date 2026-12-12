@@ -33,6 +33,24 @@ Use [GitHub issues](https://github.com/originoneai/awr/issues) for
 bugs and proposals. Never include credentials or private project sources. By
 contributing, you agree to license your contributions under Apache-2.0.
 
+## Usability in product changes
+
+Can someone who knows the job but has never used AWR finish it, recognize
+the result and recover from an interruption? Describe the shortest path and
+what the user sees in the existing change description. Use the same ordinary
+request before and after the change. Count manual steps, repeated information,
+interruptions and handoffs, including work shifted to an administrator.
+
+Automate what AWR can verify within the current authority. Keep each visible
+control only when removing it would prevent someone from making a necessary
+decision or recovering safely. Preserve authorization, version checks and
+independent review. Keep diagnostics in protected logs. A missing record does
+not establish success or failure.
+
+Point to relevant regression evidence and distinguish simulated journeys from
+independent first-time use. Mark untested behavior explicitly. For internal
+changes, explain why the user path stays the same.
+
 ## Language conventions
 
 Write code comments, docstrings, test names, assertion diagnostics, and developer-facing
