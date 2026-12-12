@@ -1,4 +1,5 @@
 import { deriveOverview, type DerivedTask, type OverviewTask, type PersonPendingItem, type WaitKind } from '../../core/overview';
+import { followUp, historicalState } from '../../core/overview/execution';
 import type { TeamOverviewModelResponse, WorkNextItem } from '../../lib/types';
 import type { WorkSuggestions } from './today-queries';
 
@@ -35,6 +36,7 @@ export interface TodayItem {
   questions: Question[];
   missing: Missing[];
   next: NextStep | null;
+  attention?: ReturnType<typeof followUp> | 'reassessment_required' | 'repeated_return' | 'dependency_ready' | 'review_opened' | 'review_returned';
   nextAction?: string | null;
   reportedAt?: number | null;
   savedAt?: number | null;
@@ -49,7 +51,7 @@ export interface TodayProject {
 
 function inactive(task: OverviewTask | undefined) {
   return !task || !!task.definitionState && task.definitionState !== 'enabled'
-    || ['completed', 'cancelled', 'archived'].includes(task.runtimeState ?? '');
+    || task.runtimeState === 'completed' || historicalState(task.runtimeState);
 }
 
 function nextStep(task: DerivedTask, raw: OverviewTask, hint: WorkNextItem | undefined, viewer: string): NextStep | null {
@@ -87,11 +89,14 @@ function nextStep(task: DerivedTask, raw: OverviewTask, hint: WorkNextItem | und
 
 export function todaySection(item: TodayItem): Section {
   if (item.questions.some((question) => question.kind !== 'handoff' || item.next !== 'assigned')) return 'decide';
+  if (item.attention && item.attention !== 'dependency_ready' && item.attention !== 'review_returned') return 'waiting';
   if (item.missing.length || !item.next || ['recovery', 'admission', 'context', 'blocked', 'handover', 'external', 'submitted'].includes(item.next)) return 'waiting';
   return 'continue';
 }
 
 function rank(item: TodayItem) {
+  if (item.attention === 'reassessment_required' || item.attention === 'recovery') return -1;
+  if (item.attention) return 0;
   if (item.questions.length) return item.questions.some((question) => question.kind === 'decision') ? 0 : 1;
   if (item.next === 'available') return 3;
   if (item.next === 'assigned') return 2;
@@ -184,7 +189,9 @@ export function buildToday(projects: TodayProject[]) {
     const blocked = new Map<string, TodayItem>();
     for (const [id, task] of tasks) {
       if (ambiguous.has(id)) continue;
-      const next = nextStep(task, facts.get(id)!, hints.get(id), person);
+      const raw = facts.get(id)!;
+      if (current && raw.ownerPersonId === person && followUp(raw.executionHealth)) row(task);
+      const next = nextStep(task, raw, hints.get(id), person);
       if (next) {
         const item = row(task);
         item.next = next;
@@ -226,7 +233,37 @@ export function buildToday(projects: TodayProject[]) {
         suppliers: provider?.owner?.displayName ? [provider.owner.displayName] : [],
       });
     }
-    for (const item of rows.values()) sections[todaySection(item)].push(item);
+    // Match reminders against the authorized task and version. No reminder
+    // changes the recipient of a decision, assignment or review.
+    for (const event of current ? suggestions?.events ?? [] : []) {
+      if (!event.event_kind) continue;
+      const task = tasks.get(event.work_id);
+      const raw = facts.get(event.work_id);
+      if (!task || !raw || ambiguous.has(event.work_id) || raw.contractHash !== event.contract_hash
+        || raw.workstreamId !== event.workstream_id) {
+        if (!ids.has(event.work_id) || task) partial = true;
+        continue;
+      }
+      const kind = event.event_kind;
+      if (kind === 'reassessment_required' || kind === 'repeated_return'
+        || kind === 'execution_silent' || kind === 'activity_without_progress'
+        || kind === 'wait_review_due' || kind === 'reported_ready' || kind === 'review_returned' || kind === 'review_opened' || kind === 'dependency_ready') {
+        if (kind === 'dependency_ready' && !hints.has(event.work_id) && task.owner?.id !== person) continue;
+        const item = row(task);
+        if (item.attention === 'reassessment_required') continue;
+        if (kind === 'review_opened' && item.questions.some((question) => question.kind === 'review')) continue;
+        if (kind === 'dependency_ready' && (item.missing.length || item.next === 'blocked')) {
+          partial = true;
+          continue;
+        }
+        item.attention = kind === 'wait_review_due' ? followUp(raw.executionHealth) ?? kind : kind;
+      }
+    }
+    for (const item of rows.values()) {
+      const fact = item.taskId ? facts.get(item.taskId) : undefined;
+      if (current && !item.attention && fact?.ownerPersonId === person) item.attention = followUp(fact.executionHealth);
+      sections[todaySection(item)].push(item);
+    }
   }
   for (const section of SECTIONS) {
     sections[section].sort((a, b) => rank(a) - rank(b)

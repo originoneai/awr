@@ -1030,6 +1030,12 @@ test('overview-model excludes Strategy A archived and cancelled historical basel
     } },
   ];
 
+  items[0].execution_health = { state: 'waiting', wait_since_unix_ms: AT - 86400000,
+    needs_attention: true, wait_review_due: true, reason: 'open_wait', internal: 'excluded' };
+  items.push({ ...items[0], work_id: 'retired', definition_state: 'retired' },
+    { ...items[0], work_id: 'cancelled-runtime', summary: { ...items[0].summary, runtime: field('cancelled') } },
+    { ...items[0], work_id: 'other-state', definition_state: 'future_state' });
+
   const { call } = await modelFixture(t, (query, st) => {
     if (query.op === 'capabilities') {
       return {
@@ -1093,8 +1099,10 @@ test('overview-model excludes Strategy A archived and cancelled historical basel
 
   const result = await call();
   assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.historical_baseline_count, 2);
-  assert.deepEqual(result.input.tasks.items.map((item) => item.id), ['W-ACTIVE']);
+  assert.equal(result.historical_baseline_count, 4);
+  assert.deepEqual(result.input.tasks.items.map((item) => item.id), ['W-ACTIVE', 'other-state']);
+  assert.deepEqual(result.input.tasks.items[0].executionHealth, { state: 'waiting', reason: 'open_wait',
+    wait_since_unix_ms: AT - 86400000, needs_attention: true, wait_review_due: true });
   assert.equal(result.freshness.authoritative.status, 'measured');
 });
 

@@ -1,3 +1,4 @@
+import { historicalState } from '../core/overview/execution';
 import snapshot from 'awr-progress-map/project-map/snapshot.js';
 import { readsAsName, workLabel } from '../core/observation';
 
@@ -38,8 +39,8 @@ export interface TeamProjectSnapshotOptions {
   includeHistorical?: boolean;
 }
 
-function isHistoricalWork(item: GraphWork): boolean {
-  return item.definition_state === 'archived' || item.definition_state === 'cancelled';
+export function isHistoricalWork(item: GraphWork): boolean {
+  return Boolean(historicalState(item.definition_state) || historicalState(item.state));
 }
 
 /** Adapt current Team facts to the same snapshot consumed by the personal views. */
@@ -96,7 +97,7 @@ export function teamProjectSnapshot(
       goals: item.goals ?? [],
       group: groupFor(item),
       last_event_at: item.last_event_at, blocker: null, milestone: null,
-      ready: null, archived: item.definition_state === 'archived', next_action: null, waits: [], diagnostics: [],
+      ready: null, archived: (historicalState(item.definition_state) ?? historicalState(item.state)) === 'archived', next_action: null, waits: [], diagnostics: [],
       claims: item.claims.map((claim) => ({
         id: claim.id, agent_id: actorName(claim), session_id: claim.session_id,
         acquired_at: claim.acquired_at_unix_ms, expires_at: claim.expires_at_unix_ms,

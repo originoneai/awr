@@ -1,5 +1,6 @@
 import type { UseQueryOptions } from '@tanstack/react-query';
 import type { CompletionCounts } from '../display/CompletionBar';
+import { followUp } from '../../core/overview/execution';
 import { groupWorks } from '../../core/observation';
 import { readsAsName } from '../../core/observation/owner';
 import { statementText } from '../../core/observation/values';
@@ -22,6 +23,7 @@ import type {
   TeamReadResponse,
   TeamWork,
 } from '../../lib/types';
+import type { GoalProgress } from './goal-progress';
 import type { ProjectListModel } from './project-list-model';
 
 export const WORK_PLAN_FILTERS = ['all', 'open', 'review', 'claimed', 'done'] as const;
@@ -30,6 +32,7 @@ export type WorkPlanFilterId = (typeof WORK_PLAN_FILTERS)[number];
 export interface ProjectGoalEntry {
   kind?: 'goal' | 'orphan_work';
   task_total?: number;
+  progress?: GoalProgress;
   hidden_task_count?: number;
   tasks_next_cursor?: string | null;
   goal_id: string;
@@ -65,6 +68,7 @@ export interface WorkPlanTaskRow {
   ownerId: string | null;
   nextStep: string | null;
   highlighted: boolean;
+  attention: ReturnType<typeof followUp>;
 }
 
 export interface WorkPlanGroup {
@@ -256,6 +260,7 @@ function buildRowFromWork(
     ownerName,
     ownerId: derivedTask?.owner?.id ?? null,
     nextStep: cleanText(work.next_step),
+    attention: orderingIncomparable ? null : followUp(derivedTask?.executionHealth),
     highlighted: status === 'returned',
   };
 }
@@ -276,6 +281,7 @@ function buildRowFromDerived(
     ownerName: cleanName(derivedTask.owner?.displayName),
     ownerId: derivedTask.owner?.id ?? null,
     nextStep: null,
+    attention: orderingIncomparable ? null : followUp(derivedTask.executionHealth),
     highlighted: status === 'returned',
   };
 }

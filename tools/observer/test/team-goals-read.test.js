@@ -166,3 +166,44 @@ test('goal detail rejects duplicate orphan records from a recorded service reply
   assert.equal(result.error.code, 'BadGateway');
   assert.equal(result.result, undefined);
 });
+
+test('goal progress covers visible tasks across pages without admitting unbounded effort or outcome data', async (t) => {
+  const s = await setup(t);
+  const body = structuredClone(inspect);
+  const goal = body.data.goal;
+  goal.tasks = goal.tasks.map((task) => ({ ...task, shared: true, outcome: {
+    completion_status: 'not_completed', receipt_id: null, independently_verified: false, return_count: 0, rework_count: 0,
+  } }));
+  goal.progress = { visible_tasks: 2, active_tasks: 2, completed: 0, independently_verified: 0, open: 2,
+    cancelled: 0, shared_tasks: 2, stale_completions: 0, returned_tasks: 0, rework_tasks: 0, return_count: 0, rework_count: 0 };
+  goal.effort = {
+    session_count: 2, active_session_count: 0,
+    duration: { status: 'collected', summed_ms: 120000, wall_clock_ms: 90000, sessions_with_duration: 2, sessions_without_duration: 0 },
+    tokens: { status: 'partial', input_tokens: 80, output_tokens: null, cached_input_tokens: null, sessions_with_usage: 1, sessions_without_usage: 1 },
+    cost: { status: 'not_collected', currency: null, amount_micros: null },
+    coverage: { duration_status: 'partial', usage_status: 'partial', tasks_without_sessions: 1 },
+    additive_across_goals: false, usage_provenance: 'caller_declared_host_session', duration_basis: 'recorded_session_events',
+  };
+  goal.tasks = goal.tasks.slice(0, 1);
+  body.data.truncated = true;
+  body.data.next_cursor = 'another';
+  const readGoal = () => s.read('goal', '&goal_id=ship&limit=1');
+  s.response(body);
+  assert.deepEqual((await readGoal()).result, body);
+  for (const change of [
+    (g) => { g.progress.independently_verified = 1; },
+    (g) => { g.progress.active_tasks = 1; },
+    (g) => { g.effort.tokens.comment = 'not a number'; },
+    (g) => { g.effort.duration.wall_clock_ms = 200000; },
+    (g) => { g.effort.additive_across_goals = true; },
+    (g) => { g.tasks[0].outcome.details = 'private'; },
+    (g) => { g.tasks[0].outcome.independently_verified = true; },
+  ]) {
+    const bad = structuredClone(body);
+    change(bad.data.goal);
+    s.response(bad);
+    assert.equal((await readGoal()).error.code, 'BadGateway');
+  }
+  s.response(body);
+  assert.equal((await readGoal()).ok, true);
+});

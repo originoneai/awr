@@ -12,7 +12,7 @@ import { ObservationEmpty, ObservationForbidden } from '../components/states';
 import { RefreshCwIcon } from '../components/icons/prototype-icons';
 import { apiGet, isAuthError } from '../lib/api';
 import { useDisplayTimeZone } from '../lib/display-clock';
-import { teamProjectSnapshot, type TeamGraphResponse } from '../lib/project-map';
+import { isHistoricalWork, teamProjectSnapshot, type TeamGraphResponse } from '../lib/project-map';
 import { useRevocation } from '../lib/revocation';
 import { projectLabel } from '../lib/project-label';
 import { projectsQueryOptions } from '../lib/queries';
@@ -91,7 +91,7 @@ export function ProjectMaps({ project }: { project: string }) {
   });
   const items = graph.data?.items ?? [];
   const historicalCount = useMemo(
-    () => items.filter((item) => item.definition_state === 'archived' || item.definition_state === 'cancelled').length,
+    () => items.filter(isHistoricalWork).length,
     [items],
   );
   const activeCount = items.length - historicalCount;

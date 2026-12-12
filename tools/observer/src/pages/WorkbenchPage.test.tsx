@@ -343,6 +343,57 @@ describe('project scope selection', () => {
 });
 
 describe('navigation coverage', () => {
+  it.each(['zh-CN', 'en-US'])('shows one scoped escalation per task and ignores earlier contracts in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const input = emptyInput();
+    input.tasks = { coverage: 'complete', items: [
+      { id: 'draft', title: 'Check shipping terms', workstreamId: 'ops', contractHash: 'draft-current' },
+      { id: 'budget', title: 'Check return policy', workstreamId: 'ops', contractHash: 'budget-current' },
+      { id: 'other', title: 'Old terms', workstreamId: 'ops', contractHash: 'replaced' },
+    ] };
+    const model = responseFor(input);
+    const basis = { project_revision: '42', coordinator_epoch: 'team', source_snapshot_id: 'today' };
+    Object.assign(model.freshness.authoritative, basis);
+    const identity = { person_id: 'person-a', actor_id: 'member', client_id: 'viewer' };
+    const item = { item_key: 'first', work_id: 'draft', workstream_id: 'ops', contract_hash: 'draft-current',
+      event_kind: 'repeated_return', guidance: { code: 'review_escalation' } };
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      if (url.includes('/api/team/projects')) return Response.json({ ok: true, projects: [PROJECT] });
+      if (url.includes('/api/team/overview-model')) return Response.json(model);
+      const { query } = JSON.parse(String(init.body));
+      if (query.op === 'work.next') return Response.json(suggestions({ identity }));
+      expect(query.op).toBe('work.inbox');
+      return Response.json({ ok: true, result: { ...basis, data: { identity, next_cursor: null,
+        items: [item, item, { ...item, work_id: 'other', item_key: 'second' },
+          { ...item, item_key: 'third', work_id: 'budget', contract_hash: 'budget-current', event_kind: 'reassessment_required' }],
+        execution_authorized: false } } });
+    }));
+    renderWorkbench();
+    const message = language === 'zh-CN' ? /已多次退回/ : /Returned more than once/;
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(screen.getByText(language === 'zh-CN' ? /复核退回次数已超过约定上限/ : /Review returns have exceeded the agreed limit/)).toBeTruthy();
+    expect(screen.getAllByRole('heading', { level: 3 })[0].textContent).toContain('Check return policy');
+    expect(screen.getAllByText('Check shipping terms')).toHaveLength(1);
+    expect(screen.queryByText('Old terms')).toBeNull();
+    expect(screen.getByTestId('workbench-partial')).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/review_escalation|draft-current|repeated_return|reassessment_required/);
+  });
+
+  it('rejects identity and revision changes between navigation and inbox reads, then recovers', async () => {
+    const authority = { status: 'measured', coordinator_epoch: 'team', source_snapshot_id: 'today', project_revision: '42' } as const;
+    const identity = { actor_id: 'member', client_id: 'viewer', person_id: 'person-a' };
+    for (const mode of ['identity', 'revision', 'failed', 'current']) {
+      const inbox = { ...authority, project_revision: mode === 'revision' ? '43' : '42',
+        data: { identity: { ...identity, actor_id: mode === 'identity' ? 'other' : 'member' },
+          items: [], execution_authorized: false, next_cursor: null } };
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json(suggestions({ identity })))
+        .mockResolvedValueOnce(Response.json(mode === 'failed' ? { ok: false, error: { code: 'ReadTimeout' } } : { ok: true, result: inbox })));
+      const read = readWorkSuggestions('demo', 'person-a', '42', new AbortController().signal, authority);
+      if (mode === 'identity') await expect(read).rejects.toMatchObject({ code: 'Unauthenticated' });
+      else expect((await read).complete).toBe(mode === 'current');
+    }
+  });
+
   it('follows an empty first page with a cursor and never mixes identities or project revisions', async () => {
     const start = suggestions({ items: [], next_cursor: 'second', coverage: { items_complete: false, resume_complete: true } });
     for (const scenario of ['stable', 'identity', 'revision', 'cursor-loop']) {

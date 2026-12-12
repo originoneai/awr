@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { readableNarrative, readsAsName } from '../core/observation';
+import { followUp } from '../core/overview/execution';
 import type { DerivedTaskStatus, DerivedWait, OverviewInput } from '../core/overview';
 import type { WorkSnapshotData } from '../lib/types';
 import { CircleHelpIcon, ClockIcon, InfoIcon } from './icons/prototype-icons';
@@ -66,7 +67,9 @@ export function TaskFocus({ facts, input, snapshot, project }: {
   }).sort((a, b) => Number(b.mine) - Number(a.mine));
   const primary = items[0];
   const returned = status === 'returned';
+  const attention = closed || unavailable ? null : followUp(snapshot.observation?.execution_health);
   const label = unavailable || closed ? t('plan.detail.focus.unavailable')
+    : attention && !primary && !returned ? t(`followUp.${attention}`)
     : status === 'unknown' ? t('plan.detail.focus.unknown')
     : status === 'claimed' ? t('plan.detail.focus.unverified')
     : status === 'stalled' ? t('plan.detail.focus.stalled')
@@ -75,7 +78,7 @@ export function TaskFocus({ facts, input, snapshot, project }: {
 
   return (
     <section className="obs-focus task-focus" data-testid="task-focus"
-      data-tone={primary?.mine ? 'personal' : returned || unavailable ? 'attention' : 'normal'}>
+      data-tone={primary?.mine ? 'personal' : returned || unavailable || attention ? 'attention' : 'normal'}>
       <div className="obs-focus-label task-focus-context">
         <Icon size={18} strokeWidth={1.5} aria-hidden="true" />
         <span>{primary?.title ? primary.label : returned && primary ? label : t('plan.detail.focus.now')}</span>
@@ -84,6 +87,7 @@ export function TaskFocus({ facts, input, snapshot, project }: {
           ? <span className="task-focus-age">{t('plan.detail.focus.days', { count: primary.wait.durationDays })}</span> : null}
       </div>
       <h2 className="obs-focus-title">{primary?.title ?? primary?.label ?? label}</h2>
+      {attention && (primary || returned) ? <p className="task-focus-instruction">{t(`followUp.${attention}`)}</p> : null}
       {primary?.impact ? <p>{primary.impact}</p> : null}
       {items.length > 1 ? (
         <ul>{items.slice(1).map(({ label, title, impact, wait }, index) => (

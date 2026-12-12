@@ -22,7 +22,7 @@ const path = require('path');
 const OWNED_COOKIE_PATH = '/api/team';
 const UPSTREAM_COOKIE_PATH = '/v1/web';
 const INBOX_PAGE_SIZE = 20;
-const INBOX_READ_OPS = new Set(['work.prepare', 'work.observe', 'work.recovery',
+const INBOX_READ_OPS = new Set(['work.prepare', 'work.admission', 'work.observe', 'work.recovery',
   'review.inspect', 'delivery.neutral.inspect', 'delivery.integration.inspect', 'delivery.source.status']);
 
 /**
@@ -306,19 +306,50 @@ function validGoals(reply, op) {
     }
     return false;
   });
-  const task = (v) => keys(v, ['work_id', 'key', 'title', 'status'])
-    && isBoundedId(v.work_id) && isBoundedId(v.key) && text(v.title) && text(v.status);
+  const outcome = (v) => keys(v, ['completion_status', 'receipt_id', 'independently_verified', 'return_count', 'rework_count'])
+    && ['current', 'stale', 'not_completed', 'cancelled'].includes(v.completion_status)
+    && (v.completion_status === 'current' ? isBoundedId(v.receipt_id) : v.receipt_id === null)
+    && typeof v.independently_verified === 'boolean' && (!v.independently_verified || v.completion_status === 'current')
+    && (v.completion_status === 'cancelled' ? v.return_count === null && v.rework_count === null
+      : count(v.return_count) && count(v.rework_count) && v.rework_count <= v.return_count);
+  const task = (v) => keys(v, ['work_id', 'key', 'title', 'status', 'shared', 'outcome'])
+    && isBoundedId(v.work_id) && isBoundedId(v.key) && text(v.title) && text(v.status)
+    && (!('shared' in v) || typeof v.shared === 'boolean')
+    && (!('outcome' in v) || outcome(v.outcome) && (v.status === 'cancelled') === (v.outcome.completion_status === 'cancelled'));
+  const progressFields = ['visible_tasks', 'active_tasks', 'cancelled', 'shared_tasks', 'completed', 'independently_verified',
+    'open', 'stale_completions', 'returned_tasks', 'rework_tasks', 'return_count', 'rework_count'];
+  const progress = (v, total) => keys(v, progressFields) && progressFields.every((field) => count(v[field]))
+    && v.visible_tasks === total && v.active_tasks + v.cancelled === total
+    && v.completed + v.open === v.active_tasks && v.independently_verified <= v.completed
+    && v.stale_completions <= v.open && v.shared_tasks <= v.active_tasks && v.returned_tasks <= v.active_tasks
+    && v.rework_tasks <= v.returned_tasks && v.returned_tasks <= v.return_count
+    && v.rework_tasks <= v.rework_count && v.rework_count <= v.return_count;
+  const coverage = (status) => ['complete', 'partial', 'not_collected'].includes(status);
+  const effort = (v) => keys(v, ['session_count', 'active_session_count', 'duration', 'tokens', 'cost', 'coverage',
+    'additive_across_goals', 'usage_provenance', 'duration_basis'])
+    && keys(v.duration, ['status', 'summed_ms', 'wall_clock_ms', 'sessions_with_duration', 'sessions_without_duration'])
+    && keys(v.tokens, ['status', 'input_tokens', 'output_tokens', 'cached_input_tokens', 'sessions_with_usage', 'sessions_without_usage'])
+    && keys(v.cost, ['status', 'amount_micros', 'currency']) && v.cost.status === 'not_collected'
+    && validRollup(v) && v.tokens.sessions_with_usage + v.tokens.sessions_without_usage === v.session_count
+    && v.duration.sessions_with_duration + v.duration.sessions_without_duration === v.session_count
+    && keys(v.coverage, ['duration_status', 'usage_status', 'tasks_without_sessions'])
+    && coverage(v.coverage.duration_status) && coverage(v.coverage.usage_status) && count(v.coverage.tasks_without_sessions)
+    && v.additive_across_goals === false && v.usage_provenance === 'caller_declared_host_session'
+    && v.duration_basis === 'recorded_session_events';
   const orphan = (v) => keys(v, ['kind', 'goal_id', 'task', 'reason'])
     && v.kind === 'orphan_work' && isBoundedId(v.goal_id) && task(v.task)
     && ['unknown_goal', 'cancelled_goal', 'archived_goal'].includes(v.reason);
   const goal = (v, preview) => keys(v, ['kind', 'goal_id', 'key', 'title', 'status',
     'success_criteria', 'departments', 'department_reason', 'tasks', 'hidden_task_count',
-    'uncovered', ...(preview ? ['task_total', 'tasks_next_cursor'] : [])])
+    'uncovered', 'progress', 'effort', ...(preview ? ['task_total', 'tasks_next_cursor'] : [])])
     && v.kind === 'goal' && isBoundedId(v.goal_id) && v.key === v.goal_id
     && text(v.title) && text(v.status) && Array.isArray(v.success_criteria)
     && v.success_criteria.every(text) && Array.isArray(v.departments) && v.departments.length === 0
     && v.department_reason === 'goal_department_not_registered'
     && Array.isArray(v.tasks) && v.tasks.every(task)
+    && (!('progress' in v) && !('effort' in v) || progress(v.progress, preview ? v.task_total : d.total)
+      && effort(v.effort) && v.effort.coverage.tasks_without_sessions <= v.progress.active_tasks
+      && v.tasks.every((t) => t.outcome && typeof t.shared === 'boolean'))
     && ordered(v.tasks, (t) => [t.work_id])
     && count(v.hidden_task_count) && typeof v.uncovered === 'boolean'
     && (!preview || v.tasks.length <= 20 && count(v.task_total) && v.task_total >= v.tasks.length
@@ -429,7 +460,7 @@ function validReadResponse(reply, op, demoFuture = false) {
   }
   if (op === 'work.snapshot') {
     const observation = data.observation;
-    if (observation?.execution_authorized === true
+    if (observation?.execution_authorized === true || !validExecutionHealth(observation?.execution_health)
       || observation?.work_id != null && observation.work_id !== data.work_id
       || observation?.contract_hash != null && observation.contract_hash !== data.contract_hash) return false;
     const waits = observation?.structured_waits;
@@ -438,7 +469,8 @@ function validReadResponse(reply, op, demoFuture = false) {
     return true;
   }
   if (op === 'work.observe') {
-    return data.structured_waits === undefined || validStructuredWaits(data.structured_waits);
+    return validExecutionHealth(data.execution_health)
+      && (data.structured_waits === undefined || validStructuredWaits(data.structured_waits));
   }
   if (op === 'sources.inspect') return validRequiredSources(reply);
   if (op === 'documents.list') return validDocuments(reply);
@@ -462,6 +494,45 @@ function validReadResponse(reply, op, demoFuture = false) {
   return true;
 }
 
+function validExecutionHealth(value) {
+  return value == null || isPlainObject(value) && isBoundedId(value.state) && isBoundedId(value.reason)
+    && typeof value.needs_attention === 'boolean' && typeof value.wait_review_due === 'boolean'
+    && (value.wait_since_unix_ms === null || Number.isSafeInteger(value.wait_since_unix_ms) && value.wait_since_unix_ms >= 0)
+    && value.execution_authorized === false && value.automatic_resume === false && value.automatic_release === false;
+}
+
+function validRollup(r) {
+  const nonNegInt = (v) => Number.isSafeInteger(v) && v >= 0;
+  if (!asObject(r) || !nonNegInt(r.session_count) || !nonNegInt(r.active_session_count)
+    || r.active_session_count > r.session_count) return false;
+  const dur = r.duration;
+  if (!asObject(dur) || !['collected', 'partial', 'not_collected'].includes(dur.status)
+    || !nonNegInt(dur.sessions_with_duration) || !nonNegInt(dur.sessions_without_duration)) return false;
+  if (dur.status === 'not_collected') {
+    if (dur.summed_ms !== null || dur.wall_clock_ms !== null || dur.sessions_with_duration !== 0) return false;
+  } else if (!nonNegInt(dur.summed_ms) || !nonNegInt(dur.wall_clock_ms)
+    || dur.wall_clock_ms > dur.summed_ms || dur.sessions_with_duration < 1) return false;
+  const tok = r.tokens;
+  if (!asObject(tok) || !['collected', 'partial', 'not_collected'].includes(tok.status)
+    || !nonNegInt(tok.sessions_with_usage) || !nonNegInt(tok.sessions_without_usage)) return false;
+  if (tok.status === 'not_collected') {
+    if (tok.input_tokens !== null || tok.output_tokens !== null || tok.cached_input_tokens !== null
+      || tok.sessions_with_usage !== 0) return false;
+  } else {
+    const optTok = (v) => v === null || nonNegInt(v);
+    if (!optTok(tok.input_tokens) || !optTok(tok.output_tokens) || !optTok(tok.cached_input_tokens)
+      || tok.sessions_with_usage < 1) return false;
+  }
+  const cost = r.cost;
+  if (!asObject(cost) || !['collected', 'not_collected'].includes(cost.status)) return false;
+  if (cost.status === 'not_collected') {
+    if (cost.amount_micros !== null || cost.currency !== null) return false;
+  } else if (!nonNegInt(cost.amount_micros) || typeof cost.currency !== 'string' || !cost.currency.trim()) {
+    return false;
+  }
+  return true;
+}
+
 function validUsageSummary(reply) {
   const data = reply.data;
   const nonNegInt = (v) => Number.isSafeInteger(v) && v >= 0;
@@ -472,36 +543,6 @@ function validUsageSummary(reply) {
     && (m.person_id === null || isBoundedId(m.person_id))
     && (m.display_name === null || typeof m.display_name === 'string' && Array.from(m.display_name).length <= 128)
     && Array.isArray(m.group_ids) && m.group_ids.every(isBoundedId);
-  const validRollup = (r) => {
-    if (!asObject(r) || !nonNegInt(r.session_count) || !nonNegInt(r.active_session_count)
-      || r.active_session_count > r.session_count) return false;
-    const dur = r.duration;
-    if (!asObject(dur) || !['collected', 'partial', 'not_collected'].includes(dur.status)
-      || !nonNegInt(dur.sessions_with_duration) || !nonNegInt(dur.sessions_without_duration)) return false;
-    if (dur.status === 'not_collected') {
-      if (dur.summed_ms !== null || dur.wall_clock_ms !== null || dur.sessions_with_duration !== 0) return false;
-    } else if (!nonNegInt(dur.summed_ms) || !nonNegInt(dur.wall_clock_ms)
-      || dur.wall_clock_ms > dur.summed_ms || dur.sessions_with_duration < 1) return false;
-    const tok = r.tokens;
-    if (!asObject(tok) || !['collected', 'partial', 'not_collected'].includes(tok.status)
-      || !nonNegInt(tok.sessions_with_usage) || !nonNegInt(tok.sessions_without_usage)) return false;
-    if (tok.status === 'not_collected') {
-      if (tok.input_tokens !== null || tok.output_tokens !== null || tok.cached_input_tokens !== null
-        || tok.sessions_with_usage !== 0) return false;
-    } else {
-      const optTok = (v) => v === null || nonNegInt(v);
-      if (!optTok(tok.input_tokens) || !optTok(tok.output_tokens) || !optTok(tok.cached_input_tokens)
-        || tok.sessions_with_usage < 1) return false;
-    }
-    const cost = r.cost;
-    if (!asObject(cost) || !['collected', 'not_collected'].includes(cost.status)) return false;
-    if (cost.status === 'not_collected') {
-      if (cost.amount_micros !== null || cost.currency !== null) return false;
-    } else if (!nonNegInt(cost.amount_micros) || typeof cost.currency !== 'string' || !cost.currency.trim()) {
-      return false;
-    }
-    return true;
-  };
   if (!isBoundedId(data.project_id)
     || !['project', 'workstream', 'work'].includes(data.scope)
     || !(data.work_id === null || isBoundedId(data.work_id))
@@ -1576,6 +1617,11 @@ function overviewViewerMe(identity, projectId) {
   return { personId: identity.person_id, projectId };
 }
 
+function isHistoricalWork(item) {
+  return [item?.definition_state, item?.summary?.runtime?.value, item?.status]
+    .some((state) => ['archived', 'retired', 'cancelled', 'canceled'].includes(state));
+}
+
 /** Map only facts carried by work.list; unknown is not a measured absence. */
 function overviewTaskFromList(item, project, workstreamId) {
   const task = {};
@@ -1583,6 +1629,16 @@ function overviewTaskFromList(item, project, workstreamId) {
   copyOverviewField(task, 'title', item);
   task.projectId = project;
   copyOverviewField(task, 'definitionState', item, 'definition_state');
+  const health = item?.execution_health;
+  if (health && typeof health.state === 'string' && typeof health.needs_attention === 'boolean'
+    && typeof health.wait_review_due === 'boolean') {
+    task.executionHealth = {
+      state: health.state, reason: health.reason, needs_attention: health.needs_attention, wait_review_due: health.wait_review_due,
+      wait_since_unix_ms: Number.isSafeInteger(health.wait_since_unix_ms) ? health.wait_since_unix_ms : null,
+    };
+    task.workstreamId = workstreamId;
+    copyOverviewField(task, 'contractHash', item, 'contract_hash');
+  }
   const summary = item?.summary?.version === 1 ? item.summary : null;
   if (!summary) return task;
 
@@ -1843,6 +1899,8 @@ function validInboxPage(reply, cursor, limit = INBOX_PAGE_SIZE) {
       && item.guidance?.action?.op === item.next_query.op
       && inboxSelector(item.guidance.action.query)
       && Object.keys(item.next_query).every(k => item.guidance.action.query[k] === item.next_query[k])
+      && (!('event_kind' in item) || isBoundedId(item.event_kind))
+      && (item.event_kind === 'reassessment_required') === (item.next_query.op === 'work.admission')
       && typeof item.guidance.code === 'string' && typeof item.guidance.when === 'string'
       && Array.isArray(item.guidance.because) && item.guidance.because.every(v => typeof v === 'string')
       && typeof item.guidance.recheck_on === 'string');
@@ -2806,11 +2864,10 @@ function createTeamBridge(opts) {
     const globalAuth = globalReads.find((read) => read.error && READ_AUTH_FAILURES.has(read.error.code));
     if (globalAuth) return { authError: globalAuth.error };
 
-    const isHistoricalBaselineWork = (item) => item?.definition_state === 'archived' || item?.definition_state === 'cancelled';
-    const activeListedTasks = listedTasks.filter(({ item }) => !isHistoricalBaselineWork(item));
+    const activeListedTasks = listedTasks.filter(({ item }) => !isHistoricalWork(item));
     const historicalWorkIds = new Set(
       listedTasks
-        .filter(({ item }) => isHistoricalBaselineWork(item))
+        .filter(({ item }) => isHistoricalWork(item))
         .map(({ item }) => item.work_id),
     );
     const historicalBaselineCount = historicalWorkIds.size;
@@ -3771,7 +3828,7 @@ function createTeamBridge(opts) {
             project, { op: 'work.list', workstream_id: stream.id }, req, res,
             { pageTimeoutMs: readTimeoutMs, deadlineAt }
           );
-          const activeItems = page.items.filter((item) => item?.definition_state !== 'archived' && item?.definition_state !== 'cancelled');
+          const activeItems = page.items.filter((item) => !isHistoricalWork(item));
           const historicalCount = page.items.length - activeItems.length;
           const activeTotal = Number.isInteger(page.total) ? Math.max(0, page.total - historicalCount) : page.total;
           if (page.error) {

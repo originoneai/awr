@@ -67,6 +67,9 @@ export interface OverviewCommitment {
 }
 
 export interface OverviewTask {
+  workstreamId?: string;
+  contractHash?: string;
+  executionHealth?: import('./execution').ExecutionHealth;
   id?: string | null;
   title?: string | null;
   ownerPersonId?: string | null;
@@ -254,6 +257,7 @@ export interface PersonRef {
 }
 
 export interface DerivedTask {
+  executionHealth?: import('./execution').ExecutionHealth;
   /** Null for a listed row whose id was not provided. Such rows never enter graph counts. */
   id: string | null;
   title: string | null;

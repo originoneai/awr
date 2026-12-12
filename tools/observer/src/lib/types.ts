@@ -625,7 +625,7 @@ export interface WorkResumeItem {
 }
 
 export interface WorkNextData {
-  identity: { actor_id: string; role: string; business_roles: string[]; person_id?: string | null };
+  identity: { actor_id: string; client_id?: string; role: string; business_roles: string[]; person_id?: string | null };
   coverage?: { items_complete: boolean; resume_complete: boolean };
   items: WorkNextItem[];
   resume: WorkResumeItem[];
@@ -636,6 +636,7 @@ export interface WorkNextData {
 }
 
 export interface WorkInboxItem {
+  event_kind?: string;
   item_key: string;
   title: string;
   title_truncated: boolean;
@@ -893,6 +894,7 @@ export interface WorkSnapshotData {
   definition_state?: string;
   runtime?: { state?: string; work_version?: string };
   observation?: {
+    execution_health?: import('../core/overview/execution').ExecutionHealth;
     last_activity_at_unix_ms?: number | null;
     observed_at_unix_ms?: number | null;
     progress?: Record<string, unknown> | null;

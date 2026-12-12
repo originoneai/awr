@@ -276,6 +276,22 @@ describe('ProjectOverview prototype structure and interactions', () => {
     expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/api/team/write'))).toBe(false);
   });
 
+  it('keeps retired goals in history and surfaces a current wait without treating an incomplete preview as a total', async () => {
+    const model = makeRichModel();
+    Object.assign(model.input.tasks.items![2], { executionHealth: {
+      state: 'waiting', needs_attention: true, wait_review_due: true, wait_since_unix_ms: NOW - 86_400_000,
+    } });
+    setupOverview({ model, goals: { items: [
+      { goal_id: 'old', title: 'Early launch', status: 'cancelled', tasks: [] },
+      { goal_id: 'new', title: 'Current launch', status: 'active', tasks: [], tasks_next_cursor: 'more',
+        progress: { active_tasks: 25, completed: 9, independently_verified: 6, stale_completions: 1 } },
+    ] } });
+    expect((await screen.findByTestId('project-goal-link')).textContent).toContain('Current launch');
+    expect((await screen.findByTestId('project-delivery-goals')).textContent).toContain('已完成 9 / 25 件，其中 6 件通过独立复核');
+    expect(screen.getByText('Early launch').closest('details')?.open).toBe(false);
+    expect(await screen.findByRole('button', { name: /订单页面联调.*已等待至少一天/ })).toBeTruthy();
+  });
+
   it('names a single goal once and avoids zero-day or empty fractions when no work is linked', async () => {
     setupOverview({
       goals: { items: [{ goal_id: 'g', title: '发布订单页', tasks: [] }] },

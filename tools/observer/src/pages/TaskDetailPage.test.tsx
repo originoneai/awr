@@ -152,6 +152,7 @@ function stubTaskMocks({
   viewerOnOverview = viewerId,
   snapshotRevision,
   snapshotContract,
+  executionHealth,
 }: {
   workId: string;
   title: string;
@@ -163,6 +164,7 @@ function stubTaskMocks({
   viewerOnOverview?: string;
   snapshotRevision?: string;
   snapshotContract?: string;
+  executionHealth?: Record<string, unknown>;
 }) {
   const model = buildOverviewModel({ workId, title, status, viewerId, decisionForViewer, reviewerId });
   const runtime = { state: status === 'verified' ? 'completed' : leaseLive == null ? status : 'claimed' };
@@ -241,6 +243,7 @@ function stubTaskMocks({
                 }],
               },
               observation: {
+                execution_health: executionHealth,
                 runtime,
                 claim: leaseLive == null ? undefined : { lease_live: leaseLive, epoch_matches_current: true },
                 collaboration: status === 'review' ? { review: { id: 'round-1', state: 'open', current_candidate: true } } : null,
@@ -333,6 +336,18 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     expect(findHumanLanguageViolations(container)).toEqual([]);
     const results = await axe(container);
     expect(results.violations).toEqual([]);
+  });
+
+  it.each(['zh-CN', 'en-US'])('distinguishes recent activity from reported progress in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    stubTaskMocks({ workId: 'T-102', title: 'Check orders', status: 'running', executionHealth: {
+      state: 'activity_without_progress', needs_attention: true, wait_review_due: false, wait_since_unix_ms: null,
+      reason: 'recent_activity_only', connectivity: 'unknown',
+    } });
+    renderTaskDetail('/tasks/T-102?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain(language === 'zh-CN' ? '近期有活动，但未见新进展' : 'Recent activity, but no new progress recorded');
+    expect(focus.textContent).not.toMatch(/recent_activity_only|activity_without_progress|离线|disconnected/);
   });
 
   it('hides review approval buttons when the open review is assigned to someone else', async () => {

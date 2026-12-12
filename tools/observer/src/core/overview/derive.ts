@@ -340,6 +340,11 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
       return result('unknown', ['verification-incomplete']);
     }
 
+    const health = task.executionHealth?.state;
+    if (health === 'waiting') return result('waiting');
+    if (health === 'silent' || health === 'activity_without_progress') return result('stalled');
+    if (health === 'recovery') return result('unknown', ['outcome-unconfirmed']);
+
     const external = task.externalWait === null ? false : typeof task.externalWait === 'object' ? true : null;
     if (external === true) return result('waiting');
     const upstream = dependencyState(taskId);
@@ -360,6 +365,9 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     if (upstream === true) return result('waiting');
     if (upstream == null) return result('unknown', ['dependencies-incomplete']);
     if (decision == null) return result('unknown', ['decisions-incomplete']);
+    // A session can stay open after work stops. Missing execution facts
+    // cannot establish progress or a disconnection.
+    if (health && health !== 'progressing' && decision !== true) return result('unknown', ['execution-unconfirmed']);
     const active = bool(task.agentActive);
     const reportAt = time(task.report?.reportedAtUnixMs);
     const activityAt = taskId == null ? null : lastActivityByTask.get(taskId) ?? null;
@@ -391,6 +399,7 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
       goalIds: Array.isArray(task.goalIds) ? [...task.goalIds] : null,
       commitments: Array.isArray(task.commitments) ? task.commitments.map((commitment) => ({ ...commitment })) : null,
       verifiedAtUnixMs: time(task.verifiedAtUnixMs),
+      ...(task.executionHealth ? { executionHealth: task.executionHealth } : {}),
       status: derived.status,
       unknownReasons: derived.unknownReasons,
       verification: derived.verification,

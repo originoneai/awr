@@ -71,6 +71,25 @@ describe('My work uses the current business object as its unit', () => {
     expect(findForbiddenVisibleText(defaultVisibleText(container))).toEqual([]);
   });
 
+  it('keeps an aged wait distinct from silence, omits retired work and clears follow-ups after progress', () => {
+    const task = (id: string, state: string, runtimeState = 'claimed') => startedTask(id, {
+      runtimeState, report: { completed: false, reportedAtUnixMs: WORKBENCH_NOW - 60_000 },
+      executionHealth: { state, needs_attention: state !== 'progressing',
+        wait_review_due: state === 'waiting', wait_since_unix_ms: state === 'waiting' ? WORKBENCH_NOW - 86_400_000 : null },
+    });
+    const today = buildToday([project({ tasks: complete([
+      task('waiting', 'waiting'), task('quiet', 'silent'), task('old', 'silent', 'retired'),
+      task('busy', 'activity_without_progress'), task('unresolved', 'recovery'),
+    ]) })]);
+    expect(today.sections.waiting.map((item) => item.attention)).toEqual([
+      'recovery', 'wait_review_due', 'execution_silent', 'activity_without_progress',
+    ]);
+    expect(today.sections.continue).toEqual([]);
+    const after = buildToday([project({ tasks: complete([task('quiet', 'progressing')]) })]);
+    expect(after.sections.waiting).toEqual([]);
+    expect(after.sections.continue.map((item) => item.taskId)).toEqual(['quiet']);
+  });
+
   it('links the question itself and shows its own impact and wait time without repeating a scoped project', () => {
     const now = Date.now();
     const { container } = renderFrame({

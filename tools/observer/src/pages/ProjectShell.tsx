@@ -12,6 +12,7 @@ import {
   type ProjectListModel,
 } from '../components/projects/project-list-model';
 import { deriveProjectOverview } from '../components/projects/project-overview-model';
+import { historicalState } from '../core/overview/execution';
 import { projectGoalsQueryOptions } from '../components/projects/work-plan-model';
 import { Notice } from '../components/display/Notice';
 import { workLabel } from '../core/observation';
@@ -78,7 +79,7 @@ function ProjectViews({ project }: { project: string }) {
   const drilldown = view === 'plan' || view === 'deps';
   const goals = useQuery(projectGoalsQueryOptions(project, revoked));
   const goalPage = goals.isSuccess ? goals.data.result?.data : undefined;
-  const namedGoals = (goalPage?.items ?? []).filter((item) => item.kind !== 'orphan_work' && item.goal_id && item.title);
+  const namedGoals = (goalPage?.items ?? []).filter((item) => item.kind !== 'orphan_work' && !historicalState(item.status) && item.goal_id && item.title);
   const singleGoal = namedGoals.length === 1 && !goalPage?.next_cursor && !goalPage?.truncated ? namedGoals[0] : null;
   const listState = location.state?.projectList;
   const fromList = listState?.first === true && !location.search;

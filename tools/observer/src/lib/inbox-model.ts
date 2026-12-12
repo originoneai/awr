@@ -215,7 +215,7 @@ function projectEntries(model: TeamOverviewModelResponse, projectName: string | 
       }
       inputTaskById.set(id, task);
       if ((task.definitionState && task.definitionState !== 'enabled')
-        || ['completed', 'cancelled', 'archived'].includes(task.runtimeState ?? '')
+        || ['completed', 'cancelled', 'canceled', 'archived', 'retired'].includes(task.runtimeState ?? '')
         || tasksById.get(id)?.status === 'verified') tasksById.delete(id);
     }
   }

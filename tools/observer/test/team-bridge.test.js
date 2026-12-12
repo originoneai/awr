@@ -980,7 +980,26 @@ test('coordination accepts only its bounded page parameters and never falls back
   } finally { await bridge.close(); await demo.close(); await upstream.close(); }
 });
 
-for (const op of ['work.prepare', 'work.observe', 'work.recovery', 'review.inspect',
+test('a rework limit reminder carries an exact admission read and no command', async () => {
+  const item = coordinationItem('work.admission');
+  item.event_kind = 'reassessment_required';
+  item.guidance.code = 'reassessment_required';
+  const upstream = await startMockUpstream((_request, response) => response.end(JSON.stringify(coordinationPage([item]))));
+  const bridge = await startLiveBridge(upstream.base);
+  try {
+    const read = () => req(bridge.base, 'POST', '/api/team/read', {
+      body: { project: 'demo', query: { protocol_version: 1, op: 'work.inbox' } },
+    });
+    assert.deepEqual((await read()).json.result.data.items, [item]);
+    item.event_kind = 'repeated_return';
+    assert.equal((await read()).json.error.code, 'BadGateway');
+    item.event_kind = 'reassessment_required';
+    item.next_query.override = true;
+    assert.equal((await read()).json.error.code, 'BadGateway');
+  } finally { await bridge.close(); await upstream.close(); }
+});
+
+for (const op of ['work.prepare', 'work.admission', 'work.observe', 'work.recovery', 'review.inspect',
   'delivery.neutral.inspect', 'delivery.integration.inspect', 'delivery.source.status']) {
   test(`coordination detail forwards the exact ${op} selector as an authorized read`, async () => {
     const calls = [], query = coordinationItem(op).next_query;

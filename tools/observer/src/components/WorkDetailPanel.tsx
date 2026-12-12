@@ -368,7 +368,7 @@ function ProgressTab({ query, project, hideGoals, overview, focus, references }:
     ? <TaskDeliverySummary project={project} workId={data.work_id} snapshot={data} /> : null;
   return (
     <div className="work-detail-overview">
-      {finished ? delivery : focus?.loading ? <Spin /> : focus && (!currentWaits?.length || focus.waits.length > 0) ? (
+      {finished ? delivery : focus?.loading ? <Spin /> : focus && (!currentWaits?.length || focus.waits.length > 0 || data.observation?.execution_health?.wait_review_due) ? (
         <TaskFocus facts={focus} input={overview} snapshot={data} project={project} />
       ) : null}
       {waits && currentWaits?.length

@@ -916,3 +916,29 @@ test('ordinary question reads preserve confirmed responses and refuse malformed 
     await bridge.close(); await upstream.close();
   }
 });
+
+test('execution follow-ups are observations and cannot authorize a resume or release', async () => {
+  let health;
+  const upstream = await startMockUpstream((_request, response) => response.end(JSON.stringify({
+    ...ENVELOPE, data: { work_id: 'WORK', observation: { execution_health: health } },
+  })));
+  const bridge = await startLiveBridge(upstream.base);
+  try {
+    const query = { protocol_version: 1, op: 'work.snapshot', work_id: 'WORK' };
+    const read = async () => (await req(bridge.base, 'POST', '/api/team/read', { body: { project: 'demo', query } })).json;
+    const current = { state: 'silent', reason: 'no_recent_activity', needs_attention: true,
+      wait_review_due: false, wait_since_unix_ms: null, execution_authorized: false,
+      automatic_resume: false, automatic_release: false };
+    health = current;
+    assert.equal((await read()).ok, true);
+    for (const key of ['execution_authorized', 'automatic_resume', 'automatic_release']) {
+      health = { ...current, [key]: true };
+      assert.equal((await read()).error.code, 'BadGateway');
+    }
+    health = { ...current, state: 'unknown', reason: 'unconfirmed', needs_attention: false };
+    assert.equal((await read()).ok, true);
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
+});

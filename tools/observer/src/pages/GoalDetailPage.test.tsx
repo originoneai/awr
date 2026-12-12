@@ -309,6 +309,36 @@ describe('GoalDetailPage', () => {
     expect(screen.queryByTestId('goal-fact-verified')).toBeNull();
   });
 
+  it.each(['zh-CN', 'en-US'])('separates visible completion, independent review, returns and partial session records in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const value = structuredClone(LIVE_GOAL_INSPECT);
+    const goal = value.result.data.goal;
+    Object.assign(goal, {
+      progress: { active_tasks: 2, completed: 1, independently_verified: 0, stale_completions: 0, return_count: 2, rework_count: 1, shared_tasks: 1 },
+      effort: {
+        coverage: { usage_status: 'partial', duration_status: 'partial', tasks_without_sessions: 1 },
+        duration: { summed_ms: 180000, wall_clock_ms: 120000 },
+        tokens: { status: 'partial', input_tokens: 3456, output_tokens: null },
+      },
+    });
+    Object.assign(goal.tasks[0], { status: 'completed', outcome: { completion_status: 'current',
+      independently_verified: false, receipt_id: 'private-receipt', return_count: 2, rework_count: 1 } });
+    goal.tasks[1].status = 'cancelled';
+    setupGoalMock({ goalInspect: () => json(value) });
+    renderApp('/goals/ship?scope=demo');
+    const facts = await screen.findByTestId('goal-facts-strip');
+    const zh = language === 'zh-CN';
+    expect(facts.textContent).toContain(zh ? '已完成 1 / 2 件，其中 0 件通过独立复核' : '1 of 2 complete, including 0 independently verified');
+    expect(facts.textContent).toContain(zh ? '退回 2 次，已确认返工 1 次' : 'Returns 2, rework acknowledged 1');
+    expect(document.body.textContent).toContain(zh ? '扣除并行重叠后 2 分钟' : 'excluding overlap 2 min');
+    expect(document.body.textContent).toContain(zh ? '输出 未记录' : 'unrecorded output');
+    expect(document.body.textContent).toContain(zh ? '跨目标相加会重复计算' : 'double-count');
+    expect(document.body.textContent).toContain(zh ? '记录不全' : 'partial records');
+    expect(document.body.textContent).not.toContain('private-receipt');
+    expect(screen.getByText('Supporting task', { exact: false }).closest('details')?.open).toBe(false);
+    expect(findHumanLanguageViolations(document.body)).toEqual([]);
+  });
+
   it('keeps previously loaded tasks when a continuation belongs to a different version', async () => {
     const changed = structuredClone(LIVE_GOAL_INSPECT_PAGE_2);
     changed.result.data.as_of.project_revision = '5';

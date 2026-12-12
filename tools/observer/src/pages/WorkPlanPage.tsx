@@ -283,7 +283,8 @@ export function WorkPlanPage({ project }: { project: string }) {
         returned: 0, review: 1, waiting: 2, stalled: 3, running: 4, ready: 5, planned: 6, claimed: 7, verified: 8, unknown: 9,
       };
       const orderedTasks = [...group.visibleTasks].sort((a, b) =>
-        (STATUS_PRIORITY[a.status] ?? 9) - (STATUS_PRIORITY[b.status] ?? 9));
+        Number(Boolean(b.attention)) - Number(Boolean(a.attention))
+        || (STATUS_PRIORITY[a.status] ?? 9) - (STATUS_PRIORITY[b.status] ?? 9));
       const currentPage = Math.min(
         groupPages[group.id] ?? 1,
         Math.max(1, Math.ceil(orderedTasks.length / PLAN_PAGE_SIZE)),
@@ -299,7 +300,7 @@ export function WorkPlanPage({ project }: { project: string }) {
         const titleText = task.title
           ? workLabel(task.title, { language, recordedTitle: true }).text
           : t('workPlan.taskUnnamed');
-        const nextText = task.nextStep
+        const nextText = task.attention ? t(`followUp.${task.attention}`) : task.nextStep
           ? readableNarrative(task.nextStep, language) ?? t('workPlan.nextStepUnavailable')
           : null;
 

@@ -13,6 +13,8 @@ import { Notice } from '../components/display/Notice';
 import { PageHeader } from '../components/display/PageHeader';
 import { Section } from '../components/display/Section';
 import { HealthTag, TaskStatusTag, type HealthStatus } from '../components/display/StatusTag';
+import { goalEffortText, goalProgressText, type GoalEffort, type GoalProgress } from '../components/projects/goal-progress';
+import { historicalState } from '../core/overview/execution';
 import { ObservationForbidden, PartialFailure } from '../components/states';
 import { documentTitle, readableNarrative, workLabel } from '../core/observation';
 import { readsAsName } from '../core/observation/owner';
@@ -40,6 +42,12 @@ import { documentDetailPath } from './DocumentDetailPage';
 import './GoalDetailPage.css';
 
 interface GoalTaskRecord {
+  outcome?: {
+    completion_status: 'current' | 'stale' | 'not_completed' | 'cancelled';
+    independently_verified: boolean;
+    return_count: number | null;
+    rework_count: number | null;
+  };
   work_id: string;
   key?: string;
   title: string;
@@ -54,6 +62,8 @@ interface DemoCriterionRecord {
 }
 
 interface RawGoalRecord {
+  progress?: GoalProgress;
+  effort?: GoalEffort;
   kind?: string;
   goal_id: string;
   key?: string;
@@ -121,8 +131,9 @@ function mapRawTaskStatus(status: string | null | undefined): DerivedTaskStatus 
       return 'claimed';
     case 'returned':
     case 'reworking':
-    case 'blocked':
       return 'returned';
+    case 'blocked':
+      return 'waiting';
     case 'review':
     case 'reviewing':
     case 'ready_for_review':
@@ -215,7 +226,7 @@ const KNOWN_GOAL_STATUSES: ReadonlySet<string> = new Set<GoalStatusKey>([
 ]);
 
 function goalStatusText(status: string, t: TFunction): string {
-  const key = status.toLowerCase();
+  const key = historicalState(status) ?? status.toLowerCase();
   if (KNOWN_GOAL_STATUSES.has(key)) {
     return t(`goalDetail.statusLabels.${key as GoalStatusKey}`);
   }
@@ -662,10 +673,15 @@ function GoalDetailContent({
     </span>
   ) : undefined;
 
-  const enrichedTasks = supportingTasks.map((item, originalIndex) => {
+  const historicalTasks = supportingTasks.filter((item) => historicalState(item.status));
+  const enrichedTasks = supportingTasks.filter((item) => !historicalState(item.status)).map((item, originalIndex) => {
     const derivedTask = overviewTasksById.get(item.work_id);
-    const derivedStatus = derivedTask?.status ?? mapRawTaskStatus(item.status);
-    const wait = waitsByTaskId.get(item.work_id);
+    const completed = item.outcome?.completion_status === 'current';
+    const stale = item.outcome?.completion_status === 'stale';
+    const derivedStatus: DerivedTaskStatus = completed ? item.outcome?.independently_verified ? 'verified' : 'claimed'
+      : stale ? 'unknown'
+      : derivedTask?.status ?? mapRawTaskStatus(item.status);
+    const wait = completed || stale ? undefined : waitsByTaskId.get(item.work_id);
     return { item, originalIndex, derivedTask, derivedStatus, wait };
   });
 
@@ -689,6 +705,10 @@ function GoalDetailContent({
       : null;
     const waitNote = wait ? formatTaskWaitSummary(wait, language, t) : null;
     const redundantReview = derivedStatus === 'review' && waitNote === t('goalDetail.waitKinds.review');
+    const outcome = item.outcome;
+    const receipt = outcome?.completion_status === 'current'
+      ? t(outcome.independently_verified ? 'goals.independent' : 'goals.recorded')
+      : outcome?.completion_status === 'stale' ? t('goals.checkAgain') : null;
 
     return {
       key: item.work_id,
@@ -699,13 +719,18 @@ function GoalDetailContent({
           <Link className="goal-detail-link" to={href} state={detailState} title={title} data-testid={`goal-task-link-${index}`}>
             {title}
           </Link>
+          {outcome?.return_count ? (
+            <span className="goal-detail-task-wait">
+              {t('goals.returns', { returned: outcome.return_count, rework: outcome.rework_count })}
+            </span>
+          ) : null}
           {waitNote && !redundantReview ? (
             <span className="goal-detail-task-wait" data-testid={`goal-task-wait-${index}`}>
               {waitNote}
             </span>
           ) : null}
         </div>,
-        <TaskStatusTag status={derivedStatus} live={derivedTask?.agentActive === true} />,
+        receipt ? <span>{receipt}</span> : <TaskStatusTag status={derivedStatus} live={derivedTask?.agentActive === true} />,
         <span className="goal-detail-muted">{ownerName ?? '—'}</span>,
       ],
     };
@@ -791,8 +816,9 @@ function GoalDetailContent({
     ?? structuredCriteria.find(item => item.status === 'waiting' && item.evidence);
   const focusTitle = summaryText || issue?.evidence;
   const risk = health ?? goalLifecycleHealth(rawGoal?.status ?? '');
-  const showCounts = complete && visibleTaskTotal > 0;
-  const showFacts = showCounts || departmentDisplay || sourceDocHref || (!focusTitle && trendLabel);
+  const progress = rawGoal?.progress;
+  const showCounts = !progress && complete && visibleTaskTotal > 0 && !historicalTasks.length;
+  const showFacts = Boolean(progress) || showCounts || departmentDisplay || sourceDocHref || (!focusTitle && trendLabel);
 
   const goalBody = (
     <>
@@ -813,6 +839,7 @@ function GoalDetailContent({
         <div className="goal-detail-lead" data-testid="goal-lead-strip">
           <div className="goal-detail-facts" data-testid="goal-facts-strip">
             {!focusTitle && trendLabel ? <span className="goal-detail-trend">{trendLabel}</span> : null}
+            {progress ? <span>{goalProgressText(progress, hiddenTaskCount, t)}</span> : null}
             {showCounts ? (
               <>
                 <div className="goal-detail-bar-wrap">
@@ -843,6 +870,10 @@ function GoalDetailContent({
         </div>
       ) : null}
 
+      {progress && progress.active_tasks > 0 && rawGoal?.effort ? (
+        <div className="goal-detail-facts">{goalEffortText(rawGoal.effort, progress.shared_tasks, t, language)}</div>
+      ) : null}
+
       {priorityNotice ? (
         <Notice tone="warning">{priorityNotice}</Notice>
       ) : null}
@@ -850,7 +881,7 @@ function GoalDetailContent({
       <div className={hasCriteria ? 'goal-detail-body' : 'goal-detail-body goal-detail-body--single'}>
         <Section
           title={t('goalDetail.tasksTitle')}
-          count={visibleTaskTotal}
+          count={progress?.active_tasks ?? (truncated ? undefined : enrichedTasks.length)}
         >
           <DataTable
             columns={[
@@ -859,8 +890,20 @@ function GoalDetailContent({
               { key: 'owner', title: t('goalDetail.taskColumns.owner'), width: 140, hideOnSmall: true },
             ]}
             rows={taskRows}
-            empty={<EmptyState title={t('goalDetail.tasksEmpty')} />}
+            empty={<EmptyState title={t(truncated ? 'goalDetail.truncatedNotice'
+              : historicalTasks.length ? 'goals.noCurrentTasks' : 'goalDetail.tasksEmpty')} />}
           />
+          {historicalTasks.length ? (
+            <details className="goal-detail-table-note">
+              <summary>{t('goals.pastTasks', { count: historicalTasks.length })}</summary>
+              <ul>{historicalTasks.map((task) => (
+                <li key={task.work_id}>
+                  {workLabel(task.title, { language, recordedTitle: true, fallback: t('goalDetail.unnamedTask') }).text}
+                  {' · '}{t(`goalDetail.statusLabels.${historicalState(task.status) ?? 'unknown'}`)}
+                </li>
+              ))}</ul>
+            </details>
+          ) : null}
 
           {hiddenTaskCount > 0 ? (
             <div className="goal-detail-table-note" data-testid="goal-hidden-tasks-note">

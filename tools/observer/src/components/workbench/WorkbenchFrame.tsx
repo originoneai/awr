@@ -79,7 +79,7 @@ function WorkRow({ item, showProject }: { item: TodayItem; showProject: boolean 
   const nowUnixMs = referenceNowUnixMs(item.clockOffset);
   const title = label(item.title, language) ?? t('workbench.home.unnamedTask');
   const owner = label(item.owner, language);
-  const nextAction = item.questions.length || item.next === 'available' ? null : label(item.nextAction, language);
+  const nextAction = item.questions.length || item.attention || item.next === 'available' ? null : label(item.nextAction, language);
   const task = item.taskId ? taskPath(item.project, item.taskId) : null;
   const at = item.reportedAt ?? item.savedAt;
   const time = typeof at === 'number' && at > 0 && at <= nowUnixMs
@@ -131,7 +131,8 @@ function WorkRow({ item, showProject }: { item: TodayItem; showProject: boolean 
         {questions.length && !single ? <div>{title}</div> : null}
         {action ? <div>{action}<WaitAge since={single?.since} now={nowUnixMs} /></div> : null}
         {single?.impact && single.impact !== title ? <div className="obs-today-note">{single.impact}</div> : null}
-        {!questions.length && item.next && !waiting ? <div>{t(`workbench.today.next.${item.next}`)}</div> : null}
+        {item.attention ? <div>{t(`followUp.${item.attention}`)}</div> : null}
+        {!questions.length && (!item.attention || item.attention === 'dependency_ready') && item.next && !waiting ? <div>{t(`workbench.today.next.${item.next}`)}</div> : null}
         {dependencies > 1 ? <span>{t('workbench.today.gaps', { count: dependencies })}</span> : null}
         {waiting ? <ul className="obs-today-gaps">
           {item.missing.map((gap) => <MissingItem key={gap.key} missing={gap} now={nowUnixMs} />)}

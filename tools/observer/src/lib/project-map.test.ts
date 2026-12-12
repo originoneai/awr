@@ -122,6 +122,16 @@ describe('Team projection into the shared project maps', () => {
     }
   });
 
+  it('keeps retired work in history while an unfamiliar status remains in the current view', () => {
+    const response = graph();
+    response.items[0].state = 'retired';
+    response.items[1].state = 'new_state';
+    const active = teamProjectSnapshot(response, 'en-US', 'Portal', { includeHistorical: false });
+    expect(active.nodes).toMatchObject([{ key: 'UI-001', status: 'unknown' }]);
+    expect(active.edges).toEqual([]);
+    expect(teamProjectSnapshot(response).nodes).toHaveLength(2);
+  });
+
   it('maps identities, dependencies and states without inventing missing data', () => {
     const response = graph();
     response.items[0].state = 'completed';
