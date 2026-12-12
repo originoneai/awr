@@ -69,7 +69,7 @@
     if (!q) return found;
     for (const n of model.nodes.values()) {
       const goalText = (n.goals || []).flatMap((id) => [id, model.meta.goals[id] && model.meta.goals[id].title]);
-      const fields = [n.id, n.title, n.owner, n.milestone, n.priority, n.status, t(`map.status.${n.vis}`), ...goalText];
+      const fields = [n.id, n.title, n.owner, n.milestone, n.priority, n.status, modelLib.statusLabel(n, t), ...goalText];
       if (fields.some((f) => f && String(f).toLowerCase().includes(q))) found.add(n.id);
     }
     return found;
@@ -78,7 +78,7 @@
   /** Values follow the visible table, including the active claimant and localized display lane/status. */
   function tableValue(node, column, model, t) {
     if (column === 'key') return node.id;
-    if (column === 'status') return t(`map.status.${node.vis}`);
+    if (column === 'status') return modelLib.statusLabel(node, t);
     if (column === 'lane') {
       const lane = model.cfg.overview.lanes.find((entry) => entry.id === node.lane);
       return lane ? modelLib.laneName(lane, t) : node.lane;
@@ -104,14 +104,14 @@
       if (!filter) return true;
       if (column === 'key' || column === 'title') return String(value || '').toLowerCase().includes(filter.trim().toLowerCase());
       if (filter === 'missing') return value == null || value === '';
-      const actual = column === 'status' ? node.vis : column === 'lane' ? node.lane : value;
+      const actual = column === 'status' ? node.lifecycle || node.vis : column === 'lane' ? node.lane : value;
       return filter === `value:${actual}`;
     }));
     const sort = table.sort;
     const collator = new Intl.Collator(lang, { numeric: true, sensitivity: 'base' });
     const lanes = model.cfg.overview.lanes.map((lane) => lane.id);
     return rows.sort((a, b) => {
-      if (!sort) return lanes.indexOf(a.lane) - lanes.indexOf(b.lane) || compare(a.id, b.id);
+      if (!sort) return Number(a.historical) - Number(b.historical) || lanes.indexOf(a.lane) - lanes.indexOf(b.lane) || compare(a.id, b.id);
       const av = tableValue(a, sort.column, model, t);
       const bv = tableValue(b, sort.column, model, t);
       const missingA = av == null || av === '';
@@ -165,19 +165,20 @@
     prepare, assess, workShow, status, statusEditor, commandFor = detailLib.commandFor, productOnly = false, timeZone,
   }) {
     const model = given || modelLib.loadModel(snapshot, config);
+    const graph = productOnly ? model : modelLib.currentGraph(model);
     const views = viewsLib.createViews(t, { productOnly, timeZone });
     const tableColumns = TABLE_COLUMNS.filter((column) => !productOnly || column !== 'key');
     const index = detailLib.dependencyIndex(model);
-    const targets = foldTargets(model);
+    const targets = foldTargets(graph);
     const state = createState();
     const doc = container.ownerDocument;
     const tableLocale = doc.documentElement.getAttribute('lang') || 'en';
     const lanes = new Map(model.cfg.overview.lanes.map((l) => [l.id, l]));
-    const exploreLanes = model.cfg.explore_lanes || [];
-    const exploreIndex = model.exploreLaneByWork;
+    const exploreLanes = graph.cfg.explore_lanes || [];
+    const exploreIndex = graph.exploreLaneByWork;
     const all = [...model.nodes.values()];
     const interactionHint = t(win.matchMedia?.('(pointer: coarse)').matches ? 'map.ui.touch_hint' : 'map.ui.hint');
-    const edgeCount = all.reduce((s, n) => s + n.deps.length, 0);
+    const edgeCount = [...graph.nodes.values()].reduce((s, n) => s + n.deps.length, 0);
     const listeners = [];
     const pulses = new Set();
     let returnTo = null; // where the keyboard goes back to when the panel closes: the element and its key (it may be drawn again meanwhile)
@@ -207,7 +208,7 @@
       listeners.push([target, type, fn, options]);
     };
     const labelOf = (id) => ({
-      overview: t('map.view.overview_label', { nodes: model.nodes.size, edges: edgeCount }),
+      overview: t('map.view.overview_label', { nodes: graph.nodes.size, edges: edgeCount }),
       mainline: t('map.view.mainline_label'),
       explore: t('map.view.explore_label'),
     }[id]);
@@ -224,7 +225,7 @@
       const target = section(id);
       if (!target) return;
       const render = id === 'overview' ? views.renderOverview : id === 'mainline' ? views.renderMainline : views.renderExplore;
-      target.innerHTML = pageLib.finishView(id, render(model, state.fold), labelOf(id));
+      target.innerHTML = pageLib.finishView(id, render(graph, state.fold), labelOf(id));
       decorate(id);
     }
 
@@ -411,7 +412,7 @@
         } else {
           const options = new Map();
           for (const node of all) {
-            const value = column === 'status' ? node.vis : node[column];
+            const value = column === 'status' ? node.lifecycle || node.vis : node[column];
             if (value !== null && value !== '') options.set(`value:${value}`, tableValue(node, column, model, t));
           }
           const filter = state.table.filters[column];
@@ -437,9 +438,10 @@
     // ------------------------------------------------------------------ toolbar
 
     function toolbarHtml() {
-      const present = STATUS_ORDER.filter((v) => all.some((n) => n.vis === v));
+      const visible = [...graph.nodes.values()];
+      const present = STATUS_ORDER.filter((v) => visible.some((n) => n.vis === v));
       const chips = present.map((v) => `<button type="button" class="pm-chip" data-pm-status="${v}" aria-pressed="false"><span class="pm-swatch" data-vis="${v}"></span>${esc(t(`map.status.${v}`))}</button>`).join('');
-      const goalIds = [...new Set(all.flatMap((n) => n.goals || []))].sort((a, b) => {
+      const goalIds = [...new Set(visible.flatMap((n) => n.goals || []))].sort((a, b) => {
         const title = (id) => (model.meta.goals[id] && model.meta.goals[id].title) || id;
         return title(a).localeCompare(title(b)) || a.localeCompare(b);
       });
@@ -449,7 +451,7 @@
       }).join('');
       const priorityKnown = !model.snapshot.unavailable.some((u) => u.field === 'node.priority');
       const priorityValues = priorityKnown
-        ? [...new Set(all.map((n) => n.priority).filter((value) => value != null && value !== ''))].sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }))
+        ? [...new Set(visible.map((n) => n.priority).filter((value) => value != null && value !== ''))].sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }))
         : [];
       const priorityChips = priorityValues.map((value) => `<button type="button" class="pm-chip" data-pm-priority-filter="${esc(value)}" aria-pressed="false">${esc(value)}</button>`).join('');
       const act = (name, label, extra = '') => `<button type="button" data-pm-action="${name}"${extra}>${esc(label)}</button>`;
@@ -500,6 +502,8 @@
       if (clear) clear.hidden = !(state.selected || state.search || state.filters.size || state.goalFilters.size || state.priorityFilters.size);
       const can = foldableNow();
       const graphs = state.view !== 'action';
+      // The daily queues have no graph controls. Keep a way to clear any filters still affecting the table.
+      bar.hidden = !graphs && !(state.search || state.filters.size || state.goalFilters.size || state.priorityFilters.size);
       setDisabled(bar.querySelector('[data-pm-action="collapse-all"]'), !can.folds);
       setDisabled(bar.querySelector('[data-pm-action="expand-all"]'), !can.folds);
       for (const name of ['zoom-in', 'zoom-out', 'zoom-fit', 'zoom-100']) {
@@ -723,6 +727,7 @@
       state.drawer = key;
       state.selected = key;
       box.querySelector('.pm-drawer-body').innerHTML = detailLib.renderDetail(data, t, (g) => pageLib.gapReason(t, g), { productOnly, timeZone });
+      if (!graph.nodes.has(key)) box.querySelector('[data-pm-action="reveal"]').hidden = true;
       const panel = box.querySelector('.pm-drawer-panel');
       if (panel) panel.setAttribute('aria-labelledby', 'pm-drawer-title');
       box.hidden = false;
@@ -730,8 +735,9 @@
       applyEmphasis();
       const close = box.querySelector('.pm-drawer-close');
       if (close && close.focus) close.focus();
-      prepareWait = loadPrepare(key);
-      assessWait = loadAssess(key);
+      const inactive = model.nodes.get(key).historical || model.nodes.get(key).paused;
+      prepareWait = inactive ? Promise.resolve() : loadPrepare(key);
+      assessWait = inactive ? Promise.resolve() : loadAssess(key);
       showWait = loadShow(key);
       return true;
     }
@@ -803,7 +809,7 @@
       }
       if (seq !== showSeq || state.drawer !== key) return;
       if (slot) slot.innerHTML = detailLib.renderPriority(envelope, t);
-      if (statusEditor) {
+      if (statusEditor && !model.nodes.get(key).historical && !model.nodes.get(key).paused) {
         if (envelope?.ok) {
           statusEditor(host, key, envelope.data);
         } else {
@@ -833,7 +839,7 @@
         envelope = { ok: false, error: { code: 'BridgeError', message: String(error && error.message || error) } };
       }
       if (seq !== statusSeq) return;
-      host.innerHTML = detailLib.renderActionBoard(envelope, t);
+      host.innerHTML = detailLib.renderActionBoard(envelope, t, model);
     }
 
     function closeDetails() {
@@ -883,7 +889,7 @@
       if (jump) {
         const key = attr(jump, 'data-pm-jump');
         openDetails(key);
-        reveal(key);
+        if (graph.nodes.has(key)) reveal(key);
         return true;
       }
       const queued = el.closest('[data-pm-queue-key]');
@@ -960,6 +966,7 @@
         return;
       }
       if (event.key === '/' && !event.ctrlKey && !event.metaKey) {
+        if (state.view === 'action') setView('overview');
         const input = container.querySelector('[data-pm-search]');
         if (input && input.focus) { event.preventDefault(); input.focus(); }
         return;

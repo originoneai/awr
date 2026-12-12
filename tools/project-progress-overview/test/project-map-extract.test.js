@@ -66,6 +66,24 @@ test('archived work omitted by navigation retains its recorded graph fields', as
   snapshotLib.validate(snapshot);
 });
 
+test('a bundled snapshot preserves explicit line and source retirement without interpreting unknown values', async () => {
+  const bundle = await bundledFixture();
+  const [archived, paused, task] = bundle.work_graph.nodes;
+  archived.workstream_state = 'archived';
+  paused.workstream_state = 'paused';
+  task.workstream_state = 'new_state';
+  task.status = 'unknown';
+  bundle.nav.mainline_graph.nodes.find((n) => n.work_key === task.key).status = task.status;
+  task.retired_source = true;
+  const got = await extractLib.extractBundledSnapshot({ bundle, now: NOW });
+  const byKey = new Map(got.nodes.map((n) => [n.key, n]));
+  assert.equal(byKey.get(archived.key).workstream_state, 'archived');
+  assert.equal(byKey.get(paused.key).workstream_state, 'paused');
+  assert.equal(byKey.get(task.key).workstream_state, undefined);
+  assert.equal(byKey.get(task.key).status, 'unknown');
+  assert.equal(byKey.get(task.key).retired_source, true);
+});
+
 /**
  * Everything the snapshot carries except the extraction clock, the basis bookkeeping and the wording of the
  * unavailable-field reasons (the fixtures were written by another implementation; the field names must still agree).

@@ -56,7 +56,7 @@
     const lane = cfg.overview.lanes.find((l) => l.id === node.lane);
     const brief = (k) => {
       const n = model.nodes.get(k);
-      return { key: k, short: n.short, title: n.title, vis: n.vis, status: n.status };
+      return { key: k, short: n.short, title: n.title, vis: n.vis, status: n.status, lifecycle: n.lifecycle };
     };
     const around = neighborhood(model, key, index);
     const cancelledAbove = [...around.up].filter((k) => model.nodes.get(k).vis === 'cancelled').sort(compare);
@@ -81,6 +81,8 @@
       owner: node.owner,
       ready: raw.ready,
       archived: raw.archived,
+      lifecycle: node.lifecycle,
+      followUp: node.followUp,
       blocker: raw.blocker,
       nextAction: raw.next_action,
       waits: raw.waits.map((w) => ({ kind: w.kind, summary: w.summary, release: w.release_condition })),
@@ -105,17 +107,18 @@
   function renderDetail(d, t, gapReason, { productOnly = false, timeZone } = {}) {
     const stamp = (ms) => Number.isFinite(ms) ? viewsLib.formatTime(ms, { timeZone }) : '—';
     const badge = (vis, label) => `<span class="pm-badge" data-vis="${esc(vis)}">${esc(label)}</span>`;
-    const jump = (n) => `<li><button type="button" class="pm-link" data-pm-jump="${esc(n.key)}">${productOnly ? '' : `<code>${esc(n.short)}</code> `}<span class="pm-link-title">${esc(n.title)}</span> ${badge(n.vis, t(`map.status.${n.vis}`))}</button></li>`;
+    const jump = (n) => `<li><button type="button" class="pm-link" data-pm-jump="${esc(n.key)}">${productOnly ? '' : `<code>${esc(n.short)}</code> `}<span class="pm-link-title">${esc(n.title)}</span> ${badge(n.vis, modelLib.statusLabel(n, t))}</button></li>`;
     const section = (title, body) => `<section class="pm-d-sec"><h3>${esc(title)}</h3>${body}</section>`;
     const row = (label, value) => `<dt>${esc(label)}</dt><dd>${value}</dd>`;
     const list = (items) => `<ul class="pm-d-list">${items.join('')}</ul>`;
     const none = `<p class="pm-d-none">${esc(t('map.detail.none'))}</p>`;
 
     const parts = [];
-    const flags = [badge(d.vis, t(`map.status.${d.vis}`))];
+    const flags = [badge(d.vis, productOnly ? t(`map.status.${d.vis}`) : modelLib.statusLabel(d, t))];
     if (d.stuck) flags.push(`<span class="pm-badge pm-warn">${esc(t('map.detail.stuck'))}</span>`);
-    if (d.archived) flags.push(`<span class="pm-badge">${esc(t('map.detail.archived'))}</span>`);
+    if (d.archived && (productOnly || !d.lifecycle)) flags.push(`<span class="pm-badge">${esc(t('map.detail.archived'))}</span>`);
     parts.push(`<header class="pm-d-head"><div class="pm-d-key">${productOnly ? '' : `<code>${esc(d.key)}</code> `}${flags.join(' ')}</div><h2 id="pm-drawer-title">${esc(d.title)}</h2></header>`);
+    if (!productOnly && d.followUp) parts.push(`<p>${esc(t(`map.follow_up.${d.followUp}`))}</p>`);
 
     const last = Number.isFinite(d.lastEventAt)
       ? t('map.detail.last_value', { time: stamp(d.lastEventAt), days: Math.max(0, Math.round((d.generatedAt - d.lastEventAt) / DAY_MS)) })
@@ -307,26 +310,49 @@
     ['blocked', 'map.action.queue_blocked', 'blocked_count'],
   ];
 
+  /** Check the full snapshot, including tasks beyond the five-item queue samples. */
+  function followUps(model, data, t) {
+    if (!model || !data) return '';
+    if (data.project_id !== model.meta.project.id || data.project_revision !== model.meta.revision) {
+      return `<p class="pm-d-note">${esc(t('map.follow_up.refresh'))}</p>`;
+    }
+    const delayed = data.interrupted_sessions?.resumable_later;
+    const later = new Set(Array.isArray(delayed) ? delayed.map((s) => s?.work_key) : []);
+    const tasks = [...model.nodes.values()].filter((n) => n.followUp && (n.live || !later.has(n.id)))
+      .sort((a, b) => (b.idle ?? -1) - (a.idle ?? -1) || compare(a.id, b.id));
+    if (!tasks.length) return '';
+    const row = (n) => {
+      const note = [t(`map.follow_up.${n.followUp}`)];
+      if (n.idle !== null && n.idle >= model.cfg.stale_days) note.push(t('map.follow_up.idle', { days: Math.floor(n.idle) }));
+      if (n.live) note.push(t('map.follow_up.claimant', { name: model.meta.claims[n.id] }));
+      else if (n.owner) note.push(t('map.follow_up.owner', { name: n.owner }));
+      return `<button type="button" class="pm-link" data-pm-queue-key="${esc(n.id)}"><strong>${esc(n.title)}</strong><span class="pm-action-next">${esc(note.join(' · '))}</span></button>`;
+    };
+    const more = tasks.length > 1 ? `<details><summary>${esc(t('map.follow_up.more', { count: tasks.length - 1 }))}</summary>${tasks.slice(1).map(row).join('')}</details>` : '';
+    return `<section class="pm-action-queue" data-pm-follow-up><h3>${esc(t('map.follow_up.title', { count: tasks.length }))}</h3>${row(tasks[0])}${more}</section>`;
+  }
+
   /**
    * Live `status --view action` board. Snapshot graphs stay in the other tabs.
    * Queue buckets are navigation, not authorization, completion or a live process probe.
    * Query parameters cannot add `--branch`, `--source-sha`, `--queue` or `--explain`, or run work manage.
    */
-  function renderActionBoard(envelope, t) {
+  function renderActionBoard(envelope, t, model) {
     const data = envelope && envelope.data && typeof envelope.data === 'object' && !Array.isArray(envelope.data)
       ? envelope.data : null;
     const parts = [
-      `<header class="pm-action-head"><h2>${esc(t('map.action.title'))}</h2>`,
+      `<header class="pm-action-head"><h2 class="pm-sr">${esc(t('map.action.title'))}</h2>`,
+      followUps(model, data, t),
       `<p class="pm-d-note">${esc(t('map.action.not_authorization'))}</p>`,
     ];
     const g = guidanceFrom(data);
     if (g) {
-      parts.push(`<dl class="pm-d-grid">${[
+      parts.push(`<details><summary>${esc(t('map.action.guidance'))}</summary><dl class="pm-d-grid">${[
         field(t('map.action.when'), g.when, t),
         field(t('map.action.basis'), g.basis, t),
         field(t('map.action.next'), g.next_action, t),
         field(t('map.action.recheck'), g.recheck, t),
-      ].join('')}</dl>`);
+      ].join('')}</dl></details>`);
     } else if (envelope && envelope.error && envelope.error.code) {
       parts.push(`<p class="pm-d-none">${esc(String(envelope.error.code))}</p>`);
     } else if (!data) {
@@ -347,7 +373,9 @@
           const key = typeof item.key === 'string' ? item.key : '';
           if (!/^[A-Za-z0-9_.:#/-]{1,200}$/.test(key)) return '';
           const title = typeof item.title === 'string' ? item.title : '';
-          const next = typeof item.next_action === 'string' ? item.next_action : '';
+          const next = Array.isArray(item.codes) && item.codes.includes('workstream_paused') ? t('map.lifecycle.paused')
+            : item.handoff_available === true ? t('map.follow_up.handoff')
+            : typeof item.next_action === 'string' ? item.next_action : '';
           return `<li><button type="button" class="pm-action-item" data-pm-queue-key="${esc(key)}" tabindex="0"><span class="pm-action-key"><code>${esc(key)}</code></span><span class="pm-action-title">${esc(title)}</span><span class="pm-action-next">${esc(next)}</span></button></li>`;
         }).filter(Boolean).join('');
         parts.push(`<section class="pm-action-queue" data-queue="${queue}"><h3>${esc(t(label, { count: String(shown) }))}</h3>`

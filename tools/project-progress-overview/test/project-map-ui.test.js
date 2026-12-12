@@ -307,7 +307,7 @@ test('with the interaction layer the page mounts it on the drawn map, exactly as
   await map.refresh();
   await map.mounted.statusWait;
   assert.ok(map.mounted, 'the layer is running');
-  assert.equal(container.querySelector('.pm-toolbar').hidden, false);
+  assert.equal(container.querySelector('.pm-toolbar').hidden, true, 'Today opens without inactive graph controls');
   assert.ok(container.querySelectorAll('.pm-card').every((card) => card.getAttribute('tabindex') === '0'));
   assert.ok(container.querySelector('[data-pm-action-board]'), 'the live page fills Today from status --view action');
   assert.equal(container.querySelector('#v-action').checked, true);
@@ -321,6 +321,7 @@ test('with the interaction layer the page mounts it on the drawn map, exactly as
 
   map.mounted.setView('overview');
   exportedApp.setView('overview');
+  assert.equal(container.querySelector('.pm-toolbar').hidden, false, 'the graph toolbar returns with the diagram');
   const wipeSlot = (root) => {
     const slot = root.querySelector('[data-pm-action-slot]');
     if (slot) slot.innerHTML = '';

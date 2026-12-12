@@ -206,6 +206,9 @@
 .pm-scope .pm-action-slot { padding: 18px 0 8px; min-width: 0; }
 .pm-scope .pm-action-board { padding: 4px 0 16px; }
 .pm-scope .pm-action-head h2 { margin: 0 0 8px; font-size: 16px; }
+.pm-scope .pm-action-board summary { cursor: pointer; margin: 8px 0; font-size: 13px; }
+.pm-scope [data-pm-follow-up] { margin-bottom: 10px; }
+.pm-scope [data-pm-follow-up] .pm-link { overflow-wrap: anywhere; margin-top: 4px; }
 .pm-scope .pm-action-cols { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
 .pm-scope .pm-action-queue { background: var(--pm-surface); border: 1px solid var(--pm-line); border-radius: 14px; padding: 12px 14px; min-width: 0; }
 .pm-scope .pm-action-queue h3 { margin: 0 0 8px; font-size: 13px; }

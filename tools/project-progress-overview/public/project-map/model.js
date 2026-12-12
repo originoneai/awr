@@ -60,11 +60,11 @@
   }
 
   /** Lanes derived from the keys alone: the commonest key families, the rest in one lane. */
-  function deriveLanes(keys, recorded = new Map()) {
+  function deriveLanes(keys, recorded = new Map(), history = new Set()) {
     const counts = new Map();
     for (const key of keys) {
       const family = recorded.get(key)?.id || familyOf(key);
-      counts.set(family, (counts.get(family) || 0) + 1);
+      counts.set(family, (counts.get(family) || 0) + (history.has(key) ? 0 : 1));
     }
     const families = [...counts.entries()].sort((a, b) => b[1] - a[1] || compare(a[0], b[0])).map(([family]) => family);
     if (!families.length) return { lanes: [{ ...ALL_LANE }], match_order: [], default_lane: ALL_LANE.id };
@@ -139,7 +139,8 @@
     if (!isObject(overview)) throw new ConfigError('overview must be an object');
     if (overview.lanes === undefined) {
       const recorded = new Map(snapshot.nodes.filter((node) => node.group?.id && node.group?.name).map((node) => [node.key, node.group]));
-      cfg.overview = deriveLanes(keys, recorded);
+      const history = new Set(snapshot.nodes.filter(historical).map((n) => n.key));
+      cfg.overview = deriveLanes(keys, recorded, history);
       for (const lane of cfg.overview.lanes) {
         if (!lane.key_regex) continue;
         const members = snapshot.nodes.filter((node) => new RegExp(lane.key_regex).test(node.key));
@@ -188,7 +189,7 @@
     cfg.auto_explore = raw.explore_lanes === undefined;
     if (cfg.auto_explore) {
       const recorded = snapshot.nodes.filter((n) => n.milestone);
-      const unfinished = recorded.filter((n) => n.status !== 'completed' && n.status !== 'cancelled');
+      const unfinished = recorded.filter((n) => n.status !== 'completed' && !historical(n));
       const milestones = [...new Set((unfinished.length ? unfinished : recorded).map((n) => n.milestone))].sort(compare);
       cfg.explore_lanes = milestones.map((m, i) => ({ name: m, color: PALETTE[i % PALETTE.length], goal: '', milestones: [m] }));
     } else {
@@ -231,6 +232,44 @@
     return Date.parse(value);
   }
 
+  const historical = (n) => n.archived === true || n.status === 'cancelled' || n.workstream_state === 'archived'
+    || (n.status === 'unknown' && n.retired_source === true);
+
+  function statusLabel(node, t) {
+    return node.lifecycle ? t(`map.lifecycle.${node.lifecycle}`) : t(`map.status.${node.vis}`);
+  }
+
+  /** Keep cancelled prerequisites visible when they explain a live wait. Details and the table use the complete model. */
+  function currentGraph(model) {
+    const kept = new Set();
+    for (const n of model.nodes.values()) {
+      if (n.historical) continue;
+      kept.add(n.id);
+      if (n.vis !== 'done') for (const id of n.unmet) if (model.nodes.get(id).vis === 'cancelled') kept.add(id);
+    }
+    if (kept.size === model.nodes.size) return model;
+    const nodes = new Map();
+    const lanes = new Set();
+    const swimlanes = new Set();
+    for (const [id, n] of model.nodes) {
+      if (!kept.has(id)) continue;
+      nodes.set(id, { ...n, deps: n.deps.filter((key) => kept.has(key)) });
+      lanes.add(n.lane);
+      swimlanes.add(model.exploreLaneByWork.get(id));
+    }
+    const index = new Map();
+    const cfg = { ...model.cfg };
+    cfg.overview = { ...cfg.overview, lanes: cfg.overview.lanes.filter((l) => lanes.has(l.id)) };
+    cfg.explore_lanes = cfg.explore_lanes.filter((_, i) => {
+      if (!swimlanes.has(i)) return false;
+      index.set(i, index.size);
+      return true;
+    });
+    const exploreLaneByWork = new Map();
+    for (const [key, i] of model.exploreLaneByWork) if (kept.has(key)) exploreLaneByWork.set(key, index.get(i));
+    return { ...model, nodes, cfg, exploreLaneByWork };
+  }
+
   /** `{nodes: Map<key, node>, meta}` for the views. The generation time of the snapshot is the renderers' only clock. */
   function loadModel(snapshot, cfgInput) {
     snapshotLib.validate(snapshot);
@@ -246,26 +285,46 @@
     };
 
     const prerequisites = new Map();
+    const required = new Map();
     for (const e of snapshot.edges) {
       if (!prerequisites.has(e.dependent)) prerequisites.set(e.dependent, []);
       prerequisites.get(e.dependent).push(e.prerequisite);
+      if (e.required === true) {
+        if (!required.has(e.dependent)) required.set(e.dependent, []);
+        required.get(e.dependent).push(e.prerequisite);
+      }
     }
-    const statusOf = new Map(snapshot.nodes.map((n) => [n.key, n.status]));
+    const raw = new Map(snapshot.nodes.map((n) => [n.key, n]));
     const nodes = new Map();
     for (const n of snapshot.nodes) {
       const deps = [...(prerequisites.get(n.key) || [])].sort(compare);
-      const idle = n.last_event_at == null ? null : (generatedMs - n.last_event_at) / DAY_MS;
+      const unmet = (required.get(n.key) || []).filter((id) => raw.get(id).status !== 'completed' || raw.get(id).archived);
+      const idle = Number.isFinite(n.last_event_at) && n.last_event_at <= generatedMs ? (generatedMs - n.last_event_at) / DAY_MS : null;
+      const stale = idle !== null && idle >= cfg.stale_days;
+      const paused = n.workstream_state === 'paused';
       let vis;
       if (n.status === 'cancelled') vis = 'cancelled';
-      else if (n.status === 'unknown') vis = 'unknown';
       else if (n.status === 'completed') vis = 'done';
+      else if (paused) vis = 'waiting';
+      else if (n.status === 'unknown') vis = 'unknown';
       else if (n.status === 'blocked') vis = 'blocked';
-      else if (n.status === 'in_progress' || n.status === 'claimed') vis = idle !== null && idle >= cfg.stale_days ? 'stalled' : 'developing';
+      else if (n.status === 'in_progress' || n.status === 'claimed') vis = stale ? 'stalled' : 'developing';
       else if (n.status === 'draft') vis = 'draft';
-      else vis = deps.some((d) => statusOf.get(d) !== 'completed') ? 'waiting' : 'ready';
+      else vis = unmet.length ? 'waiting' : 'ready';
       const cancelled = n.status === 'cancelled';
+      let followUp = null;
+      if (!historical(n) && !paused && !['done', 'draft', 'unknown'].includes(vis) && !n.waits?.some((w) => w.kind === 'user_wait')) {
+        if (unmet.some((id) => historical(raw.get(id)))) followUp = 'dependency';
+        else if (vis === 'blocked' && required.has(n.key) && !unmet.length) followUp = 'recheck';
+        else if (stale && (vis === 'blocked' || n.blocker)) followUp = 'blocked';
+        else if (stale && n.claims.length && !n.claims.some((c) => Number.isFinite(c.acquired_at) && generatedMs - c.acquired_at < cfg.stale_days * DAY_MS)) followUp = 'claimed';
+        else if (vis === 'stalled' && !n.claims.length) followUp = 'unclaimed';
+      }
       nodes.set(n.key, {
         id: n.key, short: n.display_key === undefined ? shortKey(n.key, cfg) : n.display_key, title: n.title, status: n.status, vis, lane: laneOfKey(n.key), deps,
+        historical: historical(n), paused: paused && vis === 'waiting', followUp, unmet,
+        lifecycle: Object.hasOwn(snapshot.basis, 'team') ? null : n.archived ? 'archived' : n.workstream_state === 'archived' ? 'archived_line'
+          : n.retired_source && n.status === 'unknown' ? 'retired' : paused && vis === 'waiting' ? 'paused' : null,
         owner: cancelled ? null : n.owner,
         goals: Array.isArray(n.goals) ? [...n.goals] : [],
         priority: Object.prototype.hasOwnProperty.call(n, 'priority') ? (n.priority || null) : undefined,
@@ -292,8 +351,8 @@
     for (let changed = true; changed;) {
       changed = false;
       for (const n of nodes.values()) {
-        if (n.vis === 'done' || n.vis === 'cancelled' || stuck.has(n.id)) continue;
-        if (n.deps.some((d) => cancelled.has(d) || stuck.has(d))) {
+        if (n.vis === 'done' || n.historical || stuck.has(n.id)) continue;
+        if (n.unmet.some((d) => cancelled.has(d) || stuck.has(d))) {
           stuck.add(n.id);
           changed = true;
         }
@@ -336,10 +395,10 @@
       project: snapshot.project,
       config: { ...cfg, mainline_panels: panels },
     };
-    return { nodes, meta, cfg: meta.config, exploreLaneByWork, raw: new Map(snapshot.nodes.map((n) => [n.key, n])), snapshot };
+    return { nodes, meta, cfg: meta.config, exploreLaneByWork, raw, snapshot };
   }
 
-  const api = { ConfigError, PALETTE, familyOf, deriveLanes, normalizeConfig, milestonesToResolve, shortKey, laneName, loadModel, escapeRegex };
+  const api = { ConfigError, PALETTE, familyOf, deriveLanes, normalizeConfig, milestonesToResolve, shortKey, laneName, loadModel, currentGraph, statusLabel, escapeRegex };
   if (commonJS) module.exports = api;
   else {
     root.AWR_PROJECT_MAP = root.AWR_PROJECT_MAP || {};

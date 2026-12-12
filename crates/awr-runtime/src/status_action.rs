@@ -1,6 +1,7 @@
 //! Daily work navigation, separate from the unchanged claim-admission query.
 use crate::{
     OrganizationReport, StatusScope,
+    progress_snapshot::{inactive_streams, retired_source},
     status_summary::{progress_brief, select_work, short},
 };
 use awr_core::*;
@@ -41,6 +42,8 @@ pub fn action_status_page(
     let mut waiting = vec![];
     let mut blocked = vec![];
     let mut relevant: BTreeSet<&str> = scope.work.iter().map(String::as_str).collect();
+    let inactive = inactive_streams(store, project.id)?;
+    let mut selected_keys = BTreeSet::new();
     for w in &selected {
         *counts
             .entry(
@@ -50,11 +53,30 @@ pub fn action_status_page(
                     .into(),
             )
             .or_default() += 1;
-        if w.item.archived || matches!(w.item.status, WorkStatus::Completed | WorkStatus::Cancelled)
+        if w.item.archived
+            || matches!(w.item.status, WorkStatus::Completed | WorkStatus::Cancelled)
+            || retired_source(&w.item)
         {
             continue;
         }
         let key = w.item.meta.external_key.as_str();
+        if !inactive.is_empty() {
+            let binding = store.workstream_binding(project.id, w.item.meta.id)?;
+            match inactive.get(&binding.workstream_id) {
+                Some(WorkstreamState::Archived) => continue,
+                Some(WorkstreamState::Paused) => {
+                    let mut item = progress_brief(store, project.id, w, readiness.branch_id)?;
+                    item["codes"] = json!(["workstream_paused"]);
+                    item["next_action"] = json!(
+                        "Wait for the workstream to resume, then check dependencies and ownership."
+                    );
+                    waiting.push(item);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        selected_keys.insert(key);
         relevant.insert(key);
         let Some(r) = by_key.get(key) else {
             blocked.push(json!({"key":key,"codes":["readiness_unavailable"]}));
@@ -131,8 +153,12 @@ pub fn action_status_page(
             || matches!(w.item.status, WorkStatus::Claimed | WorkStatus::InProgress)
         {
             item["ownership_required"] = json!(true);
+            if r.active_claims.is_empty() {
+                consider_handoff(&mut item);
+            }
             current.push(item);
         } else if r.ready {
+            consider_handoff(&mut item);
             ready.push(item);
         } else {
             blocked.push(item);
@@ -165,12 +191,8 @@ pub fn action_status_page(
     };
     let now = now_millis()?;
     let pending = store.inspect_runtime(project.id, now)?;
-    let selected_keys: BTreeSet<&str> = selected
-        .iter()
-        .map(|w| w.item.meta.external_key.as_str())
-        .collect();
     let mut interrupted = store.interrupted_sessions(project.id, readiness.branch_id, now)?;
-    if !scope.is_empty() {
+    if selected_keys.len() < works.len() {
         interrupted.resumable_now.retain(|s| {
             s.work_key
                 .as_deref()
@@ -297,5 +319,25 @@ mod pagination_tests {
         );
         assert!(queue_page(&queues, "all", 0, 0).is_err());
         assert!(queue_page(&queues, "other", 0, 10).is_err());
+    }
+}
+
+// A released, unfinished session can leave a newer draft behind even when
+// the source still says "ready". Point to the report without substituting
+// its instructions for the plan, granting a claim or guessing completion.
+fn consider_handoff(item: &mut Value) {
+    let progress = &item["progress"];
+    let note = &progress["latest_checkpoint_next_action"];
+    if note["session_status"] == "incomplete"
+        && progress["differs_from_source"] == true
+        && note["recorded_at"]
+            .as_i64()
+            .zip(progress["source_next_action"]["projected_at"].as_i64())
+            .is_some_and(|(recorded, projected)| recorded > projected)
+    {
+        item["handoff_available"] = json!(true);
+        item["next_action"] = json!(
+            "Inspect the last unfinished session and its artifacts before repeating work. Verify its report against the current plan and claim the task before continuing."
+        );
     }
 }

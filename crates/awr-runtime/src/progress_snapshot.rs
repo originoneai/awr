@@ -1,8 +1,38 @@
 //! Bounded observation of one private SQLite snapshot, independent of source synchronization.
-use awr_core::{Error, MAX_WORKSTREAM_GRAPH_NODES, Result, now_millis};
+use awr_core::{
+    Error, Id, MAX_WORKSTREAM_GRAPH_NODES, Result, WorkItem, WorkStatus, WorkstreamState,
+    now_millis,
+};
 use awr_store::Store;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
+
+/// Navigation only. Respect mapped statuses and preserve unfamiliar source values as unknown.
+pub(crate) fn retired_source(work: &WorkItem) -> bool {
+    work.status == WorkStatus::Unknown
+        && matches!(
+            work.raw_status.trim().to_ascii_lowercase().as_str(),
+            "abandoned" | "retired" | "archived" | "cancelled" | "canceled"
+        )
+}
+
+/// A stale or missing catalog cannot establish that a line was retired.
+pub(crate) fn inactive_streams(
+    store: &Store,
+    project: Id,
+) -> Result<BTreeMap<Id, WorkstreamState>> {
+    let catalog = match store.workstream_catalog(project) {
+        Ok(catalog) => catalog,
+        Err(Error::SourceStale(_) | Error::NotFound(_)) => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error),
+    };
+    Ok(catalog
+        .workstreams
+        .into_iter()
+        .filter(|stream| stream.state != WorkstreamState::Active)
+        .map(|stream| (stream.id, stream.state))
+        .collect())
+}
 
 /// Read progress facts coherently. Source synchronization is an explicit caller action.
 pub fn progress_snapshot(root: &Path, refresh: bool) -> Result<Value> {
@@ -37,6 +67,16 @@ pub fn progress_snapshot(root: &Path, refresh: bool) -> Result<Value> {
         crate::MainlineNavExtras::default(),
     )?;
     let works = store.work_items(project.id)?;
+    let inactive = inactive_streams(&store, project.id)?;
+    let inactive_by_key: BTreeMap<_, _> = nav["mainline_graph"]["nodes"]
+        .as_array()
+        .expect("navigation nodes")
+        .iter()
+        .filter_map(|node| {
+            let id = node["workstream_id"].as_str()?.parse::<Id>().ok()?;
+            Some((node["work_key"].as_str()?, inactive.get(&id)?))
+        })
+        .collect();
     let by_key: BTreeMap<_, _> = works
         .iter()
         .map(|work| (work.item.meta.external_key.as_str(), &work.item))
@@ -48,6 +88,12 @@ pub fn progress_snapshot(root: &Path, refresh: bool) -> Result<Value> {
         node["person_responsibility"] = json!(work.owner);
         node["blocker"] = json!(work.blocker);
         node["next_action"] = json!(work.next_action);
+        if let Some(state) = inactive_by_key.get(work.meta.external_key.as_str()) {
+            node["workstream_state"] = json!(state);
+        }
+        if retired_source(work) {
+            node["retired_source"] = json!(true);
+        }
     }
     let mut milestones: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for work in &works {

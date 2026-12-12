@@ -154,6 +154,7 @@
 
     function renderOverview(model, view = {}) {
       const { nodes, meta, cfg } = model;
+      if (!cfg.overview.lanes.length) return placeholder(cfg.titles.overview || t('map.title.overview'), t('map.lifecycle.history_only'));
       const fold = view.overview || {};
       const collapsedLanes = fold.collapsed || new Set();
       const doneOpen = fold.doneOpen || new Set();
@@ -178,21 +179,21 @@
       const edges = [];
       for (const n of all) for (const b of n.deps) if (nodes.has(b)) edges.push([n.id, b]);
       const cross = edges.filter(([a, b]) => nodes.get(a).lane !== nodes.get(b).lane);
-      const cancelEdges = edges.filter(([, b]) => nodes.get(b).vis === 'cancelled');
+      const cancelEdges = edges.filter(([a, b]) => nodes.get(b).vis === 'cancelled' && nodes.get(a).unmet.includes(b));
       const stuck = meta.stuck;
       const dependents = new Map();
       for (const [a, b] of edges) {
         if (!dependents.has(b)) dependents.set(b, []);
         dependents.get(b).push(a);
       }
-      const shortOf = (k) => nodes.get(k).short;
+      const shortOf = (k) => nodes.get(k)?.short || k;
 
       const downstream = (c) => {
         const seen = new Set();
         const stack = [c];
         while (stack.length) {
           for (const d of dependents.get(stack.pop()) || []) {
-            if (!seen.has(d) && nodes.get(d).vis !== 'done' && nodes.get(d).vis !== 'cancelled') {
+            if (!seen.has(d) && stuck.has(d)) {
               seen.add(d);
               stack.push(d);
             }
@@ -208,10 +209,11 @@
         const goal = goalLine(meta, n);
         if (goal) ls.unshift(goal);
         if (prereq) {
-          const unmet = n.deps.filter((d) => nodes.get(d).status !== 'completed');
+          const unmet = n.unmet;
           if (unmet.length) ls.push([t(productOnly ? 'map.card.prereq_count' : 'map.card.prereq', { count: unmet.length, keys: compress(unmet.map(shortOf)) }), FAINT]);
         }
         let label = tag;
+        if (n.paused) label = t('map.lifecycle.paused');
         if (n.vis === 'stalled') label = n.idle !== null ? t('map.card.stalled_idle', { days: f0(n.idle) }) : ST.stalled.label;
         return kit.card(x, y, w, { vis: n.vis, nid: n.short, full: n.id, key: n.id, title: n.title, owner: owner && n.owner ? n.owner : null, lines: ls, tag: label, compact: true, titleSize: 11.5 });
       };
@@ -253,7 +255,7 @@
         const openSet = new Set(openIds);
         const depth = openIds.length ? layering(openIds, openIds.flatMap((a) => nodes.get(a).deps.filter((b) => openSet.has(b)).map((b) => [a, b]))) : new Map();
         for (const c of ns.filter((n) => n.vis === 'cancelled').map((n) => n.id).sort(compare)) {
-          const depsOf = (dependents.get(c) || []).filter((d) => nodes.get(d).vis !== 'done' && nodes.get(d).vis !== 'cancelled').sort(compare);
+          const depsOf = (dependents.get(c) || []).filter((d) => nodes.get(d).vis !== 'done' && nodes.get(d).unmet.includes(c)).sort(compare);
           if (!depsOf.length) continue;
           const down = downstream(c);
           col.label(t('map.defect.label'), RED);
@@ -426,7 +428,7 @@
       const blockTargets = [...shown].sort(compare).filter((a) => pred.get(a).some((p) => coll.has(p)) && !pred.get(a).some((p) => shown.has(p)));
       if (coll.size && blockTargets.length) for (const a of blockTargets) edges.push([BLOCK, a]);
       const live = new Set([...open].filter((k) => nodes.get(k).vis !== 'cancelled'));
-      const bad = new Set(edges.filter(([p]) => p !== BLOCK && nodes.get(p).vis === 'cancelled').map(([p, d]) => pairKey(p, d)));
+      const bad = new Set(edges.filter(([p, d]) => p !== BLOCK && nodes.get(p).vis === 'cancelled' && nodes.get(d).unmet.includes(p)).map(([p, d]) => pairKey(p, d)));
       return { ids, E, R, pred, succ, open, live, shown, coll, edges, bad };
     }
 
@@ -467,7 +469,7 @@
     function makeCard(model, n, w, size = 11.5, tmax = 2) {
       const { nodes, meta } = model;
       const nd = nodes.get(n);
-      const tag = nd.vis === 'stalled' ? (nd.idle !== null ? t('map.card.stalled_idle', { days: f0(nd.idle) }) : ST.stalled.label) : null;
+      const tag = nd.paused ? t('map.lifecycle.paused') : nd.vis === 'stalled' ? (nd.idle !== null ? t('map.card.stalled_idle', { days: f0(nd.idle) }) : ST.stalled.label) : null;
       const goal = goalLine(meta, nd);
       const priority = priorityLine(nd);
       return (x, y) => kit.card(x, y, w, {

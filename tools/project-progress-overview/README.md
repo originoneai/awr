@@ -65,6 +65,8 @@ For Team project observation and browser login, use the [Observer workspace](../
 
 - The live viewer opens on Today, a read-only `awr status --view action` board of continue / claimable / waiting / blocked samples. Selecting a queue item, card or table row inspects recorded status, ownership, claims, blockers and dependencies. The live viewer then runs read-only `awr work prepare --response-view action` for that item and shows `when` / `basis` / `next_action` / `recheck`, read-only `awr work assess` for intensity, admission gaps and required actions, and read-only `awr work show` to overlay that item's recorded priority. Those are a bounded next instruction and management classification, not a claim, permission or completion. The snapshot does not collect the action queues or priority in bulk and is not rewritten. Query parameters cannot add `--explain`, `--session`, `--cached`, `--source-sha`, `--branch` or `--queue`, or run `work manage`. Offline HTML exports keep the snapshot graphs only.
 - Hover or focus a card to highlight its dependency chain. Follow predecessor and successor buttons in the detail panel.
+- **Needs follow-up** checks the whole matching project snapshot, including tasks outside the queue samples. Open a task to inspect the last recorded activity, current claims and required dependencies. A completed prerequisite can prompt a blocker review. Only the recorded task state establishes whether the blocker was cleared.
+- The personal maps leave out archived work, retired tasks and archived workstreams. Cancelled prerequisites stay visible when current work still requires them. Paused workstreams remain in **Waiting**. Open **All work items** below the maps for the complete history, including tasks absent from the maps.
 - Fold lanes and groups, search, filter by status, zoom or pan. Refresh retains those view choices.
 - Filter all seven table columns together and select a column heading to cycle through ascending, descending and default order. Text searches are case-insensitive, labels and keys sort naturally, and idle days support numeric ranges. Empty values have their own filter and sort last. Table filters also respect the graph search and status selection. Table choices are retained per project across refreshes when browser storage is available, including in interactive HTML exports.
 - Download HTML to share a self-contained snapshot with the same interactions. A viewer without scripts still shows the diagrams and table.
@@ -113,7 +115,7 @@ Broad mainline dependency layers wrap into bounded rows while keeping upstream w
 consumers. Long edges follow outside gutters. The table and source notes use the same supporting
 panels in the live view and standalone export.
 
-The `stale_days` display threshold defaults to 7 days for in-progress work without recorded activity.
+The `stale_days` display threshold defaults to 7 days since the last recorded activity. It helps identify quiet claims, unfinished handoffs and blockers for review. A missing activity time stays unknown. Elapsed time never closes a task or releases a claim.
 
 ## Export from the command line
 

@@ -163,6 +163,8 @@
       data: {
         view: 'action',
         schema_version: 1,
+        project_id: 'demo-id',
+        project_revision: 100,
         current_total: 1,
         ready_count: 1,
         waiting_count: 1,

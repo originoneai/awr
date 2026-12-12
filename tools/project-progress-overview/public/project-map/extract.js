@@ -155,6 +155,8 @@
         : undefined;
       return {
         key: gn.key, id: gn.id, title: gn.title, status: gn.status, ready: gn.ready, archived: gn.archived,
+        ...(gn.retired_source === true && gn.status === 'unknown' ? { retired_source: true } : {}),
+        ...(gn.workstream_state === 'archived' || gn.workstream_state === 'paused' ? { workstream_state: gn.workstream_state } : {}),
         ...(haveGoals ? { goals: [...gn.goals].map(String).sort(compare) } : {}),
         ...(havePriority ? { priority } : {}),
         milestone: milestoneOf.get(gn.key) ?? gn.milestone ?? nn.milestone ?? null, owner: nn.person_responsibility ?? null, blocker: nn.blocker ?? null, next_action: nn.next_action ?? null,

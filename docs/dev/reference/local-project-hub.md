@@ -46,6 +46,15 @@ Use **Take over project** with the same absolute path to restore a card. Removal
 updates the current user's display preferences, preserving project files and AWR
 state.
 
+## What needs attention
+
+Open a personal project and check Today for blockers to revisit, missing ownership and claims
+with no recent activity. When a prior session ended with unfinished work and its handoff is
+newer than the plan, Today prompts you to check the existing work first. The default inactivity window is seven days (`stale_days`). A required
+dependency that has finished prompts a recheck of the blocked task. An explicit pause remains
+a wait. Archived lines and retired tasks stay available in the full table and task details.
+The reminders leave task status, blockers and ownership unchanged.
+
 ## Automatic discovery and Agent intake
 
 The first CLI or installed MCP use starts the local background service. In the

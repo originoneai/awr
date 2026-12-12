@@ -11,10 +11,6 @@ struct Fixture {
 }
 impl Fixture {
     fn new(history: usize) -> Self {
-        let root = std::env::temp_dir().join(format!("awr-action-{}", Id::new()));
-        fs::create_dir_all(root.join(".awr")).unwrap();
-        let root = root.canonicalize().unwrap();
-        fs::write(root.join(".awr/project.toml"), "[project]\nname='Daily work'\ncontext_profile='minimal'\n[[sources]]\ndomain='ledger'\nrole='primary'\npath='work.yaml'\nadapter='yaml-ledger-v1'\n").unwrap();
         let mut source = "goals:\n- id: G\n  title: Publish a useful guide\n  summary: Explain the complete workflow\n  status: active\nwork_items:\n".to_owned();
         for i in 0..history {
             source.push_str(&format!("- id: H{i:03}\n  title: Earlier section {i}\n  status: completed\n  goal: G\n  acceptance: [Reviewed section]\n"));
@@ -28,6 +24,13 @@ impl Fixture {
         ] {
             source.push_str(&format!("- id: {key}\n  title: Write {key}\n  status: {status}\n  goal: G\n  acceptance: [Reviewed section]\n  next_action: Review section\n{extra}"));
         }
+        Self::with_source(&source, "yaml-ledger-v1")
+    }
+    fn with_source(source: &str, adapter: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("awr-action-{}", Id::new()));
+        fs::create_dir_all(root.join(".awr")).unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::write(root.join(".awr/project.toml"), format!("[project]\nname='Daily work'\ncontext_profile='minimal'\n[[sources]]\ndomain='ledger'\nrole='primary'\npath='work.yaml'\nadapter='{adapter}'\n")).unwrap();
         fs::write(root.join("work.yaml"), source).unwrap();
         let mut store = Store::open(&root.join(".awr/state.db")).unwrap();
         let indexed =
@@ -201,6 +204,52 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn inactive_lines_and_retired_tasks_do_not_displace_live_work_from_samples_or_pages() {
+    let mut source = include_str!("../../../tests/fixtures/workstreams/ledger.yaml")
+        .replace("\r\n", "\n")
+        .replacen("state: active", "state: archived", 1)
+        .replacen("state: active", "state: paused", 1)
+        .replace("goals:\n", "    - id: 01K00000000000000000000003\n      external_key: docs\n      title: Documentation\n      state: active\n      authority_version: 1\n      goal_keys: [delivery]\n      acceptance_contracts: []\ngoals:\n");
+    for (i, status) in [
+        "abandoned",
+        "retired",
+        "archived",
+        "canceled",
+        "cancelled",
+        "abandoned",
+        "unclassified",
+    ]
+    .iter()
+    .enumerate()
+    {
+        source.push_str(&format!(
+            "\n  - id: D{i}\n    title: Draft {i}\n    workstream: docs\n    status: {status}\n"
+        ));
+    }
+    let f = Fixture::with_source(&source, "yaml-workstream-ledger-v1");
+    let revision = f.revision();
+    let value = f.status(&["--view", "action", "--queue", "all"]);
+    assert_eq!(value["total"], 9);
+    assert_eq!(value["page"]["total"], 2);
+    assert_eq!(value["waiting_count"], 1);
+    assert_eq!(value["waiting"][0]["key"], "CLIENT-1");
+    assert_eq!(value["waiting"][0]["codes"][0], "workstream_paused");
+    assert_eq!(value["blocked_count"], 1);
+    assert_eq!(value["blocked"][0]["key"], "D6");
+    assert_eq!(value["blocked"][0]["status"], "unknown");
+    assert_eq!(value["current_total"], 0);
+    assert_eq!(value["ready_count"], 0);
+    assert_eq!(f.revision(), revision);
+    let snapshot = awr_runtime::progress_snapshot(&f.root, false).unwrap();
+    let nodes = &snapshot["work_graph"]["nodes"];
+    assert_eq!(nodes[0]["workstream_state"], "archived");
+    assert_eq!(nodes[1]["workstream_state"], "paused");
+    assert_eq!(nodes[2]["status"], "unknown");
+    assert_eq!(nodes[2]["retired_source"], true);
+    assert_eq!(nodes[8]["retired_source"], Value::Null);
 }
 
 #[test]
@@ -689,4 +738,46 @@ fn compact_actions_fold_whitespace_and_cap_unicode_at_90_characters() {
         assert!(action.ends_with('…'), "{row}");
         assert!(!action.contains('\n'), "{row}");
     }
+}
+
+#[test]
+fn an_unfinished_handoff_changes_navigation_without_replacing_the_source_plan() {
+    let mut fixture = Fixture::new(0);
+    fixture.checkpoint("R", "A draft exists and awaits review");
+    let id = fixture.store.sessions(fixture.project, true, 2).unwrap()[0].id;
+    fixture
+        .store
+        .end_session(
+            fixture.project,
+            fixture.revision(),
+            id,
+            SessionOutcome::Incomplete,
+        )
+        .unwrap();
+    let status = fixture.status(&["--work", "R"]);
+    let suggested = &status["suggested_work"];
+    assert_eq!(status["ready_count"], 1);
+    assert_eq!(suggested["handoff_available"], true);
+    assert!(
+        status["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("unfinished session")
+    );
+    assert_eq!(
+        suggested["progress"]["source_next_action"]["text"],
+        "Review section"
+    );
+    assert_eq!(
+        suggested["progress"]["latest_checkpoint_next_action"]["text"],
+        "A draft exists and awaits review"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let source = fs::read_to_string(fixture.root.join("work.yaml"))
+        .unwrap()
+        .replace("Review section", "Start the updated plan");
+    fixture.replace_source(&source);
+    let newer = fixture.status(&["--work", "R"]);
+    assert!(newer["suggested_work"].get("handoff_available").is_none());
+    assert_eq!(newer["next_action"], "Start the updated plan");
 }
