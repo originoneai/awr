@@ -6,7 +6,7 @@
     const select = doc && doc.getElementById('mapProjectSelect');
     let projects = [];
     const valid = (p) => p && typeof p.key === 'string' && /^[a-f0-9]{64}$/.test(p.key) && typeof p.name === 'string';
-    const stateKey = (p) => (p.available === false ? 'hub.unavailable' : p.state === 'discovered' ? 'hub.pending' : p.state === 'attention' ? 'hub.attention' : 'map.project_connected');
+    const stateKey = (p) => (p.available === false ? 'hub.unavailable' : p.team ? 'hub.team' : p.state === 'discovered' ? 'hub.pending' : p.state === 'attention' ? 'hub.attention' : 'map.project_connected');
     const selectedValue = () => (currentKey && projects.some((p) => p.key === currentKey) ? currentKey : '');
 
     function render() {
@@ -61,12 +61,12 @@
         if (key === '') { navigate(`/?lang=${lang}`); return; }
         if (key === currentKey) return;
         const matched = projects.find((p) => p.key === key);
-        if (!/^[a-f0-9]{64}$/.test(key) || (matched && matched.available === false)) {
+        if (!/^[a-f0-9]{64}$/.test(key) || !matched || matched.available === false) {
           select.value = selectedValue();
           return;
         }
-        const intake = matched && (matched.state || 'connected') !== 'connected' ? '&intake=1' : '';
-        navigate(`/?project=${key}&lang=${lang}${intake}`);
+        const action = matched.team ? '&team=1' : (matched.state || 'connected') !== 'connected' ? '&intake=1' : '';
+        navigate(`/?project=${key}&lang=${lang}${action}`);
       });
     }
 
@@ -92,6 +92,10 @@
           ...(options.body ? { 'content-type': 'application/json' } : {}) } : undefined });
       const result = await response.json();
       if (!result || typeof result.ok !== 'boolean') throw new Error(i18n.t('progress.invalid_response'));
+      if (projectKey && result.data?.team === true && url === '/api/map/config') {
+        root.location.replace(`/?project=${encodeURIComponent(projectKey)}&lang=${i18n.locale}&intake=1`);
+        return { ok: false, error: { code: 'TeamProject', message: i18n.t('hub.team_progress') } };
+      }
       if (url === '/api/map/config') {
         const demo = result.error && result.error.code === 'DemoMode';
         if (!demo && !result.ok) throw new Error(result.error ? result.error.message : i18n.t('progress.invalid_response'));

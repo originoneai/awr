@@ -28,6 +28,10 @@ pub struct LocalProject {
     pub project_id: Option<String>,
     pub name: String,
     pub root: PathBuf,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub team: bool,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub team_web_url: Option<String>,
     pub registered_at: i64,
     pub last_used_at: i64,
     #[serde(default = "available")]
@@ -285,6 +289,8 @@ pub fn inspect(root: &Path) -> Result<LocalProject> {
             .to_string_lossy()
             .into_owned(),
         root,
+        team: false,
+        team_web_url: None,
         registered_at: now,
         last_used_at: 0,
         available: true,
@@ -294,7 +300,7 @@ pub fn inspect(root: &Path) -> Result<LocalProject> {
         issue: None,
         registered: false,
     };
-    if entry.root.join(".awr").exists() {
+    if !crate::team::refresh(&mut entry) && entry.root.join(".awr").exists() {
         match open_project_metadata_store(&entry.root.join(".awr/state.db"))
             .and_then(|store| store.project_by_root(&entry.root))
         {
@@ -318,7 +324,8 @@ pub fn inspect(root: &Path) -> Result<LocalProject> {
 }
 
 fn merge(catalog: &mut Catalog, mut entry: LocalProject, used: bool) -> Result<LocalProject> {
-    if entry.project_id.is_none()
+    if !entry.team
+        && entry.project_id.is_none()
         && let Some(old) = catalog
             .projects
             .iter_mut()
@@ -342,8 +349,10 @@ fn merge(catalog: &mut Catalog, mut entry: LocalProject, used: bool) -> Result<L
         return Ok(old.clone());
     }
     let old = catalog.projects.iter_mut().find(|project| {
-        (project.root == entry.root && project.project_id == entry.project_id)
-            || (project.root == entry.root && project.project_id.is_none())
+        project.root == entry.root
+            && (entry.team
+                || project.project_id == entry.project_id
+                || project.project_id.is_none())
     });
     if let Some(old) = old {
         entry.intake_requested |= old.intake_requested;
@@ -472,7 +481,7 @@ pub(crate) fn retire_candidates(
 pub fn register(dir: &Path, root: &Path) -> Result<LocalProject> {
     let mut entry = inspect(root)?;
     entry.registered = true;
-    if entry.state != ProjectState::Connected {
+    if entry.state != ProjectState::Connected && !entry.team {
         return Err(Error::NotFound(
             "initialized AWR project; use overview inspect for intake guidance".into(),
         ));
@@ -481,6 +490,9 @@ pub fn register(dir: &Path, root: &Path) -> Result<LocalProject> {
 }
 
 pub(crate) fn validate(entry: &LocalProject) -> Result<()> {
+    if entry.team || crate::team::bound(&entry.root) {
+        return Err(crate::team::personal_access_error());
+    }
     if is_temporary_session_directory(&entry.root) {
         return Err(Error::InvalidInput(
             "Temporary agent session directories are excluded from Project Hub.".into(),
@@ -520,6 +532,7 @@ fn servable(entry: &LocalProject, hidden: &BTreeSet<String>, allow_roots: &[Path
         && !is_temporary_session_directory(&entry.root)
         && !awr_source::is_redundant_linked_worktree(&entry.root)
         && (allow_roots.is_empty() || allow_roots.iter().any(|root| entry.root.starts_with(root)))
+        && !crate::team::bound(&entry.root)
 }
 
 /// The registered projects a local agent connection may use, most recently used first.
@@ -617,6 +630,9 @@ pub fn list(dir: &Path) -> Result<Vec<LocalProject>> {
             || entry.state != ProjectState::Discovered
     });
     for entry in &mut entries {
+        if crate::team::refresh(entry) {
+            continue;
+        }
         entry.available = if entry.project_id.is_some() {
             validate(entry).is_ok()
         } else {
@@ -653,11 +669,13 @@ pub(crate) fn select(dir: &Path, key: &str) -> Result<LocalProject> {
 }
 
 pub fn get(dir: &Path, key: &str) -> Result<LocalProject> {
-    catalog(dir)?
+    let mut entry = catalog(dir)?
         .projects
         .into_iter()
         .find(|p| p.key == key)
-        .ok_or_else(|| Error::NotFound("registered local project".into()))
+        .ok_or_else(|| Error::NotFound("registered local project".into()))?;
+    crate::team::refresh(&mut entry);
+    Ok(entry)
 }
 
 #[cfg(test)]
@@ -706,6 +724,23 @@ mod tests {
         assert_eq!(entries[0].key, first.key);
         assert_eq!(used.registered_at, first.registered_at);
         assert!(entries.iter().all(|p| p.available));
+    }
+
+    #[test]
+    fn invalid_team_bindings_fence_legacy_catalog_entries_without_a_scan() {
+        let fixture = Fixture::new();
+        let root = fixture.project("legacy");
+        let dir = fixture.dir();
+        let old = register(&dir, &root).unwrap();
+        std::fs::write(root.join(".awr/team-binding.json"), b"broken").unwrap();
+        let card = list(&dir).unwrap().remove(0);
+        assert_eq!(card.key, old.key);
+        assert!(card.team && !card.available);
+        assert_eq!(card.state, ProjectState::Attention);
+        assert!(card.team_web_url.is_none() && card.project_id.is_none());
+        assert!(served(&dir, &[]).unwrap().is_empty());
+        assert!(resolve(&dir, &old.key, &[]).is_err());
+        assert!(select(&dir, &old.key).is_err());
     }
 
     #[test]

@@ -6,7 +6,7 @@ use axum::{
     extract::{DefaultBodyLimit, Json, OriginalUri, Path as RoutePath, State},
     http::{HeaderMap, Method, Request, StatusCode, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
 };
 use serde_json::{Value, json};
@@ -185,12 +185,38 @@ async fn request_intake(
     }
 }
 
-async fn home(OriginalUri(uri): OriginalUri) -> Response {
+async fn home(State(server): State<Arc<Server>>, OriginalUri(uri): OriginalUri) -> Response {
     let query: HashMap<_, _> =
         url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).collect();
-    let project =
-        query.contains_key("project") && !query.get("intake").is_some_and(|value| value == "1");
-    asset(if project { "index.html" } else { "hub.html" })
+    let Some(key) = query
+        .get("project")
+        .filter(|_| query.get("intake").is_none_or(|v| v != "1"))
+    else {
+        return asset("hub.html");
+    };
+    if let Ok(entry) = registry::get(&server.dir, key)
+        && entry.team
+    {
+        // Re-read the destination at click time. Personal bookmarks show
+        // where to find current progress without automatically leaving the hub.
+        if query.get("team").is_some_and(|v| v == "1")
+            && let Some(url) = entry.team_web_url
+        {
+            return Redirect::temporary(&url).into_response();
+        }
+        let lang = if query.get("lang").is_some_and(|v| v == "zh-CN") {
+            "zh-CN"
+        } else {
+            "en"
+        };
+        let target = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("project", key)
+            .append_pair("lang", lang)
+            .append_pair("intake", "1")
+            .finish();
+        return Redirect::temporary(&format!("/?{target}")).into_response();
+    }
+    asset("index.html")
 }
 
 fn number(
@@ -385,11 +411,23 @@ async fn project_api(
             Error::Storage("local viewer is busy; retry shortly".into()),
         );
     };
-    if route == "intake" && method == Method::GET {
-        let entry = match registry::get(&server.dir, &key) {
-            Ok(entry) => entry,
-            Err(error) => return failure(StatusCode::NOT_FOUND, error),
+    let entry = match registry::get(&server.dir, &key) {
+        Ok(entry) => entry,
+        Err(error) => return failure(StatusCode::NOT_FOUND, error),
+    };
+    if entry.team {
+        return match route.as_str() {
+            "intake" => {
+                axum::Json(json!({"ok":true,"data":crate::intake::describe(entry)})).into_response()
+            }
+            "map/config" => {
+                axum::Json(json!({"ok":true,"data":{"team":true,"work_status_edits":false}}))
+                    .into_response()
+            }
+            _ => failure(StatusCode::CONFLICT, crate::team::personal_access_error()),
         };
+    }
+    if route == "intake" && method == Method::GET {
         return match registry::inspect(&entry.root) {
             Ok(mut project) => {
                 if project.root != entry.root
@@ -419,10 +457,9 @@ async fn project_api(
             Err(error) => failure(StatusCode::NOT_FOUND, error),
         };
     }
-    let entry = match registry::select(&server.dir, &key) {
-        Ok(entry) => entry,
-        Err(error) => return failure(StatusCode::NOT_FOUND, error),
-    };
+    if let Err(error) = registry::validate(&entry) {
+        return failure(StatusCode::NOT_FOUND, error);
+    }
     if route == "map/config" {
         return axum::Json(
             json!({"ok":true,"data":{"config":null,"source":null,"bulk_snapshot":true,

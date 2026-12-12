@@ -63,6 +63,45 @@ test('cards show names, full path metadata, timestamps and explicit unavailable 
   }
 });
 
+test('Team cards and the project switcher use the checked local route and offer recovery without a link', async () => {
+  const { createProjectSwitcher } = require('../public/app.js');
+  const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+  for (const locale of ['en', 'zh-CN']) {
+    const t = h.tFor(locale);
+    const remote = { ...projects[1], team: true, state: 'connected', team_web_url: 'https://team.example/projects/demo' };
+    const broken = { ...projects[2], team: true, state: 'attention' };
+    const load = async () => ({ ok: true, data: { projects: [projects[0], remote, broken] } });
+    const ctx = mount(load, locale);
+    await ctx.app.refresh();
+    const card = (project) => ctx.el('hubProjects').querySelector(`[data-project="${project.key}"]`);
+    const href = `/?project=${remote.key}&lang=${locale}&team=1`;
+    assert.equal(card(remote).querySelector('a').getAttribute('href'), href);
+    assert.ok(card(remote).textContent.includes(t('hub.team_open')));
+    assert.equal(card(broken).querySelector('a'), null);
+    assert.ok(card(broken).textContent.includes(t('hub.team_unavailable')));
+    const { doc } = dom.createPage(html);
+    const select = doc.getElementById('mapProjectSelect');
+    const navigated = [];
+    await createProjectSwitcher({ document: doc, i18n: { t, locale }, currentKey: projects[0].key,
+      load, navigate: (target) => navigated.push(target) }).refresh();
+    assert.ok(select.textContent.includes(t('hub.team')));
+    select.value = remote.key;
+    dom.fire(select, 'change');
+    assert.deepEqual(navigated, [href]);
+
+    const old = mount(load, locale, { selectedKey: remote.key,
+      loadIntake: async () => ({ ok: true, data: { project: remote } }) });
+    await old.app.refresh();
+    assert.equal(old.el('hubIntakeOpen').getAttribute('href'), href);
+    assert.equal(old.el('hubIntakePrompt').hidden, true);
+    assert.equal(old.el('hubIntakeCopy').hidden, true);
+    remote.available = false;
+    await old.app.refresh();
+    assert.equal(old.el('hubIntakeOpen').hidden, true);
+    assert.equal(old.el('hubIntakeDescription').textContent, t('hub.team_unavailable'));
+  }
+});
+
 test('project names and paths are text even when they contain markup', async () => {
   const hostile = [{ ...projects[0], name: '<img src=x onerror=alert(1)>', root: '/work/<script>unsafe</script>' }];
   const ctx = mount(async () => ({ ok: true, data: { projects: hostile } }));
@@ -416,6 +455,7 @@ test('detail entries and history restoration read current state using uncached p
   let callApi;
   const listeners = {};
   const requests = [];
+  let data = {};
   const elements = { projectHome: {}, connectionStatus: { dataset: {} } };
   const context = {
     URL, location: { href: `http://127.0.0.1:7381/?project=${projects[0].key}` },
@@ -426,7 +466,7 @@ test('detail entries and history restoration read current state using uncached p
       return { show() { shows += 1; }, refresh() { refreshes += 1; } };
     } } },
     addEventListener: (name, listener) => { listeners[name] = listener; },
-    fetch: async (url, options) => { requests.push({ url, options }); return { json: async () => ({ ok: true, data: {} }) }; },
+    fetch: async (url, options) => { requests.push({ url, options }); return { json: async () => ({ ok: true, data }) }; },
   };
   const source = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
   vm.runInNewContext(source, context);
@@ -443,6 +483,11 @@ test('detail entries and history restoration read current state using uncached p
     assert.equal(request.url, `/api/projects/${projects[0].key}/map/snapshot`);
     assert.equal(request.options.cache, 'no-store');
   }
+  data = { team: true, work_status_edits: false };
+  let next;
+  context.location.replace = (url) => { next = url; };
+  assert.equal((await callApi('/api/map/config')).ok, false);
+  assert.equal(next, `/?project=${projects[0].key}&lang=en&intake=1`);
 });
 
 test('overview project switcher renders sorted localized options, states, disabled unavailable entries and XSS-safe names', async () => {

@@ -4,6 +4,7 @@ mod intake;
 mod lifecycle;
 mod registry;
 mod server;
+mod team;
 
 pub use discovery::config as discovery_config;
 pub use discovery::{DiscoveryConfig, DiscoveryReport, configure, discover, discovery_status};
@@ -13,6 +14,7 @@ pub use registry::{
     LocalProject, ProjectState, default_state_dir, get, inspect, is_default_state_dir, list,
     observe, register, resolve, served, state_dir, touch,
 };
+pub use team::require_personal_project;
 
 use std::path::{Path, PathBuf};
 

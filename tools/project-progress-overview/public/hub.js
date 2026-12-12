@@ -9,9 +9,10 @@
       .slice().sort((a, b) => b.last_used_at - a.last_used_at || (b.registered_at || 0) - (a.registered_at || 0) || (a.root < b.root ? -1 : a.root > b.root ? 1 : 0));
   }
 
-  function projectHref(key, locale, state = 'connected') {
+  function projectHref(key, locale, state = 'connected', team = false) {
     if (!/^[a-f0-9]{64}$/.test(key)) throw new Error('invalid local project key');
-    return `/?project=${key}&lang=${locale === 'zh-CN' ? 'zh-CN' : 'en'}${state === 'connected' ? '' : '&intake=1'}`;
+    const action = team ? '&team=1' : state === 'connected' ? '' : '&intake=1';
+    return `/?project=${key}&lang=${locale === 'zh-CN' ? 'zh-CN' : 'en'}${action}`;
   }
 
   function validProject(project) {
@@ -64,7 +65,7 @@
       node.setAttribute('data-available', String(project.available));
       node.setAttribute('data-state', project.state || 'connected');
       const content = element(project.available ? 'a' : 'div', project.available ? 'project-card-open' : 'project-card-content');
-      if (project.available) content.setAttribute('href', projectHref(project.key, i18n.locale, project.state));
+      if (project.available) content.setAttribute('href', projectHref(project.key, i18n.locale, project.state, project.team));
       else content.setAttribute('aria-disabled', 'true');
       const top = element('div', 'project-card-top');
       const mark = element('span', 'project-mark');
@@ -84,9 +85,9 @@
       path.setAttribute('title', project.root);
       content.appendChild(path);
       if (project.state === 'discovered') content.appendChild(element('p', 'project-intake-hint', t('hub.intake_card_hint')));
-      if (!project.available) content.appendChild(element('p', 'project-unavailable', t('hub.unavailable_hint')));
+      if (!project.available) content.appendChild(element('p', 'project-unavailable', t(project.team ? 'hub.team_unavailable' : 'hub.unavailable_hint')));
       const bottom = element('div', 'project-card-bottom');
-      const label = !project.available ? 'hub.unavailable' : project.state === 'discovered' ? 'hub.pending' : project.state === 'attention' ? 'hub.attention' : 'hub.available';
+      const label = project.team ? (project.available ? 'hub.team_open' : 'hub.team') : !project.available ? 'hub.unavailable' : project.state === 'discovered' ? 'hub.pending' : project.state === 'attention' ? 'hub.attention' : 'hub.available';
       bottom.appendChild(element('span', 'project-state', t(label)));
       const date = new Date(project.last_used_at || project.registered_at || 0);
       const formatted = new Intl.DateTimeFormat(i18n.locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(date);
@@ -187,6 +188,19 @@
       $('hubIntakeBack').setAttribute('href', `/?lang=${i18n.locale}`);
       $('hubIntakeTitle').textContent = project.name;
       $('hubIntakePath').textContent = project.root;
+      $('hubIntakePrompt').hidden = Boolean(project.team);
+      $('hubIntakeCopy').hidden = Boolean(project.team);
+      if (project.team) {
+        $('hubIntakeState').textContent = t('hub.team');
+        $('hubIntakeDescription').textContent = t(project.available ? 'hub.team_progress' : 'hub.team_unavailable');
+        $('hubIntakeOpen').hidden = !project.available;
+        $('hubIntakeOpen').textContent = t('hub.team_open');
+        $('hubIntakeOpen').setAttribute('href', projectHref(selectedKey, i18n.locale, project.state, true));
+        $('hubIntakeGuidance').hidden = true;
+        $('hubIntakeDiagnostic').hidden = true;
+        return;
+      }
+      $('hubIntakeOpen').textContent = t('hub.intake_open');
       const connected = project.state === 'connected';
       $('hubIntakeState').textContent = t(connected ? 'hub.connected' : project.state === 'attention' ? 'hub.attention' : 'hub.pending');
       $('hubIntakeDescription').textContent = t(connected ? 'hub.intake_connected' : project.state === 'attention' ? 'hub.intake_repair' : 'hub.intake_description');
@@ -256,7 +270,7 @@
           state.projects = projects;
           state.discovery = response.data.discovery || null;
           state.scope = response.data.catalog_scope || null;
-          const signature = JSON.stringify(projects.map(({ key, root, name, available, state, last_used_at, registered_at, intake_requested }) => ({ key, root, name, available, state, last_used_at, registered_at, intake_requested })));
+          const signature = JSON.stringify(projects.map(({ key, root, name, available, state, team, last_used_at, registered_at, intake_requested }) => ({ key, root, name, available, state, team, last_used_at, registered_at, intake_requested })));
           if (!quiet || state.signature !== signature) render();
           else renderCoverage();
           state.signature = signature;

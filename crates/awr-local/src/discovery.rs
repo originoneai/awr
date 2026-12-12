@@ -290,8 +290,7 @@ pub(crate) fn scan(dir: &Path, cancelled: &AtomicBool) -> Result<DiscoveryReport
             }
         };
         report.directories_scanned += 1;
-        let candidate =
-            root.join(".awr/project.toml").is_file() || root.join(".awr/state.db").is_file();
+        let candidate = awr_source::has_awr_runtime(&root);
         if candidate {
             match registry::inspect(&root) {
                 Ok(project) => {

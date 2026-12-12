@@ -11,6 +11,11 @@ pub fn project_intake(root: &Path) -> Result<Value> {
 pub(crate) fn describe(project: LocalProject) -> Value {
     let root = project.root.clone();
     let (condition, command, action) = match project.state {
+        _ if project.team => (
+            "team_project",
+            vec!["team", "status", "--offline", "--json"],
+            "Use the Team project for current progress. If the link is unavailable, check the Team connection and refresh the project list.",
+        ),
         ProjectState::Connected => (
             "project_identity_is_connected",
             vec!["status", "--json"],

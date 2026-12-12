@@ -87,6 +87,7 @@ pub fn run(root: &Path, args: &OverviewArgs, json_output: bool) -> Result<()> {
     let dir = awr_local::state_dir()?;
     match &args.command {
         Some(OverviewCommand::Snapshot { refresh }) => {
+            awr_local::require_personal_project(root)?;
             print(&awr_runtime::progress_snapshot(root, *refresh)?)
         }
         Some(OverviewCommand::Serve) => awr_local::serve(&dir, &awr_local::executable()?),

@@ -539,6 +539,129 @@ fn deletion_and_manual_discovery_require_local_request_guards() {
     );
 }
 
+fn bind_team(root: &Path, web_url: &str) {
+    std::fs::create_dir_all(root.join(".awr")).unwrap();
+    let binding = serde_json::json!({
+        "authority_mode": "team_server",
+        "project_key": "demo",
+        "mcp_url": "https://team.example/v1/projects/demo/mcp",
+        "web_url": web_url,
+        "credential_file": "private-fixture-path",
+        "actor_id": "private-fixture-actor"
+    });
+    std::fs::write(root.join(".awr/team-binding.json"), binding.to_string()).unwrap();
+}
+
+#[test]
+fn team_only_projects_are_discovered_without_creating_a_personal_database() {
+    let f = Fixture::new();
+    let root = f.root.join("remote");
+    let url = "https://team.example/workbench?scope=demo";
+    bind_team(&root, url);
+    let discovery = f.run(&[
+        "overview",
+        "discover",
+        "--root",
+        root.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(discovery["discovery"]["connected"], 1);
+    let projects = f.run(&["overview", "projects", "--json"]);
+    let entry = &projects["projects"][0];
+    assert_eq!(entry["team"], true);
+    assert_eq!(entry["team_web_url"], url);
+    assert!(entry["project_id"].is_null());
+    assert_eq!(f.register(&root)["projects"][0]["key"], entry["key"]);
+    let intake = f.run(&[
+        "--project",
+        root.to_str().unwrap(),
+        "overview",
+        "inspect",
+        "--json",
+    ]);
+    assert_eq!(intake["guidance"]["condition"], "team_project");
+    assert_eq!(intake["guidance"]["next_action"]["argv"][3], "team");
+    assert!(!intake.to_string().contains("private-fixture"));
+    assert!(!root.join(".awr/state.db").exists());
+}
+
+#[test]
+fn existing_personal_bookmarks_stop_serving_snapshots_as_soon_as_team_is_bound() {
+    let f = Fixture::new();
+    let root = f.project("migrated");
+    let registered = f.register(&root);
+    let base = registered["service"]["url"].as_str().unwrap();
+    let key = registered["projects"][0]["key"].as_str().unwrap();
+    let api = format!("{base}/api/projects/{key}");
+    assert_eq!(f.get(&format!("{api}/map/snapshot"))["ok"], true);
+    let original = std::fs::read(root.join(".awr/state.db")).unwrap();
+    let url = "https://team.example/projects/demo";
+    bind_team(&root, url);
+    let list = f.get(&format!("{base}/api/projects"));
+    let card = &list["data"]["projects"][0];
+    assert_eq!(card["key"], key);
+    assert_eq!(card["team_web_url"], url);
+    assert!(card["project_id"].is_null());
+    assert!(!list.to_string().contains("private-fixture"));
+    assert_eq!(
+        f.get(&format!("{api}/intake"))["data"]["project"]["team"],
+        true
+    );
+    assert_eq!(
+        f.get(&format!("{api}/map/config"))["data"]["work_status_edits"],
+        false
+    );
+    for route in ["map/snapshot", "map/nav", "map/work-graph"] {
+        assert!(matches!(
+            ureq::get(format!("{api}/{route}")).call(),
+            Err(ureq::Error::StatusCode(409))
+        ));
+    }
+    assert!(matches!(
+        ureq::post(format!("{api}/map/snapshot"))
+            .header("x-awr-project-progress-overview", "1")
+            .send_empty(),
+        Err(ureq::Error::StatusCode(409))
+    ));
+    let cli = f
+        .command()
+        .arg("--project")
+        .arg(&root)
+        .args(["overview", "snapshot", "--refresh", "--json"])
+        .output()
+        .unwrap();
+    assert!(!cli.status.success());
+    assert!(String::from_utf8_lossy(&cli.stderr).contains("Team"));
+    assert_eq!(std::fs::read(root.join(".awr/state.db")).unwrap(), original);
+
+    let location = |suffix: &str| {
+        let response = ureq::get(format!("{base}/?project={key}&lang=zh-CN{suffix}"))
+            .config()
+            .max_redirects(0)
+            .build()
+            .call()
+            .unwrap();
+        assert_eq!(response.status(), 307);
+        assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+        response.headers()["location"].to_str().unwrap().to_owned()
+    };
+    let guidance = format!("/?project={key}&lang=zh-CN&intake=1");
+    assert_eq!(location(""), guidance);
+    assert_eq!(location("&team=1&url=https://other.example"), url);
+    let again = f.register(&root);
+    assert_eq!(again["projects"][0]["key"], key);
+    bind_team(
+        &root,
+        "https://other.example/projects/demo?token=private-fixture",
+    );
+    assert_eq!(location("&team=1"), guidance);
+    let list = f.get(&format!("{base}/api/projects"));
+    assert_eq!(list["data"]["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"]["projects"][0]["available"], false);
+    assert!(!list.to_string().contains("private-fixture"));
+    assert!(!list.to_string().contains("other.example"));
+}
+
 #[test]
 fn each_project_snapshot_reads_newly_committed_awr_state() {
     let f = Fixture::new();
