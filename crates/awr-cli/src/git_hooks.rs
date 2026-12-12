@@ -190,15 +190,20 @@ fn set_executable(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn run(root: &Path, command: &GitHooksCommand, json_output: bool) -> Result<()> {
+pub fn run(
+    root: &Path,
+    checkout: &Path,
+    command: &GitHooksCommand,
+    json_output: bool,
+) -> Result<()> {
     match command {
         GitHooksCommand::Install { strict, accept } => install(root, *strict, *accept, json_output),
         GitHooksCommand::Uninstall { accept } => uninstall(root, *accept, json_output),
         GitHooksCommand::Run { hook, strict } => {
             if hook == "post-commit" {
-                run_post_commit(root, json_output)
+                run_post_commit(root, checkout, json_output)
             } else {
-                run_pre_push(root, *strict, json_output)
+                run_pre_push(root, checkout, *strict, json_output)
             }
         }
     }
@@ -350,9 +355,9 @@ fn detect_active_personal_work(root: &Path) -> Option<(String, String)> {
     None
 }
 
-fn run_post_commit(root: &Path, json_output: bool) -> Result<()> {
-    let head_sha = git_head_sha(root);
-    let head_short = git_head_short(root);
+fn run_post_commit(root: &Path, checkout: &Path, json_output: bool) -> Result<()> {
+    let head_sha = git_head_sha(checkout);
+    let head_short = git_head_short(checkout);
     let team_binding = crate::team::binding::load_project_binding(root)
         .ok()
         .flatten();
@@ -362,9 +367,9 @@ fn run_post_commit(root: &Path, json_output: bool) -> Result<()> {
     let mut companion_recorded = false;
 
     if team_binding.is_some() || companion_exists {
-        if let Ok(store) = LocalCompanionStore::open(root) {
+        if let Ok(store) = crate::team::binding::open_companion(root, team_binding.as_ref()) {
             let active = store.list_active_bindings().unwrap_or_default();
-            if let Some(first) = active.first() {
+            if let [first] = active.as_slice() {
                 active_work = Some(first.work_ref.clone());
             }
             let summary = match (&head_sha, &active_work) {
@@ -414,8 +419,8 @@ fn run_post_commit(root: &Path, json_output: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_pre_push(root: &Path, strict: bool, json_output: bool) -> Result<()> {
-    let head_sha = git_head_sha(root);
+fn run_pre_push(root: &Path, checkout: &Path, strict: bool, json_output: bool) -> Result<()> {
+    let head_sha = git_head_sha(checkout);
     let team_binding = crate::team::binding::load_project_binding(root)
         .ok()
         .flatten();
@@ -426,7 +431,7 @@ fn run_pre_push(root: &Path, strict: bool, json_output: bool) -> Result<()> {
 
     if team_binding.is_some() {
         if LocalCompanionStore::db_path(root).is_file() {
-            if let Ok(store) = LocalCompanionStore::open(root) {
+            if let Ok(store) = crate::team::binding::open_companion(root, team_binding.as_ref()) {
                 let active = store.list_active_bindings().unwrap_or_default();
                 for binding in active {
                     let unpublished = match (&head_sha, &binding.last_published_ref) {

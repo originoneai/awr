@@ -60,6 +60,12 @@ fn team_connected_status(root: &Path) -> Result<Option<Value>> {
     })))
 }
 
+fn team_connection_required() -> Error {
+    Error::RuleViolation(
+        "This project is shared. Use your own Team MCP connection and read capabilities and work.next before continuing. Local project history cannot confirm current work.".into()
+    )
+}
+
 fn check_sha(sha: Option<&str>) -> Result<()> {
     if sha.is_some_and(|s| !is_source_sha(s)) {
         return Err(Error::InvalidInput(
@@ -117,6 +123,23 @@ pub(crate) fn call_as(
     }
     if name == "awr_team_review" {
         return crate::team_review::handle(Value::Object(args));
+    }
+    // A local MCP server must not silently fall back to historical project
+    // state, or borrow a credential from another checkout on the caller's behalf.
+    if awr_local::require_personal_project(root).is_err() {
+        if name == "awr_project_status" {
+            let status: StatusArgs = parse_tool!(name, Value::Object(args));
+            check_sha(status.source_sha.as_deref())?;
+            if let Some(value) = team_connected_status(root)? {
+                ensure_public_value(&value)?;
+                return Ok(CallToolResult::structured(value));
+            }
+        }
+        return Err(team_connection_required());
+    }
+    let shared = awr_source::resolve_project_root(root);
+    if shared != root && awr_local::require_personal_project(&shared).is_err() {
+        return Err(team_connection_required());
     }
     let view = args.remove("response_view");
     let explain = match args.remove("explain") {
@@ -403,10 +426,6 @@ pub(crate) fn call(root: &Path, name: &str, mut args: JsonObject) -> Result<Call
     if name == "awr_project_status" {
         let status: StatusArgs = parse_tool!(name, args.clone());
         check_sha(status.source_sha.as_deref())?;
-        if let Some(team_value) = team_connected_status(root)? {
-            ensure_public_value(&team_value)?;
-            return Ok(CallToolResult::structured(team_value));
-        }
     }
     let mut view = match ReadProject::open(root) {
         Ok(view) => view,

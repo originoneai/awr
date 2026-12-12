@@ -55,7 +55,7 @@ static COMMAND_GROUPS: &[Group] = &[
             ("context", "Compile the context for one work item"),
             ("evidence", "Record or read evidence"),
             ("verify", "Verify completed work for a commit"),
-            ("finish", "Close session, checkpoint and complete work"),
+            ("finish", "Close personal work or report Team progress"),
             ("search", "Search work, decisions and evidence"),
             ("doctor", "Find and repair inconsistent runtime state"),
             ("overview", "Open the local project hub"),
@@ -285,7 +285,7 @@ static TEAM_GROUPS: &[Group] = &[
         commands: &[
             (
                 "pickup",
-                "Prepare, start session, and claim ready Team work",
+                "Resume work, accept an assignment or claim available work",
             ),
             (
                 "sync-checkpoint",

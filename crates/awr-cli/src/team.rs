@@ -27,7 +27,7 @@ pub enum TeamCommand {
         #[command(subcommand)]
         command: project::ProjectCommand,
     },
-    /// Pick up ready Team work: prepare, start session, acquire claim, and optionally bind local companion.
+    /// Continue current work, accept an assignment, or claim available work.
     Pickup(workflow::PickupArgs),
     /// Inspect latest session version and publish a Team checkpoint in one step.
     SyncCheckpoint(workflow::SyncCheckpointArgs),
@@ -606,10 +606,11 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
 pub(crate) fn submit_binding_checkpoint(
     project: &Path,
     binding: &binding::TeamBinding,
-    req: &workflow::TeamCheckpointInput<'_>,
-) -> CliResult<(String, Value)> {
+    input: &mut workflow::TeamCheckpointInput<'_>,
+    before_submit: impl FnOnce() -> Result<()>,
+) -> CliResult<Value> {
     let client = client::TeamClient::from_binding(project, binding)?;
-    workflow::submit_team_checkpoint(&client, binding.workstream_id.as_deref(), req)
+    workflow::submit_team_checkpoint(&client, input, before_submit)
 }
 
 fn resolve_team_client(
@@ -767,7 +768,12 @@ fn run_publish_checkpoint(
     let root = project
         .canonicalize()
         .map_err(|e| Error::Storage(e.to_string()))?;
-    let store = awr_store::LocalCompanionStore::open(&root)?;
+    let binding = binding::load_project_binding(&root)?
+        .filter(|_| remote.is_none())
+        .ok_or_else(|| Error::InvalidInput(
+            "Publish a conversation through its Team binding. Select that binding and omit --remote.".into()
+        ))?;
+    let store = binding::open_companion(&root, Some(&binding))?;
     let local = store
         .get_binding(client_name, external_session)?
         .ok_or_else(|| {
@@ -777,11 +783,26 @@ fn run_publish_checkpoint(
         })?;
     let target_session = remote_session
         .or(local.remote_session_id.as_deref())
+        .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| {
             Error::InvalidInput(
                 "provide --session <REMOTE_SESSION_ID> (or bind with --session first)".into(),
             )
         })?;
+    if local.status != "active"
+        || local
+            .remote_session_id
+            .as_deref()
+            .is_some_and(|s| s != target_session)
+        || store.list_active_bindings()?.iter().any(|other| {
+            other.remote_session_id.as_deref() == Some(target_session)
+                && (other.client != client_name || other.external_session != external_session)
+        })
+    {
+        return Err(Error::SourceConflict(
+            "The selected Team session does not belong to this active conversation. Check the binding before publishing.".into()
+        ).into());
+    }
     let req_id = request_id
         .map(str::to_owned)
         .unwrap_or_else(|| format!("companion-ckpt-{}", Id::new()));
@@ -790,44 +811,56 @@ fn run_publish_checkpoint(
         .clone()
         .or_else(|| local.next_action.clone())
         .unwrap_or_else(|| format!("Local companion checkpoint for {}", local.work_ref));
-    let next_action = local
-        .next_action
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| summary.clone());
-    let binding = binding::load_project_binding(&root)?;
-    let workstream = binding.as_ref().and_then(|b| b.workstream_id.as_deref());
-    let ckpt_input = workflow::TeamCheckpointInput {
+    let mut input = workflow::TeamCheckpointInput {
         request_id: &req_id,
         work_id: &local.work_ref,
-        session_id: Some(target_session),
-        next_action: &next_action,
-        open_loops: &local.open_loops,
-        phase: "implementing",
+        session_id: target_session,
+        next_action: local.next_action.clone().filter(|s| !s.trim().is_empty()),
+        open_loops: (local.open_loops_explicit || !local.open_loops.is_empty())
+            .then(|| local.open_loops.clone()),
         summary: &summary,
         artifacts: &[],
     };
     if dry_run {
-        let payload = workflow::build_dry_run_checkpoint_command(workstream, &ckpt_input);
         let preview = json!({
             "ok": true,
             "dry_run": true,
             "published": false,
-            "payload": payload,
+            "payload": input.preview(),
         });
         print_value(&preview, json_output);
         return Ok(());
     }
-    let (client, _) = resolve_team_client(&root, remote)?;
-    let (resolved_session, response) =
-        workflow::submit_team_checkpoint(&client, workstream, &ckpt_input)?;
-    let updated =
-        store.mark_binding_published(client_name, external_session, &resolved_session, &req_id)?;
+    let mut snapshot = local.clone();
+    let response = submit_binding_checkpoint(&root, &binding, &mut input, || {
+        // Only reserve the conversation once Team has confirmed the exact
+        // active session. A competing conversation cannot publish through it.
+        if local.remote_session_id.is_none() {
+            let attached = store.attach_binding(
+                client_name,
+                external_session,
+                &local.work_ref,
+                Some(target_session),
+                &local.model,
+            )?;
+            // The receipt must only acknowledge the fields used to build the command.
+            snapshot.remote_session_id = attached.remote_session_id;
+            snapshot.updated_at = attached.updated_at;
+        }
+        Ok(())
+    })?;
+    let updated = store.mark_binding_published(&snapshot, &req_id).map_err(|_| {
+        crate::cli_failure::CliFailure::client("LocalBindingUpdateFailed",
+            "Progress was published. Check the local conversation binding before continuing.",
+            json!({"published":true, "request_id":req_id, "work":local.work_ref, "session_id":target_session}),
+        )
+    })?;
     let result = json!({
         "ok": true,
         "dry_run": false,
         "published": true,
         "request_id": req_id,
+        "local_binding_status": if updated.is_some() { "active" } else { "changed" },
         "binding": updated,
         "remote_response": response,
     });
@@ -847,7 +880,14 @@ fn run_promote(
     let root = project
         .canonicalize()
         .map_err(|e| Error::Storage(e.to_string()))?;
-    let store = awr_store::LocalCompanionStore::open(&root)?;
+    let binding = binding::load_project_binding(&root)?;
+    if binding.is_some() && remote.is_some() {
+        return Err(Error::InvalidInput(
+            "Promote this note through its own Team binding. Omit --remote.".into(),
+        )
+        .into());
+    }
+    let store = binding::open_companion(&root, binding.as_ref())?;
     let item = store
         .get_note(item_id)?
         .ok_or_else(|| Error::NotFound(format!("personal item {item_id}")))?;
@@ -858,7 +898,6 @@ fn run_promote(
         ))
         .into());
     }
-    let binding = binding::load_project_binding(&root)?;
     let ws = workstream
         .map(str::to_owned)
         .or_else(|| binding.as_ref().and_then(|b| b.workstream_id.clone()));
@@ -908,7 +947,17 @@ fn run_promote(
         print_value(&preview, json_output);
         return Ok(());
     }
-    let (client, _) = resolve_team_client(&root, remote)?;
+    // Use the same binding that selected the note, even if the file changes mid-command.
+    let client = match (remote, binding.as_ref()) {
+        (Some(name), _) => client::TeamClient::new(&load_profile(&root, name)?)?,
+        (None, Some(binding)) => client::TeamClient::from_binding(&root, binding)?,
+        (None, None) => {
+            return Err(Error::InvalidInput(
+                "pass --remote <NAME> or bind this project to a Team service".into(),
+            )
+            .into());
+        }
+    };
     let response = client.planning_suggest(&payload)?;
     let promoted_ref = response
         .pointer("/result/suggestion_id")

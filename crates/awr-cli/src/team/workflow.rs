@@ -8,7 +8,7 @@
 use super::binding::load_project_binding;
 use super::client::TeamClient;
 use super::{print_value, resolve_team_client};
-use crate::cli_failure::CliResult;
+use crate::cli_failure::{CliFailure, CliResult};
 use crate::git_hooks::git_head_sha;
 use crate::remote::remote_name;
 use awr_core::{Error, Id};
@@ -22,7 +22,7 @@ const DEFAULT_CLAIM_TTL_SECONDS: i32 = 3600;
 
 #[derive(Debug, Args)]
 pub struct PickupArgs {
-    /// Target Team work ID. When omitted, selects the first `prepare` candidate from `work.next`.
+    /// Optional task. Otherwise check this client’s sessions, owned work, assignments, then the pool.
     pub work: Option<String>,
     /// Optional workstream ULID (falls back to .awr/team-binding.json workstream_id).
     #[arg(long)]
@@ -60,6 +60,9 @@ pub struct SyncCheckpointArgs {
     /// Open loops to retain; repeat for multiple entries.
     #[arg(long)]
     pub open_loop: Vec<String>,
+    /// Explicitly clear previously reported open items. Omission retains them.
+    #[arg(long, conflicts_with = "open_loop")]
+    pub clear_open_loops: bool,
     /// Optional workstream ULID.
     #[arg(long)]
     pub workstream: Option<String>,
@@ -315,10 +318,9 @@ impl PreparedWork {
 pub(crate) struct TeamCheckpointInput<'a> {
     pub request_id: &'a str,
     pub work_id: &'a str,
-    pub session_id: Option<&'a str>,
-    pub next_action: &'a str,
-    pub open_loops: &'a [String],
-    pub phase: &'a str,
+    pub session_id: &'a str,
+    pub next_action: Option<String>,
+    pub open_loops: Option<Vec<String>>,
     pub summary: &'a str,
     pub artifacts: &'a [(&'a str, &'a str)],
 }
@@ -378,168 +380,192 @@ pub(crate) fn build_checkpoint_args(
     })
 }
 
-pub(crate) fn build_dry_run_checkpoint_command(
-    workstream: Option<&str>,
-    input: &TeamCheckpointInput<'_>,
-) -> Value {
-    let session_placeholder = input.session_id.unwrap_or("<from work.recovery>");
-    let args = build_checkpoint_args(
-        session_placeholder,
-        "<from session.inspect>",
-        "<from work.prepare>",
-        input.next_action,
-        input.open_loops,
-        input.phase,
-        input.summary,
-        input.artifacts,
-    );
-    json!({
-        "protocol_version": 1,
-        "request_id": input.request_id,
-        "op": "session.checkpoint",
-        "workstream_id": workstream.unwrap_or("<from work.prepare>"),
-        "work_id": input.work_id,
-        "coordinator_epoch": "<from work.prepare>",
-        "expected_project_revision": "<from work.prepare>",
-        "expected_authority_version": "<from work.prepare>",
-        "expected_ownership_version": "<from work.prepare>",
-        "expected_contract_hash": "<from work.prepare>",
-        "args": args,
-    })
+// Use the very same session version for reading continuity and for the checkpoint write.
+// Re-inspecting only to refresh the version would allow an intervening update to be lost.
+fn inspect_checkpoint_progress(
+    prepared: &PreparedWork,
+    inspected: &Value,
+    session_id: &str,
+    next_action: &mut Option<String>,
+    open_loops: &mut Option<Vec<String>>,
+) -> awr_core::Result<String> {
+    let data = &inspected["data"];
+    let [session] = data["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    else {
+        return Err(Error::SourceConflict(
+            "Team did not return a unique session. Check --work and --session.".into(),
+        ));
+    };
+    if session["session_id"] != session_id
+        || session["state"] != "active"
+        || session
+            .get("work_id")
+            .is_some_and(|id| id != &prepared.work_id)
+        || data
+            .get("work_id")
+            .is_some_and(|id| id != &prepared.work_id)
+        || inspected
+            .get("workstream_id")
+            .is_some_and(|id| id != &prepared.workstream_id)
+        || data
+            .get("current_contract_hash")
+            .is_some_and(|hash| hash != &prepared.contract_hash)
+    {
+        return Err(Error::SourceConflict(
+            "The selected Team session or work contract changed. Refresh the task before publishing.".into(),
+        ));
+    }
+    let version = &session["session_version"];
+    let version = version
+        .as_u64()
+        .or_else(|| version.as_str()?.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .ok_or_else(|| Error::Storage("Team did not return a valid session version".into()))?;
+    let has_checkpoint = !session["checkpoint_id"].is_null()
+        || !session["next_action"].is_null()
+        || !session["open_loops"].is_null();
+    if has_checkpoint && (next_action.is_none() || open_loops.is_none()) {
+        if session["contract_matches_current"] != true
+            || session["contract_hash"] != prepared.contract_hash
+        {
+            return Err(Error::SourceConflict(
+                "The saved checkpoint does not match the current work contract. Review the task and set the next action and open items before publishing.".into()
+            ));
+        }
+        if next_action.is_none() {
+            let next = session["next_action"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    Error::Storage("The Team checkpoint is missing its next action".into())
+                })?;
+            *next_action = Some(next.to_owned());
+        }
+        if open_loops.is_none() {
+            let items: Vec<String> = serde_json::from_value(session["open_loops"].clone())
+                .map_err(|_| {
+                    Error::Storage("The Team checkpoint is missing its open items".into())
+                })?;
+            if items.iter().any(|item| item.trim().is_empty()) {
+                return Err(Error::Storage(
+                    "The Team checkpoint contains a blank open item".into(),
+                ));
+            }
+            *open_loops = Some(items);
+        }
+    }
+    Ok(version.to_string())
+}
+
+impl TeamCheckpointInput<'_> {
+    pub(crate) fn preview(&mut self) -> Value {
+        let pending = "<from current Team checkpoint if available>";
+        let args = build_checkpoint_args(
+            self.session_id,
+            "<from session.inspect>",
+            "<from work.prepare>",
+            self.next_action.get_or_insert_with(|| pending.to_owned()),
+            self.open_loops
+                .get_or_insert_with(|| vec![pending.to_owned()]),
+            "implementing",
+            self.summary,
+            self.artifacts,
+        );
+        json!({
+            "protocol_version": 1,
+            "request_id": self.request_id,
+            "op": "session.checkpoint",
+            "workstream_id": "<from work.prepare>",
+            "work_id": self.work_id,
+            "coordinator_epoch": "<from work.prepare>",
+            "expected_project_revision": "<from work.prepare>",
+            "expected_authority_version": "<from work.prepare>",
+            "expected_ownership_version": "<from work.prepare>",
+            "expected_contract_hash": "<from work.prepare>",
+            "args": args,
+        })
+    }
 }
 
 pub(super) fn submit_team_checkpoint(
     client: &TeamClient,
-    workstream: Option<&str>,
-    input: &TeamCheckpointInput<'_>,
-) -> CliResult<(String, Value)> {
-    let prepared = PreparedWork::fetch(client, input.work_id, workstream, input.session_id)?;
-    let (session_id, session_version) = resolve_session_and_version(
+    input: &mut TeamCheckpointInput<'_>,
+    before_submit: impl FnOnce() -> awr_core::Result<()>,
+) -> CliResult<Value> {
+    let req_id = input.request_id;
+    let work_ref = input.work_id;
+    let target_session = input.session_id;
+    // Resolve the actual stream from the exact task and session, even when the
+    // project's default stream has changed since pickup.
+    let prepared = PreparedWork::fetch(client, work_ref, None, Some(target_session))?;
+    let inspected = inspect_session(
         client,
-        input.work_id,
-        input.session_id,
+        target_session,
+        work_ref,
         Some(&prepared.workstream_id),
     )?;
+    let version = inspect_checkpoint_progress(
+        &prepared,
+        &inspected,
+        target_session,
+        &mut input.next_action,
+        &mut input.open_loops,
+    )?;
     let args = build_checkpoint_args(
-        &session_id,
-        &session_version,
+        target_session,
+        &version,
         &prepared.context_hash,
-        input.next_action,
-        input.open_loops,
-        input.phase,
+        input.next_action.get_or_insert_with(|| {
+            "Check the remaining acceptance criteria before requesting review.".into()
+        }),
+        input.open_loops.get_or_insert_with(Vec::new),
+        "implementing",
         input.summary,
         input.artifacts,
     );
-    let cmd = prepared.build_command("session.checkpoint", input.request_id, args);
-    let response = client.command_raw(&cmd)?;
-    Ok((session_id, response))
-}
-
-pub fn run_pickup(project: &Path, args: &PickupArgs, json_output: bool) -> CliResult<()> {
-    let root = canonical_root(project);
-    let binding = load_project_binding(&root)?;
-    let workstream = args
-        .workstream
-        .clone()
-        .or_else(|| binding.as_ref().and_then(|b| b.workstream_id.clone()));
-    let (client, _) = resolve_team_client(&root, args.remote.as_deref())?;
-
-    let work_id = match &args.work {
-        Some(w) => w.clone(),
-        None => {
-            let mut next_q = json!({"protocol_version": 1, "op": "work.next", "limit": 20});
-            if let Some(ws) = &workstream {
-                next_q["workstream_id"] = json!(ws);
-            }
-            let next_res = client.query_raw(&next_q)?;
-            pick_first_ready_work(&next_res).ok_or_else(|| {
-                Error::NotFound(
-                    "ready Team work item from work.next; specify WORK_ID explicitly".into(),
-                )
-            })?
+    let command = prepared.build_command("session.checkpoint", req_id, args);
+    let recovery =
+        format!("Check request {req_id} with `awr team command inspect` before retrying.");
+    before_submit()?;
+    let remote_response = client.command_raw(&command).map_err(|mut failure| {
+        if let CliFailure::TeamRemote {
+            report,
+            status: None,
+        } = &mut failure
+        {
+            // A lost response may hide a committed checkpoint.
+            report["details"]["request_id"] = json!(req_id);
+            report["details"]["work"] = json!(work_ref);
+            report["details"]["session_id"] = json!(target_session);
+            report["details"]["next_action"] = json!(recovery);
         }
-    };
-
-    let mut prepared = PreparedWork::fetch(&client, &work_id, workstream.as_deref(), None)?;
-    let req_prefix = args
-        .request_id
-        .clone()
-        .unwrap_or_else(|| format!("pickup-{}", Id::new()));
-    let conversation_id = bounded_identity(
-        args.external_session
-            .as_deref()
-            .unwrap_or(&format!("cli-pickup-{req_prefix}")),
-    );
-    let start_cmd = prepared.build_command(
-        "session.start",
-        &format!("{req_prefix}-session"),
-        json!({
-            "conversation_id": conversation_id,
-        }),
-    );
-
-    if args.dry_run {
-        let planned_claim = prepared.build_command(
-            "claim.acquire",
-            &format!("{req_prefix}-claim"),
-            json!({
-                "session_id": "<from session.start response>",
-                "expected_session_version": "<from session.start response>",
-                "expected_work_version": prepared.work_version,
-                "ttl_seconds": DEFAULT_CLAIM_TTL_SECONDS,
-            }),
-        );
-        let preview = json!({
-            "ok": true,
-            "dry_run": true,
-            "work_id": work_id,
-            "workstream_id": prepared.workstream_id,
-            "project_revision": prepared.project_revision,
-            "planned_commands": [start_cmd, planned_claim],
-        });
-        print_value(&preview, json_output);
-        return Ok(());
-    }
-
-    let started = client.command_raw(&start_cmd)?;
-    prepared.advance_revision(&started);
-    let session_id = extract_session_id(&started).ok_or_else(|| {
-        Error::Storage("session.start response did not include session_id".into())
+        failure
     })?;
-    let session_version =
-        extract_session_version(&started, Some(&session_id)).unwrap_or_else(|| "1".to_owned());
-
-    let claim_cmd = prepared.build_command(
-        "claim.acquire",
-        &format!("{req_prefix}-claim"),
-        json!({
-            "session_id": session_id,
-            "expected_session_version": session_version,
-            "expected_work_version": prepared.work_version,
-            "ttl_seconds": DEFAULT_CLAIM_TTL_SECONDS,
-        }),
-    );
-    let claimed = client.command_raw(&claim_cmd)?;
-
-    let companion_bound = if let (Some(c), Some(ext)) = (&args.client, &args.external_session) {
-        let store = awr_store::LocalCompanionStore::open(&root)?;
-        store.upsert_binding(c, ext, &work_id, Some(&session_id), "team-pickup")?;
-        true
-    } else {
-        false
-    };
-
-    let out = json!({
-        "ok": true,
-        "work_id": work_id,
-        "session_id": session_id,
-        "companion_bound": companion_bound,
-        "session": started,
-        "claim": claimed,
-    });
-    print_value(&out, json_output);
-    Ok(())
+    let receipt = remote_response.get("receipt").unwrap_or(&remote_response);
+    if remote_response["ok"] == false
+        || receipt["ok"] == false
+        || receipt["op"] != "session.checkpoint"
+        || receipt["request_id"] != req_id
+        || receipt["data"]["session_id"] != target_session
+        || receipt["data"]
+            .get("state")
+            .is_some_and(|state| state != "active")
+        || receipt.get("work_id").is_some_and(|id| id != work_ref)
+    {
+        return Err(CliFailure::client(
+            "TeamResponseInvalid",
+            "Team did not confirm this progress update. Check the request before retrying.",
+            json!({"request_id": req_id, "work": work_ref, "session_id": target_session, "next_action": recovery}),
+        ));
+    }
+    Ok(remote_response)
 }
+
+mod pickup;
+pub use pickup::run_pickup;
 
 pub fn run_sync_checkpoint(
     project: &Path,
@@ -547,7 +573,7 @@ pub fn run_sync_checkpoint(
     json_output: bool,
 ) -> CliResult<()> {
     let root = canonical_root(project);
-    let workstream = resolve_workstream(&root, args.workstream.as_deref())?;
+    let workstream = &args.workstream;
     let (client, _) = resolve_team_client(&root, args.remote.as_deref())?;
     let prepared = PreparedWork::fetch(
         &client,
@@ -555,13 +581,21 @@ pub fn run_sync_checkpoint(
         workstream.as_deref(),
         Some(&args.session),
     )?;
-    let session_version = fetch_session_version(
+    let inspected = inspect_session(
         &client,
-        &args.work,
         &args.session,
+        &args.work,
         Some(&prepared.workstream_id),
     )?;
-
+    let mut open_loops =
+        (args.clear_open_loops || !args.open_loop.is_empty()).then(|| args.open_loop.clone());
+    let session_version = inspect_checkpoint_progress(
+        &prepared,
+        &inspected,
+        &args.session,
+        &mut Some(args.next_action.clone()),
+        &mut open_loops,
+    )?;
     let req_id = args
         .request_id
         .clone()
@@ -574,7 +608,7 @@ pub fn run_sync_checkpoint(
             &session_version,
             &prepared.context_hash,
             &args.next_action,
-            &args.open_loop,
+            open_loops.as_deref().unwrap_or_default(),
             "implementing",
             &args.summary,
             &[],
@@ -602,7 +636,7 @@ pub fn run_submit_delivery(
     json_output: bool,
 ) -> CliResult<()> {
     let root = canonical_root(project);
-    let workstream = resolve_workstream(&root, args.workstream.as_deref())?;
+    let workstream = &args.workstream;
     let (client, _) = resolve_team_client(&root, args.remote.as_deref())?;
 
     let parsed_pr = parse_pr_url(&args.pr_url);
@@ -782,7 +816,7 @@ pub fn run_submit_delivery(
 
 pub fn run_review(project: &Path, args: &ReviewArgs, json_output: bool) -> CliResult<()> {
     let root = canonical_root(project);
-    let workstream = resolve_workstream(&root, args.workstream.as_deref())?;
+    let workstream = &args.workstream;
     let (client, _) = resolve_team_client(&root, args.remote.as_deref())?;
 
     let prepared = PreparedWork::fetch(
@@ -835,7 +869,7 @@ pub fn run_review(project: &Path, args: &ReviewArgs, json_output: bool) -> CliRe
 
 pub fn run_handoff(project: &Path, args: &HandoffArgs, json_output: bool) -> CliResult<()> {
     let root = canonical_root(project);
-    let workstream = resolve_workstream(&root, args.workstream.as_deref())?;
+    let workstream = &args.workstream;
     let to_person_id = args
         .to_actor
         .as_deref()
@@ -854,11 +888,19 @@ pub fn run_handoff(project: &Path, args: &HandoffArgs, json_output: bool) -> Cli
         workstream.as_deref(),
         Some(&args.session),
     )?;
-    let session_version = fetch_session_version(
+    let inspected = inspect_session(
         &client,
-        &args.work,
         &args.session,
+        &args.work,
         Some(&prepared.workstream_id),
+    )?;
+    let mut open_loops = None;
+    let session_version = inspect_checkpoint_progress(
+        &prepared,
+        &inspected,
+        &args.session,
+        &mut Some(args.next_action.clone()),
+        &mut open_loops,
     )?;
     let req_prefix = args
         .request_id
@@ -874,7 +916,7 @@ pub fn run_handoff(project: &Path, args: &HandoffArgs, json_output: bool) -> Cli
             &session_version,
             &prepared.context_hash,
             &args.next_action,
-            &[],
+            open_loops.as_deref().unwrap_or_default(),
             "implementing",
             &args.summary,
             &[],
@@ -933,9 +975,29 @@ pub fn run_handoff(project: &Path, args: &HandoffArgs, json_output: bool) -> Cli
     Ok(())
 }
 
+// History may include other clients, closed sessions and superseded actions.
+// Only current server guidance can describe the next step.
+fn recovery_advice(observation: &Value) -> (&str, &str) {
+    let hint = &observation["data"]["guidance"];
+    if let (Some(code), Some(note)) = (hint["code"].as_str(), hint["action"]["note"].as_str())
+        && !code.trim().is_empty()
+        && !note.trim().is_empty()
+    {
+        return (code, note);
+    }
+    (
+        "inspect_current_work",
+        "Check current responsibility and the latest handoff with your assistant before resuming.",
+    )
+}
+
 pub fn run_recover(project: &Path, args: &RecoverArgs, json_output: bool) -> CliResult<()> {
     let root = canonical_root(project);
-    let workstream = resolve_workstream(&root, args.workstream.as_deref())?;
+    let workstream = if args.remote.is_some() {
+        args.workstream.clone()
+    } else {
+        resolve_workstream(&root, args.workstream.as_deref())?
+    };
     let (client, _) = resolve_team_client(&root, args.remote.as_deref())?;
 
     let mut rec_q = json!({
@@ -955,45 +1017,24 @@ pub fn run_recover(project: &Path, args: &RecoverArgs, json_output: bool) -> Cli
     let recovery = client.query_raw(&rec_q)?;
     let observation = client.query_raw(&obs_q)?;
 
-    let has_unknown_exec = observation.to_string().contains("unknown_outcome");
-    let has_sessions = recovery
-        .pointer("/data/items")
-        .or_else(|| recovery.pointer("/data/sessions"))
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
-
-    let (diagnosis, next_action) = if has_unknown_exec {
-        (
-            "execution_unknown_outcome",
-            format!(
-                "Inspect recorded execution state (`awr team work observe {}`) and run `execution.reconcile` with an authorized reviewer/admin credential.",
-                args.work
-            ),
-        )
-    } else if has_sessions {
-        (
-            "resumable_sessions_found",
-            format!(
-                "Review latest checkpoint from `work.recovery` and resume or sync via `awr team sync-checkpoint --work {} --session <SESSION_ID> ...`.",
-                args.work
-            ),
-        )
-    } else {
-        (
-            "ready_for_fresh_pickup",
-            format!("awr team pickup {}", args.work),
-        )
-    };
-
+    let (diagnosis, next_action) = recovery_advice(&observation);
     let report = json!({
         "ok": true,
         "work_id": args.work,
         "diagnosis": diagnosis,
+        "execution_authorized": false,
         "next_action": next_action,
         "recovery": recovery,
         "observation": observation,
     });
-    print_value(&report, json_output);
+    if json_output {
+        print_value(&report, true);
+    } else {
+        println!(
+            "{}",
+            crate::cli_failure::terminal_json(&json!(next_action), false)
+        );
+    }
     Ok(())
 }
 
@@ -1066,58 +1107,6 @@ pub(super) fn fetch_session_version(
     })
 }
 
-fn resolve_session_and_version(
-    client: &TeamClient,
-    work_id: &str,
-    session_id: Option<&str>,
-    workstream: Option<&str>,
-) -> CliResult<(String, String)> {
-    if let Some(sid) = session_id {
-        let ver = fetch_session_version(client, work_id, sid, workstream)?;
-        return Ok((sid.to_owned(), ver));
-    }
-    let mut q = json!({
-        "protocol_version": 1,
-        "op": "work.recovery",
-        "work_id": work_id,
-    });
-    if let Some(ws) = workstream {
-        q["workstream_id"] = json!(ws);
-    }
-    let recovery = client.query_raw(&q)?;
-    let items = recovery
-        .pointer("/data/items")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            Error::NotFound(format!(
-                "no active remote Team session found for `{work_id}`; pass --session <REMOTE_SESSION_ID>"
-            ))
-        })?;
-    let selected = items
-        .iter()
-        .find(|item| item.get("state").and_then(Value::as_str) == Some("active"))
-        .or_else(|| items.first())
-        .ok_or_else(|| {
-            Error::NotFound(format!(
-                "no active remote Team session found for `{work_id}`; pass --session <REMOTE_SESSION_ID>"
-            ))
-        })?;
-    let sid = selected
-        .get("session_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::Storage("work.recovery item missing session_id".into()))?
-        .to_owned();
-    let ver = selected
-        .get("session_version")
-        .and_then(|v| {
-            v.as_str()
-                .map(str::to_owned)
-                .or_else(|| v.as_u64().map(|n| n.to_string()))
-        })
-        .ok_or_else(|| Error::Storage("work.recovery item missing session_version".into()))?;
-    Ok((sid, ver))
-}
-
 fn discover_open_review_round(
     client: &TeamClient,
     work_id: &str,
@@ -1154,16 +1143,6 @@ fn discover_open_review_round(
         })
 }
 
-fn pick_first_ready_work(next_response: &Value) -> Option<String> {
-    next_response
-        .pointer("/data/items")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|item| item.get("navigation").and_then(Value::as_str) == Some("prepare"))
-        .and_then(|item| item.get("work_id").and_then(Value::as_str))
-        .map(str::to_owned)
-}
-
 fn extract_revision(value: &Value) -> Option<String> {
     string_or_u64_at(value, "/receipt/committed_project_revision")
         .or_else(|| string_or_u64_at(value, "/committed_project_revision"))
@@ -1182,13 +1161,14 @@ fn extract_session_id(value: &Value) -> Option<String> {
 
 fn extract_session_version(value: &Value, expected_session_id: Option<&str>) -> Option<String> {
     if let Some(items) = value.pointer("/data/items").and_then(Value::as_array) {
-        let matched = expected_session_id
-            .and_then(|sid| {
+        let matched = match expected_session_id {
+            Some(sid) => Some(
                 items
                     .iter()
-                    .find(|item| item.get("session_id").and_then(Value::as_str) == Some(sid))
-            })
-            .or_else(|| items.first());
+                    .find(|item| item["session_id"] == sid && item["state"] == "active")?,
+            ),
+            None => items.first(),
+        };
         if let Some(ver) = matched.and_then(|item| {
             item.get("session_version").and_then(|v| {
                 v.as_str()
@@ -1212,15 +1192,6 @@ fn increment_version(version: &str) -> String {
         .parse::<u64>()
         .map(|n| (n + 1).to_string())
         .unwrap_or_else(|_| version.to_owned())
-}
-
-fn bounded_identity(raw: &str) -> String {
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(128).collect();
-    if cleaned.is_empty() {
-        format!("cli-{}", Id::new())
-    } else {
-        cleaned
-    }
 }
 
 pub(crate) fn parse_pr_url(raw: &str) -> Option<(String, i32)> {
@@ -1417,13 +1388,247 @@ mod tests {
         dir
     }
 
+    fn responsibility(relation: &str) -> Value {
+        let mut r = json!({"relation":relation, "version":"4","member_person_id":"alice",
+            "current_executor_matches_client":true,"coordination_allowed_advisory":true});
+        if relation == "assigned_to_me" {
+            r["pending"] = json!({"person_id":"alice","transfer_request_key":"reservation"});
+        }
+        r
+    }
+
+    fn candidate(work: &str, relation: &str) -> Value {
+        json!({"work_id":work,"workstream_id":WS_ID,"navigation":"prepare",
+            "responsibility":responsibility(relation)})
+    }
+
+    fn navigation(items: Vec<Value>, cursor: Option<&str>) -> Value {
+        json!({"protocol_version":1,"project_revision":"42","data":{
+            "items":items,"next_cursor":cursor,"resume":[],"resume_truncated":false,
+            "identity":{"actor_id":"dev","client_id":"cli-a"},"execution_authorized":false}})
+    }
+
+    fn intake_prepare(work: &str, relation: &str, op: &str) -> String {
+        let mut p: Value = serde_json::from_str(&prepare_response(work, "42", None)).unwrap();
+        let d = &mut p["data"];
+        d["responsibility"] = responsibility(relation);
+        d["context_complete"] = json!(true);
+        d["completeness_reasons"] = json!([]);
+        d["definition_state"] = json!("enabled");
+        d["guidance"] = json!({"code":"task_intake","action":{"op":op}});
+        if op != "session.start" {
+            p["project_revision"] = json!("43");
+        }
+        p.to_string()
+    }
+
+    fn resume_snapshot() -> Value {
+        let mut prepared: Value = serde_json::from_str(&intake_prepare(
+            "previous",
+            "owned_by_me",
+            "execution.prepare",
+        ))
+        .unwrap();
+        prepared["data"]["snapshot"] = json!({"version":1});
+        prepared["data"]["observation"] = json!({"session":{"id":"mine","state":"active"}});
+        prepared
+    }
+
+    fn pickup_args() -> PickupArgs {
+        PickupArgs {
+            work: None,
+            workstream: None,
+            client: None,
+            external_session: None,
+            request_id: Some("req-pick".into()),
+            remote: None,
+            dry_run: false,
+        }
+    }
+
+    #[test]
+    fn pickup_ranks_assignment_above_pool_across_pages_and_uses_reservation() {
+        let mut foreign = candidate("outside", "owned_by_me");
+        foreign["workstream_id"] = json!("other");
+        let (url, server) = spawn_mock_team(vec![
+            navigation(vec![foreign, candidate("pool", "pool")], Some("after")).to_string(),
+            navigation(vec![candidate("assigned", "assigned_to_me")], None).to_string(),
+            intake_prepare("assigned", "assigned_to_me", "session.start"),
+            json!({"receipt":{"op":"session.start","request_id":"req-pick-session","data":{"session_id":"S","session_version":"1"}}}).to_string(),
+            intake_prepare("assigned", "assigned_to_me", "task.accept_assignment"),
+            json!({"receipt":{"op":"task.accept_assignment","request_id":"req-pick-claim","data":{"claim_id":"claim","session_id":"S"}}}).to_string(),
+        ]);
+        let dir = setup_bound_project(&url);
+        run_pickup(&dir, &pickup_args(), true).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests[1]["cursor"], "after");
+        assert_eq!(requests[2]["work_id"], "assigned");
+        assert_eq!(requests[4]["session_id"], "S");
+        assert_eq!(requests[5]["op"], "task.accept_assignment");
+        assert_eq!(requests[5]["args"]["assignment_request_key"], "reservation");
+        assert_eq!(requests[5]["args"]["expected_responsibility_version"], "4");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pickup_respects_waits_and_stops_on_changed_or_incomplete_navigation() {
+        let mut blocked = candidate("held", "pool");
+        blocked["suggested_action"] = json!("waiting_admission");
+        let mut changed = navigation(vec![candidate("other", "pool")], None);
+        changed["project_revision"] = json!("43");
+        let mut cut = navigation(vec![candidate("available", "pool")], None);
+        cut["data"]["resume_truncated"] = json!(true);
+        let mut incomplete: Value =
+            serde_json::from_str(&intake_prepare("available", "pool", "session.start")).unwrap();
+        incomplete["data"]["context_complete"] = json!(false);
+        let page = navigation(vec![candidate("available", "pool")], Some("after"));
+        let fresh = navigation(vec![candidate("available", "pool")], None);
+        let mut ambiguous = fresh.clone();
+        ambiguous["data"]["resume"] = json!([{"workstream_id":WS_ID,"session_id":"one"},{"workstream_id":WS_ID,"session_id":"two"}]);
+        for pages in [
+            vec![navigation(
+                vec![blocked, candidate("other", "handoff_required")],
+                None,
+            )],
+            vec![page.clone(), changed],
+            vec![page.clone(), page],
+            vec![cut],
+            vec![ambiguous],
+            vec![fresh.clone(), incomplete],
+            vec![
+                fresh,
+                serde_json::from_str(&intake_prepare(
+                    "available",
+                    "assigned_to_me",
+                    "session.start",
+                ))
+                .unwrap(),
+            ],
+        ] {
+            let (url, server) = spawn_mock_team(pages.iter().map(Value::to_string).collect());
+            let dir = setup_bound_project(&url);
+            assert!(run_pickup(&dir, &pickup_args(), true).is_err());
+            assert!(
+                server
+                    .join()
+                    .unwrap()
+                    .iter()
+                    .all(|q| matches!(q["op"].as_str(), Some("work.next" | "work.prepare")))
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn recovery_does_not_treat_history_or_missing_sessions_as_permission() {
+        let history =
+            json!({"data":{"items":[{"session_id":"other","summary":"unknown_outcome"}]}});
+        assert_eq!(recovery_advice(&history).0, "inspect_current_work");
+        let wait = json!({"data":{"items":[],"guidance":{"code":"wait","action":{"note":"Await review."}}}});
+        assert_eq!(recovery_advice(&wait), ("wait", "Await review."));
+    }
+
+    #[test]
+    fn pickup_rejects_an_unusable_conversation_before_connecting() {
+        let dir = setup_bound_project("http://127.0.0.1:9/v1/projects/demo/mcp");
+        let mut args = pickup_args();
+        args.client = Some("unsupported".into());
+        args.external_session = Some("chat".into());
+        let failure = run_pickup(&dir, &args, true).unwrap_err();
+        assert!(format!("{failure:?}").contains("generic"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pickup_inspects_own_active_session_before_taking_new_work() {
+        let mut page = navigation(vec![candidate("assigned", "assigned_to_me")], None);
+        page["data"]["resume"] = json!([{"work_id":"previous","workstream_id":WS_ID,"session_id":"mine","session_version":"9"}]);
+        let (url, server) = spawn_mock_team(vec![
+            page.to_string(),
+            resume_snapshot().to_string(),
+            intake_prepare("previous", "owned_by_me", "execution.prepare"),
+        ]);
+        let dir = setup_bound_project(&url);
+        run_pickup(&dir, &pickup_args(), true).unwrap();
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[1]["op"], "work.snapshot");
+        assert_eq!(reqs[2]["op"], "work.prepare");
+        assert_eq!(reqs[1]["session_id"], "mine");
+        assert_eq!(reqs[1]["work_id"], "previous");
+        assert!(extract_session_version(&json!({"data":{"items":[{"session_id":"other","state":"active","session_version":"7"}]}}),Some("mine")).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pickup_protects_live_conversations_and_resolves_a_bound_nondefault_stream() {
+        let mut page = navigation(vec![], None);
+        page["data"]["resume"] = json!([{"work_id":"previous","workstream_id":WS_ID,"session_id":"mine","session_version":"9"}]);
+        let mut alternate = page.clone();
+        alternate["data"]["resume"][0]["workstream_id"] = json!("alternate");
+        let mut prepared = resume_snapshot();
+        prepared["workstream_id"] = json!("alternate");
+        let mut wrong_identity = page.clone();
+        wrong_identity["data"]["identity"]["actor_id"] = json!("a-different-member");
+        let (url, server) = spawn_mock_team(vec![
+            page.to_string(),
+            wrong_identity.to_string(),
+            alternate.to_string(),
+            prepared.to_string(),
+            prepared.to_string(),
+        ]);
+        let dir = setup_bound_project(&url);
+        let binding = load_project_binding(&dir).unwrap();
+        let store = crate::team::binding::open_companion(&dir, binding.as_ref()).unwrap();
+        store
+            .upsert_binding("generic", "first", "previous", Some("mine"), "agent")
+            .unwrap();
+        let mut args = pickup_args();
+        args.client = Some("generic".into());
+        args.external_session = Some("second".into());
+        assert!(run_pickup(&dir, &args, true).is_err());
+        assert!(store.get_binding("generic", "second").unwrap().is_none());
+        args.external_session = Some("first".into());
+        assert!(run_pickup(&dir, &args, true).is_err());
+        run_pickup(&dir, &args, true).unwrap();
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs[3]["workstream_id"], "alternate");
+        assert_eq!(reqs[3]["session_id"], "mine");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pickup_does_not_attach_a_claim_acknowledged_for_another_session() {
+        let (url, server) = spawn_mock_team(vec![
+            navigation(vec![candidate("work", "pool")], None).to_string(),
+            intake_prepare("work", "pool", "session.start"),
+            json!({"receipt":{"op":"session.start","request_id":"req-pick-session",
+                "data":{"session_id":"mine","session_version":"1"}}})
+            .to_string(),
+            intake_prepare("work", "pool", "task.claim_available"),
+            json!({"receipt":{"op":"task.claim_available","request_id":"req-pick-claim",
+                "data":{"claim_id":"claim","session_id":"someone-else"}}})
+            .to_string(),
+        ]);
+        let dir = setup_bound_project(&url);
+        let mut args = pickup_args();
+        args.client = Some("generic".into());
+        args.external_session = Some("host:one".into());
+        let error = run_pickup(&dir, &args, true).unwrap_err();
+        assert!(format!("{error:?}").contains("TeamResponseInvalid"));
+        assert_eq!(server.join().unwrap().len(), 5);
+        assert!(!awr_store::LocalCompanionStore::db_path(&dir).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn pickup_emits_strict_workstream_commands_and_binds_companion() {
         let (mcp_url, server) = spawn_mock_team(vec![
-            r#"{"project_revision":"42","data":{"items":[{"work_id":"W-WAIT","navigation":"waiting_dependency"},{"work_id":"W-READY","navigation":"prepare"}]}}"#.into(),
-            prepare_response("W-READY", "42", None),
-            r#"{"replayed":false,"receipt":{"committed_project_revision":"43","data":{"session_id":"SES-1","session_version":"1","state":"active"}}}"#.into(),
-            r#"{"replayed":false,"receipt":{"committed_project_revision":"44","data":{"claim_id":"CLM-1"}}}"#.into(),
+            navigation(vec![candidate("W-READY","pool")],None).to_string(),
+            intake_prepare("W-READY","pool","session.start"),
+            r#"{"replayed":false,"receipt":{"op":"session.start","request_id":"req-pick-session","committed_project_revision":"43","data":{"session_id":"SES-1","session_version":"1","state":"active"}}}"#.into(),
+            intake_prepare("W-READY","pool","task.claim_available"),
+            r#"{"replayed":false,"receipt":{"op":"task.claim_available","request_id":"req-pick-claim","committed_project_revision":"44","data":{"session_id":"SES-1","claim_id":"CLM-1"}}}"#.into(),
         ]);
         let dir = setup_bound_project(&mcp_url);
         let args = PickupArgs {
@@ -1437,20 +1642,25 @@ mod tests {
         };
         run_pickup(&dir, &args, true).unwrap();
         let reqs = server.join().unwrap();
-        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs.len(), 5);
+        assert!(reqs[0].get("workstream_id").is_none());
         assert_eq!(reqs[0]["op"], "work.next");
         assert_eq!(reqs[1]["op"], "work.prepare");
         assert_eq!(reqs[1]["work_id"], "W-READY");
 
         assert_valid_envelope(&reqs[2], "session.start", "W-READY");
         assert_eq!(reqs[2]["expected_project_revision"], "42");
-        assert_eq!(reqs[2]["args"], json!({"conversation_id": "thread-1"}));
-
-        assert_valid_envelope(&reqs[3], "claim.acquire", "W-READY");
-        assert_eq!(reqs[3]["expected_project_revision"], "43");
+        let remote_id = reqs[2]["args"]["conversation_id"].as_str().unwrap();
+        assert!(remote_id.starts_with("cli-"));
+        assert!(!reqs[2].to_string().contains("thread-1"));
+        assert_eq!(reqs[2]["args"]["client_info"]["product"], "AWR CLI");
+        assert_eq!(reqs[3]["op"], "work.prepare");
+        assert_valid_envelope(&reqs[4], "task.claim_available", "W-READY");
+        assert_eq!(reqs[4]["expected_project_revision"], "43");
         assert_eq!(
-            reqs[3]["args"],
+            reqs[4]["args"],
             json!({
+                "expected_responsibility_version":"4",
                 "session_id": "SES-1",
                 "expected_session_version": "1",
                 "expected_work_version": "0",
@@ -1458,7 +1668,8 @@ mod tests {
             })
         );
 
-        let companion = awr_store::LocalCompanionStore::open(&dir).unwrap();
+        let binding = load_project_binding(&dir).unwrap();
+        let companion = crate::team::binding::open_companion(&dir, binding.as_ref()).unwrap();
         let bound = companion.get_binding("codex", "thread-1").unwrap().unwrap();
         assert_eq!(bound.work_ref, "W-READY");
         assert_eq!(bound.remote_session_id.as_deref(), Some("SES-1"));
@@ -1480,6 +1691,7 @@ mod tests {
             summary: "Implemented facade".into(),
             next_action: "Run integration tests".into(),
             open_loop: vec!["Check CI".into()],
+            clear_open_loops: false,
             workstream: None,
             request_id: Some("req-ck".into()),
             remote: None,
@@ -1610,9 +1822,14 @@ mod tests {
 
     #[test]
     fn handoff_checkpoints_then_proposes_with_incremented_session_version() {
+        let mut previous: Value =
+            serde_json::from_str(&session_inspect_response("SES-4", "4", "80")).unwrap();
+        previous["data"]["items"][0]["contract_matches_current"] = json!(true);
+        previous["data"]["items"][0]["contract_hash"] = json!(CONTRACT_HASH);
+        previous["data"]["items"][0]["open_loops"] = json!(["Verify rollback"]);
         let (mcp_url, server) = spawn_mock_team(vec![
             prepare_response("W-4", "80", Some("3")),
-            session_inspect_response("SES-4", "4", "80"),
+            previous.to_string(),
             r#"{"replayed":false,"receipt":{"committed_project_revision":"81","data":{"session_id":"SES-4","session_version":"5","checkpoint_id":"CK-4"}}}"#.into(),
             r#"{"replayed":false,"receipt":{"committed_project_revision":"82","data":{"handoff_id":"HO-1","status":"proposed"}}}"#.into(),
         ]);
@@ -1634,6 +1851,7 @@ mod tests {
         assert_eq!(reqs.len(), 4);
         assert_valid_envelope(&reqs[2], "session.checkpoint", "W-4");
         assert_eq!(reqs[2]["args"]["expected_session_version"], "4");
+        assert_eq!(reqs[2]["args"]["open_loops"], json!(["Verify rollback"]));
         assert_valid_envelope(&reqs[3], "handoff.propose", "W-4");
         assert_eq!(reqs[3]["expected_project_revision"], "81");
         assert_eq!(reqs[3]["args"]["expected_session_version"], "5");

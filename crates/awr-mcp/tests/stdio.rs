@@ -3873,3 +3873,33 @@ async fn a_completion_tells_how_to_close_the_session_and_can_end_it_in_the_same_
     assert_eq!(store.session(project.id, first).unwrap().status, "active");
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn joining_team_fences_personal_history_even_for_an_open_local_client() {
+    let f = Fixture::new();
+    let client = f.client().await;
+    let before = f.logical_state();
+    fs::write(
+        f.root.join(".awr/team-binding.json"),
+        json!({
+            "authority_mode":"team_server", "project_key":"demo",
+            "mcp_url":"https://team.example.invalid/v1/projects/demo/mcp",
+            "credential_file":".awr/private.token"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let status = success(call(&client, "awr_project_status", json!({})).await);
+    assert_eq!(status["authority_mode"], "team_connected");
+    assert!(!status.to_string().contains("private.token"));
+    for (name, args) in [
+        ("awr_work_prepare", json!({"work":"W"})),
+        ("awr_context_compile", json!({})),
+        ("awr_work_transition", json!({"work":"W"})),
+    ] {
+        let problem = error(call(&client, name, args).await, "RuleViolation");
+        assert!(problem.to_string().contains("work.next"), "{problem}");
+    }
+    assert_eq!(f.logical_state(), before);
+    client.cancel().await.unwrap();
+}

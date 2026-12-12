@@ -133,6 +133,22 @@ fn project(server: &Server) -> Project {
     Project(root)
 }
 
+fn bound_project(server: &Server, token: &str) -> Project {
+    let project = project(server);
+    std::fs::write(project.0.join(".awr/member.token"), token).unwrap();
+    let binding = json!({
+        "authority_mode":"team_server","project_key":"fixture",
+        "mcp_url":format!("{}/v1/projects/fixture/mcp", server.url),
+        "credential_file":".awr/member.token","workstream_id":awr_core::Id::from(1)
+    });
+    std::fs::write(
+        project.0.join(".awr/team-binding.json"),
+        binding.to_string(),
+    )
+    .unwrap();
+    project
+}
+
 async fn cli(binary: &PathBuf, project: &Project, args: &[&str], expected_exit: i32) -> Value {
     cli_as(binary, project, A, args, expected_exit).await
 }
@@ -144,21 +160,39 @@ async fn cli_as(
     args: &[&str],
     expected_exit: i32,
 ) -> Value {
-    let output = tokio::process::Command::new(binary)
+    let mut command = vec!["team"];
+    command.extend_from_slice(args);
+    native_cli(binary, project, token, &command, expected_exit).await
+}
+
+async fn native_cli(
+    binary: &PathBuf,
+    project: &Project,
+    token: &str,
+    args: &[&str],
+    expected_exit: i32,
+) -> Value {
+    let mut invocation = tokio::process::Command::new(binary);
+    invocation
+        .env("AWR_LOCAL_WEB", "0")
+        .env_remove("AWR_TEAM_BINDING_FILE")
+        .env_remove("AWR_MODE")
         .env("AWR_TEAM_ENABLED", "1")
-        .env("AWR_CLI_PARITY_TOKEN", token)
+        .env_remove("AWR_CLI_PARITY_TOKEN")
         .env("NO_PROXY", "*")
         .env_remove("HTTP_PROXY")
         .env_remove("HTTPS_PROXY")
         .env_remove("ALL_PROXY")
         .arg("--project")
         .arg(&project.0)
-        .args(["--json", "team"])
-        .args(args)
-        .args(["--remote", "fixture"])
-        .output()
-        .await
-        .unwrap();
+        .arg("--json")
+        .args(args);
+    if !project.0.join(".awr/team-binding.json").exists() {
+        invocation
+            .env("AWR_CLI_PARITY_TOKEN", token)
+            .args(["--remote", "fixture"]);
+    }
+    let output = invocation.output().await.unwrap();
     assert_eq!(
         output.status.code(),
         Some(expected_exit),
@@ -558,6 +592,237 @@ async fn runtime_command(
         )
         .await
         .unwrap()
+}
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "The process-owned database fixture stays guarded for this entire single-thread test runtime."
+)]
+async fn native_pickup_takes_responsibility_once_then_resumes_without_business_writes() {
+    let binary = build_cli();
+    for assigned in [false, true] {
+        let (_guard, admin, _db, store) = setup_with_assigned_tasks().await;
+        enable_writes(&admin).await;
+        // Give the second client a distinct member identity on the same stream.
+        admin.batch_execute(r#"
+            UPDATE awr_team.project_memberships SET assignment_grant=true WHERE actor_id='agent';
+            UPDATE awr_team.project_memberships SET role='developer',business_roles='["developer"]' WHERE actor_id='reviewer';
+            UPDATE awr_team.credentials SET actor_id='reviewer' WHERE id='reader-b';
+            INSERT INTO awr_team.workstream_grants(tenant_id,project_id,actor_id,client_id,workstream_id,authority_version,can_read,can_write)
+                SELECT tenant_id,project_id,'reviewer','cli-b',workstream_id,authority_version,true,true
+                FROM awr_team.workstream_grants WHERE client_id='cli-a';
+        "#).await.unwrap();
+        let server = start(store).await;
+        let supervisor = bound_project(&server, A);
+        let member = bound_project(&server, B);
+        let (work, op) = if assigned {
+            let p = cli(&binary, &supervisor, &["work", "prepare", "aa-assigned"], 0).await;
+            let dispatch = command(
+                &p,
+                "dispatch",
+                "task.assign",
+                json!({
+                    "assignee_person_id":"reviewer",
+                    "expected_responsibility_version":p["data"]["responsibility"]["version"]
+                }),
+            );
+            let body = serde_json::to_string(&dispatch).unwrap();
+            let assigned = cli(&binary, &supervisor, &["command", "--body", &body], 0).await;
+            assert_eq!(
+                assigned["receipt"]["data"]["coordination_claim_acquired"],
+                false
+            );
+            ("aa-assigned", "task.accept_assignment")
+        } else {
+            ("a", "task.claim_available")
+        };
+
+        let before = business_state(&admin).await;
+        if assigned {
+            let denied = cli(&binary, &supervisor, &["pickup", work], 1).await;
+            assert_eq!(denied["code"], "NotFound");
+        }
+        let blocked = cli_as(&binary, &member, B, &["pickup", "c"], 1).await;
+        assert_eq!(blocked["code"], "NotFound");
+        let preview = cli_as(&binary, &member, B, &["pickup", "--dry-run"], 0).await;
+        assert_eq!(preview["work_id"], work);
+        assert!(preview.get("next_query").is_none());
+        assert!(preview.get("session_id").is_none());
+        assert_eq!(preview["planned_commands"][0]["op"], "session.start");
+        assert_eq!(preview["planned_commands"][1]["op"], op);
+        assert_eq!(business_state(&admin).await, before);
+
+        let first = cli_as(&binary, &member, B, &["pickup"], 0).await;
+        assert_eq!(first["work_id"], work);
+        assert_eq!(first["execution_authorized"], false);
+        let session = first["session_id"].as_str().unwrap();
+        let receipt = &first["claim"]["receipt"];
+        assert_eq!(receipt["op"], op);
+        assert_eq!(receipt["data"]["coordination_claim_acquired"], true);
+        assert_eq!(receipt["data"]["responsibility"]["owner"], "reviewer");
+        assert_eq!(receipt["data"]["session_id"], session);
+        let claimed = business_state(&admin).await;
+        assert_eq!(claimed["claims"].as_array().unwrap().len(), 1);
+        assert_eq!(claimed["claims"][0]["id"], receipt["data"]["claim_id"]);
+        assert_eq!(claimed["claims"][0]["session_id"], session);
+        assert_eq!(claimed["claims"][0]["state"], "active");
+        assert_eq!(claimed["executions"], json!([]));
+
+        let again = cli_as(&binary, &member, B, &["pickup"], 0).await;
+        assert_eq!(again["work_id"], work);
+        assert_eq!(again["session_id"], session);
+        assert_eq!(again["execution_authorized"], false);
+        assert_eq!(again["resumed"], true);
+        assert!(again.get("claim").is_none());
+        assert_eq!(business_state(&admin).await, claimed);
+        if assigned {
+            check_conversation_handoff(&binary, &member, session).await;
+        }
+    }
+}
+
+async fn check_conversation_handoff(binary: &PathBuf, member: &Project, session: &str) {
+    let pickup = |thread| {
+        [
+            "pickup",
+            "--client",
+            "generic",
+            "--external-session",
+            thread,
+        ]
+    };
+    let first = cli_as(binary, member, B, &pickup("first"), 0).await;
+    assert_eq!(first["session_id"], session);
+    assert_eq!(first["companion_bound"], true);
+    let occupied = cli_as(binary, member, B, &pickup("second"), 1).await;
+    assert_eq!(occupied["code"], "SourceConflict");
+    native_cli(
+        binary,
+        member,
+        B,
+        &[
+            "client",
+            "progress",
+            "--client",
+            "generic",
+            "--external-session",
+            "first",
+            "--next-action",
+            "Run the integration checks",
+            "--open-loop",
+            "Verify the error case",
+            "--digest",
+            "Implemented the success case",
+        ],
+        0,
+    )
+    .await;
+    let first_finish = native_cli(
+        binary,
+        member,
+        B,
+        &["finish", "--summary", "Ready to check the integration"],
+        0,
+    )
+    .await;
+    assert_eq!(first_finish["local_binding_status"], "ended");
+    assert_eq!(first_finish["work_completed"], false);
+    let second = cli_as(binary, member, B, &pickup("second"), 0).await;
+    assert_eq!(second["session_id"], session);
+    assert_eq!(second["resumed"], true);
+    assert_eq!(
+        second["last_checkpoint"]["open_loops"],
+        json!(["Verify the error case"])
+    );
+    assert_eq!(second["last_checkpoint"]["historical"], true);
+    assert!(second.get("claim").is_none());
+    let continued = native_cli(
+        binary,
+        member,
+        B,
+        &["finish", "--summary", "Confirmed the existing change"],
+        0,
+    )
+    .await;
+    assert_eq!(continued["published"], true);
+    assert_eq!(continued["review_requested"], false);
+    let history = cli_as(binary, member, B, &["session", "inspect", session], 0).await;
+    let saved = &history["data"]["items"][0];
+    assert_eq!(saved["next_action"], "Run the integration checks");
+    assert_eq!(saved["open_loops"], json!(["Verify the error case"]));
+    for clear in [false, true] {
+        let mut args = vec![
+            "sync-checkpoint",
+            "--work",
+            second["work_id"].as_str().unwrap(),
+            "--session",
+            session,
+            "--summary",
+            "Rechecked the failed call",
+            "--next-action",
+            "Prepare for review",
+        ];
+        if clear {
+            args.push("--clear-open-loops");
+        }
+        cli_as(binary, member, B, &args, 0).await;
+        let refreshed = cli_as(binary, member, B, &["session", "inspect", session], 0).await;
+        let expected = if clear {
+            json!([])
+        } else {
+            json!(["Verify the error case"])
+        };
+        assert_eq!(refreshed["data"]["items"][0]["open_loops"], expected);
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "The process-owned database fixture stays guarded for this entire single-thread test runtime."
+)]
+async fn native_pickup_recovers_an_unclaimed_session_only_after_client_declaration() {
+    let binary = build_cli();
+    let (_guard, admin, _db, store) = setup().await;
+    enable_writes(&admin).await;
+    let commands = store.commands();
+    let server = start(store).await;
+    let project = project(&server);
+
+    let before = business_state(&admin).await;
+    let pending = cli(&binary, &project, &["pickup"], 0).await;
+    assert_eq!(pending["session_id"], "session-a");
+    assert_eq!(pending["guidance"]["code"], "declare_client");
+    assert_eq!(pending["execution_authorized"], false);
+    assert_eq!(business_state(&admin).await, before);
+
+    // The original host commits its declaration and stops before claiming.
+    let mut declaration = pending["guidance"]["action"]["command_base"].clone();
+    declaration["request_id"] = json!("identify-host");
+    declaration["args"]["client_info"] = json!({"product":"Fixture client"});
+    declaration["args"]["next_action"] = json!("Check assignment details");
+    declaration["args"]["open_loops"] = json!([]);
+    commands
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            serde_json::from_value(declaration).unwrap(),
+        )
+        .await
+        .unwrap();
+    let declared = business_state(&admin).await;
+    assert_eq!(declared["claims"], json!([]));
+
+    let taken = cli(&binary, &project, &["pickup"], 0).await;
+    assert_eq!(taken["session_id"], "session-a");
+    assert_eq!(taken["resumed"], true);
+    assert_eq!(taken["claim"]["receipt"]["op"], "task.claim_available");
+    assert_eq!(taken["execution_authorized"], false);
+    let claimed = business_state(&admin).await;
+    assert_eq!(claimed["sessions"], declared["sessions"]);
+    assert_eq!(claimed["claims"][0]["session_id"], "session-a");
 }
 
 #[tokio::test]

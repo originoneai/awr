@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
+#[path = "support/team_companion.rs"]
+mod team_companion;
+use team_companion::open_team_companion;
+
 fn awr() -> &'static str {
     env!("CARGO_BIN_EXE_awr")
 }
@@ -113,6 +117,8 @@ fn setup_personal_project(root: &Path) -> String {
 fn run_awr(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(awr());
     cmd.env("AWR_LOCAL_WEB", "0")
+        .env_remove("AWR_TEAM_BINDING_FILE")
+        .env_remove("AWR_MODE")
         .arg("--project")
         .arg(root)
         .args(args);
@@ -156,18 +162,41 @@ fn run_awr_hook(
     child.wait_with_output().unwrap()
 }
 
-fn spawn_command_server(
-    expected_requests: usize,
-) -> (
+fn checkpoint_receipt(body: &Value) -> Value {
+    json!({
+        "ok": true,
+        "op": body["op"],
+        "request_id": body["request_id"],
+        "work_id": body["work_id"],
+        "project_revision": "42",
+        "data": {
+            "session_id": body["args"]["session_id"],
+            "state": "active",
+            "session_version": "4"
+        }
+    })
+}
+
+type FinishServer = (
     String,
     mpsc::Receiver<(String, String, Value)>,
     thread::JoinHandle<()>,
-) {
+);
+
+fn spawn_finish_server(reply: impl Fn(&Value) -> Value + Send + 'static) -> FinishServer {
+    spawn_finish_server_with_session(None, 3, reply)
+}
+
+fn spawn_finish_server_with_session(
+    inspected: Option<Value>,
+    requests: usize,
+    reply: impl Fn(&Value) -> Value + Send + 'static,
+) -> FinishServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::channel();
     let handle = thread::spawn(move || {
-        for _ in 0..expected_requests {
+        for _ in 0..requests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
@@ -237,25 +266,21 @@ fn spawn_command_server(
                     "protocol_version": 1,
                     "project_revision": "41",
                     "data": {
-                        "items": [{
+                        "current_contract_hash": "a".repeat(64),
+                        "items": [inspected.clone().unwrap_or_else(|| json!({
                             "session_id": body["session_id"],
                             "state": "active",
                             "session_version": "3"
-                        }]
+                        }))]
                     }
                 })
             } else {
-                json!({
-                    "ok": true,
-                    "op": body["op"],
-                    "request_id": body["request_id"],
-                    "project_revision": "42",
-                    "data": {
-                        "session_id": body["args"]["session_id"],
-                        "session_version": "4"
-                    }
-                })
+                reply(&body)
             };
+            if resp.is_null() {
+                // Simulate a lost response after Team received the command.
+                continue;
+            }
             let bytes = serde_json::to_vec(&resp).unwrap();
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -337,6 +362,37 @@ fn awr_finish_dry_run_and_live_in_personal_mode() {
     .unwrap();
     assert_eq!(active_after_dry["sessions"].as_array().unwrap().len(), 1);
 
+    let context: Value = serde_json::from_slice(
+        &run_awr(
+            root,
+            &["context", "compile", "--session", &session_id, "--json"],
+            &[],
+        )
+        .stdout,
+    )
+    .unwrap();
+    let prior = run_awr(
+        root,
+        &[
+            "session",
+            "checkpoint",
+            "--session",
+            &session_id,
+            "--context-hash",
+            context["work_context"]["context_hash"].as_str().unwrap(),
+            "--digest",
+            "Reviewed the source list",
+            "--next-action",
+            "Run indexing twice",
+            "--open-loop",
+            "Confirm unchanged sources are skipped",
+            "--expected-revision",
+            &active_after_dry["project_revision"].to_string(),
+        ],
+        &[],
+    );
+    assert!(prior.status.success(), "{prior:?}");
+
     // 2. Live finish without locally_verified evidence closes session cleanly & reports awaiting_verification
     let live = run_awr(
         root,
@@ -352,6 +408,16 @@ fn awr_finish_dry_run_and_live_in_personal_mode() {
     assert_eq!(live_json["dry_run"], false);
     assert_eq!(live_json["closure_status"], "awaiting_verification");
     assert_eq!(live_json["session_status"], "ended");
+    let ended: Value = serde_json::from_slice(
+        &run_awr(root, &["session", "show", &session_id, "--json"], &[]).stdout,
+    )
+    .unwrap();
+    assert_eq!(ended["checkpoint"]["next_action"], "Run indexing twice");
+    assert_eq!(
+        live_json["open_loops"],
+        json!(["Confirm unchanged sources are skipped"])
+    );
+    assert_eq!(ended["checkpoint"]["open_loops"], live_json["open_loops"]);
     assert_eq!(live_json["commit_sha"], head_sha);
     assert!(live_json["checkpoint_id"].is_string());
     assert!(live_json["evidence_id"].is_string());
@@ -489,13 +555,7 @@ fn awr_finish_dry_run_and_live_in_personal_mode() {
     assert_eq!(work_show["work"]["status"], "completed");
 }
 
-#[test]
-fn awr_finish_dry_run_and_live_in_team_connected_mode() {
-    let dir = TempDir::new("team-finish");
-    let root = dir.path();
-    let head_sha = init_git_repo(root);
-    let (base_url, rx, server) = spawn_command_server(3);
-
+fn setup_finish_team(root: &Path, base_url: &str) {
     let awr_dir = root.join(".awr");
     fs::create_dir_all(awr_dir.join("team")).unwrap();
     let cred = awr_dir.join("team/dev.token");
@@ -513,6 +573,15 @@ fn awr_finish_dry_run_and_live_in_team_connected_mode() {
         .unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+fn awr_finish_dry_run_and_live_in_team_connected_mode() {
+    let dir = TempDir::new("team-finish");
+    let root = dir.path();
+    let head_sha = init_git_repo(root);
+    let (base_url, rx, server) = spawn_finish_server(checkpoint_receipt);
+    setup_finish_team(root, &base_url);
 
     // Bind local companion conversation
     let bind = run_awr(
@@ -537,6 +606,25 @@ fn awr_finish_dry_run_and_live_in_team_connected_mode() {
         "{}",
         String::from_utf8_lossy(&bind.stderr)
     );
+    let progress = run_awr(
+        root,
+        &[
+            "client",
+            "progress",
+            "--client",
+            "codex",
+            "--external-session",
+            "cx-finish-1",
+            "--next-action",
+            "Run the migration rehearsal",
+            "--open-loop",
+            "Check backup",
+            "--open-loop",
+            "Confirm rollback",
+        ],
+        &[],
+    );
+    assert!(progress.status.success(), "{progress:?}");
 
     // 1. Dry-run does not contact server
     let dry = run_awr(
@@ -561,6 +649,12 @@ fn awr_finish_dry_run_and_live_in_team_connected_mode() {
     assert_eq!(dry_json["published"], false);
     assert_eq!(dry_json["work"], "AWR-LC-001");
     assert_eq!(dry_json["commit_sha"], head_sha);
+    let expected_loops = json!(["Check backup", "Confirm rollback"]);
+    let preview_args = &dry_json["payload"]["args"];
+    assert_eq!(preview_args["next_action"], "Run the migration rehearsal");
+    assert_eq!(preview_args["open_loops"], expected_loops);
+    assert_eq!(preview_args["progress"]["phase"], "implementing");
+    assert!(rx.try_recv().is_err());
 
     // 2. Live finish publishes session.checkpoint with HEAD SHA and marks companion binding ended
     let live = run_awr(
@@ -581,6 +675,12 @@ fn awr_finish_dry_run_and_live_in_team_connected_mode() {
     let live_json: Value = serde_json::from_slice(&live.stdout).unwrap();
     assert_eq!(live_json["authority_mode"], "team_connected");
     assert_eq!(live_json["published"], true);
+    assert_eq!(live_json["closure_status"], "published");
+    assert_eq!(live_json["work_completed"], false);
+    assert_eq!(live_json["team_session_ended"], false);
+    assert_eq!(live_json["local_binding_status"], "ended");
+    assert_eq!(live_json["review_requested"], false);
+    assert_eq!(live_json["open_loops"], expected_loops);
     assert_eq!(live_json["binding"]["status"], "ended");
     assert!(
         live_json["binding"]["last_published_ref"]
@@ -613,7 +713,9 @@ fn awr_finish_dry_run_and_live_in_team_connected_mode() {
     assert_eq!(body["args"]["session_id"], "01J123456789ABCDEFGHJKMNPQ");
     assert_eq!(body["args"]["expected_session_version"], "3");
     assert_eq!(body["args"]["context_hash"], "b".repeat(64));
-    assert_eq!(body["args"]["progress"]["phase"], "ready_for_review");
+    assert_eq!(body["args"]["progress"]["phase"], "implementing");
+    assert_eq!(body["args"]["next_action"], preview_args["next_action"]);
+    assert_eq!(body["args"]["open_loops"], expected_loops);
     assert_eq!(
         body["args"]["progress"]["artifacts"],
         json!([{"label": "git_commit", "reference": head_sha}])
@@ -625,6 +727,297 @@ fn awr_finish_dry_run_and_live_in_team_connected_mode() {
             .contains("Shipped lifecycle enforcement")
     );
     server.join().unwrap();
+}
+
+#[test]
+fn awr_finish_needs_an_unambiguous_team_session_before_any_request() {
+    let dir = TempDir::new("team-finish-target");
+    let root = dir.path();
+    let (base_url, rx, server) =
+        spawn_finish_server(|body| json!({"receipt": checkpoint_receipt(body)}));
+    setup_finish_team(root, &base_url);
+    let store = open_team_companion(root);
+    let finish = |args: &[&str]| {
+        let mut cmd = vec!["finish", "--summary", "Rehearsed migration"];
+        cmd.extend_from_slice(args);
+        run_awr(root, &cmd, &[])
+    };
+    let direct = finish(&[
+        "--work",
+        "W",
+        "--session",
+        "remote-a",
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(direct.status.success(), "{direct:?}");
+    let direct: Value = serde_json::from_slice(&direct.stdout).unwrap();
+    assert_eq!(direct["payload"]["args"]["session_id"], "remote-a");
+    assert!(!finish(&["--work", "W"]).status.success());
+    assert!(rx.try_recv().is_err());
+
+    for (client, conversation, work, remote) in [
+        ("codex", "a", "W", Some("remote-a")),
+        ("claude", "b", "W", Some("remote-b")),
+        ("codex", "c", "X", None),
+    ] {
+        store
+            .upsert_binding(client, conversation, work, remote, "test")
+            .unwrap();
+    }
+    for selectors in [
+        &[][..],
+        &["--work", "W"],
+        &["--work", "W", "--session", "remote-missing"],
+        &["--work", "X", "--session", "remote-b"],
+        &["--work", "X"],
+        &["--session", "c"],
+        &["--work", "Y"],
+    ] {
+        for flags in [&["--dry-run"][..], &[]] {
+            let args = [selectors, flags].concat();
+            let rejected = finish(&args);
+            assert!(!rejected.status.success(), "{args:?} {rejected:?}");
+            assert!(
+                String::from_utf8_lossy(&rejected.stderr).contains("--session"),
+                "{args:?} {rejected:?}"
+            );
+            assert!(rx.try_recv().is_err(), "Team contacted for {args:?}");
+        }
+    }
+    assert_eq!(store.list_active_bindings().unwrap().len(), 3);
+    let selected = finish(&["--session", "remote-b", "--dry-run", "--json"]);
+    let selected: Value = serde_json::from_slice(&selected.stdout).unwrap();
+    assert_eq!(selected["work"], "W");
+    assert_eq!(selected["session_id"], "remote-b");
+    let live = finish(&["--work", "W", "--session", "a"]);
+    assert!(live.status.success(), "{live:?}");
+    let text = String::from_utf8(live.stdout).unwrap();
+    assert!(text.contains("Progress published"), "{text}");
+    assert!(text.contains("Team session remains open"), "{text}");
+    assert!(!text.contains("Finished"), "{text}");
+    for op in ["work.prepare", "session.inspect", "session.checkpoint"] {
+        let (_, _, body) = rx.recv().unwrap();
+        assert_eq!(body["op"], op);
+        assert_eq!(body["work_id"], "W");
+        assert_eq!(
+            body.get("session_id")
+                .unwrap_or(&body["args"]["session_id"]),
+            "remote-a"
+        );
+    }
+    server.join().unwrap();
+    assert_eq!(
+        store.get_binding("codex", "a").unwrap().unwrap().status,
+        "ended"
+    );
+    assert_eq!(
+        store.get_binding("claude", "b").unwrap().unwrap().status,
+        "active"
+    );
+}
+
+#[test]
+fn awr_finish_inherits_only_unspecified_fields_from_the_inspected_checkpoint() {
+    for (local_next, clear, expected_next, expected_loops) in [
+        (None, false, "Test failover", json!(["Confirm backup"])),
+        (
+            Some("Retry migration"),
+            false,
+            "Retry migration",
+            json!(["Confirm backup"]),
+        ),
+        (Some("Send report"), true, "Send report", json!([])),
+    ] {
+        let dir = TempDir::new("team-finish-inherit");
+        let root = dir.path();
+        let (base_url, rx, server) = spawn_finish_server_with_session(
+            Some(json!({
+                "session_id":"remote-a", "state":"active", "session_version":"17",
+                "checkpoint_id":"saved", "contract_hash":"a".repeat(64),
+                "contract_matches_current":true, "next_action":"Test failover",
+                "open_loops":["Confirm backup"]
+            })),
+            3,
+            checkpoint_receipt,
+        );
+        setup_finish_team(root, &base_url);
+        let store = open_team_companion(root);
+        store
+            .upsert_binding("codex", "new-chat", "W", Some("remote-a"), "test")
+            .unwrap();
+        if let Some(next) = local_next {
+            store
+                .update_progress("codex", "new-chat", next, None, &[], clear)
+                .unwrap();
+        }
+        let output = run_awr(
+            root,
+            &["finish", "--summary", "Rehearsed migration", "--json"],
+            &[],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        server.join().unwrap();
+        let calls: Vec<_> = rx.into_iter().map(|(_, _, body)| body).collect();
+        assert_eq!(calls[0]["op"], "work.prepare");
+        assert_eq!(calls[1]["op"], "session.inspect");
+        assert_eq!(calls[2]["op"], "session.checkpoint");
+        let args = &calls[2]["args"];
+        assert_eq!(args["session_id"], "remote-a");
+        assert_eq!(args["expected_session_version"], "17");
+        assert_eq!(args["next_action"], expected_next);
+        assert_eq!(args["open_loops"], expected_loops);
+        assert_eq!(result["open_loops"], args["open_loops"]);
+        assert_eq!(result["next_action"], args["next_action"]);
+    }
+}
+
+#[test]
+fn awr_finish_rejects_another_session_or_stale_checkpoint_before_writing() {
+    for (session, contract, current) in [
+        ("remote-b", "a", true),
+        ("remote-a", "c", false),
+        ("remote-a", "c", true),
+    ] {
+        let dir = TempDir::new("team-finish-stale");
+        let root = dir.path();
+        let (base_url, rx, server) = spawn_finish_server_with_session(
+            Some(json!({
+                "session_id":session, "state":"active", "session_version":"12",
+                "checkpoint_id":"prior", "contract_hash":contract.repeat(64),
+                "contract_matches_current":current, "next_action":"Check old contract",
+                "open_loops":["Check old scope"]
+            })),
+            2,
+            checkpoint_receipt,
+        );
+        setup_finish_team(root, &base_url);
+        let store = open_team_companion(root);
+        store
+            .upsert_binding("codex", "new-chat", "W", Some("remote-a"), "test")
+            .unwrap();
+        let output = run_awr(
+            root,
+            &["finish", "--summary", "Rehearsed migration", "--json"],
+            &[],
+        );
+        assert!(!output.status.success(), "{output:?}");
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["code"], "SourceConflict");
+        server.join().unwrap();
+        assert!(rx.into_iter().all(|(path, _, _)| path.ends_with("/query")));
+        assert_eq!(store.list_active_bindings().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn awr_finish_keeps_the_binding_active_if_team_does_not_confirm_this_checkpoint() {
+    for lost_response in [true, false] {
+        let dir = TempDir::new("team-finish-receipt");
+        let root = dir.path();
+        let (base_url, rx, server) = spawn_finish_server(move |body| {
+            if lost_response {
+                return Value::Null;
+            }
+            let mut receipt = checkpoint_receipt(body);
+            receipt["data"]["session_id"] = json!("different-session");
+            json!({"receipt": receipt})
+        });
+        setup_finish_team(root, &base_url);
+        let store = open_team_companion(root);
+        store
+            .upsert_binding("codex", "a", "W", Some("remote-a"), "test")
+            .unwrap();
+        let live = run_awr(
+            root,
+            &["finish", "--summary", "Rehearsed migration", "--json"],
+            &[],
+        );
+        assert!(!live.status.success(), "{live:?}");
+        let error: Value = serde_json::from_slice(&live.stderr).unwrap();
+        assert_eq!(
+            error["code"],
+            if lost_response {
+                "TeamTransport"
+            } else {
+                "TeamResponseInvalid"
+            }
+        );
+        server.join().unwrap();
+        let (_, _, command) = rx.into_iter().last().unwrap();
+        assert_eq!(command["op"], "session.checkpoint");
+        assert_eq!(error["details"]["request_id"], command["request_id"]);
+        assert_eq!(error["details"]["work"], command["work_id"]);
+        assert_eq!(
+            error["details"]["session_id"],
+            command["args"]["session_id"]
+        );
+        assert!(
+            error["details"]["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("command inspect")
+        );
+        let local = store.get_binding("codex", "a").unwrap().unwrap();
+        assert_eq!(local.status, "active");
+        assert!(local.last_published_ref.is_none());
+    }
+}
+
+#[test]
+fn awr_finish_does_not_close_a_conversation_updated_while_publishing() {
+    for rebind in [true, false] {
+        let dir = TempDir::new("team-finish-race");
+        let root = dir.path();
+        let path = root.to_path_buf();
+        let (base_url, _rx, server) = spawn_finish_server(move |body| {
+            assert_eq!(body["args"]["session_id"], "remote-a");
+            let other = open_team_companion(&path);
+            if rebind {
+                other
+                    .upsert_binding("codex", "a", "W", Some("remote-b"), "test")
+                    .unwrap();
+            } else {
+                other
+                    .update_progress(
+                        "codex",
+                        "a",
+                        "Test rollback",
+                        None,
+                        &["Confirm backup".into()],
+                        false,
+                    )
+                    .unwrap();
+            }
+            checkpoint_receipt(body)
+        });
+        setup_finish_team(root, &base_url);
+        let store = open_team_companion(root);
+        store
+            .upsert_binding("codex", "a", "W", Some("remote-a"), "test")
+            .unwrap();
+        let live = run_awr(
+            root,
+            &["finish", "--summary", "Rehearsed migration", "--json"],
+            &[],
+        );
+        assert!(live.status.success(), "{live:?}");
+        let published: Value = serde_json::from_slice(&live.stdout).unwrap();
+        assert_eq!(published["published"], true);
+        assert_eq!(published["local_binding_status"], "changed");
+        assert!(published["binding"].is_null());
+        server.join().unwrap();
+        let current = store.get_binding("codex", "a").unwrap().unwrap();
+        assert_eq!(current.status, "active");
+        assert!(current.last_published_ref.is_none());
+        if rebind {
+            assert_eq!(current.remote_session_id.as_deref(), Some("remote-b"));
+        } else {
+            assert_eq!(current.next_action.as_deref(), Some("Test rollback"));
+            assert_eq!(current.open_loops, ["Confirm backup"]);
+        }
+    }
 }
 
 #[test]

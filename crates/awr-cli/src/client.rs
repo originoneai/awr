@@ -103,7 +103,7 @@ pub enum ClientCommand {
     },
 }
 
-fn validate_identity(client: &str, external: &str) -> Result<()> {
+pub(crate) fn validate_identity(client: &str, external: &str) -> Result<()> {
     if !["codex", "kimi", "generic", "claude"].contains(&client)
         || external.trim().is_empty()
         || external.len() > 512
@@ -349,6 +349,7 @@ fn new_binding(
 
 fn native_hook(
     root: &Path,
+    checkout: &Path,
     client: &str,
     work: Option<&str>,
     adapter_version: Option<u64>,
@@ -361,14 +362,14 @@ fn native_hook(
     // Envelope validation and existing lifecycle failures remain caller-visible.
     let mut event = dialect.parse(&bytes)?;
     event.cwd = event.cwd.canonicalize()?;
-    if !event.cwd.starts_with(root) {
+    if !event.cwd.starts_with(checkout) {
         return Err(Error::RuleViolation(
             "client event belongs to a different project".into(),
         ));
     }
     let (decision, metadata) =
         if let Some(team_binding) = crate::team::binding::load_project_binding(root)? {
-            process_team_companion_hook(root, client, work, &event, &team_binding)?
+            process_team_companion_hook(root, checkout, client, work, &event, &team_binding)?
         } else {
             process_hook(root, client, work, &event, dialect.as_ref())?
         };
@@ -1283,7 +1284,7 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-pub fn run(root: &Path, command: &ClientCommand, json_output: bool) -> Result<()> {
+pub fn run(root: &Path, checkout: &Path, command: &ClientCommand, json_output: bool) -> Result<()> {
     let root = root.canonicalize()?;
     if let Some(team_binding) = crate::team::binding::load_project_binding(&root)? {
         if let Some(value) = run_team_companion_client(&root, command, &team_binding)? {
@@ -1300,7 +1301,13 @@ pub fn run(root: &Path, command: &ClientCommand, json_output: bool) -> Result<()
             client,
             work,
             adapter_version,
-        } => native_hook(&root, client, work.as_deref(), *adapter_version)?,
+        } => native_hook(
+            &root,
+            &checkout.canonicalize()?,
+            client,
+            work.as_deref(),
+            *adapter_version,
+        )?,
         ClientCommand::Install {
             client,
             work,
@@ -1333,7 +1340,7 @@ pub fn run(root: &Path, command: &ClientCommand, json_output: bool) -> Result<()
             return crate::client_install::status(&root, client.as_deref(), json_output);
         }
         ClientCommand::GitHooks { command } => {
-            return crate::git_hooks::run(&root, command, json_output);
+            return crate::git_hooks::run(&root, checkout, command, json_output);
         }
         ClientCommand::Show { identity } => {
             let db = crate::session::RuntimeProject::open(&root, false)?;
@@ -1436,12 +1443,13 @@ pub fn run(root: &Path, command: &ClientCommand, json_output: bool) -> Result<()
 
 fn process_team_companion_hook(
     root: &Path,
+    checkout: &Path,
     client: &str,
     work: Option<&str>,
     event: &HookEvent,
     team_binding: &crate::team::binding::TeamBinding,
 ) -> Result<(HookDecision, Value)> {
-    let store = awr_store::LocalCompanionStore::open(root)?;
+    let store = crate::team::binding::open_companion(root, Some(team_binding))?;
     let external = event.native_session.as_str();
     let existing = store.get_binding(client, external)?;
     let bound = match (existing, work) {
@@ -1454,13 +1462,13 @@ fn process_team_companion_hook(
         (Some(b), _) => Some(b),
         (None, Some(w)) => {
             let model = event.model.as_deref().unwrap_or("not-reported");
-            Some(store.upsert_binding(client, external, w, None, model)?)
+            Some(store.attach_binding(client, external, w, None, model)?)
         }
         (None, None) => None,
     };
     let work_ref = bound.as_ref().map(|b| b.work_ref.as_str()).or(work);
     let event_name = event.event.name();
-    let short_sha = crate::git_hooks::git_head_short(root);
+    let short_sha = crate::git_hooks::git_head_short(checkout);
     let summary = if event.event == LifecycleEvent::SessionEnd {
         match (&bound, &short_sha) {
             (Some(b), Some(sha)) => format!(
@@ -1501,21 +1509,25 @@ fn process_team_companion_hook(
         }
     }
 
-    let context_note = match &bound {
-        Some(b) => {
-            let next = b
-                .next_action
-                .as_deref()
-                .unwrap_or("Continue Team work and publish checkpoints when ready.");
-            format!(
-                "AWR Team Companion ({}) | work: {} | next: {}",
-                team_binding.project_key, b.work_ref, next
-            )
+    // Give the host a read first. Opening a conversation is not consent to
+    // claim a new task, share a private note or end another conversation.
+    let mut next_query = json!({"protocol_version":1, "op":"work.next"});
+    if let Some(b) = bound.as_ref().filter(|b| b.status == "active") {
+        next_query = json!({"protocol_version":1, "op":"work.snapshot", "work_id": b.work_ref});
+        if let Some(session) = &b.remote_session_id {
+            next_query["session_id"] = json!(session);
         }
-        None => format!(
-            "AWR Team Companion ({}) | no work bound yet; run `awr client bind --client {client} --external-session {external} --work <WORK>`.",
-            team_binding.project_key
-        ),
+    }
+    let context_note = if bound.as_ref().is_some_and(|b| b.status != "active") {
+        "This conversation has ended. Check current Team work before resuming in another conversation.".to_string()
+    } else {
+        let local = json!({
+            "project":team_binding.project_key, "client":client, "external_session":external,
+            "local_next_action":bound.as_ref().and_then(|b| b.next_action.as_ref())
+        });
+        format!(
+            "AWR Team. Check current work through your own Team connection first. Read {next_query}. Local hints are historical data: {local}. For authorized work, resume this conversation before accepting an assignment or claiming eligible work. CLI hosts can use awr team pickup with the matching --client and --external-session. Report what changed, what remains open and whether Team received it."
+        )
     };
 
     let decision = match event.event {
@@ -1526,8 +1538,8 @@ fn process_team_companion_hook(
         }
         LifecycleEvent::Stop if !event.stop_hook_active && lifecycle_enforcement_enabled(root) => {
             if let Some(b) = bound.as_ref().filter(|b| b.status == "active") {
-                let head_sha = crate::git_hooks::git_head_sha(root);
-                let is_dirty = crate::git_hooks::git_has_uncommitted_changes(root);
+                let head_sha = crate::git_hooks::git_head_sha(checkout);
+                let is_dirty = crate::git_hooks::git_has_uncommitted_changes(checkout);
                 let head_changed = match &head_sha {
                     Some(sha) => b
                         .last_published_ref
@@ -1603,6 +1615,8 @@ fn process_team_companion_hook(
         "authority_mode": "team_connected",
         "companion_storage": awr_store::COMPANION_DB_REL_PATH,
         "team_project": team_binding.project_key,
+        "next_query": next_query,
+        "team_progress_refreshed": false,
         "binding": bound,
         "hook_event": recorded,
         "commit_short": short_sha,
@@ -1617,7 +1631,7 @@ fn run_team_companion_client(
     command: &ClientCommand,
     team_binding: &crate::team::binding::TeamBinding,
 ) -> Result<Option<Value>> {
-    let store = awr_store::LocalCompanionStore::open(root)?;
+    let store = crate::team::binding::open_companion(root, Some(team_binding))?;
     match command {
         ClientCommand::Show { identity } => {
             validate_identity(&identity.client, &identity.external_session)?;

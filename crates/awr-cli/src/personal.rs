@@ -1,5 +1,5 @@
+use crate::team::binding;
 use awr_core::{Error, Result};
-use awr_store::LocalCompanionStore;
 use clap::Subcommand;
 use serde_json::json;
 use std::path::Path;
@@ -19,7 +19,9 @@ pub enum PersonalCommand {
         #[arg(long, default_value = "task")]
         kind: String,
     },
-    /// List private local items stored in .awr/local-companion.db.
+    /// List private local items for this binding.
+    ///
+    /// Older items without a binding remain available with AWR_MODE=personal.
     List {
         #[arg(long)]
         work: Option<String>,
@@ -35,7 +37,8 @@ pub enum PersonalCommand {
 
 pub fn run(root: &Path, command: &PersonalCommand, json_output: bool) -> Result<()> {
     let root = root.canonicalize()?;
-    let store = LocalCompanionStore::open(&root)?;
+    let binding = binding::load_project_binding(&root)?;
+    let store = binding::open_companion(&root, binding.as_ref())?;
     match command {
         PersonalCommand::Add {
             title,

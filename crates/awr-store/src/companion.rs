@@ -1,5 +1,5 @@
 use awr_core::{Error, Id, Result, now_millis};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
@@ -19,6 +19,8 @@ pub struct CompanionClientBinding {
     pub next_action: Option<String>,
     pub digest: Option<String>,
     pub open_loops: Vec<String>,
+    #[serde(default)]
+    pub open_loops_explicit: bool,
     pub last_published_at: Option<i64>,
     pub last_published_ref: Option<String>,
     pub created_at: i64,
@@ -50,6 +52,20 @@ pub struct CompanionSummary {
 
 pub struct LocalCompanionStore {
     conn: Connection,
+    team_scope: Option<String>,
+}
+
+fn binding_error(error: rusqlite::Error) -> Error {
+    match error {
+        rusqlite::Error::SqliteFailure(ref e, _)
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+        {
+            Error::SourceConflict(
+                "This Team session is already linked to another active conversation. Continue there or finish that conversation first.".into(),
+            )
+        }
+        _ => Error::Storage(error.to_string()),
+    }
 }
 
 impl LocalCompanionStore {
@@ -87,6 +103,29 @@ impl LocalCompanionStore {
                  updated_at INTEGER NOT NULL,
                  PRIMARY KEY (client, external_session)
              );
+             -- Historical bindings contain no verified profile. Leave them intact;
+             -- only an explicit bind in the current profile can establish ownership.
+             CREATE TABLE IF NOT EXISTS companion_team_bindings (
+                 profile TEXT NOT NULL,
+                 client TEXT NOT NULL,
+                 external_session TEXT NOT NULL,
+                 work_ref TEXT NOT NULL,
+                 remote_session_id TEXT,
+                 model TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'active',
+                 next_action TEXT,
+                 digest TEXT,
+                 open_loops_json TEXT NOT NULL DEFAULT '[]',
+                 open_loops_explicit INTEGER NOT NULL DEFAULT 0,
+                 last_published_at INTEGER,
+                 last_published_ref TEXT,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (profile, client, external_session)
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS companion_active_team_session
+                 ON companion_team_bindings(profile, remote_session_id)
+                 WHERE status = 'active' AND remote_session_id IS NOT NULL;
              CREATE TABLE IF NOT EXISTS companion_notes (
                  id TEXT PRIMARY KEY,
                  work_ref TEXT,
@@ -98,8 +137,35 @@ impl LocalCompanionStore {
                  created_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL
              );
+             -- Keep scoped notes out of the table read by older clients.
+             CREATE TABLE IF NOT EXISTS companion_team_notes (
+                 id TEXT PRIMARY KEY,
+                 work_ref TEXT,
+                 kind TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 body TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL DEFAULT 'open',
+                 promoted_ref TEXT,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 note_scope TEXT NOT NULL
+             );
+             CREATE TEMP VIEW all_companion_notes AS
+                 SELECT id, work_ref, kind, title, body, status, promoted_ref, created_at, updated_at, NULL AS note_scope FROM companion_notes
+                 UNION ALL
+                 SELECT id, work_ref, kind, title, body, status, promoted_ref, created_at, updated_at, note_scope FROM companion_team_notes;
              CREATE TABLE IF NOT EXISTS companion_hook_events (
                  id TEXT PRIMARY KEY,
+                 client TEXT NOT NULL,
+                 external_session TEXT NOT NULL,
+                 event_kind TEXT NOT NULL,
+                 work_ref TEXT,
+                 summary TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS companion_team_hook_events (
+                 id TEXT PRIMARY KEY,
+                 profile TEXT NOT NULL,
                  client TEXT NOT NULL,
                  external_session TEXT NOT NULL,
                  event_kind TEXT NOT NULL,
@@ -109,7 +175,19 @@ impl LocalCompanionStore {
              );",
         )
         .map_err(|e| Error::Storage(format!("initializing local companion schema: {e}")))?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            team_scope: None,
+        })
+    }
+
+    pub fn with_team_scope(mut self, scope: String) -> Self {
+        self.team_scope = Some(scope);
+        self
+    }
+
+    fn profile(&self) -> &str {
+        self.team_scope.as_deref().unwrap_or_default()
     }
 
     pub fn summary_if_exists(project_root: &Path) -> Result<CompanionSummary> {
@@ -132,40 +210,32 @@ impl LocalCompanionStore {
         let active_bindings: i64 = self
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM companion_client_bindings WHERE status = 'active'",
-                [],
+                "SELECT COUNT(*) FROM companion_team_bindings
+                 WHERE status = 'active' AND (?1 IS NULL OR profile = ?1)",
+                [&self.team_scope],
                 |r| r.get(0),
             )
             .map_err(|e| Error::Storage(e.to_string()))?;
-        let open_notes: i64 = self
+        // Project-wide status only needs counts, never the contents of other profiles.
+        let (open_notes, done_notes, promoted_notes): (i64, i64, i64) = self
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM companion_notes WHERE status = 'open'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| Error::Storage(e.to_string()))?;
-        let done_notes: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM companion_notes WHERE status = 'done'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| Error::Storage(e.to_string()))?;
-        let promoted_notes: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM companion_notes WHERE status = 'promoted'",
-                [],
-                |r| r.get(0),
+                "SELECT COUNT(*) FILTER (WHERE status = 'open'),
+                        COUNT(*) FILTER (WHERE status = 'done'),
+                        COUNT(*) FILTER (WHERE status = 'promoted')
+                 FROM all_companion_notes WHERE ?1 IS NULL OR note_scope = ?1",
+                [&self.team_scope],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(|e| Error::Storage(e.to_string()))?;
         let hook_events: i64 = self
             .conn
-            .query_row("SELECT COUNT(*) FROM companion_hook_events", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(*) FROM companion_team_hook_events
+                 WHERE ?1 IS NULL OR profile = ?1",
+                [&self.team_scope],
+                |r| r.get(0),
+            )
             .map_err(|e| Error::Storage(e.to_string()))?;
         Ok(CompanionSummary {
             db_exists: true,
@@ -177,6 +247,8 @@ impl LocalCompanionStore {
         })
     }
 
+    /// Explicit local binding may redirect the conversation to another session on
+    /// the same work. Automatic pickup may only attach a previously unset session.
     pub fn upsert_binding(
         &self,
         client: &str,
@@ -185,36 +257,87 @@ impl LocalCompanionStore {
         remote_session_id: Option<&str>,
         model: &str,
     ) -> Result<CompanionClientBinding> {
+        self.write_binding(
+            client,
+            external_session,
+            work_ref,
+            remote_session_id,
+            model,
+            true,
+        )
+    }
+
+    pub fn attach_binding(
+        &self,
+        client: &str,
+        external_session: &str,
+        work_ref: &str,
+        remote_session_id: Option<&str>,
+        model: &str,
+    ) -> Result<CompanionClientBinding> {
+        self.write_binding(
+            client,
+            external_session,
+            work_ref,
+            remote_session_id,
+            model,
+            false,
+        )
+    }
+
+    fn write_binding(
+        &self,
+        client: &str,
+        external_session: &str,
+        work_ref: &str,
+        remote_session_id: Option<&str>,
+        model: &str,
+        allow_rebind: bool,
+    ) -> Result<CompanionClientBinding> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(binding_error)?;
         let now = now_millis()?;
         if let Some(existing) = self.get_binding(client, external_session)? {
-            if existing.work_ref != work_ref {
-                return Err(Error::SourceConflict(format!(
-                    "local companion conversation ({client}, {external_session}) is already bound to work {}; start a new conversation to switch work",
-                    existing.work_ref
-                )));
+            if existing.work_ref != work_ref || existing.status != "active" {
+                return Err(Error::SourceConflict(
+                    "This conversation belongs to another or closed task. Start a new conversation to switch work.".into(),
+                ));
             }
-            let next_remote = remote_session_id
-                .map(str::to_owned)
-                .or(existing.remote_session_id);
-            self.conn
-                .execute(
-                    "UPDATE companion_client_bindings SET remote_session_id = ?1, model = ?2, updated_at = ?3 WHERE client = ?4 AND external_session = ?5",
-                    params![next_remote, model, now, client, external_session],
-                )
-                .map_err(|e| Error::Storage(e.to_string()))?;
-            return self
-                .get_binding(client, external_session)?
-                .ok_or_else(|| Error::NotFound("local companion binding".into()));
+            let changed_session = existing
+                .remote_session_id
+                .as_deref()
+                .zip(remote_session_id)
+                .is_some_and(|(old, new)| old != new);
+            if changed_session && !allow_rebind {
+                return Err(Error::SourceConflict(
+                    "This conversation already has a different Team session. Check its binding before continuing.".into(),
+                ));
+            }
+            tx.execute(
+                "UPDATE companion_team_bindings
+                 SET remote_session_id = COALESCE(?1, remote_session_id), model = ?2, updated_at = ?3,
+                     next_action = CASE WHEN ?4 THEN NULL ELSE next_action END,
+                     digest = CASE WHEN ?4 THEN NULL ELSE digest END,
+                     open_loops_json = CASE WHEN ?4 THEN '[]' ELSE open_loops_json END,
+                     open_loops_explicit = CASE WHEN ?4 THEN 0 ELSE open_loops_explicit END,
+                     last_published_at = CASE WHEN ?4 THEN NULL ELSE last_published_at END,
+                     last_published_ref = CASE WHEN ?4 THEN NULL ELSE last_published_ref END
+                 WHERE profile = ?5 AND client = ?6 AND external_session = ?7",
+                params![remote_session_id, model, now, changed_session, self.profile(), client, external_session],
+            ).map_err(binding_error)?;
+        } else {
+            tx.execute(
+                "INSERT INTO companion_team_bindings
+                 (profile, client, external_session, work_ref, remote_session_id, model, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![self.profile(), client, external_session, work_ref, remote_session_id, model, now],
+            ).map_err(binding_error)?;
         }
-        self.conn
-            .execute(
-                "INSERT INTO companion_client_bindings (client, external_session, work_ref, remote_session_id, model, status, open_loops_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'active', '[]', ?6, ?6)",
-                params![client, external_session, work_ref, remote_session_id, model, now],
-            )
-            .map_err(|e| Error::Storage(e.to_string()))?;
-        self.get_binding(client, external_session)?
-            .ok_or_else(|| Error::NotFound("local companion binding".into()))
+        let result = self
+            .get_binding(client, external_session)?
+            .ok_or_else(|| Error::NotFound("local companion binding".into()))?;
+        tx.commit().map_err(binding_error)?;
+        Ok(result)
     }
 
     pub fn get_binding(
@@ -224,9 +347,9 @@ impl LocalCompanionStore {
     ) -> Result<Option<CompanionClientBinding>> {
         self.conn
             .query_row(
-                "SELECT client, external_session, work_ref, remote_session_id, model, status, next_action, digest, open_loops_json, last_published_at, last_published_ref, created_at, updated_at
-                 FROM companion_client_bindings WHERE client = ?1 AND external_session = ?2",
-                params![client, external_session],
+                "SELECT client, external_session, work_ref, remote_session_id, model, status, next_action, digest, open_loops_json, last_published_at, last_published_ref, created_at, updated_at, open_loops_explicit
+                 FROM companion_team_bindings WHERE client = ?1 AND external_session = ?2 AND profile = ?3",
+                params![client, external_session, self.profile()],
                 Self::row_to_binding,
             )
             .optional()
@@ -242,82 +365,112 @@ impl LocalCompanionStore {
         open_loops: &[String],
         clear_open_loops: bool,
     ) -> Result<CompanionClientBinding> {
-        let existing = self
-            .get_binding(client, external_session)?
-            .ok_or_else(|| {
-                Error::NotFound(format!(
-                    "local companion client binding for ({client}, {external_session}); run `awr client bind` first"
-                ))
-            })?;
-        let now = now_millis()?;
-        let new_loops: Vec<String> = if clear_open_loops {
-            Vec::new()
-        } else if !open_loops.is_empty() {
-            open_loops.to_vec()
+        let loops = if clear_open_loops {
+            Some("[]".to_owned())
+        } else if open_loops.is_empty() {
+            None
         } else {
-            existing.open_loops
+            Some(serde_json::to_string(open_loops)?)
         };
-        let new_digest = digest.map(str::to_owned).or(existing.digest);
-        let loops_json =
-            serde_json::to_string(&new_loops).map_err(|e| Error::Storage(e.to_string()))?;
         self.conn
-            .execute(
-                "UPDATE companion_client_bindings SET next_action = ?1, digest = ?2, open_loops_json = ?3, updated_at = ?4 WHERE client = ?5 AND external_session = ?6",
-                params![next_action, new_digest, loops_json, now, client, external_session],
+            .query_row(
+                "UPDATE companion_team_bindings
+                 SET next_action = ?1, digest = COALESCE(?2, digest),
+                     open_loops_json = COALESCE(?3, open_loops_json),
+                     open_loops_explicit = open_loops_explicit OR ?3 IS NOT NULL, updated_at = ?4
+                 WHERE client = ?5 AND external_session = ?6 AND profile = ?7 AND status = 'active'
+                 RETURNING client, external_session, work_ref, remote_session_id, model, status,
+                           next_action, digest, open_loops_json, last_published_at, last_published_ref,
+                           created_at, updated_at, open_loops_explicit",
+                params![
+                    next_action,
+                    digest,
+                    loops,
+                    now_millis()?,
+                    client,
+                    external_session,
+                    self.profile()
+                ],
+                Self::row_to_binding,
             )
-            .map_err(|e| Error::Storage(e.to_string()))?;
-        self.get_binding(client, external_session)?
-            .ok_or_else(|| Error::NotFound("local companion binding".into()))
+            .optional()
+            .map_err(binding_error)?
+            .ok_or_else(|| {
+                Error::NotFound("active local conversation; run `awr client bind` first".into())
+            })
     }
 
     pub fn mark_binding_published(
         &self,
-        client: &str,
-        external_session: &str,
-        remote_session_id: &str,
+        binding: &CompanionClientBinding,
         published_ref: &str,
-    ) -> Result<CompanionClientBinding> {
-        let now = now_millis()?;
-        self.conn
-            .execute(
-                "UPDATE companion_client_bindings SET remote_session_id = ?1, last_published_at = ?2, last_published_ref = ?3, updated_at = ?2 WHERE client = ?4 AND external_session = ?5",
-                params![remote_session_id, now, published_ref, client, external_session],
-            )
-            .map_err(|e| Error::Storage(e.to_string()))?;
-        self.get_binding(client, external_session)?
-            .ok_or_else(|| Error::NotFound("local companion binding".into()))
+    ) -> Result<Option<CompanionClientBinding>> {
+        self.record_binding_receipt(binding, published_ref, false)
     }
 
     pub fn mark_binding_finished(
         &self,
-        client: &str,
-        external_session: &str,
-        remote_session_id: &str,
+        binding: &CompanionClientBinding,
         published_ref: &str,
-    ) -> Result<CompanionClientBinding> {
+    ) -> Result<Option<CompanionClientBinding>> {
+        self.record_binding_receipt(binding, published_ref, true)
+    }
+
+    /// A checkpoint receipt applies only to the conversation snapshot that was published.
+    /// Return None if a concurrent bind, progress update or finish replaced that snapshot.
+    fn record_binding_receipt(
+        &self,
+        binding: &CompanionClientBinding,
+        published_ref: &str,
+        end_conversation: bool,
+    ) -> Result<Option<CompanionClientBinding>> {
         let now = now_millis()?;
+        // Check the progress itself as well: two updates can share a millisecond.
         self.conn
-            .execute(
-                "UPDATE companion_client_bindings SET remote_session_id = ?1, status = 'ended', last_published_at = ?2, last_published_ref = ?3, updated_at = ?2 WHERE client = ?4 AND external_session = ?5",
-                params![remote_session_id, now, published_ref, client, external_session],
+            .query_row(
+                "UPDATE companion_team_bindings
+                 SET status = CASE WHEN ?14 THEN 'ended' ELSE 'active' END, last_published_at = ?1, last_published_ref = ?2, updated_at = ?1
+                 WHERE client = ?3 AND external_session = ?4 AND status = 'active'
+                   AND work_ref = ?5 AND remote_session_id = ?6 AND updated_at = ?7
+                   AND next_action IS ?8 AND digest IS ?9 AND open_loops_json = ?10
+                   AND last_published_ref IS ?11 AND open_loops_explicit = ?12 AND profile = ?13
+                 RETURNING client, external_session, work_ref, remote_session_id, model, status,
+                           next_action, digest, open_loops_json, last_published_at, last_published_ref,
+                           created_at, updated_at, open_loops_explicit",
+                params![
+                    now,
+                    published_ref,
+                    binding.client,
+                    binding.external_session,
+                    binding.work_ref,
+                    binding.remote_session_id,
+                    binding.updated_at,
+                    binding.next_action,
+                    binding.digest,
+                    serde_json::to_string(&binding.open_loops)?,
+                    binding.last_published_ref,
+                    binding.open_loops_explicit,
+                    self.profile(),
+                    end_conversation,
+                ],
+                Self::row_to_binding,
             )
-            .map_err(|e| Error::Storage(e.to_string()))?;
-        self.get_binding(client, external_session)?
-            .ok_or_else(|| Error::NotFound("local companion binding".into()))
+            .optional()
+            .map_err(|e| Error::Storage(e.to_string()))
     }
 
     pub fn list_active_bindings(&self) -> Result<Vec<CompanionClientBinding>> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT client, external_session, work_ref, remote_session_id, model, status, next_action, digest, open_loops_json, last_published_at, last_published_ref, created_at, updated_at
-                 FROM companion_client_bindings
-                 WHERE status = 'active'
+                "SELECT client, external_session, work_ref, remote_session_id, model, status, next_action, digest, open_loops_json, last_published_at, last_published_ref, created_at, updated_at, open_loops_explicit
+                 FROM companion_team_bindings
+                 WHERE status = 'active' AND profile = ?1
                  ORDER BY updated_at DESC",
             )
             .map_err(|e| Error::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map([], Self::row_to_binding)
+            .query_map([self.profile()], Self::row_to_binding)
             .map_err(|e| Error::Storage(e.to_string()))?;
         let mut out = Vec::new();
         for row in rows {
@@ -336,9 +489,9 @@ impl LocalCompanionStore {
         let count: i64 = self
             .conn
             .query_row(
-                "SELECT COUNT(*) FROM companion_hook_events
-                 WHERE client = ?1 AND external_session = ?2 AND event_kind = ?3 AND INSTR(summary, ?4) > 0",
-                params![client, external_session, event_kind, summary_contains],
+                "SELECT COUNT(*) FROM companion_team_hook_events
+                 WHERE client = ?1 AND external_session = ?2 AND event_kind = ?3 AND INSTR(summary, ?4) > 0 AND profile = ?5",
+                params![client, external_session, event_kind, summary_contains, self.profile()],
                 |r| r.get(0),
             )
             .map_err(|e| Error::Storage(e.to_string()))?;
@@ -357,9 +510,9 @@ impl LocalCompanionStore {
         let now = now_millis()?;
         self.conn
             .execute(
-                "INSERT INTO companion_hook_events (id, client, external_session, event_kind, work_ref, summary, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![id, client, external_session, event_kind, work_ref, summary, now],
+                "INSERT INTO companion_team_hook_events (id, client, external_session, event_kind, work_ref, summary, created_at, profile)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, client, external_session, event_kind, work_ref, summary, now, self.profile()],
             )
             .map_err(|e| Error::Storage(e.to_string()))?;
         Ok(json!({
@@ -393,13 +546,20 @@ impl LocalCompanionStore {
         }
         let id = Id::new().to_string();
         let now = now_millis()?;
-        self.conn
-            .execute(
+        if let Some(scope) = &self.team_scope {
+            self.conn.execute(
+                "INSERT INTO companion_team_notes (id, work_ref, kind, title, body, created_at, updated_at, note_scope)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+                params![id, work_ref, kind, title, body, now, scope],
+            )
+        } else {
+            self.conn.execute(
                 "INSERT INTO companion_notes (id, work_ref, kind, title, body, status, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6, ?6)",
                 params![id, work_ref, kind, title, body, now],
             )
-            .map_err(|e| Error::Storage(e.to_string()))?;
+        }
+        .map_err(|e| Error::Storage(e.to_string()))?;
         self.get_note(&id)?
             .ok_or_else(|| Error::NotFound("personal item".into()))
     }
@@ -408,8 +568,8 @@ impl LocalCompanionStore {
         self.conn
             .query_row(
                 "SELECT id, work_ref, kind, title, body, status, promoted_ref, created_at, updated_at
-                 FROM companion_notes WHERE id = ?1",
-                params![id],
+                 FROM all_companion_notes WHERE id = ?1 AND note_scope IS ?2",
+                params![id, self.team_scope],
                 Self::row_to_note,
             )
             .optional()
@@ -425,14 +585,18 @@ impl LocalCompanionStore {
             .conn
             .prepare(
                 "SELECT id, work_ref, kind, title, body, status, promoted_ref, created_at, updated_at
-                 FROM companion_notes
+                 FROM all_companion_notes
                  WHERE (?1 IS NULL OR work_ref = ?1)
                    AND (?2 IS NULL OR status = ?2)
+                   AND note_scope IS ?3
                  ORDER BY updated_at DESC, id DESC",
             )
             .map_err(|e| Error::Storage(e.to_string()))?;
         let rows = stmt
-            .query_map(params![work_ref, status], Self::row_to_note)
+            .query_map(
+                params![work_ref, status, self.team_scope],
+                Self::row_to_note,
+            )
             .map_err(|e| Error::Storage(e.to_string()))?;
         let mut out = Vec::new();
         for row in rows {
@@ -442,30 +606,33 @@ impl LocalCompanionStore {
     }
 
     pub fn mark_note_done(&self, id: &str) -> Result<CompanionNote> {
-        let now = now_millis()?;
-        let changed = self
-            .conn
-            .execute(
-                "UPDATE companion_notes SET status = 'done', updated_at = ?1 WHERE id = ?2",
-                params![now, id],
-            )
-            .map_err(|e| Error::Storage(e.to_string()))?;
-        if changed == 0 {
-            return Err(Error::NotFound(format!("personal item {id}")));
-        }
-        self.get_note(id)?
-            .ok_or_else(|| Error::NotFound(format!("personal item {id}")))
+        self.update_note_status(id, "done", None)
     }
 
     pub fn mark_note_promoted(&self, id: &str, promoted_ref: &str) -> Result<CompanionNote> {
+        self.update_note_status(id, "promoted", Some(promoted_ref))
+    }
+
+    fn update_note_status(
+        &self,
+        id: &str,
+        status: &str,
+        promoted_ref: Option<&str>,
+    ) -> Result<CompanionNote> {
         let now = now_millis()?;
-        let changed = self
-            .conn
-            .execute(
-                "UPDATE companion_notes SET status = 'promoted', promoted_ref = ?1, updated_at = ?2 WHERE id = ?3",
-                params![promoted_ref, now, id],
+        let changed = if let Some(scope) = &self.team_scope {
+            self.conn.execute(
+                "UPDATE companion_team_notes SET status = ?1, promoted_ref = COALESCE(?2, promoted_ref), updated_at = ?3
+                 WHERE id = ?4 AND note_scope = ?5",
+                params![status, promoted_ref, now, id, scope],
             )
-            .map_err(|e| Error::Storage(e.to_string()))?;
+        } else {
+            self.conn.execute(
+                "UPDATE companion_notes SET status = ?1, promoted_ref = COALESCE(?2, promoted_ref), updated_at = ?3 WHERE id = ?4",
+                params![status, promoted_ref, now, id],
+            )
+        }
+        .map_err(|e| Error::Storage(e.to_string()))?;
         if changed == 0 {
             return Err(Error::NotFound(format!("personal item {id}")));
         }
@@ -486,6 +653,7 @@ impl LocalCompanionStore {
             next_action: row.get(6)?,
             digest: row.get(7)?,
             open_loops,
+            open_loops_explicit: row.get(13)?,
             last_published_at: row.get(9)?,
             last_published_ref: row.get(10)?,
             created_at: row.get(11)?,

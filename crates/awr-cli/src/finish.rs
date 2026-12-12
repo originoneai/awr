@@ -1,10 +1,10 @@
-use crate::cli_failure::CliResult;
+use crate::cli_failure::{CliFailure, CliResult};
 use crate::git_hooks::git_head_sha;
 use crate::query::QueryProject;
 use awr_context::{BootstrapRequest, bootstrap};
 use awr_core::*;
 use awr_runtime::Runtime;
-use awr_store::LocalCompanionStore;
+use awr_store::{CompanionClientBinding, LocalCompanionStore};
 use clap::Args;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -12,19 +12,19 @@ use std::str::FromStr;
 
 #[derive(Debug, Args)]
 pub struct FinishArgs {
-    /// Work item key to close (auto-resolved from active session or companion binding if omitted).
+    /// Work to summarize (inferred from a unique active session or companion binding).
     #[arg(long)]
     pub work: Option<String>,
-    /// Active session ID (auto-resolved if omitted).
+    /// Active session ID. A bound conversation ID also selects its Team session.
     #[arg(long)]
     pub session: Option<String>,
     /// Concise summary of what was accomplished and verified.
     #[arg(long)]
     pub summary: String,
-    /// Optional explicit completion/closure reason (defaults to --summary).
+    /// Personal completion reason or an explicit next action for the Team checkpoint.
     #[arg(long)]
     pub reason: Option<String>,
-    /// Preview the closure plan without mutating state or contacting Team.
+    /// Preview the personal closure or Team progress checkpoint without contacting Team.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -49,6 +49,58 @@ pub fn run_with_git_root(
     run_personal_finish(&root, args, head_sha, json_output).map_err(Into::into)
 }
 
+fn resolve_team_target<'a>(
+    args: &'a FinishArgs,
+    active: &'a [CompanionClientBinding],
+) -> Result<(&'a str, &'a str, Option<&'a CompanionClientBinding>)> {
+    if active.is_empty() {
+        // A remote-only caller must identify both targets. Work recovery can list other agents.
+        return match (args.work.as_deref(), args.session.as_deref()) {
+            (Some(work), Some(session)) if !work.trim().is_empty() && !session.trim().is_empty() => {
+                Ok((work, session, None))
+            }
+            _ => Err(Error::NotFound(
+                "no active conversation binding. Specify --work and --session for the Team session or bind the conversation first".into(),
+            )),
+        };
+    }
+    let mut matches = active.iter().filter(|binding| {
+        args.work
+            .as_deref()
+            .is_none_or(|work| binding.work_ref == work)
+            && args.session.as_deref().is_none_or(|session| {
+                binding.remote_session_id.as_deref() == Some(session)
+                    || binding.external_session == session
+            })
+    });
+    let binding = matches.next().ok_or_else(|| {
+        Error::InvalidInput(
+            "no active conversation matches these selectors. Check --work and --session together"
+                .into(),
+        )
+    })?;
+    if matches.next().is_some() {
+        return Err(Error::InvalidInput(
+            "multiple active conversations match. Specify --work and --session using the intended conversation or Team session ID".into(),
+        ));
+    }
+    let Some(session) = binding
+        .remote_session_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return Err(Error::InvalidInput(
+            "this conversation has no Team session. Link it with `awr client bind` and --session before publishing progress".into(),
+        ));
+    };
+    if binding.work_ref.trim().is_empty() {
+        return Err(Error::InvalidInput(
+            "bind a Team work item with --work before publishing progress".into(),
+        ));
+    }
+    Ok((&binding.work_ref, session, Some(binding)))
+}
+
 fn run_team_finish(
     root: &Path,
     args: &FinishArgs,
@@ -58,44 +110,20 @@ fn run_team_finish(
 ) -> CliResult<()> {
     let companion_exists = LocalCompanionStore::db_path(root).is_file();
     let store = if companion_exists {
-        Some(LocalCompanionStore::open(root)?)
+        Some(crate::team::binding::open_companion(
+            root,
+            Some(team_binding),
+        )?)
     } else {
         None
     };
 
-    let matched_binding = if let Some(store) = &store {
-        let active = store.list_active_bindings()?;
-        active.into_iter().find(|b| {
-            let work_ok = args.work.as_deref().is_none_or(|w| b.work_ref == w);
-            let sess_ok = args.session.as_deref().is_none_or(|s| {
-                b.remote_session_id.as_deref() == Some(s) || b.external_session == s
-            });
-            work_ok && sess_ok
-        })
-    } else {
-        None
-    };
-
-    let work_ref = args
-        .work
-        .clone()
-        .or_else(|| matched_binding.as_ref().map(|b| b.work_ref.clone()))
-        .ok_or_else(|| {
-            Error::NotFound(
-                "no active local companion binding found; pass --work <WORK> or run `awr client bind` first"
-                    .into(),
-            )
-        })?;
-
-    let target_session = args
-        .session
-        .clone()
-        .or_else(|| {
-            matched_binding
-                .as_ref()
-                .and_then(|b| b.remote_session_id.clone())
-        })
-        .or_else(|| matched_binding.as_ref().map(|b| b.external_session.clone()));
+    let active = store
+        .as_ref()
+        .map(LocalCompanionStore::list_active_bindings)
+        .transpose()?
+        .unwrap_or_default();
+    let (work_ref, target_session, matched_binding) = resolve_team_target(args, &active)?;
 
     let reason = args.reason.clone().unwrap_or_else(|| args.summary.clone());
     let req_id = format!("awr-finish-{}", Id::new());
@@ -108,35 +136,48 @@ fn run_team_finish(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Finished and closed via awr finish");
+        .or_else(|| {
+            matched_binding
+                .and_then(|b| b.next_action.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned);
+    let open_loops = matched_binding
+        .filter(|b| b.open_loops_explicit || !b.open_loops.is_empty())
+        .map(|b| b.open_loops.clone());
     let artifacts: Vec<(&str, &str)> = head_sha
         .as_deref()
         .map(|sha| vec![("git_commit", sha)])
         .unwrap_or_default();
-    let ckpt_input = crate::team::workflow::TeamCheckpointInput {
+    let mut checkpoint = crate::team::workflow::TeamCheckpointInput {
         request_id: &req_id,
-        work_id: &work_ref,
-        session_id: target_session.as_deref(),
+        work_id: work_ref,
+        session_id: target_session,
         next_action,
-        open_loops: &[],
-        phase: "ready_for_review",
+        open_loops,
         summary: &digest_summary,
         artifacts: &artifacts,
     };
-
     if args.dry_run {
-        let payload = crate::team::workflow::build_dry_run_checkpoint_command(
-            team_binding.workstream_id.as_deref(),
-            &ckpt_input,
+        let payload = checkpoint.preview();
+        let continuation = continuation_text(
+            checkpoint.next_action.as_deref().unwrap_or_default(),
+            checkpoint.open_loops.as_deref().unwrap_or_default(),
         );
-        let session_label = target_session.as_deref().unwrap_or("<from work.recovery>");
+        let local_action = if matched_binding.is_some() {
+            " The local conversation binding would end."
+        } else {
+            ""
+        };
         let preview = json!({
             "ok": true,
             "authority_mode": "team_connected",
             "dry_run": true,
             "published": false,
+            "would_end_local_binding": matched_binding.is_some(),
             "work": work_ref,
-            "session_id": session_label,
+            "session_id": target_session,
             "commit_sha": head_sha,
             "summary": args.summary,
             "reason": reason,
@@ -146,10 +187,10 @@ fn run_team_finish(
         print_output(
             &preview,
             &format!(
-                "Dry run (team_connected: {})\nWork: {}\nSession: {}\nCommit: {}\nSummary: {}",
+                "Dry run ({}): publish progress only.{local_action} The Team session remains open.\nWork: {}\nSession: {}\nCommit: {}\nSummary: {}\n{continuation}",
                 team_binding.project_key,
                 work_ref,
-                session_label,
+                target_session,
                 head_sha.as_deref().unwrap_or("none"),
                 args.summary
             ),
@@ -158,32 +199,49 @@ fn run_team_finish(
         return Ok(());
     }
 
-    let (resolved_session, remote_response) =
-        crate::team::submit_binding_checkpoint(root, team_binding, &ckpt_input)?;
+    let remote_response =
+        crate::team::submit_binding_checkpoint(root, team_binding, &mut checkpoint, || Ok(()))?;
+    let next_action = checkpoint.next_action;
+    let open_loops = checkpoint.open_loops;
+    let continuation = continuation_text(
+        next_action.as_deref().unwrap_or_default(),
+        open_loops.as_deref().unwrap_or_default(),
+    );
     let published_ref = match &head_sha {
         Some(sha) => format!("{req_id}@{sha}"),
         None => req_id.clone(),
     };
-    let updated_binding = if let (Some(store), Some(binding)) = (&store, &matched_binding) {
-        let updated = store.mark_binding_finished(
-            &binding.client,
-            &binding.external_session,
-            &resolved_session,
-            &published_ref,
-        )?;
-        let _ = store.record_hook_event(
-            &binding.client,
-            &binding.external_session,
-            "Finish",
-            Some(&work_ref),
-            &format!(
-                "Published final checkpoint {published_ref}: {}",
-                args.summary
-            ),
-        );
-        Some(updated)
+    let (updated_binding, local_status, local_notice) = if let (Some(store), Some(binding)) =
+        (&store, matched_binding)
+    {
+        let updated = store.mark_binding_finished(binding, &published_ref).map_err(|_| {
+            CliFailure::client(
+                "LocalBindingUpdateFailed",
+                "Progress was published. Check the local conversation binding before continuing.",
+                json!({"published": true, "request_id": req_id, "work": work_ref, "session_id": target_session}),
+            )
+        })?;
+        if updated.is_some() {
+            let _ = store.record_hook_event(
+                &binding.client,
+                &binding.external_session,
+                "Finish",
+                Some(work_ref),
+                &format!(
+                    "Published progress checkpoint {published_ref}: {}",
+                    args.summary
+                ),
+            );
+            (updated, "ended", " The local conversation binding ended.")
+        } else {
+            (
+                None,
+                "changed",
+                " The local conversation changed during publication. Its newer state was preserved.",
+            )
+        }
     } else {
-        None
+        (None, "unbound", "")
     };
 
     let result = json!({
@@ -192,8 +250,14 @@ fn run_team_finish(
         "dry_run": false,
         "published": true,
         "closure_status": "published",
+        "work_completed": false,
+        "team_session_ended": false,
+        "local_binding_status": local_status,
+        "review_requested": false,
+        "next_action": next_action,
+        "open_loops": open_loops,
         "work": work_ref,
-        "session_id": resolved_session,
+        "session_id": target_session,
         "commit_sha": head_sha,
         "summary": args.summary,
         "request_id": req_id,
@@ -203,10 +267,10 @@ fn run_team_finish(
     print_output(
         &result,
         &format!(
-            "Finished (team_connected: {})\nWork: {}\nSession: {}\nCommit: {}\nRequest: {}\nSummary: {}",
+            "Progress published ({}).{local_notice} The Team session remains open. Completion and review are separate steps.\nWork: {}\nSession: {}\nCommit: {}\nRequest: {}\nSummary: {}\n{continuation}",
             team_binding.project_key,
             work_ref,
-            resolved_session,
+            target_session,
             head_sha.as_deref().unwrap_or("none"),
             req_id,
             args.summary
@@ -447,8 +511,9 @@ fn run_personal_finish(
     }
 
     // 1. Record final checkpoint on the active session.
-    let context_hash = match db.store.latest_checkpoint(project, session.id)? {
-        Some(ckpt) => ckpt.context_hash,
+    let previous = db.store.latest_checkpoint(project, session.id)?;
+    let context_hash = match &previous {
+        Some(ckpt) => ckpt.context_hash.clone(),
         None => {
             bootstrap(
                 &mut db.store,
@@ -463,6 +528,18 @@ fn run_personal_finish(
             .context_hash
         }
     };
+    // Ending a session neither resolves its open items nor proves completion.
+    let continuation = match previous {
+        Some(ckpt) => Some(ckpt),
+        None => db.store.incoming_handoff(project, session.id)?,
+    };
+    let (next_action, open_loops) = match continuation {
+        Some(ckpt) => (ckpt.next_action, ckpt.open_loops),
+        None => (
+            "Check the verification result and address any remaining blockers.".into(),
+            vec![],
+        ),
+    };
     let digest = match &head_sha {
         Some(sha) => format!("{} (commit: {sha})", args.summary),
         None => args.summary.clone(),
@@ -474,8 +551,8 @@ fn run_personal_finish(
         CheckpointDraft {
             context_hash,
             digest,
-            next_action: "Closed via awr finish".into(),
-            open_loops: vec![],
+            next_action,
+            open_loops,
             changed_entities: work_key.iter().cloned().collect(),
         },
     )?;
@@ -603,6 +680,8 @@ fn run_personal_finish(
         "commit_sha": head_sha,
         "summary": args.summary,
         "checkpoint_id": checkpoint.id,
+        "next_action": checkpoint.next_action,
+        "open_loops": checkpoint.open_loops,
         "evidence_id": evidence_id,
         "remaining_blockers": remaining_blockers,
         "project_revision": final_rev,
@@ -621,7 +700,25 @@ fn run_personal_finish(
             text.push_str(&format!("\n  - {b}"));
         }
     }
+    if !checkpoint.open_loops.is_empty() {
+        text.push('\n');
+        text.push_str(&continuation_text(
+            &checkpoint.next_action,
+            &checkpoint.open_loops,
+        ));
+    }
     print_output(&payload, &text, json_output)
+}
+
+fn continuation_text(next_action: &str, open_loops: &[String]) -> String {
+    let mut text = format!("Next: {next_action}");
+    if !open_loops.is_empty() {
+        text.push_str("\nOpen items:");
+        for item in open_loops {
+            text.push_str(&format!("\n  - {item}"));
+        }
+    }
+    text
 }
 
 fn print_output(value: &Value, text: &str, json_output: bool) -> Result<()> {

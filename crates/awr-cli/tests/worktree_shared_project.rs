@@ -202,3 +202,73 @@ fn worktree_isolated_env_opt_out_allows_standalone_project() {
     );
     assert!(wt.join(".awr/project.toml").is_file());
 }
+
+#[test]
+fn team_hooks_share_authority_but_keep_the_actual_checkout_and_conversation() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let (_tmp, main, wt) = setup_repo_with_worktree("team-hooks");
+    fs::create_dir_all(main.join(".awr")).unwrap();
+    fs::write(
+        main.join(".awr/team-binding.json"),
+        serde_json::json!({
+            "authority_mode":"team_server", "project_key":"demo",
+            "mcp_url":"http://127.0.0.1:9/v1/projects/demo/mcp",
+            "credential_file":".awr/private.token"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    git(
+        &wt,
+        &[
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "change only the linked checkout",
+        ],
+    );
+    let head = git(&wt, &["rev-parse", "HEAD"]);
+    assert_ne!(head, git(&main, &["rev-parse", "HEAD"]));
+    let hook = |cwd: &Path| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_awr"))
+            .env("AWR_LOCAL_WEB", "0")
+            .env_remove("AWR_TEAM_BINDING_FILE")
+            .env_remove("AWR_MODE")
+            .arg("--project")
+            .arg(&wt)
+            .args(["--json", "client", "hook", "--client", "claude"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let payload = serde_json::json!({"session_id":"independent","cwd":cwd,"hook_event_name":"SessionStart"});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = hook(&wt);
+    assert!(out.status.success(), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["awr"]["next_query"]["op"], "work.next");
+    assert_eq!(value["awr"]["team_progress_refreshed"], false);
+    assert!(value["awr"]["binding"].is_null());
+    assert!(head.starts_with(value["awr"]["commit_short"].as_str().unwrap()));
+    assert!(!hook(&main).status.success());
+    for event in ["post-commit", "pre-push"] {
+        let value = awr(&wt, &["client", "git-hooks", "run", event]);
+        assert_eq!(value["commit_sha"], head);
+    }
+    assert!(main.join(".awr/local-companion.db").is_file());
+    assert!(!wt.join(".awr").exists());
+    assert!(!main.join(".awr/state.db").exists());
+}

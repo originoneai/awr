@@ -4,9 +4,10 @@ use crate::cli_failure::CliResult;
 use awr_core::Error;
 use clap::Args;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use url::Url;
 
@@ -30,10 +31,10 @@ pub struct JoinArgs {
     /// Optional Team tenant identifier (or `tenant_id` query parameter in the URL).
     #[arg(long)]
     pub tenant_id: Option<String>,
-    /// Optional actor identifier for this member (or `actor_id` query parameter).
+    /// Expected member identifier. Verified joins check it against the signed-in account.
     #[arg(long)]
     pub actor: Option<String>,
-    /// Optional client identifier for this workstation (or `client_id` query parameter).
+    /// Expected client identifier. Verified joins check it against the signed-in client.
     #[arg(long)]
     pub client: Option<String>,
     /// Optional default workstream ULID (or `workstream_id` query parameter).
@@ -92,13 +93,8 @@ pub fn run(project: &Path, args: &JoinArgs, json_output: bool) -> CliResult<()> 
     let tenant_id = args.tenant_id.clone().or(parsed.tenant_id);
     let workstream_id = args.workstream.clone().or(parsed.workstream_id);
 
-    let credential_rel = format!(
-        ".awr/team/{}.token",
-        safe_token_stem(actor_id.as_deref().unwrap_or("member"))
-    );
-    let credential_path = root.join(&credential_rel);
-
-    let binding = TeamBinding {
+    let local_path = binding_path.strip_prefix(&root).unwrap_or(&binding_path);
+    let mut binding = TeamBinding {
         version: Some(1),
         authority_mode: "team_server".into(),
         project_id,
@@ -108,7 +104,8 @@ pub fn run(project: &Path, args: &JoinArgs, json_output: bool) -> CliResult<()> 
         web_url: parsed.web_url,
         actor_id,
         client_id,
-        credential_file: credential_rel.clone(),
+        // An unverified join cannot safely reuse a previous account's local profile.
+        credential_file: format!(".awr/team/offline-{}.token", awr_core::Id::new()),
         workstream_id,
         personal_history_revision: None,
     };
@@ -127,12 +124,18 @@ pub fn run(project: &Path, args: &JoinArgs, json_output: bool) -> CliResult<()> 
             token.clone(),
         )?;
         let caps = client.query_raw(&json!({"protocol_version": 1, "op": "capabilities"}))?;
+        let actor = verified_id(&caps, "actor_id", binding.actor_id.as_deref())?;
+        let client = verified_id(&caps, "client_id", binding.client_id.as_deref())?;
+        binding.actor_id = Some(actor);
+        binding.client_id = Some(client);
+        binding.credential_file = credential_location(local_path, &binding)?;
         Some(caps)
     };
 
-    write_credential_file(&credential_path, &token)?;
+    let credential_rel = &binding.credential_file;
+    write_credential_file(&root.join(credential_rel), &token)?;
     write_binding_file(&binding_path, &binding)?;
-    let companion = awr_store::LocalCompanionStore::open(&root)?;
+    let companion = super::binding::open_companion(&root, Some(&binding))?;
     let companion_summary = companion.summary()?;
     let gitignore_updated = ensure_gitignore_entries(&root)?;
 
@@ -176,6 +179,39 @@ pub fn run(project: &Path, args: &JoinArgs, json_output: bool) -> CliResult<()> 
         );
     }
     Ok(())
+}
+
+fn verified_id(caps: &Value, field: &str, expected: Option<&str>) -> Result<String, Error> {
+    let id = caps["identity"][field]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "The Team service did not confirm {field}. Check the project URL and sign in again."
+            ))
+        })?;
+    if expected.is_some_and(|value| value != id) {
+        return Err(Error::InvalidInput(format!(
+            "The signed-in {field} does not match the invitation. Check the account and credential."
+        )));
+    }
+    Ok(id.to_owned())
+}
+
+fn credential_location(path: &Path, binding: &TeamBinding) -> Result<String, Error> {
+    // Bindings in one checkout can use different credentials even for the same account.
+    let profile = serde_json::to_vec(&(
+        path,
+        &binding.mcp_url,
+        &binding.tenant_id,
+        &binding.project_id,
+        &binding.actor_id,
+        &binding.client_id,
+    ))?;
+    Ok(format!(
+        ".awr/team/join-{:x}.token",
+        Sha256::digest(profile)
+    ))
 }
 
 fn parse_invite_url(
@@ -307,31 +343,32 @@ pub(super) fn safe_token_stem(raw: &str) -> String {
 }
 
 pub(super) fn write_credential_file(path: &Path, token: &str) -> Result<(), Error> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            Error::InvalidInput(format!(
-                "failed to create credential directory {}: {e}",
-                parent.display()
-            ))
-        })?;
-    }
-    fs::write(path, format!("{token}\n")).map_err(|e| {
-        Error::InvalidInput(format!(
-            "failed to write Team credential file {}: {e}",
-            path.display()
-        ))
-    })?;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(Error::InvalidInput("Invalid Team credential path".into()));
+    };
+    fs::create_dir_all(parent)?;
+    let directory = awr_source::open_dir_exact(parent)?;
+    // Start private and replace the directory entry without writing through a link.
+    let stage = format!(".credential-{}.tmp", awr_core::Id::new());
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-            Error::InvalidInput(format!(
-                "failed to restrict permissions on {}: {e}",
-                path.display()
-            ))
-        })?;
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    Ok(())
+    let mut file = directory.open_with(&stage, &options)?;
+    let result = (|| {
+        writeln!(file, "{token}")?;
+        file.sync_all()?;
+        drop(file);
+        directory.rename(&stage, &directory, name)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = directory.remove_file(&stage);
+    }
+    result
 }
 
 pub(super) fn write_binding_file(path: &Path, binding: &TeamBinding) -> Result<(), Error> {
@@ -421,6 +458,28 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn credential_writes_do_not_follow_redirected_directories_or_files() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("awr-join-test-{}", awr_core::Id::new()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let target = root.join("other.token");
+        fs::write(&target, "existing\n").unwrap();
+        let directory = root.join("team");
+        symlink(&root, &directory).unwrap();
+        let path = directory.join("other.token");
+        assert!(write_credential_file(&path, "replacement").is_err());
+        fs::remove_file(&directory).unwrap();
+        fs::create_dir(&directory).unwrap();
+        symlink(&target, &path).unwrap();
+        write_credential_file(&path, "new").unwrap();
+        assert_eq!(fs::read_to_string(target).unwrap(), "existing\n");
+        assert_eq!(fs::read_to_string(path).unwrap(), "new\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn join_verifies_capabilities_writes_binding_companion_and_gitignore() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -447,7 +506,7 @@ mod tests {
                 std::io::Read::read_exact(&mut reader, &mut req_body).unwrap();
             }
             assert!(auth_seen, "expected bearer authorization header");
-            let body = r#"{"protocol_version":1,"queries":["capabilities"]}"#;
+            let body = r#"{"protocol_version":1,"identity":{"actor_id":"alice","client_id":"codex-alice"},"queries":["capabilities"]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -498,7 +557,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(dir.join(".awr/team/alice.token"))
+            let mode = fs::metadata(dir.join(&binding.credential_file))
                 .unwrap()
                 .permissions()
                 .mode()

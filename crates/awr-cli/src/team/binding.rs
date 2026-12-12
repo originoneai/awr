@@ -1,6 +1,7 @@
 use awr_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -171,6 +172,30 @@ pub fn load_project_binding(project: &Path) -> Result<Option<TeamBinding>> {
     })?;
     binding.validate()?;
     Ok(Some(binding))
+}
+
+pub fn open_companion(
+    project: &Path,
+    binding: Option<&TeamBinding>,
+) -> Result<awr_store::LocalCompanionStore> {
+    let store = awr_store::LocalCompanionStore::open(project)?;
+    let Some(binding) = binding else {
+        return Ok(store);
+    };
+    // This separates local profiles offline. It does not authenticate the user or
+    // protect the database from someone with filesystem access.
+    let path = binding_file_path(project);
+    let profile = serde_json::to_vec(&(
+        binding.mcp_url.trim_end_matches('/'),
+        &binding.tenant_id,
+        &binding.project_id,
+        &binding.project_key,
+        &binding.actor_id,
+        &binding.client_id,
+        path.strip_prefix(project).unwrap_or(&path),
+        &binding.credential_file,
+    ))?;
+    Ok(store.with_team_scope(format!("{:x}", Sha256::digest(profile))))
 }
 
 #[cfg(test)]

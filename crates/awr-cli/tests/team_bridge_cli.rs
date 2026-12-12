@@ -35,6 +35,7 @@ impl Drop for TempDir {
 
 fn spawn_command_server(
     expected_requests: usize,
+    mismatched_receipt: bool,
 ) -> (
     String,
     mpsc::Receiver<(String, String, Value)>,
@@ -125,6 +126,10 @@ fn spawn_command_server(
                     "data": {
                         "items": [{
                             "session_id": body["session_id"],
+                            "contract_matches_current": true,
+                            "contract_hash": "a".repeat(64),
+                            "next_action": "Repeat the release rehearsal",
+                            "open_loops": ["Confirm the release calendar"],
                             "state": "active",
                             "session_version": "4"
                         }]
@@ -137,7 +142,7 @@ fn spawn_command_server(
                     "request_id": body["request_id"],
                     "project_revision": "100",
                     "data": {
-                        "session_id": body["args"]["session_id"],
+                        "session_id": if mismatched_receipt { json!("other") } else { body["args"]["session_id"].clone() },
                         "session_version": "5"
                     }
                 })
@@ -154,12 +159,7 @@ fn spawn_command_server(
     (format!("http://{addr}"), rx, handle)
 }
 
-#[test]
-fn publish_checkpoint_and_promote_bridge_local_companion_to_team_server() {
-    let dir = TempDir::new();
-    let root = dir.path().canonicalize().unwrap();
-    let (base_url, rx, server) = spawn_command_server(4);
-
+fn setup_project(root: &Path, base_url: &str) {
     let awr_dir = root.join(".awr");
     fs::create_dir_all(awr_dir.join("team")).unwrap();
     let cred = awr_dir.join("team/dev.token");
@@ -173,11 +173,76 @@ fn publish_checkpoint_and_promote_bridge_local_companion_to_team_server() {
             "project_key": "demo",
             "mcp_url": format!("{base_url}/v1/projects/demo/mcp"),
             "credential_file": cred.to_string_lossy(),
-            "workstream_id": "01J00000000000000000000001"
+            "workstream_id": "01J00000000000000000000002"
         }))
         .unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+fn publish_checkpoint_inherits_the_exact_sessions_progress_and_checks_its_receipt() {
+    for mismatch in [true, false] {
+        let dir = TempDir::new();
+        let root = dir.path().canonicalize().unwrap();
+        let (base_url, rx, server) = spawn_command_server(3, mismatch);
+        setup_project(&root, &base_url);
+        let run = |args: &[&str]| {
+            Command::new(awr())
+                .env("AWR_LOCAL_WEB", "0")
+                .env_remove("AWR_TEAM_BINDING_FILE")
+                .env_remove("AWR_MODE")
+                .arg("--project")
+                .arg(&root)
+                .args(args)
+                .args(["--client", "codex", "--external-session", "new", "--json"])
+                .output()
+                .unwrap()
+        };
+        let linked = run(&[
+            "client",
+            "bind",
+            "--work",
+            "release",
+            "--session",
+            "01J123456789ABCDEFGHJKMNPQ",
+        ]);
+        assert!(linked.status.success(), "{linked:?}");
+        let published = run(&["team", "publish-checkpoint", "--request-id", "followup"]);
+        assert_eq!(published.status.success(), !mismatch, "{published:?}");
+        if mismatch {
+            let error: Value = serde_json::from_slice(&published.stderr).unwrap();
+            assert_eq!(error["code"], "TeamResponseInvalid");
+            assert_eq!(error["details"]["request_id"], "followup");
+        }
+        let shown: Value = serde_json::from_slice(&run(&["client", "show"]).stdout).unwrap();
+        assert_eq!(shown["binding"]["status"], "active");
+        assert_eq!(
+            shown["binding"]["last_published_ref"].as_str(),
+            (!mismatch).then_some("followup")
+        );
+        server.join().unwrap();
+        let requests: Vec<_> = rx.try_iter().map(|(_, _, body)| body).collect();
+        assert!(requests[0].get("workstream_id").is_none());
+        assert_eq!(requests[1]["workstream_id"], "01J00000000000000000000001");
+        assert_eq!(requests[2]["workstream_id"], requests[1]["workstream_id"]);
+        assert_eq!(
+            requests[2]["args"]["next_action"],
+            "Repeat the release rehearsal"
+        );
+        assert_eq!(
+            requests[2]["args"]["open_loops"],
+            json!(["Confirm the release calendar"])
+        );
+    }
+}
+
+#[test]
+fn publish_checkpoint_and_promote_bridge_local_companion_to_team_server() {
+    let dir = TempDir::new();
+    let root = dir.path().canonicalize().unwrap();
+    let (base_url, rx, server) = spawn_command_server(4, false);
+    setup_project(&root, &base_url);
 
     // 1. Bind & save local progress
     assert!(
@@ -393,6 +458,11 @@ fn publish_checkpoint_and_promote_bridge_local_companion_to_team_server() {
     assert_eq!(reqs[2].2["args"]["session_id"], "01M1REMOTESESS");
     assert_eq!(reqs[2].2["args"]["expected_session_version"], "4");
     assert_eq!(reqs[2].2["args"]["context_hash"], "b".repeat(64));
+    assert_eq!(reqs[2].2["args"]["next_action"], "Run PG17 tests");
+    assert_eq!(
+        reqs[2].2["args"]["open_loops"],
+        json!(["check cursor pagination"])
+    );
     assert_eq!(
         reqs[2].2["args"]["progress"]["summary"],
         "Implemented periodic update queries"

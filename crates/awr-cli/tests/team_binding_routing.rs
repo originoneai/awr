@@ -94,6 +94,11 @@ fn spawn_mock_team_server(
                 .unwrap_or_default();
             let body: Value =
                 serde_json::from_slice(&buf[end..end + content_len]).expect("json body");
+            let identity = match auth.as_str() {
+                "Bearer alternate-token" => json!({"actor_id":"bob", "client_id":"bob-cli"}),
+                "Bearer missing-client" => json!({"actor_id":"alice"}),
+                _ => json!({"actor_id":"alice", "client_id":"alice-cli"}),
+            };
             tx.send((path.clone(), auth, body.clone())).unwrap();
 
             let resp_json = if path.ends_with("/command") {
@@ -108,7 +113,7 @@ fn spawn_mock_team_server(
                 json!({
                     "protocol": "awr-team-workstream",
                     "protocol_version": 1,
-                    "identity": {"actor_id": "alice", "client_id": "alice-cli"},
+                    "identity": identity,
                     "queries": ["capabilities", "work.next"],
                     "commands": ["session.checkpoint"]
                 })
@@ -168,6 +173,136 @@ fn write_team_binding(project: &Path, base_url: &str, token: &str) {
         serde_json::to_string_pretty(&binding).unwrap(),
     )
     .unwrap();
+}
+
+fn bound_cli(root: &Path, file: &str) -> Command {
+    let mut cmd = Command::new(awr());
+    cmd.env("AWR_TEAM_ENABLED", "1")
+        .env("AWR_LOCAL_WEB", "0")
+        .env_remove("AWR_MODE")
+        .env("AWR_TEAM_BINDING_FILE", file)
+        .arg("--project")
+        .arg(root)
+        .arg("--json");
+    cmd
+}
+
+fn output_json(cmd: &mut Command) -> Value {
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn verified_joins_keep_each_bindings_credentials_and_notes_separate() {
+    let dir = TempDir::new();
+    let root = dir.path();
+    let (base, _requests, server) = spawn_mock_team_server(6);
+    let url = format!("{base}/projects/demo");
+    let join = |file: &str, token: &str| {
+        let mut cmd = bound_cli(root, file);
+        cmd.env("AWR_TEAM_TOKEN", token)
+            .args(["team", "join", &url]);
+        cmd
+    };
+    let a = ".awr/team/first.json";
+    let b = ".awr/team/second.json";
+    let first = output_json(&mut join(a, "initial-token"));
+    output_json(bound_cli(root, a).args(["personal", "add", "--title", "Private draft"]));
+    let second = output_json(&mut join(b, "alternate-token"));
+    let credential = |value: &Value| root.join(value["credential_file"].as_str().unwrap());
+    assert_ne!(credential(&first), credential(&second));
+    assert_eq!(
+        fs::read_to_string(credential(&first)).unwrap(),
+        "initial-token\n"
+    );
+    assert_eq!(
+        fs::read_to_string(credential(&second)).unwrap(),
+        "alternate-token\n"
+    );
+    for (file, actor, client, count) in [(a, "alice", "alice-cli", 1), (b, "bob", "bob-cli", 0)] {
+        let saved: Value = serde_json::from_slice(&fs::read(root.join(file)).unwrap()).unwrap();
+        assert_eq!(saved["actor_id"], actor);
+        assert_eq!(saved["client_id"], client);
+        assert_eq!(
+            output_json(bound_cli(root, file).args(["personal", "list"]))["count"],
+            count
+        );
+    }
+    let original = fs::read(root.join(a)).unwrap();
+    for token in ["missing-client", "alternate-token"] {
+        let failed = join(a, token)
+            .args(["--force", "--actor", "alice"])
+            .output()
+            .unwrap();
+        assert!(!failed.status.success());
+        assert_eq!(fs::read(root.join(a)).unwrap(), original);
+    }
+    let rotated = output_json(join(a, "rotated-token").arg("--force"));
+    assert_eq!(credential(&rotated), credential(&first));
+    assert_eq!(
+        output_json(bound_cli(root, a).args(["personal", "list"]))["count"],
+        1
+    );
+    let replacement = output_json(join(a, "alternate-token").arg("--force"));
+    assert_ne!(credential(&replacement), credential(&first));
+    assert_ne!(credential(&replacement), credential(&second));
+    assert_eq!(
+        fs::read_to_string(credential(&first)).unwrap(),
+        "rotated-token\n"
+    );
+    assert_eq!(
+        output_json(bound_cli(root, a).args(["personal", "list"]))["count"],
+        0
+    );
+    server.join().unwrap();
+    let offline = output_json(join(a, "unknown-token").args([
+        "--force",
+        "--skip-verify",
+        "--actor",
+        "alice",
+        "--client",
+        "alice-cli",
+    ]));
+    assert_ne!(credential(&offline), credential(&first));
+    assert_eq!(
+        output_json(bound_cli(root, a).args(["personal", "list"]))["count"],
+        0
+    );
+}
+
+#[test]
+fn offline_joins_and_legacy_bindings_without_identity_use_independent_profiles() {
+    let dir = TempDir::new();
+    let root = dir.path();
+    let join = |file: &str, token: &str| {
+        output_json(bound_cli(root, file).env("AWR_TEAM_TOKEN", token).args([
+            "team",
+            "join",
+            "http://127.0.0.1:9/projects/demo",
+            "--skip-verify",
+        ]))
+    };
+    let a = ".awr/team/first.json";
+    let b = ".awr/team/second.json";
+    let first = join(a, "first-token");
+    let second = join(b, "second-token");
+    assert_ne!(first["credential_file"], second["credential_file"]);
+    output_json(bound_cli(root, a).args(["personal", "add", "--title", "Private draft"]));
+    // Old joins could share the same credential path and omit both member IDs.
+    fs::copy(root.join(a), root.join(b)).unwrap();
+    assert_eq!(
+        output_json(bound_cli(root, b).args(["personal", "list"]))["count"],
+        0
+    );
+    assert_eq!(
+        output_json(bound_cli(root, a).args(["personal", "list"]))["count"],
+        1
+    );
 }
 
 #[test]
@@ -380,4 +515,28 @@ fn team_connected_ready_doctor_and_context_compile_do_not_hit_fenced_state_db() 
     let val: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["authority_mode"], "personal");
     assert!(val["team_binding"].is_null());
+}
+
+#[test]
+fn shared_projects_do_not_start_personal_work_or_list_historical_sessions() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write_team_binding(&root, "http://127.0.0.1:9", "tok_for_routing");
+    for args in [["work", "graph"], ["session", "list"]] {
+        let out = Command::new(awr())
+            .arg("--project")
+            .arg(&root)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(text.contains("awr team work next"), "{text}");
+    }
+    assert!(!root.join(".awr/state.db").exists());
 }

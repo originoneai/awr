@@ -208,7 +208,7 @@ enum Command {
     },
     /// Verify completed work for a commit using local observations or fresh checks.
     Verify(verify::VerifyArgs),
-    /// Record final summary, close active session, and complete or hand off work.
+    /// Finish personal work or publish a Team progress checkpoint without closing the Team task.
     Finish(finish::FinishArgs),
     /// Inspect a specific authoritative decision.
     Decision {
@@ -300,6 +300,15 @@ fn run(cli: &Cli) -> cli_failure::CliResult<()> {
         .and_then(|root| awr_source::SecretsPolicy::load(&root).ok())
         .unwrap_or_default();
     let _secrets_scope = policy.enter();
+    if matches!(
+        cli.command,
+        Some(Command::Work { .. } | Command::Session { .. })
+    ) && team::binding::load_project_binding(project)?.is_some()
+    {
+        return Err(awr_core::Error::RuleViolation(
+            "This project is shared. Ask your assistant to check Team work with `awr team work next` and continue with `awr team pickup`. Local work and sessions are historical.".into(),
+        ).into());
+    }
     let result = match &cli.command {
         Some(Command::Verify(args)) => {
             verify::run_with_git_root(project, invocation_root, args, cli.json)
@@ -318,7 +327,9 @@ fn run(cli: &Cli) -> cli_failure::CliResult<()> {
         Some(Command::Init(args)) => onboarding::run(project, args, cli.json),
         Some(Command::Takeover(args)) => takeover::run(project, args, cli.json),
         Some(Command::Intake { command }) => onboarding::inspect(project, command, cli.json),
-        Some(Command::Client { command }) => client::run(project, command, cli.json),
+        Some(Command::Client { command }) => {
+            client::run(project, invocation_root, command, cli.json)
+        }
         Some(Command::Execution { command }) => execution::run(project, command, cli.json),
         Some(Command::Recovery { command }) => recovery::run(project, command, cli.json),
         Some(Command::Source { command }) => source::run(project, command, cli.json),
