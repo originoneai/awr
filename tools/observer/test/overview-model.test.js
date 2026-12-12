@@ -131,7 +131,7 @@ async function modelFixture(t, respond = () => undefined, options = {}) {
     for await (const chunk of req) chunks.push(chunk);
     let query;
     if (req.url === '/v1/web/session') query = { op: 'session' };
-    else if (req.url === '/v1/web/projects/portal/directory/read') query = { op: 'directory.read' };
+    else if (req.url === '/v1/web/projects/portal/directory/read' || req.url === '/v1/projects/portal/directory/read') query = { op: 'directory.read' };
     else query = JSON.parse(Buffer.concat(chunks).toString() || '{}');
     query.cookie = req.headers.cookie || null;
     state.calls.push(query);
@@ -156,7 +156,15 @@ async function modelFixture(t, respond = () => undefined, options = {}) {
     { headers: { cookie } },
     { getHeader: () => undefined, setHeader: () => {} },
   );
-  return { bridge, call, state };
+  // Exercise the local binding path without loading filesystem credentials.
+  function bind() {
+    bridge.TEAM.teamBinding = {
+      baseUrl: bridge.TEAM.url, projectKey: 'portal', projectId: 'portal-id',
+      actorId: CAPABILITIES_SAMPLE.identity.actor_id, clientId: CAPABILITIES_SAMPLE.identity.client_id,
+      token: 'test-only',
+    };
+  }
+  return { bridge, call, state, bind };
 }
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -227,7 +235,7 @@ test('overview-model composes canonical facts from real extracts without inventi
   assert.equal(result.coverage.approvals.reason, 'not-read');
   const ops = new Set(state.calls.map((call) => call.op));
   assert.deepEqual(ops, new Set(['session', 'capabilities', 'workstreams.list', 'work.list', 'decisions.list',
-    'dependencies.list', 'handoff.list', 'audit.development', 'directory.read', 'review.rounds', 'review.queue', 'team.reviewers']));
+    'dependencies.list', 'handoff.list', 'audit.development', 'directory.read', 'review.rounds', 'review.queue']));
   assert.equal(ops.has('work.snapshot'), false);
 });
 
@@ -336,7 +344,7 @@ test('overview-model shares one in-flight composition between overlapping calls'
   assert.equal(left.ok, true, JSON.stringify(left));
   assert.equal(right.ok, true, JSON.stringify(right));
   assert.equal(left.read_at_unix_ms, right.read_at_unix_ms);
-  assert.equal(nonSession(state).length, 13);
+  assert.equal(nonSession(state).length, 12);
   assert.equal(state.calls.filter((query) => query.op === 'session').length, 2);
 });
 
@@ -392,8 +400,8 @@ test('overview-model never shares a composition between different cookie session
   assert.equal(right.input.tasks.items[0].id, 'work-b');
   assert.equal(left.input.tasks.items[0].title, 'Session A task');
   assert.equal(right.input.tasks.items[0].title, 'Session B task');
-  assert.equal(nonSession(state).filter((query) => query.cookie === sessionA).length, 11);
-  assert.equal(nonSession(state).filter((query) => query.cookie === sessionB).length, 11);
+  assert.equal(nonSession(state).filter((query) => query.cookie === sessionA).length, 10);
+  assert.equal(nonSession(state).filter((query) => query.cookie === sessionB).length, 10);
 });
 
 test('overview-model fails closed instead of joining an older-generation flight', async (t) => {
@@ -442,7 +450,7 @@ test('overview-model cleans a rejected flight so the next call recomputes succes
   globalThis.structuredClone = originalClone;
   const recovered = await call();
   assert.equal(recovered.ok, true, JSON.stringify(recovered));
-  assert.equal(nonSession(state).length, 22, 'both the rejected and recovered calls must compose');
+  assert.equal(nonSession(state).length, 20, 'both the rejected and recovered calls must compose');
 });
 
 test('overview-model skips review reads only for no_runtime, not other null runtime reasons', async (t) => {
@@ -458,6 +466,14 @@ test('overview-model skips review reads only for no_runtime, not other null runt
 });
 
 test('overview-model spends the 50-work two-stream cap in deterministic list order within a priority', async (t) => {
+  // Network arrival order is not the dispatch order for concurrent requests.
+  const dispatched = [];
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (url, options) => {
+    const query = JSON.parse(options?.body ?? '{}');
+    if (query.op === 'review.rounds') dispatched.push(query.work_id);
+    return fetch(url, options);
+  });
   const project = bigProject(2, 25, 0);
   project.items['stream-1'][24].summary.phase = field('delivered');
   project.items['stream-0'][0].summary.phase = field(null);
@@ -467,14 +483,14 @@ test('overview-model spends the 50-work two-stream cap in deterministic list ord
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(nonSession(state).length, 48);
   const reads = reviewIds(state);
-  assert.equal(reads.length, 37);
-  assert.equal(reads[0], 'w-1-024', 'the delivered result must be read first');
+  assert.equal(reads.length, 38);
+  assert.equal(dispatched[0], 'w-1-024', 'the delivered result must be dispatched first');
   assert.ok(reads.includes('w-1-024'));
   assert.ok(!reads.includes('w-0-000'), 'the quiet work must yield to informative work');
   assert.equal(result.input.reviewRounds.coverage, 'unread');
   assert.equal(result.input.reviewRounds.reason, 'truncated');
   const missing = result.coverage.reviewRounds.missing.filter((gap) => gap.reason === 'truncated');
-  assert.equal(missing.length, 13);
+  assert.equal(missing.length, 12);
   assert.ok(missing.some((gap) => gap.work_id === 'w-0-000'));
 });
 
@@ -483,7 +499,7 @@ test('overview-model gives no-runtime works known empty rounds without spending 
   const { call, state } = await modelFixture(t, respondFor(project), { readTimeoutMs: 1000, overviewDeadlineMs: 5000 });
   const result = await call();
   assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(nonSession(state).length, 40);
+  assert.equal(nonSession(state).length, 39);
   const reads = reviewIds(state);
   assert.equal(reads.length, 30);
   assert.ok(reads.every((id) => Number(id.split('-')[2]) % 2 === 0));
@@ -508,7 +524,7 @@ test('overview-model caps a 100-work three-stream composition at 48 non-session 
   assert.equal(result.input.tasks.items.length, 100);
   assert.ok(nonSession(state).length <= 48);
   assert.equal(nonSession(state).length, 48);
-  assert.equal(reviewIds(state).length, 36);
+  assert.equal(reviewIds(state).length, 37);
   assert.equal(result.input.reviewRounds.reason, 'truncated');
 });
 
@@ -525,7 +541,7 @@ test('overview-model makes only session reads during twelve polls inside the cac
   const pollingCalls = state.calls.slice(afterWarm);
   assert.equal(pollingCalls.length, 12);
   assert.ok(pollingCalls.every((query) => query.op === 'session'));
-  assert.equal(nonSession(state).length, 11);
+  assert.equal(nonSession(state).length, 10);
 });
 
 test('overview-model revocation clears the cached model and later reads return no restricted input', async (t) => {
@@ -636,9 +652,9 @@ test('production queue samples feed review chains and the same per-person queue 
   const named = result.input.reviewRounds.items.find((r) => r.id === 'named');
   const shared = result.input.reviewRounds.items.find((r) => r.id === 'old-role');
   assert.equal(named.reviewerPersonId, 'reviewer');
-  assert.equal(shared.reviewerPersonId, people.length === 1 ? 'reviewer' : null, 'a role is shared until a complete directory identifies one unambiguous person');
+  assert.equal(shared.reviewerPersonId, null, 'a shared role is not a personal assignment, even with one visible member');
   assert.equal(named.openedAtUnixMs, queue.data.items.find((r) => r.round_id === 'named').opened_at_unix_ms);
-  assert.equal(state.calls.some((call) => call.op === 'team.reviewers'), true);
+  assert.equal(state.calls.some((call) => call.op === 'team.reviewers'), false);
   const vite = await createServer({ configFile: false, root: path.resolve(__dirname, '..'),
     server: { middlewareMode: true }, appType: 'custom', logLevel: 'silent' });
   t.after(() => vite.close());
@@ -649,13 +665,13 @@ test('production queue samples feed review chains and the same per-person queue 
   const chain = derived.chains.find((chain) => chain.root.person?.id === 'reviewer');
   assert.ok(chain, JSON.stringify(derived.waits));
   assert.ok(chain.root.queue.items.some((wait) => wait.task.id === 'c'));
-  assert.equal(chain.root.queue.items.length, people.length === 1 ? 2 : 1);
+  assert.equal(chain.root.queue.items.length, 1);
   const person = derived.people.find((person) => person.person.id === 'reviewer');
   assert.ok(person.pending.items.some((item) => item.task?.id === 'c'), JSON.stringify(person));
   }
 });
 
-test('overview-model preserves authoritative freshness when live audit.development omits protocol_version and as_of and projects verified completed tasks', async (t) => {
+test('overview-model preserves authoritative freshness when live audit.development omits protocol_version and as_of without turning a completed contract or independent approval into verification', async (t) => {
   const { call } = await modelFixture(t, (query, state) => {
     if (query.op === 'audit.development') {
       const reply = activityReply(state);
@@ -729,11 +745,17 @@ test('overview-model preserves authoritative freshness when live audit.developme
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.freshness.authoritative.status, 'measured', JSON.stringify(result.freshness));
   const task = result.input.tasks.items[0];
-  assert.equal(task.integrated, true);
-  assert.equal(task.acceptance?.[0]?.evidence?.[0]?.passed, true);
+  assert.equal(task.runtimeState, 'completed');
+  assert.equal(task.report.reportedAtUnixMs, REPORT.reported_at_unix_ms);
+  assert.equal(task.report.completed, false);
+  for (const key of ['verifiedAtUnixMs', 'integrated', 'acceptance', 'submittedResultAtUnixMs']) {
+    assert.equal(Object.hasOwn(task, key), false, key);
+  }
   const round = result.input.reviewRounds.items[0];
   assert.equal(round.independent, true);
-  assert.ok(round.authorPersonId && round.authorPersonId !== round.reviewerPersonId);
+  assert.equal(round.reviewerRole, 'independent_reviewer');
+  assert.equal(round.authorPersonId, undefined);
+  assert.equal(round.authorActorId, undefined);
 });
 
 test('overview-model uses single project-wide review.rounds.list and approvals.list when advertised in capabilities', async (t) => {
@@ -852,7 +874,7 @@ test('overview-model uses single project-wide review.rounds.list and approvals.l
   assert.equal(state.calls.filter((q) => q.op === 'approvals.list').length, 1);
 });
 
-test('overview-model maps enriched live work.list facts across all runtime states without unknown coverage issues', async (t) => {
+test('overview-model keeps missing reports absent across runtime states and checkpoints separate', async (t) => {
   const richItems = [
     { id: 'W-NO-RUN', runtime: { value: null, as_of_unix_ms: null, reason: 'no_runtime' }, exec: { value: null, as_of_unix_ms: null, reason: 'no_session' }, acc: 2 },
     { id: 'W-PLANNED', runtime: field('planned', AT), exec: { value: null, as_of_unix_ms: null, reason: 'no_session' }, acc: 1 },
@@ -939,29 +961,29 @@ test('overview-model maps enriched live work.list facts across all runtime state
       };
     }
     if (query.op === 'audit.development') {
-      // Simulate historical pages older than the 4-day window stopping cleanly without truncation.
-      return {
-        body: activityReply(st, { cursor: 'older-page-2', total: 2000 }),
-      };
+      // Dates never establish that a cursor sequence is complete.
+      return { body: activityReply(st, { cursor: 'older-' + ((Number(query.cursor?.split('-')[1]) || 1) + 1), total: 2000 }) };
     }
     return undefined;
   });
 
   const result = await call();
   assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.input.activity.coverage, 'complete');
-  assert.equal(result.freshness.authoritative.status, 'measured', JSON.stringify(result.freshness));
+  assert.equal(result.input.activity.coverage, 'partial');
+  assert.equal(result.coverage.activity.missing[0].next_cursor, 'older-5');
+  assert.equal(result.freshness.authoritative.status, 'not_measured');
   const byId = Object.fromEntries(result.input.tasks.items.map((item) => [item.id, item]));
   assert.equal(byId['W-NO-RUN'].externalWait, null);
-  assert.equal(byId['W-NO-RUN'].acceptance.length, 1);
+  assert.equal(byId['W-NO-RUN'].acceptanceCount, 2);
   assert.equal(byId['W-PLANNED'].started, false);
-  assert.deepEqual(byId['W-PLANNED'].acceptance, []);
+  assert.equal(byId['W-PLANNED'].acceptanceCount, 1);
   assert.equal(byId['W-UNCLAIMED'].started, false);
   assert.equal(byId['W-CLAIMED'].agentActive, true);
-  assert.equal(typeof byId['W-CLAIMED'].report?.reportedAtUnixMs, 'number');
+  assert.equal(byId['W-CLAIMED'].lastCheckpointAtUnixMs, AT - 1000);
+  for (const task of Object.values(byId)) assert.equal(task.report, null, task.id);
   assert.equal(byId['W-IN-PROG'].agentActive, false);
-  assert.equal(byId['W-MIGRATED-DONE'].report?.completed, true);
-  assert.equal(byId['W-MIGRATED-DONE'].submittedResultAtUnixMs, null);
+  assert.equal(byId['W-MIGRATED-DONE'].runtimeState, 'completed');
+  assert.equal(byId['W-MIGRATED-DONE'].submittedResultAtUnixMs, undefined);
   assert.deepEqual(byId['W-EXT-WAIT'].externalWait, { party: 'Vendor', sinceUnixMs: AT - 5000 });
 });
 
@@ -1074,4 +1096,174 @@ test('overview-model excludes Strategy A archived and cancelled historical basel
   assert.equal(result.historical_baseline_count, 2);
   assert.deepEqual(result.input.tasks.items.map((item) => item.id), ['W-ACTIVE']);
   assert.equal(result.freshness.authoritative.status, 'measured');
+});
+
+test('a bound reader has only the current service identity, never a browser session or assigned ownership by default', async (t) => {
+  const capabilities = structuredClone(CAPABILITIES_SAMPLE);
+  capabilities.identity.role = 'project_admin';
+  const { call, bridge, bind, state } = await modelFixture(t, (query, st) => {
+    if (query.op === 'capabilities') return { body: capabilities };
+    if (query.op !== 'work.list') return;
+    const { body } = defaultReply(query, st);
+    const item = body.data.items[0];
+    item.summary.runtime = field('blocked');
+    item.summary.owner = { value: null, reason: 'not_recorded' };
+    item.summary.execution = field({ session_state: 'ended', last_checkpoint_at_unix_ms: AT - 500 });
+    item.summary.report = field({ origin: { actor_name: 'Assistant' }, contract_matches_current: true }, AT - 1000);
+    item.summary.next_action = field('Review the new draft');
+    return { body };
+  });
+  bind();
+  const get = (name) => bridge.routes['GET /api/team/' + name](
+    new URL('http://localhost/api/team/' + name), null, { headers: {} }, { setHeader() {} });
+  const projects = await get('projects');
+  assert.deepEqual(projects.projects, [{ key: 'portal', project_id: 'portal-id', role: 'project_admin' }]);
+  assert.equal(projects.session, undefined);
+  assert.equal(projects.browser_access, false);
+  const result = await call();
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const task = result.input.tasks.items[0];
+  assert.equal(task.ownerPersonId, undefined);
+  assert.equal(task.agentActive, false);
+  assert.equal(task.report.reportedAtUnixMs, AT - 1000);
+  assert.equal(task.report.nextAction, 'Review the new draft');
+  assert.equal(task.lastCheckpointAtUnixMs, AT - 500);
+  assert.equal(result.input.approvals.coverage, 'unread');
+  assert.equal(result.input.options.views.me.personId, capabilities.identity.person_id);
+  assert.equal(state.calls.filter((query) => query.op === 'capabilities').length, 2);
+  capabilities.identity.person_id = null;
+  const unknown = await call();
+  assert.equal(unknown.input.options.views, undefined, 'actor_id is not a person identity');
+  capabilities.identity.client_id = 'different-client';
+  const session = await get('auth/session');
+  assert.equal(session.ok, false);
+  assert.equal(session.error.code, 'SessionCheckUnavailable');
+  assert.equal(session.authenticated, undefined);
+  const denied = await call();
+  assert.equal(denied.error.code, 'Forbidden');
+  assert.equal(denied.input, undefined);
+});
+
+test('bound observations do not manufacture an empty roster, a connected browser or another project', async (t) => {
+  const { bridge, bind, state } = await modelFixture(t, (query) => {
+    if (query.op === 'directory.read') return { status: 403, body: { code: 'Forbidden' } };
+    if (query.op === 'audit.development') return { body: { data: {
+      items: [{ actor_id: 'unknown-agent', client_id: 'internal-reader' }],
+    } } };
+  });
+  bind();
+  const invoke = (method, name, payload) => bridge.routes[method + ' /api/team/' + name](
+    new URL('http://localhost/api/team/' + name + '?project=portal&kind=development'),
+    payload, { headers: {} }, { setHeader() {} });
+  const crossProject = await invoke('POST', 'read', { project: 'other', query: { protocol_version: 1, op: 'capabilities' } });
+  assert.equal(crossProject.error.code, 'Forbidden');
+  assert.equal(state.calls.length, 0);
+  const directory = await invoke('POST', 'directory', { project: 'portal' });
+  assert.equal(directory.error.code, 'Forbidden');
+  assert.equal(directory.data, undefined);
+  const connections = await invoke('POST', 'connections/list', { project: 'portal' });
+  assert.equal(connections.error.code, 'Unsupported');
+  assert.equal(connections.data, undefined);
+  const activity = await invoke('GET', 'activity');
+  assert.equal(activity.data.items[0].actor, undefined);
+  assert.equal(activity.data.items[0].client, undefined);
+});
+
+test('unreported and historical work never borrows a timestamp, author or active instruction', async (t) => {
+  const { call, bind } = await modelFixture(t, (query, st) => {
+    if (query.op !== 'work.list') return;
+    const { body } = defaultReply(query, st);
+    const item = body.data.items[0];
+    item.summary.runtime = field('completed');
+    item.summary.phase = field('delivered');
+    item.summary.next_action = field('Send the old draft');
+    item.summary.report = { value: { contract_matches_current: false } };
+    return { body };
+  });
+  bind();
+  const result = await call();
+  const task = result.input.tasks.items[0];
+  assert.equal(task.runtimeState, 'completed');
+  assert.equal(task.phase, undefined);
+  assert.deepEqual(task.report, {});
+  assert.equal(task.ownerPersonId, undefined);
+  assert.equal(task.acceptance, undefined);
+  assert.equal(task.integrated, undefined);
+  assert.equal(task.verifiedAtUnixMs, undefined);
+});
+
+for (const variant of ['valid', 'wrong-source', 'duplicate', 'new-revision']) {
+  test(`plan approval pages retain exact selection and coverage on ${variant}`, async (t) => {
+    const { bind, call, state } = await modelFixture(t, (query, st) => {
+      if (query.op === 'capabilities') {
+        return { body: { ...CAPABILITIES_SAMPLE, queries: ['approvals.list'] } };
+      }
+      if (query.op !== 'approvals.list') return;
+      const first = !query.cursor;
+      const id = first || variant === 'duplicate' ? 'draft-B' : 'draft-A';
+      const revision = !first && variant === 'new-revision' ? 'b' : 'a';
+      return { body: { ...envelope(st, query), data: {
+        workstream_id: null,
+        items: [{
+          kind: 'plan-approval', approval_id: 'plan:' + id,
+          source_id: !first && variant === 'wrong-source' ? 'draft-C' : id,
+          recipient_person_id: CAPABILITIES_SAMPLE.identity.person_id,
+          title: 'Revised schedule', since_unix_ms: AT,
+        }],
+        total: 2, next_cursor: first ? 'next' : null, truncated: first,
+        count_scope: 'authorized_matches', execution_authorized: false,
+        as_of: asOf(st, { approvals_revision: revision.repeat(64) }),
+      } } };
+    });
+    bind();
+    const model = await call();
+    assert.equal(model.ok, true);
+    assert.deepEqual(state.calls.filter((q) => q.op === 'approvals.list').map((q) => q.cursor), [undefined, 'next']);
+    const approvals = model.input.approvals;
+    assert.equal(approvals.coverage, variant === 'valid' ? 'complete' : 'partial');
+    assert.deepEqual(approvals.items.map((entry) => entry.id),
+      variant === 'valid' ? ['plan:draft-B', 'plan:draft-A'] : ['plan:draft-B']);
+    if (variant !== 'valid') assert.equal(model.freshness.authoritative.status, 'failed');
+  });
+}
+
+test('completed work keeps a simulated review separate from an independent human review', async (t) => {
+  const { call, bind } = await modelFixture(t, (query, st) => {
+    if (query.op === 'work.list') {
+      const { body } = defaultReply(query, st);
+      const item = body.data.items[0];
+      item.summary.runtime = field('completed');
+      item.summary.report = field(null);
+      return { body };
+    }
+    if (query.op !== 'review.rounds') return;
+    const round = {
+      round_id: 'round-sim', round_index: 1, round_position: 1, readable: true,
+      reason: null, state: 'approved', bundle_hash: 'a'.repeat(64), contract_hash: 'b'.repeat(64),
+      contract_matches_current: true, artifact_digest: 'c'.repeat(64), reviewer_role: 'simulated_member_reviewer',
+      role_basis: 'recorded_approval_basis', reviewer_actor_id: 'simulation', reviewer_person_id: 'reviewer',
+      decision: 'approve', decided_at_unix_ms: AT, reason_first_line: 'Approved',
+      missing: Object.fromEntries([
+        'state', 'bundle_hash', 'contract_hash', 'contract_matches_current', 'artifact_digest',
+        'reviewer_role', 'role_basis', 'reviewer_actor_id', 'reviewer_person_id', 'decision',
+        'decided_at_unix_ms', 'reason_first_line',
+      ].map((field) => [field, null])),
+    };
+    return { body: { ...envelope(st, query), data: {
+      ...emptyList(st, query), total: 1, items: [round],
+    } } };
+  });
+  bind();
+  const model = await call();
+  const task = model.input.tasks.items[0];
+  const round = model.input.reviewRounds.items[0];
+  assert.equal(task.runtimeState, 'completed');
+  assert.equal(task.report, null);
+  assert.equal(task.verifiedAtUnixMs, undefined);
+  assert.equal(task.integrated, undefined);
+  assert.equal(task.acceptance, undefined);
+  assert.equal(round.reviewerRole, 'simulated_member_reviewer');
+  assert.equal(round.independent, undefined);
+  assert.equal(round.authorPersonId, undefined);
+  assert.equal(round.authorActorId, undefined);
 });

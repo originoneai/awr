@@ -134,46 +134,21 @@ test('login sets cookie, logout and revoke clear it; bearer not echoed', async (
   }
 });
 
-test('actions issue idempotent receipts and map to shared server ops', async () => {
+test('legacy demonstration actions cannot create or replay a success receipt', async () => {
   const b = await startBridge();
   try {
-    const body = {
-      project: 'demo',
-      work_key: 'TW-201',
-      action: 'submit_review',
-      request_id: 'req-1',
-    };
-    const first = await req(b.base, 'POST', '/api/team/action', { body });
-    assert.equal(first.json.ok, true);
-    assert.equal(first.json.replayed, false);
-    assert.equal(first.json.server_op, 'delivery.submit_and_request_review');
-    const second = await req(b.base, 'POST', '/api/team/action', { body });
-    assert.equal(second.json.replayed, true);
-    assert.equal(second.json.receipt.id, first.json.receipt.id);
+    for (const expired of [false, false, true]) {
+      const { json } = await req(b.base, 'POST', '/api/team/action', {
+        body: { project: 'demo', work_key: 'TW-201', action: 'submit_review', request_id: 'req-1', expired },
+      });
+      assert.equal(json.ok, false);
+      assert.equal(json.error.code, 'Unsupported');
+      assert.equal(json.receipt, undefined);
+    }
   } finally {
     await b.close();
   }
 });
-
-test('expired operations are rejected', async () => {
-  const b = await startBridge();
-  try {
-    const { json } = await req(b.base, 'POST', '/api/team/action', {
-      body: {
-        project: 'demo',
-        work_key: 'TW-201',
-        action: 'accept',
-        request_id: 'req-expired',
-        expired: true,
-      },
-    });
-    assert.equal(json.ok, false);
-    assert.equal(json.error.code, 'ExpiredOperation');
-  } finally {
-    await b.close();
-  }
-});
-
 
 test('rewriteOwnedCookiePath maps upstream Path=/v1/web to /api/team', () => {
   const { rewriteOwnedCookiePath } = require('../server/team-bridge');
@@ -256,7 +231,7 @@ function startLiveBridge(teamUrl, options = {}) {
   });
 }
 
-test('live mode never invents demo receipts; proxies command store', async () => {
+test('live mode keeps authenticated reads but never forwards browser commands', async () => {
   const calls = [];
   const upstream = await startMockUpstream((req, res) => {
     const chunks = [];
@@ -291,27 +266,6 @@ test('live mode never invents demo receipts; proxies command store', async () =>
           : { data: { items: [{ external_key: 'TW-LIVE', status: 'open' }], next_cursor: null } }));
         return;
       }
-      if (req.url === '/v1/web/projects/demo/command' && req.method === 'POST') {
-        const body = JSON.parse(raw || '{}');
-        if (body.request_id === 'req-replay') {
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(
-            JSON.stringify({
-              replayed: true,
-              receipt: { id: 'rcpt_store', request_id: 'req-replay', op: 'review.accept' },
-            })
-          );
-          return;
-        }
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            replayed: false,
-            receipt: { id: 'rcpt_store', request_id: body.request_id, op: body.op },
-          })
-        );
-        return;
-      }
       res.writeHead(404, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ code: 'NotFound' }));
     });
@@ -340,61 +294,26 @@ test('live mode never invents demo receipts; proxies command store', async () =>
       body: { project: 'demo', action: 'accept', request_id: 'x', work_key: 'TW-LIVE' },
     });
     assert.equal(denyAction.json.ok, false);
-    assert.equal(denyAction.json.error.code, 'Unauthenticated');
+    assert.equal(denyAction.json.error.code, 'Unsupported');
 
-    const accept = await req(b.base, 'POST', '/api/team/action', {
-      cookie,
-      body: {
-        project: 'demo',
-        command: {
-          protocol_version: 1,
-          request_id: 'req-1',
-          op: 'review.accept',
-          workstream_id: '1',
-          work_id: 'TW-LIVE',
-          coordinator_epoch: 'e',
-          expected_project_revision: '1',
-          expected_authority_version: '1',
-          expected_ownership_version: '1',
-          expected_contract_hash: 'a'.repeat(64),
-          args: {},
-        },
-      },
-    });
-    assert.equal(accept.json.ok, true);
-    assert.equal(accept.json.replayed, false);
-    assert.equal(accept.json.receipt.op, 'review.accept');
-    assert.equal(accept.json.receipt.id, 'rcpt_store');
-    assert.ok(!String(accept.json.receipt.id).startsWith('rcpt_req'));
-
-    const replay = await req(b.base, 'POST', '/api/team/action', {
-      cookie,
-      body: {
-        project: 'demo',
-        command: {
-          protocol_version: 1,
-          request_id: 'req-replay',
-          op: 'review.accept',
-          workstream_id: '1',
-          work_id: 'TW-LIVE',
-          coordinator_epoch: 'e',
-          expected_project_revision: '1',
-          expected_authority_version: '1',
-          expected_ownership_version: '1',
-          expected_contract_hash: 'a'.repeat(64),
-          args: {},
-        },
-      },
-    });
-    assert.equal(replay.json.ok, true);
-    assert.equal(replay.json.replayed, true);
-    assert.equal(replay.json.receipt.id, 'rcpt_store');
+    for (const op of ['review.accept', 'review.return', 'handoff.accept', 'handoff.reject', 'claim.acquire',
+      'decision.respond', 'session.start', 'execution.reconcile', 'delivery.finalize']) {
+      const command = {
+        protocol_version: 1, request_id: 'req-replay', op, workstream_id: '1', work_id: 'TW-LIVE',
+        coordinator_epoch: 'e', expected_project_revision: '1', expected_authority_version: '1',
+        expected_ownership_version: '1', expected_contract_hash: 'a'.repeat(64), args: {},
+      };
+      for (const payload of [{ command }, command]) {
+        const { json } = await req(b.base, 'POST', '/api/team/action', { cookie, body: { project: 'demo', ...payload } });
+        assert.equal(json.ok, false, op);
+        assert.equal(json.error.code, 'Unsupported', op);
+        assert.equal(json.receipt, undefined, op);
+      }
+    }
 
     assert.ok(calls.some((c) => c.url === '/v1/web/login'));
     assert.ok(calls.some((c) => c.url === '/v1/web/projects/demo/query'));
-    assert.ok(calls.some((c) => c.url === '/v1/web/projects/demo/command'));
-    // Overview + action must not invent fixture receipts without upstream.
-    assert.ok(!calls.every((c) => c.url === '/v1/web/login'));
+    assert.equal(calls.some((c) => c.url.endsWith('/command')), false);
   } finally {
     await b.close();
     await upstream.close();
@@ -525,7 +444,7 @@ test('live mode expired session denies overview and action', async () => {
       },
     });
     assert.equal(action.json.ok, false);
-    assert.equal(action.json.error.code, 'SessionExpired');
+    assert.equal(action.json.error.code, 'Unsupported');
   } finally {
     await b.close();
     await upstream.close();
@@ -644,7 +563,8 @@ function atomicWorkFixture() {
 }
 
 for (const scenario of ['normal', 'incomplete', 'forbidden', 'context_error', 'budget_error', 'server_error',
-  'revision', 'source', 'epoch', 'query_time', 'runtime', 'empty_runtime', 'work', 'stream', 'version']) {
+  'revision', 'source', 'epoch', 'query_time', 'runtime', 'empty_runtime', 'work', 'stream', 'version',
+  'missing_contract', 'unauthorized_effect']) {
   test(`atomic work detail handles ${scenario} without an implicit legacy fallback`, async () => {
     const queries = [], fixture = atomicWorkFixture();
     if (scenario === 'incomplete') { fixture.data.context_complete = false; fixture.data.next_step = 'Restore the source'; }
@@ -657,6 +577,8 @@ for (const scenario of ['normal', 'incomplete', 'forbidden', 'context_error', 'b
     if (scenario === 'work') fixture.data.observation.work_id = 'OTHER';
     if (scenario === 'stream') fixture.workstream_id = 'other';
     if (scenario === 'version') fixture.data.snapshot.version = 2;
+    if (scenario === 'missing_contract') delete fixture.data.contract_hash;
+    if (scenario === 'unauthorized_effect') fixture.data.observation.execution_authorized = true;
     const codes = { forbidden: [403, 'Forbidden'], context_error: [409, 'ContextChanged'],
       budget_error: [400, 'ContextIncomplete'], server_error: [500, 'DatabaseUnavailable'] };
     const upstream = await startMockUpstream((request, response) => {
@@ -1167,68 +1089,53 @@ test('the relocated bridge finds explicitly selected legacy demonstration fixtur
   }
 });
 
-test('live /api/team/action compiles human intents into strict WorkstreamCommand and Planning requests', async () => {
+test('legacy browser intents fail before selection, preparation, session creation or a write', async (t) => {
+  const calls = [];
+  const upstream = await startMockUpstream((request, response) => {
+    calls.push(request.url);
+    response.end(JSON.stringify({ ok: true, data: { items: [
+      { candidate_id: 'draft-A', candidate_digest: 'a'.repeat(64), state: 'draft' },
+      { candidate_id: 'draft-B', candidate_digest: 'b'.repeat(64), state: 'draft' },
+    ] } }));
+  });
+  const bridge = await startLiveBridge(upstream.base);
+  t.after(() => bridge.close());
+  t.after(() => upstream.close());
+  const intents = [
+    ...['approve', 'return'].flatMap((decision) =>
+      ['plan:draft-B', 'draft-B', 'plan:removed', undefined].map((source_id) => ({
+        kind: 'plan-approval', decision, source_id, candidate_digest: 'c'.repeat(64),
+      }))),
+    { kind: 'decision', decision: 'approve', source_id: 'question-B' },
+    { kind: 'answer', decision: 'answer', source_id: 'stale-question' },
+    { kind: 'review', decision: 'return', source_id: 'stale-round' },
+    { kind: 'review', decision: 'approve' },
+    { kind: 'handoff', decision: 'accept', source_id: 'handoff-B' },
+    { kind: 'handoff', decision: 'return', source_id: 'unavailable' },
+    { kind: 'lesson', decision: 'approve', source_id: 'lesson-B' },
+    { kind: 'execution', decision: 'reconcile' },
+  ];
+  await Promise.all(intents.map(async (intent, index) => {
+    const { json } = await req(bridge.base, 'POST', '/api/team/action', {
+      cookie: 'awr_web_session=member-session',
+      body: { project: 'demo', request_id: 'req-' + index, intent: { work_id: 'work-B', ...intent } },
+    });
+    assert.equal(json.ok, false);
+    assert.equal(json.error.code, 'Unsupported');
+    assert.equal(json.receipt, undefined);
+  }));
+  assert.deepEqual(calls, []);
+});
+
+test('authenticated periodic updates retain their dedicated endpoint', async () => {
   const calls = [];
   const upstream = await startMockUpstream(async (request, response) => {
     const chunks = [];
     for await (const c of request) chunks.push(c);
-    const raw = Buffer.concat(chunks).toString('utf8');
-    const body = raw ? JSON.parse(raw) : {};
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
     calls.push({ url: request.url, body });
-    response.setHeader('content-type', 'application/json');
     if (request.url === '/v1/web/session') {
       return response.end(JSON.stringify({ authenticated: true, actor_id: 'lead', projects: ['demo'] }));
-    }
-    if (request.url === '/v1/web/projects/demo/query') {
-      if (body.op === 'planning.candidates') {
-        return response.end(JSON.stringify({
-          protocol_version: 1,
-          data: { items: [{ candidate_id: 'CAND-1', candidate_digest: 'd'.repeat(64), state: 'draft' }] },
-        }));
-      }
-      if (body.op === 'work.prepare') {
-        return response.end(JSON.stringify({
-          protocol_version: 1,
-          workstream_id: '01J00000000000000000000001',
-          coordinator_epoch: 'ep-1',
-          project_revision: '12',
-          authority_version: '2',
-          data: {
-            work_id: body.work_id,
-            ownership_version: '1',
-            contract_hash: 'c'.repeat(64),
-            context_hash: 'e'.repeat(64),
-            runtime: { work_version: '3' },
-          },
-        }));
-      }
-      if (body.op === 'work.recovery') {
-        return response.end(JSON.stringify({
-          protocol_version: 1,
-          data: { items: [{ session_id: 'SES-WEB-1', state: 'active', session_version: '4' }] },
-        }));
-      }
-      if (body.op === 'decisions.list') {
-        return response.end(JSON.stringify({
-          protocol_version: 1,
-          data: { items: [{ decision_id: 'DEC-1', version: '2', state: 'open' }] },
-        }));
-      }
-      if (body.op === 'review.rounds') {
-        return response.end(JSON.stringify({
-          protocol_version: 1,
-          data: { items: [{ round_id: 'RND-9', state: 'open' }] },
-        }));
-      }
-    }
-    if (request.url === '/v1/web/projects/demo/planning/approve') {
-      return response.end(JSON.stringify({ op: 'planning.approve', result: { state: 'approved' } }));
-    }
-    if (request.url === '/v1/web/projects/demo/command') {
-      return response.end(JSON.stringify({
-        replayed: false,
-        receipt: { op: body.op, request_id: body.request_id, data: { ok: true } },
-      }));
     }
     if (request.url === '/v1/web/projects/demo/updates/record') {
       return response.end(JSON.stringify({
@@ -1241,56 +1148,6 @@ test('live /api/team/action compiles human intents into strict WorkstreamCommand
   });
   const bridge = await startLiveBridge(upstream.base);
   try {
-    // 1. Plan approval -> /v1/web/projects/demo/planning/approve
-    const planRes = await req(bridge.base, 'POST', '/api/team/action', {
-      body: {
-        project: 'demo',
-        request_id: 'req-plan-1',
-        intent: { kind: 'plan-approval', decision: 'approve', source_id: 'CAND-1', note: 'Approved' },
-      },
-    });
-    assert.equal(planRes.json.ok, true);
-    assert.equal(planRes.json.server_op, 'planning.approve');
-    const approveCall = calls.find((c) => c.url === '/v1/web/projects/demo/planning/approve');
-    assert.ok(approveCall);
-    assert.equal(approveCall.body.candidate_id, 'CAND-1');
-    assert.equal(approveCall.body.candidate_digest, 'd'.repeat(64));
-
-    // 2. Decision respond -> strict WorkstreamCommand
-    const decRes = await req(bridge.base, 'POST', '/api/team/action', {
-      body: {
-        project: 'demo',
-        request_id: 'req-dec-1',
-        intent: { kind: 'decision', decision: 'approve', work_id: 'W-1', source_id: 'DEC-1', note: 'Proceed with option A' },
-      },
-    });
-    assert.equal(decRes.json.ok, true);
-    assert.equal(decRes.json.server_op, 'decision.respond');
-    const decCall = calls.find((c) => c.url === '/v1/web/projects/demo/command' && c.body.op === 'decision.respond');
-    assert.ok(decCall);
-    assert.equal(decCall.body.args.decision_id, 'DEC-1');
-    assert.equal(decCall.body.args.expected_decision_version, '2');
-    assert.equal(decCall.body.args.session_id, 'SES-WEB-1');
-    assert.equal(decCall.body.args.expected_session_version, '4');
-    assert.equal(decCall.body.args.reply, 'Proceed with option A');
-
-    // 3. Review return -> strict review.decide with wire decision "reject"
-    const revRes = await req(bridge.base, 'POST', '/api/team/action', {
-      body: {
-        project: 'demo',
-        request_id: 'req-rev-1',
-        intent: { kind: 'review', decision: 'return', work_id: 'W-1', note: 'Needs edge-case test' },
-      },
-    });
-    assert.equal(revRes.json.ok, true);
-    assert.equal(revRes.json.server_op, 'review.decide');
-    const revCall = calls.find((c) => c.url === '/v1/web/projects/demo/command' && c.body.op === 'review.decide');
-    assert.ok(revCall);
-    assert.equal(revCall.body.args.round_id, 'RND-9');
-    assert.equal(revCall.body.args.decision, 'reject');
-    assert.equal(revCall.body.args.reason, 'Needs edge-case test');
-
-    // 4. Periodic update record -> /v1/web/projects/demo/updates/record
     const updRes = await req(bridge.base, 'POST', '/api/team/updates/record', {
       body: {
         project: 'demo',
@@ -1424,4 +1281,74 @@ test('GET /api/team/auth/session reports live authentication state without leaki
     await bridge.close();
     await upstream.close();
   }
+});
+
+test('an interrupted session check never becomes a sign-in or a sign-out', async () => {
+  let reply;
+  const upstream = await startMockUpstream((_request, response) => {
+    response.writeHead(reply.status, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(reply.body));
+  });
+  const bridge = await startLiveBridge(upstream.base);
+  const read = async () => (await req(bridge.base, 'GET', '/api/team/auth/session')).json;
+  try {
+    for (reply of [
+      { status: 503, body: { message: 'internal details' } },
+      { status: 403, body: { code: 'Forbidden' } },
+      { status: 401, body: { code: 'BadGateway' } },
+      { status: 200, body: { ok: false } },
+      { status: 200, body: { ok: true, expires_at_ms: 9999999999 } },
+      { status: 200, body: { session_id: 'test-session' } },
+    ]) {
+      const result = await read();
+      assert.equal(result.ok, false);
+      assert.equal(result.error.code, 'SessionCheckUnavailable');
+      assert.equal(Object.hasOwn(result, 'authenticated'), false);
+      assert.doesNotMatch(JSON.stringify(result), /internal details|test-session/);
+    }
+    reply = { status: 401, body: { code: 'SessionExpired' } };
+    assert.deepEqual(await read(), { ok: true, mode: 'live', authenticated: false });
+    reply = { status: 200, body: { ok: true, session_id: 'test-session', expires_at_ms: 9999999999 } };
+    assert.deepEqual(await read(), { ok: true, mode: 'live', authenticated: true });
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
+});
+
+test('handoff details reject different or missing targets even within one work', async (t) => {
+  let handoff;
+  const upstream = await startMockUpstream((_request, response) => response.end(JSON.stringify({
+    protocol_version: 1, scope_id: 'main', project_revision: '2', coordinator_epoch: 'epoch', source_snapshot_id: 'source',
+    data: { handoff },
+  })));
+  const bridge = await startLiveBridge(upstream.base);
+  t.after(() => bridge.close());
+  t.after(() => upstream.close());
+  const read = () => req(bridge.base, 'POST', '/api/team/read', {
+    body: { project: 'demo', query: { protocol_version: 1, op: 'handoff.inspect', handoff_id: 'target', work_id: 'selected' } },
+  });
+  for (handoff of [
+    { id: 'other', work_item_id: 'selected' }, { id: 'target', work_item_id: 'other' },
+    { id: 'target' }, { work_item_id: 'selected' }, { id: 'target', work_item_id: 'selected', handoff_id: 'other' },
+  ]) {
+    const { json } = await read();
+    assert.equal(json.error.code, 'BadGateway');
+    assert.equal(json.result, undefined);
+  }
+  handoff = { id: 'target', work_item_id: 'selected' };
+  assert.deepEqual((await read()).json.result.data.handoff, handoff);
+});
+
+test('work details reject ambiguous links without choosing any work or contract', async (t) => {
+  let calls = 0;
+  const upstream = await startMockUpstream((_request, response) => { calls++; response.end('{}'); });
+  const bridge = await startLiveBridge(upstream.base);
+  t.after(() => bridge.close());
+  t.after(() => upstream.close());
+  for (const duplicate of ['work=B', 'project=other', 'workstream=other', 'contract=old']) {
+    const { json } = await req(bridge.base, 'GET', '/api/team/work?project=demo&work=A&workstream=stream&contract=new&' + duplicate);
+    assert.equal(json.error.code, 'InvalidInput');
+  }
+  assert.equal(calls, 0);
 });

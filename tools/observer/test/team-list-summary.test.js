@@ -67,7 +67,10 @@ test('live overview maps actual list summaries and preserves missing reasons wit
   assert.equal(result.works[1].status, 'unknown');
   assert.equal(result.works[1].next_step, null);
   assert.deepEqual(result.works[1].observation_summary, absent);
-  assert.deepEqual(result.works[2].owner_person, { name: 'Historic developer', provenance: 'historical' });
+  assert.equal(result.works[2].owner_person, null);
+  assert.deepEqual(result.works[2].historical_responsibility, { name: 'Historic developer', provenance: 'historical' });
+  assert.equal(result.works[3].historical_responsibility, undefined);
+  assert.equal(result.works[4].historical_responsibility, undefined);
   assert.equal(result.works[3].owner_person, null);
   assert.equal(result.works[4].owner_person, 'Maya');
 });

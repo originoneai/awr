@@ -4135,7 +4135,7 @@
       "workstream_id": "WS-001",
       "prototype_task_id": "T-104",
       "question": "空状态要不要显示引导文案",
-      "impact": "后面压着 3 件：空状态检查、订单页面联调的收尾、业务验收",
+      "impact": "影响 3 项工作，包括空状态检查、订单页面联调收尾和业务验收。",
       "state": "open",
       "current": true,
       "baseline_matches_current": true,
@@ -4159,7 +4159,7 @@
       "workstream_id": "WS-002",
       "prototype_task_id": "T-105",
       "question": "登录异常处理要不要返工",
-      "impact": "不决定的话，这件任务一直停在“复核退回”",
+      "impact": "登录异常处理已被复核人退回，需先确认是否返工。",
       "state": "open",
       "current": true,
       "baseline_matches_current": true,
@@ -4183,7 +4183,7 @@
       "workstream_id": "WS-002",
       "prototype_task_id": "T-101",
       "question": "查询接口要不要加缓存层",
-      "impact": "回答后，相关任务才能按这个事实继续。",
+      "impact": "决定查询接口是否需要增加缓存。",
       "state": "replied",
       "current": true,
       "baseline_matches_current": true,
@@ -4212,7 +4212,7 @@
       "workstream_id": "WS-004",
       "prototype_task_id": "T-206",
       "question": "试运行期间要不要保留旧通道",
-      "impact": "回答后，相关任务才能按这个事实继续。",
+      "impact": "决定试运行期间旧通道是否继续提供服务。",
       "state": "replied",
       "current": true,
       "baseline_matches_current": true,
@@ -4241,7 +4241,7 @@
       "workstream_id": "WS-007",
       "prototype_task_id": "T-304",
       "question": "接入向导放在哪个入口",
-      "impact": "回答后，相关任务才能按这个事实继续。",
+      "impact": "决定新成员从哪里找到接入向导。",
       "state": "replied",
       "current": true,
       "baseline_matches_current": true,
@@ -4870,7 +4870,7 @@
       "created_at_unix_ms": null,
       "recipient_person_id": "M-002",
       "recipient_role": null,
-      "description": "「订单列表为空时，只显示“暂无订单”，还是加一句引导去创建？」这件事不回答，空状态检查就停在这里。",
+      "description": "订单列表为空时，只显示“暂无订单”，还是加一句引导用户创建订单的说明？",
       "basis": [
         {
           "tone": "info",
@@ -4881,7 +4881,7 @@
           "text": "Agent 最后一次报告是 2 天前"
         }
       ],
-      "impact": "后面压着 3 件：空状态检查、订单页面联调的收尾、业务验收",
+      "impact": "影响 3 项工作，包括空状态检查、订单页面联调收尾和业务验收。",
       "agent_guidance": "你的「Codex」停在这件任务上。回到那个会话回答，它会接着做。",
       "copy_text": "回答订单协作平台里“空状态检查”在等我的问题：空状态要不要显示引导文案",
       "source_read": [
@@ -4984,7 +4984,7 @@
           "text": "没有依据的一条：错误提示说明下一步怎么办"
         }
       ],
-      "impact": "不决定的话，这件任务一直停在“复核退回”",
+      "impact": "登录异常处理已被复核人退回，需先确认是否返工。",
       "agent_guidance": "这个问题只有你能答。在你的 Agent 里回答，陈宇的 Agent 下次开工时会读到。",
       "copy_text": "回答订单协作平台里“登录异常处理”在等我的决定：要不要返工",
       "source_read": [
@@ -5177,7 +5177,7 @@
       "workstream_id": "WS-001",
       "prototype_task_id": "T-111",
       "question": "导出字段以哪份清单为准",
-      "impact": "回答后，相关任务才能按这个事实继续。",
+      "impact": "确认清单后才能核对导出的字段。",
       "state": "open",
       "current": true,
       "baseline_matches_current": true,

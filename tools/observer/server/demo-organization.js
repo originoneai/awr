@@ -15,6 +15,14 @@ const asObject = (value) => value && typeof value === 'object' && !Array.isArray
 const statusOf = (task) => task.prototype_status;
 const DEMO_TIMESTAMP_KEY = /(?:_ms|_unix_ms|UnixMs)$/;
 const completeSlice = (items) => ({ coverage: 'complete', items });
+// The demo records independent simulated members, never an approval by a person.
+const demoReviewRole = 'simulated_member_reviewer';
+const demoReviewBasis = {
+  approval_basis: 'simulated_member_independent_review',
+  human_approval: false,
+  independence_kind: 'simulated_member_independent',
+  team_independent_acceptance: false,
+};
 
 /** The demo clock's default offset lands the fixture "now" on the same weekday and time of
  * day: pages cut their "this week" windows on the viewer's calendar, and only whole-week
@@ -46,6 +54,18 @@ function variantData(variant) {
     // Canonical records the viewer's explicit all-projects grant. Visibility counts below
     // describe coverage; this separate authorization fact is what opens the top perspective.
     data.viewer.can_view_all_projects = true;
+    // Independent project grant for the canonical viewer. Directory visibility and
+    // declared duties alone never authorize inspection of project memberships.
+    data.memberManagement = {
+      projectId: 'P-001', actorId: 'M-002-agent', clientId: 'M-002-claude',
+      role: 'project_admin', businessRoles: ['developer', 'administrator'],
+      streams: {
+        'M-001': { 'WS-001': 'manage', 'WS-002': 'manage', 'WS-003': 'manage' },
+        'M-002': { 'WS-001': 'manage', 'WS-002': 'manage', 'WS-003': 'manage' },
+        'M-003': { 'WS-002': 'write' },
+        'M-004': { 'WS-001': 'read', 'WS-002': 'read', 'WS-003': 'read' },
+      },
+    };
   }
   if (variant === 'empty') {
     for (const key of ['people', 'projects', 'tasks', 'goals', 'documents', 'updates', 'decisions',
@@ -65,8 +85,18 @@ function variantData(variant) {
     data[key] = data[key].filter((item) => projectIds.has(item.project_id ?? item.projectId));
   }
   data.people = data.people.filter((person) => memberIds.has(person.person_id));
-  data.organization.departments = data.organization.departments.filter((department) =>
-    ['G-001', 'G-004'].includes(department.id));
+  // Project participants may come from other groups. Retain their directory
+  // ancestry without adding anyone else from those groups to the project.
+  const groups = new Map(data.organization.departments.map((department) => [department.id, department]));
+  const included = new Set();
+  for (const entry of [...projects, ...data.people]) {
+    let group = entry.group_id;
+    while (group && !included.has(group)) {
+      included.add(group);
+      group = groups.get(group)?.parent_id;
+    }
+  }
+  data.organization.departments = data.organization.departments.filter((department) => included.has(department.id));
   data.waits_between_groups = data.waits_between_groups.filter((wait) => {
     const task = data.tasks.find((item) => item.work_id === wait.work_id);
     return Boolean(task);
@@ -168,6 +198,7 @@ function canonicalOverviewInput(data) {
       state: round.state,
       current: round.current,
       independent: round.independent,
+      reviewerRole: round.state === 'open' ? null : demoReviewRole,
       authorPersonId: round.author_person_id,
       reviewerPersonId: round.reviewer_person_id,
       authorActorId: round.author_actor_id,
@@ -228,6 +259,12 @@ function demoOverviewAsOf(projectId) {
   };
 }
 
+function memberManagement(data, projectId) {
+  const grant = data.memberManagement;
+  return grant && grant.projectId === projectId && grant.actorId === data.viewer.actor_id
+    && grant.clientId === data.viewer.client_id ? grant : null;
+}
+
 /** Canonical project-directory facts no live read supplies yet: each ordinary project's
  * recorded lead (a person id the member directory resolves) and, for the prototype's
  * fourth row, a just-taken-over project with its takeover result facts. Demo-only
@@ -253,7 +290,7 @@ function canonicalProjectList(data) {
   const entries = data.projects.map((project) => ({
     key: project.key,
     title: project.title,
-    role: data.viewer.role,
+    role: memberManagement(data, project.project_id)?.role ?? data.viewer.role,
     leadPersonId: CANONICAL_PROJECT_LEADS[project.project_id] ?? null,
     groupName: groupNames.get(project.group_id) ?? null,
     // Recorded non-takeover: the canonical read says so, it does not leave the marker
@@ -719,14 +756,25 @@ function createDemoOrganization({ variant = 'full',
     return { ...person(personId, displayName), actor_id: `${personId}-agent`, client_id: `${personId}-client` };
   }
 
-  function viewerIdentity() {
+  function viewerIdentity(projectId) {
+    const management = memberManagement(data, projectId);
     return {
       actor_id: data.viewer.actor_id,
       client_id: data.viewer.client_id,
-      role: data.viewer.role,
-      business_roles: [...data.viewer.business_roles],
+      role: management?.role ?? data.viewer.role,
+      business_roles: [...(management?.businessRoles ?? data.viewer.business_roles)],
       person_id: data.viewer.person_id,
       person_display_name: personById.get(data.viewer.person_id)?.display_name ?? null,
+    };
+  }
+
+  function capabilityIdentity(projectId) {
+    const manages = Boolean(memberManagement(data, projectId));
+    return {
+      ...viewerIdentity(projectId),
+      can_manage_members: manages,
+      can_read_project_audit: variant !== 'restricted',
+      membership_action_ceiling: manages ? ['work.read', 'access.manage_project', 'audit.read_project'] : ['work.read'],
     };
   }
 
@@ -804,6 +852,36 @@ function createDemoOrganization({ variant = 'full',
       total: result.total,
       next_cursor: result.next_cursor,
     };
+  }
+
+  function managedMembers(projectId, query) {
+    const management = memberManagement(data, projectId);
+    if (!management) throw new DemoReadError('Forbidden', 'access denied', 403);
+    const selected = project(projectId);
+    const viewer = viewerIdentity(projectId);
+    const rows = selected.member_person_ids.map((personId) => {
+      const member = personById.get(personId);
+      const identity = personId === viewer.person_id ? viewer : actor(personId);
+      const assignments = management.streams[personId];
+      const grants = selected.workstreams.flatMap(({ id, authority_version }) => {
+        const level = assignments?.[id];
+        return level ? [{
+          workstream_id: id, authority_version, active: true, read: true,
+          write: level === 'write' || level === 'manage', manage: level === 'manage',
+        }] : [];
+      });
+      return {
+        actor_id: identity.actor_id, display_name: member.display_name,
+        business_roles: [...(identity.business_roles ?? member.business_roles)],
+        clients_truncated: false,
+        clients: [{ actor_id: identity.actor_id, client_id: identity.client_id, grants }],
+      };
+    });
+    const { items, next_cursor } = page(rows, query, 50);
+    const workstreams = selected.workstreams
+      .filter(({ id }) => management.streams[viewer.person_id]?.[id] === 'manage')
+      .map((stream) => ({ ...stream, write: true }));
+    return { items, next_cursor, actor_id: viewer.actor_id, workstreams };
   }
 
   function latestRound(task) {
@@ -915,6 +993,10 @@ function createDemoOrganization({ variant = 'full',
         as_of_unix_ms: blockers.length ? at : null,
         reason: blockers.length ? null : 'no_reported_blocker',
       },
+      external_wait: task.wait?.kind === 'ext' ? {
+        value: { party: task.wait.waiting_on_name, what: task.wait.what, since_unix_ms: task.wait.started_at_unix_ms },
+        as_of_unix_ms: at, reason: null,
+      } : { value: null, as_of_unix_ms: data.now_unix_ms, reason: 'none' },
       next_action: { value: task.next_step, as_of_unix_ms: at, reason: null },
       report: { value: report, as_of_unix_ms: report ? at : null, reason: report ? null : 'no_report' },
       historical_responsibility: owner.display_name,
@@ -984,18 +1066,43 @@ function createDemoOrganization({ variant = 'full',
       && item.owner_person_id === data.viewer.person_id && statusOf(item) !== 'verified');
     const limited = variant === 'partial' && projectId === 'orders' ? mine.slice(0, 3) : mine;
     const result = page(limited, query);
-    return reply(projectId, query, {
-      identity: { ...viewerIdentity() },
-      items: result.items.map((item) => ({
-        navigation: navigation(item),
+    const nextCursor = variant === 'partial' && projectId === 'orders' ? 'demo-offset-3' : result.next_cursor;
+    const items = result.items.map((item) => {
+      const blocked = item.dependencies.some((dependency) => !dependency.satisfied);
+      const assigned = item.assignment?.to_person_id === data.viewer.person_id;
+      const status = assigned && !blocked ? 'prepare' : navigation(item);
+      const suggestion = blocked ? 'waiting_dependency'
+        : assigned ? 'accept_assignment'
+          : item.wait?.kind === 'decision' ? 'observe'
+            : status === 'prepare' ? 'resume' : status;
+      const nextOp = suggestion === 'observe' || status === 'resume' ? 'work.observe'
+        : ['waiting_external', 'handoff_required'].includes(suggestion) ? 'work.recovery' : 'work.prepare';
+      return {
+        navigation: status,
+        suggested_action: suggestion,
+        dependency_blocked: blocked,
+        definition_state: 'enabled',
         work_id: item.work_id,
         workstream_id: item.workstream_id,
         state: item.started ? 'claimed' : null,
         title: item.title,
-        responsibility: { relation: 'owned_by_me', owner: data.viewer.person_id, version: '1' },
-        next_query: { protocol_version: 1, op: item.agent_active ? 'work.observe' : 'work.prepare',
-          work_id: item.work_id, workstream_id: item.workstream_id },
-      })),
+        responsibility: {
+          relation: assigned ? 'assigned_to_me' : 'owned_by_me', owner: item.owner_person_id, version: '1',
+          member_person_id: data.viewer.person_id, current_executor_matches_client: true, coordination_allowed_advisory: true,
+        },
+        next_query: { protocol_version: 1, op: nextOp, work_id: item.work_id, workstream_id: item.workstream_id },
+      };
+    });
+    const recommended = items.find((item) => item.suggested_action === 'resume')
+      ?? items.find((item) => item.suggested_action === 'accept_assignment');
+    return reply(projectId, query, {
+      identity: viewerIdentity(projectId),
+      items,
+      coverage: { items_complete: !query.cursor && !nextCursor, resume_complete: true },
+      page_recommendation: recommended ? {
+        work_id: recommended.work_id, workstream_id: recommended.workstream_id, suggested_action: recommended.suggested_action,
+        relation: recommended.responsibility.relation, next_query: recommended.next_query,
+      } : null,
       resume: mine.filter((item) => item.agent_active).map((item) => ({
         work_id: item.work_id,
         title: item.title,
@@ -1003,7 +1110,7 @@ function createDemoOrganization({ variant = 'full',
         session_version: '1',
         next_query: { protocol_version: 1, op: 'work.observe', work_id: item.work_id, workstream_id: item.workstream_id },
       })),
-      next_cursor: variant === 'partial' && projectId === 'orders' ? 'demo-offset-3' : result.next_cursor,
+      next_cursor: nextCursor,
       next_action: null,
       recheck_on: ['responsibility', 'dependency', 'review', 'permission'],
       execution_authorized: false,
@@ -1014,9 +1121,9 @@ function createDemoOrganization({ variant = 'full',
     const pending = data.pending.filter((item) => item.project_id === projectId && item.work_id
       && item.recipient_person_id === data.viewer.person_id);
     const result = page(pending, query);
+    const { actor_id, client_id, role, business_roles } = viewerIdentity(projectId);
     return reply(projectId, query, {
-      identity: { actor_id: data.viewer.actor_id, client_id: data.viewer.client_id,
-        role: data.viewer.role, business_roles: data.viewer.business_roles },
+      identity: { actor_id, client_id, role, business_roles },
       items: result.items.map((item) => {
         const work = task(item.work_id, projectId);
         const nextQuery = { protocol_version: 1, op: 'work.observe', work_id: work.work_id, workstream_id: work.workstream_id };
@@ -1428,7 +1535,7 @@ function createDemoOrganization({ variant = 'full',
       contract_hash: contractHash(work.work_id),
       contract_matches_current: round.contract_matches_current,
       artifact_digest: artifactDigest(work, round),
-      reviewer_role: noDecision ? null : 'independent_reviewer',
+      reviewer_role: noDecision ? null : demoReviewRole,
       role_basis: noDecision ? null : 'recorded_approval_basis',
       reviewer_actor_id: noDecision ? null : round.reviewer_actor_id,
       reviewer_person_id: noDecision ? null : round.reviewer_person_id,
@@ -1496,10 +1603,8 @@ function createDemoOrganization({ variant = 'full',
         decisions: noDecision ? [] : [{
           decision: round.state === 'approved' ? 'approve' : 'reject',
           decision_id: `decision-${round.round_id}`,
-          approval_basis: 'simulated_member_independent_review',
-          human_approval: false,
-          independence_kind: 'simulated_member_independent',
-          team_independent_acceptance: false,
+          ...demoReviewBasis,
+          reviewer_role: demoReviewRole,
           reviewer_actor_id: round.reviewer_actor_id,
           reviewer_client_id: `${round.reviewer_person_id}-client`,
           reviewer_person_id: round.reviewer_person_id,
@@ -1620,7 +1725,7 @@ function createDemoOrganization({ variant = 'full',
         approved_by_person_id: round.reviewer_person_id,
         reviewer_actor_id: round.reviewer_actor_id,
         reviewer_client_id: `${round.reviewer_person_id}-client`,
-        independence_kind: 'simulated_member_independent',
+        independence_kind: demoReviewBasis.independence_kind,
         policy: 'caller_managed_execution_and_simulated_member_review',
         provider_private_session: null,
         owner_person_id: work.owner_person_id,
@@ -1628,7 +1733,7 @@ function createDemoOrganization({ variant = 'full',
         review_round_id: round.round_id,
         review_decision_id: `decision-${round.round_id}`,
         approved_by: {
-          approval_basis: 'simulated_member_independent_review',
+          ...demoReviewBasis,
           approved_by: round.reviewer_actor_id,
           approved_by_person_id: round.reviewer_person_id,
           author_actor_id: round.author_actor_id,
@@ -1638,11 +1743,8 @@ function createDemoOrganization({ variant = 'full',
           executor_actor_id: round.author_actor_id,
           final_submitter_actor_id: round.author_actor_id,
           github_merged_does_not_complete: true,
-          human_approval: false,
-          independence_kind: 'simulated_member_independent',
           review_round_id: round.round_id,
           review_decision_id: `decision-${round.round_id}`,
-          team_independent_acceptance: false,
         },
       },
     });
@@ -2080,8 +2182,7 @@ function createDemoOrganization({ variant = 'full',
       case 'capabilities': return {
         protocol: 'awr-team-workstream', protocol_version: 1,
         business_role_presets: clone(DEMO_BUSINESS_ROLE_PRESETS),
-        identity: { ...viewerIdentity(), can_manage_members: false, can_read_project_audit: true,
-          membership_action_ceiling: ['work.read'] },
+        identity: capabilityIdentity(projectId),
         queries: ['capabilities', 'workstreams.list', 'work.list', 'work.graph', 'work.search', 'work.next', 'work.inbox',
           'work.prepare', 'work.snapshot', 'work.observe', 'work.admission', 'work.recovery', 'events.list',
           'sources.inspect', 'source.content', 'documents.list', 'document.history', 'decisions.list', 'review.rounds', 'review.inspect',
@@ -2546,6 +2647,8 @@ function createDemoOrganization({ variant = 'full',
     variant,
     data,
     query: read,
+    canManageMembers: (projectId) => Boolean(memberManagement(data, projectId)),
+    managedMembers,
     upstream,
     directory,
     connections,

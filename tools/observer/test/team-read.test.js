@@ -147,6 +147,11 @@ test('read adapter forwards every registered read op with its exact selectors, u
       calls.push({ path: request.url, query: parsed });
       // Single-object ops echo the requested identity, as the service does.
       const echo = parsed.work_id ? { work_id: parsed.work_id } : {};
+      if (parsed.op === 'handoff.inspect') echo.handoff = { id: parsed.handoff_id, work_item_id: parsed.work_id };
+      if (parsed.op === 'work.inbox') Object.assign(echo, {
+        identity: { actor_id: 'member', client_id: 'client' }, state_basis: 'current_persistent_facts',
+        deduplicate_by: 'item_key', refresh_from_first_page_on_change: true, execution_authorized: false,
+      });
       if (parsed.op === 'review.inspect') {
         echo.review = { work_id: parsed.work_id, round_id: parsed.review_round_id };
       }

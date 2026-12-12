@@ -321,6 +321,36 @@ function bridgeForTest(options = {}) {
   };
 }
 
+test('review summaries and details share the simulated identity across current and historical rounds', async () => {
+  const { read } = bridgeForTest();
+  const overview = canonicalOverviewInput(fixture);
+  for (const task of fixture.tasks.filter((task) => task.delivery?.rounds.length)) {
+    const list = await read(task.project_id, {
+      op: 'review.rounds', work_id: task.work_id, workstream_id: task.workstream_id,
+    });
+    assert.equal(list.ok, true);
+    assert.equal(list.result.data.items.length, task.delivery.rounds.length);
+    for (const summary of list.result.data.items) {
+      const detail = await read(task.project_id, {
+        op: 'review.inspect', work_id: task.work_id, review_round_id: summary.round_id,
+      });
+      assert.equal(detail.ok, true);
+      const model = overview.reviewRounds.items.find((round) => round.id === summary.round_id);
+      assert.equal(model.reviewerRole, summary.reviewer_role);
+      const decisions = detail.result.data.review.decisions;
+      if (summary.state === 'open') {
+        assert.equal(summary.reviewer_role, null);
+        assert.deepEqual(decisions, []);
+      } else {
+        assert.equal(summary.reviewer_role, 'simulated_member_reviewer');
+        assert.equal(decisions[0].reviewer_role, summary.reviewer_role);
+        assert.equal(decisions[0].human_approval, false);
+        assert.equal(decisions[0].team_independent_acceptance, false);
+      }
+    }
+  }
+});
+
 test('every exposed read operation answers through the real bridge validation path', async () => {
   const { read } = bridgeForTest();
   const review = await read('P-001', { op: 'review.inspect', work_id: 'T-101', review_round_id: 'round-t-101-2' });
@@ -546,6 +576,9 @@ test('empty, single, restricted and partial variants expose honest state envelop
   assert.equal(singleOverview.ok, true);
   assert.equal(singleOverview.works.length, 14);
   assert.equal(single.bridge.TEAM.demoOrganization.data.people.length, 4);
+  const model = await single.call('GET /api/team/overview-model', '/api/team/overview-model?project=P-001');
+  assert.equal(model.input.members.coverage, 'complete');
+  assert.deepEqual(model.input.members.items.map((item) => item.personId).sort(), ['M-001', 'M-002', 'M-003', 'M-004']);
   assert.equal(single.bridge.TEAM.demoOrganization.data.pending.length, 6);
   assert.equal(single.bridge.TEAM.demoOrganization.data.approvals.length, 2);
 
@@ -742,6 +775,26 @@ test('demo overview models never bypass capabilities with the fixture viewer sho
     assert.equal(demo.data.viewer.person_id, fixture.viewer.person_id,
       'the fixture still has a viewer that a shortcut would expose');
   }
+});
+
+test('demo navigation separates an explicit assignment from active, blocked and unassigned work', () => {
+  const demo = createDemoOrganization({ variant: 'full', timestampShiftMs: 0 });
+  const read = (overrides) => demo.query('P-001', { protocol_version: 1, op: 'work.next', ...overrides }).data;
+  const data = read();
+  assert.equal(data.execution_authorized, false);
+  assert.deepEqual(data.coverage, { items_complete: true, resume_complete: true });
+  const pending = data.items.find((item) => item.responsibility.relation === 'assigned_to_me');
+  assert.equal(pending.suggested_action, 'accept_assignment');
+  assert.equal(data.page_recommendation.work_id, pending.work_id);
+  assert.ok(data.items.some((item) => item.dependency_blocked && item.suggested_action === 'waiting_dependency'));
+  assert.ok(data.items.every((item) => item.suggested_action !== 'try_claim'));
+  const first = read({ limit: 1 });
+  assert.equal(first.coverage.items_complete, false);
+  assert.equal(first.page_recommendation, null);
+  const tail = read({ cursor: first.next_cursor });
+  assert.equal(tail.next_cursor, null);
+  assert.equal(tail.coverage.items_complete, false);
+  assert.equal(tail.items.length + 1, data.items.length);
 });
 
 test('demo capabilities and work.next publish the same viewer person fields as the real service', () => {

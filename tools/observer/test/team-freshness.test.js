@@ -153,6 +153,10 @@ test('generic read verifies the response belongs to the requested work, workstre
       { ...base, workstream_id: 'private-stream' },
       { ...base, scope_id: 'private-scope' },
       { ...base, data: { work_id: 'WORK', execution_authorized: true } },
+      { ...base, execution_authorized: true },
+      { ...base, data: { work_id: 'WORK', observation: { execution_authorized: true } } },
+      { ...base, data: { work_id: 'WORK', observation: { work_id: 'OTHER' } } },
+      { ...base, data: { work_id: 'WORK', contract_hash: 'new', observation: { work_id: 'WORK', contract_hash: 'old' } } },
       { ...base, data: { work_id: 'WORK', review: { work_id: 'OTHER' } } },
     ]) {
       result = candidate;
@@ -256,7 +260,7 @@ test('overview declares authorized scope, per-part coverage and never counts a c
     assert.equal(coverage.scope.next_cursor, null);
     assert.equal(coverage.succeeded, 2);
     assert.equal(coverage.failed, 0);
-    assert.equal(coverage.truncated, false);
+    assert.equal(coverage.truncated, true, 'a terminal cursor does not explain three missing records');
     assert.equal(coverage.works_enumerated, 3);
     assert.equal(coverage.works_total, 6);
     const backend = coverage.streams.find((s) => s.workstream_id === 'backend');

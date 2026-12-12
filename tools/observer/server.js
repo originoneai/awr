@@ -452,7 +452,7 @@ function serveIndex(res) {
       return;
     }
     const nonce = crypto.randomBytes(16).toString('base64');
-    const authMode = teamBridge.TEAM.live && !teamBridge.TEAM.teamBinding ? 'live' : 'demo';
+    const authMode = teamBridge.TEAM.live ? 'live' : 'demo';
     const html = buf
       .toString('utf8')
       .split(NONCE_ATTR_TOKEN)

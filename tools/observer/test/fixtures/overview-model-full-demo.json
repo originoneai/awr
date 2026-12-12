@@ -13,12 +13,17 @@
           "ownerPersonId": "M-002",
           "report": {
             "completed": false,
+            "nextAction": "接口第 3 版通过复核后，改用第 3 版重新联调提交流程",
             "reportedAtUnixMs": 1795088880000
           },
+          "phase": "blocked",
           "agentName": "Claude 桌面（林悦的 Agent）",
+          "runtimeState": "claimed",
           "started": true,
+          "lastCheckpointAtUnixMs": 1795088880000,
           "agentActive": true,
-          "integrated": null
+          "integrated": null,
+          "externalWait": null
         },
         {
           "id": "T-104",
@@ -27,12 +32,17 @@
           "ownerPersonId": "M-002",
           "report": {
             "completed": false,
+            "nextAction": "林悦回答后继续",
             "reportedAtUnixMs": 1794924000000
           },
+          "phase": "waiting_for_answer",
           "agentName": "Codex（林悦的 Agent）",
+          "runtimeState": "claimed",
           "started": true,
+          "lastCheckpointAtUnixMs": 1794924000000,
           "agentActive": true,
-          "integrated": null
+          "integrated": null,
+          "externalWait": null
         },
         {
           "id": "T-107",
@@ -41,12 +51,17 @@
           "ownerPersonId": "M-002",
           "report": {
             "completed": true,
+            "nextAction": "没有下一步",
             "reportedAtUnixMs": 1794764400000
           },
+          "phase": "delivered",
           "agentName": "Claude 桌面（林悦的 Agent）",
+          "runtimeState": "completed",
           "started": true,
+          "lastCheckpointAtUnixMs": 1794764400000,
           "agentActive": false,
-          "integrated": true
+          "integrated": true,
+          "externalWait": null
         },
         {
           "id": "T-108",
@@ -55,12 +70,17 @@
           "ownerPersonId": "M-002",
           "report": {
             "completed": true,
+            "nextAction": "没有下一步",
             "reportedAtUnixMs": 1794844800000
           },
+          "phase": "delivered",
           "agentName": "Claude 桌面（林悦的 Agent）",
+          "runtimeState": "completed",
           "started": true,
+          "lastCheckpointAtUnixMs": 1794844800000,
           "agentActive": false,
-          "integrated": true
+          "integrated": true,
+          "externalWait": null
         },
         {
           "id": "T-111",
@@ -68,8 +88,14 @@
           "projectId": "P-001",
           "ownerPersonId": "M-002",
           "report": null,
+          "runtimeState": "claimed",
           "started": true,
-          "agentActive": false
+          "agentActive": false,
+          "externalWait": {
+            "party": "甲方",
+            "what": "确认导出字段",
+            "sinceUnixMs": 1794657600000
+          }
         },
         {
           "id": "T-112",
@@ -77,8 +103,10 @@
           "projectId": "P-001",
           "ownerPersonId": "M-002",
           "report": null,
+          "runtimeState": null,
           "started": false,
-          "agentActive": false
+          "agentActive": false,
+          "externalWait": null
         },
         {
           "id": "T-114",
@@ -87,12 +115,17 @@
           "ownerPersonId": "M-002",
           "report": {
             "completed": false,
+            "nextAction": "提交复核",
             "reportedAtUnixMs": 1795022400000
           },
+          "phase": "completed",
           "agentName": "Claude 桌面（林悦的 Agent）",
+          "runtimeState": "claimed",
           "started": true,
+          "lastCheckpointAtUnixMs": 1795022400000,
           "agentActive": false,
-          "integrated": null
+          "integrated": null,
+          "externalWait": null
         },
         {
           "id": "T-101",
@@ -101,12 +134,17 @@
           "ownerPersonId": "M-003",
           "report": {
             "completed": true,
+            "nextAction": "没有下一步",
             "reportedAtUnixMs": 1794669000000
           },
+          "phase": "delivered",
           "agentName": "Codex（陈宇的 Agent）",
+          "runtimeState": "completed",
           "started": true,
+          "lastCheckpointAtUnixMs": 1794669000000,
           "agentActive": false,
-          "integrated": true
+          "integrated": true,
+          "externalWait": null
         },
         {
           "id": "T-102",
@@ -115,12 +153,17 @@
           "ownerPersonId": "M-003",
           "report": {
             "completed": false,
+            "nextAction": "等许宁复核；通过后林悦的页面联调改用第 3 版",
             "reportedAtUnixMs": 1794932400000
           },
+          "phase": "ready_for_review",
           "agentName": "Codex（陈宇的 Agent）",
+          "runtimeState": "claimed",
           "started": true,
+          "lastCheckpointAtUnixMs": 1794932400000,
           "agentActive": false,
-          "integrated": false
+          "integrated": false,
+          "externalWait": null
         },
         {
           "id": "T-105",
@@ -129,12 +172,17 @@
           "ownerPersonId": "M-003",
           "report": {
             "completed": false,
+            "nextAction": "周宁决定返工还是接受现状",
             "reportedAtUnixMs": 1794913200000
           },
+          "phase": "changes_requested",
           "agentName": "Codex（陈宇的 Agent）",
+          "runtimeState": "claimed",
           "started": true,
+          "lastCheckpointAtUnixMs": 1794913200000,
           "agentActive": false,
-          "integrated": false
+          "integrated": false,
+          "externalWait": null
         },
         {
           "id": "T-109",
@@ -143,12 +191,17 @@
           "ownerPersonId": "M-003",
           "report": {
             "completed": false,
+            "nextAction": "等许宁复核",
             "reportedAtUnixMs": 1794999600000
           },
+          "phase": "ready_for_review",
           "agentName": "Codex（陈宇的 Agent）",
+          "runtimeState": "claimed",
           "started": true,
+          "lastCheckpointAtUnixMs": 1794999600000,
           "agentActive": false,
-          "integrated": false
+          "integrated": false,
+          "externalWait": null
         },
         {
           "id": "T-110",
@@ -157,12 +210,17 @@
           "ownerPersonId": "M-003",
           "report": {
             "completed": false,
+            "nextAction": "等许宁复核",
             "reportedAtUnixMs": 1795012200000
           },
+          "phase": "ready_for_review",
           "agentName": "Codex（陈宇的 Agent）",
+          "runtimeState": "claimed",
           "started": true,
+          "lastCheckpointAtUnixMs": 1795012200000,
           "agentActive": false,
-          "integrated": false
+          "integrated": false,
+          "externalWait": null
         },
         {
           "id": "T-106",
@@ -170,8 +228,10 @@
           "projectId": "P-001",
           "ownerPersonId": "M-004",
           "report": null,
+          "runtimeState": null,
           "started": false,
-          "agentActive": false
+          "agentActive": false,
+          "externalWait": null
         },
         {
           "id": "T-113",
@@ -180,12 +240,17 @@
           "ownerPersonId": "M-004",
           "report": {
             "completed": true,
+            "nextAction": "没有下一步",
             "reportedAtUnixMs": 1794481200000
           },
+          "phase": "delivered",
           "agentName": "Claude 桌面（许宁的 Agent）",
+          "runtimeState": "completed",
           "started": true,
+          "lastCheckpointAtUnixMs": 1794481200000,
           "agentActive": false,
-          "integrated": true
+          "integrated": true,
+          "externalWait": null
         }
       ]
     },
@@ -193,11 +258,15 @@
       "coverage": "complete",
       "items": [
         {
+          "id": "[\"T-103\",\"T-102\"]",
+          "what": "接口第 3 版：提交与错误反馈",
           "consumerTaskId": "T-103",
           "providerTaskId": "T-102",
           "satisfied": false
         },
         {
+          "id": "[\"T-106\",\"T-103\"]",
+          "what": "订单页面联调",
           "consumerTaskId": "T-106",
           "providerTaskId": "T-103",
           "satisfied": false
@@ -213,7 +282,7 @@
           "state": "replied",
           "current": true,
           "question": "查询接口要不要加缓存层",
-          "impact": "回答后，相关任务才能按这个事实继续。",
+          "impact": "决定查询接口是否需要增加缓存。",
           "allowedResponderIds": [
             "M-002"
           ],
@@ -225,7 +294,7 @@
           "state": "open",
           "current": true,
           "question": "登录异常处理要不要返工",
-          "impact": "不决定的话，这件任务一直停在“复核退回”",
+          "impact": "登录异常处理已被复核人退回，需先确认是否返工。",
           "allowedResponderIds": [
             "M-001"
           ],
@@ -237,7 +306,7 @@
           "state": "open",
           "current": true,
           "question": "空状态要不要显示引导文案",
-          "impact": "后面压着 3 件：空状态检查、订单页面联调的收尾、业务验收",
+          "impact": "影响 3 项工作，包括空状态检查、订单页面联调收尾和业务验收。",
           "allowedResponderIds": [
             "M-002"
           ],
@@ -254,7 +323,7 @@
           "roundIndex": 1,
           "state": "approved",
           "current": true,
-          "independent": true,
+          "reviewerRole": "simulated_member_reviewer",
           "reviewerPersonId": "M-004",
           "reviewerActorId": "M-004-agent"
         },
@@ -264,7 +333,7 @@
           "roundIndex": 1,
           "state": "approved",
           "current": true,
-          "independent": true,
+          "reviewerRole": "simulated_member_reviewer",
           "reviewerPersonId": "M-004",
           "reviewerActorId": "M-004-agent"
         },
@@ -274,7 +343,7 @@
           "roundIndex": 1,
           "state": "rejected",
           "current": false,
-          "independent": true,
+          "reviewerRole": "simulated_member_reviewer",
           "reviewerPersonId": "M-004",
           "reviewerActorId": "M-004-agent"
         },
@@ -284,7 +353,7 @@
           "roundIndex": 2,
           "state": "approved",
           "current": true,
-          "independent": true,
+          "reviewerRole": "simulated_member_reviewer",
           "reviewerPersonId": "M-004",
           "reviewerActorId": "M-004-agent"
         },
@@ -294,7 +363,7 @@
           "roundIndex": 1,
           "state": "approved",
           "current": true,
-          "independent": true,
+          "reviewerRole": "simulated_member_reviewer",
           "reviewerPersonId": "M-001",
           "reviewerActorId": "M-001-agent"
         },
@@ -304,6 +373,7 @@
           "roundIndex": 1,
           "state": "open",
           "current": true,
+          "reviewerRole": null,
           "independent": null,
           "reviewerPersonId": null,
           "reviewerActorId": null
@@ -314,7 +384,7 @@
           "roundIndex": 1,
           "state": "rejected",
           "current": true,
-          "independent": true,
+          "reviewerRole": "simulated_member_reviewer",
           "reviewerPersonId": "M-004",
           "reviewerActorId": "M-004-agent"
         },
@@ -324,6 +394,7 @@
           "roundIndex": 1,
           "state": "open",
           "current": true,
+          "reviewerRole": null,
           "independent": null,
           "reviewerPersonId": null,
           "reviewerActorId": null
@@ -334,6 +405,7 @@
           "roundIndex": 1,
           "state": "open",
           "current": true,
+          "reviewerRole": null,
           "independent": null,
           "reviewerPersonId": null,
           "reviewerActorId": null
