@@ -74,7 +74,7 @@ fn add_managed(root: &Path, config: &mut Value, client: &str, shared: bool) -> R
         .as_object_mut()
         .unwrap();
     let mut events = vec!["SessionStart", "PreCompact", "Stop", "SessionEnd"];
-    if client == "codex" {
+    if matches!(client, "codex" | "grok" | "zcode") {
         events.extend(["PostCompact", "Interrupt"]);
     }
     if policy.hooks.write_gate != WriteGate::Off {
@@ -242,7 +242,7 @@ pub fn status(root: &Path, client: Option<&str>, json_output: bool) -> Result<()
     } else {
         for adapter in adapters {
             println!(
-                "{}: installed: {}; outdated: {}; paths: {}; adapter version: {}; program exists: {}; events: {}; gates consistent: {}; write gate: {}; completion reminder: {}; activation: {}{}",
+                "{}: installed: {}; outdated: {}; paths: {}; adapter version: {}; program exists: {}; events: {}; gates consistent: {}; write gate: {}; completion reminder: {}; activation: {}{}; probe: {} (observe={}, block_pre_write={}, replay_recovery={})",
                 adapter.client,
                 adapter.installed,
                 adapter.outdated,
@@ -269,7 +269,11 @@ pub fn status(root: &Path, client: Option<&str>, json_output: bool) -> Result<()
                 adapter
                     .observed_at
                     .map(|t| format!(" at {t} (Unix milliseconds)"))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                adapter.capability_probe.probe_status,
+                adapter.capability_probe.can_observe,
+                adapter.capability_probe.can_block_pre_write,
+                adapter.capability_probe.can_replay_recovery,
             );
         }
     }

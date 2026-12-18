@@ -1,4 +1,7 @@
-use super::{ClaudeCodeAdapter, CodexCliAdapter, ExecutionHostAdapter, L0ManualAdapter};
+use super::{
+    ClaudeCodeAdapter, CodexCliAdapter, ExecutionHostAdapter, GrokCliAdapter, L0ManualAdapter,
+    ZCodeCliAdapter,
+};
 use awr_core::AdapterCapabilityMatrix;
 use std::sync::Arc;
 
@@ -45,6 +48,16 @@ pub fn built_in_registry() -> AdapterRegistry {
     AdapterRegistry::new(vec![
         Arc::new(CodexCliAdapter::new()),
         Arc::new(ClaudeCodeAdapter::new()),
+        Arc::new(L0ManualAdapter::new()),
+    ])
+}
+
+pub fn extended_registry() -> AdapterRegistry {
+    AdapterRegistry::new(vec![
+        Arc::new(CodexCliAdapter::new()),
+        Arc::new(ClaudeCodeAdapter::new()),
+        Arc::new(GrokCliAdapter::new()),
+        Arc::new(ZCodeCliAdapter::new()),
         Arc::new(L0ManualAdapter::new()),
     ])
 }

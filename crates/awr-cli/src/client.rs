@@ -15,7 +15,7 @@ use std::{
 
 #[derive(Debug, Args)]
 pub struct Identity {
-    /// Local hook dialect for the continuity record (`generic`, `codex`, `kimi` or `claude`). This is not an authenticated MCP client principal.
+    /// Local hook dialect for the continuity record (`generic`, `codex`, `kimi`, `claude`, `grok`, or `zcode`). This is not an authenticated MCP client principal.
     #[arg(long)]
     client: String,
     /// Native host conversation/session ID stored as `ClientBinding.external_session`. Use `--session` on `client bind` to attach it to an existing AWR session.
@@ -96,6 +96,11 @@ pub enum ClientCommand {
         #[arg(long)]
         client: Option<String>,
     },
+    /// Probe installed host CLI binaries and declare verified runtime capabilities.
+    Probe {
+        #[arg(long)]
+        client: Option<String>,
+    },
     /// Install, remove or execute AWR-managed git hooks (`post-commit`, `pre-push`).
     GitHooks {
         #[command(subcommand)]
@@ -104,12 +109,12 @@ pub enum ClientCommand {
 }
 
 pub(crate) fn validate_identity(client: &str, external: &str) -> Result<()> {
-    if !["codex", "kimi", "generic", "claude"].contains(&client)
+    if !["codex", "kimi", "generic", "claude", "grok", "zcode"].contains(&client)
         || external.trim().is_empty()
         || external.len() > 512
     {
         return Err(Error::InvalidInput(
-            "client must be generic, or a documented native dialect (codex, kimi or claude). Other hosts: use --client generic and prefix the conversation ID, e.g. --external-session cursor:<native-id>".into(),
+            "client must be generic, or a documented native dialect (codex, kimi, claude, grok, or zcode). Other hosts: use --client generic and prefix the conversation ID, e.g. --external-session cursor:<native-id>".into(),
         ));
     }
     Ok(())
@@ -369,11 +374,19 @@ fn native_hook(
     }
     let (decision, metadata) =
         if let Some(team_binding) = crate::team::binding::load_project_binding(root)? {
-            process_team_companion_hook(root, checkout, client, work, &event, &team_binding)?
+            process_team_companion_hook(
+                root,
+                checkout,
+                client,
+                work,
+                &event,
+                dialect.as_ref(),
+                &team_binding,
+            )?
         } else {
             process_hook(root, client, work, &event, dialect.as_ref())?
         };
-    if ["codex", "claude"].contains(&client) {
+    if ["codex", "claude", "grok", "zcode"].contains(&client) {
         if let Err(error) = awr_runtime::host_adapter::installation::record_hook_observation(
             root,
             client,
@@ -1097,9 +1110,22 @@ fn write_gate(
     let mut paths = Vec::new();
     for path in &tool.paths {
         let absolute = target_path(&event.cwd, path)?;
-        if let Ok(relative) = absolute.strip_prefix(root) {
-            if !hooks.is_exempt(relative)? {
-                paths.push(relative.to_owned());
+        match absolute.strip_prefix(root) {
+            Ok(relative) => {
+                if !hooks.is_exempt(relative)? {
+                    paths.push(relative.to_owned());
+                }
+            }
+            Err(_) => {
+                return Ok((
+                    HookDecision::Deny {
+                        reason: format!("write target escapes project root: {}", path.display()),
+                    },
+                    json!({
+                        "gate": "write_escape",
+                        "path": path.to_string_lossy(),
+                    }),
+                ));
             }
         }
     }
@@ -1285,6 +1311,35 @@ fn shell_quote(s: &str) -> String {
 }
 
 pub fn run(root: &Path, checkout: &Path, command: &ClientCommand, json_output: bool) -> Result<()> {
+    if let ClientCommand::Probe { client } = command {
+        let probes = match client.as_deref() {
+            Some(c) => vec![awr_runtime::host_adapter::probe_host_capabilities(c)],
+            None => awr_runtime::host_adapter::probe_all_hosts(),
+        };
+        let payload = json!({
+            "ok": true,
+            "probes": probes,
+        });
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            for probe in &probes {
+                println!(
+                    "{} ({}): status={}; found={}; version={}; observe={}; block_pre_write={}; replay_recovery={}; usage={:?}",
+                    probe.client,
+                    probe.display_name,
+                    probe.probe_status,
+                    probe.binary_found,
+                    probe.detected_version.as_deref().unwrap_or("none"),
+                    probe.can_observe,
+                    probe.can_block_pre_write,
+                    probe.can_replay_recovery,
+                    probe.usage_visibility,
+                );
+            }
+        }
+        return Ok(());
+    }
     let root = root.canonicalize()?;
     if let Some(team_binding) = crate::team::binding::load_project_binding(&root)? {
         if let Some(value) = run_team_companion_client(&root, command, &team_binding)? {
@@ -1339,6 +1394,7 @@ pub fn run(root: &Path, checkout: &Path, command: &ClientCommand, json_output: b
         ClientCommand::Status { client } => {
             return crate::client_install::status(&root, client.as_deref(), json_output);
         }
+        ClientCommand::Probe { .. } => unreachable!("handled before opening project"),
         ClientCommand::GitHooks { command } => {
             return crate::git_hooks::run(&root, checkout, command, json_output);
         }
@@ -1447,6 +1503,7 @@ fn process_team_companion_hook(
     client: &str,
     work: Option<&str>,
     event: &HookEvent,
+    dialect: &dyn HookDialect,
     team_binding: &crate::team::binding::TeamBinding,
 ) -> Result<(HookDecision, Value)> {
     let store = crate::team::binding::open_companion(root, Some(team_binding))?;
@@ -1536,6 +1593,9 @@ fn process_team_companion_hook(
                 context: Some(context_note),
             }
         }
+        LifecycleEvent::PreToolUse => {
+            team_pre_tool_use_gate(root, client, external, event, dialect, bound.as_ref())?
+        }
         LifecycleEvent::Stop if !event.stop_hook_active && lifecycle_enforcement_enabled(root) => {
             if let Some(b) = bound.as_ref().filter(|b| b.status == "active") {
                 let head_sha = crate::git_hooks::git_head_sha(checkout);
@@ -1624,6 +1684,68 @@ fn process_team_companion_hook(
         "enforcement_loop_breaker": loop_breaker_triggered,
     });
     Ok((decision, metadata))
+}
+
+fn team_pre_tool_use_gate(
+    root: &Path,
+    client: &str,
+    external: &str,
+    event: &HookEvent,
+    dialect: &dyn HookDialect,
+    bound: Option<&awr_store::CompanionClientBinding>,
+) -> Result<HookDecision> {
+    if !gates_enabled() {
+        return Ok(HookDecision::allow());
+    }
+    let Some(tool) = &event.tool else {
+        return Ok(HookDecision::allow());
+    };
+    if !client_dialect::is_write_tool_use(tool, dialect.write_tools()) {
+        return Ok(HookDecision::allow());
+    }
+    let hooks = awr_source::GatePolicy::load(root)
+        .map(|p| p.hooks)
+        .unwrap_or_default();
+    let mut non_exempt = 0usize;
+    for path in &tool.paths {
+        let absolute = target_path(&event.cwd, path)?;
+        match absolute.strip_prefix(root) {
+            Ok(relative) => {
+                if !hooks.is_exempt(relative)? {
+                    non_exempt += 1;
+                }
+            }
+            Err(_) => {
+                return Ok(HookDecision::Deny {
+                    reason: format!("write target escapes project root: {}", path.display()),
+                });
+            }
+        }
+    }
+    if !tool.paths.is_empty() && non_exempt == 0 {
+        return Ok(HookDecision::allow());
+    }
+    let now = now_millis()?;
+    let has_live_claim = bound.is_some_and(|b| {
+        b.status == "active"
+            && b.remote_session_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && b.claim_id.as_deref().is_some_and(|c| !c.trim().is_empty())
+            && b.claim_expires_at.is_none_or(|exp| exp > now)
+    });
+    if has_live_claim {
+        return Ok(HookDecision::allow());
+    }
+    let reason = format!(
+        "No active Team claim recorded for conversation ({client}, {external}). Acquire a Team claim before writing: awr team pickup --client {client} --external-session {}",
+        shell_quote(external)
+    );
+    if hooks.write_gate == awr_source::WriteGate::Ask {
+        Ok(HookDecision::Ask { reason })
+    } else {
+        Ok(HookDecision::Deny { reason })
+    }
 }
 
 fn run_team_companion_client(

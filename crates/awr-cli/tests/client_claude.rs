@@ -287,9 +287,14 @@ fn criterion_3_unclaimed_project_write_asks_and_deduplicates_turn() {
 fn criterion_3_exempt_outside_nonwrite_and_claimed_paths_allow() {
     let p = Project::new();
     p.policy("write_gate = 'ask'\nwrite_gate_exempt = ['.local/**']");
-    for path in [".local/scratch.txt", "../outside.txt"] {
-        assert_eq!(permission(&p.hook(&p.write(path))), Some("allow"));
-    }
+    assert_eq!(
+        permission(&p.hook(&p.write(".local/scratch.txt"))),
+        Some("allow")
+    );
+    assert_eq!(
+        permission(&p.hook(&p.write("../outside.txt"))),
+        Some("deny")
+    );
     let mut event = p.write("src/search.rs");
     event["tool_name"] = json!("Read");
     assert_eq!(permission(&p.hook(&event)), Some("allow"));
@@ -417,13 +422,17 @@ fn criterion_3_symlink_and_parent_traversal_use_the_resolved_target() {
     let other = Project::new();
     p.policy("write_gate = 'ask'\nwrite_gate_exempt = ['.local/**']");
     std::os::unix::fs::symlink(&other.0, p.0.join("outside")).unwrap();
-    assert_eq!(
-        permission(&p.hook(&p.write("outside/file.txt"))),
-        Some("allow")
+    let escaped = p.hook(&p.write("outside/file.txt"));
+    assert_eq!(permission(&escaped), Some("deny"));
+    assert!(
+        escaped["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("escapes project root")
     );
     assert_eq!(
         permission(&p.hook(&p.write("outside/../file.txt"))),
-        Some("allow")
+        Some("deny")
     );
     fs::create_dir_all(p.0.join(".local")).unwrap();
     fs::create_dir_all(p.0.join("src")).unwrap();

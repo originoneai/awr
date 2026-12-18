@@ -1,5 +1,15 @@
 //! Whole-chunk deterministic selection. No LLM, character/token slicing, or hard-fact rewriting.
 use crate::{HardContext, SourceVersion};
+use awr_context_kernel::{
+    Budget as KernelBudget, BudgetUnit as KernelBudgetUnit, Chunk as KernelChunk, ContextTier,
+    Entity as KernelEntity, Exactness as KernelExactness, Limits as KernelLimits,
+    Measurement as KernelMeasurement, Omission as KernelOmission,
+    OmissionReason as KernelOmissionReason, POLICY_WHOLE_CHUNKS_V1,
+    PROTOCOL_VERSION as KERNEL_PROTOCOL_VERSION, PackRequest as KernelPackRequest,
+    PackResult as KernelPackResult, Ranked as KernelRanked, SCOPE_NOTE as KERNEL_SCOPE_NOTE,
+    Selection as KernelSelection, SourceContradiction, SourceProvenance, check_result,
+    request_digest, validate_request,
+};
 use awr_core::{Error, Id, Result, Revision};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,7 +43,7 @@ pub enum ContextSection {
     Metadata,
 }
 impl ContextSection {
-    fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Goal => "Goal",
             Self::Work => "Current Work",
@@ -46,6 +56,65 @@ impl ContextSection {
             Self::Evidence => "Evidence",
             Self::Metadata => "Metadata",
         }
+    }
+
+    pub(crate) fn kernel_name(self) -> &'static str {
+        match self {
+            Self::Goal => "goal",
+            Self::Work => "work",
+            Self::Acceptance => "acceptance",
+            Self::Rules => "rules",
+            Self::Dependencies => "dependencies",
+            Self::Decisions => "decisions",
+            Self::Delta => "delta",
+            Self::Executions => "executions",
+            Self::Evidence => "evidence",
+            Self::Metadata => "metadata",
+        }
+    }
+
+    pub(crate) fn rank(self) -> u16 {
+        match self {
+            Self::Goal => 0,
+            Self::Work => 1,
+            Self::Acceptance => 2,
+            Self::Rules => 3,
+            Self::Dependencies => 4,
+            Self::Decisions => 5,
+            Self::Delta => 6,
+            Self::Executions => 7,
+            Self::Evidence => 8,
+            Self::Metadata => 9,
+        }
+    }
+}
+
+/// Classifies a chunk into one of the three budget governance tiers.
+pub fn tier_for_chunk(required: bool, priority: Option<u16>) -> ContextTier {
+    if required {
+        ContextTier::Tier1HardConstraints
+    } else if priority.unwrap_or(50) < 55 {
+        ContextTier::Tier2TaskContext
+    } else {
+        ContextTier::Tier3OptionalKnowledge
+    }
+}
+
+pub(crate) fn source_provenance_from_version(
+    source: &SourceVersion,
+    trust_level: &str,
+    scoped: bool,
+) -> SourceProvenance {
+    let version = if scoped {
+        format!("{:?}", source.freshness).to_ascii_lowercase()
+    } else {
+        let short_fp = &source.fingerprint[..source.fingerprint.len().min(12)];
+        format!("r{}:{short_fp}", source.revision)
+    };
+    SourceProvenance {
+        locator: source.locator.clone(),
+        version,
+        trust_level: trust_level.into(),
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -96,14 +165,20 @@ pub struct ChunkSelection {
     pub key: String,
     pub section: ContextSection,
     pub required: bool,
+    pub tier: ContextTier,
     pub entities: Vec<SelectedEntity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<SourceProvenance>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct OmittedChunk {
     pub key: String,
     pub section: ContextSection,
+    pub tier: ContextTier,
     pub entities: Vec<SelectedEntity>,
     pub reason: &'static str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<SourceProvenance>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct BudgetedContext {
@@ -112,6 +187,7 @@ pub struct BudgetedContext {
     pub workstream_identity: Option<WorkstreamContextIdentity>,
     pub rendered_context: String,
     pub context_hash: String,
+    pub kernel_pack_digest: String,
     pub token_estimate: usize,
     pub required_tokens: usize,
     pub token_budget: usize,
@@ -121,6 +197,10 @@ pub struct BudgetedContext {
     pub selected_chunks: Vec<ChunkSelection>,
     pub selected_entities: Vec<SelectedEntity>,
     pub omitted_chunks: Vec<OmittedChunk>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenances: Vec<SourceProvenance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contradictions: Vec<SourceContradiction>,
 }
 
 /// Preserve this hard subset verbatim; L1 callers must also add unresolved required dependencies
@@ -334,6 +414,60 @@ fn canonical(value: &Value) -> Value {
     }
 }
 
+pub(crate) fn render_chunks_for_page(
+    identity: &ContextIdentity,
+    chunks: &[(&ContextChunk, bool)],
+    page_index: usize,
+    total_pages: usize,
+    pinned_version_digest: &str,
+    scope: Option<&WorkstreamContextIdentity>,
+) -> String {
+    let mut text = render(identity, chunks, 0, scope);
+    let _ = writeln!(
+        text,
+        "Hard-constraint page {}/{} | pinned_version: {} | writes_blocked_until_complete: true",
+        page_index + 1,
+        total_pages,
+        pinned_version_digest
+    );
+    text
+}
+
+pub(crate) fn budget_context_with_metadata(
+    identity: &ContextIdentity,
+    request_binding: &Value,
+    required: &[ContextChunk],
+    optional: &[RankedChunk],
+    token_budget: usize,
+    scope: Option<&WorkstreamContextIdentity>,
+    chunk_provenances: &BTreeMap<(ContextSection, String), SourceProvenance>,
+    provenances: Vec<SourceProvenance>,
+    contradictions: Vec<SourceContradiction>,
+) -> Result<BudgetedContext> {
+    if let Some(scope) = scope {
+        if scope.version != 1
+            || scope.authority_version == 0
+            || scope.ownership_revision == 0
+            || scope.reader_binding.is_empty()
+        {
+            return Err(Error::InvalidInput(
+                "invalid workstream context identity".into(),
+            ));
+        }
+    }
+    budget_context_selected(
+        identity,
+        request_binding,
+        required,
+        optional,
+        token_budget,
+        scope,
+        chunk_provenances,
+        Some(provenances),
+        contradictions,
+    )
+}
+
 /// Required chunks are indivisible. Optional candidates are tried in stable priority order;
 /// a non-fitting candidate is skipped, allowing a later smaller chunk to fit. Render order is
 /// fixed section/key order. Every trial counts the complete text, not the sum of chunk counts.
@@ -351,6 +485,9 @@ pub fn budget_context(
         optional,
         token_budget,
         None,
+        &BTreeMap::new(),
+        None,
+        vec![],
     )
 }
 
@@ -378,9 +515,13 @@ pub fn budget_workstream_context(
         optional,
         token_budget,
         Some(scope),
+        &BTreeMap::new(),
+        None,
+        vec![],
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn budget_context_selected(
     identity: &ContextIdentity,
     request_binding: &Value,
@@ -388,6 +529,9 @@ fn budget_context_selected(
     optional: &[RankedChunk],
     token_budget: usize,
     scope: Option<&WorkstreamContextIdentity>,
+    chunk_provenances: &BTreeMap<(ContextSection, String), SourceProvenance>,
+    explicit_provenances: Option<Vec<SourceProvenance>>,
+    contradictions: Vec<SourceContradiction>,
 ) -> Result<BudgetedContext> {
     if token_budget == 0 || token_budget > 100_000 {
         return Err(Error::InvalidInput(
@@ -444,11 +588,21 @@ fn budget_context_selected(
             }
         }
     }
+    let default_provenance = identity.source_versions.first().map(|s| {
+        let trust = if s.freshness == awr_core::Freshness::Fresh {
+            "authoritative_fresh"
+        } else {
+            "stale_unverified"
+        };
+        source_provenance_from_version(s, trust, scope.is_some())
+    });
     let mut selected = required
         .iter()
-        .map(|chunk| (chunk, true))
+        .map(|chunk| (chunk, true, None::<u16>))
         .collect::<Vec<_>>();
-    let required_tokens = token_count(&render(&identity, &selected, optional.len(), scope));
+    let required_view: Vec<(&ContextChunk, bool)> =
+        selected.iter().map(|(c, r, _)| (*c, *r)).collect();
+    let required_tokens = token_count(&render(&identity, &required_view, optional.len(), scope));
     if required_tokens > token_budget {
         return Err(Error::BudgetExceeded {
             required: required_tokens,
@@ -458,10 +612,12 @@ fn budget_context_selected(
     let mut selected_optional = 0;
     let mut omitted_chunks = Vec::new();
     for candidate in &optional {
-        selected.push((&candidate.chunk, false));
+        selected.push((&candidate.chunk, false, Some(candidate.priority)));
+        let trial_view: Vec<(&ContextChunk, bool)> =
+            selected.iter().map(|(c, r, _)| (*c, *r)).collect();
         let trial = render(
             &identity,
-            &selected,
+            &trial_view,
             optional.len() - selected_optional - 1,
             scope,
         );
@@ -469,15 +625,23 @@ fn budget_context_selected(
             selected_optional += 1;
         } else {
             selected.pop();
+            let prov = chunk_provenances
+                .get(&(candidate.chunk.section, candidate.chunk.key.clone()))
+                .cloned()
+                .or_else(|| default_provenance.clone());
             omitted_chunks.push(OmittedChunk {
                 key: candidate.chunk.key.clone(),
                 section: candidate.chunk.section,
+                tier: tier_for_chunk(false, Some(candidate.priority)),
                 entities: candidate.chunk.entities.clone(),
                 reason: "insufficient_budget_for_whole_chunk",
+                provenance: prov,
             });
         }
     }
-    let rendered_context = render(&identity, &selected, omitted_chunks.len(), scope);
+    let final_view: Vec<(&ContextChunk, bool)> =
+        selected.iter().map(|(c, r, _)| (*c, *r)).collect();
+    let rendered_context = render(&identity, &final_view, omitted_chunks.len(), scope);
     let token_estimate = token_count(&rendered_context);
     if token_estimate > token_budget {
         return Err(Error::BudgetExceeded {
@@ -485,19 +649,27 @@ fn budget_context_selected(
             budget: token_budget,
         });
     }
-    selected.sort_by(|(a, _), (b, _)| (a.section, &a.key).cmp(&(b.section, &b.key)));
+    selected.sort_by(|(a, _, _), (b, _, _)| (a.section, &a.key).cmp(&(b.section, &b.key)));
     let selected_chunks = selected
         .iter()
-        .map(|(chunk, required)| ChunkSelection {
-            key: chunk.key.clone(),
-            section: chunk.section,
-            required: *required,
-            entities: chunk.entities.clone(),
+        .map(|(chunk, required, priority)| {
+            let prov = chunk_provenances
+                .get(&(chunk.section, chunk.key.clone()))
+                .cloned()
+                .or_else(|| default_provenance.clone());
+            ChunkSelection {
+                key: chunk.key.clone(),
+                section: chunk.section,
+                required: *required,
+                tier: tier_for_chunk(*required, *priority),
+                entities: chunk.entities.clone(),
+                provenance: prov,
+            }
         })
         .collect::<Vec<_>>();
     let mut selected_entities = selected
         .iter()
-        .flat_map(|(chunk, _)| chunk.entities.clone())
+        .flat_map(|(chunk, _, _)| chunk.entities.clone())
         .collect::<Vec<_>>();
     selected_entities.push(SelectedEntity {
         kind: "work_item".into(),
@@ -525,11 +697,40 @@ fn budget_context_selected(
         "omitted_chunks":omitted_chunks,"rendered_context":rendered_context}),
     );
     let context_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&binding)?));
+    let kernel_pack_digest = verify_with_context_kernel(
+        &identity,
+        &binding,
+        &required,
+        &optional,
+        &selected_chunks,
+        &omitted_chunks,
+        chunk_provenances,
+        &default_provenance,
+        token_budget,
+        required_tokens,
+        token_estimate,
+        &rendered_context,
+    )?;
+    let provenances = explicit_provenances.unwrap_or_else(|| {
+        identity
+            .source_versions
+            .iter()
+            .map(|s| {
+                let trust = if s.freshness == awr_core::Freshness::Fresh {
+                    "authoritative_fresh"
+                } else {
+                    "stale_unverified"
+                };
+                source_provenance_from_version(s, trust, scope.is_some())
+            })
+            .collect()
+    });
     Ok(BudgetedContext {
         identity,
         workstream_identity: scope.cloned(),
         rendered_context,
         context_hash,
+        kernel_pack_digest,
         token_estimate,
         required_tokens,
         token_budget,
@@ -539,7 +740,153 @@ fn budget_context_selected(
         selected_chunks,
         selected_entities,
         omitted_chunks,
+        provenances,
+        contradictions,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_with_context_kernel(
+    identity: &ContextIdentity,
+    canonical_binding: &Value,
+    required: &[ContextChunk],
+    optional: &[RankedChunk],
+    selected_chunks: &[ChunkSelection],
+    omitted_chunks: &[OmittedChunk],
+    chunk_provenances: &BTreeMap<(ContextSection, String), SourceProvenance>,
+    default_provenance: &Option<SourceProvenance>,
+    token_budget: usize,
+    required_tokens: usize,
+    token_estimate: usize,
+    rendered_context: &str,
+) -> Result<String> {
+    let to_kernel_entity = |e: &SelectedEntity| KernelEntity {
+        kind: e.kind.clone(),
+        id: e.id.to_string(),
+        // Kernel requires revision > 0; shifting by +1 preserves exact conflict semantics.
+        revision: e.revision.saturating_add(1),
+    };
+    let to_kernel_chunk =
+        |chunk: &ContextChunk, required_flag: bool, priority: Option<u16>| KernelChunk {
+            key: chunk.key.clone(),
+            section: chunk.section.kernel_name().into(),
+            section_rank: chunk.section.rank(),
+            encoding: "utf-8".into(),
+            media: "text/plain".into(),
+            text: chunk.text.clone(),
+            entities: chunk.entities.iter().map(to_kernel_entity).collect(),
+            cost: None,
+            tier: Some(tier_for_chunk(required_flag, priority)),
+            provenance: chunk_provenances
+                .get(&(chunk.section, chunk.key.clone()))
+                .cloned()
+                .or_else(|| default_provenance.clone()),
+        };
+
+    let binding_digest = format!(
+        "sha256:{:x}",
+        Sha256::digest(serde_json::to_vec(canonical_binding)?)
+    );
+    let kernel_request = KernelPackRequest {
+        protocol_version: KERNEL_PROTOCOL_VERSION,
+        policy: POLICY_WHOLE_CHUNKS_V1.into(),
+        identity: format!(
+            "{}:{}@r{}",
+            identity.project_key, identity.work_item_key, identity.work_item_revision
+        ),
+        pinned_entities: vec![KernelEntity {
+            kind: "work_item".into(),
+            id: identity.work_item_id.to_string(),
+            revision: identity.work_item_revision.saturating_add(1),
+        }],
+        request_binding: serde_json::json!({"binding_digest": binding_digest}),
+        budget: KernelBudget {
+            unit: KernelBudgetUnit::ModelTokens,
+            limit: token_budget as u64,
+            exactness: KernelExactness::Exact,
+            scope: TOKEN_COUNT_SCOPE.into(),
+            tokenizer: Some(TOKENIZER.into()),
+        },
+        required: required
+            .iter()
+            .map(|c| to_kernel_chunk(c, true, None))
+            .collect(),
+        optional: optional
+            .iter()
+            .map(|r| KernelRanked {
+                priority: r.priority,
+                recency: r.recency,
+                chunk: to_kernel_chunk(&r.chunk, false, Some(r.priority)),
+            })
+            .collect(),
+        groups: vec![],
+    };
+    let limits = KernelLimits {
+        max_chunks: 16_384,
+        max_chunk_bytes: 1024 * 1024,
+        max_total_bytes: 16 * 1024 * 1024,
+        max_name_bytes: 512,
+        ..KernelLimits::default()
+    };
+    let req_issues = validate_request(&kernel_request, &limits);
+    if !req_issues.is_empty() {
+        let joined = req_issues
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::InvalidInput(format!(
+            "awr-context-kernel rejected pack request: {joined}"
+        )));
+    }
+    let digest = request_digest(&kernel_request);
+    let rendered_hash = format!("sha256:{:x}", Sha256::digest(rendered_context.as_bytes()));
+    let kernel_result = KernelPackResult {
+        protocol_version: KERNEL_PROTOCOL_VERSION,
+        policy: POLICY_WHOLE_CHUNKS_V1.into(),
+        request_digest: digest.clone(),
+        selected: selected_chunks
+            .iter()
+            .map(|s| KernelSelection {
+                section: s.section.kernel_name().into(),
+                key: s.key.clone(),
+                required: s.required,
+                group: None,
+            })
+            .collect(),
+        omitted: omitted_chunks
+            .iter()
+            .map(|o| KernelOmission {
+                section: o.section.kernel_name().into(),
+                key: o.key.clone(),
+                reason: KernelOmissionReason::Budget,
+                group: None,
+            })
+            .collect(),
+        measurement: KernelMeasurement {
+            unit: KernelBudgetUnit::ModelTokens,
+            exactness: KernelExactness::Exact,
+            scope: TOKEN_COUNT_SCOPE.into(),
+            tokenizer: Some(TOKENIZER.into()),
+            limit: token_budget as u64,
+            required_used: required_tokens as u64,
+            total_used: token_estimate as u64,
+        },
+        rendered_hash,
+        scope_note: KERNEL_SCOPE_NOTE.into(),
+    };
+    let res_issues = check_result(&kernel_request, &kernel_result, &limits);
+    if !res_issues.is_empty() {
+        let joined = res_issues
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::SourceConflict(format!(
+            "awr-context-kernel detected inconsistent pack result: {joined}"
+        )));
+    }
+    Ok(digest)
 }
 
 /// Validate every selected chunk against only its selected current entity fields,

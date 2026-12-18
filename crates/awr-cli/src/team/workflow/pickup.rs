@@ -319,20 +319,26 @@ fn take_command(
     Ok(cmd)
 }
 
-fn confirm(client: &TeamClient, cmd: &Value) -> CliResult<Value> {
-    let response = client.command_raw(cmd).map_err(|mut error| {
-        if let CliFailure::TeamRemote {
-            report,
-            status: None,
-        } = &mut error
-        {
-            report["details"]["request_id"] = cmd["request_id"].clone();
-            report["details"]["work"] = cmd["work_id"].clone();
-            report["details"]["next_action"] =
-                json!("Inspect the original request before retrying.");
-        }
-        error
-    })?;
+fn confirm(
+    client: &TeamClient,
+    cmd: &Value,
+    outbox: Option<&OutboxContext<'_>>,
+) -> CliResult<Value> {
+    let response = client
+        .execute_command_with_outbox(cmd, outbox)
+        .map_err(|mut error| {
+            if let CliFailure::TeamRemote {
+                report,
+                status: None,
+            } = &mut error
+            {
+                report["details"]["request_id"] = cmd["request_id"].clone();
+                report["details"]["work"] = cmd["work_id"].clone();
+                report["details"]["next_action"] =
+                    json!("Inspect the original request before retrying.");
+            }
+            error
+        })?;
     let r = &response["receipt"];
     if response["ok"] == false
         || r["ok"] == false
@@ -347,6 +353,12 @@ fn confirm(client: &TeamClient, cmd: &Value) -> CliResult<Value> {
         || string_at(r, "/data/session_id").is_none()
         || (cmd["op"] != "session.start" && string_at(r, "/data/claim_id").is_none())
     {
+        if let (Some(ctx), Some(req_id)) = (outbox, cmd["request_id"].as_str()) {
+            let _ = ctx.store.mark_outbox_manual_check(
+                req_id,
+                "Team response receipt did not match pickup command",
+            );
+        }
         return Err(CliFailure::client(
             "TeamResponseInvalid",
             "Team did not confirm this request. Check the original request before retrying.",
@@ -378,8 +390,14 @@ pub fn run_pickup(project: &Path, args: &PickupArgs, json_output: bool) -> CliRe
     };
     let mut occupied = BTreeSet::new();
     let mut local = None;
-    if binding.is_some() && LocalCompanionStore::db_path(&root).is_file() {
-        let store = open_companion(&root, binding.as_ref())?;
+    let mut outbox_reconciliation = Value::Null;
+    if let Some(b) = binding.as_ref()
+        && LocalCompanionStore::db_path(&root).is_file()
+    {
+        let store = open_companion(&root, Some(b))?;
+        if !args.dry_run && !store.list_pending_outbox()?.is_empty() {
+            outbox_reconciliation = reconcile_pending_outbox(&client, &store, b, false)?;
+        }
         if let Some((name, conversation)) = host {
             local = store.get_binding(name, conversation)?;
         }
@@ -453,7 +471,7 @@ pub fn run_pickup(project: &Path, args: &PickupArgs, json_output: bool) -> CliRe
             "session.start",
             &format!("{prefix}-session"),
             json!({"conversation_id": conversation,
-                "client_info": {"product": "AWR CLI", "version": env!("CARGO_PKG_VERSION")}}),
+                "client_info": detected_client_info(args.client.as_deref())}),
         );
         if args.dry_run {
             planned.push(cmd);
@@ -462,7 +480,23 @@ pub fn run_pickup(project: &Path, args: &PickupArgs, json_output: bool) -> CliRe
                 "<from session.start response>".into(),
             )
         } else {
-            let started = confirm(&client, &cmd)?;
+            let started = if let Some(b) = binding.as_ref() {
+                let store = open_companion(&root, Some(b))?;
+                let summary = format!("session.start for {}", selected.work);
+                let ctx = OutboxContext {
+                    store: &store,
+                    project_key: &b.project_key,
+                    actor_id: b.actor_id.as_deref(),
+                    client_id: b.client_id.as_deref(),
+                    work_id: &selected.work,
+                    workstream_id: Some(&selected.stream),
+                    session_id: None,
+                    semantic_summary: &summary,
+                };
+                confirm(&client, &cmd, Some(&ctx))?
+            } else {
+                confirm(&client, &cmd, None)?
+            };
             let id = extract_session_id(&started).ok_or_else(conflict)?;
             let version = extract_session_version(&started, Some(&id)).ok_or_else(conflict)?;
             result["session"] = started;
@@ -480,6 +514,8 @@ pub fn run_pickup(project: &Path, args: &PickupArgs, json_output: bool) -> CliRe
         }
     };
     let op = &data["guidance"]["action"]["op"];
+    let mut acquired_claim_id: Option<String> = None;
+    let mut acquired_claim_expires_at: Option<i64> = None;
     if !planned.is_empty()
         || matches!(
             op.as_str(),
@@ -495,7 +531,35 @@ pub fn run_pickup(project: &Path, args: &PickupArgs, json_output: bool) -> CliRe
         if args.dry_run {
             planned.push(cmd);
         } else {
-            result["claim"] = confirm(&client, &cmd)?;
+            let claim_resp = if let Some(b) = binding.as_ref() {
+                let store = open_companion(&root, Some(b))?;
+                let summary = format!("{} for {}", kind.command(), selected.work);
+                let ctx = OutboxContext {
+                    store: &store,
+                    project_key: &b.project_key,
+                    actor_id: b.actor_id.as_deref(),
+                    client_id: b.client_id.as_deref(),
+                    work_id: &selected.work,
+                    workstream_id: Some(&selected.stream),
+                    session_id: Some(&sid),
+                    semantic_summary: &summary,
+                };
+                confirm(&client, &cmd, Some(&ctx))?
+            } else {
+                confirm(&client, &cmd, None)?
+            };
+            acquired_claim_id = string_at(&claim_resp, "/receipt/data/claim_id")
+                .or_else(|| string_at(&claim_resp, "/data/claim_id"));
+            acquired_claim_expires_at = claim_resp
+                .pointer("/receipt/data/expires_at_unix_ms")
+                .or_else(|| claim_resp.pointer("/data/expires_at_unix_ms"))
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    now_millis()
+                        .ok()
+                        .map(|n| n.saturating_add(i64::from(DEFAULT_CLAIM_TTL_SECONDS) * 1000))
+                });
+            result["claim"] = claim_resp;
         }
     } else {
         result["action"] = json!("inspect_session");
@@ -506,17 +570,59 @@ pub fn run_pickup(project: &Path, args: &PickupArgs, json_output: bool) -> CliRe
         result["next_query"] = json!({"protocol_version":1,"op":"work.snapshot","work_id":selected.work,
             "workstream_id":selected.stream,"session_id":sid});
     }
+    let existing_companion = if binding.is_some() && LocalCompanionStore::db_path(&root).is_file() {
+        open_companion(&root, binding.as_ref()).ok()
+    } else {
+        None
+    };
+    let workspace_provenance = inspect_workspace_sync(
+        &root,
+        existing_companion.as_ref(),
+        &selected.work,
+        selected.session.as_ref().map(|(id, _)| id.as_str()),
+        Some(&json!({"data": data})),
+        local.as_ref(),
+    );
+    result["workspace_sync_status"] = workspace_provenance["workspace_sync_status"].clone();
+    result["workspace_provenance"] = workspace_provenance;
+    if !outbox_reconciliation.is_null() {
+        result["outbox_reconciliation"] = outbox_reconciliation;
+    }
     if args.dry_run {
         result["planned_commands"] = json!(planned);
     } else if let Some((name, conversation)) = host {
-        open_companion(&root, binding.as_ref())?.attach_binding(
+        let store = open_companion(&root, binding.as_ref())?;
+        let ws_id = workstation_id(&root);
+        store.attach_binding(
             name,
             conversation,
             &selected.work,
             Some(&sid),
             "team-pickup",
         )?;
+        let _ = store.set_binding_workstation(name, conversation, &ws_id);
+        let _ = store.set_meta("workstation_id", &ws_id);
+        let _ = store.set_meta(&format!("session_workstation:{sid}"), &ws_id);
+        let _ = store.set_meta(&format!("work_workstation:{}", selected.work), &ws_id);
+        if let Some(claim_id) = acquired_claim_id.as_deref() {
+            let _ = store.record_binding_claim(
+                name,
+                conversation,
+                claim_id,
+                acquired_claim_expires_at,
+                Some(&ws_id),
+            );
+        }
         result["companion_bound"] = json!(true);
+    } else if let Some(b) = binding.as_ref()
+        && LocalCompanionStore::db_path(&root).is_file()
+    {
+        if let Ok(store) = open_companion(&root, Some(b)) {
+            let ws_id = workstation_id(&root);
+            let _ = store.set_meta("workstation_id", &ws_id);
+            let _ = store.set_meta(&format!("session_workstation:{sid}"), &ws_id);
+            let _ = store.set_meta(&format!("work_workstation:{}", selected.work), &ws_id);
+        }
     }
     if json_output {
         print_value(&result, true);

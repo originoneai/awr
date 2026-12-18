@@ -11,5 +11,7 @@
 //! is held to. The packing itself, parsing and the consumer budgets are later steps (EVO-021, EVO-022, EVO-023).
 mod check;
 mod model;
+mod pagination;
 pub use check::{Limits, PackIssue, PackIssueCode, check_result, request_digest, validate_request};
 pub use model::*;
+pub use pagination::{PageWindow, paginate_required_chunks};

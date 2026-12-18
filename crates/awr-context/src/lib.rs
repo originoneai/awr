@@ -8,17 +8,21 @@ mod completeness;
 mod delta;
 mod hard;
 mod invalidation;
+mod pagination;
 mod related;
+pub use awr_context_kernel::{ContextTier, SourceContradiction, SourceProvenance};
 pub use bootstrap::{BootstrapContext, BootstrapPack, BootstrapRequest, bootstrap};
 pub use branch::BranchContextBinding;
 pub use budget::{
     BUDGET_POLICY, BudgetedContext, ContextChunk, ContextIdentity, ContextSection, RankedChunk,
     SelectedEntity, TOKEN_COUNT_SCOPE, TOKENIZER, WORKSTREAM_BUDGET_POLICY,
-    WorkstreamContextIdentity, budget_context, budget_workstream_context, hard_chunks, token_count,
+    WorkstreamContextIdentity, budget_context, budget_workstream_context, hard_chunks,
+    tier_for_chunk, token_count,
 };
 pub use compile::{
-    ContextOmission, ContextRequest, WorkContextReport, compile_branch_context, compile_context,
-    compile_workstream_context,
+    ContextOmission, ContextRequest, RECENT_DECISIONS_TIER1_LIMIT, WorkContextReport,
+    compile_branch_context, compile_context, compile_workstream_context,
+    detect_source_contradictions,
 };
 pub use completeness::{
     CompletenessIssue, CompletenessRequest, ContextCompleteness, check_completeness,
@@ -34,6 +38,10 @@ pub use hard::{
 pub use invalidation::{
     InvalidationContextGaps, ReadinessBlock, ReadinessBlockReason, invalidation_context_gaps,
     readiness_complete_with_gaps,
+};
+pub use pagination::{
+    ConsumedPageReceipt, PaginatedChunk, PaginatedContextPage, WriteReadinessGuard,
+    WriteReadinessVerdict, compile_context_paginated,
 };
 pub use related::{
     DecisionFact, DecisionGap, DependencyFact, EvidenceGap, EvidenceSummary, RelatedWorkContext,

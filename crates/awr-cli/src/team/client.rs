@@ -1,9 +1,13 @@
 use super::QueryRequest;
 use super::binding::{TeamBinding, validate_bearer_token};
 use crate::cli_failure::{CliFailure, CliResult};
-use awr_core::Error;
+use awr_core::{Error, now_millis};
+use awr_store::LocalCompanionStore;
+use awr_store::companion::{OutboxEnqueueError, OutboxEntry, OutboxEntryDraft, OutboxState};
 use awr_team::RemoteProfile;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::path::Path;
 use std::time::Duration;
 use ureq::http::{HeaderValue, Request};
@@ -11,6 +15,27 @@ use url::Url;
 
 const TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const MAX_RETRIES: u32 = 3;
+
+#[derive(Debug, Clone)]
+pub(super) struct TeamServerCapabilities {
+    pub supports_command_inspect: bool,
+    #[allow(dead_code)]
+    pub supports_receipt_contract: bool,
+    #[allow(dead_code)]
+    pub raw: Value,
+}
+
+pub(super) struct OutboxContext<'a> {
+    pub store: &'a LocalCompanionStore,
+    pub project_key: &'a str,
+    pub actor_id: Option<&'a str>,
+    pub client_id: Option<&'a str>,
+    pub work_id: &'a str,
+    pub workstream_id: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub semantic_summary: &'a str,
+}
 
 pub(super) struct TeamClient {
     query_url: Url,
@@ -19,6 +44,7 @@ pub(super) struct TeamClient {
     token: String,
     authorization: HeaderValue,
     agent: ureq::Agent,
+    capabilities_cache: RefCell<Option<TeamServerCapabilities>>,
 }
 
 impl TeamClient {
@@ -63,8 +89,476 @@ impl TeamClient {
             planning_suggest_url,
             token,
             authorization,
-            agent: agent(TIMEOUT),
+            agent: agent(effective_timeout()),
+            capabilities_cache: RefCell::new(None),
         })
+    }
+
+    pub(super) fn negotiate_capabilities(&self) -> CliResult<TeamServerCapabilities> {
+        if let Some(cached) = self.capabilities_cache.borrow().clone() {
+            return Ok(cached);
+        }
+        let raw = self.query(&QueryRequest::new("capabilities"))?;
+        let caps = parse_capabilities(&raw);
+        *self.capabilities_cache.borrow_mut() = Some(caps.clone());
+        Ok(caps)
+    }
+
+    pub(super) fn inspect_command(
+        &self,
+        request_id: &str,
+        work_id: &str,
+        workstream_id: Option<&str>,
+    ) -> CliResult<Value> {
+        let mut payload = json!({
+            "protocol_version": 1,
+            "op": "command.inspect",
+            "request_id": request_id,
+            "work_id": work_id,
+        });
+        if let Some(ws) = workstream_id.filter(|s| !s.trim().is_empty()) {
+            payload["workstream_id"] = json!(ws);
+        }
+        self.query_raw(&payload)
+    }
+
+    /// Persists a mutating Team command in the durable local outbox BEFORE sending,
+    /// handles transient timeouts/503s via `capabilities` + `command.inspect` reconciliation
+    /// before any replay, stops immediately and purges shared cache on revocation,
+    /// and caches committed receipts locally.
+    pub(super) fn execute_command_with_outbox(
+        &self,
+        cmd: &Value,
+        ctx: Option<&OutboxContext<'_>>,
+    ) -> CliResult<Value> {
+        let Some(ctx) = ctx else {
+            return self.execute_stateless_with_inspect_retry(cmd);
+        };
+        let req_id = cmd["request_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| Error::InvalidInput("Team command requires request_id".into()))?;
+        let op = cmd["op"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| Error::InvalidInput("Team command requires op".into()))?;
+
+        // 1. Pre-send persistence (atomic, idempotent for identical payload).
+        let expected_versions = json!({
+            "project_revision": cmd.get("expected_project_revision").cloned().unwrap_or(Value::Null),
+            "authority_version": cmd.get("expected_authority_version").cloned().unwrap_or(Value::Null),
+            "ownership_version": cmd.get("expected_ownership_version").cloned().unwrap_or(Value::Null),
+            "session_version": cmd.pointer("/args/expected_session_version").cloned().unwrap_or(Value::Null),
+        });
+        let draft = OutboxEntryDraft {
+            request_id: req_id.to_owned(),
+            project_key: ctx.project_key.to_owned(),
+            actor_id: ctx.actor_id.map(str::to_owned),
+            client_id: ctx.client_id.map(str::to_owned),
+            work_id: ctx.work_id.to_owned(),
+            session_id: ctx.session_id.map(str::to_owned),
+            op: op.to_owned(),
+            semantic_summary: ctx.semantic_summary.to_owned(),
+            payload: cmd.clone(),
+            expected_versions,
+            ttl_ms: None,
+        };
+        let entry = ctx.store.enqueue_outbox(&draft).map_err(|err| match err {
+            OutboxEnqueueError::OutboxFull(full) => CliFailure::client(
+                "OutboxFull",
+                "Local Team outbox is full; reconcile pending commands with `awr team sync-outbox` before issuing new side effects.",
+                serde_json::to_value(full).unwrap_or_else(|_| json!({})),
+            ),
+            OutboxEnqueueError::Store(e) => e.into(),
+        })?;
+
+        // 2. If this request_id already has a cached committed receipt (same payload verified above),
+        // return it without sending a duplicate command.
+        if entry.state == OutboxState::Committed {
+            if let Some(cached) = ctx.store.get_cached_receipt(req_id)? {
+                if let Ok(receipt) = serde_json::from_str::<Value>(&cached.receipt_json) {
+                    return Ok(json!({
+                        "ok": true,
+                        "replayed": true,
+                        "cached_receipt": true,
+                        "receipt": receipt,
+                    }));
+                }
+            }
+        }
+
+        self.send_persisted_entry(&entry, ctx.store, ctx.workstream_id, false)
+    }
+
+    /// Reconciles one persisted outbox entry: checks TTL, queries `command.inspect` before any
+    /// replay, commits reconciled receipts, handles revocation purge, or replays with bounded backoff.
+    pub(super) fn reconcile_outbox_entry(
+        &self,
+        entry: &OutboxEntry,
+        store: &LocalCompanionStore,
+    ) -> CliResult<Value> {
+        let payload: Value = serde_json::from_str(&entry.payload_json)
+            .map_err(|e| Error::Storage(format!("corrupt outbox payload JSON: {e}")))?;
+        let workstream_id = payload
+            .get("workstream_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.send_persisted_entry(entry, store, workstream_id.as_deref(), true)
+    }
+
+    fn send_persisted_entry(
+        &self,
+        initial_entry: &OutboxEntry,
+        store: &LocalCompanionStore,
+        workstream_id: Option<&str>,
+        always_inspect_first: bool,
+    ) -> CliResult<Value> {
+        let req_id = initial_entry.request_id.as_str();
+        let work_id = initial_entry.work_id.as_str();
+        let wire_payload: Value = serde_json::from_str(&initial_entry.payload_json)
+            .map_err(|e| Error::Storage(format!("invalid persisted outbox payload: {e}")))?;
+        let mut entry = initial_entry.clone();
+
+        for attempt in 0..=MAX_RETRIES {
+            let now = now_millis()?;
+            if now > entry.expires_at {
+                let _ = store.mark_outbox_manual_check(
+                    req_id,
+                    "outbox entry exceeded TTL; automatic replay stopped",
+                );
+                return Err(CliFailure::client(
+                    "OutboxExpired",
+                    "Queued Team command exceeded its TTL and was marked manual_check; inspect remote state before retrying.",
+                    json!({
+                        "request_id": req_id,
+                        "work_id": work_id,
+                        "outbox_state": "manual_check",
+                    }),
+                ));
+            }
+
+            // Whenever recovering an in-flight entry, reconciling, or retrying after a timeout/503,
+            // ALWAYS inspect before replaying!
+            let must_inspect =
+                always_inspect_first || attempt > 0 || entry.state == OutboxState::InFlight;
+            if must_inspect {
+                match self.inspect_before_replay(store, &entry, workstream_id)? {
+                    InspectOutcome::Committed(response) => return Ok(response),
+                    InspectOutcome::SafeToReplay => {}
+                    InspectOutcome::TransientInspectFailure(err) => {
+                        if attempt < MAX_RETRIES {
+                            let delay = retry_backoff_ms(req_id, attempt);
+                            let next_at = now.saturating_add(delay as i64);
+                            let _ = store.mark_outbox_retry_scheduled(
+                                req_id,
+                                next_at,
+                                &failure_summary(&err),
+                            );
+                            std::thread::sleep(Duration::from_millis(delay));
+                            continue;
+                        }
+                        let next_at = now.saturating_add(retry_backoff_ms(req_id, attempt) as i64);
+                        let _ = store.mark_outbox_retry_scheduled(
+                            req_id,
+                            next_at,
+                            &failure_summary(&err),
+                        );
+                        return Err(attach_outbox_details(err, req_id, work_id, "pending"));
+                    }
+                }
+            }
+
+            entry = store.mark_outbox_in_flight(req_id)?;
+            match self.command_raw(&wire_payload) {
+                Ok(response) => {
+                    let receipt = response.get("receipt").unwrap_or(&response);
+                    if response.get("ok") == Some(&Value::Bool(false))
+                        || receipt.get("ok") == Some(&Value::Bool(false))
+                    {
+                        let _ = store.mark_outbox_manual_check(
+                            req_id,
+                            "Team command returned ok=false in HTTP 200 payload",
+                        );
+                        return Ok(response);
+                    }
+                    let rev = extract_revision_value(&response);
+                    let _ = store.mark_outbox_committed(
+                        req_id,
+                        Some(req_id),
+                        rev.as_deref(),
+                        receipt,
+                    )?;
+                    return Ok(response);
+                }
+                Err(failure) => {
+                    if is_revocation_or_auth_ended(&failure) {
+                        return Err(handle_revocation_purge(store, req_id, work_id, failure)?);
+                    }
+                    if is_transient_transport_or_503(&failure) {
+                        if attempt < MAX_RETRIES {
+                            let delay = retry_backoff_ms(req_id, attempt);
+                            let next_at = now_millis()?.saturating_add(delay as i64);
+                            let _ = store.mark_outbox_retry_scheduled(
+                                req_id,
+                                next_at,
+                                &failure_summary(&failure),
+                            );
+                            std::thread::sleep(Duration::from_millis(delay));
+                            continue;
+                        }
+                        // Final check: the last timed-out attempt may have committed on the server.
+                        if let Ok(InspectOutcome::Committed(reconciled)) =
+                            self.inspect_before_replay(store, &entry, workstream_id)
+                        {
+                            return Ok(reconciled);
+                        }
+                        let next_at =
+                            now_millis()?.saturating_add(retry_backoff_ms(req_id, attempt) as i64);
+                        let _ = store.mark_outbox_retry_scheduled(
+                            req_id,
+                            next_at,
+                            &failure_summary(&failure),
+                        );
+                        return Err(attach_outbox_details(failure, req_id, work_id, "pending"));
+                    }
+                    // Non-transient rejection / optimistic-concurrency conflict: stop immediately.
+                    let _ = store.mark_outbox_conflict(req_id, &failure_summary(&failure));
+                    return Err(failure);
+                }
+            }
+        }
+
+        Err(CliFailure::client(
+            "TeamRetryExhausted",
+            "Team command retries exhausted; run `awr team sync-outbox` to reconcile.",
+            json!({
+                "request_id": req_id,
+                "work_id": work_id,
+                "outbox_state": "pending",
+            }),
+        ))
+    }
+
+    fn inspect_before_replay(
+        &self,
+        store: &LocalCompanionStore,
+        entry: &OutboxEntry,
+        workstream_id: Option<&str>,
+    ) -> CliResult<InspectOutcome> {
+        let req_id = entry.request_id.as_str();
+        let work_id = entry.work_id.as_str();
+
+        let caps = match self.negotiate_capabilities() {
+            Ok(caps) => caps,
+            Err(failure) => {
+                if is_revocation_or_auth_ended(&failure) {
+                    return Err(handle_revocation_purge(store, req_id, work_id, failure)?);
+                }
+                if is_transient_transport_or_503(&failure) {
+                    return Ok(InspectOutcome::TransientInspectFailure(failure));
+                }
+                let _ = store.mark_outbox_manual_check(
+                    req_id,
+                    "could not negotiate server capabilities for command.inspect",
+                );
+                return Err(CliFailure::client(
+                    "TeamInspectUnavailable",
+                    "Could not verify idempotent command.inspect support; stopped automatic replay and marked outbox entry manual_check.",
+                    json!({
+                        "request_id": req_id,
+                        "work_id": work_id,
+                        "outbox_state": "manual_check",
+                    }),
+                ));
+            }
+        };
+
+        if !caps.supports_command_inspect {
+            // Server does not advertise idempotent command.inspect: fall back to a read-only
+            // observation rather than blindly replaying a potentially committed mutation.
+            let readonly_check = self.readonly_confirmation_fallback(entry, workstream_id);
+            let _ = store.mark_outbox_manual_check(
+                req_id,
+                "server does not advertise command.inspect; blind replay blocked",
+            );
+            return Err(CliFailure::client(
+                "TeamInspectUnsupported",
+                "Team server does not advertise idempotent command.inspect; performed read-only check instead of blind replay and marked entry manual_check.",
+                json!({
+                    "request_id": req_id,
+                    "work_id": work_id,
+                    "outbox_state": "manual_check",
+                    "readonly_confirmation": readonly_check,
+                }),
+            ));
+        }
+
+        let inspected = match self.inspect_command(req_id, work_id, workstream_id) {
+            Ok(val) => val,
+            Err(failure) => {
+                if is_revocation_or_auth_ended(&failure) {
+                    return Err(handle_revocation_purge(store, req_id, work_id, failure)?);
+                }
+                if is_transient_transport_or_503(&failure) {
+                    return Ok(InspectOutcome::TransientInspectFailure(failure));
+                }
+                let _ = store.mark_outbox_manual_check(req_id, &failure_summary(&failure));
+                return Err(attach_outbox_details(
+                    failure,
+                    req_id,
+                    work_id,
+                    "manual_check",
+                ));
+            }
+        };
+
+        let state = inspected
+            .pointer("/data/state")
+            .or_else(|| inspected.get("state"))
+            .and_then(Value::as_str);
+        match state {
+            Some("committed" | "committed_by_other_client") => {
+                let receipt = inspected
+                    .pointer("/data/receipt")
+                    .or_else(|| inspected.get("receipt"))
+                    .cloned()
+                    .unwrap_or_else(|| inspected.clone());
+                let rev =
+                    extract_revision_value(&receipt).or_else(|| extract_revision_value(&inspected));
+                let _ =
+                    store.mark_outbox_committed(req_id, Some(req_id), rev.as_deref(), &receipt)?;
+                Ok(InspectOutcome::Committed(json!({
+                    "ok": true,
+                    "replayed": true,
+                    "reconciled": true,
+                    "reconcile_state": state.unwrap_or("committed"),
+                    "receipt": receipt,
+                })))
+            }
+            Some("expired") => {
+                let _ = store.mark_outbox_manual_check(
+                    req_id,
+                    "command.inspect returned expired; automatic replay stopped",
+                );
+                Err(CliFailure::client(
+                    "TeamReceiptExpired",
+                    "Server reported command receipt expired; stopped automatic replay and marked entry manual_check.",
+                    json!({
+                        "request_id": req_id,
+                        "work_id": work_id,
+                        "outbox_state": "manual_check",
+                    }),
+                ))
+            }
+            Some("unknown") => Ok(InspectOutcome::SafeToReplay),
+            other => {
+                let _ = store.mark_outbox_manual_check(
+                    req_id,
+                    &format!("ambiguous command.inspect state: {other:?}"),
+                );
+                Err(CliFailure::client(
+                    "TeamInspectAmbiguous",
+                    "command.inspect returned an unrecognized state; stopped automatic replay and marked entry manual_check.",
+                    json!({
+                        "request_id": req_id,
+                        "work_id": work_id,
+                        "inspect_state": other,
+                        "outbox_state": "manual_check",
+                    }),
+                ))
+            }
+        }
+    }
+
+    fn readonly_confirmation_fallback(
+        &self,
+        entry: &OutboxEntry,
+        workstream_id: Option<&str>,
+    ) -> Value {
+        let mut query = if let Some(sid) = &entry.session_id {
+            json!({
+                "protocol_version": 1,
+                "op": "session.inspect",
+                "work_id": entry.work_id,
+                "session_id": sid,
+            })
+        } else {
+            json!({
+                "protocol_version": 1,
+                "op": "work.observe",
+                "work_id": entry.work_id,
+            })
+        };
+        if let Some(ws) = workstream_id.filter(|s| !s.trim().is_empty()) {
+            query["workstream_id"] = json!(ws);
+        }
+        match self.query_raw(&query) {
+            Ok(val) => json!({"ok": true, "op": query["op"], "observed": val}),
+            Err(err) => json!({"ok": false, "op": query["op"], "error": failure_summary(&err)}),
+        }
+    }
+
+    fn execute_stateless_with_inspect_retry(&self, cmd: &Value) -> CliResult<Value> {
+        let req_id = cmd.get("request_id").and_then(Value::as_str);
+        let work_id = cmd.get("work_id").and_then(Value::as_str);
+        let workstream_id = cmd.get("workstream_id").and_then(Value::as_str);
+        for attempt in 0..=MAX_RETRIES {
+            if attempt > 0 {
+                let (Some(rid), Some(wid)) = (req_id, work_id) else {
+                    break;
+                };
+                let caps = self.negotiate_capabilities()?;
+                if !caps.supports_command_inspect {
+                    return Err(CliFailure::client(
+                        "TeamInspectUnsupported",
+                        "Team server does not advertise idempotent command.inspect; refusing blind replay.",
+                        json!({"request_id": rid, "work_id": wid}),
+                    ));
+                }
+                let inspected = self.inspect_command(rid, wid, workstream_id)?;
+                let state = inspected
+                    .pointer("/data/state")
+                    .or_else(|| inspected.get("state"))
+                    .and_then(Value::as_str);
+                match state {
+                    Some("committed" | "committed_by_other_client") => {
+                        let receipt = inspected
+                            .pointer("/data/receipt")
+                            .or_else(|| inspected.get("receipt"))
+                            .cloned()
+                            .unwrap_or(inspected);
+                        return Ok(
+                            json!({"ok": true, "replayed": true, "reconciled": true, "receipt": receipt}),
+                        );
+                    }
+                    Some("unknown") => {}
+                    _ => {
+                        return Err(CliFailure::client(
+                            "TeamReceiptExpired",
+                            "command.inspect did not confirm safe replay; inspect remote state before retrying.",
+                            json!({"request_id": rid, "work_id": wid, "inspect_state": state}),
+                        ));
+                    }
+                }
+            }
+            match self.command_raw(cmd) {
+                Ok(resp) => return Ok(resp),
+                Err(failure) => {
+                    if is_revocation_or_auth_ended(&failure)
+                        || !is_transient_transport_or_503(&failure)
+                    {
+                        return Err(failure);
+                    }
+                    if attempt < MAX_RETRIES {
+                        let delay = retry_backoff_ms(req_id.unwrap_or("stateless"), attempt);
+                        std::thread::sleep(Duration::from_millis(delay));
+                        continue;
+                    }
+                    return Err(failure);
+                }
+            }
+        }
+        self.command_raw(cmd)
     }
 
     pub(super) fn query(&self, query: &QueryRequest) -> CliResult<Value> {
@@ -160,6 +654,168 @@ impl TeamClient {
         redact(&mut report, &self.token);
         Err(CliFailure::remote(report, status))
     }
+}
+
+enum InspectOutcome {
+    Committed(Value),
+    SafeToReplay,
+    TransientInspectFailure(CliFailure),
+}
+
+pub(super) fn parse_capabilities(raw: &Value) -> TeamServerCapabilities {
+    let supports_receipt_contract = raw
+        .get("receipt_contract")
+        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+    let supports_command_inspect = supports_receipt_contract
+        || raw.get("command_status_query").and_then(Value::as_str) == Some("command.inspect")
+        || raw
+            .get("queries")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|q| q == "command.inspect"));
+    TeamServerCapabilities {
+        supports_command_inspect,
+        supports_receipt_contract,
+        raw: raw.clone(),
+    }
+}
+
+pub(super) fn retry_backoff_ms(request_id: &str, attempt: u32) -> u64 {
+    let base_ms = std::env::var("AWR_TEAM_RETRY_BASE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(1, 5_000))
+        .unwrap_or(200);
+    let exp = base_ms.saturating_mul(1u64 << attempt.min(5)).min(5_000);
+    let digest = Sha256::digest(format!("{request_id}:{attempt}").as_bytes());
+    let jitter_window = (exp / 4).max(1);
+    let jitter = u16::from_be_bytes([digest[0], digest[1]]) as u64 % jitter_window;
+    exp.saturating_add(jitter)
+}
+
+pub(super) fn is_transient_transport_or_503(failure: &CliFailure) -> bool {
+    match failure {
+        CliFailure::TeamRemote {
+            report,
+            status: None,
+        } => matches!(
+            report.get("code").and_then(Value::as_str),
+            Some("TeamTimeout" | "TeamTransport")
+        ),
+        CliFailure::TeamRemote {
+            status: Some(status),
+            ..
+        } => matches!(*status, 429 | 502 | 503 | 504),
+        CliFailure::Local(_) => false,
+    }
+}
+
+pub(super) fn is_revocation_or_auth_ended(failure: &CliFailure) -> bool {
+    match failure {
+        CliFailure::TeamRemote {
+            report,
+            status: Some(401 | 403),
+        } => {
+            let _ = report;
+            true
+        }
+        CliFailure::TeamRemote { report, .. } => matches!(
+            report.get("code").and_then(Value::as_str),
+            Some(
+                "AgentAuthorizationExpired"
+                    | "Forbidden"
+                    | "Unauthorized"
+                    | "AccessRevoked"
+                    | "AuthorizationRevoked"
+            )
+        ),
+        CliFailure::Local(_) => false,
+    }
+}
+
+fn failure_summary(failure: &CliFailure) -> String {
+    match failure {
+        CliFailure::Local(e) => format!("{}: {}", e.code(), e),
+        CliFailure::TeamRemote { report, status } => {
+            let code = report
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("TeamRemoteError");
+            let msg = report
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("remote error");
+            match status {
+                Some(s) => format!("{code} (HTTP {s}): {msg}"),
+                None => format!("{code}: {msg}"),
+            }
+        }
+    }
+}
+
+fn handle_revocation_purge(
+    store: &LocalCompanionStore,
+    req_id: &str,
+    work_id: &str,
+    original: CliFailure,
+) -> awr_core::Result<CliFailure> {
+    let purge = store.purge_current_profile_on_revocation()?;
+    Ok(CliFailure::client(
+        "TeamAccessRevoked",
+        "Team access ended (authorization revoked or expired). Automatic retries stopped and cached shared receipts were cleared; local private drafts were preserved unsent.",
+        json!({
+            "request_id": req_id,
+            "work_id": work_id,
+            "access_revoked": true,
+            "revoked_outbox_count": purge.revoked_outbox_count,
+            "deleted_receipt_count": purge.deleted_receipt_count,
+            "preserved_notes_count": purge.preserved_notes_count,
+            "original_error": failure_summary(&original),
+        }),
+    ))
+}
+
+fn attach_outbox_details(
+    mut failure: CliFailure,
+    req_id: &str,
+    work_id: &str,
+    outbox_state: &str,
+) -> CliFailure {
+    if let CliFailure::TeamRemote { report, .. } = &mut failure {
+        if !report.get("details").is_some_and(Value::is_object) {
+            report["details"] = json!({});
+        }
+        report["details"]["request_id"] = json!(req_id);
+        report["details"]["work"] = json!(work_id);
+        report["details"]["outbox_state"] = json!(outbox_state);
+    }
+    failure
+}
+
+fn extract_revision_value(value: &Value) -> Option<String> {
+    for ptr in [
+        "/receipt/committed_project_revision",
+        "/committed_project_revision",
+        "/receipt/project_revision",
+        "/project_revision",
+    ] {
+        if let Some(v) = value.pointer(ptr) {
+            if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                return Some(s.to_owned());
+            }
+            if let Some(n) = v.as_u64() {
+                return Some(n.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn effective_timeout() -> Duration {
+    std::env::var("AWR_TEAM_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.clamp(100, TIMEOUT.as_millis() as u64)))
+        .unwrap_or(TIMEOUT)
 }
 
 fn agent(timeout: Duration) -> ureq::Agent {

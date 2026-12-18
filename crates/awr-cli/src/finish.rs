@@ -24,6 +24,9 @@ pub struct FinishArgs {
     /// Personal completion reason or an explicit next action for the Team checkpoint.
     #[arg(long)]
     pub reason: Option<String>,
+    /// Optional declared progress phase for Team checkpoints (e.g. implementing, testing, blocked, ready_for_review).
+    #[arg(long, value_parser = crate::team::workflow::parse_progress_phase)]
+    pub phase: Option<String>,
     /// Preview the personal closure or Team progress checkpoint without contacting Team.
     #[arg(long)]
     pub dry_run: bool,
@@ -156,6 +159,8 @@ fn run_team_finish(
         session_id: target_session,
         next_action,
         open_loops,
+        phase: args.phase.as_deref(),
+        host_client: matched_binding.map(|b| b.client.as_str()),
         summary: &digest_summary,
         artifacts: &artifacts,
     };

@@ -1,9 +1,19 @@
+use crate::budget::{budget_context_with_metadata, source_provenance_from_version};
 use crate::completeness::{CompletenessFacts, assess_completeness};
 use crate::*;
+use awr_context_kernel::{SourceContradiction, SourceProvenance};
 use awr_core::*;
 use awr_store::{Store, WorkstreamRead, WorkstreamReadSelection};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+/// Maximum number of most recent accepted decisions kept in mandatory `Tier1HardConstraints`.
+/// Older accepted decisions are placed into `Tier2TaskContext` so tight budgets drop historical
+/// decisions gracefully instead of failing compilation.
+pub const RECENT_DECISIONS_TIER1_LIMIT: usize = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextRequest {
@@ -66,6 +76,10 @@ pub struct WorkContextReport {
     pub completeness: ContextCompleteness,
     pub omitted_refs: Vec<ContextOmission>,
     pub diagnostic_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_provenances: Vec<SourceProvenance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contradictions: Vec<SourceContradiction>,
 }
 impl WorkContextReport {
     pub fn rendered_context(&self) -> &str {
@@ -523,6 +537,8 @@ fn compile_context_selected(
             completeness,
             omitted_refs: vec![],
             diagnostic_text: Some(text),
+            source_provenances: vec![],
+            contradictions: vec![],
         }));
     };
     let scope = scope(request, selection.session.as_ref());
@@ -692,15 +708,18 @@ fn compile_context_selected(
     if awr_source::minimal_context(&sources) {
         required.push(chunk("context-profile", ContextSection::Metadata, "Context profile: minimal. Separate plan/rule sources are optional; every configured hard rule still applies. Check project organization before business execution.", vec![]));
     }
-    // Every execution on this work/branch is mandatory, including completed results and
-    // unverified nonterminal records. Budget overflow is explicit, never silent omission.
+    // Active, pending, or failed executions stay in mandatory Tier1HardConstraints.
+    // Historical succeeded executions move to Tier2TaskContext so tight budgets never fail
+    // on completed execution history.
     let executions = if let Some(read) = &read {
         read.context_executions(key, branch)?
     } else {
         store.executions(project.id, Some(work.item.meta.id))?
     };
+    let mut optional_chunks = Vec::new();
+    let mut omitted_refs = Vec::new();
     for execution in executions.iter().filter(|e| e.branch_id == branch) {
-        required.push(chunk(
+        let exec_chunk = chunk(
             format!("execution:{}", execution.id),
             ContextSection::Executions,
             execution.continuity_text()?,
@@ -709,7 +728,12 @@ fn compile_context_selected(
                 id: execution.id,
                 revision: execution.revision,
             }],
-        ));
+        );
+        if execution.state == ExecutionState::Succeeded {
+            optional_chunks.push(optional(32, execution.revision, exec_chunk));
+        } else {
+            required.push(exec_chunk);
+        }
     }
     required.push(chunk(
         "branch-context", ContextSection::Metadata,
@@ -721,8 +745,6 @@ fn compile_context_selected(
             branch_context.source_basis, branch_context.runtime_scope),
         branch_context.branch_id.map(|id| vec![SelectedEntity { kind: "branch".into(), id, revision: branch_context.branch_revision.unwrap_or(0) }]).unwrap_or_default(),
     ));
-    let mut optional_chunks = Vec::new();
-    let mut omitted_refs = Vec::new();
     required.push(chunk(
         "identity",
         ContextSection::Metadata,
@@ -864,7 +886,7 @@ fn compile_context_selected(
         ),
         vec![],
     ));
-    for rule in rules.soft.into_iter().chain(rules.info) {
+    for rule in rules.soft.iter().chain(&rules.info) {
         optional_chunks.push(optional(
             if rule.item.severity == Some(Severity::Soft) {
                 50
@@ -895,8 +917,17 @@ fn compile_context_selected(
             reason: "optional rule applicability is unresolved",
         });
     }
-    for decision in &related.accepted_decisions {
-        required.push(chunk(
+    // Keep the most recent accepted decisions in Tier1HardConstraints; move older decisions
+    // into Tier2TaskContext so historical decision volume cannot break tight budgets.
+    let mut ordered_decisions: Vec<&DecisionFact> = related.accepted_decisions.iter().collect();
+    ordered_decisions.sort_by(|a, b| {
+        b.meta
+            .revision
+            .cmp(&a.meta.revision)
+            .then_with(|| a.meta.external_key.cmp(&b.meta.external_key))
+    });
+    for (idx, decision) in ordered_decisions.into_iter().enumerate() {
+        let dec_chunk = chunk(
             format!("decision:{}", decision.meta.external_key),
             ContextSection::Decisions,
             format!(
@@ -909,7 +940,12 @@ fn compile_context_selected(
                 decision.statement
             ),
             vec![entity(&decision.meta, "decision")],
-        ));
+        );
+        if idx < RECENT_DECISIONS_TIER1_LIMIT {
+            required.push(dec_chunk);
+        } else {
+            optional_chunks.push(optional(28, decision.meta.revision, dec_chunk));
+        }
     }
     let delta_text = if read.is_some() {
         format!(
@@ -1145,6 +1181,35 @@ fn compile_context_selected(
                 .join("\n"),
         );
     }
+    let contradictions = detect_source_contradictions(
+        &work.item,
+        &hard.rules,
+        &related.accepted_decisions,
+        &related.unresolved_dependencies,
+    );
+    if !contradictions.is_empty() {
+        let rendered_contradictions = contradictions
+            .iter()
+            .map(|c| {
+                format!(
+                    "Topic: {}\nClaim A: {}\nClaim B: {}\nRequired decision: {}",
+                    c.topic, c.claim_a, c.claim_b, c.required_decision
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        required.push(chunk(
+            "source-contradictions",
+            ContextSection::Metadata,
+            format!("SOURCE CONTRADICTIONS DETECTED\n{rendered_contradictions}"),
+            vec![],
+        ));
+    }
+    let scoped = read.is_some();
+    let source_provenances =
+        build_source_provenances(&sources, &completeness.source_versions, scoped);
+    let chunk_provenances =
+        build_chunk_provenances(&sources, &selected_goals, &rules, &work.source, scoped);
     required.push(chunk(
         "completeness",
         ContextSection::Metadata,
@@ -1192,21 +1257,28 @@ fn compile_context_selected(
             ownership_revision: read.ownership(key)?.revision,
             reader_binding: read.scope_binding().into(),
         };
-        budget_workstream_context(
+        budget_context_with_metadata(
             &identity,
-            &scope,
             &binding,
             &required,
             &optional_chunks,
             request.token_budget,
+            Some(&scope),
+            &chunk_provenances,
+            source_provenances.clone(),
+            contradictions.clone(),
         )?
     } else {
-        budget_context(
+        budget_context_with_metadata(
             &identity,
             &binding,
             &required,
             &optional_chunks,
             request.token_budget,
+            None,
+            &chunk_provenances,
+            source_provenances.clone(),
+            contradictions.clone(),
         )?
     };
     crate::budget::validate_reviewed_budget(store, &budget, &required, &optional_chunks)
@@ -1229,6 +1301,8 @@ fn compile_context_selected(
         completeness,
         omitted_refs,
         diagnostic_text: None,
+        source_provenances,
+        contradictions,
     };
     let mut checked = serde_json::to_value(&report)?;
     // The exact rendered bytes were checked above with their per-chunk provenance.
@@ -1342,4 +1416,482 @@ pub(crate) fn delta_facts(
     );
     facts.extend(related.evidence.iter().map(|e| ("evidence".into(), e.id)));
     facts
+}
+
+pub(crate) struct PaginationAssembly {
+    pub identity: ContextIdentity,
+    pub workstream_identity: Option<WorkstreamContextIdentity>,
+    pub required: Vec<ContextChunk>,
+    pub chunk_provenances: BTreeMap<(ContextSection, String), SourceProvenance>,
+    pub source_provenances: Vec<SourceProvenance>,
+    pub contradictions: Vec<SourceContradiction>,
+    pub completeness: ContextCompleteness,
+}
+
+/// Assembles `Tier1HardConstraints` chunks for version-pinned pagination without failing
+/// when the combined Tier 1 chunks exceed `request.token_budget`.
+pub(crate) fn assemble_for_pagination(
+    store: &mut Store,
+    root: &Path,
+    request: &ContextRequest,
+) -> Result<PaginationAssembly> {
+    if request.token_budget == 0
+        || request.token_budget > 100_000
+        || request.intent.trim().is_empty()
+    {
+        return Err(Error::InvalidInput(
+            "paginated context needs nonblank intent and a 1..100000 token budget".into(),
+        ));
+    }
+    let root = root.canonicalize()?;
+    let snapshot = awr_source::refresh_snapshot(store, &root)?;
+    let refresh = snapshot.refresh;
+    let store = &snapshot.store;
+    let project = store.project(refresh.project_id)?;
+    let read = scoped_read(store, &project, request, None)?;
+    let branch = match &read {
+        Some(read) => {
+            if let Some(id) = request.branch_id {
+                read.context_branch(&id.to_string())?
+            } else if let Some(id) = request.session_id {
+                read.context_session(id)?.branch_id
+            } else {
+                None
+            }
+        }
+        None => request.branch_id.or(project.current_branch_id),
+    };
+    let branch_context = crate::branch::branch_binding(store, &project, branch)?;
+    let sources = store.sources(project.id)?;
+    let selection = select_work_scoped(store, &project, branch, request, read.as_ref())?;
+    let Some(work) = selection.work.as_ref() else {
+        return Err(Error::NotFound(
+            "no unambiguous active work item resolved for paginated hard-constraint context".into(),
+        ));
+    };
+    let key = work.item.meta.external_key.as_str();
+    let rule_scope = scope(request, selection.session.as_ref());
+    let hard = hard_context(store, project.id, key, branch, &rule_scope)?;
+    let rules = select_rules(store, &project, Some(work), &rule_scope)?;
+    let related = if let Some(read) = &read {
+        related_work_in_workstream(
+            read,
+            key,
+            branch,
+            request.source_sha.as_deref(),
+            rule_scope.paths.as_deref(),
+        )?
+    } else {
+        let mut related =
+            crate::related::RelatedSelection::dependencies(store, project.id, key, branch)?;
+        related.decisions(store, rule_scope.paths.as_deref())?;
+        related.branch_evidence(store, request.source_sha.as_deref())?;
+        related.finish(store)?
+    };
+    let linked_goal_keys = if request.goal_keys.is_empty() {
+        if let Some(read) = &read {
+            read.goal_links_for(key)?
+        } else {
+            store
+                .work_goal_links(project.id)?
+                .into_iter()
+                .filter(|edge| edge.from_key == key)
+                .map(|edge| edge.to_key)
+                .collect()
+        }
+    } else {
+        request.goal_keys.clone()
+    };
+    let selected_goals = if let Some(read) = &read {
+        scoped_goals(read, &linked_goal_keys)?
+    } else {
+        goals(store, &project, &sources, &linked_goal_keys)?
+    };
+    let mut completeness = assess_completeness(CompletenessFacts {
+        project: &project,
+        branch,
+        work_key: key,
+        work: Some(work),
+        hard: Some(&hard),
+        related: Some(&related),
+        sources: &sources,
+        refresh: Some(&refresh),
+    })?;
+    completeness.branch_context = Some(branch_context);
+
+    let mut required = hard_chunks(&hard)?;
+    for goal in &selected_goals {
+        required.push(chunk(
+            format!("goal:{}", goal.item.meta.external_key),
+            ContextSection::Goal,
+            format!(
+                "{}\nStatus: {}\nSuccess criteria:\n{}",
+                goal.item.title,
+                goal.item.status,
+                goal.item.success_criteria.join("\n")
+            ),
+            vec![entity(&goal.item.meta, "goal")],
+        ));
+    }
+    let executions = if let Some(read) = &read {
+        read.context_executions(key, branch)?
+    } else {
+        store.executions(project.id, Some(work.item.meta.id))?
+    };
+    for execution in executions
+        .iter()
+        .filter(|e| e.branch_id == branch && e.state != ExecutionState::Succeeded)
+    {
+        required.push(chunk(
+            format!("execution:{}", execution.id),
+            ContextSection::Executions,
+            execution.continuity_text()?,
+            vec![SelectedEntity {
+                kind: "execution".into(),
+                id: execution.id,
+                revision: execution.revision,
+            }],
+        ));
+    }
+    for dependency in &related.unresolved_dependencies {
+        required.push(chunk(
+            format!("required:{}", dependency.meta.external_key),
+            ContextSection::Dependencies,
+            format!(
+                "{}\nStatus: {} (raw {})\nNext Action:\n{}",
+                dependency.title,
+                serde_json::to_string(&dependency.status)?,
+                serde_json::to_string(&dependency.raw_status)?,
+                dependency.next_action
+            ),
+            vec![entity(&dependency.meta, "work_item")],
+        ));
+    }
+    let mut ordered_decisions: Vec<&DecisionFact> = related.accepted_decisions.iter().collect();
+    ordered_decisions.sort_by(|a, b| {
+        b.meta
+            .revision
+            .cmp(&a.meta.revision)
+            .then_with(|| a.meta.external_key.cmp(&b.meta.external_key))
+    });
+    for decision in ordered_decisions
+        .into_iter()
+        .take(RECENT_DECISIONS_TIER1_LIMIT)
+    {
+        required.push(chunk(
+            format!("decision:{}", decision.meta.external_key),
+            ContextSection::Decisions,
+            format!("{}\nDecision:\n{}", decision.title, decision.statement),
+            vec![entity(&decision.meta, "decision")],
+        ));
+    }
+
+    let contradictions = detect_source_contradictions(
+        &work.item,
+        &hard.rules,
+        &related.accepted_decisions,
+        &related.unresolved_dependencies,
+    );
+    if !contradictions.is_empty() {
+        let rendered = contradictions
+            .iter()
+            .map(|c| {
+                format!(
+                    "Topic: {}\nClaim A: {}\nClaim B: {}\nRequired decision: {}",
+                    c.topic, c.claim_a, c.claim_b, c.required_decision
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        required.push(chunk(
+            "source-contradictions",
+            ContextSection::Metadata,
+            format!("SOURCE CONTRADICTIONS DETECTED\n{rendered}"),
+            vec![],
+        ));
+    }
+
+    let scoped = read.is_some();
+    let source_provenances =
+        build_source_provenances(&sources, &completeness.source_versions, scoped);
+    let chunk_provenances =
+        build_chunk_provenances(&sources, &selected_goals, &rules, &work.source, scoped);
+    let identity = ContextIdentity {
+        project_id: project.id,
+        project_key: project.external_key.clone(),
+        project_revision: project.project_revision,
+        work_item_id: work.item.meta.id,
+        work_item_key: key.into(),
+        work_item_revision: work.item.meta.revision,
+        branch_id: branch,
+        source_versions: completeness.source_versions.clone(),
+    };
+    let workstream_identity = if let Some(read) = &read {
+        Some(WorkstreamContextIdentity {
+            version: 1,
+            workstream_id: read.workstream().id,
+            authority_version: read.workstream().authority_version,
+            ownership_revision: read.ownership(key)?.revision,
+            reader_binding: read.scope_binding().into(),
+        })
+    } else {
+        None
+    };
+    let actual = store.project(project.id)?.project_revision;
+    if actual != project.project_revision {
+        return Err(Error::RevisionConflict {
+            expected: project.project_revision,
+            actual,
+        });
+    }
+    Ok(PaginationAssembly {
+        identity,
+        workstream_identity,
+        required,
+        chunk_provenances,
+        source_provenances,
+        contradictions,
+        completeness,
+    })
+}
+
+fn trust_level_for_source(source: &Source) -> &'static str {
+    if source.freshness != Freshness::Fresh {
+        "stale_unverified"
+    } else if source.role == "primary" {
+        "authoritative_fresh"
+    } else {
+        "supporting_fresh"
+    }
+}
+
+fn build_source_provenances(
+    sources: &[Source],
+    versions: &[SourceVersion],
+    scoped: bool,
+) -> Vec<SourceProvenance> {
+    let by_id: BTreeMap<Id, &Source> = sources.iter().map(|s| (s.id, s)).collect();
+    let mut out: Vec<SourceProvenance> = versions
+        .iter()
+        .map(|v| {
+            let trust = by_id
+                .get(&v.id)
+                .map(|s| trust_level_for_source(s))
+                .unwrap_or(if v.freshness == Freshness::Fresh {
+                    "authoritative_fresh"
+                } else {
+                    "stale_unverified"
+                });
+            source_provenance_from_version(v, trust, scoped)
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn build_chunk_provenances(
+    sources: &[Source],
+    selected_goals: &[Projected<Goal>],
+    rules: &RuleSelection,
+    work_source: &Source,
+    scoped: bool,
+) -> BTreeMap<(ContextSection, String), SourceProvenance> {
+    let mut map = BTreeMap::new();
+    let work_prov = source_provenance_from_version(
+        &SourceVersion::from(work_source.clone()),
+        trust_level_for_source(work_source),
+        scoped,
+    );
+    map.insert(
+        (ContextSection::Acceptance, "acceptance".into()),
+        work_prov.clone(),
+    );
+    map.insert((ContextSection::Work, "work-summary".into()), work_prov);
+    for goal in selected_goals {
+        let prov = source_provenance_from_version(
+            &SourceVersion::from(goal.source.clone()),
+            trust_level_for_source(&goal.source),
+            scoped,
+        );
+        map.insert(
+            (
+                ContextSection::Goal,
+                format!("goal:{}", goal.item.meta.external_key),
+            ),
+            prov.clone(),
+        );
+        map.insert(
+            (
+                ContextSection::Goal,
+                format!("goal-body:{}", goal.item.meta.external_key),
+            ),
+            prov,
+        );
+    }
+    for rule in rules.hard.iter().chain(&rules.soft).chain(&rules.info) {
+        let prov = source_provenance_from_version(
+            &SourceVersion::from(rule.source.clone()),
+            trust_level_for_source(&rule.source),
+            scoped,
+        );
+        map.insert(
+            (ContextSection::Rules, rule.item.meta.external_key.clone()),
+            prov,
+        );
+    }
+    if let Some(dec_source) = sources.iter().find(|s| s.domain == "decisions") {
+        let _ = dec_source;
+    }
+    map
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectivePolarity {
+    Prohibit,
+    Mandate,
+    Neutral,
+}
+
+fn directive_polarity(text: &str) -> DirectivePolarity {
+    let lower = text.to_ascii_lowercase();
+    if [
+        "must not", "never ", "forbid", "prohibit", "do not ", "disallow", "deny ",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+    {
+        DirectivePolarity::Prohibit
+    } else if ["must ", "always ", "require", "allow ", "permit ", "use "]
+        .iter()
+        .any(|m| lower.contains(m))
+    {
+        DirectivePolarity::Mandate
+    } else {
+        DirectivePolarity::Neutral
+    }
+}
+
+fn topic_tokens(text: &str) -> BTreeSet<String> {
+    const STOP: &[&str] = &[
+        "must", "not", "never", "always", "forbid", "prohibit", "require", "required", "allow",
+        "allowed", "permit", "deny", "disallow", "this", "that", "with", "from", "into", "when",
+        "only", "should", "shall", "have", "been", "they", "them", "their", "before", "after",
+        "without", "during", "every", "other", "about", "where", "which", "while", "using",
+        "instead", "please", "ensure", "avoid", "cannot", "never", "keep", "preserve",
+    ];
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| w.len() >= 4 && !STOP.contains(&w.as_str()))
+        .collect()
+}
+
+/// Detects explicit contradictions across hard rules, accepted decisions, and work state.
+pub fn detect_source_contradictions(
+    work: &WorkItem,
+    hard_rules: &[Rule],
+    accepted_decisions: &[DecisionFact],
+    unresolved_deps: &[DependencyFact],
+) -> Vec<SourceContradiction> {
+    let mut out = Vec::new();
+
+    // 1. Conflicting hard rules with opposing polarity on overlapping topic tokens.
+    for i in 0..hard_rules.len() {
+        for j in (i + 1)..hard_rules.len() {
+            let a = &hard_rules[i];
+            let b = &hard_rules[j];
+            let pa = directive_polarity(&a.text);
+            let pb = directive_polarity(&b.text);
+            if matches!(
+                (pa, pb),
+                (DirectivePolarity::Prohibit, DirectivePolarity::Mandate)
+                    | (DirectivePolarity::Mandate, DirectivePolarity::Prohibit)
+            ) {
+                let ta = topic_tokens(&a.text);
+                let tb = topic_tokens(&b.text);
+                let shared: Vec<String> = ta.intersection(&tb).cloned().collect();
+                if !shared.is_empty() {
+                    out.push(SourceContradiction {
+                        topic: format!("rule_conflict:{}", shared.join(",")),
+                        claim_a: format!("{}: {}", a.meta.external_key, a.text.trim()),
+                        claim_b: format!("{}: {}", b.meta.external_key, b.text.trim()),
+                        required_decision: format!(
+                            "Clarify or supersede conflicting hard rules {} and {} before making writes",
+                            a.meta.external_key, b.meta.external_key
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Conflicting accepted decisions on overlapping scope/topic with opposing polarity.
+    for i in 0..accepted_decisions.len() {
+        for j in (i + 1)..accepted_decisions.len() {
+            let a = &accepted_decisions[i];
+            let b = &accepted_decisions[j];
+            let pa = directive_polarity(&a.statement);
+            let pb = directive_polarity(&b.statement);
+            if matches!(
+                (pa, pb),
+                (DirectivePolarity::Prohibit, DirectivePolarity::Mandate)
+                    | (DirectivePolarity::Mandate, DirectivePolarity::Prohibit)
+            ) {
+                let ta = topic_tokens(&format!("{} {}", a.title, a.statement));
+                let tb = topic_tokens(&format!("{} {}", b.title, b.statement));
+                let shared: Vec<String> = ta.intersection(&tb).cloned().collect();
+                if !shared.is_empty() {
+                    out.push(SourceContradiction {
+                        topic: format!("decision_conflict:{}", shared.join(",")),
+                        claim_a: format!("{}: {}", a.meta.external_key, a.statement.trim()),
+                        claim_b: format!("{}: {}", b.meta.external_key, b.statement.trim()),
+                        required_decision: format!(
+                            "Supersede one of the conflicting accepted decisions {} or {}",
+                            a.meta.external_key, b.meta.external_key
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Work status vs blocker or unresolved dependency contradictions.
+    if work.status == WorkStatus::Completed && !unresolved_deps.is_empty() {
+        let dep_keys: Vec<&str> = unresolved_deps
+            .iter()
+            .map(|d| d.meta.external_key.as_str())
+            .collect();
+        out.push(SourceContradiction {
+            topic: format!("work:{}:status_vs_dependencies", work.meta.external_key),
+            claim_a: format!("Work {} is marked completed", work.meta.external_key),
+            claim_b: format!(
+                "Required dependencies remain unresolved: {}",
+                dep_keys.join(", ")
+            ),
+            required_decision: format!(
+                "Reconcile work {} status against unresolved dependencies",
+                work.meta.external_key
+            ),
+        });
+    }
+    if matches!(work.status, WorkStatus::Ready | WorkStatus::InProgress)
+        && let Some(blocker) = work.blocker.as_deref().filter(|b| !b.trim().is_empty())
+    {
+        out.push(SourceContradiction {
+            topic: format!("work:{}:status_vs_blocker", work.meta.external_key),
+            claim_a: format!(
+                "Work {} status is {:?}",
+                work.meta.external_key, work.status
+            ),
+            claim_b: format!("Work declares an active blocker: {}", blocker.trim()),
+            required_decision: format!(
+                "Either clear the blocker or update {} status to blocked",
+                work.meta.external_key
+            ),
+        });
+    }
+
+    out.sort();
+    out.dedup();
+    out
 }

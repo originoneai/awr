@@ -178,6 +178,7 @@ dependencies = [
 name = "awr-context"
 version = "1.0.0-rc.1"
 dependencies = [
+ "awr-context-kernel",
  "awr-core",
  "awr-source",
  "awr-store",

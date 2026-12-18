@@ -372,6 +372,8 @@ fn an_issue_names_a_chunk_by_a_short_plain_identifier_and_never_by_its_text() {
         text: "secret body text".into(),
         entities: vec![],
         cost: None,
+        tier: None,
+        provenance: None,
     });
     parsed.required.push(Chunk {
         key: long_key.clone(),

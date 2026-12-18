@@ -31,6 +31,34 @@ pub struct Entity {
     pub revision: u64,
 }
 
+/// Three-tier context classification for deterministic budget governance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextTier {
+    Tier1HardConstraints,
+    Tier2TaskContext,
+    Tier3OptionalKnowledge,
+}
+
+/// Source provenance attached to a context chunk or compiled packet.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceProvenance {
+    pub locator: String,
+    pub version: String,
+    pub trust_level: String,
+}
+
+/// Explicit contradiction surfaced when two sources disagree on a topic.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceContradiction {
+    pub topic: String,
+    pub claim_a: String,
+    pub claim_b: String,
+    pub required_decision: String,
+}
+
 /// A piece of text with a stable name. `(section, key)` is unique in a request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +79,10 @@ pub struct Chunk {
     /// length of the text, and a token budget only by the measurer of the packing step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<ContextTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<SourceProvenance>,
 }
 
 /// An optional chunk and its place in the order of trial: lower priority first, then newer, then section and key.

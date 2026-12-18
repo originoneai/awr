@@ -47,6 +47,7 @@ pub struct HookEvent {
 pub struct ToolUse {
     pub name: String,
     pub paths: Vec<PathBuf>,
+    pub command: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,6 +98,8 @@ pub struct CodexDialect;
 pub struct KimiDialect;
 pub struct GenericDialect;
 pub struct ClaudeDialect;
+pub struct GrokDialect;
+pub struct ZCodeDialect;
 
 pub fn dialect(client: &str) -> Result<Box<dyn HookDialect>> {
     match client {
@@ -104,10 +107,84 @@ pub fn dialect(client: &str) -> Result<Box<dyn HookDialect>> {
         "kimi" => Ok(Box::new(KimiDialect)),
         "generic" => Ok(Box::new(GenericDialect)),
         "claude" => Ok(Box::new(ClaudeDialect)),
+        "grok" => Ok(Box::new(GrokDialect)),
+        "zcode" => Ok(Box::new(ZCodeDialect)),
         _ => Err(Error::InvalidInput(
-            "client must be generic, codex, kimi or claude".into(),
+            "client must be generic, codex, kimi, claude, grok, or zcode".into(),
         )),
     }
+}
+
+/// Returns true if the PreToolUse invocation is a file-mutating tool or a shell
+/// command matching write heuristics.
+pub fn is_write_tool_use(tool: &ToolUse, dialect_write_tools: &[&str]) -> bool {
+    if dialect_write_tools.contains(&tool.name.as_str())
+        || matches!(
+            tool.name.as_str(),
+            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "apply_patch"
+        )
+    {
+        return true;
+    }
+    if matches!(
+        tool.name.as_str(),
+        "Bash" | "bash" | "shell" | "Shell" | "run_command"
+    ) {
+        return tool
+            .command
+            .as_deref()
+            .is_some_and(bash_command_mutates_files);
+    }
+    false
+}
+
+fn bash_command_mutates_files(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Redirection operators (excluding `2>&1` / `>&2` fd duplications only when standalone).
+    let stripped_fd_dup = lower
+        .replace("2>&1", "")
+        .replace("1>&2", "")
+        .replace(">&2", "")
+        .replace(">&1", "")
+        .replace(">/dev/null", "")
+        .replace("> /dev/null", "");
+    if stripped_fd_dup.contains('>') {
+        return true;
+    }
+    for marker in [
+        "tee ",
+        "sed -i",
+        "perl -i",
+        "rm ",
+        "mv ",
+        "cp ",
+        "mkdir ",
+        "touch ",
+        "chmod ",
+        "chown ",
+        "truncate ",
+        "dd ",
+        "patch ",
+        "git commit",
+        "git checkout",
+        "git switch",
+        "git reset",
+        "git apply",
+        "git revert",
+        "git merge",
+        "git rebase",
+        "git cherry-pick",
+        "cat <<",
+    ] {
+        if lower.contains(marker) {
+            return true;
+        }
+    }
+    false
 }
 fn parse(stdin: &[u8], claude: bool) -> Result<HookEvent> {
     if stdin.len() > 1024 * 1024 {
@@ -162,13 +239,18 @@ fn parse(stdin: &[u8], claude: bool) -> Result<HookEvent> {
     let tool = if event == LifecycleEvent::PreToolUse {
         let value = if claude {
             &input["tool_input"]
-        } else {
+        } else if input.get("tool").is_some_and(Value::is_object) {
             &input["tool"]
+        } else {
+            &input["tool_input"]
         };
         let name = if claude {
             field("tool_name")
         } else {
-            value["name"].as_str().map(str::to_owned)
+            value["name"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| field("tool_name"))
         };
         name.map(|name| {
             let mut paths = Vec::new();
@@ -187,7 +269,16 @@ fn parse(stdin: &[u8], claude: bool) -> Result<HookEvent> {
                     paths.push(PathBuf::from(path));
                 }
             }
-            ToolUse { name, paths }
+            let command = value["command"]
+                .as_str()
+                .or_else(|| value["cmd"].as_str())
+                .filter(|c| !c.trim().is_empty())
+                .map(str::to_owned);
+            ToolUse {
+                name,
+                paths,
+                command,
+            }
         })
     } else {
         None
@@ -250,16 +341,7 @@ impl HookDialect for GenericDialect {
         parse(stdin, false)
     }
     fn render(&self, decision: &HookDecision, event: &HookEvent) -> Rendered {
-        let mut rendered = legacy(decision, event);
-        rendered.stdout.as_object_mut().unwrap().remove("awr");
-        rendered.stdout["continue"] = json!(matches!(decision, HookDecision::Continue { .. }));
-        rendered.stdout["decision"] = json!(decision.name());
-        rendered.stdout["reason"] = json!(decision.reason());
-        rendered.stdout["context"] = match decision {
-            HookDecision::Continue { context } => json!(context),
-            _ => Value::Null,
-        };
-        rendered
+        render_structured_decision(decision, event)
     }
     fn write_tools(&self) -> &'static [&'static str] {
         &["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"]
@@ -268,6 +350,38 @@ impl HookDialect for GenericDialect {
         true
     }
 }
+fn render_structured_decision(decision: &HookDecision, event: &HookEvent) -> Rendered {
+    let mut rendered = legacy(decision, event);
+    rendered.stdout.as_object_mut().unwrap().remove("awr");
+    rendered.stdout["continue"] = json!(matches!(decision, HookDecision::Continue { .. }));
+    rendered.stdout["decision"] = json!(decision.name());
+    rendered.stdout["reason"] = json!(decision.reason());
+    rendered.stdout["context"] = match decision {
+        HookDecision::Continue { context } => json!(context),
+        _ => Value::Null,
+    };
+    rendered
+}
+macro_rules! structured_cli_dialect {
+    ($name:ty) => {
+        impl HookDialect for $name {
+            fn parse(&self, stdin: &[u8]) -> Result<HookEvent> {
+                parse(stdin, false)
+            }
+            fn render(&self, decision: &HookDecision, event: &HookEvent) -> Rendered {
+                render_structured_decision(decision, event)
+            }
+            fn write_tools(&self) -> &'static [&'static str] {
+                &["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"]
+            }
+            fn supports(&self, _: &HookDecision) -> bool {
+                true
+            }
+        }
+    };
+}
+structured_cli_dialect!(GrokDialect);
+structured_cli_dialect!(ZCodeDialect);
 impl HookDialect for ClaudeDialect {
     fn parse(&self, stdin: &[u8]) -> Result<HookEvent> {
         parse(stdin, true)

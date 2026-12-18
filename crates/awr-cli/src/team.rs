@@ -39,6 +39,15 @@ pub enum TeamCommand {
     Handoff(workflow::HandoffArgs),
     /// Diagnose Team work recovery/observation state and suggest the exact next action.
     Recover(workflow::RecoverArgs),
+    /// Reconcile pending local outbox commands via `command.inspect` and bounded retry.
+    #[command(hide = true)]
+    SyncOutbox {
+        #[arg(long, value_parser = remote_name)]
+        remote: Option<String>,
+        /// Preview pending outbox commands without contacting the Team service.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Show project Team binding mode and optionally verify live service connectivity.
     Status {
         #[arg(long, value_parser = remote_name)]
@@ -46,6 +55,9 @@ pub enum TeamCommand {
         /// Inspect local binding configuration without contacting the remote service.
         #[arg(long)]
         offline: bool,
+        /// Reconcile pending local outbox commands against the remote Team service.
+        #[arg(long)]
+        reconcile: bool,
     },
     /// Send a raw JSON read query to the bound Team service (or --remote).
     Query {
@@ -411,8 +423,15 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
         TeamCommand::Review(args) => return workflow::run_review(project, args, json),
         TeamCommand::Handoff(args) => return workflow::run_handoff(project, args, json),
         TeamCommand::Recover(args) => return workflow::run_recover(project, args, json),
-        TeamCommand::Status { remote, offline } => {
-            return run_status(project, remote.as_deref(), *offline, json);
+        TeamCommand::SyncOutbox { remote, dry_run } => {
+            return workflow::run_sync_outbox(project, remote.as_deref(), *dry_run, json);
+        }
+        TeamCommand::Status {
+            remote,
+            offline,
+            reconcile,
+        } => {
+            return run_status(project, remote.as_deref(), *offline, *reconcile, json);
         }
         TeamCommand::Query { remote, body } => {
             let payload = parse_json_body(body)?;
@@ -610,7 +629,22 @@ pub(crate) fn submit_binding_checkpoint(
     before_submit: impl FnOnce() -> Result<()>,
 ) -> CliResult<Value> {
     let client = client::TeamClient::from_binding(project, binding)?;
-    workflow::submit_team_checkpoint(&client, input, before_submit)
+    let store = binding::open_companion(project, Some(binding))?;
+    let ws_id = binding::workstation_id(project);
+    let _ = store.set_meta("workstation_id", &ws_id);
+    let _ = store.set_meta(&format!("session_workstation:{}", input.session_id), &ws_id);
+    let _ = store.set_meta(&format!("work_workstation:{}", input.work_id), &ws_id);
+    let outbox = client::OutboxContext {
+        store: &store,
+        project_key: &binding.project_key,
+        actor_id: binding.actor_id.as_deref(),
+        client_id: binding.client_id.as_deref(),
+        work_id: input.work_id,
+        workstream_id: binding.workstream_id.as_deref(),
+        session_id: Some(input.session_id),
+        semantic_summary: input.summary,
+    };
+    workflow::submit_team_checkpoint(&client, input, Some(&outbox), before_submit)
 }
 
 fn resolve_team_client(
@@ -648,18 +682,29 @@ fn run_status(
     project: &Path,
     remote: Option<&str>,
     offline: bool,
+    reconcile: bool,
     json_output: bool,
 ) -> CliResult<()> {
     let root = project
         .canonicalize()
         .unwrap_or_else(|_| project.to_path_buf());
     let binding = binding::load_project_binding(&root)?;
-    let companion = awr_store::LocalCompanionStore::summary_if_exists(&root).ok();
     let mode = if binding.is_some() || remote.is_some() {
         "team_connected"
     } else {
         "personal"
     };
+    let mut outbox_reconciliation = Value::Null;
+    if reconcile
+        && !offline
+        && let Some(b) = binding.as_ref()
+        && remote.is_none()
+    {
+        let store = binding::open_companion(&root, Some(b))?;
+        let client = client::TeamClient::from_binding(&root, b)?;
+        outbox_reconciliation = workflow::reconcile_pending_outbox(&client, &store, b, false)?;
+    }
+    let companion = awr_store::LocalCompanionStore::summary_if_exists(&root).ok();
     let live = if offline || mode == "personal" {
         None
     } else {
@@ -681,7 +726,7 @@ fn run_status(
             })),
         }
     };
-    let payload = json!({
+    let mut payload = json!({
         "ok": true,
         "authority_mode": mode,
         "remote": remote,
@@ -689,6 +734,9 @@ fn run_status(
         "local_companion": companion,
         "live": live,
     });
+    if !outbox_reconciliation.is_null() {
+        payload["outbox_reconciliation"] = outbox_reconciliation;
+    }
     if json_output {
         println!("{payload}");
     } else if mode == "personal" {
@@ -818,6 +866,8 @@ fn run_publish_checkpoint(
         next_action: local.next_action.clone().filter(|s| !s.trim().is_empty()),
         open_loops: (local.open_loops_explicit || !local.open_loops.is_empty())
             .then(|| local.open_loops.clone()),
+        phase: None,
+        host_client: Some(client_name),
         summary: &summary,
         artifacts: &[],
     };

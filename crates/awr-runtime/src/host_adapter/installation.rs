@@ -17,7 +17,9 @@ pub fn configuration_paths(client: &str) -> Result<&'static [&'static str]> {
     match client {
         "codex" => Ok(&[".codex/hooks.json"]),
         "claude" => Ok(&[".claude/settings.local.json", ".claude/settings.json"]),
-        _ => Err(Error::Unsupported("project lifecycle installation supports codex and claude; other hosts use the generic receiver and manual checkpoints".into())),
+        "grok" => Ok(&[".grok/hooks.json"]),
+        "zcode" => Ok(&[".zcode/hooks.json"]),
+        _ => Err(Error::Unsupported("project lifecycle installation supports codex, claude, grok, and zcode; other hosts use the generic receiver and manual checkpoints".into())),
     }
 }
 
@@ -163,6 +165,7 @@ pub struct HostAdapterStatus {
     pub activation: String,
     pub observed_at: Option<i64>,
     pub observed_adapter_version: Option<u64>,
+    pub capability_probe: crate::host_adapter::HostCapabilityProbe,
 }
 
 fn program_exists(root: &Path, program: &str) -> bool {
@@ -190,7 +193,7 @@ pub fn inspect_host_adapters(
     let policy = GatePolicy::load(root)?.hooks;
     let write_on = policy.write_gate != WriteGate::Off;
     let mut statuses = vec![];
-    for client in ["codex", "claude"] {
+    for client in ["codex", "claude", "grok", "zcode"] {
         if selected.is_some_and(|selected| selected != client) {
             continue;
         }
@@ -208,6 +211,7 @@ pub fn inspect_host_adapters(
             activation: "not observed".into(),
             observed_at: None,
             observed_adapter_version: None,
+            capability_probe: crate::host_adapter::probe_host_capabilities(client),
         };
         for relative in configuration_paths(client)? {
             let path = root.join(relative);

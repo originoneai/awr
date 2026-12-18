@@ -300,14 +300,12 @@ fn run(cli: &Cli) -> cli_failure::CliResult<()> {
         .and_then(|root| awr_source::SecretsPolicy::load(&root).ok())
         .unwrap_or_default();
     let _secrets_scope = policy.enter();
-    if matches!(
-        cli.command,
-        Some(Command::Work { .. } | Command::Session { .. })
-    ) && team::binding::load_project_binding(project)?.is_some()
-    {
-        return Err(awr_core::Error::RuleViolation(
-            "This project is shared. Ask your assistant to check Team work with `awr team work next` and continue with `awr team pickup`. Local work and sessions are historical.".into(),
-        ).into());
+    if let Some(binding) = team::binding::load_project_binding(project)? {
+        if let Some(handled) =
+            handle_team_fenced_command(project, &cli.command, &binding, cli.json)?
+        {
+            return handled;
+        }
     }
     let result = match &cli.command {
         Some(Command::Verify(args)) => {
@@ -502,6 +500,107 @@ fn main() -> std::process::ExitCode {
             error.print(cli.json);
             std::process::ExitCode::from(1)
         }
+    }
+}
+
+/// Enforces the Team CLI fence for all local personal-DB mutating and query commands
+/// whenever `.awr/team-binding.json` is active (unless `AWR_MODE=personal` is set).
+fn handle_team_fenced_command(
+    project: &std::path::Path,
+    command: &Option<Command>,
+    binding: &team::binding::TeamBinding,
+    json_output: bool,
+) -> Result<Option<cli_failure::CliResult<()>>> {
+    let root = project
+        .canonicalize()
+        .unwrap_or_else(|_| project.to_path_buf());
+    match command {
+        Some(Command::Status { .. }) => {
+            let companion = awr_store::LocalCompanionStore::summary_if_exists(&root)?;
+            let next_action = "Project uses Team authority; run `awr team status` or `awr team work next` for live Team state, and `awr personal list` for private local items.";
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "read_only": true,
+                        "fenced": true,
+                        "authority_mode": "team_connected",
+                        "team_binding": binding.summary_json(),
+                        "local_companion": companion,
+                        "next_action": next_action,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Project uses Team authority ({}, {}). Local personal database is fenced.\nLocal companion: {} active binding(s), {} open personal item(s), {} pending outbox item(s).\nNext: {next_action}",
+                    binding.project_key,
+                    binding.mcp_url,
+                    companion.active_bindings,
+                    companion.open_notes,
+                    companion.pending_outbox,
+                );
+            }
+            Ok(Some(Ok(())))
+        }
+        Some(Command::Ready { .. }) => {
+            let companion = awr_store::LocalCompanionStore::summary_if_exists(&root)?;
+            let next_action = "Project uses Team authority; run `awr team work next` to list ready Team work, or `awr personal list` for local companion tasks.";
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "read_only": true,
+                        "fenced": true,
+                        "authority_mode": "team_connected",
+                        "team_binding": binding.summary_json(),
+                        "local_companion": companion,
+                        "next_action": next_action,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Project uses Team authority ({}, {}). Local personal database is fenced.\nNext: {next_action}",
+                    binding.project_key, binding.mcp_url
+                );
+            }
+            Ok(Some(Ok(())))
+        }
+        Some(
+            Command::Work { .. }
+            | Command::Session { .. }
+            | Command::Execution { .. }
+            | Command::Evidence { .. }
+            | Command::Verify(_)
+            | Command::Recovery { .. }
+            | Command::Host { .. }
+            | Command::Batch { .. }
+            | Command::Plan { .. }
+            | Command::Proposal { .. }
+            | Command::Goal { .. }
+            | Command::Decision { .. }
+            | Command::Spec { .. }
+            | Command::Artifact { .. }
+            | Command::Object { .. }
+            | Command::Event { .. }
+            | Command::Search(_)
+            | Command::Branch { .. }
+            | Command::Nav(_)
+            | Command::Usage { .. }
+            | Command::Assessment { .. }
+            | Command::Organization { .. }
+            | Command::Document { .. }
+            | Command::Ledger { .. }
+            | Command::Source { .. }
+            | Command::Intake { .. }
+            | Command::Policy { .. },
+        ) => Ok(Some(Err(awr_core::Error::RuleViolation(
+            "This project is shared. Ask your assistant to check Team work with `awr team work next` and continue with `awr team pickup`. Local personal work, sessions, executions, evidence, verification, recovery, planning, and proposals are fenced (set AWR_MODE=personal only for explicit historical inspection)."
+                .into(),
+        )
+        .into()))),
+        _ => Ok(None),
     }
 }
 

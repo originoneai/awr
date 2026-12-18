@@ -5,13 +5,14 @@
 //! `work.recovery`) behind 6 intent-level CLI commands while preserving all underlying
 //! optimistic-concurrency preconditions and audit trails.
 
-use super::binding::load_project_binding;
-use super::client::TeamClient;
+use super::binding::{TeamBinding, load_project_binding, open_companion, workstation_id};
+use super::client::{OutboxContext, TeamClient};
 use super::{print_value, resolve_team_client};
 use crate::cli_failure::{CliFailure, CliResult};
 use crate::git_hooks::git_head_sha;
 use crate::remote::remote_name;
-use awr_core::{Error, Id};
+use awr_core::{Error, Id, now_millis};
+use awr_store::{CompanionClientBinding, LocalCompanionStore};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -19,6 +20,84 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
 
 const DEFAULT_CLAIM_TTL_SECONDS: i32 = 3600;
+
+pub const PROGRESS_PHASES: &[&str] = &[
+    "starting",
+    "implementing",
+    "testing",
+    "waiting_user",
+    "blocked",
+    "ready_for_review",
+    "waiting_dependency",
+    "reviewing",
+    "reworking",
+    "integrating",
+    "delivered",
+];
+
+pub(crate) fn parse_progress_phase(raw: &str) -> std::result::Result<String, String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if PROGRESS_PHASES.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(format!(
+            "unsupported phase `{raw}`; expected one of: {}",
+            PROGRESS_PHASES.join(", ")
+        ))
+    }
+}
+
+pub(crate) fn infer_checkpoint_phase(summary: &str, next_action: &str) -> &'static str {
+    let text = summary.trim().to_ascii_lowercase();
+    let _ = next_action;
+    if ["blocked", "blocker:", "stuck", "cannot proceed"]
+        .iter()
+        .any(|m| text.contains(m))
+    {
+        "blocked"
+    } else if [
+        "waiting_user",
+        "waiting on user",
+        "awaiting user",
+        "need user",
+    ]
+    .iter()
+    .any(|m| text.contains(m))
+    {
+        "waiting_user"
+    } else if [
+        "waiting_dependency",
+        "waiting on dependency",
+        "awaiting dependency",
+    ]
+    .iter()
+    .any(|m| text.contains(m))
+    {
+        "waiting_dependency"
+    } else if [
+        "ready for review",
+        "ready_for_review",
+        "submitted for review",
+    ]
+    .iter()
+    .any(|m| text.contains(m))
+    {
+        "ready_for_review"
+    } else if ["verifying", "verification", "running tests", "testing"]
+        .iter()
+        .any(|m| text.contains(m))
+    {
+        "testing"
+    } else {
+        "implementing"
+    }
+}
+
+pub(crate) fn detected_client_info(host_client: Option<&str>) -> Value {
+    let client_key = host_client.unwrap_or("generic");
+    awr_runtime::host_adapter::probe_host_capabilities(client_key)
+        .to_client_info(env!("CARGO_PKG_VERSION"))
+}
 
 #[derive(Debug, Args)]
 pub struct PickupArgs {
@@ -63,6 +142,12 @@ pub struct SyncCheckpointArgs {
     /// Explicitly clear previously reported open items. Omission retains them.
     #[arg(long, conflicts_with = "open_loop")]
     pub clear_open_loops: bool,
+    /// Optional declared progress phase (e.g. implementing, testing, blocked, ready_for_review).
+    #[arg(long, value_parser = parse_progress_phase)]
+    pub phase: Option<String>,
+    /// Optional coding-agent host name for client_info capability probing.
+    #[arg(long)]
+    pub client: Option<String>,
     /// Optional workstream ULID.
     #[arg(long)]
     pub workstream: Option<String>,
@@ -321,6 +406,8 @@ pub(crate) struct TeamCheckpointInput<'a> {
     pub session_id: &'a str,
     pub next_action: Option<String>,
     pub open_loops: Option<Vec<String>>,
+    pub phase: Option<&'a str>,
+    pub host_client: Option<&'a str>,
     pub summary: &'a str,
     pub artifacts: &'a [(&'a str, &'a str)],
 }
@@ -335,6 +422,7 @@ pub(crate) fn build_checkpoint_args(
     phase: &str,
     summary: &str,
     artifacts: &[(&str, &str)],
+    client_info: Value,
 ) -> Value {
     let summary_text = if summary.trim().is_empty() {
         next_action.trim()
@@ -376,6 +464,7 @@ pub(crate) fn build_checkpoint_args(
         "context_hash": context_hash,
         "next_action": next_action_text,
         "open_loops": clean_loops,
+        "client_info": client_info,
         "progress": progress,
     })
 }
@@ -463,16 +552,24 @@ fn inspect_checkpoint_progress(
 impl TeamCheckpointInput<'_> {
     pub(crate) fn preview(&mut self) -> Value {
         let pending = "<from current Team checkpoint if available>";
+        let next_action = self
+            .next_action
+            .get_or_insert_with(|| pending.to_owned())
+            .clone();
+        let phase = self
+            .phase
+            .unwrap_or_else(|| infer_checkpoint_phase(self.summary, &next_action));
         let args = build_checkpoint_args(
             self.session_id,
             "<from session.inspect>",
             "<from work.prepare>",
-            self.next_action.get_or_insert_with(|| pending.to_owned()),
+            &next_action,
             self.open_loops
                 .get_or_insert_with(|| vec![pending.to_owned()]),
-            "implementing",
+            phase,
             self.summary,
             self.artifacts,
+            detected_client_info(self.host_client),
         );
         json!({
             "protocol_version": 1,
@@ -493,6 +590,7 @@ impl TeamCheckpointInput<'_> {
 pub(super) fn submit_team_checkpoint(
     client: &TeamClient,
     input: &mut TeamCheckpointInput<'_>,
+    outbox: Option<&OutboxContext<'_>>,
     before_submit: impl FnOnce() -> awr_core::Result<()>,
 ) -> CliResult<Value> {
     let req_id = input.request_id;
@@ -514,36 +612,56 @@ pub(super) fn submit_team_checkpoint(
         &mut input.next_action,
         &mut input.open_loops,
     )?;
+    let resolved_next = input
+        .next_action
+        .get_or_insert_with(|| {
+            "Check the remaining acceptance criteria before requesting review.".into()
+        })
+        .clone();
+    let phase = input
+        .phase
+        .unwrap_or_else(|| infer_checkpoint_phase(input.summary, &resolved_next));
     let args = build_checkpoint_args(
         target_session,
         &version,
         &prepared.context_hash,
-        input.next_action.get_or_insert_with(|| {
-            "Check the remaining acceptance criteria before requesting review.".into()
-        }),
+        &resolved_next,
         input.open_loops.get_or_insert_with(Vec::new),
-        "implementing",
+        phase,
         input.summary,
         input.artifacts,
+        detected_client_info(input.host_client),
     );
     let command = prepared.build_command("session.checkpoint", req_id, args);
     let recovery =
         format!("Check request {req_id} with `awr team command inspect` before retrying.");
     before_submit()?;
-    let remote_response = client.command_raw(&command).map_err(|mut failure| {
-        if let CliFailure::TeamRemote {
-            report,
-            status: None,
-        } = &mut failure
-        {
-            // A lost response may hide a committed checkpoint.
-            report["details"]["request_id"] = json!(req_id);
-            report["details"]["work"] = json!(work_ref);
-            report["details"]["session_id"] = json!(target_session);
-            report["details"]["next_action"] = json!(recovery);
-        }
-        failure
-    })?;
+    let scoped_outbox = outbox.map(|ctx| OutboxContext {
+        store: ctx.store,
+        project_key: ctx.project_key,
+        actor_id: ctx.actor_id,
+        client_id: ctx.client_id,
+        work_id: ctx.work_id,
+        workstream_id: Some(&prepared.workstream_id),
+        session_id: ctx.session_id,
+        semantic_summary: ctx.semantic_summary,
+    });
+    let remote_response = client
+        .execute_command_with_outbox(&command, scoped_outbox.as_ref())
+        .map_err(|mut failure| {
+            if let CliFailure::TeamRemote {
+                report,
+                status: None,
+            } = &mut failure
+            {
+                // A lost response may hide a committed checkpoint.
+                report["details"]["request_id"] = json!(req_id);
+                report["details"]["work"] = json!(work_ref);
+                report["details"]["session_id"] = json!(target_session);
+                report["details"]["next_action"] = json!(recovery);
+            }
+            failure
+        })?;
     let receipt = remote_response.get("receipt").unwrap_or(&remote_response);
     if remote_response["ok"] == false
         || receipt["ok"] == false
@@ -555,6 +673,12 @@ pub(super) fn submit_team_checkpoint(
             .is_some_and(|state| state != "active")
         || receipt.get("work_id").is_some_and(|id| id != work_ref)
     {
+        if let Some(ctx) = &scoped_outbox {
+            let _ = ctx.store.mark_outbox_manual_check(
+                req_id,
+                "Team checkpoint receipt did not match expected request/session",
+            );
+        }
         return Err(CliFailure::client(
             "TeamResponseInvalid",
             "Team did not confirm this progress update. Check the request before retrying.",
@@ -574,6 +698,11 @@ pub fn run_sync_checkpoint(
 ) -> CliResult<()> {
     let root = canonical_root(project);
     let workstream = &args.workstream;
+    let binding = if args.remote.is_none() {
+        load_project_binding(&root)?
+    } else {
+        None
+    };
     let (client, _) = resolve_team_client(&root, args.remote.as_deref())?;
     let prepared = PreparedWork::fetch(
         &client,
@@ -600,6 +729,10 @@ pub fn run_sync_checkpoint(
         .request_id
         .clone()
         .unwrap_or_else(|| format!("sync-ckpt-{}", Id::new()));
+    let phase = args
+        .phase
+        .as_deref()
+        .unwrap_or_else(|| infer_checkpoint_phase(&args.summary, &args.next_action));
     let cmd = prepared.build_command(
         "session.checkpoint",
         &req_id,
@@ -609,9 +742,10 @@ pub fn run_sync_checkpoint(
             &prepared.context_hash,
             &args.next_action,
             open_loops.as_deref().unwrap_or_default(),
-            "implementing",
+            phase,
             &args.summary,
             &[],
+            detected_client_info(args.client.as_deref()),
         ),
     );
 
@@ -622,9 +756,27 @@ pub fn run_sync_checkpoint(
         );
         return Ok(());
     }
-    let response = client.command_raw(&cmd)?;
+    let response = if let Some(b) = &binding {
+        let store = open_companion(&root, Some(b))?;
+        let ws_id = workstation_id(&root);
+        let _ = store.set_meta("workstation_id", &ws_id);
+        let _ = store.set_meta(&format!("session_workstation:{}", args.session), &ws_id);
+        let ctx = OutboxContext {
+            store: &store,
+            project_key: &b.project_key,
+            actor_id: b.actor_id.as_deref(),
+            client_id: b.client_id.as_deref(),
+            work_id: &args.work,
+            workstream_id: Some(&prepared.workstream_id),
+            session_id: Some(&args.session),
+            semantic_summary: &args.summary,
+        };
+        client.execute_command_with_outbox(&cmd, Some(&ctx))?
+    } else {
+        client.execute_command_with_outbox(&cmd, None)?
+    };
     print_value(
-        &json!({"ok": true, "request_id": req_id, "remote_response": response}),
+        &json!({"ok": true, "request_id": req_id, "phase": phase, "remote_response": response}),
         json_output,
     );
     Ok(())
@@ -880,6 +1032,11 @@ pub fn run_handoff(project: &Path, args: &HandoffArgs, json_output: bool) -> Cli
                 "provide --to-person <PERSON_ID> (or --to-actor) for handoff.propose".into(),
             )
         })?;
+    let binding = if args.remote.is_none() {
+        load_project_binding(&root)?
+    } else {
+        None
+    };
     let (client, _) = resolve_team_client(&root, args.remote.as_deref())?;
 
     let mut prepared = PreparedWork::fetch(
@@ -917,9 +1074,10 @@ pub fn run_handoff(project: &Path, args: &HandoffArgs, json_output: bool) -> Cli
             &prepared.context_hash,
             &args.next_action,
             open_loops.as_deref().unwrap_or_default(),
-            "implementing",
+            infer_checkpoint_phase(&args.summary, &args.next_action),
             &args.summary,
             &[],
+            detected_client_info(None),
         ),
     );
     let next_ver_estimate = increment_version(&session_version);
@@ -947,7 +1105,24 @@ pub fn run_handoff(project: &Path, args: &HandoffArgs, json_output: bool) -> Cli
         return Ok(());
     }
 
-    let ckpt_resp = client.command_raw(&ckpt_cmd)?;
+    let companion = binding
+        .as_ref()
+        .map(|b| open_companion(&root, Some(b)))
+        .transpose()?;
+    let ckpt_ctx = binding
+        .as_ref()
+        .zip(companion.as_ref())
+        .map(|(b, store)| OutboxContext {
+            store,
+            project_key: &b.project_key,
+            actor_id: b.actor_id.as_deref(),
+            client_id: b.client_id.as_deref(),
+            work_id: &args.work,
+            workstream_id: Some(&prepared.workstream_id),
+            session_id: Some(&args.session),
+            semantic_summary: &args.summary,
+        });
+    let ckpt_resp = client.execute_command_with_outbox(&ckpt_cmd, ckpt_ctx.as_ref())?;
     prepared.advance_revision(&ckpt_resp);
     let next_ver =
         extract_session_version(&ckpt_resp, Some(&args.session)).unwrap_or(next_ver_estimate);
@@ -962,7 +1137,21 @@ pub fn run_handoff(project: &Path, args: &HandoffArgs, json_output: bool) -> Cli
             "to_person_id": to_person_id,
         }),
     );
-    let handoff_resp = client.command_raw(&handoff_cmd)?;
+    let handoff_summary = format!("handoff.propose {handoff_id} to {to_person_id}");
+    let ho_ctx = binding
+        .as_ref()
+        .zip(companion.as_ref())
+        .map(|(b, store)| OutboxContext {
+            store,
+            project_key: &b.project_key,
+            actor_id: b.actor_id.as_deref(),
+            client_id: b.client_id.as_deref(),
+            work_id: &args.work,
+            workstream_id: Some(&prepared.workstream_id),
+            session_id: Some(&args.session),
+            semantic_summary: &handoff_summary,
+        });
+    let handoff_resp = client.execute_command_with_outbox(&handoff_cmd, ho_ctx.as_ref())?;
     print_value(
         &json!({
             "ok": true,
@@ -993,12 +1182,30 @@ fn recovery_advice(observation: &Value) -> (&str, &str) {
 
 pub fn run_recover(project: &Path, args: &RecoverArgs, json_output: bool) -> CliResult<()> {
     let root = canonical_root(project);
+    let binding = if args.remote.is_none() {
+        load_project_binding(&root)?
+    } else {
+        None
+    };
     let workstream = if args.remote.is_some() {
         args.workstream.clone()
     } else {
         resolve_workstream(&root, args.workstream.as_deref())?
     };
     let (client, _) = resolve_team_client(&root, args.remote.as_deref())?;
+
+    let mut outbox_reconciliation = Value::Null;
+    let companion_store = if let Some(b) = &binding
+        && LocalCompanionStore::db_path(&root).is_file()
+    {
+        let store = open_companion(&root, Some(b))?;
+        if !store.list_pending_outbox()?.is_empty() {
+            outbox_reconciliation = reconcile_pending_outbox(&client, &store, b, false)?;
+        }
+        Some(store)
+    } else {
+        None
+    };
 
     let mut rec_q = json!({
         "protocol_version": 1,
@@ -1017,25 +1224,416 @@ pub fn run_recover(project: &Path, args: &RecoverArgs, json_output: bool) -> Cli
     let recovery = client.query_raw(&rec_q)?;
     let observation = client.query_raw(&obs_q)?;
 
+    let remote_session_id =
+        extract_session_id(&observation).or_else(|| extract_session_id(&recovery));
+    let local_binding = companion_store.as_ref().and_then(|s| {
+        s.list_active_bindings().ok().and_then(|list| {
+            list.into_iter().find(|b| {
+                b.work_ref == args.work
+                    && remote_session_id
+                        .as_deref()
+                        .is_none_or(|sid| b.remote_session_id.as_deref() == Some(sid))
+            })
+        })
+    });
+    let workspace_provenance = inspect_workspace_sync(
+        &root,
+        companion_store.as_ref(),
+        &args.work,
+        remote_session_id.as_deref(),
+        Some(&observation),
+        local_binding.as_ref(),
+    );
+    let workspace_sync_status = workspace_provenance["workspace_sync_status"]
+        .as_str()
+        .unwrap_or("clean_matches_checkpoint");
+
     let (diagnosis, next_action) = recovery_advice(&observation);
-    let report = json!({
+    let mut report = json!({
         "ok": true,
         "work_id": args.work,
         "diagnosis": diagnosis,
         "execution_authorized": false,
         "next_action": next_action,
+        "workspace_sync_status": workspace_sync_status,
+        "workspace_provenance": workspace_provenance,
         "recovery": recovery,
         "observation": observation,
     });
+    if !outbox_reconciliation.is_null() {
+        report["outbox_reconciliation"] = outbox_reconciliation;
+    }
     if json_output {
         print_value(&report, true);
     } else {
         println!(
-            "{}",
-            crate::cli_failure::terminal_json(&json!(next_action), false)
+            "{} (workspace: {})",
+            crate::cli_failure::terminal_json(&json!(next_action), false),
+            workspace_sync_status
         );
     }
     Ok(())
+}
+
+pub(super) fn reconcile_pending_outbox(
+    client: &TeamClient,
+    store: &LocalCompanionStore,
+    binding: &TeamBinding,
+    dry_run: bool,
+) -> CliResult<Value> {
+    let pending = store.list_pending_outbox()?;
+    if dry_run {
+        let items: Vec<Value> = pending
+            .iter()
+            .map(|e| {
+                json!({
+                    "request_id": e.request_id,
+                    "op": e.op,
+                    "work_id": e.work_id,
+                    "state": e.state,
+                    "attempts": e.attempts,
+                    "expires_at": e.expires_at,
+                })
+            })
+            .collect();
+        return Ok(json!({
+            "ok": true,
+            "dry_run": true,
+            "project_key": binding.project_key,
+            "pending_count": items.len(),
+            "items": items,
+        }));
+    }
+
+    let mut committed = 0usize;
+    let mut manual_check = 0usize;
+    let mut conflict = 0usize;
+    let mut revoked = 0usize;
+    let mut still_pending = 0usize;
+    let mut access_revoked = false;
+    let mut items = Vec::with_capacity(pending.len());
+
+    for entry in &pending {
+        match client.reconcile_outbox_entry(entry, store) {
+            Ok(resp) => {
+                committed += 1;
+                items.push(json!({
+                    "request_id": entry.request_id,
+                    "op": entry.op,
+                    "work_id": entry.work_id,
+                    "outcome": "committed",
+                    "reconciled": resp.get("reconciled").and_then(Value::as_bool).unwrap_or(false),
+                }));
+            }
+            Err(err) => {
+                let code = match &err {
+                    CliFailure::TeamRemote { report, .. } => report
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("TeamRemoteError"),
+                    CliFailure::Local(e) => e.code(),
+                };
+                if code == "TeamAccessRevoked" {
+                    access_revoked = true;
+                    revoked += 1;
+                    items.push(json!({
+                        "request_id": entry.request_id,
+                        "op": entry.op,
+                        "work_id": entry.work_id,
+                        "outcome": "revoked",
+                        "code": code,
+                    }));
+                    break;
+                }
+                let updated_state = store
+                    .get_outbox_entry(&entry.request_id)?
+                    .map(|e| e.state.as_str())
+                    .unwrap_or("pending");
+                match updated_state {
+                    "manual_check" | "expired" => manual_check += 1,
+                    "conflict" => conflict += 1,
+                    "revoked" => revoked += 1,
+                    _ => still_pending += 1,
+                }
+                items.push(json!({
+                    "request_id": entry.request_id,
+                    "op": entry.op,
+                    "work_id": entry.work_id,
+                    "outcome": updated_state,
+                    "code": code,
+                }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "ok": !access_revoked,
+        "dry_run": false,
+        "project_key": binding.project_key,
+        "checked": pending.len(),
+        "committed": committed,
+        "manual_check": manual_check,
+        "conflict": conflict,
+        "revoked": revoked,
+        "still_pending": still_pending,
+        "access_revoked": access_revoked,
+        "items": items,
+    }))
+}
+
+pub fn run_sync_outbox(
+    project: &Path,
+    remote: Option<&str>,
+    dry_run: bool,
+    json_output: bool,
+) -> CliResult<()> {
+    let root = canonical_root(project);
+    let binding = load_project_binding(&root)?
+        .filter(|_| remote.is_none())
+        .ok_or_else(|| {
+            Error::InvalidInput(
+                "Local outbox reconciliation requires a project `.awr/team-binding.json` (omit --remote)."
+                    .into(),
+            )
+        })?;
+    let store = open_companion(&root, Some(&binding))?;
+    let client = TeamClient::from_binding(&root, &binding)?;
+    let report = reconcile_pending_outbox(&client, &store, &binding, dry_run)?;
+    if json_output {
+        print_value(&report, true);
+    } else if dry_run {
+        println!(
+            "Dry run outbox sync ({}): {} pending command(s).",
+            binding.project_key,
+            report["pending_count"].as_u64().unwrap_or(0)
+        );
+    } else {
+        println!(
+            "Outbox sync ({}): checked={}, committed={}, manual_check={}, conflict={}, revoked={}, still_pending={}",
+            binding.project_key,
+            report["checked"].as_u64().unwrap_or(0),
+            report["committed"].as_u64().unwrap_or(0),
+            report["manual_check"].as_u64().unwrap_or(0),
+            report["conflict"].as_u64().unwrap_or(0),
+            report["revoked"].as_u64().unwrap_or(0),
+            report["still_pending"].as_u64().unwrap_or(0),
+        );
+    }
+    Ok(())
+}
+
+/// Evaluates same-machine vs cross-machine provenance and local working tree diff without
+/// leaking raw OS paths or falsely claiming uncommitted changes on another device are synced.
+pub(super) fn inspect_workspace_sync(
+    root: &Path,
+    store: Option<&LocalCompanionStore>,
+    work_id: &str,
+    session_id: Option<&str>,
+    remote_payload: Option<&Value>,
+    local_binding: Option<&CompanionClientBinding>,
+) -> Value {
+    let current_ws = workstation_id(root);
+    let local_head_sha = git_head_sha(root);
+    let local_dirty = git_has_user_uncommitted_changes(root);
+
+    let remote_checkpoint = remote_payload.and_then(|v| {
+        v.pointer("/data/observation/checkpoint")
+            .or_else(|| v.pointer("/observation/checkpoint"))
+            .or_else(|| v.pointer("/data/checkpoint"))
+            .or_else(|| v.pointer("/checkpoint"))
+            .filter(|c| !c.is_null())
+    });
+    let remote_workstation_id = remote_checkpoint
+        .and_then(extract_checkpoint_workstation_id)
+        .or_else(|| {
+            remote_payload.and_then(|v| {
+                v.pointer("/data/observation/workstation_id")
+                    .or_else(|| v.pointer("/data/workstation_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+        });
+    let checkpoint_commit_sha = remote_checkpoint
+        .and_then(extract_checkpoint_commit_sha)
+        .or_else(|| {
+            local_binding
+                .and_then(|b| b.last_published_ref.as_deref())
+                .and_then(extract_commit_sha_from_ref)
+        });
+
+    let recorded_session_ws = store.and_then(|s| {
+        session_id
+            .and_then(|sid| {
+                s.get_meta(&format!("session_workstation:{sid}"))
+                    .ok()
+                    .flatten()
+            })
+            .or_else(|| {
+                s.get_meta(&format!("work_workstation:{work_id}"))
+                    .ok()
+                    .flatten()
+            })
+    });
+
+    let remote_has_prior_activity = remote_checkpoint.is_some()
+        || session_id.is_some()
+        || remote_payload.is_some_and(|v| {
+            v.pointer("/data/items")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+        });
+
+    let same_machine = if let Some(ref remote_ws) = remote_workstation_id {
+        remote_ws == &current_ws
+    } else if let Some(binding) = local_binding {
+        binding
+            .workstation_id
+            .as_deref()
+            .is_none_or(|ws| ws == current_ws)
+    } else if let Some(ref recorded_ws) = recorded_session_ws {
+        recorded_ws == &current_ws
+    } else {
+        !remote_has_prior_activity
+    };
+
+    let head_differs_from_checkpoint = match (&checkpoint_commit_sha, &local_head_sha) {
+        (Some(ckpt), Some(local)) => ckpt != local,
+        (Some(_), None) => true,
+        _ => false,
+    };
+
+    let (workspace_sync_status, remote_code_synced, note) = if !same_machine {
+        (
+            "cross_machine_remote_only",
+            false,
+            "Prior Team session or checkpoint originated on another workstation or checkout. Remote state does not include unpushed/uncommitted local edits from the origin machine; fetch/pull and verify commits before editing.",
+        )
+    } else if local_dirty || head_differs_from_checkpoint {
+        (
+            "same_machine_local_changes_present",
+            false,
+            "Same workstation detected, but the local working tree has uncommitted edits or HEAD differs from the last checkpoint commit.",
+        )
+    } else {
+        (
+            "clean_matches_checkpoint",
+            true,
+            "Same workstation with a clean working tree matching the latest known checkpoint commit.",
+        )
+    };
+
+    json!({
+        "workspace_sync_status": workspace_sync_status,
+        "workstation_id": current_ws,
+        "same_machine": same_machine,
+        "local_head_sha": local_head_sha,
+        "checkpoint_commit_sha": checkpoint_commit_sha,
+        "local_uncommitted_changes": local_dirty,
+        "remote_code_synced": remote_code_synced,
+        "note": note,
+    })
+}
+
+fn extract_checkpoint_workstation_id(checkpoint: &Value) -> Option<String> {
+    if let Some(ws) = checkpoint
+        .get("workstation_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(ws.to_owned());
+    }
+    checkpoint
+        .pointer("/progress/artifacts")
+        .or_else(|| checkpoint.get("artifacts"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|item| {
+                (item.get("label").and_then(Value::as_str) == Some("workstation_id"))
+                    .then(|| item.get("reference").and_then(Value::as_str))
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            })
+        })
+}
+
+fn extract_checkpoint_commit_sha(checkpoint: &Value) -> Option<String> {
+    if let Some(sha) = checkpoint
+        .pointer("/progress/artifacts")
+        .or_else(|| checkpoint.get("artifacts"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|item| {
+                (item.get("label").and_then(Value::as_str) == Some("git_commit"))
+                    .then(|| item.get("reference").and_then(Value::as_str))
+                    .flatten()
+                    .filter(|s| awr_core::is_source_sha(s))
+                    .map(str::to_owned)
+            })
+        })
+    {
+        return Some(sha);
+    }
+    for ptr in ["/progress/summary", "/summary", "/digest"] {
+        if let Some(text) = checkpoint.pointer(ptr).and_then(Value::as_str) {
+            if let Some(pos) = text.find("(commit: ") {
+                let rest = &text[pos + 9..];
+                if let Some(end) = rest.find(')') {
+                    let cand = rest[..end].trim();
+                    if awr_core::is_source_sha(cand) {
+                        return Some(cand.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_commit_sha_from_ref(published_ref: &str) -> Option<String> {
+    published_ref
+        .rsplit_once('@')
+        .map(|(_, sha)| sha.trim())
+        .filter(|sha| awr_core::is_source_sha(sha))
+        .map(str::to_owned)
+}
+
+fn git_has_user_uncommitted_changes(root: &Path) -> bool {
+    let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+        if line.len() < 4 {
+            return false;
+        }
+        let path = line[3..].trim().trim_matches('"');
+        !is_local_awr_runtime_path(path)
+    })
+}
+
+fn is_local_awr_runtime_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    normalized == ".awr"
+        || normalized.starts_with(".awr/local-companion.db")
+        || normalized.starts_with(".awr/state.db")
+        || normalized.starts_with(".awr/team/")
+        || normalized == ".awr/team-binding.json"
+        || normalized == ".awr/team.toml"
+        || normalized == ".awr/runtime-binding.json"
+        || normalized == ".awr/gates.toml"
+        || normalized.starts_with(".awr/cache/")
+        || normalized.starts_with(".awr/mutations/")
+        || normalized.starts_with(".awr/artifacts/")
+        || normalized.starts_with(".awr/logs/")
+        || normalized.starts_with(".awr/locks/")
 }
 
 fn canonical_root(project: &Path) -> std::path::PathBuf {
@@ -1673,7 +2271,22 @@ mod tests {
         let error = run_pickup(&dir, &args, true).unwrap_err();
         assert!(format!("{error:?}").contains("TeamResponseInvalid"));
         assert_eq!(server.join().unwrap().len(), 5);
-        assert!(!awr_store::LocalCompanionStore::db_path(&dir).exists());
+        let binding = load_project_binding(&dir).unwrap();
+        let companion = crate::team::binding::open_companion(&dir, binding.as_ref()).unwrap();
+        assert!(
+            companion
+                .get_binding("generic", "host:one")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            companion
+                .get_outbox_entry("req-pick-claim")
+                .unwrap()
+                .unwrap()
+                .state,
+            awr_store::companion::OutboxState::ManualCheck
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1709,7 +2322,12 @@ mod tests {
         let remote_id = reqs[2]["args"]["conversation_id"].as_str().unwrap();
         assert!(remote_id.starts_with("cli-"));
         assert!(!reqs[2].to_string().contains("thread-1"));
-        assert_eq!(reqs[2]["args"]["client_info"]["product"], "AWR CLI");
+        assert_eq!(reqs[2]["args"]["client_info"]["product"], "Codex CLI");
+        assert!(reqs[2]["args"]["client_info"]["version"].is_string());
+        assert_eq!(
+            reqs[2]["args"]["client_info"]["capabilities"]["progress"],
+            "supported"
+        );
         assert_eq!(reqs[3]["op"], "work.prepare");
         assert_valid_envelope(&reqs[4], "task.claim_available", "W-READY");
         assert_eq!(reqs[4]["expected_project_revision"], "43");
@@ -1748,6 +2366,8 @@ mod tests {
             next_action: "Run integration tests".into(),
             open_loop: vec!["Check CI".into()],
             clear_open_loops: false,
+            phase: None,
+            client: None,
             workstream: None,
             request_id: Some("req-ck".into()),
             remote: None,
@@ -1760,19 +2380,22 @@ mod tests {
         assert_eq!(reqs[1]["op"], "session.inspect");
         assert_valid_envelope(&reqs[2], "session.checkpoint", "W-1");
         assert_eq!(reqs[2]["expected_project_revision"], "50");
+        assert_eq!(reqs[2]["args"]["session_id"], "SES-9");
+        assert_eq!(reqs[2]["args"]["expected_session_version"], "7");
+        assert_eq!(reqs[2]["args"]["context_hash"], CONTEXT_HASH);
+        assert_eq!(reqs[2]["args"]["next_action"], "Run integration tests");
+        assert_eq!(reqs[2]["args"]["open_loops"], json!(["Check CI"]));
         assert_eq!(
-            reqs[2]["args"],
+            reqs[2]["args"]["progress"],
             json!({
-                "session_id": "SES-9",
-                "expected_session_version": "7",
-                "context_hash": CONTEXT_HASH,
-                "next_action": "Run integration tests",
-                "open_loops": ["Check CI"],
-                "progress": {
-                    "phase": "implementing",
-                    "summary": "Implemented facade",
-                }
+                "phase": "implementing",
+                "summary": "Implemented facade",
             })
+        );
+        assert_eq!(reqs[2]["args"]["client_info"]["product"], "AWR CLI");
+        assert_eq!(
+            reqs[2]["args"]["client_info"]["capabilities"]["progress"],
+            "supported"
         );
 
         let _ = fs::remove_dir_all(&dir);

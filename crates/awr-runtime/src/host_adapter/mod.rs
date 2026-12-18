@@ -7,19 +7,28 @@
 
 mod claude_code;
 mod codex_cli;
+mod grok_cli;
 pub mod installation;
 mod l0_manual;
 mod parallelism;
+pub mod probe;
 mod registry;
+mod zcode_cli;
 
 pub use claude_code::ClaudeCodeAdapter;
 pub use codex_cli::CodexCliAdapter;
+pub use grok_cli::GrokCliAdapter;
 pub use l0_manual::L0ManualAdapter;
 pub use parallelism::{
     ParallelDispatchPlan, ParallelScheduler, ParentExitEffect, PauseGate, ReconnectRetry,
     ScheduleDecision, SubtaskRecord, SubtaskState, rollup_refs,
 };
-pub use registry::{AdapterRegistry, built_in_registry};
+pub use probe::{
+    CapabilityState, HostCapabilityProbe, probe_all_hosts, probe_host_capabilities,
+    probe_host_capabilities_with_path,
+};
+pub use registry::{AdapterRegistry, built_in_registry, extended_registry};
+pub use zcode_cli::ZCodeCliAdapter;
 
 use awr_core::{
     AdapterCapability, AdapterCapabilityMatrix, AdapterId, AdapterNegotiationRequest,

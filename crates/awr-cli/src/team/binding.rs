@@ -174,14 +174,7 @@ pub fn load_project_binding(project: &Path) -> Result<Option<TeamBinding>> {
     Ok(Some(binding))
 }
 
-pub fn open_companion(
-    project: &Path,
-    binding: Option<&TeamBinding>,
-) -> Result<awr_store::LocalCompanionStore> {
-    let store = awr_store::LocalCompanionStore::open(project)?;
-    let Some(binding) = binding else {
-        return Ok(store);
-    };
+pub fn companion_profile_key(project: &Path, binding: &TeamBinding) -> Result<String> {
     // This separates local profiles offline. It does not authenticate the user or
     // protect the database from someone with filesystem access.
     let path = binding_file_path(project);
@@ -195,7 +188,48 @@ pub fn open_companion(
         path.strip_prefix(project).unwrap_or(&path),
         &binding.credential_file,
     ))?;
-    Ok(store.with_team_scope(format!("{:x}", Sha256::digest(profile))))
+    Ok(format!("{:x}", Sha256::digest(profile)))
+}
+
+/// Computes a stable, opaque workstation/checkout identifier from the host name and
+/// canonical repository root. Raw hostnames and OS user paths are never exposed.
+pub fn workstation_id(canonical_root: &Path) -> String {
+    let host = std::env::var("AWR_WORKSTATION_HOST")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("HOSTNAME")
+                .or_else(|_| std::env::var("COMPUTERNAME"))
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "unknown-host".into());
+    let mut hasher = Sha256::new();
+    hasher.update(b"awr-workstation-v1\0");
+    hasher.update(host.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(canonical_root.to_string_lossy().as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    format!("ws-{}", &hex[..16])
+}
+
+pub fn open_companion(
+    project: &Path,
+    binding: Option<&TeamBinding>,
+) -> Result<awr_store::LocalCompanionStore> {
+    let store = awr_store::LocalCompanionStore::open(project)?;
+    let Some(binding) = binding else {
+        return Ok(store);
+    };
+    Ok(store.with_team_scope(companion_profile_key(project, binding)?))
 }
 
 #[cfg(test)]
