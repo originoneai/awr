@@ -120,6 +120,8 @@ fn make_contract(
         }),
         examples: None,
         logical_resources: vec![],
+        required_completion_stages: Vec::new(),
+        manual_attestation_policy: None,
     }
 }
 
@@ -1131,19 +1133,17 @@ async fn same_contract_upstream_selection_change_reopens_current_preserves_fixed
     );
     assert_ne!(v2_id, _v1_receipt["receipt_id"].as_str().unwrap());
 
-    // Confirm consumer-current was still completed before propagation runs.
-    assert_eq!(f.work_runtime("consumer-current").await.0, "completed");
+    // With reviews.rs::complete wired to selective invalidation, consumer-current is
+    // automatically reopened atomically inside upstream work.complete.
+    assert_eq!(f.work_runtime("consumer-current").await.0, "unclaimed");
 
-    // Propagate the same-contract selection change selectively.
+    // Re-running explicit selection-change propagation is idempotent (already reopened).
     let reopened = f
         .sources
         .apply_upstream_selection_change(TENANT, PROJECT, "provider-a", v2_id)
         .await
         .unwrap();
-    assert_eq!(reopened.len(), 1);
-    assert_eq!(reopened[0]["work_id"], "consumer-current");
-    assert_eq!(reopened[0]["reason"], "upstream_selection_changed");
-    assert_eq!(reopened[0]["new_completion_id"], v2_id);
+    assert!(reopened.is_empty());
 
     // Current-contract consumer reopened and blocked until re-adoption.
     let (cur_state, cur_selected, _) = f.work_runtime("consumer-current").await;

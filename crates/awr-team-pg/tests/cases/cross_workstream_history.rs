@@ -748,6 +748,7 @@ async fn fixed_delivery_cuts_mixed_chain_and_diamond_invalidation_and_rolls_back
             .unwrap()
             .get(0);
         let adoptions: Value = admin.query_one("SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM awr_team.workstream_artifact_adoptions r", &[]).await.unwrap().get(0);
+        let mut before_activate = before.clone();
         match fault {
             "provider_changed" | "consumer_changed" => {
                 let work = if fault == "provider_changed" {
@@ -764,7 +765,21 @@ async fn fixed_delivery_cuts_mixed_chain_and_diamond_invalidation_and_rolls_back
                     .acceptance
                     .push("Recheck the changed work contract".into());
             }
-            "revoked" => revoke_adoption_export(&store, &export, "history-graph-revoke").await,
+            "revoked" => {
+                revoke_adoption_export(&store, &export, "history-graph-revoke").await;
+                // Revocation immediately reopens completed consumers bound to the revoked export
+                // while leaving upstream, unaffected current consumers, and unrelated works intact.
+                before_activate = history_runtime(&admin).await;
+                for row in before_activate.as_array().unwrap() {
+                    let work = row["work_id"].as_str().unwrap();
+                    if ["b-private", "c-fixed-tail", "e-diamond", "f-tail"].contains(&work) {
+                        assert_eq!(row["state"], "unclaimed", "revoked immediate/{work}");
+                        assert_eq!(row["selected"], Value::Null, "revoked immediate/{work}");
+                    } else {
+                        assert_eq!(row["state"], "completed", "revoked intact/{work}");
+                    }
+                }
+            }
             "original_approval_invalidated" => {
                 admin.execute("UPDATE awr_team.review_rounds SET state='invalidated' WHERE id=(SELECT approved_by_json->>'review_round_id' FROM awr_team.completion_receipts WHERE id=$1)",
                     &[&upstream["receipt_id"].as_str().unwrap()]).await.unwrap();
@@ -780,7 +795,7 @@ async fn fixed_delivery_cuts_mixed_chain_and_diamond_invalidation_and_rolls_back
         assert!(activate_history_candidate(&db, &candidate).await.is_err());
         assert_eq!(
             history_runtime(&admin).await,
-            before,
+            before_activate,
             "{fault}: rolled back selections"
         );
         assert_eq!(
@@ -813,10 +828,17 @@ async fn fixed_delivery_cuts_mixed_chain_and_diamond_invalidation_and_rolls_back
             if expected.contains(&work) {
                 assert_eq!(row["state"], "unclaimed", "{fault}/{work}");
                 assert_eq!(row["selected"], Value::Null);
-                assert_eq!(
-                    row["version"].as_i64().unwrap(),
-                    previous["version"].as_i64().unwrap() + 1
-                );
+                if fault == "revoked" {
+                    assert!(
+                        row["version"].as_i64().unwrap() >= previous["version"].as_i64().unwrap() + 1,
+                        "{fault}/{work}: expected version bump on revoke/invalidation"
+                    );
+                } else {
+                    assert_eq!(
+                        row["version"].as_i64().unwrap(),
+                        previous["version"].as_i64().unwrap() + 1
+                    );
+                }
             } else {
                 assert_eq!(row, previous, "{fault}: unrelated or fixed input retained");
             }

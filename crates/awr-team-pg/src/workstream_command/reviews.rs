@@ -2402,6 +2402,14 @@ async fn complete(
     if selected.as_deref() != Some(receipt_id.as_str()) {
         return Err(PgError::CompletionRejected);
     }
+    crate::SourceStore::apply_upstream_selection_change_in_tx(
+        tx,
+        tenant,
+        project,
+        &command.work_id,
+        &receipt_id,
+    )
+    .await?;
     let source_sync = if let Some(candidate) = &delivery_candidate_digest {
         Some(
             crate::delivery_sync::acceptance::enqueue(
