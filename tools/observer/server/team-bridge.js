@@ -1728,6 +1728,31 @@ function isHistoricalWork(item) {
     .some((state) => ['archived', 'retired', 'cancelled', 'canceled'].includes(state));
 }
 
+function overviewHistoricalWorkFromList(item, workstreamId) {
+  const summary = item?.summary?.version === 1 ? item.summary : null;
+  const owner = asObject(summary?.owner);
+  const ownerValue = owner && typeof owner.value === 'object' && owner.value !== null ? owner.value : null;
+  const runtimeState = typeof summary?.runtime?.value === 'string'
+    ? summary.runtime.value
+    : (typeof item?.status === 'string' ? item.status : null);
+  const definitionState = typeof item?.definition_state === 'string' ? item.definition_state : null;
+  const status = definitionState && ['archived', 'retired', 'cancelled', 'canceled'].includes(definitionState)
+    ? definitionState
+    : (runtimeState ?? definitionState ?? 'archived');
+  return {
+    id: String(item?.work_id ?? item?.id ?? item?.external_key ?? ''),
+    title: typeof item?.title === 'string' && item.title.trim() ? item.title.trim() : null,
+    workstreamId: typeof workstreamId === 'string' && workstreamId.length > 0 ? workstreamId : null,
+    definitionState,
+    runtimeState,
+    status,
+    ownerPersonId: typeof ownerValue?.person_id === 'string' ? ownerValue.person_id : null,
+    ownerName: typeof ownerValue?.display_name === 'string' && ownerValue.display_name.trim()
+      ? ownerValue.display_name.trim()
+      : (typeof item?.owner_person === 'string' && item.owner_person.trim() ? item.owner_person.trim() : null),
+  };
+}
+
 /** Map only facts carried by work.list; unknown is not a measured absence. */
 function overviewTaskFromList(item, project, workstreamId) {
   const task = {};
@@ -3124,12 +3149,15 @@ function createTeamBridge(opts) {
     if (globalAuth) return { authError: globalAuth.error };
 
     const activeListedTasks = listedTasks.filter(({ item }) => !isHistoricalWork(item));
+    const historicalListedTasks = listedTasks.filter(({ item }) => isHistoricalWork(item));
     const historicalWorkIds = new Set(
-      listedTasks
-        .filter(({ item }) => isHistoricalWork(item))
+      historicalListedTasks
         .map(({ item }) => item.work_id),
     );
     const historicalBaselineCount = historicalWorkIds.size;
+    const historicalWorks = historicalListedTasks
+      .map(({ item, workstreamId }) => overviewHistoricalWorkFromList(item, workstreamId))
+      .filter((entry) => entry.id.length > 0);
 
     let reviewReads;
     if (projectReviewRounds) {
@@ -3265,7 +3293,10 @@ function createTeamBridge(opts) {
         ok: true,
         project,
         read_at_unix_ms: readAt,
-        ...(historicalBaselineCount > 0 ? { historical_baseline_count: historicalBaselineCount } : {}),
+        ...(historicalBaselineCount > 0 ? {
+          historical_baseline_count: historicalBaselineCount,
+          historicalWorks,
+        } : {}),
         input: {
           tasks: parts.tasks.slice,
           dependencies: parts.dependencies.slice,
@@ -3814,18 +3845,23 @@ function createTeamBridge(opts) {
       }
       const project = url.searchParams.get('project');
       const freshParam = url.searchParams.get('fresh');
-      const allowedKeys = new Set(['project', 'fresh']);
+      const includeHistoricalParam = url.searchParams.get('includeHistorical');
+      const allowedKeys = new Set(['project', 'fresh', 'includeHistorical']);
       const freshValid = freshParam === null || ['1', 'true', '0', 'false'].includes(freshParam);
+      const includeHistoricalValid = includeHistoricalParam === null || ['1', 'true', '0', 'false'].includes(includeHistoricalParam);
       const canonicalOrganization = project === '' && TEAM.demoOrganization?.variant === 'canonical';
       if ((project === null || project === '' && !canonicalOrganization) || (project?.length ?? 0) > 128
         || [...url.searchParams.keys()].some((key) => !allowedKeys.has(key))
         || url.searchParams.getAll('project').length !== 1
         || url.searchParams.getAll('fresh').length > 1
-        || !freshValid) {
+        || url.searchParams.getAll('includeHistorical').length > 1
+        || !freshValid
+        || !includeHistoricalValid) {
         return { ok: false, error: { code: 'InvalidInput', message: 'One bounded project required' },
           freshness: unmeasuredFreshness(now()), last_trusted_at_unix_ms: null, server_revision: null };
       }
       const forceFresh = freshParam === '1' || freshParam === 'true';
+      const includeHistorical = includeHistoricalParam === '1' || includeHistoricalParam === 'true';
       const minRevision = maxNumericRevision(
         parseMinRevisionHeader(req),
         getSseSignaledRevision(req, project),
@@ -3852,9 +3888,15 @@ function createTeamBridge(opts) {
       const cached = forceFresh ? null : cachedOverviewValue(req, 'overview-model', project, { minRevision });
       if (cached) {
         const valued = overviewModelWithCurrency(cached.value, now());
-        return { ...valued, ...recordTrustMetadata(req, project, valued.freshness) };
+        const result = { ...valued, ...recordTrustMetadata(req, project, valued.freshness) };
+        return includeHistorical
+          ? { ...result, historicalWorks: Array.isArray(result.historicalWorks) ? result.historicalWorks : [] }
+          : result;
       }
-      return sharedOverviewModelComposition(project, req, res, session, { forceFresh });
+      const composed = await sharedOverviewModelComposition(project, req, res, session, { forceFresh });
+      return includeHistorical && composed?.ok
+        ? { ...composed, historicalWorks: Array.isArray(composed.historicalWorks) ? composed.historicalWorks : [] }
+        : composed;
     },
 
     'GET /api/team/shell': async () => {
@@ -4068,7 +4110,9 @@ function createTeamBridge(opts) {
       if (TEAM.live || TEAM.demoOrganization) {
         const project = url.searchParams.get('project');
         const freshParam = url.searchParams.get('fresh');
+        const includeHistoricalParam = url.searchParams.get('includeHistorical');
         const forceFresh = freshParam === '1' || freshParam === 'true' || Boolean(parseMinRevisionHeader(req));
+        const includeHistorical = includeHistoricalParam === '1' || includeHistoricalParam === 'true';
         if (!project) {
           return { ok: false, error: { code: 'InvalidInput', message: 'project required' },
             freshness: unmeasuredFreshness(Date.now()), last_trusted_at_unix_ms: null, server_revision: null };
@@ -4111,6 +4155,7 @@ function createTeamBridge(opts) {
           read_at_unix_ms: scopeReadAt,
         };
         const works = [];
+        const historicalWorks = [];
         const parts = [];
         for (const stream of streams.items) {
           if (!stream || typeof stream.id !== 'string' || !stream.id) {
@@ -4122,8 +4167,16 @@ function createTeamBridge(opts) {
             { pageTimeoutMs: readTimeoutMs, deadlineAt }
           );
           const activeItems = page.items.filter((item) => !isHistoricalWork(item));
-          const historicalCount = page.items.length - activeItems.length;
+          const historicalItems = page.items.filter((item) => isHistoricalWork(item));
+          const historicalCount = historicalItems.length;
           const activeTotal = Number.isInteger(page.total) ? Math.max(0, page.total - historicalCount) : page.total;
+          if (historicalItems.length > 0) {
+            historicalWorks.push(...mapWorksFromQuery({ ...page, items: historicalItems }).map((work, idx) => ({
+              ...work,
+              definition_state: historicalItems[idx]?.definition_state ?? null,
+              workstream_id: stream.id,
+            })));
+          }
           if (page.error) {
             // Identity or permission revocation clears restricted content at
             // once; nothing already read is retained or returned.
@@ -4209,6 +4262,7 @@ function createTeamBridge(opts) {
           identity: identity || null,
           project,
           works,
+          ...(historicalWorks.length > 0 || includeHistorical ? { historicalWorks } : {}),
           workstreams: streams.items.map(({ id, external_key, title }) => ({ id, external_key, title })),
           members: TEAM.demoOrganization ? TEAM.demoOrganization.data.people
             .filter((member) => TEAM.demoOrganization.data.projects.find((item) => item.key === project)

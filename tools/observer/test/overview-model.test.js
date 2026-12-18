@@ -1109,6 +1109,12 @@ test('overview-model excludes Strategy A archived and cancelled historical basel
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.historical_baseline_count, 4);
   assert.deepEqual(result.input.tasks.items.map((item) => item.id), ['W-ACTIVE', 'other-state']);
+  assert.equal(Array.isArray(result.historicalWorks), true);
+  assert.equal(result.historicalWorks.length, 4);
+  assert.deepEqual(
+    result.historicalWorks.map((item) => item.status).sort(),
+    ['archived', 'cancelled', 'cancelled', 'retired'],
+  );
   assert.deepEqual(result.input.tasks.items[0].executionHealth, { state: 'waiting', reason: 'open_wait',
     wait_since_unix_ms: AT - 86400000, needs_attention: true, wait_review_due: true });
   assert.equal(result.freshness.authoritative.status, 'measured');
@@ -1327,4 +1333,51 @@ test('overview-model supports ?fresh=1 and X-AWR-Min-Revision to bypass stale ca
   const invalid = await callModel('?project=portal&fresh=bogus');
   assert.equal(invalid.ok, false);
   assert.equal(invalid.error.code, 'InvalidInput');
+
+  // Opt-in includeHistorical=1 returns historicalWorks array cleanly without polluting active tasks.
+  const withHistorical = await callModel('?project=portal&includeHistorical=1');
+  assert.equal(withHistorical.ok, true);
+  assert.deepEqual(withHistorical.historicalWorks, []);
+
+  // Invalid includeHistorical value is rejected with InvalidInput.
+  const invalidHistorical = await callModel('?project=portal&includeHistorical=maybe');
+  assert.equal(invalidHistorical.ok, false);
+  assert.equal(invalidHistorical.error.code, 'InvalidInput');
+});
+
+test('overview keeps historical works out of active works while exposing them via historicalWorks', async (t) => {
+  const { bridge } = await modelFixture(t, (query, st) => {
+    if (query.op !== 'work.list') return undefined;
+    const { body } = defaultReply(query, st);
+    const active = body.data.items[0];
+    const retired = structuredClone(active);
+    retired.work_id = 'W-RETIRED';
+    retired.title = 'Legacy Checkout Flow';
+    retired.definition_state = 'retired';
+    const archived = structuredClone(active);
+    archived.work_id = 'W-ARCHIVED';
+    archived.title = 'Old Export Job';
+    archived.definition_state = 'archived';
+    body.data.items = [active, retired, archived];
+    body.data.total = 3;
+    return { body };
+  });
+
+  const overview = await bridge.routes['GET /api/team/overview'](
+    new URL('http://localhost/api/team/overview?project=portal&includeHistorical=1'),
+    null,
+    { headers: { cookie: COOKIE } },
+    { setHeader() {} },
+  );
+  assert.equal(overview.ok, true, JSON.stringify(overview));
+  assert.deepEqual(overview.works.map((work) => work.key), ['issue-filter-api']);
+  assert.equal(overview.coverage.works_enumerated, 1);
+  assert.equal(overview.coverage.works_total, 1);
+  assert.deepEqual(
+    overview.historicalWorks.map((work) => ({ key: work.key, title: work.title, definition_state: work.definition_state })),
+    [
+      { key: 'W-RETIRED', title: 'Legacy Checkout Flow', definition_state: 'retired' },
+      { key: 'W-ARCHIVED', title: 'Old Export Job', definition_state: 'archived' },
+    ],
+  );
 });

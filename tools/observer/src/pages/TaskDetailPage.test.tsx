@@ -696,4 +696,299 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     resetLiveEventsState();
     expect(overviewModelQueryOptions('P-001').refetchInterval).toBe(POLL_INTERVAL_MS);
   });
+
+  it.each(['zh-CN', 'en-US'] as const)(
+    'hoists the latest blocking return reason to the top TaskFocus headline in %s',
+    async (language) => {
+      await act(async () => { await i18n.changeLanguage(language); });
+      const workId = 'T-RET-1';
+      const model = buildOverviewModel({ workId, title: 'Cancel order export', status: 'running' });
+      model.input.reviewRounds.items = [{
+        id: 'round-ret-1',
+        taskId: workId,
+        roundIndex: 2,
+        state: 'rejected',
+        current: true,
+        independent: true,
+        authorPersonId: 'M-002',
+        reviewerPersonId: 'M-004',
+        authorActorId: 'M-002-agent',
+        reviewerActorId: 'M-004-agent',
+        openedAtUnixMs: NOW - DAY,
+      }];
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/team/projects')) {
+          return json({ ok: true, projects: [{ key: 'P-001', title: 'Order Workspace' }], freshness: FRESHNESS });
+        }
+        if (url.includes('/api/team/overview-model')) return json(model);
+        if (url.includes('/api/team/overview')) {
+          return json({
+            ok: true,
+            project: 'P-001',
+            identity: { person_id: 'M-002' },
+            workstreams: [{ id: 'WS-1', title: 'Orders' }],
+            works: [{
+              key: workId,
+              title: 'Cancel order export',
+              status: 'returned',
+              owner_person: '林悦',
+              agent: 'Claude Code',
+              next_step: null,
+              detail_loaded: false,
+              workstream_id: 'WS-1',
+              contract_hash: 'c-ret',
+            }],
+            coverage: { scope: { status: 'succeeded', enumerated: 1, truncated: false, next_cursor: null }, streams: [], works_enumerated: 1, works_total: 1, succeeded: 1, failed: 0, truncated: false },
+            freshness: FRESHNESS,
+          });
+        }
+        if (url.includes('/api/team/activity')) return json({ ok: true, data: { items: [], next_cursor: null }, freshness: FRESHNESS });
+        if (url.includes('/api/team/read')) {
+          const body = JSON.parse(String(init?.body));
+          if (body.query.op === 'work.snapshot') {
+            return json({
+              ok: true,
+              result: {
+                protocol_version: 1,
+                data: {
+                  work_id: workId,
+                  contract_hash: 'c-ret',
+                  observation: {
+                    runtime: { state: 'claimed' },
+                    collaboration: { review: { id: 'round-ret-1', state: 'rejected', current_candidate: true } },
+                  },
+                },
+              },
+              freshness: FRESHNESS,
+            });
+          }
+          if (body.query.op === 'review.inspect') {
+            return json({
+              ok: true,
+              result: {
+                protocol_version: 1,
+                data: {
+                  review: {
+                    work_id: workId,
+                    round_id: 'round-ret-1',
+                    state: 'rejected',
+                    findings: [{
+                      finding_key: 'f-1',
+                      severity: 'blocking',
+                      state: 'open',
+                      summary: language === 'zh-CN' ? '取消后仍出现文件' : 'File still created after cancellation',
+                    }],
+                    decisions: [{
+                      decision_id: 'd-1',
+                      decision: 'reject',
+                      reason: 'Fallback rejected explanation',
+                    }],
+                  },
+                },
+              },
+              freshness: FRESHNESS,
+            });
+          }
+          if (body.query.op === 'goals.list' || body.query.op === 'lessons.list') {
+            return json({ ok: true, result: { protocol_version: 1, data: { items: [], total: 0, next_cursor: null } }, freshness: FRESHNESS });
+          }
+        }
+        return json({ ok: false, error: { code: 'Unsupported', message: url } });
+      }));
+
+      const { container } = renderTaskDetail(`/tasks/${workId}?scope=P-001`);
+      const hoisted = await screen.findByTestId('task-focus-return-reason');
+      expect(hoisted.textContent).toBe(
+        language === 'zh-CN'
+          ? '取消后仍出现文件，已退回修改'
+          : 'File still created after cancellation — returned for revision',
+      );
+      expect(container.textContent).not.toContain('round-ret-1');
+      expect(container.textContent).not.toContain('T-RET-1');
+      expect(findHumanLanguageViolations(container)).toEqual([]);
+      const a11y = await axe(container);
+      expect(a11y.violations).toEqual([]);
+    },
+  );
+
+  it.each(['zh-CN', 'en-US'] as const)(
+    'shows all 5 delivery facts and explicitly warns when merged without release confirmation in %s',
+    async (language) => {
+      await act(async () => { await i18n.changeLanguage(language); });
+      const workId = 'T-MERGED-1';
+      const model = buildOverviewModel({ workId, title: 'Payment webhook handler', status: 'verified' });
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/team/projects')) {
+          return json({ ok: true, projects: [{ key: 'P-001', title: 'Order Workspace' }], freshness: FRESHNESS });
+        }
+        if (url.includes('/api/team/overview-model')) return json(model);
+        if (url.includes('/api/team/overview')) {
+          return json({
+            ok: true,
+            project: 'P-001',
+            identity: { person_id: 'M-002' },
+            workstreams: [{ id: 'WS-1', title: 'Payments' }],
+            works: [{
+              key: workId,
+              title: 'Payment webhook handler',
+              status: 'completed',
+              owner_person: '林悦',
+              agent: 'Claude Code',
+              next_step: null,
+              detail_loaded: false,
+              workstream_id: 'WS-1',
+              contract_hash: 'c-merge',
+            }],
+            coverage: { scope: { status: 'succeeded', enumerated: 1, truncated: false, next_cursor: null }, streams: [], works_enumerated: 1, works_total: 1, succeeded: 1, failed: 0, truncated: false },
+            freshness: FRESHNESS,
+          });
+        }
+        if (url.includes('/api/team/activity')) return json({ ok: true, data: { items: [], next_cursor: null }, freshness: FRESHNESS });
+        if (url.includes('/api/team/read')) {
+          const body = JSON.parse(String(init?.body));
+          if (body.query.op === 'work.snapshot') {
+            return json({
+              ok: true,
+              result: {
+                protocol_version: 1,
+                data: {
+                  work_id: workId,
+                  contract_hash: 'c-merge',
+                  observation: {
+                    runtime: { state: 'completed', selected_completion_id: 'comp-1' },
+                    collaboration: {
+                      delivery_required: true,
+                      candidate: { current: true, digest: 'cand-1' },
+                      review: { id: 'r-1', state: 'approved', current_candidate: true },
+                      integration: { id: 'int-1', state: 'confirmed', current_binding: true, target_changed: false },
+                    },
+                  },
+                },
+              },
+              freshness: FRESHNESS,
+            });
+          }
+          if (body.query.op === 'review.inspect') {
+            return json({
+              ok: true,
+              result: {
+                protocol_version: 1,
+                data: {
+                  review: {
+                    work_id: workId,
+                    round_id: 'r-1',
+                    contract_hash: 'c-merge',
+                    evidence_id: 'ev-1',
+                    execution_id: 'ex-1',
+                    state: 'approved',
+                    candidate_current: true,
+                    candidate_digest: 'cand-1',
+                    evidence_provenance: { review_contract_matches_current: true },
+                    submission: { delivery_required: true, candidate_current: true, candidate_digest: 'cand-1' },
+                    decisions: [{
+                      decision_id: 'dec-1',
+                      decision: 'approve',
+                      human_approval: true,
+                      team_independent_acceptance: true,
+                      independence_kind: 'team_independent',
+                      approval_basis: 'human_independent_review',
+                    }],
+                  },
+                },
+              },
+              freshness: FRESHNESS,
+            });
+          }
+          if (body.query.op === 'delivery.integration.inspect') {
+            return json({
+              ok: true,
+              result: {
+                protocol_version: 1,
+                data: {
+                  integration_id: 'int-1',
+                  current_binding: true,
+                  target_changed: false,
+                  confirmation_current: true,
+                  state: 'confirmed',
+                  confirmation: { envelope: { record: { data: { outcome: 'applied' } } } },
+                },
+              },
+              freshness: FRESHNESS,
+            });
+          }
+          if (body.query.op === 'completion.inspect') {
+            return json({
+              ok: true,
+              result: {
+                protocol_version: 1,
+                data: {
+                  runtime_state: 'completed',
+                  selected_completion_id: 'comp-1',
+                  completion: {
+                    receipt_id: 'comp-1',
+                    contract_hash: 'c-merge',
+                    evidence_id: 'ev-1',
+                    execution_id: 'ex-1',
+                    review_round_id: 'r-1',
+                    approved_by: {
+                      review_round_id: 'r-1',
+                      review_decision_id: 'dec-1',
+                      human_approval: true,
+                      team_independent_acceptance: true,
+                      independence_kind: 'team_independent',
+                    },
+                  },
+                },
+              },
+              freshness: FRESHNESS,
+            });
+          }
+          if (body.query.op === 'delivery.inspect') {
+            return json({
+              ok: true,
+              result: {
+                protocol_version: 1,
+                data: {
+                  delivery: {
+                    work_id: workId,
+                    awr_acceptance: { complete: true, runtime_state: 'completed', selected_completion_id: 'comp-1' },
+                    five_facts: {
+                      implemented: { status: 'satisfied' },
+                      verified: { status: 'satisfied' },
+                      approved: { status: 'satisfied', independence_kind: 'team_independent' },
+                      merged: { status: 'satisfied' },
+                      released_or_delivered: { status: 'pending' },
+                    },
+                  },
+                },
+              },
+              freshness: FRESHNESS,
+            });
+          }
+          if (body.query.op === 'goals.list' || body.query.op === 'lessons.list') {
+            return json({ ok: true, result: { protocol_version: 1, data: { items: [], total: 0, next_cursor: null } }, freshness: FRESHNESS });
+          }
+        }
+        return json({ ok: false, error: { code: 'Unsupported', message: url } });
+      }));
+
+      const { container } = renderTaskDetail(`/tasks/${workId}?scope=P-001`);
+      await screen.findByTestId('delivery-step-implemented');
+      await waitFor(() => {
+        expect(screen.getByTestId('delivery-step-verified').textContent).toBe(language === 'zh-CN' ? '已通过验证' : 'Verified');
+      });
+      expect(screen.getByTestId('delivery-step-implemented').textContent).toBe(language === 'zh-CN' ? '已实现' : 'Implemented');
+      expect(screen.getByTestId('delivery-step-review').textContent).toContain(language === 'zh-CN' ? '真人独立复核' : 'Independent human review');
+      expect(screen.getByTestId('delivery-step-integration').textContent).toBe(language === 'zh-CN' ? '已合并到主线' : 'Merged into target branch');
+      expect(screen.getByTestId('delivery-step-external').textContent).toBe(
+        language === 'zh-CN' ? '已合并，尚未确认发布' : 'Merged — release not yet confirmed',
+      );
+      expect(container.textContent).not.toMatch(/comp-1|int-1|T-MERGED-1|team_independent/);
+      expect(findHumanLanguageViolations(container)).toEqual([]);
+      const a11y = await axe(container);
+      expect(a11y.violations).toEqual([]);
+    },
+  );
 });

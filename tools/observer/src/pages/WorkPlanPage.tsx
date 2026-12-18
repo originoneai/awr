@@ -113,6 +113,7 @@ export function WorkPlanPage({ project }: { project: string }) {
     });
   }
   const [diagnosticsExpanded, setDiagnosticsExpanded] = useState<boolean | null>(null);
+  const [showHistorical, setShowHistorical] = useState(false);
   const displayTimeZone = useDisplayTimeZone();
 
   const streamParam = searchParams.get('stream');
@@ -243,9 +244,17 @@ export function WorkPlanPage({ project }: { project: string }) {
   const pendingBreakdown = derived.pendingBreakdown;
 
   const queryLower = searchText.trim().toLocaleLowerCase();
-  const showSearch = Boolean(searchText) || derived.allTasks.length > 30;
+  const showSearch = Boolean(searchText) || derived.allTasks.length > 30 || (showHistorical && derived.historicalWorks.length > 0);
   const matchesSearch = (task: WorkPlanTaskRow) =>
     task.title?.toLocaleLowerCase().includes(queryLower) || task.id.toLocaleLowerCase().includes(queryLower);
+  const filteredHistoricalWorks = derived.historicalWorks.filter((item) => {
+    if (!queryLower) return true;
+    const title = (item.title ?? '').toLocaleLowerCase();
+    const owner = (item.ownerName ?? '').toLocaleLowerCase();
+    return title.includes(queryLower)
+      || owner.includes(queryLower)
+      || item.id.toLocaleLowerCase().includes(queryLower);
+  });
   const groups = queryLower ? derived.visibleGroups.flatMap((group) => {
     const visibleTasks = group.visibleTasks.filter(matchesSearch);
     const totalCount = group.totalCount === null ? null : group.allTasks.filter(matchesSearch).length;
@@ -477,6 +486,20 @@ export function WorkPlanPage({ project }: { project: string }) {
           </button>
         ) : null}
 
+        {derived.historicalWorks.length > 0 ? (
+          <button
+            type="button"
+            className="work-plan-historical-toggle"
+            data-testid="work-plan-toggle-historical"
+            aria-pressed={showHistorical}
+            onClick={() => setShowHistorical((prev) => !prev)}
+          >
+            {showHistorical
+              ? t('projectOverview.historical.toggleHide')
+              : t('projectOverview.historical.toggleShow', { count: derived.historicalWorks.length })}
+          </button>
+        ) : null}
+
         {showProgress ? <CompletionLegend /> : null}
         {showSearch ? (
           <Input
@@ -503,6 +526,50 @@ export function WorkPlanPage({ project }: { project: string }) {
           {groupedBody}
         </Section>
       </div>
+
+      {showHistorical && derived.historicalWorks.length > 0 ? (
+        <div className="work-plan-historical" data-testid="work-plan-historical-section">
+          <Section
+            title={t('projectOverview.historical.title')}
+            count={filteredHistoricalWorks.length}
+            className="work-plan-section"
+          >
+            <p className="work-plan-historical-note">{t('projectOverview.historical.hiddenNote')}</p>
+            <div className="work-plan-table">
+              <DataTable
+                columns={[
+                  { key: 'task' },
+                  { key: 'status', width: language.startsWith('zh') ? 112 : 148, align: 'right' as const },
+                ]}
+                rows={filteredHistoricalWorks.map((item) => {
+                  const titleText = item.title
+                    ? workLabel(item.title, { language, recordedTitle: true }).text
+                    : t('workPlan.taskUnnamed');
+                  return {
+                    key: item.id,
+                    testId: `work-plan-historical-row-${item.id}`,
+                    onOpen: () => open(taskPath(project, item.id)),
+                    cells: [
+                      <div className="work-plan-task">
+                        <span className="work-plan-task-title">{titleText}</span>
+                        {item.ownerName ? (
+                          <span className="work-plan-owner">
+                            {t('dependencyFocus.planOwner', { name: item.ownerName })}
+                          </span>
+                        ) : null}
+                      </div>,
+                      <Tag color="default">{t(`projectOverview.historical.states.${item.state}`)}</Tag>,
+                    ],
+                  };
+                })}
+                navigationWidth={36}
+                stickyNavigation={false}
+                empty={<div className="work-plan-empty">{t('projectOverview.historical.emptyMatch')}</div>}
+              />
+            </div>
+          </Section>
+        </div>
+      ) : null}
 
       {(() => {
         const pendingProposals = (planningQuery.data?.result.data?.items ?? []).filter((item) =>

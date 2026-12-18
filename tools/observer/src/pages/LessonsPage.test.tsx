@@ -304,4 +304,73 @@ describe('LessonsPage', () => {
     expect(requestedWorkIds).toEqual(['W-1']);
     expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('lessons-list-section')))).toEqual([]);
   });
+
+  it.each(['zh-CN', 'en-US'] as const)(
+    'surfaces recheck suspension badges, separated adoption/display/outcome metrics, and authorized withdrawal reasons in %s',
+    async (language) => {
+      await act(async () => { await i18n.changeLanguage(language); });
+      setupResources(() => ({
+        ok: true,
+        result: {
+          data: {
+            items: [
+              {
+                lesson_id: 'L-METRIC',
+                stage: 'project',
+                status: 'active',
+                title: 'Verify idempotency key before retrying payment writes',
+                applicable_when: 'Write request times out',
+                not_applicable_when: 'Read-only queries',
+                recheck_required: true,
+                recheck_reason: 'Retry middleware contract changed',
+                adopted_count: 4,
+                adjusted_count: 1,
+                display_count: 18,
+                not_applicable_count: 2,
+                outcomes: { verified: 3, passed: 4, failed: 1 },
+                source_title: 'Checkout retry cleanup',
+              },
+              {
+                lesson_id: 'L-REVOKED',
+                stage: 'project',
+                status: 'revoked',
+                title: 'Secret withdrawn body never shown',
+                revocation_reason: 'Superseded by automated retry guard',
+                affected_work_titles: ['Order payment flow', 'Refund worker'],
+                affected_work_count: 2,
+              },
+            ],
+            next_cursor: null,
+            truncated: false,
+          },
+        },
+        freshness: FRESHNESS,
+      }));
+
+      const { container } = renderApp('/projects/demo?tab=knowledge&knowledge=lessons');
+      const list = await screen.findByTestId('lessons-page-list');
+      expect(screen.getByTestId('lesson-recheck-badge').textContent).toContain(
+        language === 'zh-CN' ? '已暂停 · 需重新核对' : 'Suspended · recheck required',
+      );
+      expect(screen.getByTestId('lesson-recheck-reason').textContent).toContain('Retry middleware contract changed');
+      const metrics = screen.getByTestId('lesson-metrics');
+      // Adoption, adjustment, display, and verification counts remain strictly separate.
+      expect(metrics.textContent).toContain(language === 'zh-CN' ? '已采纳 4 次' : 'Adopted 4');
+      expect(metrics.textContent).toContain(language === 'zh-CN' ? '调整后采纳 1 次' : 'Adjusted 1');
+      expect(metrics.textContent).toContain(language === 'zh-CN' ? '展示 18 次' : 'Shown 18');
+      expect(metrics.textContent).toContain(language === 'zh-CN' ? '核验通过 3 次' : 'Verified 3');
+      expect(metrics.textContent).toContain(language === 'zh-CN' ? '未通过 1 次' : 'Failed 1');
+
+      // Authorized withdrawal reason and affected work titles appear outside active list while body stays hidden.
+      const withdrawnDetails = screen.getByTestId('lessons-withdrawn-details');
+      expect(list.contains(withdrawnDetails)).toBe(false);
+      expect(withdrawnDetails.textContent).toContain('Superseded by automated retry guard');
+      expect(withdrawnDetails.textContent).toContain('Order payment flow');
+      expect(withdrawnDetails.textContent).toContain('Refund worker');
+      expect(container.textContent).not.toContain('Secret withdrawn body never shown');
+      // Results cross-link is present on the Lessons tab.
+      expect(screen.getByTestId('knowledge-lessons-results-link').getAttribute('href')).toBe('/projects/demo?tab=acceptance');
+      expect(findForbiddenVisibleText(defaultVisibleText(container))).toEqual([]);
+    },
+  );
 });

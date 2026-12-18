@@ -1,6 +1,9 @@
 import type { CompletionCounts } from '../display/CompletionBar';
 import { groupWorks } from '../../core/observation';
 import { readsAsName } from '../../core/observation/owner';
+import { followUp } from '../../core/overview/execution';
+
+export type FollowUpReason = NonNullable<ReturnType<typeof followUp>>;
 import {
   deriveOverview,
   OVERVIEW_PARTS,
@@ -89,6 +92,42 @@ export interface ProjectOverviewDecisionMetric extends CountDetails<ProjectOpenD
   oldestDays: number | null;
 }
 
+export type HistoricalWorkState = 'archived' | 'retired' | 'cancelled' | 'historical';
+
+export interface HistoricalWorkEntry {
+  id: string;
+  title: string | null;
+  workstreamId: string | null;
+  state: HistoricalWorkState;
+  ownerName: string | null;
+}
+
+export type DeliverabilityStatus = 'ready' | 'blocked' | 'in_progress' | 'unknown';
+
+export interface ProjectDeliverability {
+  status: DeliverabilityStatus;
+  verifiedCount: number | null;
+  totalCount: number | null;
+}
+
+export type ProjectTopRiskKind =
+  | 'follow_up'
+  | 'returned'
+  | 'review'
+  | 'stalled'
+  | 'waiting'
+  | 'decision';
+
+export interface ProjectTopRisk {
+  kind: ProjectTopRiskKind;
+  taskId: string | null;
+  taskTitle: string | null;
+  followUpReason: FollowUpReason | null;
+  downstreamCount: number;
+  waitDays: number | null;
+  decision: ProjectOpenDecision | null;
+}
+
 export interface ProjectOverviewModel {
   health: ProjectHealth;
   lead: { id: string | null; name: string | null };
@@ -96,6 +135,9 @@ export interface ProjectOverviewModel {
   taskCount: CountDetails<DerivedTask>;
   workstreamCount: number | null;
   verdict: ProjectOverviewVerdict;
+  deliverability: ProjectDeliverability;
+  topRisk: ProjectTopRisk | null;
+  historicalWorks: HistoricalWorkEntry[];
   kpis: {
     verified: CountDetails<DerivedTask>;
     claimed: CountDetails<DerivedTask>;
@@ -425,6 +467,259 @@ function deriveWorkstreams(
   });
 }
 
+function normalizeHistoricalState(raw: unknown): HistoricalWorkState {
+  if (typeof raw !== 'string') return 'historical';
+  const lowered = raw.trim().toLowerCase();
+  if (lowered === 'archived') return 'archived';
+  if (lowered === 'retired' || lowered === 'deprecated') return 'retired';
+  if (lowered === 'cancelled' || lowered === 'canceled') return 'cancelled';
+  return 'historical';
+}
+
+/** Extract opt-in archived/retired/cancelled works returned alongside active overview data. */
+export function extractHistoricalWorks(
+  overview?: TeamOverviewResponse,
+  model?: ProjectListModel,
+): HistoricalWorkEntry[] {
+  const byId = new Map<string, HistoricalWorkEntry>();
+  const addEntry = (raw: unknown) => {
+    if (!raw || typeof raw !== 'object') return;
+    const item = raw as Record<string, unknown>;
+    const id = cleanId(
+      typeof item.id === 'string'
+        ? item.id
+        : (typeof item.key === 'string' ? item.key : undefined),
+    );
+    if (!id) return;
+    const rawTitle = cleanText(typeof item.title === 'string' ? item.title : null);
+    const title = rawTitle && rawTitle !== id ? rawTitle : null;
+    const workstreamId = cleanId(
+      typeof item.workstreamId === 'string'
+        ? item.workstreamId
+        : (typeof item.workstream_id === 'string' ? item.workstream_id : undefined),
+    );
+    const state = normalizeHistoricalState(
+      item.definitionState ?? item.definition_state ?? item.status ?? item.runtimeState,
+    );
+    const rawOwner = typeof item.ownerName === 'string'
+      ? item.ownerName
+      : (typeof item.owner_person === 'string' ? item.owner_person : null);
+    const trimmedOwner = cleanText(rawOwner);
+    const ownerName = trimmedOwner && !/^(?:[A-Z]+[-_.]\d+|[A-Z0-9]{26})$/.test(trimmedOwner)
+      ? cleanName(trimmedOwner)
+      : null;
+    const existing = byId.get(id);
+    if (!existing) {
+      byId.set(id, { id, title, workstreamId, state, ownerName });
+      return;
+    }
+    byId.set(id, {
+      id,
+      title: existing.title ?? title,
+      workstreamId: existing.workstreamId ?? workstreamId,
+      state: existing.state !== 'historical' ? existing.state : state,
+      ownerName: existing.ownerName ?? ownerName,
+    });
+  };
+
+  if (model && 'historicalWorks' in model && Array.isArray((model as { historicalWorks?: unknown }).historicalWorks)) {
+    for (const item of (model as { historicalWorks: unknown[] }).historicalWorks) {
+      addEntry(item);
+    }
+  }
+  if (overview && 'historicalWorks' in overview && Array.isArray((overview as { historicalWorks?: unknown }).historicalWorks)) {
+    for (const item of (overview as { historicalWorks: unknown[] }).historicalWorks) {
+      addEntry(item);
+    }
+  }
+  return [...byId.values()];
+}
+
+function downstreamCountsByProvider(
+  model: ProjectListModel | undefined,
+): Map<string, number> {
+  const counts = new Map<string, Set<string>>();
+  const slice = model?.input?.dependencies;
+  if (!slice || slice.coverage === 'unread') return new Map();
+  for (const dep of slice.items) {
+    if (dep.satisfied === true) continue;
+    const providerId = cleanId(dep.providerTaskId);
+    const consumerId = cleanId(dep.consumerTaskId);
+    if (!providerId || !consumerId) continue;
+    let set = counts.get(providerId);
+    if (!set) {
+      set = new Set<string>();
+      counts.set(providerId, set);
+    }
+    set.add(consumerId);
+  }
+  return new Map([...counts.entries()].map(([id, consumers]) => [id, consumers.size]));
+}
+
+function deriveTopRisk({
+  derived,
+  model,
+  decisions,
+  orderingIncomparable,
+  titleByTaskId,
+}: {
+  derived: OverviewDerivation | null;
+  model: ProjectListModel | undefined;
+  decisions: ProjectOverviewDecisionMetric;
+  orderingIncomparable: boolean;
+  titleByTaskId: ReadonlyMap<string, string>;
+}): ProjectTopRisk | null {
+  if (!derived || orderingIncomparable) return null;
+  const downstream = downstreamCountsByProvider(model);
+  const taskTitle = (taskId: string | null, fallback: string | null): string | null =>
+    (taskId ? titleByTaskId.get(taskId) : undefined) ?? cleanText(fallback);
+
+  if (model?.freshness.authoritative.status === 'measured') {
+    const attention = derived.tasks.flatMap((task) => {
+      const reason = followUp(task.executionHealth);
+      if (!task.id || !reason || task.status === 'verified') return [];
+      return [{ task, reason } as const];
+    });
+    const urgent = attention.find(({ reason }) => reason === 'recovery') ?? attention[0];
+    if (urgent) {
+      return {
+        kind: 'follow_up',
+        taskId: urgent.task.id,
+        taskTitle: taskTitle(urgent.task.id, urgent.task.title),
+        followUpReason: urgent.reason,
+        downstreamCount: urgent.task.id ? (downstream.get(urgent.task.id) ?? 0) : 0,
+        waitDays: null,
+        decision: null,
+      };
+    }
+  }
+
+  const returned = derived.tasks
+    .filter((task) => task.status === 'returned' && task.id)
+    .sort((left, right) => (downstream.get(right.id ?? '') ?? 0) - (downstream.get(left.id ?? '') ?? 0));
+  if (returned[0]) {
+    const task = returned[0];
+    return {
+      kind: 'returned',
+      taskId: task.id,
+      taskTitle: taskTitle(task.id, task.title),
+      followUpReason: null,
+      downstreamCount: task.id ? (downstream.get(task.id) ?? 0) : 0,
+      waitDays: null,
+      decision: null,
+    };
+  }
+
+  const reviewWaits = derived.waits
+    .filter((wait) => wait.kind === 'review' && wait.task.id)
+    .sort((left, right) => {
+      const downDiff = (downstream.get(right.task.id ?? '') ?? 0) - (downstream.get(left.task.id ?? '') ?? 0);
+      if (downDiff !== 0) return downDiff;
+      return (right.durationDays ?? -1) - (left.durationDays ?? -1);
+    });
+  if (reviewWaits[0]) {
+    const wait = reviewWaits[0];
+    return {
+      kind: 'review',
+      taskId: wait.task.id,
+      taskTitle: taskTitle(wait.task.id, wait.task.title),
+      followUpReason: null,
+      downstreamCount: wait.task.id ? (downstream.get(wait.task.id) ?? 0) : 0,
+      waitDays: wait.durationDays,
+      decision: null,
+    };
+  }
+
+  const stalled = derived.tasks
+    .filter((task) => task.status === 'stalled' && task.id)
+    .sort((left, right) => (downstream.get(right.id ?? '') ?? 0) - (downstream.get(left.id ?? '') ?? 0));
+  if (stalled[0]) {
+    const task = stalled[0];
+    return {
+      kind: 'stalled',
+      taskId: task.id,
+      taskTitle: taskTitle(task.id, task.title),
+      followUpReason: null,
+      downstreamCount: task.id ? (downstream.get(task.id) ?? 0) : 0,
+      waitDays: null,
+      decision: null,
+    };
+  }
+
+  const otherWaits = derived.waits
+    .filter((wait) => wait.kind !== 'decision' && wait.task.id)
+    .sort((left, right) => {
+      const downDiff = (downstream.get(right.task.id ?? '') ?? 0) - (downstream.get(left.task.id ?? '') ?? 0);
+      if (downDiff !== 0) return downDiff;
+      return (right.durationDays ?? -1) - (left.durationDays ?? -1);
+    });
+  if (otherWaits[0]) {
+    const wait = otherWaits[0];
+    return {
+      kind: 'waiting',
+      taskId: wait.task.id,
+      taskTitle: taskTitle(wait.task.id, wait.task.title),
+      followUpReason: null,
+      downstreamCount: wait.task.id ? (downstream.get(wait.task.id) ?? 0) : 0,
+      waitDays: wait.durationDays,
+      decision: null,
+    };
+  }
+
+  const topDecision = decisions.items[0];
+  if (topDecision) {
+    return {
+      kind: 'decision',
+      taskId: topDecision.taskId,
+      taskTitle: taskTitle(topDecision.taskId, topDecision.taskTitle) ?? topDecision.question,
+      followUpReason: null,
+      downstreamCount: topDecision.taskId ? (downstream.get(topDecision.taskId) ?? 0) : 0,
+      waitDays: topDecision.durationDays,
+      decision: topDecision,
+    };
+  }
+
+  return null;
+}
+
+function deriveDeliverability({
+  derived,
+  orderingIncomparable,
+  health,
+  taskCount,
+  verified,
+  review,
+  decisions,
+  topRisk,
+}: {
+  derived: OverviewDerivation | null;
+  orderingIncomparable: boolean;
+  health: ProjectHealth;
+  taskCount: CountDetails<DerivedTask>;
+  verified: CountDetails<DerivedTask>;
+  review: ProjectOverviewReviewMetric;
+  decisions: ProjectOverviewDecisionMetric;
+  topRisk: ProjectTopRisk | null;
+}): ProjectDeliverability {
+  const totalCount = taskCount.count;
+  const verifiedCount = verified.count;
+  if (!derived || orderingIncomparable || totalCount === null || verifiedCount === null || totalCount === 0) {
+    return { status: 'unknown', verifiedCount, totalCount };
+  }
+  const hasBlocker = topRisk !== null
+    || health === 'off'
+    || health === 'risk'
+    || (review.count !== null && review.count > 0)
+    || (decisions.count !== null && decisions.count > 0);
+  if (hasBlocker) {
+    return { status: 'blocked', verifiedCount, totalCount };
+  }
+  if (verifiedCount >= totalCount) {
+    return { status: 'ready', verifiedCount, totalCount };
+  }
+  return { status: 'in_progress', verifiedCount, totalCount };
+}
+
 const PLANE_KEYS = ['report_received', 'authoritative', 'page_read'] as const;
 
 /** Merge the existing overview and overview-model freshness planes without inventing measurements. */
@@ -602,6 +897,30 @@ export function deriveProjectOverview({
     || workstreams.some((stream) => stream.counts === null)
     || usableModel?.freshness.authoritative.status === 'not_measured';
 
+  const historicalWorks = extractHistoricalWorks(overview, usableModel);
+  const titleByTaskId = new Map<string, string>();
+  for (const work of overview?.works ?? []) {
+    const title = cleanText(work.title);
+    if (work.key && title && title !== work.key) titleByTaskId.set(work.key, title);
+  }
+  const topRisk = deriveTopRisk({
+    derived,
+    model: usableModel,
+    decisions,
+    orderingIncomparable,
+    titleByTaskId,
+  });
+  const deliverability = deriveDeliverability({
+    derived,
+    orderingIncomparable,
+    health,
+    taskCount,
+    verified,
+    review,
+    decisions,
+    topRisk,
+  });
+
   return {
     health,
     lead: { id: leadId, name: leadName },
@@ -609,6 +928,9 @@ export function deriveProjectOverview({
     taskCount,
     workstreamCount,
     verdict,
+    deliverability,
+    topRisk,
+    historicalWorks,
     kpis: { verified, claimed, review, decisions },
     workstreams,
     recentUpdates,

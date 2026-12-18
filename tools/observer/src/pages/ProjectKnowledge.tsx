@@ -21,6 +21,7 @@ import { contractGroups } from '../lib/contract-groups';
 import { overviewQueryOptions, readableSourceRef, sourceContentQueryOptions, workSnapshotQueryOptions } from '../lib/queries';
 import { ProjectDocumentLibrary } from './ProjectDocumentLibrary';
 import { ProjectLessonsSection } from './LessonsPage';
+import { projectPath } from '../lib/project-path';
 import { useProjectNavigation } from '../lib/project-navigation';
 import { taskPath } from '../lib/task-path';
 import { useRevocation } from '../lib/revocation';
@@ -114,7 +115,12 @@ function ProjectResources({ project }: { project: string }) {
             unsupportedFallback={<WorkDocumentReferences project={project} filter={draft.trim()} />} />
           {search ? <ProjectLessonsSection project={project} search={search} /> : null}
         </Flex> },
-      { key: 'lessons', label: t('nav.lessons'), children: <ProjectLessonsSection project={project} /> },
+      { key: 'lessons', label: t('nav.lessons'), children: <Flex vertical gap={12}>
+        <Link to={`${projectPath(project)}?tab=acceptance`} className="lessons-knowledge-link" data-testid="knowledge-lessons-results-link">
+          {t('plan.detail.lessonsViewAcceptance')}
+        </Link>
+        <ProjectLessonsSection project={project} />
+      </Flex> },
       { key: 'confirmations', label: t('knowledge.confirmations'), children: <ProjectQuestions project={project} confirmedOnly /> },
     ]} />
   </div>;

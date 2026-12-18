@@ -444,3 +444,87 @@ button.project-activity-control:focus-visible {
 .project-stats summary:hover {
   color: var(--craft-color-accent);
 }
+
+.project-deliverability-banner {
+  display: grid;
+  justify-items: start;
+  gap: var(--ant-padding-xs);
+  width: 100%;
+  margin-top: var(--ant-padding-xxs);
+  padding: var(--ant-padding-xs) var(--ant-padding-sm);
+  border: var(--ant-line-width) solid var(--craft-color-hairline);
+  border-radius: var(--craft-radius-card);
+  background: var(--craft-color-raised);
+}
+
+.project-deliverability-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ant-padding-xs);
+}
+
+.project-deliverability-progress {
+  font-size: var(--ant-font-size-sm);
+  line-height: var(--craft-leading-tight);
+  color: var(--craft-color-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.project-deliverability-risk {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--ant-padding-xxs) var(--ant-padding-xs);
+  max-width: 100%;
+}
+
+.project-top-risk-label {
+  font-size: var(--ant-font-size-sm);
+  line-height: var(--craft-leading-tight);
+  color: var(--craft-color-muted);
+}
+
+.project-top-risk-btn {
+  text-align: start;
+}
+
+.project-top-risk-clear {
+  font-size: var(--ant-font-size-sm);
+  line-height: var(--craft-leading-tight);
+  color: var(--craft-color-positive);
+}
+
+.project-historical-panel {
+  padding: var(--ant-padding-md) var(--ant-padding-lg);
+  border-top: var(--ant-line-width) solid var(--craft-color-hairline);
+  background: color-mix(in srgb, var(--craft-color-raised) 35%, transparent);
+}
+
+.project-historical-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--ant-padding-xs) var(--ant-padding-sm);
+  margin-bottom: var(--ant-padding-xs);
+}
+
+.project-historical-title-group {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--ant-padding-xs);
+}
+
+.project-historical-title-group h2 {
+  margin: 0;
+  font-size: var(--ant-font-size);
+  line-height: var(--craft-leading-body);
+  font-weight: var(--ant-font-weight-strong);
+}
+
+.project-historical-search {
+  width: 240px;
+  max-width: 100%;
+}

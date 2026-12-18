@@ -25,6 +25,7 @@ import type {
 } from '../../lib/types';
 import type { GoalProgress } from './goal-progress';
 import type { ProjectListModel } from './project-list-model';
+import { extractHistoricalWorks, type HistoricalWorkEntry } from './project-overview-model';
 
 export const WORK_PLAN_FILTERS = ['all', 'open', 'review', 'claimed', 'done'] as const;
 export type WorkPlanFilterId = (typeof WORK_PLAN_FILTERS)[number];
@@ -84,6 +85,7 @@ export interface WorkPlanGroup {
 
 export interface WorkPlanModel {
   allTasks: WorkPlanTaskRow[];
+  historicalWorks: HistoricalWorkEntry[];
   filters: Record<WorkPlanFilterId, CountDetails<WorkPlanTaskRow>>;
   groups: WorkPlanGroup[];
   visibleGroups: WorkPlanGroup[];
@@ -462,8 +464,14 @@ export function deriveWorkPlan({
       ? usableModel.freshness.authoritative.status === 'not_measured'
       : overview?.freshness.authoritative.status === 'not_measured');
 
+  const allHistorical = extractHistoricalWorks(overview, usableModel);
+  const historicalWorks = normalizedStreamFilter
+    ? allHistorical.filter((item) => item.workstreamId === normalizedStreamFilter)
+    : allHistorical;
+
   return {
     allTasks,
+    historicalWorks,
     filters,
     groups,
     visibleGroups,

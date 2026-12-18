@@ -5,7 +5,7 @@ import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useLocation, useSearchParams } from 'react-router';
 import { EmptyState, PageHeader } from '../components/display';
-import { LessonCardList } from '../components/LessonCardList';
+import { LessonCardList, type EnrichedLessonItem, type LessonOutcomeBreakdown } from '../components/LessonCardList';
 import { ObservationForbidden } from '../components/states';
 import { readableNarrative } from '../core/observation';
 import { ApiError, isAuthError } from '../lib/api';
@@ -29,11 +29,63 @@ const limitRead = pLimit(4);
 type LessonRead = { workId: string | null; cursor: string | null };
 type LessonPosition = { offset: number; continuations: LessonRead[] };
 
-function visibleLesson(item: LessonItem, language: string, source?: string): LessonItem {
-  if (item.status === 'revoked' || item.state === 'revoked') {
-    return { lesson_id: item.lesson_id, stage: item.stage, status: 'revoked' };
+function finiteCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
+}
+
+function sanitizeOutcomes(raw: unknown): LessonOutcomeBreakdown | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  const passed = finiteCount(record.passed);
+  const verified = finiteCount(record.verified);
+  const failed = finiteCount(record.failed);
+  const unknown = finiteCount(record.unknown);
+  if (passed === undefined && verified === undefined && failed === undefined && unknown === undefined) {
+    return undefined;
   }
-  const text = (value?: string | null) => value ? readableNarrative(value, language) ?? undefined : undefined;
+  return { passed, verified, failed, unknown };
+}
+
+function sanitizeAffectedTitles(raw: Record<string, unknown>, language: string): string[] | undefined {
+  const candidates: string[] = [];
+  if (Array.isArray(raw.affected_work_titles)) {
+    for (const entry of raw.affected_work_titles) {
+      if (typeof entry === 'string') candidates.push(entry);
+    }
+  }
+  if (Array.isArray(raw.affected_works)) {
+    for (const entry of raw.affected_works) {
+      if (entry && typeof entry === 'object' && typeof (entry as { title?: unknown }).title === 'string') {
+        candidates.push((entry as { title: string }).title);
+      }
+    }
+  }
+  const clean = [...new Set(
+    candidates
+      .map((entry) => readableNarrative(entry.trim(), language))
+      .filter((entry): entry is string => Boolean(entry)),
+  )];
+  return clean.length > 0 ? clean : undefined;
+}
+
+export function visibleLesson(item: LessonItem, language: string, source?: string): EnrichedLessonItem {
+  const raw = item as unknown as Record<string, unknown>;
+  const text = (value?: unknown) => typeof value === 'string' && value.trim()
+    ? readableNarrative(value.trim(), language) ?? undefined
+    : undefined;
+  if (item.status === 'revoked' || item.state === 'revoked') {
+    const affectedTitles = sanitizeAffectedTitles(raw, language);
+    const affectedCount = finiteCount(raw.affected_work_count)
+      ?? (Array.isArray(raw.affected_works) ? raw.affected_works.length : undefined);
+    return {
+      lesson_id: item.lesson_id,
+      stage: item.stage,
+      status: 'revoked',
+      revocation_reason: text(raw.revocation_reason),
+      affected_work_count: affectedCount,
+      affected_work_titles: affectedTitles,
+    };
+  }
   return {
     lesson_id: item.lesson_id, stage: item.stage,
     title: text(item.content?.title ?? item.title),
@@ -43,7 +95,14 @@ function visibleLesson(item: LessonItem, language: string, source?: string): Les
     source_title: text(item.source_title ?? source),
     author: { display_name: text(item.author?.display_name) },
     recheck_required: item.recheck_required, recheck_reason: text(item.recheck_reason),
-    not_applicable_count: item.not_applicable_count, disposition: text(item.disposition),
+    suspended: raw.suspended === true,
+    not_applicable_count: finiteCount(item.not_applicable_count),
+    adopted_count: finiteCount(raw.adopted_count),
+    adjusted_count: finiteCount(raw.adjusted_count),
+    display_count: finiteCount(raw.display_count),
+    passed_count: finiteCount(raw.passed_count),
+    outcomes: sanitizeOutcomes(raw.outcomes),
+    disposition: text(item.disposition),
   };
 }
 
@@ -85,7 +144,7 @@ function LessonResults({ project, works, incomplete, search }: {
       };
     }),
   });
-  const seen = new Map<string, LessonItem>();
+  const seen = new Map<string, EnrichedLessonItem>();
   const next: LessonRead[] = [];
   const denied: Array<string | null> = [];
   const failures: number[] = [];
@@ -136,12 +195,20 @@ function LessonResults({ project, works, incomplete, search }: {
   const needle = search.toLowerCase();
   const visible = [...seen.values()].filter((item) => {
     if (selected !== null) return item.lesson_id === selected;
-    return !needle || [item.title, item.applicable_when, item.not_applicable_when, item.result,
+    if (!needle) return true;
+    if (item.status === 'revoked') return false;
+    return [item.title, item.applicable_when, item.not_applicable_when, item.result,
       item.source_title, item.author?.display_name, item.disposition, item.recheck_reason]
       .some((value) => value?.toLowerCase().includes(needle));
   });
   const available = visible.filter((item) => item.status !== 'revoked');
-  const withdrawnCount = visible.length - available.length;
+  const withdrawn = visible.filter((item) => item.status === 'revoked');
+  const withdrawnCount = withdrawn.length;
+  const withdrawnDetails = withdrawn.filter((item) =>
+    Boolean(item.revocation_reason)
+    || Boolean(item.affected_work_titles?.length)
+    || (typeof item.affected_work_count === 'number' && item.affected_work_count > 0),
+  );
   const paged = previous.length > 0 || hasNext;
   const complete = !paged && !incomplete && !unsupported && !loading && !failures.length && !denied.length;
 
@@ -162,10 +229,26 @@ function LessonResults({ project, works, incomplete, search }: {
     {unsupported ? <Typography.Text data-testid="lessons-list-unavailable">{t('plan.detail.lessonsUnavailable')}</Typography.Text> : null}
     {incomplete ? <Typography.Text type="warning">{t('projectResources.partial')}</Typography.Text> : null}
     {available.length > 0 ? <LessonCardList items={available} testId="lessons-page-list" /> : null}
-    {withdrawnCount > 0 ? <aside className="lessons-withdrawn">
+    {withdrawnCount > 0 ? <aside className="lessons-withdrawn" data-testid="lessons-withdrawn">
       <span>{t('plan.detail.lessonsWithdrawnTitle')}</span>
       {withdrawnCount > 1 ? <span>{t('plan.detail.lessonsCount', { count: withdrawnCount })}</span> : null}
       <p>{t('plan.detail.lessonsWithdrawnNote')}</p>
+      {withdrawnDetails.length > 0 ? (
+        <ul className="lessons-withdrawn-details" data-testid="lessons-withdrawn-details">
+          {withdrawnDetails.map((item) => (
+            <li key={item.lesson_id}>
+              {item.revocation_reason ? (
+                <span>{t('plan.detail.lessonsRevocationReason', { reason: item.revocation_reason })}</span>
+              ) : null}
+              {item.affected_work_titles && item.affected_work_titles.length > 0 ? (
+                <span>{t('plan.detail.lessonsAffectedWorks', { works: item.affected_work_titles.join(t('common.listSeparator')) })}</span>
+              ) : typeof item.affected_work_count === 'number' && item.affected_work_count > 0 ? (
+                <span>{t('plan.detail.lessonsAffectedWorkCount', { count: item.affected_work_count })}</span>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      ) : null}
     </aside> : null}
     {loading ? <span role="status">{t('common.loading')}</span> : null}
     {complete && !visible.length ? <Typography.Text data-testid="lessons-list-empty">
@@ -233,7 +316,10 @@ export function LessonsPage() {
         action={<Button onClick={() => void projects.refetch()}>{t('knowledge.retry')}</Button>} />
       : project !== null && !available.some((entry) => entry.key === project) ? <ObservationForbidden />
       : project ? <>
-        <Link to={`${projectPath(project)}?tab=knowledge`} className="lessons-knowledge-link">{t('plan.detail.lessonsViewKnowledge')}</Link>
+        <div className="lessons-nav-links">
+          <Link to={`${projectPath(project)}?tab=knowledge`} className="lessons-knowledge-link">{t('plan.detail.lessonsViewKnowledge')}</Link>
+          <Link to={`${projectPath(project)}?tab=acceptance`} className="lessons-knowledge-link">{t('plan.detail.lessonsViewAcceptance')}</Link>
+        </div>
         <ProjectLessonsSection key={project} project={project} />
       </> : available.length ? <>
         <Typography.Text>{t('projectResources.chooseProject')}</Typography.Text>

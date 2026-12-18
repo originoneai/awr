@@ -409,13 +409,15 @@ function ProgressTab({
     if (onRetry) onRetry();
     else void query.refetch();
   };
-  const delivery = finished && data.work_id
+  const mergedConfirmed = data.observation?.collaboration?.integration?.state === 'confirmed';
+  const delivery = (finished || mergedConfirmed) && data.work_id
     ? <TaskDeliverySummary project={project} workId={data.work_id} snapshot={data} /> : null;
   return (
     <div className="work-detail-overview">
       {finished ? delivery : focus?.loading ? <Spin /> : focus && (!currentWaits?.length || focus.waits.length > 0 || data.observation?.execution_health?.wait_review_due) ? (
         <TaskFocus facts={focus} input={overview} snapshot={data} project={project} />
       ) : null}
+      {!finished && mergedConfirmed ? delivery : null}
       {waits && currentWaits?.length
         ? <StructuredWaitsSection waits={{ ...waits, items: currentWaits }} /> : null}
       <div className="work-detail-body">

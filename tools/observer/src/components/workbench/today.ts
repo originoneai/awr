@@ -5,6 +5,13 @@ import type { WorkSuggestions } from './today-queries';
 
 export const SECTIONS = ['decide', 'continue', 'waiting'] as const;
 export type Section = (typeof SECTIONS)[number];
+export type TopPriorityReason = 'urgent_decision' | 'recovery' | 'resume' | 'returned';
+
+export interface TodayTopPriority {
+  item: TodayItem;
+  section: Section;
+  reason: TopPriorityReason;
+}
 type PendingKind = 'decision' | 'review' | 'handoff' | 'plan-approval' | 'lesson-confirmation';
 type NextStep = 'resume' | 'assigned' | 'available' | 'active' | 'revise' | 'recovery'
   | 'admission' | 'context' | 'blocked' | 'handover' | 'external' | 'submitted';
@@ -101,6 +108,41 @@ function rank(item: TodayItem) {
   if (item.next === 'available') return 3;
   if (item.next === 'assigned') return 2;
   return 1;
+}
+
+function selectTopPriority(sections: Record<Section, TodayItem[]>): TodayTopPriority | null {
+  const urgentDecision = sections.decide.find((item) => item.questions.some((question) => question.kind === 'decision'))
+    ?? sections.decide[0];
+  if (urgentDecision) {
+    return { item: urgentDecision, section: 'decide', reason: 'urgent_decision' };
+  }
+
+  const allItems: Array<{ item: TodayItem; section: Section }> = [
+    ...sections.continue.map((item) => ({ item, section: 'continue' as const })),
+    ...sections.waiting.map((item) => ({ item, section: 'waiting' as const })),
+  ];
+  const recovery = allItems.find(({ item }) =>
+    item.next === 'recovery' || item.attention === 'recovery' || item.attention === 'reassessment_required',
+  );
+  if (recovery) {
+    return { ...recovery, reason: 'recovery' };
+  }
+
+  const resumable = sections.continue.find((item) =>
+    item.next === 'resume' || item.next === 'active' || item.next === 'assigned',
+  );
+  if (resumable) {
+    return { item: resumable, section: 'continue', reason: 'resume' };
+  }
+
+  const returned = allItems.find(({ item }) =>
+    item.next === 'revise' || item.attention === 'review_returned' || item.attention === 'repeated_return',
+  );
+  if (returned) {
+    return { ...returned, reason: 'returned' };
+  }
+
+  return null;
 }
 
 export function buildToday(projects: TodayProject[]) {
@@ -269,5 +311,6 @@ export function buildToday(projects: TodayProject[]) {
     sections[section].sort((a, b) => rank(a) - rank(b)
       || (b.reportedAt ?? b.savedAt ?? 0) - (a.reportedAt ?? a.savedAt ?? 0));
   }
-  return { sections, partial, missingIdentity, stale };
+  const topPriority = selectTopPriority(sections);
+  return { sections, topPriority, partial, missingIdentity, stale };
 }

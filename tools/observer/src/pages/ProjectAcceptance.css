@@ -342,6 +342,81 @@
   overflow-wrap: anywhere;
 }
 
+.acceptance-req-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--ant-padding-md);
+  margin-bottom: var(--ant-padding-md);
+  padding: var(--ant-padding-md);
+  border: var(--ant-line-width) solid var(--craft-color-hairline);
+  border-radius: var(--craft-radius-panel);
+  background: var(--craft-color-surface);
+}
+
+.acceptance-req-col {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-xs);
+}
+
+.acceptance-req-heading {
+  display: flex;
+  align-items: center;
+  gap: var(--ant-padding-xs);
+  margin: 0;
+  font-size: var(--ant-font-size);
+  line-height: var(--craft-leading-body);
+  font-weight: var(--ant-font-weight-strong);
+  color: var(--craft-color-ink);
+}
+
+.acceptance-req-count {
+  color: var(--craft-color-muted);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.acceptance-req-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ant-padding-xs);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.acceptance-req-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--ant-padding-xxs) var(--ant-padding-xs);
+}
+
+.acceptance-req-item-btn {
+  text-align: start;
+}
+
+.acceptance-applied-lessons {
+  margin-top: var(--ant-padding-lg);
+}
+
+.acceptance-lessons-note {
+  margin: 0;
+  border-top: 0;
+  border-bottom: var(--ant-line-width) solid var(--craft-color-hairline);
+}
+
+.acceptance-lessons-body {
+  padding: var(--ant-padding-xs) var(--ant-padding-md);
+}
+
+@media (max-width: 899px) {
+  .acceptance-req-summary {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .acceptance-detail .ant-card .ant-card-head-title {
   white-space: normal;
   overflow-wrap: anywhere;

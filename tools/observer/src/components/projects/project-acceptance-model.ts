@@ -94,8 +94,38 @@ export interface ProjectAcceptanceCoverage {
   hasUnknownFacts: boolean;
 }
 
+export type MissingRequirementReason =
+  | 'check_failed'
+  | 'review_rejected'
+  | 'review_open'
+  | 'unverified'
+  | 'not_submitted';
+
+export interface VerifiedRequirementItem {
+  workKey: string;
+  workTitle: string;
+  criterion: string;
+  status: 'verified';
+  reason: 'approved';
+}
+
+export interface MissingRequirementItem {
+  workKey: string;
+  workTitle: string;
+  criterion: string;
+  status: 'missing';
+  reason: MissingRequirementReason;
+}
+
+export interface AcceptanceRequirementsSummary {
+  verified: VerifiedRequirementItem[];
+  missing: MissingRequirementItem[];
+  unsubmittedWorks: Array<{ workKey: string; rawTitle: string }>;
+}
+
 export interface ProjectAcceptanceModel {
   rows: AcceptanceOutcomeRow[];
+  requirements: AcceptanceRequirementsSummary;
   counts: {
     total: CountDetails<AcceptanceOutcomeRow>;
     approved: CountDetails<AcceptanceOutcomeRow>;
@@ -361,6 +391,9 @@ export function deriveProjectAcceptance({
   let roundsFailed = 0;
 
   const rows: AcceptanceOutcomeRow[] = [];
+  const verifiedRequirements: VerifiedRequirementItem[] = [];
+  const missingRequirements: MissingRequirementItem[] = [];
+  const unsubmittedWorks: Array<{ workKey: string; rawTitle: string }> = [];
 
   for (const work of visibleWorks) {
     const status = snapshotStatusByKey.get(work.key) ?? 'loading';
@@ -375,7 +408,23 @@ export function deriveProjectAcceptance({
       continue;
     }
 
-    if (!hasDeliveredOutcome(snapshot)) continue;
+    const contractCriteria = (snapshot.visible_contract?.acceptance ?? snapshot.published_contract?.acceptance ?? [])
+      .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+      .map((entry) => entry.trim());
+
+    if (!hasDeliveredOutcome(snapshot)) {
+      unsubmittedWorks.push({ workKey: work.key, rawTitle: work.title });
+      for (const criterion of contractCriteria) {
+        missingRequirements.push({
+          workKey: work.key,
+          workTitle: work.title,
+          criterion,
+          status: 'missing',
+          reason: 'not_submitted',
+        });
+      }
+      continue;
+    }
 
     const collab = snapshot.observation?.collaboration;
     const currentRoundId = cleanText(collab?.review?.id);
@@ -449,6 +498,71 @@ export function deriveProjectAcceptance({
 
     const integration = deriveIntegration(snapshot);
 
+    const checks = deriveChecks(snapshot);
+    const hasFailedCheck = checks.some((check) => check.outcome === 'failed');
+    const evidence = snapshot.acceptance_evidence;
+    if (evidence?.status === 'provided' && Array.isArray(evidence.items) && evidence.items.length > 0) {
+      for (const item of evidence.items) {
+        const criterionText = cleanText(item.criterion);
+        if (!criterionText) continue;
+        const supported = evidence.candidate_current === true
+          && evidence.review_current_candidate === true
+          && evidence.review_state === 'approved'
+          && !evidence.facts_truncated
+          && item.status === 'supported';
+        if (supported) {
+          verifiedRequirements.push({
+            workKey: work.key,
+            workTitle: work.title,
+            criterion: criterionText,
+            status: 'verified',
+            reason: 'approved',
+          });
+        } else {
+          missingRequirements.push({
+            workKey: work.key,
+            workTitle: work.title,
+            criterion: criterionText,
+            status: 'missing',
+            reason: item.status === 'failed'
+              ? 'check_failed'
+              : reviewState === 'rejected'
+                ? 'review_rejected'
+                : reviewState === 'open'
+                  ? 'review_open'
+                  : 'unverified',
+          });
+        }
+      }
+    } else if (contractCriteria.length > 0) {
+      const criteriaVerified = reviewState === 'approved' && !hasFailedCheck && !orderingIncomparable;
+      for (const criterion of contractCriteria) {
+        if (criteriaVerified) {
+          verifiedRequirements.push({
+            workKey: work.key,
+            workTitle: work.title,
+            criterion,
+            status: 'verified',
+            reason: 'approved',
+          });
+        } else {
+          missingRequirements.push({
+            workKey: work.key,
+            workTitle: work.title,
+            criterion,
+            status: 'missing',
+            reason: hasFailedCheck
+              ? 'check_failed'
+              : reviewState === 'rejected'
+                ? 'review_rejected'
+                : reviewState === 'open'
+                  ? 'review_open'
+                  : 'unverified',
+          });
+        }
+      }
+    }
+
     rows.push({
       workKey: work.key,
       workstreamId: work.workstream_id,
@@ -456,7 +570,7 @@ export function deriveProjectAcceptance({
       ownerName: owner.name,
       hasClosureRecord: Boolean(cleanText(snapshot.observation?.runtime?.selected_completion_id)),
       version: deriveVersion(snapshot),
-      checks: deriveChecks(snapshot),
+      checks,
       latestReview: {
         roundId: currentRoundId ?? cleanText(latestRound?.round_id),
         roundIndex,
@@ -538,6 +652,11 @@ export function deriveProjectAcceptance({
 
   return {
     rows,
+    requirements: {
+      verified: verifiedRequirements,
+      missing: missingRequirements,
+      unsubmittedWorks,
+    },
     counts: {
       total: makeCountDetails(rows, countsComplete, countReason),
       approved: makeCountDetails(approvedRows, breakdownComplete, countReason),

@@ -59,8 +59,11 @@ describe('My work uses the current business object as its unit', () => {
     const { container } = renderFrame(input);
     const groups = screen.getAllByRole('heading', { level: 2 });
     expect(groups.map((element) => element.textContent)).toEqual(language === 'zh-CN'
-      ? ['等我决定', '可以继续', '还在等待']
-      : ['Needs my decision', 'Work I can continue', 'Still waiting']);
+      ? ['最优先处理', '等我决定', '可以继续', '还在等待']
+      : ['Top priority now', 'Needs my decision', 'Work I can continue', 'Still waiting']);
+    const hero = screen.getByTestId('workbench-top-priority');
+    expect(hero.getAttribute('data-priority-reason')).toBe('urgent_decision');
+    expect(hero.textContent).toContain('Which synthetic option should be used?');
     expect(screen.getByText('Which synthetic option should be used?')).toBeTruthy();
     expect(screen.getByText('The next synthetic task can continue.')).toBeTruthy();
     expect(screen.getAllByText('Synthetic mine-decision')).toHaveLength(1);
@@ -237,7 +240,8 @@ describe('My work uses the current business object as its unit', () => {
       tasks: complete([startedTask('guide'), baseTask('example', { ownerPersonId: 'person-c' })]),
       decisions: complete([decision('guide')]), dependencies: complete([dependency('guide', 'example')]),
     });
-    expect(screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent)).toEqual(['等我决定']);
+    expect(screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent)).toEqual(['最优先处理']);
+    expect(screen.getByTestId('workbench-top-priority').getAttribute('data-priority-reason')).toBe('urgent_decision');
     expect(screen.getByText('Synthetic guide')).toBeTruthy();
     expect(document.body.textContent).toContain('Synthetic example');
   });
@@ -258,13 +262,73 @@ describe('My work uses the current business object as its unit', () => {
     const user = userEvent.setup();
     const tasks = Array.from({ length: 7 }, (_, i) => baseTask('item-' + i));
     renderFrame({ tasks: complete(tasks) }, tasks.map((task) => suggestion(task.id!, 'owned_by_me', 'resume')));
-    expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(4);
-    const more = screen.getByRole('button', { name: '再显示 3 项' });
+    // 1 item promoted into Top-1 Priority Hero + 4 visible in continue section = 5 visible headings.
+    expect(screen.getByTestId('workbench-top-priority').getAttribute('data-priority-reason')).toBe('resume');
+    expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(5);
+    const more = screen.getByRole('button', { name: '再显示 2 项' });
     await user.click(more);
     expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(7);
     expect(screen.getByTestId('location').getAttribute('data-path')).toBe('/workbench?scope=demo&more=continue');
     expect(document.activeElement).toBe(more);
     await user.keyboard('{Enter}');
-    expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(4);
+    expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(5);
+  });
+
+  it('computes deterministic topPriority precedence: urgent decision > recovery > resume > returned', () => {
+    const returnedTask = startedTask('ret', { title: 'Fix cancellation bug' });
+    const resumeTask = baseTask('res', { title: 'Continue billing integration' });
+    const recoveryTask = startedTask('rec', {
+      title: 'Check interrupted sync',
+      report: { completed: false, reportedAtUnixMs: WORKBENCH_NOW - 60_000 },
+      executionHealth: { state: 'recovery', needs_attention: true, wait_review_due: false, wait_since_unix_ms: null },
+    });
+    const decisionTask = baseTask('dec', { title: 'Confirm rollout window' });
+
+    const onlyReturned = buildToday([project({
+      tasks: complete([returnedTask]),
+      reviewRounds: complete([reviewRound('ret', 'rejected')]),
+    })]);
+    expect(onlyReturned.topPriority?.reason).toBe('returned');
+    expect(onlyReturned.topPriority?.item.taskId).toBe('ret');
+
+    const withResume = buildToday([project({
+      tasks: complete([returnedTask, resumeTask]),
+      reviewRounds: complete([reviewRound('ret', 'rejected')]),
+    }, [suggestion('res', 'owned_by_me', 'resume')])]);
+    expect(withResume.topPriority?.reason).toBe('resume');
+    expect(withResume.topPriority?.item.taskId).toBe('res');
+
+    const withRecovery = buildToday([project({
+      tasks: complete([returnedTask, resumeTask, recoveryTask]),
+      reviewRounds: complete([reviewRound('ret', 'rejected')]),
+    }, [suggestion('res', 'owned_by_me', 'resume')])]);
+    expect(withRecovery.topPriority?.reason).toBe('recovery');
+    expect(withRecovery.topPriority?.item.taskId).toBe('rec');
+
+    const withDecision = buildToday([project({
+      tasks: complete([returnedTask, resumeTask, recoveryTask, decisionTask]),
+      decisions: complete([decision('dec', { id: 'D-1', question: 'Approve rollout?' })]),
+      reviewRounds: complete([reviewRound('ret', 'rejected')]),
+    }, [suggestion('res', 'owned_by_me', 'resume')])]);
+    expect(withDecision.topPriority?.reason).toBe('urgent_decision');
+    expect(withDecision.topPriority?.item.taskId).toBe('dec');
+  });
+
+  it.each(['zh-CN', 'en-US'] as const)('shows clear upstream owner and notification expectation on waiting items in %s without action controls', async (language) => {
+    await i18n.changeLanguage(language);
+    const { container } = renderFrame({
+      tasks: complete([
+        startedTask('checkout', { title: 'Checkout page wiring' }),
+        baseTask('api', { title: 'API confirmation', ownerPersonId: 'person-c' }),
+      ]),
+      dependencies: complete([dependency('checkout', 'api', { what: 'API confirmation' })]),
+    });
+    expect(screen.queryByTestId('workbench-top-priority')).toBeNull();
+    const notify = screen.getByTestId('obs-today-wait-notify');
+    expect(notify.textContent).toContain(language === 'zh-CN' ? '完成后会提醒你' : 'We will notify you once ready');
+    expect(container.textContent).toContain('Owner Three');
+    expect(container.querySelectorAll('button')).toHaveLength(0);
+    expect(container.textContent).not.toMatch(/认领|接单|复制|Claim|Copy/);
+    expect(findForbiddenVisibleText(defaultVisibleText(container))).toEqual([]);
   });
 });

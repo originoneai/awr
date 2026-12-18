@@ -1,4 +1,6 @@
-use awr_core::{Error, Result, now_millis};
+use awr_core::{
+    Error, GapResolution, ProposalStatus, Result, WorkStatus, now_millis, public_summary,
+};
 use awr_store::Store;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,6 +22,19 @@ pub enum ProjectState {
     Connected,
     Discovered,
     Attention,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalProjectProgress {
+    pub total_works: usize,
+    pub completed_works: usize,
+    pub in_progress_works: usize,
+    pub blocked_works: usize,
+    pub ready_works: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_work_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +64,14 @@ pub struct LocalProject {
     /// registered on use, does not have it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub registered: bool,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub recent_progress: Option<LocalProjectProgress>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub pending_decisions_count: Option<usize>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<i64>,
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub offline_cutoff_at: Option<i64>,
 }
 
 fn available() -> bool {
@@ -299,6 +322,10 @@ pub fn inspect(root: &Path) -> Result<LocalProject> {
         intake_requested: false,
         issue: None,
         registered: false,
+        recent_progress: None,
+        pending_decisions_count: None,
+        last_synced_at: None,
+        offline_cutoff_at: None,
     };
     if !crate::team::refresh(&mut entry) && entry.root.join(".awr").exists() {
         match open_project_metadata_store(&entry.root.join(".awr/state.db"))
@@ -489,6 +516,171 @@ pub fn register(dir: &Path, root: &Path) -> Result<LocalProject> {
     Ok(record(dir, vec![entry], true)?.remove(0))
 }
 
+const MAX_DECISION_SCAN_WORKS: usize = 200;
+
+fn sanitized_text(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    public_summary(trimmed, max_chars)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn summarize_personal_store(
+    store: &Store,
+    project: &awr_core::Project,
+) -> (Option<LocalProjectProgress>, Option<usize>) {
+    let Ok(works) = store.work_items(project.id) else {
+        return (None, None);
+    };
+    let active: Vec<_> = works
+        .iter()
+        .filter(|w| !w.item.archived && w.item.status != WorkStatus::Cancelled)
+        .collect();
+
+    let mut completed_works = 0usize;
+    let mut in_progress_works = 0usize;
+    let mut blocked_works = 0usize;
+    let mut ready_works = 0usize;
+    let mut primary_in_progress = None;
+    let mut primary_blocked = None;
+    let mut primary_ready = None;
+
+    for w in &active {
+        match w.item.status {
+            WorkStatus::Completed => completed_works += 1,
+            WorkStatus::InProgress | WorkStatus::Claimed => {
+                in_progress_works += 1;
+                if primary_in_progress.is_none() {
+                    primary_in_progress = Some(*w);
+                }
+            }
+            WorkStatus::Blocked => {
+                blocked_works += 1;
+                if primary_blocked.is_none() {
+                    primary_blocked = Some(*w);
+                }
+            }
+            WorkStatus::Ready => {
+                ready_works += 1;
+                if primary_ready.is_none() {
+                    primary_ready = Some(*w);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let primary = primary_in_progress.or(primary_blocked).or(primary_ready);
+    let active_work_title = primary.and_then(|w| sanitized_text(&w.item.title, 120));
+    let summary = primary.and_then(|w| {
+        sanitized_text(&w.item.next_action, 160).or_else(|| sanitized_text(&w.item.summary, 160))
+    });
+
+    let recent_progress = if active.is_empty() {
+        None
+    } else {
+        Some(LocalProjectProgress {
+            total_works: active.len(),
+            completed_works,
+            in_progress_works,
+            blocked_works,
+            ready_works,
+            active_work_title,
+            summary,
+        })
+    };
+
+    let mut pending_decisions = store
+        .proposals(project.id, Some(ProposalStatus::Draft), 100)
+        .map(|items| items.len())
+        .unwrap_or(0)
+        + store
+            .proposals(project.id, Some(ProposalStatus::Ready), 100)
+            .map(|items| items.len())
+            .unwrap_or(0);
+
+    for w in active
+        .iter()
+        .filter(|w| w.item.status != WorkStatus::Completed)
+        .take(MAX_DECISION_SCAN_WORKS)
+    {
+        let open_choice_gaps = store
+            .gap_status(project.id, &w.item.meta.external_key, None)
+            .map(|status| {
+                status
+                    .gaps
+                    .iter()
+                    .filter(|gap| {
+                        gap.state == "open" && gap.resolution == GapResolution::AuthorizedChoice
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        if open_choice_gaps > 0 {
+            pending_decisions += open_choice_gaps;
+            continue;
+        }
+        let user_wait_blocker = w
+            .item
+            .blocker
+            .as_deref()
+            .is_some_and(|text| text.to_ascii_lowercase().contains("waiting_for_user"));
+        if user_wait_blocker
+            || (w.item.status == WorkStatus::Blocked
+                && w.item
+                    .blocker
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty()))
+        {
+            pending_decisions += 1;
+        }
+    }
+
+    (recent_progress, Some(pending_decisions))
+}
+
+fn validate_and_summarize(entry: &mut LocalProject) -> Result<()> {
+    if entry.team || crate::team::bound(&entry.root) {
+        entry.recent_progress = None;
+        entry.pending_decisions_count = None;
+        return Err(crate::team::personal_access_error());
+    }
+    if is_temporary_session_directory(&entry.root) {
+        return Err(Error::InvalidInput(
+            "Temporary agent session directories are excluded from Project Hub.".into(),
+        ));
+    }
+    if awr_source::is_redundant_linked_worktree(&entry.root) {
+        return Err(Error::SourceConflict(
+            "Linked Git worktrees share their parent repository AWR project.".into(),
+        ));
+    }
+    if entry.root.canonicalize()? != entry.root {
+        return Err(Error::SourceConflict(
+            "registered project directory changed".into(),
+        ));
+    }
+    let expected = entry
+        .project_id
+        .as_deref()
+        .ok_or_else(|| Error::NotFound("project awaits AWR intake".into()))?;
+    let store = open_project_metadata_store(&entry.root.join(".awr/state.db"))?;
+    let project = store.project_by_root(&entry.root)?;
+    if project.id.to_string() != expected {
+        return Err(Error::SourceConflict(
+            "registered project identity changed".into(),
+        ));
+    }
+    let (progress, pending_decisions) = summarize_personal_store(&store, &project);
+    entry.recent_progress = progress;
+    entry.pending_decisions_count = pending_decisions;
+    Ok(())
+}
+
 pub(crate) fn validate(entry: &LocalProject) -> Result<()> {
     if entry.team || crate::team::bound(&entry.root) {
         return Err(crate::team::personal_access_error());
@@ -634,8 +826,15 @@ pub fn list(dir: &Path) -> Result<Vec<LocalProject>> {
             continue;
         }
         entry.available = if entry.project_id.is_some() {
-            validate(entry).is_ok()
+            let ok = validate_and_summarize(entry).is_ok();
+            if !ok {
+                entry.recent_progress = None;
+                entry.pending_decisions_count = None;
+            }
+            ok
         } else {
+            entry.recent_progress = None;
+            entry.pending_decisions_count = None;
             entry
                 .root
                 .canonicalize()
@@ -674,7 +873,9 @@ pub fn get(dir: &Path, key: &str) -> Result<LocalProject> {
         .into_iter()
         .find(|p| p.key == key)
         .ok_or_else(|| Error::NotFound("registered local project".into()))?;
-    crate::team::refresh(&mut entry);
+    if !crate::team::refresh(&mut entry) && entry.project_id.is_some() {
+        let _ = validate_and_summarize(&mut entry);
+    }
     Ok(entry)
 }
 
@@ -1208,5 +1409,90 @@ mod tests {
         assert_eq!(runtime_entries(), before);
         assert!(resolve(&fixture.dir(), &entry.key, &[]).is_ok());
         assert_eq!(runtime_entries(), before);
+    }
+
+    #[test]
+    fn personal_hub_entries_surface_progress_and_pending_decisions_without_fencing_regression() {
+        let fixture = Fixture::new();
+        let root = fixture.project("personal-hub");
+        let dir = fixture.dir();
+        let source_path = root.join("work-ledger.yaml");
+        let source_text = "\
+work_items:
+  - id: W-1
+    title: Build search index
+    status: completed
+    next_action: Done
+  - id: W-2
+    title: Wire payment retry
+    status: in_progress
+    next_action: Finish integration tests
+  - id: W-3
+    title: Confirm refund cutoff
+    status: blocked
+    blocker: \"waiting_for_user: approve 30-day refund window\"
+    next_action: Wait for owner choice
+  - id: W-4
+    title: Retired prototype
+    status: cancelled
+    next_action: None
+";
+        std::fs::write(&source_path, source_text).unwrap();
+        let manifest = awr_source::Manifest::parse(
+            "[project]\nname = \"personal-hub\"\n\n[[sources]]\ndomain = \"ledger\"\nrole = \"primary\"\npath = \"work-ledger.yaml\"\nadapter = \"yaml-ledger-v1\"\n",
+        )
+        .unwrap();
+        let mut store = Store::open(&root.join(".awr/state.db")).unwrap();
+        awr_source::index_project(&mut store, &root, &manifest, true).unwrap();
+        drop(store);
+
+        let entry = register(&dir, &root).unwrap();
+        let listed = list(&dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        let card = &listed[0];
+        assert_eq!(card.key, entry.key);
+        let progress = card.recent_progress.as_ref().expect("personal progress");
+        assert_eq!(progress.total_works, 3);
+        assert_eq!(progress.completed_works, 1);
+        assert_eq!(progress.in_progress_works, 1);
+        assert_eq!(progress.blocked_works, 1);
+        assert_eq!(
+            progress.active_work_title.as_deref(),
+            Some("Wire payment retry")
+        );
+        assert_eq!(
+            progress.summary.as_deref(),
+            Some("Finish integration tests")
+        );
+        assert_eq!(card.pending_decisions_count, Some(1));
+        assert!(card.last_synced_at.is_none());
+        assert!(card.offline_cutoff_at.is_none());
+
+        // Switching to a Team binding immediately fences stale SQLite summaries and surfaces offline cutoff.
+        std::fs::write(
+            root.join(".awr/team-binding.json"),
+            serde_json::json!({
+                "authority_mode": "team_server",
+                "project_key": "personal-hub",
+                "mcp_url": "https://team.example/v1/projects/personal-hub/mcp",
+                "web_url": "https://team.example/projects/personal-hub",
+                "last_synced_at": 1_795_000_000_000i64,
+                "offline": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let team_card = list(&dir).unwrap().remove(0);
+        assert!(team_card.team);
+        assert!(team_card.available);
+        assert!(team_card.project_id.is_none());
+        assert!(team_card.recent_progress.is_none());
+        assert!(team_card.pending_decisions_count.is_none());
+        assert_eq!(
+            team_card.team_web_url.as_deref(),
+            Some("https://team.example/projects/personal-hub")
+        );
+        assert_eq!(team_card.last_synced_at, Some(1_795_000_000_000));
+        assert_eq!(team_card.offline_cutoff_at, Some(1_795_000_000_000));
     }
 }

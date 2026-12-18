@@ -421,8 +421,14 @@ async fn project_api(
                 axum::Json(json!({"ok":true,"data":crate::intake::describe(entry)})).into_response()
             }
             "map/config" => {
-                axum::Json(json!({"ok":true,"data":{"team":true,"work_status_edits":false}}))
-                    .into_response()
+                let mut data = json!({"team":true,"work_status_edits":false});
+                if let Some(synced) = entry.last_synced_at {
+                    data["last_synced_at"] = json!(synced);
+                }
+                if let Some(cutoff) = entry.offline_cutoff_at {
+                    data["offline_cutoff_at"] = json!(cutoff);
+                }
+                axum::Json(json!({"ok":true,"data":data})).into_response()
             }
             _ => failure(StatusCode::CONFLICT, crate::team::personal_access_error()),
         };

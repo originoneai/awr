@@ -401,4 +401,50 @@ describe('deriveProjectOverview', () => {
     });
     expect(result.workstreamCount).toBeNull();
   });
+
+  it('derives unified deliverability, top risk without period updates, and opt-in historicalWorks', () => {
+    const ov = makeOverview() as TeamOverviewResponse & { historicalWorks?: unknown[] };
+    ov.historicalWorks = [
+      { key: 'T-OLD-1', title: 'Legacy refund script', definition_state: 'retired', workstream_id: 'WS-BE', owner_person: '周宁' },
+      { key: 'T-OLD-2', title: 'Cancelled billing sync', definition_state: 'cancelled', workstream_id: 'WS-FE', owner_person: 'M-999' },
+    ];
+    const model = makeModel({ periodUpdates: { coverage: 'complete', items: [] } });
+    const result = deriveProjectOverview({
+      projectKey: 'P-001',
+      projectEntry: entry,
+      overview: ov,
+      model,
+      timeZone: 'UTC',
+      referenceUnixMs: NOW,
+    });
+    // Even without period updates, deliverability and top risk are derived directly from task facts.
+    expect(result.deliverability).toEqual({ status: 'blocked', verifiedCount: 1, totalCount: 6 });
+    expect(result.topRisk).not.toBeNull();
+    expect(result.topRisk?.kind).toBe('review');
+    expect(result.topRisk?.taskId).toBe('T-102');
+    expect(result.topRisk?.downstreamCount).toBe(1);
+    // Historical works stay separate from active taskCount and sanitize raw owner IDs.
+    expect(result.taskCount.count).toBe(6);
+    expect(result.historicalWorks).toEqual([
+      { id: 'T-OLD-1', title: 'Legacy refund script', workstreamId: 'WS-BE', state: 'retired', ownerName: '周宁' },
+      { id: 'T-OLD-2', title: 'Cancelled billing sync', workstreamId: 'WS-FE', state: 'cancelled', ownerName: null },
+    ]);
+
+    // Ready-to-deliver state when every active task is verified and no blockers exist.
+    const readyModel = makeModel({ periodUpdates: { coverage: 'complete', items: [] } });
+    readyModel.input.tasks.items = [readyModel.input.tasks.items![0]];
+    readyModel.input.dependencies.items = [];
+    readyModel.input.decisions.items = [];
+    readyModel.input.reviewRounds.items = [readyModel.input.reviewRounds.items![0]];
+    const readyResult = deriveProjectOverview({
+      projectKey: 'P-001',
+      projectEntry: entry,
+      overview: { ...makeOverview(), works: [makeOverview().works[0]] },
+      model: readyModel,
+      timeZone: 'UTC',
+      referenceUnixMs: NOW,
+    });
+    expect(readyResult.deliverability).toEqual({ status: 'ready', verifiedCount: 1, totalCount: 1 });
+    expect(readyResult.topRisk).toBeNull();
+  });
 });

@@ -621,3 +621,71 @@ test('overview bootstrap skips switcher in standalone mode, hides on empty/bad r
   assert.equal(live.mapRefreshes, 1);
   assert.equal(live.fetches.length, 2);
 });
+
+test('personal cards surface recent progress and pending decisions, and team cards show offline cutoff in both languages', async () => {
+  const cutoffTs = Date.UTC(2026, 10, 19, 8, 30, 0);
+  const personal = {
+    ...projects[0],
+    state: 'connected',
+    recent_progress: {
+      total_works: 5,
+      completed_works: 2,
+      in_progress_works: 1,
+      blocked_works: 1,
+      ready_works: 1,
+      active_work_title: 'Wire payment retry',
+      summary: 'Finish integration tests',
+    },
+    pending_decisions_count: 2,
+  };
+  const teamOffline = {
+    ...projects[1],
+    team: true,
+    state: 'connected',
+    available: true,
+    team_web_url: 'https://team.example/projects/beta',
+    last_synced_at: cutoffTs,
+    offline_cutoff_at: cutoffTs,
+  };
+  const teamBroken = {
+    ...projects[2],
+    team: true,
+    state: 'attention',
+    available: false,
+    offline_cutoff_at: cutoffTs,
+  };
+  for (const locale of ['en', 'zh-CN']) {
+    const t = h.tFor(locale);
+    const formattedCutoff = new Intl.DateTimeFormat(locale, {
+      month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    }).format(new Date(cutoffTs));
+    const ctx = mount(async () => ({ ok: true, data: { projects: [personal, teamOffline, teamBroken] } }), locale);
+    await ctx.app.refresh();
+    const card = (project) => ctx.el('hubProjects').querySelector(`[data-project="${project.key}"]`);
+
+    assert.equal(
+      card(personal).querySelector('.project-progress-line').textContent,
+      t('hub.progress_active', { title: 'Wire payment retry', done: 2, total: 5 }),
+    );
+    assert.equal(
+      card(personal).querySelector('.project-decisions').textContent,
+      t('hub.pending_decisions', { count: 2 }),
+    );
+    assert.equal(card(personal).querySelector('.project-offline-notice'), null);
+
+    // Team card keeps strict Team redirect link and explicit offline cutoff notice.
+    assert.equal(card(teamOffline).querySelector('a').getAttribute('href'), `/?project=${teamOffline.key}&lang=${locale}&team=1`);
+    assert.equal(
+      card(teamOffline).querySelector('.project-offline-notice').textContent,
+      t('hub.team_offline_cutoff', { time: formattedCutoff }),
+    );
+    assert.equal(card(teamOffline).querySelector('.project-summary'), null);
+
+    // Unreachable Team binding stays unavailable and displays offline cutoff.
+    assert.equal(card(teamBroken).querySelector('a'), null);
+    assert.equal(
+      card(teamBroken).querySelector('.project-offline-notice').textContent,
+      t('hub.team_offline_cutoff', { time: formattedCutoff }),
+    );
+  }
+});

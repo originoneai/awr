@@ -7,7 +7,14 @@ import { projectPath } from '../../lib/project-path';
 import { taskPath } from '../../lib/task-path';
 import { EmptyState, Notice, PageHeader } from '../display';
 import { ArrowRightIcon, CircleHelpIcon, ClockIcon, FolderIcon, PenIcon } from '../icons/prototype-icons';
-import { buildToday, SECTIONS, type Missing, type TodayItem, type TodayProject } from './today';
+import {
+  buildToday,
+  SECTIONS,
+  type Missing,
+  type TodayItem,
+  type TodayProject,
+  type TopPriorityReason,
+} from './today';
 import './workbench.css';
 
 export type WorkbenchFrameState = 'data' | 'empty' | 'partial' | 'unknown';
@@ -23,6 +30,12 @@ interface WorkbenchFrameProps {
 }
 
 const GROUP_ICONS = { decide: CircleHelpIcon, continue: PenIcon, waiting: ClockIcon };
+const PRIORITY_ICONS: Record<TopPriorityReason, typeof CircleHelpIcon> = {
+  urgent_decision: CircleHelpIcon,
+  recovery: ClockIcon,
+  resume: PenIcon,
+  returned: PenIcon,
+};
 const VISIBLE_ROWS = 4;
 
 function label(text: string | null | undefined, language: string) {
@@ -50,12 +63,14 @@ function MissingItem({ missing, now }: { missing: Missing; now: number }) {
       {provider ?? what ?? t('workbench.today.unknownRequirement')}
       {what && provider && provider !== what ? ' · ' + what : null}
       <span> · {names ? t('workbench.today.supplier', { name: names }) : t('workbench.today.unknownProvider')}</span>{age}
+      <span className="obs-today-notify" data-testid="obs-today-wait-notify">{' · '}{t('workbench.today.notify.dependency')}</span>
     </li>;
   }
   return <li>
     {what ? what + ' · ' : null}
-    {names ? t(missing.kind === 'review' ? 'workbench.today.reviewer' : 'workbench.today.responder', { name: names })
-      : t(`workbench.today.waitingFor.${missing.kind}`)}{age}
+    <span>{names ? t(missing.kind === 'review' ? 'workbench.today.reviewer' : 'workbench.today.responder', { name: names })
+      : t(`workbench.today.waitingFor.${missing.kind}`)}</span>{age}
+    <span className="obs-today-notify" data-testid="obs-today-wait-notify">{' · '}{t(`workbench.today.notify.${missing.kind}`)}</span>
   </li>;
 }
 
@@ -146,7 +161,7 @@ function WorkRow({ item, showProject }: { item: TodayItem; showProject: boolean 
 export function WorkbenchFrame({ projects, failed, loading, denied, unknown, scoped, retry }: WorkbenchFrameProps) {
   const { t, i18n } = useTranslation();
   const [params, setParams] = useSearchParams();
-  const { sections, partial, stale, missingIdentity } = buildToday(projects);
+  const { sections, topPriority, partial, stale, missingIdentity } = buildToday(projects);
   const empty = SECTIONS.every((section) => !sections[section].length);
   const state: WorkbenchFrameState = unknown || stale ? 'unknown'
     : failed || denied || loading || partial || missingIdentity ? 'partial' : empty ? 'empty' : 'data';
@@ -190,8 +205,33 @@ export function WorkbenchFrame({ projects, failed, loading, denied, unknown, sco
       ) : null}
       {state === 'empty' ? <EmptyState title={t('workbench.today.empty')} /> : null}
       {!empty ? <div className="obs-today-panel">
+        {topPriority ? (() => {
+          const HeroIcon = PRIORITY_ICONS[topPriority.reason];
+          return (
+            <section
+              className="obs-today-group obs-today-hero"
+              data-testid="workbench-top-priority"
+              data-priority-reason={topPriority.reason}
+            >
+              <div className="obs-today-hero-head">
+                <h2 className="obs-section-title">
+                  <HeroIcon size={18} strokeWidth={1.5} aria-hidden />
+                  {t('workbench.today.topPriority.heading')}
+                </h2>
+                <span className="obs-today-hero-badge" data-testid="workbench-top-priority-reason">
+                  {t(`workbench.today.topPriority.reasons.${topPriority.reason}`)}
+                </span>
+              </div>
+              <ul className="obs-today-list">
+                <WorkRow item={topPriority.item} showProject={projects.length !== 1} />
+              </ul>
+            </section>
+          );
+        })() : null}
         {SECTIONS.map((section) => {
-          const rows = sections[section];
+          const rows = topPriority && topPriority.section === section
+            ? sections[section].filter((row) => row.key !== topPriority.item.key)
+            : sections[section];
           if (!rows.length) return null;
           const Icon = GROUP_ICONS[section];
           const expanded = params.getAll('more').includes(section);

@@ -262,7 +262,8 @@ describe('project scope selection', () => {
     });
     renderWorkbench();
     await waitFor(() => expect(screen.queryAllByText('Synthetic mine-decision').length).toBe(2));
-    await userEvent.setup().click(await screen.findByRole('button', { name: '再显示 4 项' }));
+    // 1 of the 8 decide items is promoted to the Top-1 Priority Hero, leaving 7 in decide (4 visible + 3 hidden).
+    await userEvent.setup().click(await screen.findByRole('button', { name: '再显示 3 项' }));
     expect(screen.getAllByText('Synthetic mine-running')).toHaveLength(2);
     expect(screen.queryByTestId('workbench-select-project')).toBeNull();
     const paths = screen.getAllByRole('link', { name: /Which synthetic option/ })

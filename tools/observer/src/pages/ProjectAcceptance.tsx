@@ -3,12 +3,14 @@ import { Button, Card, List, Pagination, Space, Table, Tag, Typography } from 'a
 import type { TFunction } from 'i18next';
 import { useMemo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useLocation, useNavigate, useSearchParams } from 'react-router';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router';
 import { ArtifactReader } from '../components/ArtifactReader';
 import { DeliverySteps, type DeliveryStep } from '../components/DeliverySteps';
 import { FreshnessBadge } from '../components/FreshnessBadge';
+import { LessonCardList, type EnrichedLessonItem } from '../components/LessonCardList';
 import { OutcomeActivity, OutcomeReviewHistory } from '../components/OutcomeObservations';
 import { RecordedTime } from '../components/RecordedTime';
+import { extractFiveFactsSummary, formatReleaseStep } from '../components/TaskDeliverySummary';
 import { DataTable, type DataTableRow } from '../components/display/DataTable';
 import { DisplayIcon } from '../components/display/DisplayIcon';
 import { Notice } from '../components/display/Notice';
@@ -29,10 +31,11 @@ import {
 } from '../components/projects/project-acceptance-model';
 import type { ProjectListModel } from '../components/projects/project-list-model';
 import { ObservationForbidden } from '../components/states';
-import { checkLabel, workLabel } from '../core/observation';
+import { checkLabel, readableNarrative, workLabel } from '../core/observation';
 import { formatObservationValue, notProvided } from '../i18n/craft';
 import { deriveDeliveryFacts, humanApprovalForDecision } from '../lib/delivery';
 import { useProjectNavigation } from '../lib/project-navigation';
+import { projectPath } from '../lib/project-path';
 import { useMediaQuery } from '../lib/viewport';
 import { isAuthError } from '../lib/api';
 import { readClockOffsetUnixMs, referenceNowUnixMs } from '../lib/display-clock';
@@ -40,6 +43,7 @@ import { asArray, asObject, asText, at } from '../lib/json';
 import { outcomeQueryOptions, reviewRoundsQueryOptions } from '../lib/outcome';
 import {
   SNAPSHOT_POLL_INTERVAL_MS,
+  lessonsListQueryOptions,
   overviewModelQueryOptions,
   overviewQueryOptions,
   workSnapshotQueryOptions,
@@ -47,7 +51,10 @@ import {
 import { useRevocation } from '../lib/revocation';
 import { taskPath } from '../lib/task-path';
 import type { ReviewRoundsData, TeamFreshness, WorkSnapshotData } from '../lib/types';
+import { visibleLesson } from './LessonsPage';
 import './ProjectAcceptance.css';
+
+const APPLIED_LESSONS_WORK_LIMIT = 6;
 
 const FAILED_FRESHNESS: TeamFreshness = {
   report_received: { status: 'failed' },
@@ -276,6 +283,47 @@ export function ProjectAcceptance({ project }: { project: string }) {
     nowUnixMs,
   ]);
 
+  const lessonTargets = useMemo(
+    () => derived.rows.slice(0, APPLIED_LESSONS_WORK_LIMIT),
+    [derived.rows],
+  );
+  const appliedLessonQueries = useQueries({
+    queries: lessonTargets.map((row) => ({
+      ...lessonsListQueryOptions(
+        project,
+        row.workKey,
+        revoked,
+        requestedWork === null && !derived.coverage.allSnapshotsFailed && !derived.coverage.snapshotsLoading,
+      ),
+      retry: false,
+      refetchInterval: false as const,
+      meta: { failureScope: 'object' },
+    })),
+  });
+  const appliedLessons = useMemo(() => {
+    const byId = new Map<string, EnrichedLessonItem>();
+    appliedLessonQueries.forEach((query, index) => {
+      if (!query.isSuccess) return;
+      const target = lessonTargets[index];
+      const page = query.data?.result?.data;
+      if (!Array.isArray(page?.items)) return;
+      for (const item of page.items) {
+        if (!item?.lesson_id) continue;
+        const normalized = visibleLesson(item, language, target?.rawTitle);
+        if (normalized.status === 'revoked') continue;
+        if (!byId.has(normalized.lesson_id)) byId.set(normalized.lesson_id, normalized);
+      }
+    });
+    const active = [...byId.values()];
+    const confirmed = active.filter((lesson) =>
+      lesson.stage !== 'candidate'
+      || (typeof lesson.adopted_count === 'number' && lesson.adopted_count > 0)
+      || (typeof lesson.adjusted_count === 'number' && lesson.adjusted_count > 0)
+      || (typeof lesson.not_applicable_count === 'number' && lesson.not_applicable_count > 0),
+    );
+    return confirmed.length > 0 ? confirmed : active;
+  }, [appliedLessonQueries, lessonTargets, language]);
+
   const missing = notProvided(language);
   const value = (input: unknown, field?: string) => formatObservationValue(input, language, field);
   const readError = (testId: string) => (
@@ -489,6 +537,15 @@ export function ProjectAcceptance({ project }: { project: string }) {
     const contextSteps = [highlightReview ? closureStep : reviewStep];
     if (showIntegration) contextSteps.push(integrationStep);
 
+    const fiveFacts = extractFiveFactsSummary({
+      delivery: delivery.isError ? undefined : delivery.data?.result.data,
+      completion: completion.isError ? undefined : completion.data?.result.data,
+      language,
+    });
+    const externalReleaseStep = fiveFacts.release.status !== 'missing'
+      ? formatReleaseStep({ release: fiveFacts.release, mergedConfirmed: integrationConfirmed, t })
+      : { text: t('acceptance.unconfirmed'), tone: 'neutral' as const };
+
     const steps: DeliveryStep[] = [
       {
         key: 'candidate', title: t('acceptance.stepCandidate'),
@@ -508,9 +565,9 @@ export function ProjectAcceptance({ project }: { project: string }) {
                 : t('acceptance.statusCheckRecord'),
         tone: snapshotFailed ? 'warning' : snapshotLoading || verification.length === 0 ? 'neutral' : verification.every((entry) => at(entry, ['outcome']) === 'passed') ? 'positive' : 'warning',
       },
-      // Team's closure receipt does not attest business sign-off or external receipt.
+      // Team's closure receipt does not attest business sign-off; external release reads live receipt fields when recorded.
       { key: 'business', title: t('acceptance.businessConfirmation'), text: t('acceptance.unconfirmed'), tone: 'neutral' },
-      { key: 'external', title: t('acceptance.externalDelivery'), text: t('acceptance.unconfirmed'), tone: 'neutral' },
+      { key: 'external', title: t('acceptance.externalDelivery'), ...externalReleaseStep },
     ];
 
     const currentVersionText = collaboration?.candidate?.current === false
@@ -887,6 +944,62 @@ export function ProjectAcceptance({ project }: { project: string }) {
 
   const sectionCount = <span data-testid="acceptance-section-count">{activeCountSlice.count ?? '—'}</span>;
 
+  const verifiedSummaryItems = derived.requirements.verified.length > 0
+    ? derived.requirements.verified.map((item, idx) => ({
+      key: `v-${item.workKey}-${idx}`,
+      workKey: item.workKey,
+      label: readableNarrative(item.criterion, language) ?? workLabel(item.workTitle, { language, recordedTitle: true }).text,
+      taskTitle: workLabel(item.workTitle, { language, recordedTitle: true }).text,
+      hasOutcome: true,
+    }))
+    : counts.approved.items.map((row) => ({
+      key: `va-${row.workKey}`,
+      workKey: row.workKey,
+      label: workLabel(row.rawTitle, { language, recordedTitle: true }).text,
+      taskTitle: null as string | null,
+      hasOutcome: true,
+    }));
+
+  const missingSummaryItems = [
+    ...derived.requirements.missing.map((item, idx) => ({
+      key: `m-${item.workKey}-${idx}`,
+      workKey: item.workKey,
+      label: readableNarrative(item.criterion, language) ?? workLabel(item.workTitle, { language, recordedTitle: true }).text,
+      reason: t(`projectAcceptance.requirementsSummary.reasons.${item.reason}`),
+      hasOutcome: item.reason !== 'not_submitted',
+    })),
+    ...(derived.requirements.missing.length === 0 ? [
+      ...counts.rejected.items.map((row) => ({
+        key: `mr-${row.workKey}`,
+        workKey: row.workKey,
+        label: workLabel(row.rawTitle, { language, recordedTitle: true }).text,
+        reason: t('projectAcceptance.requirementsSummary.reasons.review_rejected'),
+        hasOutcome: true,
+      })),
+      ...counts.open.items.map((row) => ({
+        key: `mo-${row.workKey}`,
+        workKey: row.workKey,
+        label: workLabel(row.rawTitle, { language, recordedTitle: true }).text,
+        reason: t('projectAcceptance.requirementsSummary.reasons.review_open'),
+        hasOutcome: true,
+      })),
+      ...derived.requirements.unsubmittedWorks.slice(0, 6).map((work) => ({
+        key: `mu-${work.workKey}`,
+        workKey: work.workKey,
+        label: t('projectAcceptance.requirementsSummary.unsubmittedItem', {
+          title: workLabel(work.rawTitle, { language, recordedTitle: true }).text,
+        }),
+        reason: t('projectAcceptance.requirementsSummary.reasons.not_submitted'),
+        hasOutcome: false,
+      })),
+    ] : []),
+  ];
+
+  const showRequirementsSummary = !coverage.snapshotsLoading
+    && !coverage.allSnapshotsFailed
+    && !coverage.paginated
+    && (verifiedSummaryItems.length > 0 || missingSummaryItems.length > 0);
+
   return (
     <div className="acceptance-page" data-testid="acceptance-page">
       {readNotices}
@@ -915,6 +1028,63 @@ export function ProjectAcceptance({ project }: { project: string }) {
           <span>{t(commonUnknownIntegration ? 'projectAcceptance.integrationUnconfirmed' : 'projectAcceptance.unknownTitle')}</span>
           {' '}{t('projectAcceptance.unknownDescription')}
         </p>
+      ) : null}
+
+      {showRequirementsSummary ? (
+        <section className="acceptance-req-summary" data-testid="acceptance-requirements-summary">
+          <div className="acceptance-req-col" data-testid="acceptance-verified-requirements">
+            <h2 className="acceptance-req-heading">
+              <CheckIcon size={14} strokeWidth={1.6} aria-hidden="true" />
+              <span>{t('projectAcceptance.requirementsSummary.verifiedTitle')}</span>
+              <span className="acceptance-req-count">{verifiedSummaryItems.length}</span>
+            </h2>
+            {verifiedSummaryItems.length > 0 ? (
+              <ul className="acceptance-req-list">
+                {verifiedSummaryItems.slice(0, 6).map((item) => (
+                  <li key={item.key}>
+                    <button
+                      type="button"
+                      className="acceptance-link-btn acceptance-req-item-btn"
+                      onClick={() => selectWork(item.workKey)}
+                    >
+                      {item.label}
+                    </button>
+                    {item.taskTitle && item.taskTitle !== item.label ? (
+                      <span className="acceptance-sm">{item.taskTitle}</span>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="acceptance-sm">{t('projectAcceptance.requirementsSummary.verifiedEmpty')}</p>
+            )}
+          </div>
+          <div className="acceptance-req-col" data-testid="acceptance-missing-requirements">
+            <h2 className="acceptance-req-heading">
+              <ClockIcon size={14} strokeWidth={1.6} aria-hidden="true" />
+              <span>{t('projectAcceptance.requirementsSummary.missingTitle')}</span>
+              <span className="acceptance-req-count">{missingSummaryItems.length}</span>
+            </h2>
+            {missingSummaryItems.length > 0 ? (
+              <ul className="acceptance-req-list">
+                {missingSummaryItems.slice(0, 6).map((item) => (
+                  <li key={item.key}>
+                    <button
+                      type="button"
+                      className="acceptance-link-btn acceptance-req-item-btn"
+                      onClick={() => (item.hasOutcome ? selectWork(item.workKey) : open(taskPath(project, item.workKey)))}
+                    >
+                      {item.label}
+                    </button>
+                    <span className="acceptance-sm">{item.reason}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="acceptance-sm">{t('projectAcceptance.requirementsSummary.missingEmpty')}</p>
+            )}
+          </div>
+        </section>
       ) : null}
 
       <Section
@@ -996,6 +1166,33 @@ export function ProjectAcceptance({ project }: { project: string }) {
           {t('projectAcceptance.independentNote')}
         </div>
       </Section>
+
+      {appliedLessons.length > 0 ? (
+        <div className="acceptance-applied-lessons" data-testid="acceptance-applied-lessons">
+          <Section
+            className="acceptance-section"
+            title={t('projectAcceptance.appliedLessons.title')}
+            count={appliedLessons.length}
+            extra={(
+              <Link
+                to={`${projectPath(project)}?tab=knowledge&knowledge=lessons`}
+                className="acceptance-link-btn"
+                data-testid="acceptance-all-lessons-link"
+              >
+                {t('projectAcceptance.appliedLessons.viewAll')}
+                <DisplayIcon icon={ArrowRightIcon} />
+              </Link>
+            )}
+          >
+            <p className="acceptance-pnote acceptance-lessons-note">
+              {t('projectAcceptance.appliedLessons.subtitle')}
+            </p>
+            <div className="acceptance-lessons-body">
+              <LessonCardList items={appliedLessons} testId="acceptance-applied-lessons-list" />
+            </div>
+          </Section>
+        </div>
+      ) : null}
 
       {coverageFooter}
     </div>

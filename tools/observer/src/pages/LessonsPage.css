@@ -143,3 +143,20 @@
   margin: 4px 0 0;
   font-size: 13px;
 }
+
+.lessons-withdrawn-details {
+  margin: var(--ant-padding-xs) 0 0;
+  padding-inline-start: var(--ant-padding-md);
+  font-size: var(--ant-font-size-sm);
+  line-height: var(--craft-leading-tight);
+}
+
+.lessons-withdrawn-details li + li {
+  margin-top: var(--ant-padding-xxs);
+}
+
+.lessons-nav-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ant-padding-xs) var(--ant-padding-md);
+}

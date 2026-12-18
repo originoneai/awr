@@ -1,15 +1,154 @@
 import { useQuery } from '@tanstack/react-query';
+import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
+import { readableNarrative } from '../core/observation';
 import { deriveDeliveryFacts } from '../lib/delivery';
+import { asArray, asObject, asText, type JsonObject } from '../lib/json';
 import { outcomeQueryOptions } from '../lib/outcome';
 import { useProjectNavigation } from '../lib/project-navigation';
 import { projectPath } from '../lib/project-path';
 import { useRevocation } from '../lib/revocation';
 import type { WorkSnapshotData } from '../lib/types';
+import { Notice } from './display/Notice';
 import { CircleCheckIcon, InfoIcon } from './icons/prototype-icons';
 import { DeliverySteps, type DeliveryStep } from './DeliverySteps';
 import { hasDeliveredOutcome } from './projects/project-acceptance-model';
+
+export interface LiveReleaseFact {
+  status: 'satisfied' | 'pending' | 'rolled_back' | 'not_applicable' | 'missing';
+  automaticallyVerified: boolean;
+  operatorRecorded: boolean;
+  targetEnvironment: string | null;
+}
+
+export interface FiveFactsSummaryData {
+  implementedStatus: string | null;
+  verifiedStatus: string | null;
+  approvedStatus: string | null;
+  approvedIndependenceKind: string | null;
+  mergedStatus: string | null;
+  release: LiveReleaseFact;
+  postDeliveryRisk: boolean;
+}
+
+function readFiveFactsObject(delivery?: JsonObject, completion?: JsonObject): JsonObject | null {
+  const deliveryRecord = asObject(delivery?.delivery);
+  const completionRecord = asObject(completion?.completion);
+  return asObject(deliveryRecord?.five_facts)
+    ?? asObject(delivery?.five_facts)
+    ?? asObject(completionRecord?.five_facts)
+    ?? asObject(completion?.five_facts);
+}
+
+/**
+ * Extract live 5-fact delivery and release confirmation fields without treating
+ * source publication metadata as an external release receipt.
+ */
+export function extractFiveFactsSummary({
+  delivery,
+  completion,
+  language,
+}: {
+  delivery?: JsonObject;
+  completion?: JsonObject;
+  language: string;
+}): FiveFactsSummaryData {
+  const fiveFacts = readFiveFactsObject(delivery, completion);
+  const implemented = asObject(fiveFacts?.implemented);
+  const verified = asObject(fiveFacts?.verified);
+  const approved = asObject(fiveFacts?.approved);
+  const merged = asObject(fiveFacts?.merged);
+  const releasedFromFiveFacts = asObject(fiveFacts?.released_or_delivered);
+  const postRisk = asObject(fiveFacts?.post_delivery_risk);
+
+  const deliveryRecord = asObject(delivery?.delivery);
+  const completionRecord = asObject(completion?.completion);
+  const releaseHistory = asArray(
+    deliveryRecord?.releases ?? delivery?.releases ?? releasedFromFiveFacts?.history,
+  )
+    .map(asObject)
+    .filter((item): item is JsonObject => item !== null);
+  const latestReleaseRecord = asObject(
+    deliveryRecord?.released_or_delivered
+      ?? deliveryRecord?.release
+      ?? delivery?.released_or_delivered
+      ?? delivery?.release
+      ?? completionRecord?.released_or_delivered
+      ?? completionRecord?.release
+      ?? releaseHistory[releaseHistory.length - 1],
+  );
+
+  const releaseSource = releasedFromFiveFacts ?? latestReleaseRecord;
+  const rawReleaseStatus = asText(releaseSource?.status ?? releaseSource?.state ?? releaseSource?.outcome)?.toLowerCase() ?? null;
+  let releaseStatus: LiveReleaseFact['status'] = 'missing';
+  if (rawReleaseStatus === 'satisfied' || rawReleaseStatus === 'released' || rawReleaseStatus === 'delivered' || rawReleaseStatus === 'confirmed') {
+    releaseStatus = 'satisfied';
+  } else if (rawReleaseStatus === 'rolled_back' || rawReleaseStatus === 'reverted') {
+    releaseStatus = 'rolled_back';
+  } else if (rawReleaseStatus === 'not_applicable' || rawReleaseStatus === 'not_required') {
+    releaseStatus = 'not_applicable';
+  } else if (rawReleaseStatus === 'pending' || rawReleaseStatus === 'in_progress' || rawReleaseStatus === 'queued') {
+    releaseStatus = 'pending';
+  }
+
+  const trustLevel = asText(releaseSource?.trust_level)?.toLowerCase() ?? null;
+  const automaticallyVerified = releaseSource?.automatically_verified === true || trustLevel === 'adapter_observation';
+  const operatorRecorded = trustLevel === 'operator_recorded' || (!automaticallyVerified && releaseStatus === 'satisfied');
+  const rawEnv = asText(releaseSource?.target_environment ?? releaseSource?.environment);
+  const targetEnvironment = rawEnv ? readableNarrative(rawEnv, language) : null;
+
+  return {
+    implementedStatus: asText(implemented?.status)?.toLowerCase() ?? null,
+    verifiedStatus: asText(verified?.status)?.toLowerCase() ?? null,
+    approvedStatus: asText(approved?.status)?.toLowerCase() ?? null,
+    approvedIndependenceKind: asText(approved?.independence_kind)?.toLowerCase() ?? null,
+    mergedStatus: asText(merged?.status)?.toLowerCase() ?? null,
+    release: {
+      status: releaseStatus,
+      automaticallyVerified,
+      operatorRecorded,
+      targetEnvironment,
+    },
+    postDeliveryRisk: postRisk?.has_risk === true,
+  };
+}
+
+/** Format the 5th fact (Released / Delivered) consistently across Task Detail and Results views. */
+export function formatReleaseStep({
+  release,
+  mergedConfirmed,
+  t,
+}: {
+  release: LiveReleaseFact;
+  mergedConfirmed: boolean;
+  t: TFunction;
+}): Pick<DeliveryStep, 'text' | 'tone'> {
+  if (release.status === 'satisfied') {
+    if (release.targetEnvironment) {
+      return {
+        text: t('acceptance.fiveFacts.statusReleasedEnv', { env: release.targetEnvironment }),
+        tone: 'positive',
+      };
+    }
+    return {
+      text: release.automaticallyVerified
+        ? t('acceptance.fiveFacts.statusReleasedVerified')
+        : t('acceptance.fiveFacts.statusReleasedRecorded'),
+      tone: 'positive',
+    };
+  }
+  if (release.status === 'rolled_back') {
+    return { text: t('acceptance.fiveFacts.statusRolledBack'), tone: 'negative' };
+  }
+  if (release.status === 'not_applicable') {
+    return { text: t('acceptance.fiveFacts.statusReleaseNotRequired'), tone: 'neutral' };
+  }
+  if (release.status === 'pending' || mergedConfirmed) {
+    return { text: t('acceptance.fiveFacts.statusMergedReleaseUnconfirmed'), tone: 'warning' };
+  }
+  return { text: t('acceptance.unconfirmed'), tone: 'neutral' };
+}
 
 /** Read only the current result here, even when the records tab points at an earlier round. */
 export function TaskDeliverySummary({ project, workId, snapshot }: {
@@ -17,7 +156,7 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
   workId: string;
   snapshot: WorkSnapshotData;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { revoked } = useRevocation();
   const { detailState } = useProjectNavigation(project);
   const collaboration = snapshot.observation?.collaboration;
@@ -32,62 +171,204 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
   }, revoked, Boolean(request)));
   const completion = useQuery(outcomeQueryOptions(project, 'completion.inspect', { work_id: workId }, revoked, Boolean(receipt)));
   const delivery = useQuery(outcomeQueryOptions(project, 'delivery.inspect', { work_id: workId }, revoked));
+  const deliveryData = delivery.isSuccess ? delivery.data.result.data : undefined;
+  const completionData = completion.isSuccess ? completion.data.result.data : undefined;
   const facts = deriveDeliveryFacts({
     snapshot,
     currentReview: review.isSuccess ? review.data.result.data : undefined,
     integration: integration.isSuccess ? integration.data.result.data : undefined,
-    completion: completion.isSuccess ? completion.data.result.data : undefined,
-    delivery: delivery.isSuccess ? delivery.data.result.data : undefined,
+    completion: completionData,
+    delivery: deliveryData,
+  });
+  const fiveFacts = extractFiveFactsSummary({
+    delivery: deliveryData,
+    completion: completionData,
+    language: i18n.language,
   });
   const loading = delivery.isPending || (round && review.isPending)
     || (request && integration.isPending) || (receipt && completion.isPending);
   const failed = delivery.isError || review.isError || integration.isError || completion.isError || facts.completionBindingMissing;
   const method = facts.simulatedReview ? t('acceptance.simulatedReview')
     : facts.humanIndependentReview ? t('acceptance.humanIndependentReview') : null;
+
   const steps: DeliveryStep[] = [];
+
+  // Fact 1: Implemented
+  const implementedStep: Pick<DeliveryStep, 'text' | 'tone'> = (() => {
+    if (fiveFacts.implementedStatus === 'satisfied') {
+      return { text: t('acceptance.fiveFacts.statusImplemented'), tone: 'positive' };
+    }
+    if (fiveFacts.implementedStatus === 'reported_only') {
+      return { text: t('acceptance.fiveFacts.statusReportedOnly'), tone: 'warning' };
+    }
+    if (fiveFacts.implementedStatus === 'missing') {
+      return { text: t('acceptance.fiveFacts.statusNotImplemented'), tone: 'neutral' };
+    }
+    if (
+      facts.completionConfirmed
+      || facts.deliveryComplete
+      || facts.integrationConfirmed
+      || collaboration?.candidate?.current === true
+      || snapshot.observation?.progress?.phase === 'delivered'
+    ) {
+      return { text: t('acceptance.fiveFacts.statusImplemented'), tone: 'positive' };
+    }
+    if (snapshot.observation?.progress != null) {
+      return { text: t('acceptance.fiveFacts.statusInProgress'), tone: 'neutral' };
+    }
+    return { text: t('acceptance.unconfirmed'), tone: 'neutral' };
+  })();
+  steps.push({
+    key: 'implemented',
+    title: t('acceptance.fiveFacts.implemented'),
+    ...implementedStep,
+  });
+
+  // Fact 2: Verified
+  const verifiedStep: Pick<DeliveryStep, 'text' | 'tone'> = (() => {
+    if (fiveFacts.verifiedStatus === 'satisfied') {
+      return { text: t('acceptance.fiveFacts.statusVerified'), tone: 'positive' };
+    }
+    if (fiveFacts.verifiedStatus === 'failed') {
+      return { text: t('acceptance.fiveFacts.statusVerificationFailed'), tone: 'negative' };
+    }
+    if (fiveFacts.verifiedStatus === 'stale') {
+      return { text: t('acceptance.fiveFacts.statusVerificationStale'), tone: 'warning' };
+    }
+    if (fiveFacts.verifiedStatus === 'not_executed') {
+      return { text: t('acceptance.fiveFacts.statusVerificationNotRun'), tone: 'warning' };
+    }
+    const evidence = snapshot.acceptance_evidence;
+    if (evidence?.status === 'provided' && evidence.items && evidence.items.length > 0) {
+      if (evidence.items.some((item) => item.status === 'failed')) {
+        return { text: t('acceptance.fiveFacts.statusVerificationFailed'), tone: 'negative' };
+      }
+      if (evidence.items.every((item) => item.status === 'supported') && !evidence.facts_truncated) {
+        return { text: t('acceptance.fiveFacts.statusVerified'), tone: 'positive' };
+      }
+    }
+    if (facts.completionConfirmed) {
+      return { text: t('acceptance.fiveFacts.statusVerified'), tone: 'positive' };
+    }
+    return { text: t('acceptance.unconfirmed'), tone: 'neutral' };
+  })();
+  steps.push({
+    key: 'verified',
+    title: t('acceptance.fiveFacts.verified'),
+    ...verifiedStep,
+  });
+
+  // Fact 3: Approved (simulated reviews remain visually and textually distinct from independent human approval)
   if (round) {
+    const simulatedOnly = facts.simulatedReview || fiveFacts.approvedStatus === 'simulated_only';
     steps.push({
-      key: 'review', title: t('acceptance.stepReview'),
+      key: 'review',
+      title: t('acceptance.fiveFacts.approved'),
       text: review.isPending ? t('common.loading') : review.isError ? t('acceptance.statusUnknown')
-        : facts.reviewApproved ? (method ? t('projectAcceptance.reviewBy', { method }) : t('acceptance.statusApproved'))
-          : facts.reviewState === 'open' ? t('acceptance.statusReviewPending')
-            : facts.reviewState === 'rejected' ? t('outcomeReviews.states.rejected') : t('acceptance.unconfirmed'),
-      tone: facts.reviewApproved ? 'positive' : review.isPending ? 'neutral' : 'warning',
+        : fiveFacts.approvedStatus === 'invalidated' ? t('acceptance.fiveFacts.statusApprovalInvalidated')
+          : facts.reviewApproved ? (method ? t('projectAcceptance.reviewBy', { method }) : t('acceptance.statusApproved'))
+            : facts.reviewState === 'open' ? t('acceptance.statusReviewPending')
+              : facts.reviewState === 'rejected' ? t('outcomeReviews.states.rejected') : t('acceptance.unconfirmed'),
+      tone: review.isPending ? 'neutral'
+        : fiveFacts.approvedStatus === 'invalidated' ? 'warning'
+          : facts.reviewApproved ? (simulatedOnly ? 'warning' : 'positive') : 'warning',
     });
     if (facts.reviewApproved) {
       steps.push({
-        key: 'human', title: t('plan.detail.humanApproval'),
+        key: 'human',
+        title: t('plan.detail.humanApproval'),
         text: facts.humanApproval === null ? t('acceptance.unconfirmed')
           : facts.humanApproval ? t('acceptance.statusRecorded') : t('acceptance.statusNoRecord'),
         tone: facts.humanApproval ? 'positive' : 'neutral',
       });
     }
-  }
-  if (request || collaboration?.delivery_required === true) {
-    const unknown = integration.isError || facts.integrationUnknown;
+  } else {
+    const approvedText = fiveFacts.approvedStatus === 'satisfied'
+      ? (fiveFacts.approvedIndependenceKind === 'simulated_member_independent'
+        ? t('projectAcceptance.reviewBy', { method: t('acceptance.simulatedReview') })
+        : t('projectAcceptance.reviewBy', { method: t('acceptance.humanIndependentReview') }))
+      : fiveFacts.approvedStatus === 'simulated_only'
+        ? t('projectAcceptance.reviewBy', { method: t('acceptance.simulatedReview') })
+        : fiveFacts.approvedStatus === 'invalidated'
+          ? t('acceptance.fiveFacts.statusApprovalInvalidated')
+          : t('acceptance.fiveFacts.statusNotReviewed');
+    const approvedTone: DeliveryStep['tone'] = fiveFacts.approvedStatus === 'satisfied'
+      && fiveFacts.approvedIndependenceKind !== 'simulated_member_independent'
+      ? 'positive'
+      : fiveFacts.approvedStatus === 'simulated_only' || fiveFacts.approvedStatus === 'invalidated'
+        ? 'warning'
+        : 'neutral';
     steps.push({
-      key: 'integration', title: t('acceptance.stepIntegration'),
-      text: request && integration.isPending ? t('common.loading')
-        : unknown ? t('acceptance.statusUnknown')
-          : facts.integrationConfirmed ? t('acceptance.statusIntegrated')
-            : facts.integrationRejected ? t('acceptance.statusIntegrationRejected')
-              : t(facts.integrationPrepared ? 'acceptance.statusIntegrationPending' : 'acceptance.statusIntegrationNotPrepared'),
-      tone: request && integration.isPending ? 'neutral' : unknown ? 'warning'
-        : facts.integrationConfirmed ? 'positive' : facts.integrationRejected ? 'negative'
-          : facts.integrationPrepared ? 'warning' : 'neutral',
+      key: 'review',
+      title: t('acceptance.fiveFacts.approved'),
+      text: approvedText,
+      tone: approvedTone,
     });
   }
+
+  // Fact 4: Merged
+  const mergedConfirmed = facts.integrationConfirmed || fiveFacts.mergedStatus === 'satisfied';
+  if (request || collaboration?.delivery_required === true || fiveFacts.mergedStatus !== null) {
+    const unknown = integration.isError || facts.integrationUnknown;
+    const mergedText = request && integration.isPending ? t('common.loading')
+      : unknown ? t('acceptance.statusUnknown')
+        : mergedConfirmed ? t('acceptance.fiveFacts.statusMerged')
+          : fiveFacts.mergedStatus === 'not_applicable' ? t('acceptance.fiveFacts.statusMergeNotRequired')
+            : facts.integrationRejected ? t('acceptance.statusIntegrationRejected')
+              : fiveFacts.mergedStatus === 'pending' || facts.integrationPrepared
+                ? t('acceptance.statusIntegrationPending')
+                : t('acceptance.fiveFacts.statusNotMerged');
+    const mergedTone: DeliveryStep['tone'] = request && integration.isPending ? 'neutral'
+      : unknown ? 'warning'
+        : mergedConfirmed ? 'positive'
+          : facts.integrationRejected ? 'negative'
+            : fiveFacts.mergedStatus === 'pending' || facts.integrationPrepared ? 'warning' : 'neutral';
+    steps.push({
+      key: 'integration',
+      title: t('acceptance.fiveFacts.merged'),
+      text: mergedText,
+      tone: mergedTone,
+    });
+  } else {
+    steps.push({
+      key: 'merged',
+      title: t('acceptance.fiveFacts.merged'),
+      text: collaboration?.delivery_required === false
+        ? t('acceptance.fiveFacts.statusMergeNotRequired')
+        : t('acceptance.fiveFacts.statusNotMerged'),
+      tone: 'neutral',
+    });
+  }
+
+  // Fact 5: Released / Delivered (reads live release fields; explicitly warns when merged without release confirmation)
+  const releaseStep = formatReleaseStep({
+    release: fiveFacts.release,
+    mergedConfirmed,
+    t,
+  });
+  steps.push({
+    key: 'external',
+    title: t('acceptance.fiveFacts.released'),
+    ...releaseStep,
+  });
+
+  // Business sign-off stays explicitly separate from technical delivery facts.
+  steps.push({
+    key: 'business',
+    title: t('acceptance.businessConfirmation'),
+    text: t('acceptance.unconfirmed'),
+    tone: 'neutral',
+  });
+
   const conclusion = facts.completionConflict ? t('acceptance.statusConflict')
     : loading ? t('common.loading') : failed ? t('acceptance.statusUnknown')
       : facts.completionConfirmed ? t('acceptance.statusCompleted')
-        : facts.deliveryComplete || facts.completionKnown ? t('acceptance.statusCompletionUnconfirmed') : t('acceptance.noCompletionReceipt');
+        : mergedConfirmed && fiveFacts.release.status !== 'satisfied' && fiveFacts.release.status !== 'not_applicable'
+          ? t('acceptance.fiveFacts.statusMergedReleaseUnconfirmed')
+          : facts.deliveryComplete || facts.completionKnown ? t('acceptance.statusCompletionUnconfirmed') : t('acceptance.noCompletionReceipt');
   const confirmed = !loading && !failed && !facts.completionConflict && facts.completionConfirmed;
   const Icon = confirmed ? CircleCheckIcon : InfoIcon;
-  steps.push({
-    key: 'business', title: t('acceptance.businessConfirmation'), text: t('acceptance.unconfirmed'), tone: 'neutral',
-  }, {
-    key: 'external', title: t('acceptance.externalDelivery'), text: t('acceptance.unconfirmed'), tone: 'neutral',
-  });
+
   return (
     <section className="obs-focus task-focus task-focus-delivery" data-testid="task-focus"
       data-tone={confirmed || loading ? 'normal' : 'attention'}>
@@ -104,6 +385,11 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
       </div>
       <h2 className="obs-focus-title" data-testid="delivery-step-acceptance">{conclusion}</h2>
       <DeliverySteps steps={steps} testId="task-delivery" />
+      {fiveFacts.postDeliveryRisk ? (
+        <Notice tone="warning" className="task-delivery-risk-notice">
+          <span data-testid="delivery-post-risk">{t('acceptance.fiveFacts.postDeliveryRisk')}</span>
+        </Notice>
+      ) : null}
     </section>
   );
 }

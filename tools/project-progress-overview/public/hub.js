@@ -59,6 +59,10 @@
       return node;
     }
 
+    function formatShortTime(timestamp) {
+      return new Intl.DateTimeFormat(i18n.locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(timestamp));
+    }
+
     function card(project) {
       const node = element('article', 'project-card');
       node.setAttribute('data-project', project.key);
@@ -86,6 +90,33 @@
       content.appendChild(path);
       if (project.state === 'discovered') content.appendChild(element('p', 'project-intake-hint', t('hub.intake_card_hint')));
       if (!project.available) content.appendChild(element('p', 'project-unavailable', t(project.team ? 'hub.team_unavailable' : 'hub.unavailable_hint')));
+      if (project.team) {
+        if (Number.isFinite(project.offline_cutoff_at) && project.offline_cutoff_at > 0) {
+          content.appendChild(element('p', 'project-offline-notice', t('hub.team_offline_cutoff', { time: formatShortTime(project.offline_cutoff_at) })));
+        } else if (project.available && Number.isFinite(project.last_synced_at) && project.last_synced_at > 0) {
+          content.appendChild(element('p', 'project-synced-note', t('hub.team_last_synced', { time: formatShortTime(project.last_synced_at) })));
+        }
+      } else if (project.available && (project.state || 'connected') === 'connected') {
+        const rp = project.recent_progress && typeof project.recent_progress === 'object' ? project.recent_progress : null;
+        const pendingDecisions = Number.isFinite(project.pending_decisions_count) && project.pending_decisions_count > 0
+          ? project.pending_decisions_count : 0;
+        let progressText = '';
+        if (rp) {
+          const activeTitle = typeof rp.active_work_title === 'string' ? rp.active_work_title.trim() : '';
+          const total = Number.isFinite(rp.total_works) ? rp.total_works : 0;
+          const done = Number.isFinite(rp.completed_works) ? rp.completed_works : 0;
+          const active = Number.isFinite(rp.in_progress_works) ? rp.in_progress_works : 0;
+          if (activeTitle && total > 0) progressText = t('hub.progress_active', { title: activeTitle, done, total });
+          else if (total > 0) progressText = t('hub.progress_counts', { done, total, active });
+          else if (typeof rp.summary === 'string' && rp.summary.trim()) progressText = rp.summary.trim();
+        }
+        if (progressText || pendingDecisions > 0) {
+          const summary = element('div', 'project-summary');
+          if (progressText) summary.appendChild(element('p', 'project-progress-line', progressText));
+          if (pendingDecisions > 0) summary.appendChild(element('p', 'project-decisions', t('hub.pending_decisions', { count: pendingDecisions })));
+          content.appendChild(summary);
+        }
+      }
       const bottom = element('div', 'project-card-bottom');
       const label = project.team ? (project.available ? 'hub.team_open' : 'hub.team') : !project.available ? 'hub.unavailable' : project.state === 'discovered' ? 'hub.pending' : project.state === 'attention' ? 'hub.attention' : 'hub.available';
       bottom.appendChild(element('span', 'project-state', t(label)));
@@ -192,7 +223,10 @@
       $('hubIntakeCopy').hidden = Boolean(project.team);
       if (project.team) {
         $('hubIntakeState').textContent = t('hub.team');
-        $('hubIntakeDescription').textContent = t(project.available ? 'hub.team_progress' : 'hub.team_unavailable');
+        const baseDescription = t(project.available ? 'hub.team_progress' : 'hub.team_unavailable');
+        $('hubIntakeDescription').textContent = Number.isFinite(project.offline_cutoff_at) && project.offline_cutoff_at > 0
+          ? `${baseDescription} ${t('hub.team_offline_cutoff', { time: formatShortTime(project.offline_cutoff_at) })}`
+          : baseDescription;
         $('hubIntakeOpen').hidden = !project.available;
         $('hubIntakeOpen').textContent = t('hub.team_open');
         $('hubIntakeOpen').setAttribute('href', projectHref(selectedKey, i18n.locale, project.state, true));
@@ -270,7 +304,13 @@
           state.projects = projects;
           state.discovery = response.data.discovery || null;
           state.scope = response.data.catalog_scope || null;
-          const signature = JSON.stringify(projects.map(({ key, root, name, available, state, team, last_used_at, registered_at, intake_requested }) => ({ key, root, name, available, state, team, last_used_at, registered_at, intake_requested })));
+          const signature = JSON.stringify(projects.map(({
+            key, root, name, available, state, team, last_used_at, registered_at, intake_requested,
+            recent_progress, pending_decisions_count, last_synced_at, offline_cutoff_at,
+          }) => ({
+            key, root, name, available, state, team, last_used_at, registered_at, intake_requested,
+            recent_progress, pending_decisions_count, last_synced_at, offline_cutoff_at,
+          })));
           if (!quiet || state.signature !== signature) render();
           else renderCoverage();
           state.signature = signature;

@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Button, Tag } from 'antd';
+import { Button, Input, Tag } from 'antd';
 import type { TFunction } from 'i18next';
 import { useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -23,13 +23,16 @@ import {
   deriveProjectOverview,
   isoWeekNumber,
   mergeProjectFreshness,
+  type DeliverabilityStatus,
+  type HistoricalWorkEntry,
   type ProjectOpenDecision,
   type ProjectOverviewKpiId,
   type ProjectOverviewModel,
   type ProjectPeriodUpdateView,
+  type ProjectTopRisk,
 } from '../components/projects/project-overview-model';
 import { goalProgressText } from '../components/projects/goal-progress';
-import { followUp, historicalState } from '../core/overview/execution';
+import { historicalState } from '../core/overview/execution';
 import { projectGoalsQueryOptions } from '../components/projects/work-plan-model';
 import { ObservationForbidden } from '../components/states';
 import {
@@ -195,6 +198,8 @@ export function ProjectOverview({ project }: { project: string }) {
   const { revoked } = useRevocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const [allQuestions, setAllQuestions] = useState(false);
+  const [showHistorical, setShowHistorical] = useState(false);
+  const [historicalSearch, setHistoricalSearch] = useState('');
 
   const projects = useQuery(projectsQueryOptions(revoked));
   const overview = useQuery(overviewQueryOptions(project, revoked));
@@ -551,13 +556,67 @@ export function ProjectOverview({ project }: { project: string }) {
     };
   });
 
-  const attention = derived.coverage.orderingIncomparable || modelQuery.isError
-    || modelData?.freshness.authoritative.status !== 'measured' ? [] : derived.taskCount.items.flatMap((task) => {
-      const reason = followUp(task.executionHealth);
-      if (!task.id || !reason || task.status === 'verified') return [];
-      return [{ task, reason } as const];
-    });
-  const urgent = attention.find(({ reason }) => reason === 'recovery') ?? attention[0];
+  const topRisk = modelQuery.isError ? null : derived.topRisk;
+
+  function openTopRisk(risk: ProjectTopRisk) {
+    if (risk.taskId) {
+      open(taskPath(project, risk.taskId));
+      return;
+    }
+    if (risk.decision) {
+      openDecision(risk.decision);
+    }
+  }
+
+  function formatTopRiskReason(risk: ProjectTopRisk): string {
+    if (risk.kind === 'follow_up' && risk.followUpReason) {
+      return t(`followUp.${risk.followUpReason}`);
+    }
+    if (risk.kind === 'returned') return t('projectOverview.topRisk.returned');
+    if (risk.kind === 'review') {
+      if (risk.downstreamCount > 0) {
+        return t('projectOverview.topRisk.reviewBlocking', { count: risk.downstreamCount });
+      }
+      if (risk.waitDays !== null && risk.waitDays > 0) {
+        return t('projectOverview.topRisk.reviewDays', { days: risk.waitDays });
+      }
+      return t('projectOverview.topRisk.review');
+    }
+    if (risk.kind === 'stalled') return t('projectOverview.topRisk.stalled');
+    if (risk.kind === 'waiting') return t('projectOverview.topRisk.waiting');
+    return t('projectOverview.topRisk.decision');
+  }
+
+  function deliverabilityTagColor(status: DeliverabilityStatus): 'success' | 'warning' | 'processing' | 'default' {
+    if (status === 'ready') return 'success';
+    if (status === 'blocked') return 'warning';
+    if (status === 'in_progress') return 'processing';
+    return 'default';
+  }
+
+  function deliverabilityLabel(status: DeliverabilityStatus): string {
+    if (status === 'ready') return t('projectOverview.deliverability.ready');
+    if (status === 'blocked') return t('projectOverview.deliverability.blocked');
+    if (status === 'in_progress') return t('projectOverview.deliverability.inProgress');
+    return t('projectOverview.deliverability.unknown');
+  }
+
+  const historicalQuery = historicalSearch.trim().toLocaleLowerCase();
+  const filteredHistoricalWorks = derived.historicalWorks.filter((item: HistoricalWorkEntry) => {
+    if (!historicalQuery) return true;
+    const title = (item.title ?? '').toLocaleLowerCase();
+    const owner = (item.ownerName ?? '').toLocaleLowerCase();
+    return title.includes(historicalQuery)
+      || owner.includes(historicalQuery)
+      || item.id.toLocaleLowerCase().includes(historicalQuery);
+  });
+  const historicalRows: RowListItem[] = filteredHistoricalWorks.map((item) => ({
+    key: item.id,
+    title: fullTaskTitle(item.title, language, t('projectOverview.taskUnnamed')),
+    meta: item.ownerName ?? undefined,
+    trailing: <Tag color="default">{t(`projectOverview.historical.states.${item.state}`)}</Tag>,
+    onOpen: () => open(taskPath(project, item.id)),
+  }));
 
   // Workstreams table rows
   const workstreamRows: DataTableRow[] = derived.workstreams.map((stream) => {
@@ -894,11 +953,52 @@ export function ProjectOverview({ project }: { project: string }) {
                   {derived.recentUpdates.total === 0 ? t('projectViews.noReport') : verdictByline}
                 </div>
               ) : null}
-              {urgent ? (
-                <button type="button" className="project-link-btn" onClick={() => openTask(urgent.task)}>
-                  {fullTaskTitle(urgent.task.title, language, t('projectOverview.taskUnnamed'))} · {t(`followUp.${urgent.reason}`)}
-                  <DisplayIcon icon={ArrowRightIcon} />
-                </button>
+              {!isEmpty ? (
+                <div
+                  className="project-deliverability-banner"
+                  data-testid="project-deliverability-banner"
+                  data-deliverability={derived.deliverability.status}
+                >
+                  <div className="project-deliverability-row">
+                    <Tag
+                      color={deliverabilityTagColor(derived.deliverability.status)}
+                      data-testid="project-deliverability-status"
+                    >
+                      {deliverabilityLabel(derived.deliverability.status)}
+                    </Tag>
+                    {derived.deliverability.totalCount !== null
+                      && derived.deliverability.totalCount > 0
+                      && derived.deliverability.verifiedCount !== null ? (
+                      <span
+                        className="project-deliverability-progress"
+                        data-testid="project-deliverability-progress"
+                      >
+                        {t('projectOverview.deliverability.progressSummary', {
+                          verified: derived.deliverability.verifiedCount,
+                          total: derived.deliverability.totalCount,
+                        })}
+                      </span>
+                    ) : null}
+                  </div>
+                  {topRisk ? (
+                    <div className="project-deliverability-risk">
+                      <span className="project-top-risk-label">{t('projectOverview.topRisk.label')}</span>
+                      <button
+                        type="button"
+                        className="project-link-btn project-top-risk-btn"
+                        data-testid="project-top-risk"
+                        onClick={() => openTopRisk(topRisk)}
+                      >
+                        {fullTaskTitle(topRisk.taskTitle, language, t('projectOverview.taskUnnamed'))} · {formatTopRiskReason(topRisk)}
+                        <DisplayIcon icon={ArrowRightIcon} />
+                      </button>
+                    </div>
+                  ) : derived.deliverability.status === 'ready' ? (
+                    <span className="project-top-risk-clear" data-testid="project-top-risk-clear">
+                      {t('projectOverview.topRisk.none')}
+                    </span>
+                  ) : null}
+                </div>
               ) : null}
               {showUnknownNotice ? (
                 <p className="project-status-note" data-testid="project-overview-unknown">
@@ -970,8 +1070,44 @@ export function ProjectOverview({ project }: { project: string }) {
               {t('projectViews.blockers')}
               <DisplayIcon icon={ArrowRightIcon} />
             </button>
+            {derived.historicalWorks.length > 0 ? (
+              <button
+                type="button"
+                className="project-link-btn project-historical-toggle"
+                data-testid="toggle-historical-works"
+                aria-pressed={showHistorical}
+                onClick={() => setShowHistorical((prev) => !prev)}
+              >
+                {showHistorical
+                  ? t('projectOverview.historical.toggleHide')
+                  : t('projectOverview.historical.toggleShow', { count: derived.historicalWorks.length })}
+              </button>
+            ) : null}
           </div>
         </div>
+        {showHistorical && derived.historicalWorks.length > 0 ? (
+          <section className="project-historical-panel" data-testid="historical-works-panel">
+            <div className="project-historical-head">
+              <div className="project-historical-title-group">
+                <h2>{t('projectOverview.historical.title')}</h2>
+                <span className="project-overview-sm">{t('projectOverview.historical.hiddenNote')}</span>
+              </div>
+              <Input
+                allowClear
+                value={historicalSearch}
+                onChange={(event) => setHistoricalSearch(event.target.value)}
+                aria-label={t('projectOverview.historical.searchLabel')}
+                placeholder={t('projectOverview.historical.searchPlaceholder')}
+                className="project-historical-search"
+                data-testid="historical-works-search"
+              />
+            </div>
+            <RowList
+              items={historicalRows}
+              empty={<div className="project-overview-empty">{t('projectOverview.historical.emptyMatch')}</div>}
+            />
+          </section>
+        ) : null}
         <details className="project-stats" open={activeDetail ? true : undefined}>
           <summary>{t(pastGoals.length ? 'goals.statsAndHistory' : 'projectViews.metrics')}</summary>
           <KpiStrip items={kpiItems} />
