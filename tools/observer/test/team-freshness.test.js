@@ -1691,3 +1691,78 @@ test('the identity echo compares strictly: a number is not the string', () => {
   assert.equal(readAttributionError(query, { ...ENVELOPE, data: { integration_id: 123 } }).code, 'BadGateway');
   assert.equal(readAttributionError(query, { ...ENVELOPE, data: { integration_id: '123' } }), null);
 });
+
+test('?fresh=1 and X-AWR-Min-Revision bypass stale overview cache and expose last_trusted_at_unix_ms on degraded failures', async () => {
+  const calls = [];
+  let fakeNow = 2_000_000;
+  let currentRevision = '20';
+  const state = { calls };
+  const pages = overviewCachePages(calls, state);
+  pages['workstreams.list'] = (_q, r) => {
+    calls.push('workstreams.list');
+    r.end(JSON.stringify({
+      ...ENVELOPE,
+      project_revision: currentRevision,
+      data: { items: [{ id: 'backend' }], next_cursor: null },
+    }));
+  };
+  pages['work.list:backend'] = (_q, r) => {
+    calls.push('work.list');
+    r.end(JSON.stringify({
+      ...ENVELOPE,
+      project_revision: currentRevision,
+      data: { items: [{ work_id: 'api-1' }], total: 1, next_cursor: null },
+    }));
+  };
+  const upstream = await overviewUpstream(pages, 'ws_fresh', state);
+  const bridge = await startLiveBridge(upstream.base, { now: () => fakeNow });
+  const cookie = 'awr_web_session=ws_fresh';
+  try {
+    const first = await req(bridge.base, 'GET', '/api/team/overview?project=demo', { cookie });
+    assert.equal(first.json.ok, true);
+    assert.equal(first.json.server_revision, '20');
+    assert.equal(first.json.last_trusted_at_unix_ms, 2_000_000);
+    assert.equal(calls.filter((c) => c === 'workstreams.list').length, 1);
+
+    // ?fresh=1 forces re-reading cached metadata immediately.
+    fakeNow += 1000;
+    currentRevision = '21';
+    const fresh = await req(bridge.base, 'GET', '/api/team/overview?project=demo&fresh=1', { cookie });
+    assert.equal(fresh.json.ok, true);
+    assert.equal(fresh.json.server_revision, '21');
+    assert.equal(fresh.json.last_trusted_at_unix_ms, 2_001_000);
+    assert.equal(calls.filter((c) => c === 'workstreams.list').length, 2);
+
+    // X-AWR-Min-Revision header also bypasses cached metadata.
+    fakeNow += 1000;
+    currentRevision = '22';
+    const minRevRes = await fetch(`${bridge.base}/api/team/overview?project=demo`, {
+      headers: { cookie, 'x-awr-min-revision': '22' },
+    });
+    const minRevJson = await minRevRes.json();
+    assert.equal(minRevJson.ok, true);
+    assert.equal(minRevJson.server_revision, '22');
+    assert.equal(minRevJson.last_trusted_at_unix_ms, 2_002_000);
+    assert.equal(calls.filter((c) => c === 'workstreams.list').length, 3);
+
+    // On a non-auth degraded failure, last_trusted_at_unix_ms and server_revision stay visible for UI cutoff display.
+    fakeNow += 1000;
+    state.failCapabilities = true;
+    const degraded = await req(bridge.base, 'GET', '/api/team/overview?project=demo&fresh=1', { cookie });
+    assert.equal(degraded.json.ok, false);
+    assert.equal(degraded.json.error.code, 'Unavailable');
+    assert.equal(degraded.json.last_trusted_at_unix_ms, 2_002_000);
+    assert.equal(degraded.json.server_revision, '22');
+
+    // On auth revocation, trust metadata is cleared immediately (no prior timestamps leaked).
+    state.revoked = true;
+    const revoked = await req(bridge.base, 'GET', '/api/team/overview?project=demo', { cookie });
+    assert.equal(revoked.json.ok, false);
+    assert.equal(revoked.json.error.code, 'Unauthenticated');
+    assert.equal(revoked.json.last_trusted_at_unix_ms, null);
+    assert.equal(revoked.json.server_revision, null);
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
+});

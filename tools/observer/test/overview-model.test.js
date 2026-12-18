@@ -274,20 +274,28 @@ test('overview-model treats the real self-scoped activity reply as restricted, n
   assert.equal(result.freshness.authoritative.status, 'not_measured');
 });
 
-test('overview-model re-evaluates authoritative staleness on a cache hit', async (t) => {
-  let clock = AT + 100000;
+test('overview-model re-evaluates authoritative staleness on a cache hit and expires disconnected cache promptly', async (t) => {
+  let clock = AT + 115000;
   const { call, state } = await modelFixture(t, () => undefined, { now: () => clock });
   const first = await call();
   assert.equal(first.freshness.authoritative.status, 'measured');
-  assert.equal(first.freshness.authoritative.age_ms, 100000);
+  assert.equal(first.freshness.authoritative.age_ms, 115000);
+  assert.equal(first.server_revision, '42');
+  assert.equal(first.last_trusted_at_unix_ms, AT);
   const reads = state.calls.filter((query) => query.op !== 'session').length;
-  clock += 30000;
+  // Within the bounded 10s disconnected TTL, a cache hit still re-evaluates staleness.
+  clock += 6000;
   const cached = await call();
   assert.equal(cached.freshness.authoritative.status, 'stale');
   assert.equal(cached.freshness.authoritative.stale_after_ms, 120000);
-  assert.equal(cached.freshness.authoritative.age_ms, 130000);
+  assert.equal(cached.freshness.authoritative.age_ms, 121000);
   assert.equal(cached.read_at_unix_ms, first.read_at_unix_ms);
   assert.equal(state.calls.filter((query) => query.op !== 'session').length, reads);
+  // Beyond the 10s disconnected TTL, stale cached data must not hide committed checkpoints for 60s.
+  clock += 5000;
+  const refreshed = await call();
+  assert.ok(refreshed.read_at_unix_ms > first.read_at_unix_ms);
+  assert.ok(state.calls.filter((query) => query.op !== 'session').length > reads);
 });
 
 test('overview-model keeps confirmed activity when a later page times out', async (t) => {
@@ -1274,4 +1282,49 @@ test('completed work keeps a simulated review separate from an independent human
   assert.equal(round.independent, undefined);
   assert.equal(round.authorPersonId, undefined);
   assert.equal(round.authorActorId, undefined);
+});
+
+test('overview-model supports ?fresh=1 and X-AWR-Min-Revision to bypass stale cached models', async (t) => {
+  let clock = AT + 1000;
+  const { bridge, state } = await modelFixture(t, () => undefined, { now: () => clock });
+  const callModel = (search = '?project=portal', headers = {}) => bridge.routes['GET /api/team/overview-model'](
+    new URL(`http://localhost/api/team/overview-model${search}`),
+    null,
+    { headers: { cookie: COOKIE, ...headers } },
+    { setHeader() {} },
+  );
+
+  const first = await callModel();
+  assert.equal(first.ok, true);
+  assert.equal(first.server_revision, '42');
+  assert.equal(first.last_trusted_at_unix_ms, AT);
+  const readsAfterFirst = state.calls.filter((q) => q.op !== 'session').length;
+
+  // Immediate repeat is a cache hit.
+  clock += 1000;
+  const cached = await callModel();
+  assert.equal(state.calls.filter((q) => q.op !== 'session').length, readsAfterFirst);
+  assert.equal(cached.server_revision, '42');
+
+  // ?fresh=1 bypasses cache immediately and reflects the new upstream revision.
+  state.revision = '43';
+  clock += 1000;
+  const fresh = await callModel('?project=portal&fresh=1');
+  assert.equal(fresh.ok, true);
+  assert.equal(fresh.server_revision, '43');
+  const readsAfterFresh = state.calls.filter((q) => q.op !== 'session').length;
+  assert.ok(readsAfterFresh > readsAfterFirst);
+
+  // X-AWR-Min-Revision > cached revision bypasses cache immediately.
+  state.revision = '44';
+  clock += 1000;
+  const minRev = await callModel('?project=portal', { 'x-awr-min-revision': '44' });
+  assert.equal(minRev.ok, true);
+  assert.equal(minRev.server_revision, '44');
+  assert.ok(state.calls.filter((q) => q.op !== 'session').length > readsAfterFresh);
+
+  // Invalid fresh value is rejected with InvalidInput.
+  const invalid = await callModel('?project=portal&fresh=bogus');
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.error.code, 'InvalidInput');
 });

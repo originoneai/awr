@@ -17,6 +17,112 @@ const fs = require('fs');
 const http = require('http');
 const https = require('https');
 const path = require('path');
+const { StringDecoder } = require('string_decoder');
+
+/**
+ * Parse a single SSE frame (without the trailing `\n\n` delimiter) into its
+ * event type and decoded data payload.
+ */
+function parseSseFrame(rawFrame) {
+  let eventName = null;
+  let id = null;
+  const dataLines = [];
+  for (const line of rawFrame.split('\n')) {
+    if (line === '' || line.startsWith(':')) continue;
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? '' : line.slice(colon + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'event') eventName = value;
+    else if (field === 'data') dataLines.push(value);
+    else if (field === 'id') id = value;
+  }
+  if (dataLines.length === 0) {
+    return {
+      rawFrame,
+      event: eventName,
+      id,
+      rawData: null,
+      data: null,
+      commentOnly: eventName === null,
+    };
+  }
+  const rawData = dataLines.join('\n');
+  let data = null;
+  try {
+    data = JSON.parse(rawData);
+  } catch {
+    data = null;
+  }
+  return {
+    rawFrame,
+    event: eventName || 'message',
+    id,
+    rawData,
+    data,
+    commentOnly: false,
+  };
+}
+
+/**
+ * Incremental `\n\n`-delimited SSE frame parser safe across arbitrary TCP chunk
+ * boundaries and multi-byte UTF-8 sequences.
+ */
+function createSseFrameParser(onFrame) {
+  const decoder = new StringDecoder('utf8');
+  let buffer = '';
+
+  function drain() {
+    let sep = buffer.indexOf('\n\n');
+    while (sep !== -1) {
+      const rawFrame = buffer.slice(0, sep);
+      buffer = buffer.slice(sep + 2);
+      onFrame(parseSseFrame(rawFrame));
+      sep = buffer.indexOf('\n\n');
+    }
+  }
+
+  return {
+    push(chunk) {
+      const text = Buffer.isBuffer(chunk) ? decoder.write(chunk) : String(chunk);
+      if (!text) return;
+      buffer = (buffer + text).replace(/\r\n/g, '\n');
+      drain();
+    },
+    end() {
+      const tail = decoder.end();
+      if (tail) buffer = (buffer + tail).replace(/\r\n/g, '\n');
+      drain();
+      if (buffer.trim().length > 0) {
+        const remaining = buffer;
+        buffer = '';
+        onFrame(parseSseFrame(remaining));
+      }
+    },
+  };
+}
+
+function parseNumericRevision(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return /^(0|[1-9]\d*)$/.test(trimmed) ? trimmed : null;
+}
+
+function maxNumericRevision(a, b) {
+  const left = parseNumericRevision(a);
+  const right = parseNumericRevision(b);
+  if (!left) return right;
+  if (!right) return left;
+  return BigInt(left) >= BigInt(right) ? left : right;
+}
+
+function revisionOlderThan(candidate, minimum) {
+  const min = parseNumericRevision(minimum);
+  if (!min) return false;
+  const cur = parseNumericRevision(candidate);
+  if (!cur) return true;
+  return BigInt(cur) < BigInt(min);
+}
 
 /** Owned Observer path so browsers attach the session to /api/team/* routes. */
 const OWNED_COOKIE_PATH = '/api/team';
@@ -2417,9 +2523,103 @@ function createTeamBridge(opts) {
   }
 
   const OVERVIEW_CACHE_TTL_MS = 60000;
+  const OVERVIEW_MODEL_DISCONNECTED_TTL_MS = Number.isInteger(opts.overviewModelDisconnectedTtlMs)
+    && opts.overviewModelDisconnectedTtlMs > 0
+    ? opts.overviewModelDisconnectedTtlMs : 10000;
   const overviewCache = new Map();
   const projectIdByKey = new Map();
   const overviewModelFlights = new Map();
+  const activeSseStreams = new Map();
+  const sseSignaledRevisions = new Map();
+  const lastTrustedBySessionProject = new Map();
+
+  function sseKey(sessionId, project) {
+    return `${sessionId}:${project}`;
+  }
+
+  function hasActiveSse(sessionId, project) {
+    if (!sessionId || !project) return false;
+    return (activeSseStreams.get(sseKey(sessionId, project)) ?? 0) > 0;
+  }
+
+  function registerActiveSse(req, project) {
+    const sessionId = overviewSessionId(req);
+    if (!sessionId || !project) return () => {};
+    const key = sseKey(sessionId, project);
+    activeSseStreams.set(key, (activeSseStreams.get(key) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = (activeSseStreams.get(key) ?? 1) - 1;
+      if (next <= 0) activeSseStreams.delete(key);
+      else activeSseStreams.set(key, next);
+    };
+  }
+
+  function getSseSignaledRevision(req, project) {
+    const sessionId = overviewSessionId(req);
+    if (!sessionId || !project) return null;
+    return sseSignaledRevisions.get(sseKey(sessionId, project)) ?? null;
+  }
+
+  function parseMinRevisionHeader(req) {
+    const raw = req?.headers?.['x-awr-min-revision'];
+    if (Array.isArray(raw)) return null;
+    return parseNumericRevision(raw);
+  }
+
+  function extractTrustMetadata(freshness) {
+    const authoritative = freshness?.authoritative;
+    const serverRevision = parseNumericRevision(authoritative?.project_revision);
+    const trustedAt = ['measured', 'stale'].includes(authoritative?.status)
+      ? (Number.isFinite(authoritative?.at_unix_ms)
+        ? authoritative.at_unix_ms
+        : (Number.isFinite(freshness?.page_read?.at_unix_ms) ? freshness.page_read.at_unix_ms : null))
+      : null;
+    return {
+      last_trusted_at_unix_ms: trustedAt,
+      server_revision: serverRevision,
+    };
+  }
+
+  function readLastTrusted(req, project) {
+    const sessionId = overviewSessionId(req);
+    if (!sessionId || project == null) {
+      return { last_trusted_at_unix_ms: null, server_revision: null };
+    }
+    const stored = lastTrustedBySessionProject.get(sseKey(sessionId, project));
+    return stored
+      ? { last_trusted_at_unix_ms: stored.last_trusted_at_unix_ms, server_revision: stored.server_revision }
+      : { last_trusted_at_unix_ms: null, server_revision: null };
+  }
+
+  function recordTrustMetadata(req, project, freshness) {
+    if (!TEAM.live) return {};
+    const extracted = extractTrustMetadata(freshness);
+    const sessionId = overviewSessionId(req);
+    if (extracted.last_trusted_at_unix_ms !== null || extracted.server_revision !== null) {
+      if (sessionId && project != null) {
+        const previous = lastTrustedBySessionProject.get(sseKey(sessionId, project));
+        const nextTrustedAt = extracted.last_trusted_at_unix_ms ?? previous?.last_trusted_at_unix_ms ?? null;
+        const nextRevision = maxNumericRevision(previous?.server_revision, extracted.server_revision);
+        lastTrustedBySessionProject.set(sseKey(sessionId, project), {
+          last_trusted_at_unix_ms: nextTrustedAt,
+          server_revision: nextRevision,
+        });
+      }
+      return extracted;
+    }
+    return readLastTrusted(req, project);
+  }
+
+  function trustMetadataForFailure(req, project, code) {
+    if (!TEAM.live) return {};
+    if (READ_AUTH_FAILURES.has(code)) {
+      return { last_trusted_at_unix_ms: null, server_revision: null };
+    }
+    return readLastTrusted(req, project);
+  }
 
   function rememberProjectIds(projects) {
     if (!Array.isArray(projects)) return;
@@ -2453,20 +2653,35 @@ function createTeamBridge(opts) {
     return sessionId ? overviewCacheGenerations.get(sessionId) ?? 0 : null;
   }
 
-  function overviewEntryExpired(entry) {
-    return now() - entry.readAt >= OVERVIEW_CACHE_TTL_MS || now() < entry.readAt
+  function overviewEntryExpired(entry, ttlMs = OVERVIEW_CACHE_TTL_MS) {
+    return now() - entry.readAt >= ttlMs || now() < entry.readAt
       || (entry.expiresAtMs != null && entry.expiresAtMs <= now());
   }
 
-  function cachedOverviewValue(req, kind, project) {
+  function overviewTtlFor(sessionId, kind, project) {
+    if (kind === 'overview-model' && !hasActiveSse(sessionId, project)) {
+      return OVERVIEW_MODEL_DISCONNECTED_TTL_MS;
+    }
+    return OVERVIEW_CACHE_TTL_MS;
+  }
+
+  function cachedOverviewValue(req, kind, project, { minRevision = null } = {}) {
     const sessionId = overviewSessionId(req);
     if (!sessionId) return null;
     const key = `${sessionId}:${kind}:${project}`;
     const entry = overviewCache.get(key);
     if (!entry) return null;
-    if (overviewEntryExpired(entry)) {
+    const ttlMs = overviewTtlFor(sessionId, kind, project);
+    if (overviewEntryExpired(entry, ttlMs)) {
       overviewCache.delete(key);
       return null;
+    }
+    if (minRevision && kind === 'overview-model') {
+      const cachedRev = entry.value?.freshness?.authoritative?.project_revision ?? null;
+      if (revisionOlderThan(cachedRev, minRevision)) {
+        overviewCache.delete(key);
+        return null;
+      }
     }
     return { value: structuredClone(entry.value), readAt: entry.readAt };
   }
@@ -2477,7 +2692,14 @@ function createTeamBridge(opts) {
     const expiresAtMs = overviewSessionExpiries.get(req) ?? null;
     // Sweep on every write so sessions that never return cannot accumulate.
     for (const [key, entry] of overviewCache.entries()) {
-      if (overviewEntryExpired(entry)) overviewCache.delete(key);
+      const firstSep = key.indexOf(':');
+      const secondSep = firstSep === -1 ? -1 : key.indexOf(':', firstSep + 1);
+      const entrySession = firstSep === -1 ? '' : key.slice(0, firstSep);
+      const entryKind = secondSep === -1 ? '' : key.slice(firstSep + 1, secondSep);
+      const entryProject = secondSep === -1 ? '' : key.slice(secondSep + 1);
+      if (overviewEntryExpired(entry, overviewTtlFor(entrySession, entryKind, entryProject))) {
+        overviewCache.delete(key);
+      }
     }
     overviewCache.set(`${sessionId}:${kind}:${project}`, {
       value: structuredClone(value), readAt: now(), expiresAtMs,
@@ -2488,9 +2710,14 @@ function createTeamBridge(opts) {
   function cacheOverviewModel(req, project, value, expectedGeneration) {
     const sessionId = overviewSessionId(req);
     if (!sessionId) return { comparison: 'not-cached', value };
+    const signaled = getSseSignaledRevision(req, project);
+    const incomingRevision = value?.freshness?.authoritative?.project_revision ?? null;
+    if (signaled && revisionOlderThan(incomingRevision, signaled)) {
+      return { comparison: 'stale-not-cached', value };
+    }
     const key = `${sessionId}:overview-model:${project}`;
     const held = overviewCache.get(key);
-    if (held && !overviewEntryExpired(held)) {
+    if (held && !overviewEntryExpired(held, overviewTtlFor(sessionId, 'overview-model', project))) {
       const comparison = compareAuthoritative(
         held.value?.freshness?.authoritative, value?.freshness?.authoritative);
       if (comparison === 'keep') return { comparison, value: structuredClone(held.value) };
@@ -2501,20 +2728,52 @@ function createTeamBridge(opts) {
       : { comparison: 'revoked', value: null };
   }
 
-  function clearOverviewCache(req) {
+  function invalidateProjectOverviewCache(req, project, signaledRevision = null) {
+    const sessionId = overviewSessionId(req);
+    if (!sessionId) return;
+    const rev = parseNumericRevision(signaledRevision);
+    if (rev && project) {
+      const key = sseKey(sessionId, project);
+      sseSignaledRevisions.set(key, maxNumericRevision(sseSignaledRevisions.get(key), rev));
+    }
+    for (const cacheKey of [...overviewCache.keys()]) {
+      if (!cacheKey.startsWith(`${sessionId}:`)) continue;
+      if (!project || cacheKey.endsWith(`:${project}`)) overviewCache.delete(cacheKey);
+    }
+    if (project) {
+      overviewModelFlights.delete(`${sessionId}:overview-model:${project}`);
+    }
+  }
+
+  function clearOverviewCache(req, { clearTrust = true } = {}) {
     const sessionId = overviewSessionId(req);
     if (!sessionId) return;
     overviewCacheGenerations.set(sessionId, (overviewCacheGenerations.get(sessionId) ?? 0) + 1);
     for (const key of overviewCache.keys()) {
       if (key.startsWith(`${sessionId}:`)) overviewCache.delete(key);
     }
+    for (const key of sseSignaledRevisions.keys()) {
+      if (key.startsWith(`${sessionId}:`)) sseSignaledRevisions.delete(key);
+    }
+    if (clearTrust) {
+      for (const key of lastTrustedBySessionProject.keys()) {
+        if (key.startsWith(`${sessionId}:`)) lastTrustedBySessionProject.delete(key);
+      }
+    }
+  }
+
+  function isProxiedAuthFailure(proxied) {
+    if (!proxied) return false;
+    if (proxied.status === 401 || proxied.status === 403) return true;
+    const code = proxied.json?.code || proxied.json?.error?.code;
+    return READ_AUTH_FAILURES.has(code);
   }
 
   async function readOverviewSession(req, signal) {
     // Session checks are small but revocation-sensitive: always revalidate.
     const session = await proxyTeam('/v1/web/session', req, null, 'GET', signal);
     if (!session || session.status >= 400) {
-      clearOverviewCache(req);
+      clearOverviewCache(req, { clearTrust: isProxiedAuthFailure(session) });
       return session;
     }
     const expiresAtMs = session.json && session.json.expires_at_ms;
@@ -2530,7 +2789,7 @@ function createTeamBridge(opts) {
     const capabilities = await proxyTeam(`/v1/web/projects/${encodeURIComponent(project)}/query`, req,
       { protocol_version: 1, op: 'capabilities' }, 'POST', signal);
     if (!capabilities || capabilities.status >= 400) {
-      clearOverviewCache(req);
+      clearOverviewCache(req, { clearTrust: isProxiedAuthFailure(capabilities) });
       return capabilities;
     }
     if (cache) storeOverviewValue(req, 'capabilities', project, capabilities.json);
@@ -2720,7 +2979,7 @@ function createTeamBridge(opts) {
   }
 
   async function queryAllPages(project, query, req, res, options = {}) {
-    if (query.op === 'workstreams.list') {
+    if (query.op === 'workstreams.list' && !options.bypassCache) {
       const cached = cachedOverviewValue(req, 'workstreams', project);
       if (cached) return { ...cached.value, readAt: cached.readAt };
     }
@@ -3129,32 +3388,47 @@ function createTeamBridge(opts) {
       : await composeOverviewModel(project, req, res, session);
     if (composed.authError) {
       clearOverviewCache(req);
-      return overviewModelReadFailure(composed.authError.code, composed.authError.message);
+      return {
+        ...overviewModelReadFailure(composed.authError.code, composed.authError.message),
+        last_trusted_at_unix_ms: null,
+        server_revision: null,
+      };
     }
     const cachedResult = cacheOverviewModel(req, project, composed.value, generation);
     if (generation !== null && overviewCacheGeneration(req) !== generation || cachedResult.comparison === 'revoked') {
-      return overviewModelReadFailure('Unauthenticated', 'Observation access changed during the read');
+      return {
+        ...overviewModelReadFailure('Unauthenticated', 'Observation access changed during the read'),
+        last_trusted_at_unix_ms: null,
+        server_revision: null,
+      };
     }
     if (cachedResult.comparison === 'incomparable') {
+      const trust = readLastTrusted(req, project);
       return {
         ...composed.value,
         ordering: 'incomparable',
         freshness: { ...composed.value.freshness, authoritative: { status: 'not_measured', comparison: 'incomparable' } },
+        ...trust,
       };
     }
-    return overviewModelWithCurrency(cachedResult.value, now());
+    const valued = overviewModelWithCurrency(cachedResult.value, now());
+    return { ...valued, ...recordTrustMetadata(req, project, valued.freshness) };
   }
 
   /** One in-flight composition per cookie session and project, pinned to its cache generation. */
-  async function sharedOverviewModelComposition(project, req, res, session) {
+  async function sharedOverviewModelComposition(project, req, res, session, { forceFresh = false } = {}) {
     const sessionId = overviewSessionId(req);
-    if (!sessionId) return executeOverviewModelComposition(project, req, res, session);
+    if (!sessionId || forceFresh) return executeOverviewModelComposition(project, req, res, session);
     const key = `${sessionId}:overview-model:${project}`;
     const generation = overviewCacheGeneration(req);
     const existing = overviewModelFlights.get(key);
     if (existing) {
       return existing.generation === generation ? existing.promise
-        : overviewModelReadFailure('Unauthenticated', 'Observation access changed during the read');
+        : {
+          ...overviewModelReadFailure('Unauthenticated', 'Observation access changed during the read'),
+          last_trusted_at_unix_ms: null,
+          server_revision: null,
+        };
     }
     const entry = { generation, promise: null };
     entry.promise = executeOverviewModelComposition(project, req, res, session);
@@ -3536,15 +3810,26 @@ function createTeamBridge(opts) {
     'GET /api/team/overview-model': async (url, _body, req, res) => {
       if (!TEAM.live && !TEAM.demoOrganization) {
         return { ok: false, error: { code: 'Unsupported', message: 'Live Team observation required' },
-          freshness: unmeasuredFreshness(now()) };
+          freshness: unmeasuredFreshness(now()), last_trusted_at_unix_ms: null, server_revision: null };
       }
       const project = url.searchParams.get('project');
+      const freshParam = url.searchParams.get('fresh');
+      const allowedKeys = new Set(['project', 'fresh']);
+      const freshValid = freshParam === null || ['1', 'true', '0', 'false'].includes(freshParam);
       const canonicalOrganization = project === '' && TEAM.demoOrganization?.variant === 'canonical';
       if ((project === null || project === '' && !canonicalOrganization) || (project?.length ?? 0) > 128
-        || [...url.searchParams.keys()].some((key) => key !== 'project') || url.searchParams.getAll('project').length !== 1) {
+        || [...url.searchParams.keys()].some((key) => !allowedKeys.has(key))
+        || url.searchParams.getAll('project').length !== 1
+        || url.searchParams.getAll('fresh').length > 1
+        || !freshValid) {
         return { ok: false, error: { code: 'InvalidInput', message: 'One bounded project required' },
-          freshness: unmeasuredFreshness(now()) };
+          freshness: unmeasuredFreshness(now()), last_trusted_at_unix_ms: null, server_revision: null };
       }
+      const forceFresh = freshParam === '1' || freshParam === 'true';
+      const minRevision = maxNumericRevision(
+        parseMinRevisionHeader(req),
+        getSseSignaledRevision(req, project),
+      );
       const signal = AbortSignal.timeout(readTimeoutMs);
       let session;
       try {
@@ -3552,20 +3837,24 @@ function createTeamBridge(opts) {
       } catch {
         const code = signal.aborted ? 'ReadTimeout' : 'BadGateway';
         return { ok: false, error: { code, message: 'Session validation failed' },
-          freshness: compositionFailedFreshness(code, now()) };
+          freshness: compositionFailedFreshness(code, now()), ...trustMetadataForFailure(req, project, code) };
       }
       if (!session) {
         return { ok: false, error: { code: 'BadGateway', message: 'live proxy unavailable' },
-          freshness: compositionFailedFreshness('BadGateway', now()) };
+          freshness: compositionFailedFreshness('BadGateway', now()), ...trustMetadataForFailure(req, project, 'BadGateway') };
       }
       applyProxiedCookies(res, session.setCookie);
       if (session.status >= 400) {
         const failure = liveError(session);
-        return { ...failure, freshness: compositionFailedFreshness(failure.error.code, now()) };
+        return { ...failure, freshness: compositionFailedFreshness(failure.error.code, now()),
+          ...trustMetadataForFailure(req, project, failure.error.code) };
       }
-      const cached = cachedOverviewValue(req, 'overview-model', project);
-      if (cached) return overviewModelWithCurrency(cached.value, now());
-      return sharedOverviewModelComposition(project, req, res, session);
+      const cached = forceFresh ? null : cachedOverviewValue(req, 'overview-model', project, { minRevision });
+      if (cached) {
+        const valued = overviewModelWithCurrency(cached.value, now());
+        return { ...valued, ...recordTrustMetadata(req, project, valued.freshness) };
+      }
+      return sharedOverviewModelComposition(project, req, res, session, { forceFresh });
     },
 
     'GET /api/team/shell': async () => {
@@ -3778,19 +4067,22 @@ function createTeamBridge(opts) {
     'GET /api/team/overview': async (url, _body, req, res) => {
       if (TEAM.live || TEAM.demoOrganization) {
         const project = url.searchParams.get('project');
+        const freshParam = url.searchParams.get('fresh');
+        const forceFresh = freshParam === '1' || freshParam === 'true' || Boolean(parseMinRevisionHeader(req));
         if (!project) {
           return { ok: false, error: { code: 'InvalidInput', message: 'project required' },
-            freshness: unmeasuredFreshness(Date.now()) };
+            freshness: unmeasuredFreshness(Date.now()), last_trusted_at_unix_ms: null, server_revision: null };
         }
         const session = await readOverviewSession(req);
         if (!session) {
           return { ok: false, error: { code: 'BadGateway', message: 'live proxy unavailable' },
-            freshness: compositionFailedFreshness('BadGateway', Date.now()) };
+            freshness: compositionFailedFreshness('BadGateway', Date.now()), ...trustMetadataForFailure(req, project, 'BadGateway') };
         }
         applyProxiedCookies(res, session.setCookie);
         if (session.status >= 400) {
           const failure = liveError(session);
-          return { ...failure, freshness: compositionFailedFreshness(failure.error.code, Date.now()) };
+          return { ...failure, freshness: compositionFailedFreshness(failure.error.code, Date.now()),
+            ...trustMetadataForFailure(req, project, failure.error.code) };
         }
 
         // A member with multiple grants must select a workstream for work.list.
@@ -3799,13 +4091,14 @@ function createTeamBridge(opts) {
         // when it expires is declared failed, never silently dropped.
         const deadlineAt = now() + overviewDeadlineMs;
         const streams = await queryAllPages(project, { op: 'workstreams.list' }, req, res,
-          { pageTimeoutMs: readTimeoutMs, deadlineAt });
+          { pageTimeoutMs: readTimeoutMs, deadlineAt, bypassCache: forceFresh });
         const scopeReadAt = streams.readAt ?? now();
         if (streams.error && (READ_AUTH_FAILURES.has(streams.error.code) || streams.items.length === 0)) {
           // Identity or permission revocation clears restricted content at
           // once; with nothing confirmed there is nothing to retain either.
           return { ok: false, error: streams.error,
-            freshness: compositionFailedFreshness(streams.error.code, Date.now()) };
+            freshness: compositionFailedFreshness(streams.error.code, Date.now()),
+            ...trustMetadataForFailure(req, project, streams.error.code) };
         }
         // A failed scope read keeps its confirmed streams, declared failed
         // with the resume cursor below; it never counts as the whole scope.
@@ -3870,14 +4163,17 @@ function createTeamBridge(opts) {
         let capabilities;
         try {
           capabilities = await readOverviewCapabilities(project, req,
-            AbortSignal.timeout(Math.max(1, Math.min(readTimeoutMs, deadlineAt - now()))));
+            AbortSignal.timeout(Math.max(1, Math.min(readTimeoutMs, deadlineAt - now()))),
+            { cache: !forceFresh });
         } catch (error) {
           return { ok: false, error: { code: 'ReadTimeout', message: 'Capabilities read exceeded the composition deadline' },
-            freshness: compositionFailedFreshness('ReadTimeout', Date.now()) };
+            freshness: compositionFailedFreshness('ReadTimeout', Date.now()),
+            ...trustMetadataForFailure(req, project, 'ReadTimeout') };
         }
         if (!capabilities || capabilities.status >= 400) {
           const failure = liveError(capabilities);
-          return { ...failure, freshness: compositionFailedFreshness(failure.error.code, Date.now()) };
+          return { ...failure, freshness: compositionFailedFreshness(failure.error.code, Date.now()),
+            ...trustMetadataForFailure(req, project, failure.error.code) };
         }
         const identity = capabilities.json && (capabilities.json.data || capabilities.json).identity;
         const succeeded = parts.filter((part) => part.status === 'succeeded');
@@ -3900,6 +4196,14 @@ function createTeamBridge(opts) {
           capabilities.readAt ?? now(),
           ...parts.map((part) => part.read_at_unix_ms ?? now()),
         );
+        const overviewFreshness = {
+          report_received: { status: 'not_measured' },
+          authoritative: common
+            ? { status: 'measured', ...common }
+            : { status: 'not_measured' },
+          page_read: { status: 'measured', at_unix_ms: pageReadAt },
+        };
+        const overviewTrust = recordTrustMetadata(req, project, overviewFreshness);
         return {
           ok: true,
           identity: identity || null,
@@ -3927,13 +4231,8 @@ function createTeamBridge(opts) {
             failed: failed.length,
             truncated: streams.truncated || succeeded.some((part) => part.truncated),
           },
-          freshness: {
-            report_received: { status: 'not_measured' },
-            authoritative: common
-              ? { status: 'measured', ...common }
-              : { status: 'not_measured' },
-            page_read: { status: 'measured', at_unix_ms: pageReadAt },
-          },
+          freshness: overviewFreshness,
+          ...overviewTrust,
           schema: TEAM.demoOrganization ? 'awr-observer-demo-organization/v1' : 'awr-team-web-loop-live/v1',
           interaction_mode: 'mcp',
           ...(TEAM.live ? { mcp_url: publicUrl + '/v1/projects/' + encodeURIComponent(project) + '/mcp' } : {}),
@@ -4358,10 +4657,16 @@ function createTeamBridge(opts) {
           reply.result.data.project_id = input.project;
         }
         const asOfClock = isPeriodUpdate ? (TEAM.demoOrganization ? 'read_at' : 'as_of') : null;
-        return { ...reply, query: input.query, freshness: readFreshness(reply.result, now(), { asOfClock }) };
+        const freshness = readFreshness(reply.result, now(), { asOfClock });
+        const trust = recordTrustMetadata(req, input.project, freshness);
+        return { ...reply, query: input.query, freshness, ...trust };
       }
       if (READ_AUTH_FAILURES.has(reply.error?.code)) clearOverviewCache(req);
-      return { ...reply, freshness: failedFreshness(reply.error.code, now()) };
+      return {
+        ...reply,
+        freshness: failedFreshness(reply.error.code, now()),
+        ...trustMetadataForFailure(req, input.project, reply.error?.code),
+      };
     },
 
     'GET /api/team/work': async (url, _body, req, res) => {
@@ -4624,21 +4929,55 @@ function createTeamBridge(opts) {
               if (typeof res.flushHeaders === 'function') res.flushHeaders();
             }
 
-            upstreamRes.on('data', (chunk) => {
-              const text = chunk.toString('utf8');
-              if (text.includes('event: change') || text.includes('event: revoked')) {
+            const releaseSse = registerActiveSse(req, project);
+            const parser = createSseFrameParser((frame) => {
+              if (frame.event === 'revoked') {
                 clearOverviewCache(req);
+                if (!res.writableEnded) res.write(`${frame.rawFrame}\n\n`);
+                return;
               }
-              if (!res.writableEnded) res.write(chunk);
+              if (frame.event === 'change') {
+                const payload = frame.data && typeof frame.data === 'object' && !Array.isArray(frame.data)
+                  ? frame.data : null;
+                const eventProject = typeof payload?.project === 'string' && payload.project
+                  ? payload.project : project;
+                const projectRevision = parseNumericRevision(payload?.project_revision);
+                const workId = typeof payload?.work_id === 'string' && payload.work_id
+                  ? payload.work_id : null;
+                invalidateProjectOverviewCache(req, eventProject, projectRevision);
+                if (!res.writableEnded) {
+                  if (payload) {
+                    const structured = {
+                      ...payload,
+                      project: eventProject,
+                      ...(projectRevision ? { project_revision: projectRevision } : {}),
+                      ...(workId ? { work_id: workId } : {}),
+                    };
+                    res.write(`event: change\ndata: ${JSON.stringify(structured)}\n\n`);
+                  } else {
+                    res.write(`${frame.rawFrame}\n\n`);
+                  }
+                }
+                return;
+              }
+              if (!res.writableEnded) res.write(`${frame.rawFrame}\n\n`);
+            });
+
+            upstreamRes.on('data', (chunk) => {
+              parser.push(chunk);
             });
             upstreamRes.on('end', () => {
+              parser.end();
+              releaseSse();
               if (!res.writableEnded) res.end();
               finish();
             });
             upstreamRes.on('error', () => {
+              releaseSse();
               if (!res.writableEnded) res.end();
               finish();
             });
+            req.once('close', releaseSse);
           },
         );
 
@@ -5117,4 +5456,5 @@ function createTeamBridge(opts) {
 module.exports = {
   createTeamBridge, rewriteOwnedCookiePath, READ_OPS, READ_DEFERRED_OPS, READ_ECHOES, readFreshness,
   readAttributionError, overviewTaskFromList, overviewMemberFromDirectory,
+  parseSseFrame, createSseFrameParser,
 };

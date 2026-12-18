@@ -2390,6 +2390,73 @@ impl ServerHandler for Endpoint {
         .await;
         let result = match result {
             Ok(Ok(value)) => {
+                match request.name.as_ref() {
+                    "awr_team_command" => {
+                        let op = value["receipt"]["op"].as_str().unwrap_or(action.as_str());
+                        let work_id = work
+                            .as_deref()
+                            .or_else(|| value["receipt"]["work_id"].as_str());
+                        let (project_revision, source_snapshot_id) =
+                            super::live_events::extract_revision_metadata(&value);
+                        self.state.live_events.publish_with_revision(
+                            &self.project,
+                            op,
+                            work_id,
+                            project_revision.as_deref(),
+                            source_snapshot_id.as_deref(),
+                        );
+                        self.state
+                            .event_outbox
+                            .emit_for_command(&self.project, op, work_id, &value)
+                            .await;
+                    }
+                    "awr_team_update_record" => {
+                        let (project_revision, source_snapshot_id) =
+                            super::live_events::extract_revision_metadata(&value);
+                        self.state.live_events.publish_with_revision(
+                            &self.project,
+                            "update.record",
+                            None,
+                            project_revision.as_deref(),
+                            source_snapshot_id.as_deref(),
+                        );
+                    }
+                    "awr_team_access_apply" => {
+                        let (project_revision, source_snapshot_id) =
+                            super::live_events::extract_revision_metadata(&value);
+                        self.state.live_events.publish_with_revision(
+                            &self.project,
+                            "access.apply",
+                            None,
+                            project_revision.as_deref(),
+                            source_snapshot_id.as_deref(),
+                        );
+                    }
+                    "awr_team_planning_suggest"
+                    | "awr_team_planning_draft"
+                    | "awr_team_planning_approve"
+                    | "awr_team_planning_reject"
+                    | "awr_team_planning_publish" => {
+                        let op = match request.name.as_ref() {
+                            "awr_team_planning_suggest" => "planning.suggest",
+                            "awr_team_planning_draft" => "planning.draft",
+                            "awr_team_planning_approve" => "planning.approve",
+                            "awr_team_planning_reject" => "planning.reject",
+                            "awr_team_planning_publish" => "planning.publish",
+                            _ => unreachable!(),
+                        };
+                        let (project_revision, source_snapshot_id) =
+                            super::live_events::extract_revision_metadata(&value);
+                        self.state.live_events.publish_with_revision(
+                            &self.project,
+                            op,
+                            None,
+                            project_revision.as_deref(),
+                            source_snapshot_id.as_deref(),
+                        );
+                    }
+                    _ => {}
+                }
                 let result = CallToolResult::structured(value);
                 // Bound the actual text + structured-content envelope, not just
                 // the raw chunk. No oversized prefix is ever emitted.

@@ -26,13 +26,124 @@ import type {
   LessonsListData,
 } from './types';
 
-// AWR-前后端能力审查完整清单.md:212 and reviewer-web.md:22 require a 5 s
-// visible-page cadence; READ_TIMEOUT_MS is only the per-read deadline.
+// Fallback polling cadence when SSE is inactive/unavailable; live SSE disables
+// blind short-interval polling and updates on demand.
 export const POLL_INTERVAL_MS = 5000;
+export const FALLBACK_POLL_INTERVAL_MS = 15000;
 export const SHELL_POLL_INTERVAL_MS = 30000;
 export const SNAPSHOT_POLL_INTERVAL_MS = 60000;
 /** For lists that only give context (the plan list's progress words): the selected work's own read keeps the fast cadence. */
 export const SNAPSHOT_SLOW_POLL_INTERVAL_MS = 600000;
+
+export type LiveEventsHealth = 'connected' | 'reconnecting' | 'disconnected';
+
+let liveEventsModeActive = false;
+let liveEventsActiveProject: string | null = null;
+const liveEventsHealthByProject = new Map<string, LiveEventsHealth>();
+const pendingFreshRefreshProjects = new Set<string>();
+const observerBaseIntervals = new WeakMap<object, unknown>();
+
+export function isLiveEventsConnected(project?: string | null): boolean {
+  if (!liveEventsModeActive) return false;
+  if (project) return liveEventsHealthByProject.get(project) === 'connected';
+  if (liveEventsActiveProject) return liveEventsHealthByProject.get(liveEventsActiveProject) === 'connected';
+  return false;
+}
+
+export function getLiveEventsHealth(project?: string | null): LiveEventsHealth {
+  if (!liveEventsModeActive) return 'disconnected';
+  const target = project ?? liveEventsActiveProject;
+  return (target ? liveEventsHealthByProject.get(target) : undefined) ?? 'disconnected';
+}
+
+/** Mark the next read of a project to pass `?fresh=1` once (e.g. reconnect, visibility return, or user Retry). */
+export function requestFreshProjectRead(project: string | null | undefined): void {
+  if (project) pendingFreshRefreshProjects.add(project);
+}
+
+function consumeFreshProjectRead(project: string | null | undefined): boolean {
+  if (!project || !pendingFreshRefreshProjects.has(project)) return false;
+  pendingFreshRefreshProjects.delete(project);
+  return true;
+}
+
+/**
+ * Resolve polling cadence dynamically:
+ * - Connected live SSE -> `false` (no blind polling; updates arrive on demand via SSE invalidation).
+ * - Disconnected/reconnecting live SSE -> bounded fallback polling (`>= 15s`).
+ * - Demo mode / standalone tests without live SSE -> retains the base cadence constant.
+ */
+export function resolvePollInterval(project: string | null | undefined, baseMs: number): number | false {
+  if (isLiveEventsConnected(project)) return false;
+  if (liveEventsModeActive) return Math.max(baseMs, FALLBACK_POLL_INTERVAL_MS);
+  return baseMs;
+}
+
+function queryMatchesProject(queryKey: readonly unknown[], projectKey: string | null): boolean {
+  if (!projectKey) return true;
+  if (queryKey[0] !== 'team') return false;
+  const resource = queryKey[1];
+  if (resource === 'shell' || resource === 'projects' || resource === 'portfolio') return true;
+  return queryKey.includes(projectKey);
+}
+
+/**
+ * Synchronize live SSE connection health into both module state and all
+ * currently mounted TanStack Query observers so blind polling stops immediately
+ * when SSE becomes healthy and falls back cleanly if SSE drops.
+ */
+export function syncLiveEventsPolling(
+  queryClient: QueryClient,
+  projectKey: string | null,
+  health: LiveEventsHealth,
+  enabled: boolean,
+): void {
+  liveEventsModeActive = enabled;
+  liveEventsActiveProject = enabled ? projectKey : null;
+  if (enabled && projectKey) {
+    liveEventsHealthByProject.set(projectKey, health);
+  } else if (!enabled) {
+    liveEventsHealthByProject.clear();
+  }
+
+  for (const query of queryClient.getQueryCache().findAll({ queryKey: ['team'] })) {
+    const observers = (query as unknown as {
+      observers?: Array<{
+        options: { refetchInterval?: unknown };
+        setOptions?: (opts: Record<string, unknown>) => void;
+      }>;
+    }).observers;
+    if (!Array.isArray(observers)) continue;
+    for (const observer of observers) {
+      if (!observer || typeof observer.setOptions !== 'function') continue;
+      if (!observerBaseIntervals.has(observer)) {
+        observerBaseIntervals.set(observer, observer.options.refetchInterval);
+      }
+      const base = observerBaseIntervals.get(observer);
+      if (base === false || base === undefined) continue;
+      if (!enabled) {
+        if (observer.options.refetchInterval !== base) {
+          observer.setOptions({ ...observer.options, refetchInterval: base });
+        }
+        continue;
+      }
+      if (!queryMatchesProject(query.queryKey, projectKey)) continue;
+      const nextInterval = health === 'connected'
+        ? false
+        : (typeof base === 'number' ? Math.max(base, FALLBACK_POLL_INTERVAL_MS) : base);
+      if (observer.options.refetchInterval !== nextInterval) {
+        observer.setOptions({ ...observer.options, refetchInterval: nextInterval });
+      }
+    }
+  }
+}
+
+export function resetLiveEventsState(): void {
+  liveEventsModeActive = false;
+  liveEventsActiveProject = null;
+  liveEventsHealthByProject.clear();
+  pendingFreshRefreshProjects.clear();
+}
 
 const snapshotReadLimit = pLimit(4);
 
@@ -40,7 +151,9 @@ function retryRead(failureCount: number, error: unknown) {
   return !isAuthError(error) && !(error instanceof ApiError && error.code === 'CursorExpired') && failureCount < 1;
 }
 
-// Cursor-bound pages retain their resource cadence to recheck current visibility.
+// Re-read on window focus; live SSE replaces blind short-interval polling.
+// Page-entry `refetchOnMount: 'always'` is set on QueryClient defaults and query factories
+// rather than readQueryDefaults so callers that explicitly declare refetchOnMount stay TS-clean.
 export const readQueryDefaults = {
   refetchInterval: POLL_INTERVAL_MS,
   refetchOnWindowFocus: true,
@@ -95,7 +208,7 @@ export function shellQueryOptions(revoked = false) {
     // this read like every other restricted read.
     enabled: !revoked,
     ...readQueryDefaults,
-    refetchInterval: SHELL_POLL_INTERVAL_MS,
+    refetchInterval: resolvePollInterval(null, SHELL_POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamShellResponse>;
 }
 
@@ -105,7 +218,7 @@ export function projectsQueryOptions(revoked = false) {
     queryFn: () => apiGet<TeamProjectsResponse>('/api/team/projects'),
     enabled: !revoked,
     ...readQueryDefaults,
-    refetchInterval: SHELL_POLL_INTERVAL_MS,
+    refetchInterval: resolvePollInterval(null, SHELL_POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamProjectsResponse>;
 }
 
@@ -113,13 +226,17 @@ export function overviewQueryOptions(project: string | null, revoked = false) {
   return {
     queryKey: queryKeys.overview(project),
     queryFn: async () => {
-      const data = await apiGet<TeamOverviewResponse>('/api/team/overview?project=' + encodeURIComponent(project ?? ''));
+      const fresh = consumeFreshProjectRead(project);
+      const data = await apiGet<TeamOverviewResponse>(
+        '/api/team/overview?project=' + encodeURIComponent(project ?? '') + (fresh ? '&fresh=1' : ''),
+      );
       if (data.project !== project) throw new ApiError('InvalidResponse', 'Unexpected overview project');
       return data;
     },
     enabled: Boolean(project) && !revoked,
     ...readQueryDefaults,
-    refetchInterval: SHELL_POLL_INTERVAL_MS,
+    refetchOnMount: 'always',
+    refetchInterval: resolvePollInterval(project, SHELL_POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamOverviewResponse>;
 }
 
@@ -138,8 +255,9 @@ export function overviewModelQueryOptions(project: string | null, revoked = fals
       const ordering = state.overviewModels.get(key) ?? {};
       state.overviewModels.set(key, ordering);
       signal.throwIfAborted();
+      const fresh = consumeFreshProjectRead(key);
       const incoming = await apiGet<TeamOverviewModelResponse>(
-        `/api/team/overview-model?project=${encodeURIComponent(key)}`,
+        `/api/team/overview-model?project=${encodeURIComponent(key)}${fresh ? '&fresh=1' : ''}`,
       );
       signal.throwIfAborted();
       if (state.revoked) throw new DOMException('Observation access revoked', 'AbortError');
@@ -155,7 +273,8 @@ export function overviewModelQueryOptions(project: string | null, revoked = fals
     },
     enabled: Boolean(project) && !revoked,
     ...readQueryDefaults,
-    refetchInterval: POLL_INTERVAL_MS,
+    refetchOnMount: 'always',
+    refetchInterval: resolvePollInterval(project, POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamOverviewModelResponse>;
 }
 
@@ -193,7 +312,7 @@ export function portfolioQueryOptions(revoked = false, enabled = true) {
     },
     enabled: enabled && !revoked,
     ...readQueryDefaults,
-    refetchInterval: POLL_INTERVAL_MS,
+    refetchInterval: resolvePollInterval(null, POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamPortfolioResponse>;
 }
 
@@ -226,9 +345,8 @@ export function activityQueryOptions(project: string | null, revoked = false, wo
     ),
     enabled: Boolean(project) && !revoked,
     ...readQueryDefaults,
-    // Embedded project/work summaries use the list cadence; the dedicated
-    // activity page keeps its own 5 s first-page query in lib/activity.ts.
-    refetchInterval: SNAPSHOT_POLL_INTERVAL_MS,
+    // Embedded project/work summaries use the list cadence; disabled when SSE is live.
+    refetchInterval: resolvePollInterval(project, SNAPSHOT_POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamActivityResponse>;
 }
 
@@ -258,7 +376,7 @@ export function ordinaryDecisionsQueryOptions(project: string, state: OrdinaryDe
     ...readQueryDefaults,
     refetchOnMount: 'always',
     retry: (count, error) => !(error instanceof ApiError && error.code === 'Unsupported') && retryRead(count, error),
-    refetchInterval: SNAPSHOT_POLL_INTERVAL_MS,
+    refetchInterval: resolvePollInterval(project, SNAPSHOT_POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamReadResponse<OrdinaryDecisionsData>>;
 }
 
@@ -273,7 +391,7 @@ export function projectDocumentsQueryOptions(project: string, search: string, cu
     ...readQueryDefaults,
     refetchOnMount: 'always',
     retry: (count, error) => !(error instanceof ApiError && error.code === 'Unsupported') && retryRead(count, error),
-    refetchInterval: SNAPSHOT_POLL_INTERVAL_MS,
+    refetchInterval: resolvePollInterval(project, SNAPSHOT_POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamReadResponse<ProjectDocumentsData>>;
 }
 
@@ -299,7 +417,7 @@ export function lessonsListQueryOptions(
     ...readQueryDefaults,
     retry: (count, error) => !(error instanceof ApiError && ['Unsupported', 'InvalidInput', 'Forbidden'].includes(error.code))
       && retryRead(count, error),
-    refetchInterval: SNAPSHOT_POLL_INTERVAL_MS,
+    refetchInterval: resolvePollInterval(project, SNAPSHOT_POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamReadResponse<LessonsListData>>;
 }
 
@@ -359,7 +477,7 @@ export function planningCandidatesQueryOptions(project: string, stream: string |
     },
     enabled: Boolean(project) && !revoked,
     ...readQueryDefaults,
-    refetchInterval: SNAPSHOT_POLL_INTERVAL_MS,
+    refetchInterval: resolvePollInterval(project, SNAPSHOT_POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamReadResponse<PlanningCandidatesData>>;
 }
 
@@ -391,7 +509,7 @@ export function requiredSourcesQueryOptions(project: string, stream: string | nu
     },
     enabled: Boolean(project) && !revoked,
     ...readQueryDefaults,
-    refetchInterval: SNAPSHOT_POLL_INTERVAL_MS,
+    refetchInterval: resolvePollInterval(project, SNAPSHOT_POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamReadResponse<RequiredSourcesData>>;
 }
 
@@ -412,6 +530,7 @@ export function reviewQueryOptions(
     }, signal),
     enabled: Boolean(roundId) && Boolean(workId) && !revoked,
     ...readQueryDefaults,
+    refetchInterval: resolvePollInterval(project, POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamReadResponse<ReviewData>>;
 }
 
@@ -460,6 +579,7 @@ export function workNextQueryOptions(project: string | null, revoked = false) {
       teamRead<WorkNextData>(project ?? '', { protocol_version: 1, op: 'work.next' }, signal),
     enabled: Boolean(project) && !revoked,
     ...readQueryDefaults,
+    refetchInterval: resolvePollInterval(project, POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamReadResponse<WorkNextData>>;
 }
 
@@ -515,7 +635,7 @@ export function workInboxQueryOptions(project: string | null, enabled: boolean, 
     // Each retry starts at the first page, so expired cursors are never reused.
     retry: (count, error) => count < 1 && !isAuthError(error)
       && !(error instanceof ApiError && ['InvalidResponse', 'ResponseTooLarge'].includes(error.code)),
-    refetchInterval: SNAPSHOT_POLL_INTERVAL_MS,
+    refetchInterval: resolvePollInterval(project, SNAPSHOT_POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamReadResponse<WorkInboxData>>;
 }
 
@@ -526,6 +646,9 @@ export function workSnapshotQueryOptions(
   revoked = false,
   cadence: 'detail' | 'list' | 'slow' = 'detail',
 ) {
+  const baseInterval = cadence === 'list'
+    ? SNAPSHOT_POLL_INTERVAL_MS
+    : cadence === 'slow' ? SNAPSHOT_SLOW_POLL_INTERVAL_MS : POLL_INTERVAL_MS;
   return {
     queryKey: queryKeys.workSnapshot(project, workId, workstreamId),
     queryFn: ({ signal }: { signal: AbortSignal }) => snapshotReadLimit(() => {
@@ -539,9 +662,8 @@ export function workSnapshotQueryOptions(
     }),
     enabled: Boolean(project && workId && workstreamId) && !revoked,
     ...readQueryDefaults,
-    refetchInterval: cadence === 'list'
-      ? SNAPSHOT_POLL_INTERVAL_MS
-      : cadence === 'slow' ? SNAPSHOT_SLOW_POLL_INTERVAL_MS : POLL_INTERVAL_MS,
+    refetchOnMount: 'always',
+    refetchInterval: resolvePollInterval(project, baseInterval),
   } satisfies UseQueryOptions<TeamReadResponse<WorkSnapshotData>>;
 }
 
@@ -612,9 +734,24 @@ function validBridgeFreshness(value: unknown): boolean {
 
 function validBridgeWrapper(value: unknown): value is Record<string, unknown> {
   if (!isPlainRecord(value) || value.ok !== true || !validBridgeFreshness(value.freshness)) return false;
-  const allowed = new Set(['ok', 'result', 'query', 'freshness']);
-  return Object.keys(value).every((key) => allowed.has(key))
-    && Object.prototype.hasOwnProperty.call(value, 'result');
+  const allowed = new Set(['ok', 'result', 'query', 'freshness', 'last_trusted_at_unix_ms', 'server_revision']);
+  if (!Object.keys(value).every((key) => allowed.has(key))
+    || !Object.prototype.hasOwnProperty.call(value, 'result')) {
+    return false;
+  }
+  if ('last_trusted_at_unix_ms' in value
+    && value.last_trusted_at_unix_ms !== null
+    && (typeof value.last_trusted_at_unix_ms !== 'number'
+      || !Number.isSafeInteger(value.last_trusted_at_unix_ms)
+      || value.last_trusted_at_unix_ms < 0)) {
+    return false;
+  }
+  if ('server_revision' in value
+    && value.server_revision !== null
+    && (typeof value.server_revision !== 'string' || !/^(0|[1-9]\d*)$/.test(value.server_revision))) {
+    return false;
+  }
+  return true;
 }
 
 function validPeriodUpdateEnvelope(result: unknown): result is Record<string, unknown> {
@@ -826,7 +963,7 @@ export function periodUpdatesQueryOptions(
     },
     enabled: Boolean(project) && !revoked,
     ...readQueryDefaults,
-    refetchInterval: POLL_INTERVAL_MS,
+    refetchInterval: resolvePollInterval(project, POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamPeriodUpdatesResponse>;
 }
 
@@ -869,7 +1006,7 @@ export function periodUpdateQueryOptions(
     },
     enabled: Boolean(project && updateId) && !revoked,
     ...readQueryDefaults,
-    refetchInterval: POLL_INTERVAL_MS,
+    refetchInterval: resolvePollInterval(project, POLL_INTERVAL_MS),
   } satisfies UseQueryOptions<TeamPeriodUpdateResponse>;
 }
 
@@ -967,7 +1104,11 @@ export function createAppQueryClient(overrides?: { retry?: number | boolean }) {
       },
     }),
     defaultOptions: {
-      queries: { ...readQueryDefaults, ...(overrides?.retry !== undefined ? { retry: overrides.retry } : {}) },
+      queries: {
+        ...readQueryDefaults,
+        refetchOnMount: 'always',
+        ...(overrides?.retry !== undefined ? { retry: overrides.retry } : {}),
+      },
     },
   });
   return queryClient;

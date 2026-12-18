@@ -221,7 +221,7 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
   const selectedProject = projectItems.find((project) => project.key === projectKey);
   const activeProject = selectedProject?.key
     ?? (!projectKey && projectItems.length === 1 ? projectItems[0].key : null);
-  useProjectEvents(activeProject, shellSource === 'live' && !revoked);
+  const liveEventsHealth = useProjectEvents(activeProject, shellSource === 'live' && !revoked);
   // A role name or an action ceiling cannot establish a project privilege.
   const permissions = useQuery({
     ...capabilitiesQueryOptions(activeProject ?? '', revoked),
@@ -409,7 +409,11 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
       requestedPerspective={requestedPerspective}
       onChange={changePerspective}
     >
-      <Layout hasSider={!compactNavigation} style={{ minHeight: '100vh', background: 'var(--craft-color-page)' }}>
+      <Layout
+        hasSider={!compactNavigation}
+        data-live-events={shellSource === 'live' && !revoked ? liveEventsHealth : 'inactive'}
+        style={{ minHeight: '100vh', background: 'var(--craft-color-page)' }}
+      >
       {!compactNavigation ? (
         <Sider
           width={craftTokens.siderWidth}

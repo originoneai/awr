@@ -1,11 +1,20 @@
 import { QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { axe } from 'jest-axe';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import i18n from '../i18n';
 import { findHumanLanguageViolations } from '../lib/human-language-guard';
-import { createAppQueryClient } from '../lib/queries';
+import {
+  createAppQueryClient,
+  FALLBACK_POLL_INTERVAL_MS,
+  overviewModelQueryOptions,
+  POLL_INTERVAL_MS,
+  resetLiveEventsState,
+  syncLiveEventsPolling,
+  workSnapshotQueryOptions,
+} from '../lib/queries';
 import { RevocationProvider } from '../lib/revocation';
 import { ScopeProvider } from '../lib/scope';
 import { hasAbnormalLock, resolveTaskStatus, TaskDetailPage } from './TaskDetailPage';
@@ -153,6 +162,7 @@ function stubTaskMocks({
   snapshotRevision,
   snapshotContract,
   executionHealth,
+  observationOverrides,
 }: {
   workId: string;
   title: string;
@@ -165,6 +175,7 @@ function stubTaskMocks({
   snapshotRevision?: string;
   snapshotContract?: string;
   executionHealth?: Record<string, unknown>;
+  observationOverrides?: Record<string, unknown>;
 }) {
   const model = buildOverviewModel({ workId, title, status, viewerId, decisionForViewer, reviewerId });
   const runtime = { state: status === 'verified' ? 'completed' : leaseLive == null ? status : 'claimed' };
@@ -247,6 +258,7 @@ function stubTaskMocks({
                 runtime,
                 claim: leaseLive == null ? undefined : { lease_live: leaseLive, epoch_matches_current: true },
                 collaboration: status === 'review' ? { review: { id: 'round-1', state: 'open', current_candidate: true } } : null,
+                ...observationOverrides,
               },
               required_specs: [],
             },
@@ -303,6 +315,7 @@ function renderTaskDetail(path: string) {
 }
 
 afterEach(async () => {
+  resetLiveEventsState();
   vi.unstubAllGlobals();
   await act(async () => { await i18n.changeLanguage('zh-CN'); });
 });
@@ -562,5 +575,125 @@ describe('TaskDetailPage read-only progress and recovery', () => {
       runtime: { state: 'claimed' },
       observation: { claim: { lease_live: true, epoch_matches_current: true } },
     }, 'stalled')).toBe(false);
+  });
+
+  it.each(['zh-CN', 'en-US'] as const)(
+    'fault mode 1 (missing data): distinguishes no_new_report from unsupported capability in %s',
+    async (language) => {
+      await act(async () => { await i18n.changeLanguage(language); });
+      stubTaskMocks({
+        workId: 'T-201',
+        title: 'Build invoice parser',
+        status: 'running',
+        observationOverrides: {
+          session: { id: 'sess-1', state: 'active' },
+          client: { capabilities: { progress: 'supported' } },
+          missing: { progress: 'not_reported_by_client' },
+          progress: null,
+        },
+      });
+      const supported = renderTaskDetail('/tasks/T-201?scope=P-001');
+      const diagSupported = await screen.findByTestId('work-feedback-diagnostic');
+      expect(diagSupported.getAttribute('data-diagnostic-state')).toBe('no_new_report');
+      expect(diagSupported.textContent).toContain(language === 'zh-CN' ? '还没有新的汇报' : 'No new report yet');
+      expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
+      expect(findHumanLanguageViolations(supported.container)).toEqual([]);
+      supported.unmount();
+
+      stubTaskMocks({
+        workId: 'T-202',
+        title: 'Legacy runner check',
+        status: 'running',
+        observationOverrides: {
+          session: { id: 'sess-2', state: 'active' },
+          client: { capabilities: { progress: 'unsupported' } },
+          missing: { progress: 'client_collection_unsupported' },
+          progress: null,
+        },
+      });
+      const unsupported = renderTaskDetail('/tasks/T-202?scope=P-001');
+      const diagUnsupported = await screen.findByTestId('work-feedback-diagnostic');
+      expect(diagUnsupported.getAttribute('data-diagnostic-state')).toBe('cannot_confirm_progress');
+      expect(diagUnsupported.textContent).toContain(
+        language === 'zh-CN' ? '暂时无法确认进展' : 'Unable to confirm progress right now',
+      );
+      expect(screen.getByTestId('feedback-retry-button')).toBeTruthy();
+      expect(screen.getByTestId('feedback-last-trusted-at')).toBeTruthy();
+      expect(findHumanLanguageViolations(unsupported.container)).toEqual([]);
+      unsupported.unmount();
+    },
+  );
+
+  it('fault mode 2 (delay / cross-read version conflict): shows last trusted timestamp and Retry button that triggers a fresh re-read', async () => {
+    stubTaskMocks({
+      workId: 'T-203',
+      title: 'Sync settlement state',
+      status: 'running',
+      snapshotRevision: '15',
+    });
+    const { container } = renderTaskDetail('/tasks/T-203?scope=P-001');
+    const conflictBanner = await screen.findByTestId('task-version-conflict');
+    expect(conflictBanner.textContent).toContain('暂时无法确认进展');
+    expect(screen.getByTestId('conflict-last-trusted-at')).toBeTruthy();
+    expect(findHumanLanguageViolations(container)).toEqual([]);
+    const a11y = await axe(container);
+    expect(a11y.violations).toEqual([]);
+
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId('conflict-retry-button'));
+    await waitFor(() => {
+      const urls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
+      expect(urls.some((url) => url.includes('/api/team/overview-model?project=P-001&fresh=1')
+        || url.includes('/api/team/overview?project=P-001&fresh=1'))).toBe(true);
+    });
+  });
+
+  it.each(['zh-CN', 'en-US'] as const)(
+    'fault mode 3 (permission restriction): classifies missing.progress=permission_restricted without leaking internals in %s',
+    async (language) => {
+      await act(async () => { await i18n.changeLanguage(language); });
+      stubTaskMocks({
+        workId: 'T-204',
+        title: 'Restricted billing workflow',
+        status: 'running',
+        observationOverrides: {
+          session: { id: 'sess-4', state: 'active' },
+          client: { capabilities: { progress: 'supported' } },
+          missing: { progress: 'permission_restricted' },
+          progress: null,
+        },
+      });
+      const { container } = renderTaskDetail('/tasks/T-204?scope=P-001');
+      const diag = await screen.findByTestId('work-feedback-diagnostic');
+      expect(diag.getAttribute('data-diagnostic-state')).toBe('permission_restricted');
+      expect(diag.textContent).toContain(
+        language === 'zh-CN'
+          ? '当前权限下仅显示允许披露的信息'
+          : 'Limited visibility under current permissions',
+      );
+      expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
+      expect(findHumanLanguageViolations(container)).toEqual([]);
+    },
+  );
+
+  it('disables blind 5s refetchInterval when SSE is connected and falls back to 15s when disconnected', () => {
+    const client = createAppQueryClient({ retry: false });
+    // Before live SSE activates, default constants remain intact.
+    expect(overviewModelQueryOptions('P-001').refetchInterval).toBe(POLL_INTERVAL_MS);
+    expect(workSnapshotQueryOptions('P-001', 'T-1', 'WS-1').refetchInterval).toBe(POLL_INTERVAL_MS);
+
+    // Live SSE connected -> blind polling disabled (false).
+    syncLiveEventsPolling(client, 'P-001', 'connected', true);
+    expect(overviewModelQueryOptions('P-001').refetchInterval).toBe(false);
+    expect(workSnapshotQueryOptions('P-001', 'T-1', 'WS-1').refetchInterval).toBe(false);
+
+    // Live SSE disconnected -> bounded 15s fallback polling.
+    syncLiveEventsPolling(client, 'P-001', 'disconnected', true);
+    expect(overviewModelQueryOptions('P-001').refetchInterval).toBe(FALLBACK_POLL_INTERVAL_MS);
+    expect(workSnapshotQueryOptions('P-001', 'T-1', 'WS-1').refetchInterval).toBe(FALLBACK_POLL_INTERVAL_MS);
+
+    // Cleanup resets back to defaults.
+    resetLiveEventsState();
+    expect(overviewModelQueryOptions('P-001').refetchInterval).toBe(POLL_INTERVAL_MS);
   });
 });

@@ -1,11 +1,12 @@
 import { useQuery } from '@tanstack/react-query';
-import { Spin } from 'antd';
-import { Fragment, useMemo, type ReactNode } from 'react';
+import { Button, Spin } from 'antd';
+import { Fragment, useCallback, useMemo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useParams, useSearchParams } from 'react-router';
 import { Notice } from '../components/display/Notice';
 import { PageHeader } from '../components/display/PageHeader';
 import { BotIcon } from '../components/icons/prototype-icons';
+import { ObservationErrorBoundary } from '../components/ObservationErrorBoundary';
 import { projectGoalsQueryOptions, type ProjectGoalEntry } from '../components/projects/work-plan-model';
 import { ObservationForbidden } from '../components/states';
 import { WorkDetailPanel } from '../components/WorkDetailPanel';
@@ -20,6 +21,7 @@ import {
   overviewModelQueryOptions,
   overviewQueryOptions,
   projectsQueryOptions,
+  requestFreshProjectRead,
   workSnapshotQueryOptions,
 } from '../lib/queries';
 import { useProjectNavigation } from '../lib/project-navigation';
@@ -242,6 +244,23 @@ function resolveLinkedGoals(
   return [];
 }
 
+function readTrustedTimestamp(response: unknown): number | null {
+  if (!response || typeof response !== 'object') return null;
+  const record = response as Record<string, unknown>;
+  if (typeof record.last_trusted_at_unix_ms === 'number' && Number.isFinite(record.last_trusted_at_unix_ms)) {
+    return record.last_trusted_at_unix_ms;
+  }
+  const freshness = record.freshness as {
+    authoritative?: { at_unix_ms?: unknown };
+    page_read?: { at_unix_ms?: unknown };
+  } | undefined;
+  const authAt = freshness?.authoritative?.at_unix_ms;
+  if (typeof authAt === 'number' && Number.isFinite(authAt)) return authAt;
+  const pageAt = freshness?.page_read?.at_unix_ms;
+  if (typeof pageAt === 'number' && Number.isFinite(pageAt)) return pageAt;
+  return null;
+}
+
 export function TaskDetailPage() {
   const { t, i18n } = useTranslation();
   const { task } = useParams();
@@ -291,6 +310,11 @@ export function TaskDetailPage() {
     [derivedOverview, workId, project],
   );
 
+  const handleRetryTaskReads = useCallback(() => {
+    requestFreshProjectRead(project);
+    void Promise.all([overview.refetch(), overviewModel.refetch(), snapshot.refetch()]);
+  }, [overview, overviewModel, project, snapshot]);
+
   if (
     revoked
     || isAuthError(projects.error)
@@ -314,6 +338,9 @@ export function TaskDetailPage() {
     || (['project_revision', 'source_snapshot_id', 'coordinator_epoch'] as const).some((key) =>
       [snapshot.data?.result[key], snapshotSource?.[key]].some((other) =>
         current?.[key] != null && other != null && current[key] !== other));
+  const lastTrustedAtUnixMs = readTrustedTimestamp(snapshot.data)
+    ?? readTrustedTimestamp(overviewModel.data)
+    ?? readTrustedTimestamp(overview.data);
   const derivedTask = conflict ? null : modelTask;
   const aligned = derivedTask ? derivedOverview : null;
   const derivedStatus: DerivedTaskStatus = resolveTaskStatus({
@@ -445,26 +472,63 @@ export function TaskDetailPage() {
           ? t('workPlan.partialDescription') : t('projectViews.unavailable')}</Notice>
       ) : (
         <>
+          {conflict ? (
+            <div data-testid="task-version-conflict">
+              <Notice
+                tone="warning"
+                title={t('plan.detail.feedback.cannotConfirmProgress')}
+                extra={(
+                  <Button
+                    size="small"
+                    onClick={handleRetryTaskReads}
+                    data-testid="conflict-retry-button"
+                  >
+                    {t('plan.detail.feedback.retry')}
+                  </Button>
+                )}
+              >
+                {lastTrustedAtUnixMs != null ? (
+                  <span data-testid="conflict-last-trusted-at">
+                    {t('plan.detail.feedback.lastTrustedAt', {
+                      time: new Intl.DateTimeFormat(i18n.language, { dateStyle: 'medium', timeStyle: 'short' })
+                        .format(lastTrustedAtUnixMs),
+                    })}
+                  </span>
+                ) : null}
+              </Notice>
+            </div>
+          ) : null}
           {!overviewModel.isPending && hasAbnormalLock(snapshotData, derivedStatus) ? (
             <Notice tone="warning">{t('inbox.page.recovery')}</Notice>
           ) : null}
 
-          <WorkDetailPanel
-            key={JSON.stringify([project, workId, reviewRoundId])}
-            project={project}
-            work={matchedWork}
-            overview={aligned && overviewModel.isSuccess ? overviewModel.data.input : undefined}
-            focus={{
-              status: derivedStatus,
-              waits: aligned?.waits.filter((wait) => wait.task === derivedTask) ?? [],
-              unavailable: !overviewModel.isPending && !aligned,
-              loading: overviewModel.isPending,
-            }}
-            references={references.length ? references : undefined}
-            reviewRoundId={reviewRoundId}
-            hideHeader
-            hideGoals={linkedGoals.length > 0}
-          />
+          <ObservationErrorBoundary
+            serverReceived={Boolean(snapshotData?.observation?.progress)}
+            lastTrustedAtUnixMs={lastTrustedAtUnixMs}
+            diagnosticContext={{ project, workId }}
+            onRetry={handleRetryTaskReads}
+            resetKey={`${project}:${workId}`}
+          >
+            <WorkDetailPanel
+              key={JSON.stringify([project, workId, reviewRoundId])}
+              project={project}
+              work={matchedWork}
+              overview={aligned && overviewModel.isSuccess ? overviewModel.data.input : undefined}
+              focus={{
+                status: derivedStatus,
+                waits: aligned?.waits.filter((wait) => wait.task === derivedTask) ?? [],
+                unavailable: !overviewModel.isPending && !aligned,
+                loading: overviewModel.isPending,
+              }}
+              references={references.length ? references : undefined}
+              reviewRoundId={reviewRoundId}
+              hideHeader
+              hideGoals={linkedGoals.length > 0}
+              revisionConflict={conflict}
+              lastTrustedAtUnixMs={lastTrustedAtUnixMs}
+              onRetry={handleRetryTaskReads}
+            />
+          </ObservationErrorBoundary>
         </>
       )}
     </div>

@@ -1866,7 +1866,15 @@ async fn web_update_record(
     .await;
     let out = match result {
         Ok(Ok(value)) => {
-            state.live_events.publish(project, "update.record", None);
+            let (project_revision, source_snapshot_id) =
+                super::live_events::extract_revision_metadata(&value);
+            state.live_events.publish_with_revision(
+                project,
+                "update.record",
+                None,
+                project_revision.as_deref(),
+                source_snapshot_id.as_deref(),
+            );
             response(StatusCode::OK, value)
         }
         Ok(Err(error)) => error_response(error),

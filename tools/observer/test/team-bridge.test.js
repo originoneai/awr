@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { createTeamBridge } = require('../server/team-bridge');
+const { createTeamBridge, createSseFrameParser, parseSseFrame } = require('../server/team-bridge');
 
 const FIXTURE_DIR = path.resolve(__dirname, '../../../tests/fixtures/workstreams/team-web-loop');
 const GUARD = { 'x-awr-observer': '1', origin: 'http://127.0.0.1' };
@@ -1370,4 +1370,132 @@ test('work details reject ambiguous links without choosing any work or contract'
     assert.equal(json.error.code, 'InvalidInput');
   }
   assert.equal(calls, 0);
+});
+
+test('SSE frame parser reassembles split chunks and multi-frame packets cleanly', () => {
+  const frames = [];
+  const parser = createSseFrameParser((frame) => frames.push(frame));
+  parser.push(Buffer.from('event: rea'));
+  parser.push(Buffer.from('dy\ndata: {"project":"demo"}\n\nevent: ch'));
+  parser.push(Buffer.from('ange\ndata: {"project":"demo","op":"session.checkpoint",'));
+  parser.push(Buffer.from('"work_id":"W-7","project_revision":"19"}\n\n: keepalive\n\n'));
+  parser.end();
+
+  assert.equal(frames.length, 3);
+  assert.equal(frames[0].event, 'ready');
+  assert.deepEqual(frames[0].data, { project: 'demo' });
+  assert.equal(frames[1].event, 'change');
+  assert.deepEqual(frames[1].data, {
+    project: 'demo',
+    op: 'session.checkpoint',
+    work_id: 'W-7',
+    project_revision: '19',
+  });
+  assert.equal(frames[2].commentOnly, true);
+  assert.equal(parseSseFrame('event: revoked\ndata: {"reason":"session_revoked"}').event, 'revoked');
+});
+
+test('live /api/team/events parses chunk-split SSE change events, invalidates overviewCache immediately, and forwards structured JSON', async () => {
+  let revision = '10';
+  let workstreamsReads = 0;
+  let releaseEvent;
+  const eventReady = new Promise((resolve) => { releaseEvent = resolve; });
+
+  const upstream = await startMockUpstream((request, response) => {
+    if (request.url === '/v1/web/session') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ ok: true, session_id: 'ws_sse_1', expires_at_ms: Date.now() + 300_000 }));
+      return;
+    }
+    if (request.url === '/v1/web/projects/demo/events') {
+      response.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-store',
+      });
+      response.write('event: ready\ndata: {"project":"demo"}\n\n');
+      eventReady.then(() => {
+        // Split the event name and JSON payload across three separate TCP chunks.
+        response.write('event: ch');
+        setTimeout(() => {
+          response.write('ange\ndata: {"project":"demo","op":"session.checkpoint",');
+          setTimeout(() => {
+            response.write('"work_id":"W-1","project_revision":"11"}\n\n');
+            response.end();
+          }, 10);
+        }, 10);
+      });
+      return;
+    }
+    if (request.url === '/v1/web/projects/demo/query') {
+      const chunks = [];
+      request.on('data', (c) => chunks.push(c));
+      request.on('end', () => {
+        const query = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        response.writeHead(200, { 'content-type': 'application/json' });
+        if (query.op === 'workstreams.list') {
+          workstreamsReads += 1;
+          response.end(JSON.stringify({
+            protocol_version: 1,
+            scope_id: 'main',
+            project_revision: revision,
+            source_snapshot_id: 'snap-1',
+            coordinator_epoch: 'epoch-1',
+            items: [{ id: 'ws-1' }],
+            total: 1,
+            next_cursor: null,
+          }));
+          return;
+        }
+        if (query.op === 'capabilities') {
+          response.end(JSON.stringify({ protocol: 'awr-team-workstream', protocol_version: 1, identity: { actor_id: 'member', role: 'reader' } }));
+          return;
+        }
+        response.end(JSON.stringify({
+          protocol_version: 1,
+          scope_id: 'main',
+          project_revision: revision,
+          source_snapshot_id: 'snap-1',
+          coordinator_epoch: 'epoch-1',
+          data: { items: [{ work_id: 'W-1', title: 'Task 1' }], total: 1, next_cursor: null },
+        }));
+      });
+      return;
+    }
+    response.writeHead(404, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ code: 'NotFound' }));
+  });
+
+  const bridge = await startLiveBridge(upstream.base);
+  const cookie = 'awr_web_session=ws_sse_1';
+  try {
+    // Seed overview cache (workstreams + capabilities) and confirm second read hits cache.
+    const first = await req(bridge.base, 'GET', '/api/team/overview?project=demo', { cookie });
+    assert.equal(first.json.ok, true);
+    assert.equal(first.json.server_revision, '10');
+    assert.equal(typeof first.json.last_trusted_at_unix_ms, 'number');
+    assert.equal(workstreamsReads, 1);
+    const cached = await req(bridge.base, 'GET', '/api/team/overview?project=demo', { cookie });
+    assert.equal(cached.json.ok, true);
+    assert.equal(workstreamsReads, 1, 'second read before SSE should reuse cached workstreams');
+
+    // Open SSE stream, advance server revision, and emit split change event.
+    const ssePromise = fetch(`${bridge.base}/api/team/events?project=demo`, { headers: { cookie } })
+      .then((res) => res.text());
+    revision = '11';
+    releaseEvent();
+    const sseBody = await ssePromise;
+    assert.match(sseBody, /event: ready/);
+    assert.match(sseBody, /event: change/);
+    assert.match(sseBody, /"project_revision":"11"/);
+    assert.match(sseBody, /"work_id":"W-1"/);
+
+    // Next overview read must hit upstream fresh because SSE cleared the cached entries immediately.
+    const refreshed = await req(bridge.base, 'GET', '/api/team/overview?project=demo', { cookie });
+    assert.equal(refreshed.json.ok, true);
+    assert.equal(refreshed.json.server_revision, '11');
+    assert.equal(workstreamsReads, 2);
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
 });

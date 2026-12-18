@@ -658,7 +658,15 @@ pub(crate) async fn dispatch_authorized(
     match result {
         Ok(Ok(value)) => {
             if write {
-                state.live_events.publish(project, &action, work.as_deref());
+                let (project_revision, source_snapshot_id) =
+                    live_events::extract_revision_metadata(&value);
+                state.live_events.publish_with_revision(
+                    project,
+                    &action,
+                    work.as_deref(),
+                    project_revision.as_deref(),
+                    source_snapshot_id.as_deref(),
+                );
                 state
                     .event_outbox
                     .emit_for_command(project, &action, work.as_deref(), &value)
@@ -923,7 +931,15 @@ pub(crate) async fn access_dispatch_authorized(
     match result {
         Ok(Ok(value)) => {
             if matches!(op, AccessOp::Apply) {
-                state.live_events.publish(project, "access.apply", None);
+                let (project_revision, source_snapshot_id) =
+                    live_events::extract_revision_metadata(&value);
+                state.live_events.publish_with_revision(
+                    project,
+                    "access.apply",
+                    None,
+                    project_revision.as_deref(),
+                    source_snapshot_id.as_deref(),
+                );
             }
             response(StatusCode::OK, value)
         }
@@ -1175,7 +1191,15 @@ pub(super) async fn planning_dispatch_authorized(
                     | PlanningOp::Reject
                     | PlanningOp::Publish
             ) {
-                state.live_events.publish(project, action, None);
+                let (project_revision, source_snapshot_id) =
+                    live_events::extract_revision_metadata(&value);
+                state.live_events.publish_with_revision(
+                    project,
+                    action,
+                    None,
+                    project_revision.as_deref(),
+                    source_snapshot_id.as_deref(),
+                );
             }
             response(StatusCode::OK, value)
         }

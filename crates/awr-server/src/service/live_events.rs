@@ -16,14 +16,17 @@ pub(crate) const DEFAULT_SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
 /// Non-sensitive invalidation signal broadcast when a project mutates.
 ///
-/// Carries only routing keys and high-level operation metadata — never task
-/// contents, credentials, or cross-tenant identifiers.
+/// Carries only routing keys, committed revision metadata, and high-level
+/// operation metadata — never task contents, credentials, or cross-tenant
+/// identifiers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectChangeSignal {
     pub tenant_id: String,
     pub project_key: String,
     pub op: String,
     pub work_id: Option<String>,
+    pub project_revision: Option<String>,
+    pub source_snapshot_id: Option<String>,
     pub emitted_at_ms: u64,
 }
 
@@ -50,11 +53,28 @@ impl LiveEventBus {
         op: impl Into<String>,
         work_id: Option<&str>,
     ) {
+        self.publish_with_revision(project, op, work_id, None, None);
+    }
+
+    pub(crate) fn publish_with_revision(
+        &self,
+        project: &ProjectBinding,
+        op: impl Into<String>,
+        work_id: Option<&str>,
+        project_revision: Option<&str>,
+        source_snapshot_id: Option<&str>,
+    ) {
         let signal = ProjectChangeSignal {
             tenant_id: project.tenant_id.clone(),
             project_key: project.key.clone(),
             op: op.into(),
             work_id: work_id.map(str::to_owned),
+            project_revision: project_revision
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
+            source_snapshot_id: source_snapshot_id
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
             emitted_at_ms: now_ms(),
         };
         let _ = self.tx.send(signal);
@@ -63,6 +83,34 @@ impl LiveEventBus {
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<ProjectChangeSignal> {
         self.tx.subscribe()
     }
+}
+
+fn non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// Extract committed `project_revision` and `source_snapshot_id` from any
+/// committed Team write response envelope (commands, updates, planning, access).
+pub(crate) fn extract_revision_metadata(
+    value: &serde_json::Value,
+) -> (Option<String>, Option<String>) {
+    let revision = non_empty_str(value.pointer("/receipt/committed_project_revision"))
+        .or_else(|| non_empty_str(value.get("committed_project_revision")))
+        .or_else(|| non_empty_str(value.pointer("/receipt/project_revision")))
+        .or_else(|| non_empty_str(value.get("project_revision")))
+        .or_else(|| non_empty_str(value.pointer("/result/committed_project_revision")))
+        .or_else(|| non_empty_str(value.pointer("/result/project_revision")))
+        .or_else(|| non_empty_str(value.pointer("/data/committed_project_revision")))
+        .or_else(|| non_empty_str(value.pointer("/data/project_revision")));
+    let snapshot = non_empty_str(value.pointer("/receipt/source_snapshot_id"))
+        .or_else(|| non_empty_str(value.get("source_snapshot_id")))
+        .or_else(|| non_empty_str(value.pointer("/result/activated_snapshot_id")))
+        .or_else(|| non_empty_str(value.pointer("/result/source_snapshot_id")))
+        .or_else(|| non_empty_str(value.pointer("/data/source_snapshot_id")));
+    (revision, snapshot)
 }
 
 fn now_ms() -> u64 {
@@ -82,6 +130,8 @@ pub(crate) fn format_sse_change(signal: &ProjectChangeSignal) -> Bytes {
         "project": signal.project_key,
         "op": signal.op,
         "work_id": signal.work_id,
+        "project_revision": signal.project_revision,
+        "source_snapshot_id": signal.source_snapshot_id,
         "at_ms": signal.emitted_at_ms,
     });
     Bytes::from(format!("event: change\ndata: {payload}\n\n"))
@@ -92,6 +142,8 @@ pub(crate) fn format_sse_resync(project_key: &str) -> Bytes {
         "project": project_key,
         "op": "resync",
         "work_id": serde_json::Value::Null,
+        "project_revision": serde_json::Value::Null,
+        "source_snapshot_id": serde_json::Value::Null,
         "at_ms": now_ms(),
     });
     Bytes::from(format!("event: change\ndata: {payload}\n\n"))
@@ -228,10 +280,12 @@ mod tests {
             "claim.acquire",
             Some("W-8"),
         );
-        bus.publish(
+        bus.publish_with_revision(
             &sample_binding("demo", "tenant-a"),
             "review.decide",
             Some("W-1"),
+            Some("42"),
+            Some("snap-42"),
         );
 
         let second = stream.next().await.unwrap().unwrap();
@@ -239,6 +293,8 @@ mod tests {
         assert!(second_text.starts_with("event: change\n"));
         assert!(second_text.contains("\"op\":\"review.decide\""));
         assert!(second_text.contains("\"work_id\":\"W-1\""));
+        assert!(second_text.contains("\"project_revision\":\"42\""));
+        assert!(second_text.contains("\"source_snapshot_id\":\"snap-42\""));
         assert!(!second_text.contains("tenant-b"));
         assert!(!second_text.contains("W-8"));
 
@@ -257,5 +313,33 @@ mod tests {
             "revoked session must emit event: revoked and terminate"
         );
         assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn extract_revision_metadata_reads_all_committed_response_shapes() {
+        let (rev, snap) = extract_revision_metadata(&json!({
+            "replayed": false,
+            "receipt": {
+                "committed_project_revision": "17",
+                "source_snapshot_id": "snap-1"
+            }
+        }));
+        assert_eq!(rev.as_deref(), Some("17"));
+        assert_eq!(snap.as_deref(), Some("snap-1"));
+
+        let (rev, snap) = extract_revision_metadata(&json!({
+            "project_revision": "21"
+        }));
+        assert_eq!(rev.as_deref(), Some("21"));
+        assert_eq!(snap, None);
+
+        let (rev, snap) = extract_revision_metadata(&json!({
+            "result": {
+                "project_revision": "29",
+                "activated_snapshot_id": "snap-29"
+            }
+        }));
+        assert_eq!(rev.as_deref(), Some("29"));
+        assert_eq!(snap.as_deref(), Some("snap-29"));
     }
 }

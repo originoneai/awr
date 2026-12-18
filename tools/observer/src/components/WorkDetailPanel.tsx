@@ -1,6 +1,7 @@
 import { useQuery, type UseQueryResult } from '@tanstack/react-query';
 import {
   Alert,
+  Button,
   List,
   Space,
   Spin,
@@ -11,6 +12,7 @@ import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { absoluteTimeText, deriveWorkState, describeProgressReport, documentTitle, readsAsName, workLabel } from '../core/observation';
+import { classifyFeedbackState, FEEDBACK_STATE_I18N_KEY } from '../core/observation/feedback-diagnostic';
 import { formatObservationValue } from '../i18n/craft';
 import type { OverviewInput } from '../core/overview';
 import { isAuthError } from '../lib/api';
@@ -19,7 +21,7 @@ import { asArray, asObject, at } from '../lib/json';
 import { outcomeQueryOptions } from '../lib/outcome';
 import { useProjectNavigation } from '../lib/project-navigation';
 import { projectPath } from '../lib/project-path';
-import { activityQueryOptions, lessonsListQueryOptions, workSnapshotQueryOptions } from '../lib/queries';
+import { activityQueryOptions, lessonsListQueryOptions, requestFreshProjectRead, workSnapshotQueryOptions } from '../lib/queries';
 import { useRevocation } from '../lib/revocation';
 import type {
   AcceptanceEvidence,
@@ -35,6 +37,7 @@ import type {
 import { DependencyObservations, DownstreamObservations } from './DependencyObservations';
 import { DetailPanel, type DetailPanelTab } from './display/DetailPanel';
 import { Notice } from './display/Notice';
+import { ObservationErrorBoundary } from './ObservationErrorBoundary';
 import { TaskFocus, type TaskFocusFacts } from './TaskFocus';
 import { ArrowRightIcon } from './icons/prototype-icons';
 import { LessonCardList } from './LessonCardList';
@@ -325,9 +328,37 @@ interface ProgressProps {
   overview?: OverviewInput;
   focus?: TaskFocusFacts;
   references?: ReactNode;
+  revisionConflict?: boolean;
+  lastTrustedAtUnixMs?: number | null;
+  onRetry?: () => void;
 }
 
-function ProgressTab({ query, project, hideGoals, overview, focus, references }: ProgressProps) {
+function resolveSnapshotTrustedAt(query: SnapshotQuery, fallback?: number | null): number | null {
+  if (typeof fallback === 'number' && Number.isFinite(fallback)) return fallback;
+  const response = query.data as (TeamReadResponse<WorkSnapshotData> & { last_trusted_at_unix_ms?: number | null }) | undefined;
+  if (typeof response?.last_trusted_at_unix_ms === 'number' && Number.isFinite(response.last_trusted_at_unix_ms)) {
+    return response.last_trusted_at_unix_ms;
+  }
+  const authAt = response?.freshness?.authoritative?.at_unix_ms;
+  if (typeof authAt === 'number' && Number.isFinite(authAt)) return authAt;
+  const pageAt = response?.freshness?.page_read?.at_unix_ms;
+  if (typeof pageAt === 'number' && Number.isFinite(pageAt)) return pageAt;
+  const observedAt = response?.result?.data?.observation?.observed_at_unix_ms;
+  if (typeof observedAt === 'number' && Number.isFinite(observedAt)) return observedAt;
+  return null;
+}
+
+function ProgressTab({
+  query,
+  project,
+  hideGoals,
+  overview,
+  focus,
+  references,
+  revisionConflict = false,
+  lastTrustedAtUnixMs = null,
+  onRetry,
+}: ProgressProps) {
   const { t, i18n } = useTranslation();
   const { detailState } = useProjectNavigation(project);
   const data = query.data?.result.data;
@@ -364,6 +395,20 @@ function ProgressTab({ query, project, hideGoals, overview, focus, references }:
     && state.next.fullText !== summary ? state.next.fullText : null;
   const showReport = report.kind === 'reported' || state.lastReport.atUnixMs != null || Boolean(next);
   const needsReport = !finished && !['planned', 'ready'].includes(focus?.status ?? '');
+  const authoritativeStatus = query.data?.freshness?.authoritative?.status;
+  const effectiveTrustedAt = resolveSnapshotTrustedAt(query, lastTrustedAtUnixMs);
+  const feedbackDiagnostic = classifyFeedbackState({
+    observation: (data.observation as Record<string, unknown> | undefined) ?? null,
+    revisionConflict,
+    stale: authoritativeStatus === 'stale',
+    readFailed: authoritativeStatus === 'failed',
+    lastTrustedAtUnixMs: effectiveTrustedAt,
+  });
+  const handleRetryFeedback = () => {
+    requestFreshProjectRead(project);
+    if (onRetry) onRetry();
+    else void query.refetch();
+  };
   const delivery = finished && data.work_id
     ? <TaskDeliverySummary project={project} workId={data.work_id} snapshot={data} /> : null;
   return (
@@ -392,7 +437,34 @@ function ProgressTab({ query, project, hideGoals, overview, focus, references }:
                 summary ? <p data-reporter-text>{summary}</p>
                   : !next ? <p>{t('plan.detail.focus.detailsInRecords')}</p> : null
               ) : (
-                <p className="work-detail-muted">{t(data.observation ? 'plan.detail.focus.missing' : 'plan.detail.focus.unread')}</p>
+                <div
+                  className="work-detail-feedback-diagnostic"
+                  data-testid="work-feedback-diagnostic"
+                  data-diagnostic-state={feedbackDiagnostic.state}
+                >
+                  <p className="work-detail-muted">
+                    {t(FEEDBACK_STATE_I18N_KEY[feedbackDiagnostic.state] as 'plan.detail.feedback.noNewReport')}
+                  </p>
+                  {feedbackDiagnostic.canRetry ? (
+                    <Space size={8} wrap>
+                      {feedbackDiagnostic.lastTrustedAtUnixMs != null ? (
+                        <span className="work-detail-section-note" data-testid="feedback-last-trusted-at">
+                          {t('plan.detail.feedback.lastTrustedAt', {
+                            time: new Intl.DateTimeFormat(i18n.language, { dateStyle: 'medium', timeStyle: 'short' })
+                              .format(feedbackDiagnostic.lastTrustedAtUnixMs),
+                          })}
+                        </span>
+                      ) : null}
+                      <Button
+                        size="small"
+                        onClick={handleRetryFeedback}
+                        data-testid="feedback-retry-button"
+                      >
+                        {t('plan.detail.feedback.retry')}
+                      </Button>
+                    </Space>
+                  ) : null}
+                </div>
               )}
               {next ? <p><span className="work-detail-next">{t('plan.detail.guidance')}</span> <span data-reporter-text>{next}</span></p> : null}
             </section>
@@ -655,6 +727,9 @@ export function WorkDetailPanel({
   reviewRoundId,
   hideHeader = false,
   hideGoals = false,
+  revisionConflict = false,
+  lastTrustedAtUnixMs = null,
+  onRetry,
 }: {
   project: string;
   work?: TeamWork;
@@ -666,6 +741,12 @@ export function WorkDetailPanel({
   hideHeader?: boolean;
   /** Hide goals subsection when TaskDetailPage provides linked goals. */
   hideGoals?: boolean;
+  /** True when cross-read authoritative revisions disagree. */
+  revisionConflict?: boolean;
+  /** Last confirmed authoritative timestamp (unix ms) for degraded/error notices. */
+  lastTrustedAtUnixMs?: number | null;
+  /** Optional retry callback invoked by recovery triggers. */
+  onRetry?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const { revoked } = useRevocation();
@@ -703,13 +784,38 @@ export function WorkDetailPanel({
     );
   }
 
+  const hasServerProgress = Boolean(snapshot.data?.result?.data?.observation?.progress);
+  const boundaryTrustedAt = resolveSnapshotTrustedAt(snapshot, lastTrustedAtUnixMs);
+  const handleBoundaryRetry = () => {
+    requestFreshProjectRead(project);
+    if (onRetry) onRetry();
+    else void snapshot.refetch();
+  };
+
   const tabs: DetailPanelTab[] = [
     {
       key: 'progress',
       label: t('plan.detail.tabProgress'),
       content: (
-        <ProgressTab query={snapshot} project={project} hideGoals={hideGoals}
-          overview={overview} focus={focus} references={references} />
+        <ObservationErrorBoundary
+          serverReceived={hasServerProgress}
+          lastTrustedAtUnixMs={boundaryTrustedAt}
+          diagnosticContext={{ project, workId: work.key, tab: 'progress' }}
+          onRetry={handleBoundaryRetry}
+          resetKey={`${project}:${work.key}:${activeTab}`}
+        >
+          <ProgressTab
+            query={snapshot}
+            project={project}
+            hideGoals={hideGoals}
+            overview={overview}
+            focus={focus}
+            references={references}
+            revisionConflict={revisionConflict}
+            lastTrustedAtUnixMs={boundaryTrustedAt}
+            onRetry={handleBoundaryRetry}
+          />
+        </ObservationErrorBoundary>
       ),
     },
     {
@@ -721,14 +827,22 @@ export function WorkDetailPanel({
       key: 'reviews',
       label: t('plan.detail.tabRecords'),
       content: (
-        <RecordsTab
-          roundId={reviewRoundId}
-          snapshot={snapshot}
-          activity={activity}
-          lessons={lessons}
-          project={project}
-          workId={work.key}
-        />
+        <ObservationErrorBoundary
+          serverReceived={hasServerProgress}
+          lastTrustedAtUnixMs={boundaryTrustedAt}
+          diagnosticContext={{ project, workId: work.key, tab: 'reviews' }}
+          onRetry={handleBoundaryRetry}
+          resetKey={`${project}:${work.key}:${activeTab}`}
+        >
+          <RecordsTab
+            roundId={reviewRoundId}
+            snapshot={snapshot}
+            activity={activity}
+            lessons={lessons}
+            project={project}
+            workId={work.key}
+          />
+        </ObservationErrorBoundary>
       ),
     },
   ];
