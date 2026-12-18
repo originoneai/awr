@@ -1681,6 +1681,15 @@ async fn decide(
     )
     .await?;
     let rework_escalation = if decision == "reject" {
+        crate::workstream_command::lessons::attribute_rework_outcome(
+            tx,
+            tenant,
+            project,
+            &work_id,
+            &a.round_id,
+            contract_hash,
+        )
+        .await?;
         crate::governance::ensure_rework_escalation_if_capped(
             tx,
             tenant,
@@ -1802,6 +1811,15 @@ async fn rework(
     let actor_person = resolve_person_id(tx, tenant, project, &auth.actor_id)
         .await
         .unwrap_or_else(|_| auth.actor_id.clone());
+    crate::workstream_command::lessons::attribute_rework_outcome(
+        tx,
+        tenant,
+        project,
+        &work_id,
+        &a.round_id,
+        &round_contract,
+    )
+    .await?;
     Ok(Applied {
         data: json!({
             "round_id": a.round_id,
@@ -2408,6 +2426,15 @@ async fn complete(
         project,
         &command.work_id,
         &receipt_id,
+    )
+    .await?;
+    crate::workstream_command::lessons::attribute_completion_outcome(
+        tx,
+        tenant,
+        project,
+        &command.work_id,
+        &receipt_id,
+        &ev_contract,
     )
     .await?;
     let source_sync = if let Some(candidate) = &delivery_candidate_digest {

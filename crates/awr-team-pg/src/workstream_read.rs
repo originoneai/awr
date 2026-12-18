@@ -28,6 +28,7 @@ mod handoffs;
 pub(crate) use guidance::inspect_only;
 mod inbox;
 mod lessons;
+pub use lessons::{LessonOutcomeStats, LessonStats, MAX_PREPARE_LESSONS, ProjectLessonsRequest};
 mod list;
 pub use list::{WorkDeprecationRecord, record_work_deprecation};
 mod navigation;
@@ -1496,6 +1497,116 @@ impl WorkstreamReadStore {
         }))
     }
 
+    /// Project-wide paginated lesson listing across all workstreams the caller is
+    /// authorized to read (avoids N per-work RPCs).
+    pub async fn list_project_lessons(
+        &self,
+        tenant: &str,
+        project: &str,
+        bearer: &str,
+        request: ProjectLessonsRequest,
+    ) -> PgResult<Value> {
+        let mut client = self.pool.get().await?;
+        crate::check_schema(&client).await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .start()
+            .await?;
+        let mut auth = authenticate(&tx, tenant, project, bearer).await?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let discovery_query: WorkstreamQuery = serde_json::from_value(json!({
+            "protocol_version": 1,
+            "op": "decisions.list",
+            "workstream_id": request.workstream_id
+        }))
+        .map_err(|_| PgError::SourceDivergence)?;
+        crate::delegation_auth::resolve_agent_read_delegation(
+            &tx,
+            &mut auth,
+            project,
+            &discovery_query,
+            now_ms,
+        )
+        .await?;
+        authorize_query(&auth, request.workstream_id, None, "lessons.list")?;
+        let result =
+            lessons::list_project_lessons_in_tx(&tx, tenant, project, &auth, &request).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// PPD-032 separated usage and outcome statistics for one authorized lesson or
+    /// across all authorized lessons in the project (`use_for_personnel_evaluation: false`,
+    /// zero member rankings).
+    pub async fn lesson_stats(
+        &self,
+        tenant: &str,
+        project: &str,
+        bearer: &str,
+        lesson_id: Option<&str>,
+    ) -> PgResult<LessonStats> {
+        let mut client = self.pool.get().await?;
+        crate::check_schema(&client).await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .start()
+            .await?;
+        let mut auth = authenticate(&tx, tenant, project, bearer).await?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let discovery_query: WorkstreamQuery = serde_json::from_value(json!({
+            "protocol_version": 1,
+            "op": "decisions.list"
+        }))
+        .map_err(|_| PgError::SourceDivergence)?;
+        crate::delegation_auth::resolve_agent_read_delegation(
+            &tx,
+            &mut auth,
+            project,
+            &discovery_query,
+            now_ms,
+        )
+        .await?;
+        authorize_query(&auth, None, None, "lessons.list")?;
+        let stats = lessons::lesson_stats_in_tx(&tx, tenant, project, &auth, lesson_id).await?;
+        tx.commit().await?;
+        Ok(stats)
+    }
+
+    /// Read pilot-gated cross-project redacted lesson exports in a target project.
+    /// Fails closed with silence (empty list) when no valid active grant matches.
+    pub async fn read_cross_project_lesson_exports(
+        &self,
+        tenant: &str,
+        target_project: &str,
+        grant_id: Option<&str>,
+    ) -> PgResult<Vec<crate::CrossProjectLessonExportView>> {
+        let mut client = self.pool.get().await?;
+        crate::check_schema(&client).await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .start()
+            .await?;
+        crate::tx::bind_workstream_scope(&tx, tenant, target_project).await?;
+        let exports = crate::workstream_command::lessons::read_cross_project_exports(
+            &tx,
+            tenant,
+            target_project,
+            grant_id,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(exports)
+    }
+
     /// Record decision-linked deprecation metadata on a retired work item in the
     /// active snapshot.
     pub async fn record_work_deprecation(
@@ -2728,14 +2839,16 @@ fn read_prepare_or_snapshot<'a>(
                 "work_version":r.get::<_,i64>(1).to_string(),"last_fence":r.get::<_,i64>(2).to_string(),
                 "recovery_blocked":r.get::<_,bool>(3),"selected_completion_id":r.get::<_,Option<String>>(4)}));
         let (_, ownership) = work_binding(tx, tenant, project, auth, work).await?;
+        let work_title: String = row.get(3);
+        let active_files = active_files_by_path(tx, tenant, project).await?;
         let (required_specs, readable_refs, spec_reasons) =
-            controlled_prepare_context(tx, tenant, project, auth, resolved.workstream_id).await?;
+            prepare_specs(auth, resolved.workstream_id, &active_files)?;
         reasons.extend(spec_reasons);
         let mut data = json!({
             "work_id":work,
             "contract_hash":contract_hash,
             "definition_state":definition_state,
-            "title":row.get::<_,String>(3),
+            "title":work_title,
             "visible_contract":contract,
             "published_contract":contract,
             "required_specs":required_specs,
@@ -2821,6 +2934,23 @@ fn read_prepare_or_snapshot<'a>(
             }
         }
         let hint = selected_hint.unwrap_or(fallback_hint);
+
+        if q.op == "work.prepare" {
+            let active_digests = digests_from_active_files(&active_files);
+            let matched_lessons = Box::pin(lessons::match_for_prepare(
+                tx,
+                tenant,
+                project,
+                auth,
+                work,
+                &work_title,
+                &contract,
+                &context_hash,
+                &active_digests,
+            ))
+            .await?;
+            lessons::inject_within_budget(&mut data, matched_lessons, budget)?;
+        }
 
         if q.op == "work.snapshot" {
             // Context and observations come from this same authenticated
@@ -2925,6 +3055,48 @@ pub(crate) async fn controlled_prepare_context(
 ) -> PgResult<(Vec<Value>, Vec<Value>, Vec<&'static str>)> {
     let files = active_files_by_path(tx, tenant, project).await?;
     prepare_specs(auth, stream_id, &files)
+}
+
+pub(crate) fn visible_work_scope_for(
+    auth: &ReaderAuthority,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    navigation::visible_work_scope(auth)
+}
+
+fn digests_from_active_files(
+    by_path: &std::collections::BTreeMap<String, Value>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for (path, file) in by_path {
+        let computed = file
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|text| crate::source::sha256_hex(text.as_bytes()));
+        let recorded = file.get("sha256").and_then(Value::as_str);
+        match (computed, recorded) {
+            (Some(c), Some(r)) if !r.is_empty() && c != r => {
+                // Keep mismatched digest distinguishable from any legitimate expected hash.
+                out.insert(path.clone(), c);
+            }
+            (Some(c), _) => {
+                out.insert(path.clone(), c);
+            }
+            (None, Some(r)) if !r.is_empty() => {
+                out.insert(path.clone(), r.to_owned());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub(crate) async fn active_source_digests(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+) -> PgResult<std::collections::BTreeMap<String, String>> {
+    let files = active_files_by_path(tx, tenant, project).await?;
+    Ok(digests_from_active_files(&files))
 }
 
 async fn active_files_by_path(

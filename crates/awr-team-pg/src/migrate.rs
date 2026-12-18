@@ -1,7 +1,7 @@
 use crate::error::{PgError, PgResult};
 use tokio_postgres::Client;
 
-pub const EXPECTED_SCHEMA_VERSION: i32 = 75;
+pub const EXPECTED_SCHEMA_VERSION: i32 = 76;
 const MIGRATIONS: &[(&str, i32)] = &[
     (include_str!("../migrations/20260917000001_init.sql"), 1),
     (
@@ -292,6 +292,10 @@ const MIGRATIONS: &[(&str, i32)] = &[
     (
         include_str!("../migrations/20261218000075_delivery_releases_and_webhooks.sql"),
         75,
+    ),
+    (
+        include_str!("../migrations/20261218000076_lesson_engagements_and_staleness.sql"),
+        76,
     ),
 ];
 

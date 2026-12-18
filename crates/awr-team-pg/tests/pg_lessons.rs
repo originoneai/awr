@@ -266,11 +266,12 @@ async fn lifecycle_attribution_private_candidates_confirmation_feedback_promotio
         .unwrap();
     assert_eq!(first["receipt"], replay["receipt"]);
     assert_eq!(replay["replayed"], true);
+    assert_eq!(first["receipt"]["data"]["lesson_version"], "2");
     assert_eq!(
         list(&store, A).await["data"]["items"][0]["not_applicable_count"],
         1
     );
-    let promote = change(&store, B, &sb, "lesson.promote", id, "3", "promote").await;
+    let promote = change(&store, B, &sb, "lesson.promote", id, "2", "promote").await;
     store
         .commands()
         .execute(TENANT, PROJECT, B, promote)
@@ -280,7 +281,7 @@ async fn lifecycle_attribution_private_candidates_confirmation_feedback_promotio
         list(&store, A).await["data"]["items"][0]["stage"],
         "team_rule"
     );
-    let revoke = change(&store, A, &sa, "lesson.revoke", id, "4", "revoke").await;
+    let revoke = change(&store, A, &sa, "lesson.revoke", id, "3", "revoke").await;
     store
         .commands()
         .execute(TENANT, PROJECT, A, revoke)
@@ -297,7 +298,7 @@ async fn lifecycle_attribution_private_candidates_confirmation_feedback_promotio
         &sa,
         "lesson.confirm",
         id,
-        "5",
+        "4",
         "reconfirm-revoked",
     )
     .await;
@@ -720,10 +721,28 @@ async fn a_withdrawn_candidate_stays_withdrawn_and_other_members_can_report_appl
         .await
         .unwrap();
     let id = created["receipt"]["data"]["lesson_id"].as_str().unwrap();
-    let mut feedback = change(
+    let mut foreign_feedback = change(
         &store,
         B,
         &sb,
+        "lesson.mark_not_applicable",
+        id,
+        "1",
+        "feedback-foreign-candidate",
+    )
+    .await;
+    foreign_feedback.args["reason"] = json!("Cannot probe an invisible private candidate.");
+    assert!(matches!(
+        store
+            .commands()
+            .execute(TENANT, PROJECT, B, foreign_feedback)
+            .await,
+        Err(PgError::Forbidden)
+    ));
+    let mut feedback = change(
+        &store,
+        A,
+        &sa,
         "lesson.mark_not_applicable",
         id,
         "1",
@@ -733,7 +752,7 @@ async fn a_withdrawn_candidate_stays_withdrawn_and_other_members_can_report_appl
     feedback.args["reason"] = json!("This guidance covers a different request pattern.");
     store
         .commands()
-        .execute(TENANT, PROJECT, B, feedback)
+        .execute(TENANT, PROJECT, A, feedback)
         .await
         .unwrap();
     assert_eq!(
@@ -741,7 +760,7 @@ async fn a_withdrawn_candidate_stays_withdrawn_and_other_members_can_report_appl
         1
     );
     assert_eq!(list(&store, B).await["data"]["items"], json!([]));
-    let revoke = change(&store, A, &sa, "lesson.revoke", id, "2", "revoke-candidate").await;
+    let revoke = change(&store, A, &sa, "lesson.revoke", id, "1", "revoke-candidate").await;
     store
         .commands()
         .execute(TENANT, PROJECT, A, revoke)
@@ -753,7 +772,7 @@ async fn a_withdrawn_candidate_stays_withdrawn_and_other_members_can_report_appl
         &sa,
         "lesson.confirm",
         id,
-        "3",
+        "2",
         "confirm-withdrawn-candidate",
     )
     .await;

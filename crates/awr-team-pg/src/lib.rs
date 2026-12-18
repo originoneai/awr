@@ -196,12 +196,23 @@ pub use webhook_outbox::{
 pub use workstream_auth::{
     command_business_action, map_membership_role, query_business_action, workstream_credential_hash,
 };
+pub use workstream_command::lessons::{
+    CrossProjectExportRevocationReceipt, CrossProjectLessonExport, CrossProjectLessonExportView,
+    DEFAULT_OFFER_TOKEN_TTL_MS, LessonEngagementDisposition, LessonEngagementRecord,
+    LessonOfferTokenClaims, LessonStalenessAssessment, NOT_APPLICABLE_STALENESS_THRESHOLD,
+    PromotedRuleLinkReceipt, evaluate_lesson_staleness, export_redacted_lesson, link_promoted_rule,
+    mint_lesson_offer_token, persist_lesson_staleness_check, read_cross_project_exports,
+    reconfirm_lesson, record_lesson_delivery, record_lesson_engagement,
+    redact_lesson_content_for_cross_project, revoke_cross_project_export,
+    verify_lesson_offer_token,
+};
 pub use workstream_command::reviews::{EvidenceRevocationReceipt, revoke_evidence_in_tx};
 pub use workstream_command::{UpdateRecordRequest, WorkstreamCommand, WorkstreamCommandStore};
 pub use workstream_read::{
     DEFAULT_ACTIVE_STALE_MS, DEFAULT_PROGRESS_GAP_MS, DEFAULT_WAIT_REVIEW_MS,
     FalsePositiveObservation, FalsePositiveSummary, HealthSignals, HealthThresholds,
-    PORTFOLIO_PAGE_MAX, PortfolioOverviewRequest, ProjectEntryIdentity, WorkDeprecationRecord,
+    LessonOutcomeStats, LessonStats, MAX_PREPARE_LESSONS, PORTFOLIO_PAGE_MAX,
+    PortfolioOverviewRequest, ProjectEntryIdentity, ProjectLessonsRequest, WorkDeprecationRecord,
     WorkstreamQuery, WorkstreamReadStore, record_work_deprecation, summarize_false_positives,
 };
 pub use write_freeze::{
@@ -224,6 +235,6 @@ mod tests {
     #[test]
     fn schema_contract_is_stable() {
         assert_eq!(SCHEMA, "awr_team");
-        assert_eq!(EXPECTED_SCHEMA_VERSION, 75);
+        assert_eq!(EXPECTED_SCHEMA_VERSION, 76);
     }
 }

@@ -34,6 +34,272 @@ async fn credentials_shape(admin: &tokio_postgres::Client) -> (Vec<String>, Vec<
 // 67 on this branch: that version belongs to a change that has not landed, and the
 // migration list applies by version.
 #[tokio::test]
+async fn schema76_lesson_engagements_and_staleness_are_atomic_granted_and_rls_isolated() {
+    let (_guard, admin, db) = common::historical_team_schema(68).await;
+    for sql in [
+        include_str!("../migrations/20261123000070_review_requested_reviewer.sql"),
+        include_str!("../migrations/20261206000071_durable_outbox_web_sessions.sql"),
+        include_str!("../migrations/20261218000072_operation_receipt_retention.sql"),
+        include_str!("../migrations/20261218000073_freezes_batches_and_history.sql"),
+        include_str!("../migrations/20261218000074_evidence_revocation_and_escalations.sql"),
+        include_str!("../migrations/20261218000075_delivery_releases_and_webhooks.sql"),
+    ] {
+        admin.batch_execute(sql).await.unwrap();
+    }
+    assert_eq!(
+        admin
+            .query_one("SELECT version FROM awr_team.schema_state", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        75
+    );
+
+    // Seed pre-existing v75 lessons and projects to verify additive migration preserves them.
+    admin
+        .batch_execute(
+            "INSERT INTO awr_team.tenants(id,name,status) VALUES('t76','T76','active'),('t76-other','T76 Other','active');
+             INSERT INTO awr_team.actors(tenant_id,id,kind,display_name,status) VALUES
+               ('t76','actor-a','agent','Actor A','active'),
+               ('t76-other','actor-x','agent','Actor X','active');
+             INSERT INTO awr_team.projects(tenant_id,id,key,mode,coordinator_epoch,status) VALUES
+               ('t76','p76-src','p76-src','team','ep1','active'),
+               ('t76','p76-dst','p76-dst','team','ep1','active'),
+               ('t76','p76-third','p76-third','team','ep1','active'),
+               ('t76-other','p76-src','p76-src','team','ep1','active');
+             INSERT INTO awr_team.work_scopes(tenant_id,project_id,id,name,status) VALUES
+               ('t76','p76-src','main','Main','active'),
+               ('t76','p76-dst','main','Main','active');
+             INSERT INTO awr_team.work_items(tenant_id,project_id,id,external_key) VALUES
+               ('t76','p76-src','w1','W1'),
+               ('t76','p76-dst','w1','W1');
+             INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status) VALUES
+               ('t76','p76-src','person-a','Person A','active'),
+               ('t76','p76-dst','person-b','Person B','active');
+             INSERT INTO awr_team.sessions(tenant_id,project_id,id,scope_id,work_id,actor_id,client_id,conversation_id,state) VALUES
+               ('t76','p76-src','sess-a','main','w1','actor-a','cli-a','conv-a','active'),
+               ('t76','p76-dst','sess-b','main','w1','actor-a','cli-a','conv-b','active');
+             INSERT INTO awr_team.lessons(tenant_id,project_id,id,work_id,session_id,author_person_id,recorded_by_actor_id,recorded_by_client_id,content_json,stage,status,version) VALUES
+               ('t76','p76-src','les-legacy','w1','sess-a','person-a','actor-a','cli-a','{\"title\":\"Legacy\"}','project','active',2),
+               ('t76','p76-dst','les-dst','w1','sess-b','person-b','actor-a','cli-a','{\"title\":\"Dst\"}','project','active',1);",
+        )
+        .await
+        .unwrap();
+
+    // Fault injection before schema_state update must roll back all v76 DDL atomically.
+    let ddl = include_str!("../migrations/20261218000076_lesson_engagements_and_staleness.sql");
+    assert!(
+        admin
+            .batch_execute(&ddl.replace(
+                "UPDATE awr_team.schema_state",
+                "SELECT 1/0; UPDATE awr_team.schema_state"
+            ))
+            .await
+            .is_err()
+    );
+    admin.batch_execute("ROLLBACK").await.unwrap();
+    let rolled_back = admin
+        .query_one(
+            "SELECT (SELECT version FROM awr_team.schema_state),
+                to_regclass('awr_team.lesson_engagements')::text,
+                to_regclass('awr_team.lesson_cross_project_exports')::text,
+                EXISTS(SELECT 1 FROM information_schema.columns
+                    WHERE table_schema='awr_team' AND table_name='lessons'
+                      AND column_name='recheck_required')",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rolled_back.get::<_, i32>(0), 75);
+    assert_eq!(rolled_back.get::<_, Option<String>>(1), None);
+    assert_eq!(rolled_back.get::<_, Option<String>>(2), None);
+    assert!(!rolled_back.get::<_, bool>(3));
+
+    // Idempotent upgrade through v76.
+    migrate(&admin).await.unwrap();
+    migrate(&admin).await.unwrap();
+    check_schema(&admin).await.unwrap();
+    assert!(EXPECTED_SCHEMA_VERSION >= 76);
+    assert_eq!(
+        admin
+            .query_one("SELECT version FROM awr_team.schema_state", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        EXPECTED_SCHEMA_VERSION
+    );
+
+    // Pre-existing lessons row is preserved with safe defaults and nullable metadata.
+    let legacy = admin
+        .query_one(
+            "SELECT confirmed_at IS NULL, recheck_required, recheck_reason, paused_at IS NULL,
+                    revocation_reason, promoted_rule_ref
+             FROM awr_team.lessons
+             WHERE tenant_id='t76' AND project_id='p76-src' AND id='les-legacy'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(legacy.get::<_, bool>(0));
+    assert!(!legacy.get::<_, bool>(1));
+    assert_eq!(legacy.get::<_, Option<String>>(2), None);
+    assert!(legacy.get::<_, bool>(3));
+    assert_eq!(legacy.get::<_, Option<String>>(4), None);
+    assert_eq!(legacy.get::<_, Option<String>>(5), None);
+
+    // Both new tables enforce RLS + FORCE ROW LEVEL SECURITY.
+    for table in ["lesson_engagements", "lesson_cross_project_exports"] {
+        let rls = admin
+            .query_one(
+                "SELECT relrowsecurity, relforcerowsecurity FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = 'awr_team' AND c.relname = $1",
+                &[&table],
+            )
+            .await
+            .unwrap();
+        assert!(
+            rls.get::<_, bool>(0) && rls.get::<_, bool>(1),
+            "expected RLS + FORCE RLS on awr_team.{table}"
+        );
+    }
+
+    // App role grants + default-deny and cross-project RLS isolation.
+    awr_team_pg::Bootstrap::grant_app(&admin, "awr_app")
+        .await
+        .unwrap();
+    let app = common::app_client(&db).await;
+    for table in [
+        "awr_team.lesson_engagements",
+        "awr_team.lesson_cross_project_exports",
+    ] {
+        for priv_name in ["SELECT", "INSERT", "UPDATE"] {
+            let allowed: bool = app
+                .query_one(
+                    "SELECT has_table_privilege(current_user, $1, $2)",
+                    &[&table, &priv_name],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert!(allowed, "awr_app missing {priv_name} on {table}");
+        }
+    }
+
+    admin
+        .batch_execute(
+            "INSERT INTO awr_team.lesson_engagements(tenant_id,project_id,work_id,lesson_id,lesson_version,disposition,outcome_status)
+             VALUES
+               ('t76','p76-src','w1','les-legacy',2,'adopted','pending'),
+               ('t76','p76-dst','w1','les-dst',1,'delivered','pending');
+             INSERT INTO awr_team.lesson_cross_project_exports(export_id,tenant_id,source_project_id,target_project_id,grant_id,source_lesson_version,redacted_content_json,expires_at)
+             VALUES
+               ('exp-1','t76','p76-src','p76-dst','grant-1',2,'{\"title\":\"Redacted\"}',clock_timestamp() + interval '1 hour');",
+        )
+        .await
+        .unwrap();
+
+    // Default-deny when no scope GUC is set.
+    for table in ["lesson_engagements", "lesson_cross_project_exports"] {
+        assert_eq!(
+            app.query_one(&format!("SELECT count(*) FROM awr_team.{table}"), &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            0,
+            "expected default-deny RLS on awr_team.{table}"
+        );
+    }
+
+    // Scoped to third project sees neither engagement nor export.
+    app.batch_execute(
+        "SELECT set_config('awr.tenant_id','t76',false),
+                set_config('awr.project_id','p76-third',false)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        app.query_one("SELECT count(*) FROM awr_team.lesson_engagements", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    assert_eq!(
+        app.query_one(
+            "SELECT count(*) FROM awr_team.lesson_cross_project_exports",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0),
+        0
+    );
+
+    // Target project sees its own engagement and the cross-project export, but cannot modify the export.
+    app.batch_execute(
+        "SELECT set_config('awr.tenant_id','t76',false),
+                set_config('awr.project_id','p76-dst',false)",
+    )
+    .await
+    .unwrap();
+    let dst_engagements: Vec<String> = app
+        .query("SELECT lesson_id FROM awr_team.lesson_engagements", &[])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(dst_engagements, vec!["les-dst".to_string()]);
+    assert_eq!(
+        app.query_one(
+            "SELECT count(*) FROM awr_team.lesson_cross_project_exports",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0),
+        1
+    );
+    assert!(
+        app.execute(
+            "UPDATE awr_team.lesson_cross_project_exports SET revoked_at=clock_timestamp() WHERE export_id='exp-1'",
+            &[],
+        )
+        .await
+        .is_err(),
+        "target project must not mutate source project's cross-project export"
+    );
+
+    // Source project sees its own engagement and can update/revoke its own export.
+    app.batch_execute(
+        "SELECT set_config('awr.tenant_id','t76',false),
+                set_config('awr.project_id','p76-src',false)",
+    )
+    .await
+    .unwrap();
+    let src_engagements: Vec<String> = app
+        .query("SELECT lesson_id FROM awr_team.lesson_engagements", &[])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(src_engagements, vec!["les-legacy".to_string()]);
+    assert_eq!(
+        app.execute(
+            "UPDATE awr_team.lesson_cross_project_exports
+             SET revoked_at=clock_timestamp(), revocation_reason='withdrawn'
+             WHERE export_id='exp-1'",
+            &[],
+        )
+        .await
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn schema74_evidence_revocation_and_escalations_are_atomic_granted_and_rls_isolated() {
     let (_guard, admin, db) = common::historical_team_schema(68).await;
     for sql in [

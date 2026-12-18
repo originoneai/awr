@@ -22,6 +22,7 @@ mod finding;
 pub mod freeze_and_batch;
 mod gap;
 mod handoff;
+pub mod lessons;
 mod management;
 mod mcp;
 mod team_handoff;
@@ -72,6 +73,11 @@ pub use delta::{
 };
 pub use events::{BranchFilter, EventCursor, EventPage, EventQuery};
 pub use handoff::{PersonalHandoff, PersonalHandoffStatus};
+pub use lessons::{
+    CreatePersonalLessonRequest, PersonalLessonDependencies, PersonalLessonDocumentDep,
+    PersonalLessonDraft, PersonalLessonError, PersonalLessonResult, PersonalLessonScope,
+    PersonalLessonStatus, PersonalLessonStore, PersonalLessonUploadPayload,
+};
 pub use object_catalog::{CatalogCursor, CatalogKind, CatalogPage, CatalogRow, CatalogScope};
 pub use operation_readset::SQLITE_COORDINATOR_EPOCH;
 pub use reconcile::{ReconcileAction, ReconcileReceipt, RuntimeFinding, RuntimeInspection};
