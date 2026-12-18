@@ -278,6 +278,8 @@ mod tests {
             execution_settlement: None,
             examples: Some(examples),
             logical_resources: vec![],
+            required_completion_stages: vec![],
+            manual_attestation_policy: None,
         }
     }
 
@@ -297,6 +299,8 @@ mod tests {
             execution_settlement: None,
             examples: None,
             logical_resources: vec![],
+            required_completion_stages: vec![],
+            manual_attestation_policy: None,
         }
     }
 

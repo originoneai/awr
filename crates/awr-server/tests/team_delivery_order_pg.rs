@@ -188,6 +188,8 @@ fn contract(work: Work, delivery: bool) -> WorkContract {
         }),
         examples: None,
         logical_resources: vec![],
+        required_completion_stages: vec![],
+        manual_attestation_policy: None,
         codec: if delivery {
             WorkContract::CODEC_V4
         } else {

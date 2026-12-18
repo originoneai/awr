@@ -43,6 +43,8 @@ fn v7_contract(examples: Vec<ContractExample>) -> WorkContract {
         execution_settlement: None,
         examples: Some(examples),
         logical_resources: vec![],
+        required_completion_stages: vec![],
+        manual_attestation_policy: None,
     }
 }
 

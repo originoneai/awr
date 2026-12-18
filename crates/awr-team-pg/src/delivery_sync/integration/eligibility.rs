@@ -16,6 +16,17 @@ pub(crate) fn supports_integration(policy: &str) -> bool {
         )
 }
 
+/// Returns true only when the active contract explicitly opts into
+/// operator-recorded integration attestations.
+pub(crate) fn contract_allows_operator_recorded_integration(
+    contract: &awr_team::WorkContract,
+) -> bool {
+    contract
+        .manual_attestation_policy
+        .as_ref()
+        .is_some_and(|policy| policy.allow_operator_recorded_integration)
+}
+
 impl DeliverySyncStore {
     pub(crate) fn repository_integration_policy(policy: &str) -> bool {
         supports_integration(policy)
@@ -70,6 +81,17 @@ pub(super) async fn resolve(
          WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.id=$3 FOR SHARE OF c,a",
         &[&tenant,&project,&request.connector_id],
     ).await?.ok_or(PgError::Forbidden)?;
+    let value: Value = tx.query_one(
+        "SELECT contract_json FROM awr_team.work_contracts WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
+        &[&tenant,&project,&auth.snapshot,&set.work_id],
+    ).await?.get(0);
+    let contract: awr_team::WorkContract =
+        serde_json::from_value(value).map_err(|_| PgError::SourceDivergence)?;
+    let connector_fact_source: String = connector.get(3);
+    let operator_recorded_integration = connector_fact_source == "operator_recorded";
+    let allowed_fact_source = connector_fact_source == "adapter_observation"
+        || (operator_recorded_integration
+            && contract_allows_operator_recorded_integration(&contract));
     if connector.get::<_, i64>(0) != version(&request.connector_version)?
         || connector.get::<_, String>(2) != candidate.binding.target.resource
         || candidate
@@ -77,7 +99,7 @@ pub(super) async fn resolve(
             .source_revision
             .as_ref()
             .is_none_or(|r| r.resource != candidate.binding.target.resource)
-        || connector.get::<_, String>(3) != "adapter_observation"
+        || !allowed_fact_source
         || !connector.get::<_, bool>(4)
         || connector.get::<_, String>(5) != auth.epoch
         || connector.get::<_, String>(8) != "system"
@@ -86,12 +108,6 @@ pub(super) async fn resolve(
     {
         return Err(PgError::PreconditionsChanged);
     }
-    let value: Value = tx.query_one(
-        "SELECT contract_json FROM awr_team.work_contracts WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
-        &[&tenant,&project,&auth.snapshot,&set.work_id],
-    ).await?.get(0);
-    let contract: awr_team::WorkContract =
-        serde_json::from_value(value).map_err(|_| PgError::SourceDivergence)?;
     if contract.hash().map_err(|_| PgError::SourceDivergence)? != set.contract_hash
         || contract
             .verification_requirements
@@ -341,9 +357,12 @@ pub(super) async fn resolve(
         let DeliveryRecord::Verification(verification) = &envelope.record else {
             return Err(PgError::EvidenceInvalid);
         };
+        let check_source_allowed = verification.provenance.source == FactSource::AdapterObservation
+            || (operator_recorded_integration
+                && verification.provenance.source == FactSource::OperatorRecorded);
         if verification.check != *check
             || verification.outcome != VerificationOutcome::Passed
-            || verification.provenance.source != FactSource::AdapterObservation
+            || !check_source_allowed
             || row.get::<_, String>(3) != selected
             || row.get::<_, String>(4) != auth.snapshot
             || row.get::<_, i64>(5) != ownership
@@ -367,6 +386,10 @@ pub(super) async fn resolve(
             "reviewer_actor_id":reviewer,"reviewer_client_id":reviewer_client,"approval_basis":basis,"settlement":settlement,"verification_facts":facts});
     if let Some(basis) = member_review_basis {
         binding["member_review_basis"] = basis;
+    }
+    if operator_recorded_integration {
+        binding["trust_level"] = json!("operator_recorded");
+        binding["automatically_verified"] = json!(false);
     }
     Ok(Eligibility {
         candidate,

@@ -17,6 +17,8 @@ fn bundle() -> WorkstreamBundle {
         execution_settlement: None,
         examples: None,
         logical_resources: vec![],
+        required_completion_stages: vec![],
+        manual_attestation_policy: None,
         codec: WorkContract::CODEC.into(),
         work_id: WorkId::new("interface").unwrap(),
         external_key: "API".into(),

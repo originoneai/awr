@@ -10,6 +10,7 @@ mod cross_workstream_exports;
 mod delegation_auth;
 mod delivery_adoption;
 mod delivery_guidance;
+mod delivery_releases;
 mod delivery_sync;
 mod directory;
 mod error;
@@ -67,6 +68,14 @@ pub use delegation_auth::{
     tmcp_actions_for_authorized, tmcp_actions_for_authorized_set,
 };
 pub use delivery_adoption::DeliveryAdoptionStore;
+pub use delivery_releases::{
+    ApprovedFact, ApprovedFactStatus, DeliveryReleaseRecord, DeliveryReleaseStore,
+    FiveFactCompletionProjection, ImplementedFact, ImplementedFactStatus, MergedFact,
+    MergedFactStatus, PostDeliveryRisk, PostReleaseCheckStatus, RecordReleaseRequest,
+    RecordRollbackRequest, ReleaseTrustLevel, ReleasedFactStatus, ReleasedOrDeliveredFact,
+    VerificationRunSummary, VerifiedFact, VerifiedFactStatus, WebhookDedupOutcome,
+    WebhookReceiptRecord,
+};
 pub use delivery_sync::{
     ClaimDeliverySyncIntent, ConfigureDeliveryConnector, ConfigureDeliveryRouteTemplate,
     ConfirmDeliveryIntegration, DeliveryConnectorMapping, DeliveryIntegrationDispatch,
@@ -215,6 +224,6 @@ mod tests {
     #[test]
     fn schema_contract_is_stable() {
         assert_eq!(SCHEMA, "awr_team");
-        assert_eq!(EXPECTED_SCHEMA_VERSION, 74);
+        assert_eq!(EXPECTED_SCHEMA_VERSION, 75);
     }
 }

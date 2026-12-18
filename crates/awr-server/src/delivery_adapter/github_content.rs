@@ -1,9 +1,21 @@
 //! Bounded provider reads establish content identity, never integration authority.
-use super::{GitHubError, Query, sha};
+use super::{GitHubCheckObservation, GitHubError, MANIFEST_CHECK, Query, sha};
 use awr_team::delivery::*;
-use serde_json::Value;
-use std::{collections::BTreeSet, time::Instant};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 use url::Url;
+
+const MAX_TREE_LEAVES: usize = 16_384;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TreeEntryLeaf {
+    mode: String,
+    kind: String,
+    sha: String,
+}
 
 fn unavailable(reason: ContentProofUnavailableReason) -> IntegrationContentWitness {
     IntegrationContentWitness::Unavailable { reason }
@@ -127,43 +139,249 @@ impl Query<'_> {
         Ok(())
     }
 
+    fn collect_complete_tree(
+        &mut self,
+        root: &str,
+    ) -> Result<BTreeMap<String, TreeEntryLeaf>, GitHubError> {
+        let mut leaves = BTreeMap::new();
+        let mut pending: Vec<(String, String, bool)> =
+            vec![(root.to_owned(), String::new(), false)];
+        let mut visiting = BTreeSet::new();
+        while let Some((id, prefix, exiting)) = pending.pop() {
+            if Instant::now() >= self.deadline {
+                return Err(GitHubError::TimedOut);
+            }
+            if exiting {
+                visiting.remove(&id);
+                continue;
+            }
+            if !visiting.insert(id.clone()) {
+                return Err(GitHubError::InvalidResponse);
+            }
+            let tree = self.tree(&id)?;
+            pending.push((id, prefix.clone(), true));
+            let mut paths = BTreeSet::new();
+            for entry in tree["tree"].as_array().unwrap() {
+                let path = entry["path"].as_str().ok_or(GitHubError::InvalidResponse)?;
+                if path.is_empty()
+                    || matches!(path, "." | "..")
+                    || path.contains(['/', '\0'])
+                    || !paths.insert(path)
+                {
+                    return Err(GitHubError::InvalidResponse);
+                }
+                let full_path = if prefix.is_empty() {
+                    path.to_owned()
+                } else {
+                    format!("{prefix}/{path}")
+                };
+                let object = sha(&entry["sha"])?;
+                match (entry["mode"].as_str(), entry["type"].as_str()) {
+                    (Some("040000"), Some("tree")) => pending.push((object, full_path, false)),
+                    (Some(mode @ ("100644" | "100755" | "120000")), Some("blob")) => {
+                        if leaves.len() >= MAX_TREE_LEAVES {
+                            return Err(GitHubError::OutputLimit);
+                        }
+                        leaves.insert(
+                            full_path,
+                            TreeEntryLeaf {
+                                mode: mode.into(),
+                                kind: "blob".into(),
+                                sha: object,
+                            },
+                        );
+                    }
+                    (Some("160000"), Some("commit")) => {
+                        if leaves.len() >= MAX_TREE_LEAVES {
+                            return Err(GitHubError::OutputLimit);
+                        }
+                        leaves.insert(
+                            full_path,
+                            TreeEntryLeaf {
+                                mode: "160000".into(),
+                                kind: "commit".into(),
+                                sha: object,
+                            },
+                        );
+                    }
+                    _ => return Err(GitHubError::InvalidResponse),
+                }
+            }
+        }
+        Ok(leaves)
+    }
+
     pub(super) fn content_witness(
         &mut self,
         candidate: &DeliveryCandidate,
         source_tree: &str,
         result: Option<&RevisionRef>,
-    ) -> Result<IntegrationContentWitness, GitHubError> {
+    ) -> Result<(IntegrationContentWitness, Vec<GitHubCheckObservation>), GitHubError> {
         let source = candidate.binding.source_revision.as_ref().unwrap();
         let Some(result) = result else {
-            return Ok(unavailable(ContentProofUnavailableReason::NotObserved));
+            return Ok((
+                unavailable(ContentProofUnavailableReason::NotObserved),
+                Vec::new(),
+            ));
         };
         if source == result {
             self.complete_tree(source_tree)?;
-            return Ok(IntegrationContentWitness::ExactRevision);
+            return Ok((IntegrationContentWitness::ExactRevision, Vec::new()));
         }
         let TargetPrecondition::Exact(base) = &candidate.binding.target.precondition else {
-            return Ok(unavailable(ContentProofUnavailableReason::BaseChanged));
+            return Ok((
+                unavailable(ContentProofUnavailableReason::BaseChanged),
+                Vec::new(),
+            ));
         };
-        let result_tree = self.commit(&result.value)?;
-        self.commit(&base.value)?;
+        let (result_tree, result_parents) = self.commit_with_parents(&result.value)?;
+        let base_tree = self.commit(&base.value)?;
         if !self.contains(&base.value, &source.value)?
             || !self.contains(&base.value, &result.value)?
         {
-            return Ok(unavailable(ContentProofUnavailableReason::BaseChanged));
+            return Ok((
+                unavailable(ContentProofUnavailableReason::BaseChanged),
+                Vec::new(),
+            ));
         }
-        if source_tree != result_tree {
-            return Ok(unavailable(ContentProofUnavailableReason::ContentChanged));
+        if source_tree == result_tree {
+            self.complete_tree(source_tree)?;
+            let snapshot = CompleteSnapshotIdentity {
+                resource: self.adapter.config.resource.clone(),
+                format: SnapshotIdentityFormat::GitTreeSha1,
+                value: source_tree.into(),
+            };
+            return Ok((
+                IntegrationContentWitness::MatchingCompleteSnapshots {
+                    source_snapshot: snapshot.clone(),
+                    result_snapshot: snapshot,
+                    retained_base: base.clone(),
+                },
+                Vec::new(),
+            ));
         }
-        self.complete_tree(source_tree)?;
-        let snapshot = CompleteSnapshotIdentity {
-            resource: self.adapter.config.resource.clone(),
-            format: SnapshotIdentityFormat::GitTreeSha1,
-            value: source_tree.into(),
-        };
-        Ok(IntegrationContentWitness::MatchingCompleteSnapshots {
-            source_snapshot: snapshot.clone(),
-            result_snapshot: snapshot,
-            retained_base: base.clone(),
-        })
+        // Rewritten history onto a moved target branch (squash-merge or rebase):
+        // require a single-parent commit whose parent moved past `base`, prove exact
+        // 3-way tree diff equivalence across every repository path, and verify required
+        // CI checks on `result_revision` itself.
+        if result_parents.len() != 1 {
+            return Ok((
+                unavailable(ContentProofUnavailableReason::ContentChanged),
+                Vec::new(),
+            ));
+        }
+        let target_parent = result_parents[0].clone();
+        if target_parent == base.value || target_parent == result.value {
+            return Ok((
+                unavailable(ContentProofUnavailableReason::ContentChanged),
+                Vec::new(),
+            ));
+        }
+        if !self.contains(&base.value, &target_parent)? {
+            return Ok((
+                unavailable(ContentProofUnavailableReason::BaseChanged),
+                Vec::new(),
+            ));
+        }
+        let target_parent_tree = self.commit(&target_parent)?;
+        let base_map = self.collect_complete_tree(&base_tree)?;
+        let source_map = self.collect_complete_tree(source_tree)?;
+        let parent_map = self.collect_complete_tree(&target_parent_tree)?;
+        let result_map = self.collect_complete_tree(&result_tree)?;
+
+        let all_paths: BTreeSet<&str> = base_map
+            .keys()
+            .chain(source_map.keys())
+            .chain(parent_map.keys())
+            .chain(result_map.keys())
+            .map(String::as_str)
+            .collect();
+        let mut diff_entries = Vec::new();
+        for path in all_paths {
+            let b = base_map.get(path);
+            let s = source_map.get(path);
+            let tp = parent_map.get(path);
+            let r = result_map.get(path);
+            let expected = if s == b {
+                tp
+            } else if tp == b || s == tp {
+                s
+            } else {
+                // Both the PR and the moved target modified the same path differently;
+                // fail closed because conflict resolution introduces unreviewed edits.
+                return Ok((
+                    unavailable(ContentProofUnavailableReason::ContentChanged),
+                    Vec::new(),
+                ));
+            };
+            if r != expected {
+                return Ok((
+                    unavailable(ContentProofUnavailableReason::ContentChanged),
+                    Vec::new(),
+                ));
+            }
+            if s != b {
+                diff_entries.push(json!([
+                    path,
+                    s.map(|e| (&e.mode, &e.kind, &e.sha)),
+                    r.map(|e| (&e.mode, &e.kind, &e.sha)),
+                ]));
+            }
+        }
+        for entry in &candidate.manifest.entries {
+            let Some(path) = entry.locator.strip_prefix("git-blob:") else {
+                return Ok((
+                    unavailable(ContentProofUnavailableReason::Unsupported),
+                    Vec::new(),
+                ));
+            };
+            let Some(source_leaf) = source_map.get(path) else {
+                return Ok((
+                    unavailable(ContentProofUnavailableReason::ContentChanged),
+                    Vec::new(),
+                ));
+            };
+            if result_map.get(path) != Some(source_leaf) {
+                return Ok((
+                    unavailable(ContentProofUnavailableReason::ContentChanged),
+                    Vec::new(),
+                ));
+            }
+        }
+
+        let digest_input = serde_json::to_vec(&json!([
+            "equivalent_moved_target_diff_v1",
+            base.value,
+            target_parent,
+            source.value,
+            result.value,
+            source_tree,
+            result_tree,
+            diff_entries,
+        ]))
+        .map_err(|_| GitHubError::InvalidResponse)?;
+        let patch_equivalence_digest = super::digest(&digest_input);
+
+        let target_checks = self.checks_on_revision(candidate, &result.value)?;
+        let has_unsupported_checks = candidate.binding.required_checks.iter().any(|check| {
+            check != MANIFEST_CHECK && !self.adapter.config.checks.iter().any(|m| &m.check == check)
+        });
+        let target_checks_verified = !has_unsupported_checks
+            && target_checks
+                .iter()
+                .all(|check| check.outcome == VerificationOutcome::Passed);
+
+        Ok((
+            IntegrationContentWitness::EquivalentMovedTargetDiff {
+                source_snapshot: source_tree.into(),
+                result_snapshot: result_tree.clone(),
+                base_revision: base.value.clone(),
+                target_parent_revision: target_parent,
+                expected_merged_tree: result_tree,
+                patch_equivalence_digest,
+                target_checks_verified,
+            },
+            target_checks,
+        ))
     }
 }

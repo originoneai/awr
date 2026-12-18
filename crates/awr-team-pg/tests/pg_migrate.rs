@@ -109,7 +109,7 @@ async fn schema74_evidence_revocation_and_escalations_are_atomic_granted_and_rls
     migrate(&admin).await.unwrap();
     migrate(&admin).await.unwrap();
     check_schema(&admin).await.unwrap();
-    assert_eq!(EXPECTED_SCHEMA_VERSION, 74);
+    assert!(EXPECTED_SCHEMA_VERSION >= 74);
     assert_eq!(
         admin
             .query_one("SELECT version FROM awr_team.schema_state", &[])

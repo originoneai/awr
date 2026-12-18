@@ -4,6 +4,10 @@ use super::{
     github_http::{GitHubTransport, HttpsTransport},
     local_git::{ArtifactObservation, ArtifactState},
     publish, read_file, text,
+    trait_adapter::{
+        AdapterContentRequest, AdapterFuture, AdapterInspectRequest, AdapterObservationBatch,
+        DeliveryAdapter, DeliveryAdapterError, extract_content_proof, fresh_inspection_id,
+    },
 };
 use awr_team::delivery::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -143,6 +147,10 @@ pub struct GitHubReport {
     /// Historical reports retain their exact bytes and never invent a witness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_witness: Option<IntegrationContentWitness>,
+    /// Required check observations queried on the target-branch `result_revision`
+    /// when verifying rewritten moved-target history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_checks: Vec<GitHubCheckObservation>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -587,6 +595,75 @@ impl GitHubAdapter {
             records,
         }))
     }
+
+    fn snapshot_to_batch(snapshot: GitHubSnapshot) -> AdapterObservationBatch {
+        AdapterObservationBatch {
+            provider_id: "github".into(),
+            adapter_id: snapshot.report.adapter_id,
+            inspection_id: snapshot.report.inspection_id,
+            observed_at_unix_ms: snapshot.report.observed_at_unix_ms,
+            report_artifact: snapshot.report_artifact,
+            integration_outcome: snapshot.report.integration_outcome,
+            content_witness: snapshot.report.content_witness,
+            records: snapshot.records,
+        }
+    }
+}
+
+impl DeliveryAdapter for GitHubAdapter {
+    fn provider_id(&self) -> &'static str {
+        "github"
+    }
+
+    fn capabilities(&self) -> AdapterCapabilities {
+        GitHubAdapter::capabilities(self)
+    }
+
+    fn observe_candidate<'a>(
+        &'a self,
+        req: &'a AdapterInspectRequest,
+    ) -> AdapterFuture<'a, AdapterObservationBatch> {
+        Box::pin(async move {
+            let snapshot = self
+                .inspect(&req.candidate, &req.inspection_id)
+                .await
+                .map_err(DeliveryAdapterError::from)?;
+            Ok(Self::snapshot_to_batch(snapshot))
+        })
+    }
+
+    fn verify_integration_content<'a>(
+        &'a self,
+        req: &'a AdapterContentRequest,
+    ) -> AdapterFuture<'a, IntegrationContentProof> {
+        Box::pin(async move {
+            let inspect_req = AdapterInspectRequest {
+                candidate: req.candidate.clone(),
+                inspection_id: req.inspection_id.clone(),
+                trigger: None,
+            };
+            let batch = self.observe_candidate(&inspect_req).await?;
+            extract_content_proof(&batch, req.expected_result_revision.as_ref())
+        })
+    }
+
+    fn poll_on_demand_refresh<'a>(
+        &'a self,
+        req: &'a AdapterInspectRequest,
+    ) -> AdapterFuture<'a, AdapterObservationBatch> {
+        Box::pin(async move {
+            if !text(&req.inspection_id, 128) {
+                return Err(DeliveryAdapterError::BindingMismatch);
+            }
+            let existing = self.inspection_index(&req.inspection_id).exists();
+            let effective_id = fresh_inspection_id(&req.inspection_id, req.trigger, existing);
+            let snapshot = self
+                .inspect(&req.candidate, &effective_id)
+                .await
+                .map_err(DeliveryAdapterError::from)?;
+            Ok(Self::snapshot_to_batch(snapshot))
+        })
+    }
 }
 
 struct Query<'a> {
@@ -751,11 +828,25 @@ impl<'a> Query<'a> {
     }
 
     fn commit(&mut self, revision: &str) -> Result<String, GitHubError> {
+        self.commit_with_parents(revision).map(|(tree, _)| tree)
+    }
+
+    pub(super) fn commit_with_parents(
+        &mut self,
+        revision: &str,
+    ) -> Result<(String, Vec<String>), GitHubError> {
         let commit = self.required(&["git", "commits", revision])?;
         if sha(&commit["sha"])? != revision {
             return Err(GitHubError::BindingMismatch);
         }
-        sha(&commit["tree"]["sha"])
+        let tree = sha(&commit["tree"]["sha"])?;
+        let mut parents = Vec::new();
+        if let Some(items) = commit["parents"].as_array() {
+            for parent in items {
+                parents.push(sha(&parent["sha"])?);
+            }
+        }
+        Ok((tree, parents))
     }
 
     fn pull(&mut self, source: &str) -> Result<Option<GitHubPullObservation>, GitHubError> {
@@ -918,6 +1009,23 @@ impl<'a> Query<'a> {
         c: &DeliveryCandidate,
         source: &str,
     ) -> Result<Vec<GitHubCheckObservation>, GitHubError> {
+        self.checks_inner(c, source, false)
+    }
+
+    pub(super) fn checks_on_revision(
+        &mut self,
+        c: &DeliveryCandidate,
+        revision: &str,
+    ) -> Result<Vec<GitHubCheckObservation>, GitHubError> {
+        self.checks_inner(c, revision, true)
+    }
+
+    fn checks_inner(
+        &mut self,
+        c: &DeliveryCandidate,
+        commit_sha: &str,
+        missing_is_unknown: bool,
+    ) -> Result<Vec<GitHubCheckObservation>, GitHubError> {
         let mappings: Vec<_> = self
             .adapter
             .config
@@ -933,16 +1041,28 @@ impl<'a> Query<'a> {
         let mut ids = BTreeSet::new();
         let mut total = None;
         for page in 1..=self.adapter.config.max_checks.div_ceil(100) {
-            let response = self
-                .get(
-                    &["commits", source, "check-runs"],
-                    &[
-                        ("filter", "latest".into()),
-                        ("per_page", "100".into()),
-                        ("page", page.to_string()),
-                    ],
-                )?
-                .ok_or(GitHubError::ProviderUnavailable)?;
+            let response = match self.get(
+                &["commits", commit_sha, "check-runs"],
+                &[
+                    ("filter", "latest".into()),
+                    ("per_page", "100".into()),
+                    ("page", page.to_string()),
+                ],
+            )? {
+                Some(response) => response,
+                None if missing_is_unknown => {
+                    return Ok(mappings
+                        .into_iter()
+                        .map(|mapping| GitHubCheckObservation {
+                            check: mapping.check,
+                            app_id: Some(mapping.app_id),
+                            run_id: None,
+                            outcome: VerificationOutcome::Unknown,
+                        })
+                        .collect());
+                }
+                None => return Err(GitHubError::ProviderUnavailable),
+            };
             let count = response["total_count"]
                 .as_u64()
                 .ok_or(GitHubError::InvalidResponse)?;
@@ -964,7 +1084,7 @@ impl<'a> Query<'a> {
                     .as_u64()
                     .filter(|i| *i > 0)
                     .ok_or(GitHubError::InvalidResponse)?;
-                if !ids.insert(id) || sha(&run["head_sha"])? != source {
+                if !ids.insert(id) || sha(&run["head_sha"])? != commit_sha {
                     return Err(GitHubError::InvalidResponse);
                 }
                 runs.push(run.clone());
@@ -993,7 +1113,7 @@ impl<'a> Query<'a> {
                 let current = self.required(&["check-runs", &id.to_string()])?;
                 observed.run_id = Some(id);
                 if current["id"] == run["id"]
-                    && current["head_sha"] == source
+                    && current["head_sha"] == commit_sha
                     && current["name"] == run["name"]
                     && current["app"]["id"] == run["app"]["id"]
                     && current["status"] == run["status"]
@@ -1046,18 +1166,39 @@ impl<'a> Query<'a> {
         } else {
             None
         };
-        let mut content_witness = self.content_witness(c, &root, target.as_ref())?;
-        let usable_content = !matches!(
+        let (mut content_witness, target_checks) =
+            self.content_witness(c, &root, target.as_ref())?;
+        let witness_has_content = !matches!(
             content_witness,
             IntegrationContentWitness::Unavailable { .. }
         );
-        let target_artifacts = if (contains == Some(true) || usable_content)
+        let target_artifacts = if (contains == Some(true) || witness_has_content)
             && manifest_outcome == VerificationOutcome::Passed
         {
             let root = self.commit(&target.as_ref().unwrap().value)?;
             self.artifacts(c, &root)?
         } else {
             Vec::new()
+        };
+        let target_manifest_passed = !target_artifacts.is_empty()
+            && target_artifacts
+                .iter()
+                .all(|a| a.state == ArtifactState::Passed);
+        if let IntegrationContentWitness::EquivalentMovedTargetDiff {
+            target_checks_verified,
+            ..
+        } = &mut content_witness
+            && !target_manifest_passed
+        {
+            *target_checks_verified = false;
+        }
+        let usable_content = match &content_witness {
+            IntegrationContentWitness::Unavailable { .. } => false,
+            IntegrationContentWitness::EquivalentMovedTargetDiff {
+                target_checks_verified,
+                ..
+            } => c.binding.required_checks.is_empty() || *target_checks_verified,
+            _ => true,
         };
         let pull_stable = !current_pr_and_checks || pull == self.pull(&source.value)?;
         self.repository()?;
@@ -1083,9 +1224,7 @@ impl<'a> Query<'a> {
             IntegrationOutcome::Unknown
         } else if usable_content
             && manifest_outcome == VerificationOutcome::Passed
-            && target_artifacts
-                .iter()
-                .all(|a| a.state == ArtifactState::Passed)
+            && target_manifest_passed
         {
             IntegrationOutcome::Applied
         } else if target.is_none() || contains == Some(false) {
@@ -1131,6 +1270,7 @@ impl<'a> Query<'a> {
             target_precondition_matches: precondition,
             integration_outcome,
             content_witness: Some(content_witness),
+            target_checks,
         };
         if serde_json::to_vec(&report)
             .map_err(|_| GitHubError::ReportUnavailable)?

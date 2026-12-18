@@ -7,6 +7,8 @@ fn sample() -> WorkContract {
         execution_settlement: None,
         examples: None,
         logical_resources: vec![],
+        required_completion_stages: vec![],
+        manual_attestation_policy: None,
         codec: WorkContract::CODEC.into(),
         work_id: WorkId::new("work-orders").unwrap(),
         external_key: "ORDERS-1".into(),

@@ -8,6 +8,34 @@ pub(super) struct ConfirmationBinding<'a> {
     pub observation: &'a IntegrationObservation,
 }
 
+async fn contract_allows_operator_integration(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work_id: &str,
+) -> PgResult<bool> {
+    let row = tx
+        .query_opt(
+            "SELECT c.contract_json
+             FROM awr_team.work_contracts c
+             JOIN awr_team.projects p
+               ON p.tenant_id = c.tenant_id AND p.id = c.project_id
+              AND p.active_snapshot_id = c.snapshot_id
+             WHERE c.tenant_id = $1 AND c.project_id = $2
+               AND c.scope_id = 'main' AND c.work_id = $3",
+            &[&tenant, &project, &work_id],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let contract: awr_team::WorkContract =
+        serde_json::from_value(row.get(0)).map_err(|_| PgError::SourceDivergence)?;
+    Ok(eligibility::contract_allows_operator_recorded_integration(
+        &contract,
+    ))
+}
+
 pub(super) async fn resolve(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -17,6 +45,34 @@ pub(super) async fn resolve(
     let observation = binding.observation;
     if observation.outcome != IntegrationOutcome::Applied {
         return Ok(Value::Null);
+    }
+    if observation.provenance.source == FactSource::OperatorRecorded {
+        if !contract_allows_operator_integration(
+            tx,
+            tenant,
+            project,
+            observation.binding.work_id.as_str(),
+        )
+        .await?
+        {
+            return Err(PgError::Forbidden);
+        }
+        let result = observation
+            .result_revision
+            .as_ref()
+            .ok_or(PgError::EvidenceInvalid)?;
+        result.validate().map_err(|_| PgError::EvidenceInvalid)?;
+        if observation.contains_manifest_digest.as_deref()
+            != Some(observation.binding.manifest_digest.as_str())
+        {
+            return Err(PgError::EvidenceInvalid);
+        }
+        return Ok(json!({
+            "basis": "operator_recorded",
+            "fact_id": null,
+            "trust_level": "operator_recorded",
+            "automatically_verified": false
+        }));
     }
     let source = observation
         .binding
@@ -70,7 +126,36 @@ pub(super) async fn resolve(
         {
             return Err(PgError::EvidenceInvalid);
         }
-        matched = Some(json!({"basis":proof.witness.kind(),"fact_id":row.get::<_,String>(0)}));
+        let fact_id = row.get::<_, String>(0);
+        let summary = match &proof.witness {
+            IntegrationContentWitness::EquivalentMovedTargetDiff {
+                result_snapshot,
+                expected_merged_tree,
+                base_revision,
+                target_parent_revision,
+                patch_equivalence_digest,
+                target_checks_verified,
+                ..
+            } => {
+                if result_snapshot != expected_merged_tree
+                    || (!observation.binding.required_checks.is_empty() && !*target_checks_verified)
+                {
+                    return Err(PgError::EvidenceInvalid);
+                }
+                json!({
+                    "basis": proof.witness.kind(),
+                    "fact_id": fact_id,
+                    "base_revision": base_revision,
+                    "target_parent_revision": target_parent_revision,
+                    "patch_equivalence_digest": patch_equivalence_digest,
+                    "target_checks_verified": target_checks_verified,
+                    "trust_level": "adapter_observation",
+                    "automatically_verified": true
+                })
+            }
+            _ => json!({"basis": proof.witness.kind(), "fact_id": fact_id}),
+        };
+        matched = Some(summary);
     }
     matched.ok_or(PgError::EvidenceInvalid)
 }
@@ -94,7 +179,7 @@ pub(in crate::delivery_sync) async fn current_target_contains(
           AND x.binding_digest=$4 AND x.source_snapshot_id=$5 AND x.ownership_version=$6
           AND x.selection_version=$7 AND x.coordinator_epoch=$8 AND c.enabled
           AND c.version=x.connector_version AND c.coordinator_epoch=x.coordinator_epoch
-          AND c.fact_source='adapter_observation'
+          AND c.fact_source IN ('adapter_observation','operator_recorded')
           AND f.envelope_json#>>'{record,kind}'='integration_observation'
         ORDER BY h.connector_id,h.slot LIMIT 33",
         &[&tenant,&project,&set.work_id,&candidate.binding.digest().map_err(|_| PgError::BindingInvalid)?,
@@ -113,8 +198,10 @@ pub(in crate::delivery_sync) async fn current_target_contains(
         let DeliveryRecord::IntegrationObservation(observation) = envelope.record else {
             return Err(PgError::SourceDivergence);
         };
-        if observation.provenance.source != FactSource::AdapterObservation
-            || observation.outcome != IntegrationOutcome::Applied
+        if !matches!(
+            observation.provenance.source,
+            FactSource::AdapterObservation | FactSource::OperatorRecorded
+        ) || observation.outcome != IntegrationOutcome::Applied
         {
             continue;
         }
@@ -134,7 +221,7 @@ pub(in crate::delivery_sync) async fn current_target_contains(
         .await
         {
             Ok(proof) if !proof.is_null() => return Ok(true),
-            Ok(_) | Err(PgError::EvidenceInvalid) => {}
+            Ok(_) | Err(PgError::EvidenceInvalid) | Err(PgError::Forbidden) => {}
             Err(error) => return Err(error),
         }
     }

@@ -1,5 +1,5 @@
 //! Distinct proofs for exact revisions, retained ancestor artifacts and complete snapshots.
-use super::binding::text;
+use super::binding::{digest, text};
 use super::{
     CandidateBinding, FactProvenance, FactSource, IntegrationObservation, IntegrationOutcome,
     RevisionFormat, RevisionRef, TargetPrecondition, require_same_candidate,
@@ -67,6 +67,20 @@ pub enum IntegrationContentWitness {
         /// The declared exact target must actually remain in both histories.
         retained_base: RevisionRef,
     },
+    /// Rewritten history (squash-merge or rebase) onto a target branch that moved
+    /// after `base_revision`. Proves that applying `(base_revision -> source)` cleanly
+    /// onto `target_parent_revision` produces `expected_merged_tree == result_snapshot`,
+    /// with zero unreviewed extra edits or dropped changes, and records whether required
+    /// target-branch checks were verified on `result_revision`.
+    EquivalentMovedTargetDiff {
+        source_snapshot: String,
+        result_snapshot: String,
+        base_revision: String,
+        target_parent_revision: String,
+        expected_merged_tree: String,
+        patch_equivalence_digest: String,
+        target_checks_verified: bool,
+    },
     Unavailable {
         reason: ContentProofUnavailableReason,
     },
@@ -78,6 +92,7 @@ impl IntegrationContentWitness {
             Self::ExactRevision => "exact_revision",
             Self::RetainedAncestorArtifacts => "retained_ancestor_artifacts",
             Self::MatchingCompleteSnapshots { .. } => "matching_complete_snapshots",
+            Self::EquivalentMovedTargetDiff { .. } => "equivalent_moved_target_diff",
             Self::Unavailable { .. } => "unavailable",
         }
     }
@@ -98,6 +113,18 @@ pub struct IntegrationContentProof {
 
 fn invalid() -> TeamError {
     TeamError::InvalidInput("invalid complete integration content proof".into())
+}
+
+fn valid_git_oid(value: &str, format: &RevisionFormat) -> bool {
+    let expected_len = match format {
+        RevisionFormat::GitSha1 => 40,
+        RevisionFormat::GitSha256 => 64,
+        RevisionFormat::Artifact => return false,
+    };
+    value.len() == expected_len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl IntegrationContentProof {
@@ -153,6 +180,36 @@ impl IntegrationContentProof {
                 }
                 Ok(())
             }
+            IntegrationContentWitness::EquivalentMovedTargetDiff {
+                source_snapshot,
+                result_snapshot,
+                base_revision,
+                target_parent_revision,
+                expected_merged_tree,
+                patch_equivalence_digest,
+                ..
+            } if source != result => {
+                let TargetPrecondition::Exact(declared_base) = &self.binding.target.precondition
+                else {
+                    return Err(invalid());
+                };
+                if !valid_git_oid(source_snapshot, &source.format)
+                    || !valid_git_oid(result_snapshot, &source.format)
+                    || !valid_git_oid(base_revision, &source.format)
+                    || !valid_git_oid(target_parent_revision, &source.format)
+                    || !valid_git_oid(expected_merged_tree, &source.format)
+                    || result_snapshot != expected_merged_tree
+                    || target_parent_revision == &result.value
+                    || target_parent_revision == base_revision
+                    || declared_base.format != source.format
+                    || declared_base.value != *base_revision
+                {
+                    return Err(invalid());
+                }
+                digest(patch_equivalence_digest, "patch equivalence digest")
+                    .map_err(|_| invalid())?;
+                Ok(())
+            }
             _ => Err(invalid()),
         }
     }
@@ -173,7 +230,131 @@ impl IntegrationContentProof {
         {
             return Err(invalid());
         }
-        Ok(observation.outcome == IntegrationOutcome::Applied
-            && !matches!(self.witness, IntegrationContentWitness::Unavailable { .. }))
+        let witness_proves = match &self.witness {
+            IntegrationContentWitness::Unavailable { .. } => false,
+            IntegrationContentWitness::EquivalentMovedTargetDiff {
+                target_checks_verified,
+                ..
+            } => self.binding.required_checks.is_empty() || *target_checks_verified,
+            _ => true,
+        };
+        Ok(observation.outcome == IntegrationOutcome::Applied && witness_proves)
+    }
+}
+
+#[cfg(test)]
+mod moved_target_tests {
+    use super::*;
+    use crate::{ProjectId, ScopeId, TenantId, WorkId, delivery::*};
+
+    fn sample_binding(required_checks: Vec<String>) -> CandidateBinding {
+        let base = "b".repeat(40);
+        let source = "a".repeat(40);
+        CandidateBinding {
+            tenant_id: TenantId::new("t1").unwrap(),
+            project_id: ProjectId::new("p1").unwrap(),
+            scope_id: ScopeId::new("main").unwrap(),
+            workstream_id: awr_core::Id::from(1).to_string(),
+            work_id: WorkId::new("w1").unwrap(),
+            candidate_id: RequestId::new("cand-1").unwrap(),
+            candidate_version: "1".into(),
+            contract_hash: "c".repeat(64),
+            manifest_digest: "d".repeat(64),
+            source_revision: Some(RevisionRef {
+                resource: "repo:demo".into(),
+                format: RevisionFormat::GitSha1,
+                value: source,
+            }),
+            source_fetch_ref: None,
+            required_checks,
+            target: DeliveryTarget {
+                resource: "repo:demo".into(),
+                reference: Some("refs/heads/main".into()),
+                precondition: TargetPrecondition::Exact(RevisionRef {
+                    resource: "repo:demo".into(),
+                    format: RevisionFormat::GitSha1,
+                    value: base,
+                }),
+            },
+        }
+    }
+
+    fn make_pair(
+        required_checks: Vec<String>,
+        witness: IntegrationContentWitness,
+    ) -> (IntegrationObservation, IntegrationContentProof) {
+        let binding = sample_binding(required_checks);
+        let result_rev = RevisionRef {
+            resource: "repo:demo".into(),
+            format: RevisionFormat::GitSha1,
+            value: "9".repeat(40),
+        };
+        let provenance = FactProvenance {
+            source: FactSource::AdapterObservation,
+            reference: "report:1".into(),
+            observed_at_unix_ms: Some(1_700_000_000_000),
+            recorded_at_unix_ms: 1_700_000_000_000,
+        };
+        let obs = IntegrationObservation {
+            binding: binding.clone(),
+            request_id: None,
+            external_reference: "target:main".into(),
+            outcome: IntegrationOutcome::Applied,
+            result_revision: Some(result_rev.clone()),
+            contains_manifest_digest: Some(binding.manifest_digest.clone()),
+            provenance: provenance.clone(),
+        };
+        let proof = IntegrationContentProof {
+            binding,
+            request_id: None,
+            observation_reference: "target:main".into(),
+            result_revision: Some(result_rev),
+            witness,
+            provenance,
+        };
+        (obs, proof)
+    }
+
+    #[test]
+    fn equivalent_moved_target_diff_requires_matching_tree_and_target_checks() {
+        let valid_witness = IntegrationContentWitness::EquivalentMovedTargetDiff {
+            source_snapshot: "1".repeat(40),
+            result_snapshot: "2".repeat(40),
+            base_revision: "b".repeat(40),
+            target_parent_revision: "3".repeat(40),
+            expected_merged_tree: "2".repeat(40),
+            patch_equivalence_digest: "4".repeat(64),
+            target_checks_verified: true,
+        };
+        assert_eq!(valid_witness.kind(), "equivalent_moved_target_diff");
+        let (obs, proof) = make_pair(vec!["ci".into()], valid_witness);
+        assert!(proof.proves_observation(&obs).unwrap());
+
+        let unchecked_witness = IntegrationContentWitness::EquivalentMovedTargetDiff {
+            source_snapshot: "1".repeat(40),
+            result_snapshot: "2".repeat(40),
+            base_revision: "b".repeat(40),
+            target_parent_revision: "3".repeat(40),
+            expected_merged_tree: "2".repeat(40),
+            patch_equivalence_digest: "4".repeat(64),
+            target_checks_verified: false,
+        };
+        let (obs_req, proof_req) = make_pair(vec!["ci".into()], unchecked_witness.clone());
+        assert!(!proof_req.proves_observation(&obs_req).unwrap());
+
+        let (obs_none, proof_none) = make_pair(vec![], unchecked_witness);
+        assert!(proof_none.proves_observation(&obs_none).unwrap());
+
+        let mismatched_tree = IntegrationContentWitness::EquivalentMovedTargetDiff {
+            source_snapshot: "1".repeat(40),
+            result_snapshot: "2".repeat(40),
+            base_revision: "b".repeat(40),
+            target_parent_revision: "3".repeat(40),
+            expected_merged_tree: "5".repeat(40),
+            patch_equivalence_digest: "4".repeat(64),
+            target_checks_verified: true,
+        };
+        let (_, bad_proof) = make_pair(vec!["ci".into()], mismatched_tree);
+        assert!(bad_proof.validate().is_err());
     }
 }

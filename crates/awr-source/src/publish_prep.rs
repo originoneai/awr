@@ -1220,6 +1220,8 @@ fn map_contracts(
             execution_settlement,
             examples,
             logical_resources: Vec::new(),
+            required_completion_stages: Vec::new(),
+            manual_attestation_policy: None,
         };
         contract
             .validate()

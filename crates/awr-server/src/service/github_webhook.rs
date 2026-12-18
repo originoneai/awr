@@ -4,6 +4,7 @@ use super::{
     github_worker::{GitHubWakeScope, GitHubWorkerMonitor, GitHubWorkerWakeup},
 };
 use crate::config::GitHubWorkerConfig;
+use awr_team_pg::{DeliveryReleaseStore, WebhookDedupOutcome};
 use axum::{
     Router,
     body::Bytes,
@@ -16,6 +17,7 @@ use axum::{
 use ring::hmac;
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::Read,
@@ -124,6 +126,21 @@ impl GitHubWebhookConfig {
     }
 }
 
+#[derive(Clone)]
+enum WakeTarget {
+    Worker(GitHubWorkerWakeup),
+    Scoped(Arc<dyn Fn() -> bool + Send + Sync>),
+}
+
+impl WakeTarget {
+    fn notify(&self) -> bool {
+        match self {
+            Self::Worker(wakeup) => wakeup.notify(),
+            Self::Scoped(callback) => callback(),
+        }
+    }
+}
+
 struct Hook {
     scope: GitHubWakeScope,
     secret: Zeroizing<String>,
@@ -132,7 +149,8 @@ struct Hook {
 struct Hooks {
     hosts: Vec<String>,
     hooks: BTreeMap<String, Hook>,
-    wakeups: RwLock<BTreeMap<String, GitHubWorkerWakeup>>,
+    wakeups: RwLock<BTreeMap<String, WakeTarget>>,
+    dedup_store: RwLock<Option<Arc<DeliveryReleaseStore>>>,
     permits: Semaphore,
 }
 /// Prepare all routes and secrets before spawning workers; bind their already
@@ -185,6 +203,7 @@ impl GitHubWebhookRuntime {
                 hosts,
                 hooks,
                 wakeups: RwLock::new(BTreeMap::new()),
+                dedup_store: RwLock::new(None),
                 permits: Semaphore::new(16),
             }),
             max_body_bytes,
@@ -212,13 +231,53 @@ impl GitHubWebhookRuntime {
                     .get(&h.scope().worker_id)
                     .is_some_and(|hook| hook.scope == *h.scope())
             })
-            .map(|h| (h.scope().worker_id.clone(), h))
+            .map(|h| (h.scope().worker_id.clone(), WakeTarget::Worker(h)))
             .collect();
         *self
             .state
             .wakeups
             .write()
             .unwrap_or_else(|e| e.into_inner()) = handles;
+    }
+
+    /// Bind a scoped wakeup sink only when its exact configured worker scope matches.
+    /// Grants no repository or AWR authority (`authoritative_fact` remains `false`).
+    pub fn connect_scoped_wakeup(
+        &self,
+        scope: &GitHubWakeScope,
+        notify: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> bool {
+        if !self
+            .state
+            .hooks
+            .get(&scope.worker_id)
+            .is_some_and(|hook| hook.scope == *scope)
+        {
+            return false;
+        }
+        self.state
+            .wakeups
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(scope.worker_id.clone(), WakeTarget::Scoped(notify));
+        true
+    }
+
+    /// Attach a durable PostgreSQL deduplication store (`delivery_webhook_receipts`)
+    /// so duplicate `(provider, event_id)` deliveries are deduplicated across
+    /// process restarts and multi-instance deployments while never treating
+    /// webhook payloads as authoritative facts (`authoritative_fact: false`).
+    pub fn with_durable_dedup(self, store: Arc<DeliveryReleaseStore>) -> Self {
+        self.set_durable_dedup(store);
+        self
+    }
+
+    pub fn set_durable_dedup(&self, store: Arc<DeliveryReleaseStore>) {
+        *self
+            .state
+            .dedup_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(store);
     }
 }
 
@@ -336,23 +395,60 @@ async fn notification(
         return reply(StatusCode::SERVICE_UNAVAILABLE, "WorkerUnavailable");
     };
     let now = Instant::now();
-    let mut recent = hook.recent.lock().unwrap_or_else(|e| e.into_inner());
-    while recent
-        .front()
-        .is_some_and(|(_, at)| now.duration_since(*at) >= RECENT_TTL)
     {
-        recent.pop_front();
+        let mut recent = hook.recent.lock().unwrap_or_else(|e| e.into_inner());
+        while recent
+            .front()
+            .is_some_and(|(_, at)| now.duration_since(*at) >= RECENT_TTL)
+        {
+            recent.pop_front();
+        }
+        if recent.iter().any(|(id, _)| id == delivery) {
+            return reply(StatusCode::ACCEPTED, "NotificationCoalesced");
+        }
     }
-    if recent.iter().any(|(id, _)| id == delivery) {
-        return reply(StatusCode::ACCEPTED, "NotificationCoalesced");
+    let durable_store = state
+        .dedup_store
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(store) = durable_store {
+        let delivery_digest = format!("{:x}", Sha256::digest(&body));
+        match store
+            .record_webhook_receipt_dedup(
+                &hook.scope.tenant_id,
+                &hook.scope.project_id,
+                "github",
+                delivery,
+                event,
+                &delivery_digest,
+            )
+            .await
+        {
+            Ok(WebhookDedupOutcome::Duplicate) => {
+                let mut recent = hook.recent.lock().unwrap_or_else(|e| e.into_inner());
+                if recent.len() >= RECENT_DELIVERIES {
+                    recent.pop_front();
+                }
+                recent.push_back((delivery.to_owned(), now));
+                return reply(StatusCode::ACCEPTED, "NotificationCoalesced");
+            }
+            Ok(WebhookDedupOutcome::Accepted) => {}
+            Err(_) => {
+                return reply(StatusCode::SERVICE_UNAVAILABLE, "DedupStoreUnavailable");
+            }
+        }
     }
     if !wakeup.notify() {
         return reply(StatusCode::SERVICE_UNAVAILABLE, "WorkerUnavailable");
     }
-    if recent.len() >= RECENT_DELIVERIES {
-        recent.pop_front();
+    {
+        let mut recent = hook.recent.lock().unwrap_or_else(|e| e.into_inner());
+        if recent.len() >= RECENT_DELIVERIES {
+            recent.pop_front();
+        }
+        recent.push_back((delivery.to_owned(), now));
     }
-    recent.push_back((delivery.to_owned(), now));
     reply(StatusCode::ACCEPTED, "QueryWakeupRequested")
 }
 

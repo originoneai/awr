@@ -58,6 +58,8 @@ fn contract_json_full(rule: &str) -> Vec<u8> {
         execution_settlement: None,
         examples: None,
         logical_resources: vec![],
+        required_completion_stages: vec![],
+        manual_attestation_policy: None,
         codec: WorkContract::CODEC.into(),
         work_id: WorkId::new("work-a").unwrap(),
         external_key: "W".into(),

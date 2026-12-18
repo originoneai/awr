@@ -9,6 +9,7 @@ mod github_receive;
 pub mod local_git;
 pub mod local_git_integration;
 mod local_git_poll;
+pub mod trait_adapter;
 
 pub use github::{
     GitHubAdapter, GitHubCheckMapping, GitHubConfig, GitHubError, GitHubReport, GitHubSnapshot,
@@ -24,6 +25,10 @@ pub use local_git::{LocalGitAdapter, LocalGitConfig, LocalGitReport, LocalGitSna
 pub use local_git_integration::{
     LocalGitIntegrationConfig, LocalGitIntegrationPollRequest, LocalGitIntegrationReport,
     LocalGitIntegrationSnapshot, LocalGitIntegrator,
+};
+pub use trait_adapter::{
+    AdapterContentRequest, AdapterFuture, AdapterInspectRequest, AdapterObservationBatch,
+    AdapterRefreshTrigger, DeliveryAdapter, DeliveryAdapterError,
 };
 
 use awr_team_pg::{

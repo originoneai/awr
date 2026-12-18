@@ -15,6 +15,20 @@ pub enum FactSource {
     AdapterObservation,
 }
 
+impl FactSource {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::CallerDeclared => "caller_declared",
+            Self::OperatorRecorded => "operator_recorded",
+            Self::AdapterObservation => "adapter_observation",
+        }
+    }
+
+    pub const fn is_automatically_verified(&self) -> bool {
+        matches!(self, Self::AdapterObservation)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactProvenance {

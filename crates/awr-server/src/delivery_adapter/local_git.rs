@@ -1,5 +1,11 @@
 use super::{
-    LocalGitError, REPORT_LIMIT, digest, git_process::GitProcess, publish, read_file, text,
+    LocalGitError, REPORT_LIMIT, digest,
+    git_process::GitProcess,
+    publish, read_file, text,
+    trait_adapter::{
+        AdapterContentRequest, AdapterFuture, AdapterInspectRequest, AdapterObservationBatch,
+        DeliveryAdapter, DeliveryAdapterError, extract_content_proof, fresh_inspection_id,
+    },
 };
 use awr_team::delivery::*;
 use serde::{Deserialize, Serialize};
@@ -716,11 +722,11 @@ impl LocalGitAdapter {
                 graph_contains_source,
             )
             .await;
-        let usable_content = !matches!(
+        let witness_has_content = !matches!(
             content_witness,
             IntegrationContentWitness::Unavailable { .. }
         );
-        let target_artifacts = if (graph_contains_source == Some(true) || usable_content)
+        let target_artifacts = if (graph_contains_source == Some(true) || witness_has_content)
             && manifest_outcome == VerificationOutcome::Passed
         {
             self.artifacts(
@@ -732,6 +738,26 @@ impl LocalGitAdapter {
         } else {
             vec![]
         };
+        let target_manifest_passed = !target_artifacts.is_empty()
+            && target_artifacts
+                .iter()
+                .all(|a| a.state == ArtifactState::Passed);
+        if let IntegrationContentWitness::EquivalentMovedTargetDiff {
+            target_checks_verified,
+            ..
+        } = &mut content_witness
+            && !target_manifest_passed
+        {
+            *target_checks_verified = false;
+        }
+        let usable_content = match &content_witness {
+            IntegrationContentWitness::Unavailable { .. } => false,
+            IntegrationContentWitness::EquivalentMovedTargetDiff {
+                target_checks_verified,
+                ..
+            } => candidate.binding.required_checks.is_empty() || *target_checks_verified,
+            _ => true,
+        };
         let target_stable = target_revision == self.target().await?;
         if !target_stable {
             content_witness = IntegrationContentWitness::Unavailable {
@@ -742,9 +768,7 @@ impl LocalGitAdapter {
             IntegrationOutcome::Unknown
         } else if usable_content
             && manifest_outcome == VerificationOutcome::Passed
-            && target_artifacts
-                .iter()
-                .all(|a| a.state == ArtifactState::Passed)
+            && target_manifest_passed
         {
             IntegrationOutcome::Applied
         } else if target_revision.is_none() || graph_contains_source == Some(false) {
@@ -793,6 +817,82 @@ impl LocalGitAdapter {
             return Err(LocalGitError::OutputLimit);
         }
         Ok(report)
+    }
+
+    fn snapshot_to_batch(snapshot: LocalGitSnapshot) -> AdapterObservationBatch {
+        AdapterObservationBatch {
+            provider_id: "local_git".into(),
+            adapter_id: snapshot.report.adapter_id,
+            inspection_id: snapshot.report.inspection_id,
+            observed_at_unix_ms: snapshot.report.observed_at_unix_ms,
+            report_artifact: snapshot.report_artifact,
+            integration_outcome: snapshot.report.integration_outcome,
+            content_witness: snapshot.report.content_witness,
+            records: snapshot.records,
+        }
+    }
+}
+
+impl DeliveryAdapter for LocalGitAdapter {
+    fn provider_id(&self) -> &'static str {
+        "local_git"
+    }
+
+    fn capabilities(&self) -> AdapterCapabilities {
+        LocalGitAdapter::capabilities(self)
+    }
+
+    fn observe_candidate<'a>(
+        &'a self,
+        req: &'a AdapterInspectRequest,
+    ) -> AdapterFuture<'a, AdapterObservationBatch> {
+        Box::pin(async move {
+            let snapshot = self
+                .inspect(&req.candidate, &req.inspection_id)
+                .await
+                .map_err(DeliveryAdapterError::from)?;
+            Ok(Self::snapshot_to_batch(snapshot))
+        })
+    }
+
+    fn verify_integration_content<'a>(
+        &'a self,
+        req: &'a AdapterContentRequest,
+    ) -> AdapterFuture<'a, IntegrationContentProof> {
+        Box::pin(async move {
+            let inspect_req = AdapterInspectRequest {
+                candidate: req.candidate.clone(),
+                inspection_id: req.inspection_id.clone(),
+                trigger: None,
+            };
+            let batch = self.observe_candidate(&inspect_req).await?;
+            extract_content_proof(&batch, req.expected_result_revision.as_ref())
+        })
+    }
+
+    fn poll_on_demand_refresh<'a>(
+        &'a self,
+        req: &'a AdapterInspectRequest,
+    ) -> AdapterFuture<'a, AdapterObservationBatch> {
+        Box::pin(async move {
+            if !text(&req.inspection_id, 128) {
+                return Err(DeliveryAdapterError::BindingMismatch);
+            }
+            let key = digest(
+                &serde_json::to_vec(&(&self.config.adapter_id, &req.inspection_id)).unwrap(),
+            );
+            let existing = self
+                .config
+                .report_directory
+                .join(format!("inspection-{key}.json"))
+                .exists();
+            let effective_id = fresh_inspection_id(&req.inspection_id, req.trigger, existing);
+            let snapshot = self
+                .inspect(&req.candidate, &effective_id)
+                .await
+                .map_err(DeliveryAdapterError::from)?;
+            Ok(Self::snapshot_to_batch(snapshot))
+        })
     }
 }
 

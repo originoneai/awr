@@ -30,9 +30,11 @@ pub use completion::{
     CompletionView, EvidenceBundle, EvidenceGrade, ReviewPolicy, current_completion,
 };
 pub use contract::{
-    ContractExample, CrossWorkstreamDependencyPolicy, CrossWorkstreamReviewAssurance,
-    DeclaredResource, DependencyAcceptanceMode, ExecutionSettlementMode, ExecutionSettlementPolicy,
-    MAX_CONTRACT_EXAMPLES, MAX_LOGICAL_RESOURCES, WorkContract, WorkDefinitionState,
+    CompletionStage, ContractExample, CrossWorkstreamDependencyPolicy,
+    CrossWorkstreamReviewAssurance, DeclaredResource, DependencyAcceptanceMode,
+    ExecutionSettlementMode, ExecutionSettlementPolicy, ExternalApprovalMapping,
+    MAX_CONTRACT_EXAMPLES, MAX_EXTERNAL_APPROVAL_MAPPINGS, MAX_LOGICAL_RESOURCES,
+    ManualAttestationPolicy, WorkContract, WorkDefinitionState,
 };
 pub use directory::{
     DirectoryDepartment, DirectoryMember, DirectoryUnit, MAX_DEPARTMENT_DEPTH,

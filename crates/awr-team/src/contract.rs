@@ -8,8 +8,136 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_CONTRACT_EXAMPLES: usize = 64;
 pub const MAX_LOGICAL_RESOURCES: usize = 128;
+pub const MAX_EXTERNAL_APPROVAL_MAPPINGS: usize = 128;
 const MAX_EXAMPLE_TEXT: usize = 4096;
 const MAX_CHECK_ID: usize = 128;
+
+/// Explicit completion lifecycle stage declared on a work contract.
+/// Stages remain separate facts; satisfying `merged` never infers `released_or_delivered`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionStage {
+    Implemented,
+    Verified,
+    Approved,
+    Merged,
+    ReleasedOrDelivered,
+}
+
+impl CompletionStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Implemented => "implemented",
+            Self::Verified => "verified",
+            Self::Approved => "approved",
+            Self::Merged => "merged",
+            Self::ReleasedOrDelivered => "released_or_delivered",
+        }
+    }
+
+    pub fn parse(raw: &str) -> TeamResult<Self> {
+        match raw {
+            "implemented" => Ok(Self::Implemented),
+            "verified" => Ok(Self::Verified),
+            "approved" => Ok(Self::Approved),
+            "merged" => Ok(Self::Merged),
+            "released_or_delivered" => Ok(Self::ReleasedOrDelivered),
+            other => Err(TeamError::InvalidContract(format!(
+                "unsupported completion stage: {other}"
+            ))),
+        }
+    }
+}
+
+/// Explicit mapping from an external provider reviewer identity to an AWR actor/person.
+/// Mapping records identity correspondence only; it never grants approval by itself.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalApprovalMapping {
+    pub provider: String,
+    pub external_identity: String,
+    pub awr_actor_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_id: Option<String>,
+}
+
+impl ExternalApprovalMapping {
+    pub fn validate(&self) -> TeamResult<()> {
+        let valid_field = |value: &str, max: usize| {
+            !value.trim().is_empty()
+                && value == value.trim()
+                && value.len() <= max
+                && !value.chars().any(char::is_control)
+        };
+        if !valid_field(&self.provider, 64) {
+            return Err(TeamError::InvalidContract(
+                "external_approval_identity_map provider must be a trimmed nonblank string of 1..=64 bytes".into(),
+            ));
+        }
+        if !valid_field(&self.external_identity, 256) {
+            return Err(TeamError::InvalidContract(
+                "external_approval_identity_map external_identity must be a trimmed nonblank string of 1..=256 bytes".into(),
+            ));
+        }
+        if !valid_field(&self.awr_actor_id, 128) {
+            return Err(TeamError::InvalidContract(
+                "external_approval_identity_map awr_actor_id must be a trimmed nonblank string of 1..=128 bytes".into(),
+            ));
+        }
+        if let Some(person_id) = &self.person_id
+            && !valid_field(person_id, 128)
+        {
+            return Err(TeamError::InvalidContract(
+                "external_approval_identity_map person_id must be a trimmed nonblank string of 1..=128 bytes".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Contract-gated opt-in for operator-recorded release or integration attestations.
+/// Defaults to closed (`false`/empty) so manual attestations are denied unless explicitly permitted
+/// and can never masquerade as automatically verified adapter observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManualAttestationPolicy {
+    #[serde(default)]
+    pub allow_operator_recorded_release: bool,
+    #[serde(default)]
+    pub allow_operator_recorded_integration: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_approval_identity_map: Vec<ExternalApprovalMapping>,
+}
+
+impl ManualAttestationPolicy {
+    pub fn is_default(&self) -> bool {
+        !self.allow_operator_recorded_release
+            && !self.allow_operator_recorded_integration
+            && self.external_approval_identity_map.is_empty()
+    }
+
+    pub fn validate(&self) -> TeamResult<()> {
+        if self.external_approval_identity_map.len() > MAX_EXTERNAL_APPROVAL_MAPPINGS {
+            return Err(TeamError::InvalidContract(
+                "external_approval_identity_map holds at most 128 entries".into(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for mapping in &self.external_approval_identity_map {
+            mapping.validate()?;
+            if !seen.insert((
+                mapping.provider.as_str(),
+                mapping.external_identity.as_str(),
+            )) {
+                return Err(TeamError::InvalidContract(
+                    "duplicate (provider, external_identity) in external_approval_identity_map"
+                        .into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Explicit logical or path resource bound declared on a work contract.
 ///
@@ -285,6 +413,14 @@ pub struct WorkContract {
     /// `integration`, `named`, or typed path bounds). Backwards-compatible when omitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logical_resources: Vec<DeclaredResource>,
+    /// Optional explicit set of required completion stages for goal closure.
+    /// Backwards-compatible and omitted from canonical hashing when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_completion_stages: Vec<CompletionStage>,
+    /// Optional contract-gated policy permitting operator-recorded release or integration
+    /// attestations. Defaults to closed and omitted from canonical hashing when absent/default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_attestation_policy: Option<ManualAttestationPolicy>,
 }
 
 // V1 remains a closed wire contract, including rejection of an empty V2 field.
@@ -309,6 +445,10 @@ struct WireContract {
     examples: Option<Vec<ContractExample>>,
     #[serde(default)]
     logical_resources: Vec<DeclaredResource>,
+    #[serde(default)]
+    required_completion_stages: Vec<CompletionStage>,
+    #[serde(default)]
+    manual_attestation_policy: Option<ManualAttestationPolicy>,
 }
 
 fn present_settlement<'de, D: serde::Deserializer<'de>>(
@@ -385,6 +525,8 @@ impl TryFrom<WireContract> for WorkContract {
             execution_settlement: wire.execution_settlement,
             examples: wire.examples,
             logical_resources: wire.logical_resources,
+            required_completion_stages: wire.required_completion_stages,
+            manual_attestation_policy: wire.manual_attestation_policy,
         };
         contract.validate()?;
         Ok(contract)
@@ -534,6 +676,17 @@ impl WorkContract {
         for resource in &self.logical_resources {
             resource.validate()?;
         }
+        if !self.required_completion_stages.is_empty() {
+            let unique: BTreeSet<_> = self.required_completion_stages.iter().copied().collect();
+            if unique.len() != self.required_completion_stages.len() {
+                return Err(TeamError::InvalidContract(
+                    "required_completion_stages must not contain duplicate stages".into(),
+                ));
+            }
+        }
+        if let Some(policy) = &self.manual_attestation_policy {
+            policy.validate()?;
+        }
         if self.completion_policy.trim().is_empty() {
             return Err(TeamError::InvalidContract(
                 "completion_policy required".into(),
@@ -613,7 +766,115 @@ impl WorkContract {
             logical_resources.dedup();
             value["logical_resources"] = json!(logical_resources);
         }
+        if !self.required_completion_stages.is_empty() {
+            let mut stages = self.required_completion_stages.clone();
+            stages.sort();
+            stages.dedup();
+            value["required_completion_stages"] = json!(stages);
+        }
+        if let Some(policy) = &self.manual_attestation_policy
+            && !policy.is_default()
+        {
+            let mut normalized = policy.clone();
+            normalized.external_approval_identity_map.sort();
+            value["manual_attestation_policy"] = json!(normalized);
+        }
         let _ = canonical_json(&value)?;
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod completion_stage_tests {
+    use super::*;
+
+    fn base_contract() -> WorkContract {
+        WorkContract {
+            codec: WorkContract::CODEC.into(),
+            work_id: WorkId::new("work-stage-test").unwrap(),
+            external_key: "STAGE-1".into(),
+            goals: vec!["ship".into()],
+            hard_rules: vec!["keep compatibility".into()],
+            scope_paths: vec!["src/lib.rs".into()],
+            acceptance: vec!["passes tests".into()],
+            required_dependencies: vec![],
+            completion_policy: "review".into(),
+            verification_requirements: vec!["unit".into()],
+            dependency_acceptance: BTreeMap::new(),
+            execution_settlement: None,
+            examples: None,
+            logical_resources: vec![],
+            required_completion_stages: vec![],
+            manual_attestation_policy: None,
+        }
+    }
+
+    #[test]
+    fn empty_or_default_completion_stages_and_attestation_policy_preserve_contract_hash() {
+        let baseline = base_contract();
+        let baseline_hash = baseline.hash().unwrap();
+        let baseline_wire = serde_json::to_value(&baseline).unwrap();
+        assert!(baseline_wire.get("required_completion_stages").is_none());
+        assert!(baseline_wire.get("manual_attestation_policy").is_none());
+
+        let mut with_default_policy = baseline.clone();
+        with_default_policy.manual_attestation_policy = Some(ManualAttestationPolicy::default());
+        assert_eq!(with_default_policy.hash().unwrap(), baseline_hash);
+
+        let mut with_stages = baseline.clone();
+        with_stages.required_completion_stages = vec![
+            CompletionStage::ReleasedOrDelivered,
+            CompletionStage::Implemented,
+            CompletionStage::Approved,
+        ];
+        let mut with_stages_reordered = baseline.clone();
+        with_stages_reordered.required_completion_stages = vec![
+            CompletionStage::Implemented,
+            CompletionStage::Approved,
+            CompletionStage::ReleasedOrDelivered,
+        ];
+        assert_ne!(with_stages.hash().unwrap(), baseline_hash);
+        assert_eq!(
+            with_stages.hash().unwrap(),
+            with_stages_reordered.hash().unwrap()
+        );
+
+        let mut with_manual = baseline.clone();
+        with_manual.manual_attestation_policy = Some(ManualAttestationPolicy {
+            allow_operator_recorded_release: true,
+            allow_operator_recorded_integration: false,
+            external_approval_identity_map: vec![ExternalApprovalMapping {
+                provider: "github".into(),
+                external_identity: "octocat".into(),
+                awr_actor_id: "reviewer-1".into(),
+                person_id: Some("person-1".into()),
+            }],
+        });
+        assert_ne!(with_manual.hash().unwrap(), baseline_hash);
+        let roundtrip: WorkContract =
+            serde_json::from_value(serde_json::to_value(&with_manual).unwrap()).unwrap();
+        assert_eq!(roundtrip, with_manual);
+    }
+
+    #[test]
+    fn duplicate_stages_and_duplicate_external_mappings_are_rejected() {
+        let mut dup_stages = base_contract();
+        dup_stages.required_completion_stages =
+            vec![CompletionStage::Merged, CompletionStage::Merged];
+        assert!(dup_stages.validate().is_err());
+
+        let mut dup_mapping = base_contract();
+        let entry = ExternalApprovalMapping {
+            provider: "github".into(),
+            external_identity: "alice".into(),
+            awr_actor_id: "actor-a".into(),
+            person_id: None,
+        };
+        dup_mapping.manual_attestation_policy = Some(ManualAttestationPolicy {
+            allow_operator_recorded_release: false,
+            allow_operator_recorded_integration: false,
+            external_approval_identity_map: vec![entry.clone(), entry],
+        });
+        assert!(dup_mapping.validate().is_err());
     }
 }
