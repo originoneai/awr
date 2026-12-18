@@ -581,10 +581,13 @@ fn overlapping_legacy_assignments_remain_visible_until_explicit_cleanup() {
 #[test]
 fn the_same_agent_label_is_independent_in_another_client_namespace() {
     let mut f = Fixture::new();
+    let mut first_work = work(&f, "ready");
+    first_work.paths = vec!["src/first".into()];
     let mut other = work(&f, "planned");
     other.meta = f.meta("other");
+    other.paths = vec!["src/other".into()];
     f.commit(ProjectionBatch {
-        work_items: vec![work(&f, "ready"), other],
+        work_items: vec![first_work, other],
         ..Default::default()
     });
     let project = f.project.id;
@@ -621,9 +624,31 @@ fn the_same_agent_label_is_independent_in_another_client_namespace() {
             .unwrap()
             .is_none()
     );
+    // Cross-client double-claim by the same agent is blocked unless explicit disjoint parallel_intent is declared.
+    let cross_err = f
+        .store
+        .start_bound_session(project, rev, second.clone(), binding("second", "one"))
+        .unwrap_err();
+    assert_eq!(
+        cross_err.report().details.unwrap()["reason"],
+        "agent_has_active_work"
+    );
     let (parallel, _) = f
         .store
-        .start_bound_session(project, rev, second, binding("second", "one"))
+        .start_session_with_parallel_intent(
+            project,
+            rev,
+            second,
+            Some(binding("second", "one")),
+            None,
+            None,
+            Some(awr_store::ParallelIntent {
+                channel_id: "second-client".into(),
+                declared_scope: vec!["src/other".into()],
+                budget_note: Some("disjoint channel".into()),
+            }),
+            true,
+        )
         .unwrap();
     assert!(parallel.claim.is_some());
 }

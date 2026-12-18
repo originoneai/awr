@@ -1,0 +1,1450 @@
+//! PostgreSQL integration tests for Batch 2A parallel guards:
+//! claim-time write-scope overlap, undeclared serial fallback, logical resources,
+//! fencing enforcement on checkpoints/executions, parallel_intent opt-in,
+//! task.assign version locking, and handoff hardening.
+#![cfg(feature = "pg-tests")]
+mod common;
+#[path = "fixtures/workstream_access.rs"]
+mod fixture;
+
+use awr_core::{AcceptHandoffRequest, ExecutionInstance, PersonId};
+use awr_team::{
+    DeclaredResource, ExecutionSettlementMode, ExecutionSettlementPolicy, WorkContract,
+};
+use awr_team_pg::{HandoffStore, PgError, WorkstreamCommand, WorkstreamReadStore};
+use fixture::*;
+use serde_json::{Value, json};
+use tokio_postgres::Client;
+
+async fn update_contract(
+    admin: &Client,
+    work_id: &str,
+    scope_paths: Vec<&str>,
+    logical_resources: Vec<DeclaredResource>,
+    workspace_id: Option<&str>,
+) {
+    let row = admin
+        .query_one(
+            "SELECT snapshot_id, contract_json FROM awr_team.work_contracts
+             WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id=$3",
+            &[&TENANT, &PROJECT, &work_id],
+        )
+        .await
+        .unwrap();
+    let snapshot_id: String = row.get(0);
+    let mut contract: WorkContract = serde_json::from_value(row.get(1)).unwrap();
+    contract.codec = if workspace_id.is_some() {
+        WorkContract::CODEC_V3.into()
+    } else {
+        WorkContract::CODEC.into()
+    };
+    contract.completion_policy = if workspace_id.is_some() {
+        ExecutionSettlementPolicy::COMPLETION_POLICY.into()
+    } else {
+        "review".into()
+    };
+    contract.scope_paths = scope_paths.into_iter().map(str::to_owned).collect();
+    contract.logical_resources = logical_resources;
+    contract.execution_settlement = workspace_id.map(|ws| ExecutionSettlementPolicy {
+        mode: ExecutionSettlementMode::IndependentWorkspaceV1,
+        workspace_id: ws.into(),
+    });
+    let hash = contract.hash().unwrap();
+    let json_val = serde_json::to_value(&contract).unwrap();
+    admin
+        .execute(
+            "UPDATE awr_team.work_contracts SET contract_json=$1, contract_hash=$2
+             WHERE tenant_id=$3 AND project_id=$4 AND snapshot_id=$5 AND scope_id='main' AND work_id=$6",
+            &[&json_val, &hash, &TENANT, &PROJECT, &snapshot_id, &work_id],
+        )
+        .await
+        .unwrap();
+}
+
+async fn claim_cmd(
+    store: &WorkstreamReadStore,
+    token: &str,
+    work: &str,
+    session: &str,
+    request: &str,
+    parallel_intent: Option<Value>,
+) -> WorkstreamCommand {
+    let p = prepare(store, token, work).await;
+    let mut args = json!({
+        "session_id": session,
+        "expected_session_version": "1",
+        "expected_work_version": p["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),
+        "ttl_seconds": 600
+    });
+    if let Some(pi) = parallel_intent {
+        args["parallel_intent"] = pi;
+    }
+    command(&p, request, "claim.acquire", args)
+}
+
+async fn release_claim(
+    store: &WorkstreamReadStore,
+    token: &str,
+    work: &str,
+    lease: &Value,
+    request: &str,
+) {
+    let p = prepare(store, token, work).await;
+    store
+        .commands()
+        .execute(
+            TENANT,
+            PROJECT,
+            token,
+            command(
+                &p,
+                request,
+                "claim.release",
+                json!({
+                    "session_id": lease["session_id"],
+                    "expected_session_version": "1",
+                    "claim_id": lease["claim_id"],
+                    "expected_fence": lease["fence"],
+                    "expected_lease_version": lease["lease_version"]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "Keep the process-owned database fixture exclusive until this test finishes."
+)]
+async fn write_scope_overlap_containment_case_folding_logical_resources_and_undeclared_serial() {
+    let (_guard, admin, _, store) = setup().await;
+    admin
+        .batch_execute(
+            "UPDATE awr_team.actors SET kind='system' WHERE id='agent';
+             UPDATE awr_team.workstream_grants SET can_write=true,can_attest_execution=true,grant_version=grant_version+1",
+        )
+        .await
+        .unwrap();
+    let writer = store.commands();
+
+    // 1. Directory containment: src/a vs src/a/b MUST conflict at claim time.
+    update_contract(&admin, "a", vec!["src/a"], vec![], None).await;
+    update_contract(&admin, "b-private", vec!["src/a/b"], vec![], None).await;
+    let claim_a = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            claim_cmd(&store, A, "a", "session-a", "claim-a-1", None).await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert!(matches!(
+        writer
+            .execute(
+                TENANT,
+                PROJECT,
+                B,
+                claim_cmd(&store, B, "b-private", "session-b", "claim-b-contain", None).await,
+            )
+            .await,
+        Err(PgError::ResourceConflict)
+    ));
+
+    // 2. Segment boundary: src/a vs src/ab MUST NOT conflict.
+    update_contract(&admin, "b-private", vec!["src/ab"], vec![], None).await;
+    let claim_b = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            claim_cmd(
+                &store,
+                B,
+                "b-private",
+                "session-b",
+                "claim-b-disjoint",
+                None,
+            )
+            .await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    release_claim(&store, A, "a", &claim_a, "rel-a-1").await;
+    release_claim(&store, B, "b-private", &claim_b, "rel-b-1").await;
+
+    // 3. Case folding: src/Foo.rs vs src/foo.rs MUST conflict at claim time.
+    update_contract(&admin, "a", vec!["src/Foo.rs"], vec![], None).await;
+    update_contract(&admin, "b-private", vec!["src/foo.rs"], vec![], None).await;
+    let claim_a2 = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            claim_cmd(&store, A, "a", "session-a", "claim-a-case", None).await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert!(matches!(
+        writer
+            .execute(
+                TENANT,
+                PROJECT,
+                B,
+                claim_cmd(&store, B, "b-private", "session-b", "claim-b-case", None).await,
+            )
+            .await,
+        Err(PgError::ResourceConflict)
+    ));
+    release_claim(&store, A, "a", &claim_a2, "rel-a-case").await;
+
+    // 4. Shared logical resource (`external` db:migrations) across DISTINCT worktrees MUST conflict.
+    let shared_logical = vec![DeclaredResource {
+        kind: "external".into(),
+        key: "db:migrations".into(),
+    }];
+    update_contract(
+        &admin,
+        "a",
+        vec!["src/alpha"],
+        shared_logical.clone(),
+        Some("wt-1"),
+    )
+    .await;
+    update_contract(
+        &admin,
+        "b-private",
+        vec!["src/beta"],
+        shared_logical,
+        Some("wt-2"),
+    )
+    .await;
+    let claim_a3 = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            claim_cmd(&store, A, "a", "session-a", "claim-a-log", None).await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert!(matches!(
+        writer
+            .execute(
+                TENANT,
+                PROJECT,
+                B,
+                claim_cmd(&store, B, "b-private", "session-b", "claim-b-log", None).await,
+            )
+            .await,
+        Err(PgError::ResourceConflict)
+    ));
+
+    // Also verify execution.start reserves logical_resources with their real resource_kind ('external').
+    let p_a = prepare(&store, A, "a").await;
+    let prep = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_a,
+                "prep-log",
+                "execution.prepare",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "claim_id": claim_a3["claim_id"],
+                    "expected_fence": claim_a3["fence"],
+                    "expected_lease_version": claim_a3["lease_version"],
+                    "expected_work_version": p_a["data"]["runtime"]["work_version"],
+                    "input_digest": "a".repeat(64),
+                    "declared_scope": ["src/alpha"]
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let p_a = prepare(&store, A, "a").await;
+    let started = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_a,
+                "start-log",
+                "execution.start",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "execution_id": prep["execution_id"],
+                    "expected_execution_version": prep["execution_version"],
+                    "claim_id": claim_a3["claim_id"],
+                    "expected_fence": claim_a3["fence"],
+                    "expected_lease_version": claim_a3["lease_version"],
+                    "expected_work_version": p_a["data"]["runtime"]["work_version"],
+                    "execution_mode": "reference_write_v1",
+                    "expected_input_digest": "a".repeat(64)
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let res_kinds: Vec<(String, String)> = admin
+        .query(
+            "SELECT resource_kind, canonical_key FROM awr_team.resource_reservations
+             WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
+             ORDER BY resource_kind, canonical_key",
+            &[
+                &TENANT,
+                &PROJECT,
+                &started["execution_id"].as_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert!(
+        res_kinds.contains(&("external".into(), "db:migrations".into())),
+        "expected external logical resource reservation, got {res_kinds:?}"
+    );
+    assert!(
+        res_kinds.contains(&("dir".into(), "src/alpha".into())),
+        "expected dir path reservation, got {res_kinds:?}"
+    );
+    // Settle execution cleanly via execution.attest and release claim before next subtest.
+    let p_a = prepare(&store, A, "a").await;
+    writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_a,
+                "attest-log",
+                "execution.attest",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "execution_id": started["execution_id"],
+                    "expected_execution_version": started["execution_version"],
+                    "facts": {
+                        "outcome": "succeeded",
+                        "input_digest": "a".repeat(64),
+                        "output_digest": "b".repeat(64),
+                        "environment_digest": "c".repeat(64),
+                        "observed_paths": ["src/alpha/mod.rs"],
+                        "note": "Settled logical resource run cleanly"
+                    }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    release_claim(&store, A, "a", &claim_a3, "rel-a-log").await;
+
+    // 5. Conservative serial fallback: empty scope_paths + empty logical_resources MUST serialize.
+    update_contract(&admin, "a", vec![], vec![], None).await;
+    update_contract(&admin, "b-private", vec![], vec![], None).await;
+    let claim_a4 = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            claim_cmd(&store, A, "a", "session-a", "claim-a-undecl", None).await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert!(matches!(
+        writer
+            .execute(
+                TENANT,
+                PROJECT,
+                B,
+                claim_cmd(&store, B, "b-private", "session-b", "claim-b-undecl", None).await,
+            )
+            .await,
+        Err(PgError::ResourceConflict)
+    ));
+    release_claim(&store, A, "a", &claim_a4, "rel-a-undecl").await;
+
+    // 6. Claim-time overlap against an active/unknown resource_reservation on another work item.
+    update_contract(
+        &admin,
+        "a",
+        vec!["src/alpha"],
+        vec![DeclaredResource {
+            kind: "named".into(),
+            key: "shared-lock".into(),
+        }],
+        None,
+    )
+    .await;
+    admin
+        .execute(
+            "INSERT INTO awr_team.resource_reservations(tenant_id,project_id,id,work_id,resource_kind,canonical_key,state)
+             VALUES($1,$2,'res-unknown-b','b-private','named','shared-lock','unknown')",
+            &[&TENANT, &PROJECT],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        writer
+            .execute(
+                TENANT,
+                PROJECT,
+                A,
+                claim_cmd(&store, A, "a", "session-a", "claim-a-res-conflict", None).await,
+            )
+            .await,
+        Err(PgError::ResourceConflict)
+    ));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "Keep the process-owned database fixture exclusive until this test finishes."
+)]
+async fn task_assign_locks_work_runtime_and_validates_expected_work_version() {
+    let (_guard, admin, _, store) = setup().await;
+    admin
+        .batch_execute(
+            "UPDATE awr_team.project_memberships SET role='maintainer',business_roles='[\"supervisor\"]'::jsonb,assignment_grant=true WHERE actor_id='agent';
+             UPDATE awr_team.workstream_grants SET can_write=true,grant_version=grant_version+1 WHERE client_id='cli-a';
+             INSERT INTO awr_team.actors(tenant_id,id,kind,display_name,status)
+               VALUES('reader-tenant','assignee','human','Assignee','active');
+             INSERT INTO awr_team.project_memberships(tenant_id,project_id,actor_id,role)
+               VALUES('reader-tenant','reader-project','assignee','worker');
+             INSERT INTO awr_team.workstream_grants(tenant_id,project_id,actor_id,client_id,workstream_id,authority_version,can_read,can_write)
+               VALUES('reader-tenant','reader-project','assignee','cli-assignee','00000000000000000000000001',1,true,true);
+             INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status)
+               VALUES('reader-tenant','reader-project','agent','Agent','active'),
+                     ('reader-tenant','reader-project','assignee','Assignee','active');",
+        )
+        .await
+        .unwrap();
+    let writer = store.commands();
+    let p = prepare(&store, A, "a").await;
+    // Wrong expected_work_version must fail with PreconditionsChanged.
+    assert!(matches!(
+        writer
+            .execute(
+                TENANT,
+                PROJECT,
+                A,
+                command(
+                    &p,
+                    "assign-stale-wv",
+                    "task.assign",
+                    json!({
+                        "assignee_person_id": "assignee",
+                        "expected_responsibility_version": p["data"]["responsibility"]["version"],
+                        "expected_work_version": "99"
+                    }),
+                ),
+            )
+            .await,
+        Err(PgError::PreconditionsChanged)
+    ));
+
+    // Exact expected_work_version ("0") succeeds cleanly.
+    let p = prepare(&store, A, "a").await;
+    let res = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "assign-ok",
+                "task.assign",
+                json!({
+                    "assignee_person_id": "assignee",
+                    "expected_responsibility_version": p["data"]["responsibility"]["version"],
+                    "expected_work_version": p["data"]["runtime"]["work_version"].as_str().unwrap_or("0")
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res["receipt"]["data"]["responsibility"]["pending"]["person_id"],
+        "assignee"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "Keep the process-owned database fixture exclusive until this test finishes."
+)]
+async fn stale_fence_rejected_on_checkpoint_and_execution_report_and_attest_marks_recovery() {
+    let (_guard, admin, _, store) = setup().await;
+    admin
+        .batch_execute(
+            "UPDATE awr_team.actors SET kind='system' WHERE id='agent';
+             UPDATE awr_team.workstream_grants SET can_write=true,can_attest_execution=true,grant_version=grant_version+1 WHERE client_id='cli-a';
+             INSERT INTO awr_team.actors(tenant_id,id,kind,display_name,status)
+               VALUES('reader-tenant','successor','human','Successor','active');
+             INSERT INTO awr_team.project_memberships(tenant_id,project_id,actor_id,role)
+               VALUES('reader-tenant','reader-project','successor','worker');
+             UPDATE awr_team.credentials SET actor_id='successor' WHERE id='reader-b';
+             INSERT INTO awr_team.workstream_grants(tenant_id,project_id,actor_id,client_id,workstream_id,authority_version,can_read,can_write)
+               VALUES('reader-tenant','reader-project','successor','cli-b','00000000000000000000000001',1,true,true);",
+        )
+        .await
+        .unwrap();
+    let writer = store.commands();
+
+    // 1. session-a claims "a" at fence 1 and saves a valid fenced checkpoint.
+    let claim1 = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            claim_cmd(&store, A, "a", "session-a", "claim-f1", None).await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert_eq!(claim1["fence"], "1");
+
+    let p = prepare(&store, A, "a").await;
+    writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "cp-live-f1",
+                "session.checkpoint",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "context_hash": p["data"]["context_hash"],
+                    "next_action": "continue under fence 1",
+                    "open_loops": [],
+                    "claim_id": claim1["claim_id"],
+                    "expected_fence": claim1["fence"],
+                    "expected_lease_version": claim1["lease_version"]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Expire claim 1 and let a fresh session on cli-a reclaim "a" -> fence advances to 2 while session-a stays open.
+    admin
+        .batch_execute(
+            "UPDATE awr_team.claims SET expires_at=clock_timestamp()-interval '5 seconds'",
+        )
+        .await
+        .unwrap();
+    let p_a2 = prepare(&store, A, "a").await;
+    let succ_session = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_a2,
+                "start-succ",
+                "session.start",
+                json!({"conversation_id": "conv-succ"}),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let claim2 = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            claim_cmd(&store, A, "a", &succ_session, "claim-f2", None).await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert_eq!(claim2["fence"], "2");
+
+    // Evicted session-a trying session.checkpoint (even WITHOUT explicit expected_fence!) -> StaleFence!
+    let p = prepare(&store, A, "a").await;
+    assert!(matches!(
+        writer
+            .execute(
+                TENANT,
+                PROJECT,
+                A,
+                command(
+                    &p,
+                    "cp-evicted-implicit",
+                    "session.checkpoint",
+                    json!({
+                        "session_id": "session-a",
+                        "expected_session_version": "2",
+                        "context_hash": p["data"]["context_hash"],
+                        "next_action": "stale write",
+                        "open_loops": []
+                    }),
+                ),
+            )
+            .await,
+        Err(PgError::StaleFence)
+    ));
+    // And explicit stale expected_fence -> StaleFence!
+    assert!(matches!(
+        writer
+            .execute(
+                TENANT,
+                PROJECT,
+                A,
+                command(
+                    &p,
+                    "cp-evicted-explicit",
+                    "session.checkpoint",
+                    json!({
+                        "session_id": "session-a",
+                        "expected_session_version": "2",
+                        "context_hash": p["data"]["context_hash"],
+                        "next_action": "stale write",
+                        "open_loops": [],
+                        "claim_id": claim1["claim_id"],
+                        "expected_fence": "1",
+                        "expected_lease_version": "1"
+                    }),
+                ),
+            )
+            .await,
+        Err(PgError::StaleFence)
+    ));
+
+    // 2. Execution stale-fence check: release claim 2, let session-a claim at fence 3, start execution,
+    //    then advance work_runtime.last_fence to 4 -> execution.report MUST reject with StaleFence,
+    //    while execution.attest MUST succeed and tag stale_fence_recovery = true!
+    release_claim(&store, A, "a", &claim2, "rel-f2").await;
+    let p = prepare(&store, A, "a").await;
+    let claim3 = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "claim-f3",
+                "claim.acquire",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "2",
+                    "expected_work_version": p["data"]["runtime"]["work_version"],
+                    "ttl_seconds": 600
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert_eq!(claim3["fence"], "3");
+
+    let p = prepare(&store, A, "a").await;
+    let exec_prep = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "prep-f3",
+                "execution.prepare",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "2",
+                    "claim_id": claim3["claim_id"],
+                    "expected_fence": claim3["fence"],
+                    "expected_lease_version": claim3["lease_version"],
+                    "expected_work_version": p["data"]["runtime"]["work_version"],
+                    "input_digest": "a".repeat(64),
+                    "declared_scope": ["src/api"]
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let p = prepare(&store, A, "a").await;
+    let exec_started = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "start-f3",
+                "execution.start",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "2",
+                    "execution_id": exec_prep["execution_id"],
+                    "expected_execution_version": exec_prep["execution_version"],
+                    "claim_id": claim3["claim_id"],
+                    "expected_fence": claim3["fence"],
+                    "expected_lease_version": claim3["lease_version"],
+                    "expected_work_version": p["data"]["runtime"]["work_version"],
+                    "execution_mode": "caller_managed"
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+
+    // Advance work_runtime.last_fence beyond execution.fence (3 -> 4).
+    admin
+        .execute(
+            "UPDATE awr_team.work_runtime SET last_fence=last_fence+1
+             WHERE tenant_id=$1 AND project_id=$2 AND work_id='a'",
+            &[&TENANT, &PROJECT],
+        )
+        .await
+        .unwrap();
+
+    // Non-settled execution.report under stale fence MUST fail with StaleFence.
+    let p = prepare(&store, A, "a").await;
+    assert!(matches!(
+        writer
+            .execute(
+                TENANT,
+                PROJECT,
+                A,
+                command(
+                    &p,
+                    "report-stale",
+                    "execution.report",
+                    json!({
+                        "session_id": "session-a",
+                        "expected_session_version": "2",
+                        "execution_id": exec_started["execution_id"],
+                        "expected_execution_version": exec_started["execution_version"],
+                        "outcome": "succeeded",
+                        "output_digest": "b".repeat(64),
+                        "observed_paths": ["src/api/mod.rs"],
+                        "note": "Stale live report should be rejected"
+                    }),
+                ),
+            )
+            .await,
+        Err(PgError::StaleFence)
+    ));
+
+    // execution.attest under stale fence succeeds as recovery attestation with stale_fence_recovery: true.
+    let p = prepare(&store, A, "a").await;
+    let attested = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "attest-stale",
+                "execution.attest",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "2",
+                    "execution_id": exec_started["execution_id"],
+                    "expected_execution_version": exec_started["execution_version"],
+                    "facts": {
+                        "outcome": "succeeded",
+                        "input_digest": "a".repeat(64),
+                        "output_digest": "b".repeat(64),
+                        "environment_digest": "c".repeat(64),
+                        "observed_paths": ["src/api/mod.rs"],
+                        "note": "Recovery attestation for evicted fence 3 run"
+                    }
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert_eq!(attested["stale_fence_recovery"], true);
+    let receipt_payload: Value = admin
+        .query_one(
+            "SELECT payload_json FROM awr_team.execution_receipts WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            &[&TENANT, &PROJECT, &attested["receipt_id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(receipt_payload["stale_fence_recovery"], true);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "Keep the process-owned database fixture exclusive until this test finishes."
+)]
+async fn parallel_intent_opt_in_allows_disjoint_blocks_overlap_and_unsettled_exec_and_warns_uncheckpointed_release()
+ {
+    let (_guard, admin, _, store) = setup().await;
+    // Grant cli-a read+write access on BOTH stream 1 ("a") and stream 2 ("b-private").
+    admin
+        .batch_execute(
+            "UPDATE awr_team.actors SET kind='system' WHERE id='agent';
+             UPDATE awr_team.workstream_grants SET can_write=true,can_attest_execution=true,grant_version=grant_version+1 WHERE client_id='cli-a';
+             INSERT INTO awr_team.workstream_grants(tenant_id,project_id,actor_id,client_id,workstream_id,authority_version,can_read,can_write,can_attest_execution)
+               VALUES('reader-tenant','reader-project','agent','cli-a','00000000000000000000000002',1,true,true,true);",
+        )
+        .await
+        .unwrap();
+    update_contract(&admin, "a", vec!["src/alpha"], vec![], None).await;
+    update_contract(&admin, "b-private", vec!["src/beta"], vec![], None).await;
+    let writer = store.commands();
+
+    // Start a session for cli-a on b-private.
+    let p_b = prepare(&store, A, "b-private").await;
+    let sess_b = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_b,
+                "open-b-cli-a",
+                "session.start",
+                json!({"conversation_id": "conv-b-cli-a"}),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // cli-a claims "a".
+    let claim_a = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            claim_cmd(&store, A, "a", "session-a", "claim-a-pi", None).await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+
+    // Without parallel_intent, switching to b-private fails with PriorWorkPending.
+    assert!(matches!(
+        writer
+            .execute(
+                TENANT,
+                PROJECT,
+                A,
+                claim_cmd(&store, A, "b-private", &sess_b, "claim-b-no-pi", None).await,
+            )
+            .await,
+        Err(PgError::PriorWorkPending)
+    ));
+
+    // With parallel_intent overlapping "a" (when b-private has src/alpha), fails with ResourceConflict.
+    update_contract(&admin, "b-private", vec!["src/alpha/sub"], vec![], None).await;
+    assert!(matches!(
+        writer
+            .execute(
+                TENANT,
+                PROJECT,
+                A,
+                claim_cmd(
+                    &store,
+                    A,
+                    "b-private",
+                    &sess_b,
+                    "claim-b-overlap-pi",
+                    Some(json!({
+                        "channel_id": "chan-overlap",
+                        "declared_scope": ["src/alpha/sub"],
+                        "budget_note": "should conflict"
+                    })),
+                )
+                .await,
+            )
+            .await,
+        Err(PgError::ResourceConflict)
+    ));
+
+    // Restore disjoint scope on b-private -> parallel_intent SUCCEEDS on claim + execution prepare/start!
+    update_contract(&admin, "b-private", vec!["src/beta"], vec![], None).await;
+    let claim_b = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            claim_cmd(
+                &store,
+                A,
+                "b-private",
+                &sess_b,
+                "claim-b-ok-pi",
+                Some(json!({
+                    "channel_id": "chan-beta",
+                    "declared_scope": ["src/beta"],
+                    "budget_note": "independent beta channel"
+                })),
+            )
+            .await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert_eq!(claim_b["parallel_intent"]["channel_id"], "chan-beta");
+
+    let p_b = prepare(&store, A, "b-private").await;
+    let prep_b = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_b,
+                "prep-b-pi",
+                "execution.prepare",
+                json!({
+                    "session_id": sess_b,
+                    "expected_session_version": "1",
+                    "claim_id": claim_b["claim_id"],
+                    "expected_fence": claim_b["fence"],
+                    "expected_lease_version": claim_b["lease_version"],
+                    "expected_work_version": p_b["data"]["runtime"]["work_version"],
+                    "input_digest": "d".repeat(64),
+                    "declared_scope": ["src/beta"]
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let p_b = prepare(&store, A, "b-private").await;
+    let start_b = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_b,
+                "start-b-pi",
+                "execution.start",
+                json!({
+                    "session_id": sess_b,
+                    "expected_session_version": "1",
+                    "execution_id": prep_b["execution_id"],
+                    "expected_execution_version": prep_b["execution_version"],
+                    "claim_id": claim_b["claim_id"],
+                    "expected_fence": claim_b["fence"],
+                    "expected_lease_version": claim_b["lease_version"],
+                    "expected_work_version": p_b["data"]["runtime"]["work_version"],
+                    "execution_mode": "caller_managed"
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    // Settle b-private execution cleanly via execution.attest & release b-private claim.
+    let p_b = prepare(&store, A, "b-private").await;
+    writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_b,
+                "attest-b-pi",
+                "execution.attest",
+                json!({
+                    "session_id": sess_b,
+                    "expected_session_version": "1",
+                    "execution_id": start_b["execution_id"],
+                    "expected_execution_version": start_b["execution_version"],
+                    "facts": {
+                        "outcome": "succeeded",
+                        "input_digest": "d".repeat(64),
+                        "output_digest": "f".repeat(64),
+                        "environment_digest": "c".repeat(64),
+                        "observed_paths": ["src/beta/mod.rs"],
+                        "note": "Settled parallel channel execution cleanly"
+                    }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    release_claim(&store, A, "b-private", &claim_b, "rel-b-pi").await;
+
+    // Now start an unsettled execution on "a": parallel_intent on b-private MUST reject with PriorWorkPending!
+    let p_a = prepare(&store, A, "a").await;
+    let prep_a = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_a,
+                "prep-a-unsettled",
+                "execution.prepare",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "claim_id": claim_a["claim_id"],
+                    "expected_fence": claim_a["fence"],
+                    "expected_lease_version": claim_a["lease_version"],
+                    "expected_work_version": p_a["data"]["runtime"]["work_version"],
+                    "input_digest": "e".repeat(64),
+                    "declared_scope": ["src/alpha"]
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert!(matches!(
+        writer
+            .execute(
+                TENANT,
+                PROJECT,
+                A,
+                claim_cmd(
+                    &store,
+                    A,
+                    "b-private",
+                    &sess_b,
+                    "claim-b-unsettled-a",
+                    Some(json!({
+                        "channel_id": "chan-beta-2",
+                        "declared_scope": ["src/beta"]
+                    })),
+                )
+                .await,
+            )
+            .await,
+        Err(PgError::PriorWorkPending)
+    ));
+
+    // Cancel unsettled execution on "a" and release "a" WITHOUT saving a post-claim checkpoint.
+    let p_a = prepare(&store, A, "a").await;
+    writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_a,
+                "cancel-a-unsettled",
+                "execution.cancel",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "execution_id": prep_a["execution_id"],
+                    "expected_execution_version": prep_a["execution_version"]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    release_claim(&store, A, "a", &claim_a, "rel-a-no-cp").await;
+
+    // Claiming b-private now succeeds and surfaces continuity_warnings for the uncheckpointed release!
+    let claim_b_warn = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            claim_cmd(&store, A, "b-private", &sess_b, "claim-b-warn", None).await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert_eq!(
+        claim_b_warn["continuity_warnings"][0]["code"],
+        "prior_released_without_checkpoint"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "Keep the process-owned database fixture exclusive until this test finishes."
+)]
+async fn handoff_hardening_viewer_rejection_default_ttl_auto_expiry_atomic_accept_and_store_inspect_gate()
+ {
+    let (_guard, admin, db, store) = setup().await;
+    admin.batch_execute(r#"
+        UPDATE awr_team.project_memberships SET role='worker' WHERE actor_id='agent';
+        UPDATE awr_team.workstream_grants SET can_write=true,grant_version=grant_version+1 WHERE client_id='cli-a';
+        INSERT INTO awr_team.actors(tenant_id,id,kind,display_name,status) VALUES
+          ('reader-tenant','receiver','human','Successor','active'),
+          ('reader-tenant','ro-viewer','human','Read Only Viewer','active');
+        INSERT INTO awr_team.project_memberships(tenant_id,project_id,actor_id,role) VALUES
+          ('reader-tenant','reader-project','receiver','worker'),
+          ('reader-tenant','reader-project','ro-viewer','reader');
+        INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status) VALUES
+          ('reader-tenant','reader-project','agent','Predecessor','active'),
+          ('reader-tenant','reader-project','receiver','Successor','active'),
+          ('reader-tenant','reader-project','ro-viewer','Read Only Viewer','active');
+        UPDATE awr_team.credentials SET actor_id='receiver' WHERE id='reader-b';
+        INSERT INTO awr_team.workstream_grants(tenant_id,project_id,actor_id,client_id,workstream_id,authority_version,can_read,can_write) VALUES
+          ('reader-tenant','reader-project','receiver','cli-b','00000000000000000000000001',1,true,true),
+          ('reader-tenant','reader-project','receiver','cli-b','00000000000000000000000002',1,true,true),
+          ('reader-tenant','reader-project','ro-viewer','cli-ro','00000000000000000000000001',1,true,false);
+    "#).await.unwrap();
+    // Keep "a" and "b-private" on disjoint scopes so receiver can hold b-private cleanly.
+    update_contract(&admin, "a", vec!["src/alpha"], vec![], None).await;
+    update_contract(&admin, "b-private", vec!["src/beta"], vec![], None).await;
+    let writer = store.commands();
+
+    let p = prepare(&store, A, "a").await;
+    let sender = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "open-sender",
+                "session.start",
+                json!({"conversation_id": "ho-sender"}),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p = prepare(&store, B, "a").await;
+    let receiver_sess = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            command(
+                &p,
+                "open-receiver",
+                "session.start",
+                json!({"conversation_id": "ho-receiver"}),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Sender claims "a" and saves checkpoint.
+    let p = prepare(&store, A, "a").await;
+    let claim_a = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "claim-a-ho",
+                "task.claim_available",
+                json!({
+                    "session_id": sender,
+                    "expected_session_version": "1",
+                    "expected_responsibility_version": p["data"]["responsibility"]["version"],
+                    "expected_work_version": p["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),
+                    "ttl_seconds": 600
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let p = prepare(&store, A, "a").await;
+    writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "cp-sender-ho",
+                "session.checkpoint",
+                json!({
+                    "session_id": sender,
+                    "expected_session_version": "1",
+                    "context_hash": p["data"]["context_hash"],
+                    "next_action": "Receiver to finish",
+                    "open_loops": ["Run tests"]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    let now_ms: i64 = admin
+        .query_one(
+            "SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    // 1. Proposing to read-only viewer MUST be rejected upfront with Forbidden.
+    let p = prepare(&store, A, "a").await;
+    assert!(matches!(
+        writer
+            .execute(
+                TENANT,
+                PROJECT,
+                A,
+                command(
+                    &p,
+                    "propose-viewer",
+                    "handoff.propose",
+                    json!({
+                        "session_id": sender,
+                        "expected_session_version": "2",
+                        "handoff_id": "ho-viewer",
+                        "kind": "execution",
+                        "to_person_id": "ro-viewer",
+                        "proposed_successor": {"kind": "person", "person_id": "ro-viewer"},
+                        "proposer_fence": claim_a["fence"],
+                        "now_ms": now_ms
+                    }),
+                ),
+            )
+            .await,
+        Err(PgError::Forbidden)
+    ));
+
+    // 2. Proposing to eligible receiver WITHOUT expires_at_ms applies default 24h TTL.
+    let p = prepare(&store, A, "a").await;
+    let ho1 = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "propose-default-ttl",
+                "handoff.propose",
+                json!({
+                    "session_id": sender,
+                    "expected_session_version": "2",
+                    "handoff_id": "ho-ttl",
+                    "kind": "execution",
+                    "to_person_id": "receiver",
+                    "proposed_successor": {"kind": "person", "person_id": "receiver"},
+                    "proposer_fence": claim_a["fence"],
+                    "now_ms": now_ms
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let ho1_exp: Option<i64> = admin
+        .query_one(
+            "SELECT expires_at_ms FROM awr_team.team_handoffs WHERE tenant_id=$1 AND project_id=$2 AND id='ho-ttl'",
+            &[&TENANT, &PROJECT],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let exp_ms = ho1_exp.expect("default 24h TTL must be populated");
+    assert!(
+        exp_ms >= now_ms + 86_000_000,
+        "unexpected default TTL: {exp_ms}"
+    );
+
+    // 3. HandoffStore::accept directly on Proposed handoff (before inspect) -> PreconditionsChanged.
+    let ho_store = HandoffStore::from_config(common::with_app_role(&common::test_config(), &db));
+    assert!(matches!(
+        ho_store
+            .accept(
+                TENANT,
+                PROJECT,
+                &AcceptHandoffRequest {
+                    request_key: "direct-accept-uninspected".into(),
+                    handoff_id: "ho-ttl".into(),
+                    expected_version: ho1["version"].as_str().unwrap().parse().unwrap(),
+                    acceptor_person_id: PersonId::new("receiver").unwrap(),
+                    successor_execution: ExecutionInstance::Person {
+                        person_id: PersonId::new("receiver").unwrap(),
+                    },
+                    expected_current_fence: Some(1),
+                    live_fence: Some(1),
+                    prior_execution_stopped: true,
+                    prior_reconciled: true,
+                    unknown_executions_open: false,
+                    context_reprepared: true,
+                    now_ms,
+                },
+            )
+            .await,
+        Err(PgError::PreconditionsChanged)
+    ));
+
+    // 4. Auto-expire clock-expired open handoff when re-proposing.
+    admin
+        .execute(
+            "UPDATE awr_team.team_handoffs SET expires_at_ms=$3, body_json=jsonb_set(body_json, '{expires_at_ms}', to_jsonb($3::bigint))
+             WHERE tenant_id=$1 AND project_id=$2 AND id='ho-ttl'",
+            &[&TENANT, &PROJECT, &(now_ms - 5_000)],
+        )
+        .await
+        .unwrap();
+    let p = prepare(&store, A, "a").await;
+    let ho2 = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "propose-after-expiry",
+                "handoff.propose",
+                json!({
+                    "session_id": sender,
+                    "expected_session_version": "2",
+                    "handoff_id": "ho-fresh",
+                    "kind": "execution",
+                    "to_person_id": "receiver",
+                    "proposed_successor": {"kind": "person", "person_id": "receiver"},
+                    "proposer_fence": claim_a["fence"],
+                    "now_ms": now_ms
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let old_status: String = admin
+        .query_one(
+            "SELECT status FROM awr_team.team_handoffs WHERE tenant_id=$1 AND project_id=$2 AND id='ho-ttl'",
+            &[&TENANT, &PROJECT],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(old_status, "timed_out");
+
+    // 5. Receiver acquires a live claim on b-private, inspects ho-fresh, and tries handoff.accept ->
+    //    MUST fail with PriorWorkPending WITHOUT invalidating sender's claim or mutating responsibility!
+    let p_b = prepare(&store, B, "b-private").await;
+    let recv_b_sess = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            command(
+                &p_b,
+                "open-recv-b",
+                "session.start",
+                json!({"conversation_id": "ho-recv-b"}),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            claim_cmd(&store, B, "b-private", &recv_b_sess, "claim-recv-b", None).await,
+        )
+        .await
+        .unwrap();
+
+    let p = prepare(&store, B, "a").await;
+    let ho2_inspected = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            command(
+                &p,
+                "inspect-ho-fresh",
+                "handoff.inspect",
+                json!({
+                    "session_id": receiver_sess,
+                    "expected_session_version": "1",
+                    "handoff_id": "ho-fresh",
+                    "expected_handoff_version": ho2["version"],
+                    "inspector_person_id": "receiver",
+                    "now_ms": now_ms
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+
+    let p = prepare(&store, B, "a").await;
+    assert!(matches!(
+        writer
+            .execute(
+                TENANT,
+                PROJECT,
+                B,
+                command(
+                    &p,
+                    "accept-ho-blocked",
+                    "handoff.accept",
+                    json!({
+                        "session_id": receiver_sess,
+                        "expected_session_version": "1",
+                        "handoff_id": "ho-fresh",
+                        "expected_handoff_version": ho2_inspected["version"],
+                        "acceptor_person_id": "receiver",
+                        "successor_execution": {"kind": "person", "person_id": "receiver"},
+                        "expected_current_fence": claim_a["fence"],
+                        "inspection_request_id": "inspect-ho-fresh",
+                        "now_ms": now_ms
+                    }),
+                ),
+            )
+            .await,
+        Err(PgError::PriorWorkPending)
+    ));
+
+    // Predecessor's claim on "a" MUST still be active, responsibility untouched, handoff still inspected.
+    let sender_claim_state: String = admin
+        .query_one(
+            "SELECT state FROM awr_team.claims WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            &[&TENANT, &PROJECT, &claim_a["claim_id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(sender_claim_state, "active");
+    let ho2_status: String = admin
+        .query_one(
+            "SELECT status FROM awr_team.team_handoffs WHERE tenant_id=$1 AND project_id=$2 AND id='ho-fresh'",
+            &[&TENANT, &PROJECT],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(ho2_status, "inspected");
+}

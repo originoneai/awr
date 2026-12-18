@@ -317,6 +317,31 @@ async fn same_actor_distinct_clients_claim_in_parallel_without_weakening_depende
         )
         .await
         .unwrap();
+    // Give work items "a" and "b-private" disjoint write scopes so distinct clients
+    // can legitimately hold parallel claims without triggering write-scope overlap.
+    for (work_id, scope) in [("a", "src/alpha"), ("b-private", "src/beta")] {
+        let row = admin
+            .query_one(
+                "SELECT snapshot_id, contract_json FROM awr_team.work_contracts
+                 WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id=$3",
+                &[&TENANT, &PROJECT, &work_id],
+            )
+            .await
+            .unwrap();
+        let snapshot_id: String = row.get(0);
+        let mut contract: awr_team::WorkContract = serde_json::from_value(row.get(1)).unwrap();
+        contract.scope_paths = vec![scope.into()];
+        let hash = contract.hash().unwrap();
+        let json = serde_json::to_value(&contract).unwrap();
+        admin
+            .execute(
+                "UPDATE awr_team.work_contracts SET contract_json=$1, contract_hash=$2
+                 WHERE tenant_id=$3 AND project_id=$4 AND snapshot_id=$5 AND scope_id='main' AND work_id=$6",
+                &[&json, &hash, &TENANT, &PROJECT, &snapshot_id, &work_id],
+            )
+            .await
+            .unwrap();
+    }
     let a = take(&prepare(&store, A, "a").await, "session-a", "claim.acquire");
     let b = take(
         &prepare(&store, B, "b-private").await,

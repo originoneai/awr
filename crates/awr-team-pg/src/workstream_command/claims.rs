@@ -3,6 +3,46 @@
 use super::*;
 use tokio_postgres::Row;
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ParallelIntent {
+    pub channel_id: String,
+    #[serde(default)]
+    pub declared_scope: Vec<String>,
+    #[serde(default)]
+    pub budget_note: Option<String>,
+}
+
+fn validate_parallel_intent(pi: &ParallelIntent) -> PgResult<()> {
+    if !identity(&pi.channel_id) || pi.declared_scope.len() > 128 {
+        return Err(invalid());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for path in &pi.declared_scope {
+        if path.is_empty()
+            || path.len() > 4096
+            || path.chars().any(char::is_control)
+            || path.contains(['\\', ':'])
+            || path.starts_with('/')
+            || path.split('/').any(|s| matches!(s, "" | "." | ".."))
+        {
+            return Err(invalid());
+        }
+        let key = crate::graph::normalize_resource_key("dir", path)
+            .map_err(|_| invalid())?
+            .to_lowercase();
+        if !seen.insert(key) {
+            return Err(invalid());
+        }
+    }
+    if let Some(note) = &pi.budget_note {
+        if note.trim().is_empty() || note.len() > 1024 || note.chars().any(char::is_control) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Acquire {
@@ -10,6 +50,8 @@ pub(super) struct Acquire {
     expected_session_version: String,
     expected_work_version: String,
     ttl_seconds: i32,
+    #[serde(default)]
+    parallel_intent: Option<ParallelIntent>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +84,9 @@ impl Action {
                 let a: Acquire = serde_json::from_value(args).map_err(|_| invalid())?;
                 version(&a.expected_work_version)?;
                 ttl(a.ttl_seconds)?;
+                if let Some(pi) = &a.parallel_intent {
+                    validate_parallel_intent(pi)?;
+                }
                 Self::Acquire(a)
             }
             "claim.renew" => {
@@ -228,6 +273,203 @@ pub(super) async fn require_resolved_effects(
     Ok(())
 }
 
+pub(super) async fn load_claim_parallel_intent(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work: &str,
+    claim_id: &str,
+) -> PgResult<Option<ParallelIntent>> {
+    let row = tx
+        .query_opt(
+            "SELECT payload_json->'parallel_intent' FROM awr_team.events
+             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+               AND payload_json->>'claim_id'=$4
+               AND payload_json ? 'parallel_intent'
+             ORDER BY project_revision DESC, event_index DESC LIMIT 1",
+            &[&tenant, &project, &work, &claim_id],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let val: Value = row.get(0);
+    if val.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(val)
+        .map(Some)
+        .map_err(|_| PgError::SourceDivergence)
+}
+
+async fn load_work_contract(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    snapshot: &str,
+    work: &str,
+) -> PgResult<Option<awr_team::WorkContract>> {
+    let row = tx
+        .query_opt(
+            "SELECT contract_json FROM awr_team.work_contracts
+             WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
+               AND scope_id='main' AND work_id=$4",
+            &[&tenant, &project, &snapshot, &work],
+        )
+        .await?;
+    row.map(|r| serde_json::from_value(r.get(0)).map_err(|_| PgError::SourceDivergence))
+        .transpose()
+}
+
+fn effective_bounds_for_contract(
+    contract: &awr_team::WorkContract,
+    override_scope: Option<&[String]>,
+) -> PgResult<Vec<crate::graph::ResourceBound>> {
+    let effective_paths: &[String] = match override_scope {
+        Some(paths) if !paths.is_empty() => {
+            if !contract.scope_paths.is_empty()
+                && paths.iter().any(|p| {
+                    !contract
+                        .scope_paths
+                        .iter()
+                        .any(|s| crate::graph::path_within_scope(s, p))
+                })
+            {
+                return Err(PgError::ScopeExceeded);
+            }
+            paths
+        }
+        _ => &contract.scope_paths,
+    };
+    let worktree_id = contract
+        .execution_settlement
+        .as_ref()
+        .map(|p| p.workspace_id.as_str())
+        .unwrap_or("");
+    crate::graph::synthesize_effective_resources(
+        effective_paths,
+        &contract.logical_resources,
+        worktree_id,
+    )
+}
+
+/// Verify that `work_id`'s effective write scope (declared paths + logical resources,
+/// or conservative serial fallback when both are empty) does not overlap with any
+/// active unexpired claim or active reservation (`reserved`/`unknown`) on another
+/// work item in this project.
+pub(super) async fn require_scope_disjoint_for_work(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    work_id: &str,
+    parallel_intent: Option<&ParallelIntent>,
+) -> PgResult<Vec<crate::graph::ResourceBound>> {
+    let contract = load_work_contract(tx, tenant, project, &auth.snapshot, work_id)
+        .await?
+        .ok_or(PgError::SourceDivergence)?;
+    let target_bounds = effective_bounds_for_contract(
+        &contract,
+        parallel_intent.map(|pi| pi.declared_scope.as_slice()),
+    )?;
+    let lock_keys: Vec<crate::lock_order::ResourceLockKey> = target_bounds
+        .iter()
+        .map(|b| {
+            crate::lock_order::ResourceLockKey::new(
+                b.kind.clone(),
+                b.key.clone(),
+                b.worktree_id.clone(),
+            )
+        })
+        .collect();
+    crate::lock_order::lock_resources_sorted(tx, tenant, project, &lock_keys).await?;
+
+    let active_claims = tx
+        .query(
+            "SELECT c.id, c.work_id,
+                    (c.actor_id=$4 AND s.client_id=$5
+                     AND NOT r.recovery_blocked
+                     AND EXISTS (
+                         SELECT 1 FROM awr_team.wait_items w
+                         WHERE w.tenant_id=c.tenant_id AND w.project_id=c.project_id
+                           AND w.work_id=c.work_id AND w.session_id=c.session_id
+                           AND w.state='open' AND w.created_at>=c.acquired_at
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM awr_team.executions e
+                         WHERE e.tenant_id=c.tenant_id AND e.project_id=c.project_id
+                           AND e.work_id=c.work_id
+                           AND e.state NOT IN ('succeeded','failed','cancelled')
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM awr_team.resource_reservations rr
+                         WHERE rr.tenant_id=c.tenant_id AND rr.project_id=c.project_id
+                           AND rr.work_id=c.work_id AND rr.state IN ('reserved','unknown')
+                     )) AS parked_by_same_client
+             FROM awr_team.claims c
+             JOIN awr_team.sessions s
+               ON s.tenant_id=c.tenant_id AND s.project_id=c.project_id AND s.id=c.session_id
+             JOIN awr_team.work_runtime r
+               ON r.tenant_id=c.tenant_id AND r.project_id=c.project_id
+              AND r.scope_id=c.scope_id AND r.work_id=c.work_id
+             WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.scope_id='main'
+               AND c.work_id<>$3
+               AND c.state='active' AND c.expires_at>clock_timestamp()
+               AND c.fence=r.last_fence
+               AND r.selected_completion_id IS NULL
+               AND r.state NOT IN ('completed','cancelled','archived')",
+            &[&tenant, &project, &work_id, &auth.actor_id, &auth.client_id],
+        )
+        .await?;
+    for row in active_claims {
+        let other_claim_id: String = row.get(0);
+        let other_work_id: String = row.get(1);
+        let parked_by_same_client: bool = row.get(2);
+        if parallel_intent.is_none() && parked_by_same_client {
+            continue;
+        }
+        let Some(other_contract) =
+            load_work_contract(tx, tenant, project, &auth.snapshot, &other_work_id).await?
+        else {
+            continue;
+        };
+        let other_intent =
+            load_claim_parallel_intent(tx, tenant, project, &other_work_id, &other_claim_id)
+                .await?;
+        let other_bounds = effective_bounds_for_contract(
+            &other_contract,
+            other_intent.as_ref().map(|pi| pi.declared_scope.as_slice()),
+        )?;
+        if crate::graph::resource_sets_conflict(&target_bounds, &other_bounds) {
+            return Err(PgError::ResourceConflict);
+        }
+    }
+
+    let existing_reservations = tx
+        .query(
+            "SELECT resource_kind, canonical_key, worktree_id
+             FROM awr_team.resource_reservations
+             WHERE tenant_id=$1 AND project_id=$2 AND work_id<>$3
+               AND state IN ('reserved','unknown')",
+            &[&tenant, &project, &work_id],
+        )
+        .await?;
+    for row in existing_reservations {
+        let existing = crate::graph::ResourceBound {
+            kind: row.get(0),
+            key: row.get(1),
+            worktree_id: row.get(2),
+        };
+        if target_bounds
+            .iter()
+            .any(|bound| crate::graph::resources_conflict(bound, &existing))
+        {
+            return Err(PgError::ResourceConflict);
+        }
+    }
+    Ok(target_bounds)
+}
+
 async fn acquire(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -240,7 +482,18 @@ async fn acquire(
     super::task_intake::require_admissible(tx, tenant, project, auth, command).await?;
     // Assignment acceptance, self-claim and direct acquisition all arrive here.
     // Preserve an unavailable dependency's remedy before asking anyone to switch.
-    super::continuity::require_clear(tx, tenant, project, auth, &command.work_id).await?;
+    if a.parallel_intent.is_some() {
+        super::continuity::require_no_unsettled_effects(
+            tx,
+            tenant,
+            project,
+            auth,
+            &command.work_id,
+        )
+        .await?;
+    } else {
+        super::continuity::require_clear(tx, tenant, project, auth, &command.work_id).await?;
+    }
     super::task_intake::require_executor(tx, tenant, project, auth, command).await?;
     let waiting: bool = tx
         .query_one(
@@ -273,6 +526,16 @@ async fn acquire(
     {
         return Err(PgError::PreconditionsChanged);
     }
+    // Lock order step 6 (sorted resources) runs after step 5 (`work_runtime FOR UPDATE`).
+    require_scope_disjoint_for_work(
+        tx,
+        tenant,
+        project,
+        auth,
+        &command.work_id,
+        a.parallel_intent.as_ref(),
+    )
+    .await?;
     let active=tx.query_opt("SELECT id,workstream_id,ownership_version,coordinator_epoch,expires_at>clock_timestamp(),fence
         FROM awr_team.claims WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id=$3 AND state='active' FOR UPDATE",
         &[&tenant,&project,&command.work_id]).await?;
@@ -304,6 +567,14 @@ async fn acquire(
             json!({"claim_id":id,"fence":fence.to_string()}),
         ));
     }
+    let uncheckpointed_release = super::continuity::has_uncheckpointed_released_claim(
+        tx,
+        tenant,
+        project,
+        auth,
+        &command.work_id,
+    )
+    .await?;
     tx.execute("INSERT INTO awr_team.work_runtime(tenant_id,project_id,scope_id,work_id,state,work_version,last_fence)
         VALUES($1,$2,'main',$3,'claimed',$4,$5) ON CONFLICT(tenant_id,project_id,scope_id,work_id)
         DO UPDATE SET state='claimed',work_version=$4,last_fence=$5",
@@ -316,9 +587,19 @@ async fn acquire(
         &[&tenant,&project,&id,&command.work_id,&a.session_id,&auth.actor_id,&(fence+1),&f64::from(a.ttl_seconds),
           &command.workstream_id.to_string(),&ownership,&auth.epoch]).await?;
     super::task_intake::bind_claim(tx, tenant, project, auth, command, &id).await?;
+    let mut data = json!({"claim_id":id,"session_id":a.session_id,"fence":(fence+1).to_string(),
+        "lease_version":"1","expires_at":r.get::<_,String>(0),"state":"active","work_version":(work_version+1).to_string()});
+    if let Some(pi) = &a.parallel_intent {
+        data["parallel_intent"] = json!(pi);
+    }
+    if uncheckpointed_release {
+        data["continuity_warnings"] = json!([{
+            "code": "prior_released_without_checkpoint",
+            "detail": "A prior released claim for this client has no post-claim checkpoint or handoff; save a checkpoint before releasing work in progress."
+        }]);
+    }
     Ok(Applied {
-        data: json!({"claim_id":id,"session_id":a.session_id,"fence":(fence+1).to_string(),
-        "lease_version":"1","expires_at":r.get::<_,String>(0),"state":"active","work_version":(work_version+1).to_string()}),
+        data,
         preceding_events: events,
     })
 }

@@ -121,6 +121,10 @@ fn shared_keys_conflict(kind: &str, key_a: &str, key_b: &str) -> bool {
     }
 }
 
+/// Exclusive fallback lock key synthesized when a task declares neither
+/// `scope_paths` nor `logical_resources`.
+pub const UNDECLARED_SCOPE_SERIAL_KEY: &str = "__undeclared_scope_serial__";
+
 fn path_like_conflict(kind_a: &str, key_a: &str, kind_b: &str, key_b: &str) -> bool {
     if kind_a == "workspace" || kind_b == "workspace" {
         // Exclusive workspace reservation conflicts with any WorktreeLocal
@@ -129,10 +133,13 @@ fn path_like_conflict(kind_a: &str, key_a: &str, kind_b: &str, key_b: &str) -> b
         return true;
     }
     if kind_a == "file" && kind_b == "file" {
-        return canonicalize(key_a) == canonicalize(key_b);
+        return canonicalize_case_folded(key_a) == canonicalize_case_folded(key_b);
     }
     // dir and prefix are directory bounds; overlap with files/dirs segment-wise.
-    segment_prefix_overlap(&canonicalize(key_a), &canonicalize(key_b))
+    segment_prefix_overlap(
+        &canonicalize_case_folded(key_a),
+        &canonicalize_case_folded(key_b),
+    )
 }
 
 fn canonicalize(path: &str) -> String {
@@ -144,6 +151,75 @@ fn canonicalize(path: &str) -> String {
         .filter(|segment| !segment.is_empty() && *segment != ".")
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Conservative case-folded canonical path for overlap/containment checks so
+/// case-insensitive filesystems (macOS/Windows) cannot alias `src/Foo.rs` and `src/foo.rs`.
+fn canonicalize_case_folded(path: &str) -> String {
+    canonicalize(path).to_lowercase()
+}
+
+/// Synthesize effective resource bounds from declared `scope_paths`,
+/// `logical_resources`, and a lexical `worktree_id`.
+///
+/// Conservative serial fallback: when both `scope_paths` and `logical_resources`
+/// are empty (undeclared scope), synthesize an exclusive project-wide `named`
+/// serial lock (`__undeclared_scope_serial__`) and a worktree-local `workspace`
+/// lock so two undeclared-scope tasks never run concurrently in parallel.
+pub fn synthesize_effective_resources(
+    scope_paths: &[String],
+    logical_resources: &[awr_team::DeclaredResource],
+    worktree_id: &str,
+) -> PgResult<Vec<ResourceBound>> {
+    let mut bounds = Vec::new();
+    for path in scope_paths {
+        let key = normalize_resource_key("dir", path)?;
+        let wt = normalize_worktree_id("dir", worktree_id)?;
+        bounds.push(ResourceBound {
+            kind: "dir".into(),
+            key,
+            worktree_id: wt,
+        });
+    }
+    for resource in logical_resources {
+        let key = normalize_resource_key(&resource.kind, &resource.key)?;
+        let wt = match resource_domain(&resource.kind) {
+            Some(ResourceDomain::WorktreeLocal) => {
+                normalize_worktree_id(&resource.kind, worktree_id)?
+            }
+            _ => String::new(),
+        };
+        bounds.push(ResourceBound {
+            kind: resource.kind.clone(),
+            key,
+            worktree_id: wt,
+        });
+    }
+    if bounds.is_empty() {
+        let wt = normalize_worktree_id("workspace", worktree_id)?;
+        let workspace_key = if wt.is_empty() {
+            UNDECLARED_SCOPE_SERIAL_KEY.to_string()
+        } else {
+            wt.clone()
+        };
+        bounds.push(ResourceBound {
+            kind: "named".into(),
+            key: UNDECLARED_SCOPE_SERIAL_KEY.into(),
+            worktree_id: String::new(),
+        });
+        bounds.push(ResourceBound {
+            kind: "workspace".into(),
+            key: workspace_key,
+            worktree_id: wt,
+        });
+    }
+    Ok(bounds)
+}
+
+/// Return true if any resource bound in `a` conflicts with any resource bound in `b`.
+pub fn resource_sets_conflict(a: &[ResourceBound], b: &[ResourceBound]) -> bool {
+    a.iter()
+        .any(|left| b.iter().any(|right| resources_conflict(left, right)))
 }
 
 /// Entry-level resource key validation/normalization (WS-021).
@@ -338,7 +414,9 @@ pub fn path_within_scope(declared: &str, path: &str) -> bool {
     let (Some(declared), Some(path)) = (safe_form(declared), safe_form(path)) else {
         return false;
     };
-    path == declared || path.starts_with(&format!("{declared}/"))
+    let declared = declared.to_lowercase();
+    let path = path.to_lowercase();
+    !declared.is_empty() && (path == declared || path.starts_with(&format!("{declared}/")))
 }
 
 pub fn require_main_scope(scope_id: &str) -> PgResult<()> {
@@ -1271,6 +1349,44 @@ mod tests {
         assert_eq!(
             normalize_resource_key("prefix", "src//foo/./bar").unwrap(),
             "src/foo/bar"
+        );
+    }
+
+    #[test]
+    fn case_folded_paths_conflict_while_segment_boundaries_stay_disjoint() {
+        assert!(paths_conflict("file", "src/Foo.rs", "file", "src/foo.rs"));
+        assert!(paths_conflict("dir", "src/Foo", "file", "src/foo/bar.rs"));
+        assert!(paths_conflict("dir", "src/a", "dir", "src/a/b"));
+        assert!(!paths_conflict("dir", "src/a", "dir", "src/ab"));
+        assert!(!paths_conflict("dir", "src/a", "file", "src/ab/file.rs"));
+        assert!(path_within_scope("src/Api", "src/api/handler.rs"));
+        assert!(!path_within_scope("src/a", "src/ab/handler.rs"));
+    }
+
+    #[test]
+    fn synthesize_effective_resources_serializes_undeclared_scope_conservatively() {
+        let a = synthesize_effective_resources(&[], &[], "wt-1").unwrap();
+        let b = synthesize_effective_resources(&[], &[], "wt-2").unwrap();
+        assert!(
+            resource_sets_conflict(&a, &b),
+            "undeclared-scope tasks must serialize even across distinct worktrees"
+        );
+        let declared_same_wt =
+            synthesize_effective_resources(&["src/api".into()], &[], "wt-1").unwrap();
+        assert!(
+            resource_sets_conflict(&a, &declared_same_wt),
+            "undeclared-scope task conflicts with declared scope in same worktree"
+        );
+        let shared = awr_team::DeclaredResource {
+            kind: "external".into(),
+            key: "db:migrations".into(),
+        };
+        let x =
+            synthesize_effective_resources(&["src/a".into()], &[shared.clone()], "wt-1").unwrap();
+        let y = synthesize_effective_resources(&["src/b".into()], &[shared], "wt-2").unwrap();
+        assert!(
+            resource_sets_conflict(&x, &y),
+            "shared logical resource conflicts across worktrees"
         );
     }
 }

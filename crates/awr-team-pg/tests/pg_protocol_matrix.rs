@@ -105,6 +105,7 @@ fn successor_bundle(title_suffix: &str) -> WorkstreamBundle {
             dependency_acceptance: Default::default(),
             execution_settlement: None,
             examples: None,
+            logical_resources: vec![],
             codec: WorkContract::CODEC.into(),
             work_id: WorkId::new(id).unwrap(),
             external_key: id.into(),

@@ -227,11 +227,37 @@ fn a_claim_taken_over_after_it_ran_out_is_not_extended_by_the_old_session() {
         "UPDATE claims SET expires_at=?1 WHERE id=?2",
         rusqlite::params![now_millis().unwrap() - 1, claim.id.to_string()],
     );
-    // Another session takes the work over; that marks the old claim expired.
+    // Another session takes the work over; that marks the old claim expired and bumps the fence.
     let (new, taken) = held(&mut f, "W", "executor-b", Some(600_000));
     assert_eq!(claims(&f, old.id)[0].status, "expired");
-    let (event, _) = checkpoint(&mut f, old.id, Some(ClaimRenewal { ttl_ms: HOUR }));
-    assert!(event.payload.get("claim_renewal").is_none());
+    let expected = revision(&f);
+    let started = f
+        .store
+        .begin_checkpoint_save(
+            f.project.id,
+            expected,
+            old.id,
+            CheckpointDraft {
+                context_hash: "b".repeat(64),
+                digest: "Saved progress".into(),
+                next_action: "Go on".into(),
+                open_loops: vec![],
+                changed_entities: vec![],
+            },
+        )
+        .unwrap();
+    let err = f
+        .store
+        .finish_checkpoint_save_renewing(
+            f.project.id,
+            started.project_revision,
+            started.id,
+            Some(ClaimRenewal { ttl_ms: HOUR }),
+        )
+        .unwrap_err();
+    let report = err.report();
+    assert_eq!(report.code, "ClaimConflict");
+    assert_eq!(report.details.unwrap()["reason"], "stale_fence");
     assert_eq!(claims(&f, old.id)[0].status, "expired");
     assert_eq!(claims(&f, new.id)[0].expires_at, taken.expires_at);
     assert_eq!(claims(&f, new.id)[0].status, "active");

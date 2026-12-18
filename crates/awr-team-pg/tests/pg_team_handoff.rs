@@ -401,13 +401,27 @@ async fn accept_transfers_responsibility_owner_and_execution_claim() {
         .await
         .unwrap();
     store
+        .inspect(
+            TENANT,
+            PROJECT,
+            &InspectHandoffRequest {
+                request_key: "ins-resp".into(),
+                handoff_id: "ho-resp".into(),
+                expected_version: 1,
+                inspector_person_id: bob.clone(),
+                now_ms: 1_500,
+            },
+        )
+        .await
+        .unwrap();
+    store
         .accept(
             TENANT,
             PROJECT,
             &AcceptHandoffRequest {
                 request_key: "acc-resp".into(),
                 handoff_id: "ho-resp".into(),
-                expected_version: 1,
+                expected_version: 2,
                 acceptor_person_id: bob.clone(),
                 successor_execution: ExecutionInstance::Person {
                     person_id: bob.clone(),
@@ -500,13 +514,27 @@ async fn accept_transfers_responsibility_owner_and_execution_claim() {
         .await
         .unwrap();
     store
+        .inspect(
+            TENANT,
+            PROJECT,
+            &InspectHandoffRequest {
+                request_key: "ins-ex".into(),
+                handoff_id: "ho-ex".into(),
+                expected_version: 1,
+                inspector_person_id: bob.clone(),
+                now_ms: 1_500,
+            },
+        )
+        .await
+        .unwrap();
+    store
         .accept(
             TENANT,
             PROJECT,
             &AcceptHandoffRequest {
                 request_key: "acc-ex".into(),
                 handoff_id: "ho-ex".into(),
-                expected_version: 1,
+                expected_version: 2,
                 acceptor_person_id: bob.clone(),
                 successor_execution: ExecutionInstance::Person {
                     person_id: bob.clone(),

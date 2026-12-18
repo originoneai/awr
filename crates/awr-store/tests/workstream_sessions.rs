@@ -297,7 +297,13 @@ fn work_identity_controls_binding_and_ambiguous_workless_start_rolls_back() {
     assert_eq!(f.rev(), revision);
     assert!(f.store.sessions(f.project, false, 10).unwrap().is_empty());
     let a = f.start("W0", true);
-    let b = f.start("W1", true);
+    let mut other_draft = Fixture::draft(Some("W1"), true);
+    other_draft.agent_id = "reviewer-b".into();
+    let b = f
+        .store
+        .start_session(f.project, f.rev(), other_draft)
+        .unwrap()
+        .0;
     let captured = f.store.session_workstream(f.project, a.session.id).unwrap();
     assert_eq!(captured.workstream_id, Some(f.scopes[0]));
     assert_eq!(captured.ownership_revision, Some(2)); // Initial explicit import changes legacy ownership once.

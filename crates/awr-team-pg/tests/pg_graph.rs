@@ -28,6 +28,7 @@ fn parent_contract() -> WorkContract {
         dependency_acceptance: Default::default(),
         execution_settlement: None,
         examples: None,
+        logical_resources: vec![],
         codec: WorkContract::CODEC.into(),
         work_id: WorkId::new("work-a").unwrap(),
         external_key: "W".into(),

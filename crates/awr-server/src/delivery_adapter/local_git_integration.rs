@@ -102,6 +102,7 @@ fn bytes(value: &impl Serialize) -> Result<Vec<u8>, LocalGitError> {
 
 pub struct LocalGitIntegrator {
     observer: LocalGitAdapter,
+    scope_paths: Vec<String>,
 }
 
 impl LocalGitIntegrator {
@@ -112,7 +113,15 @@ impl LocalGitIntegrator {
         }
         Ok(Self {
             observer: LocalGitAdapter::open(config.repository).await?,
+            scope_paths: Vec::new(),
         })
+    }
+
+    /// Enforce merge-time `git diff-tree` and symlink (`120000`) scope rechecks
+    /// against `scope_paths` during `preflight` before any ref update runs.
+    pub fn with_scope_paths(mut self, scope_paths: Vec<String>) -> Self {
+        self.scope_paths = scope_paths;
+        self
     }
 
     pub fn capabilities(&self) -> AdapterCapabilities {
@@ -378,7 +387,7 @@ impl LocalGitIntegrator {
         {
             return Err(LocalGitError::PreconditionsChanged);
         }
-        if let Some(target) = report.target_revision {
+        if let Some(target) = &report.target_revision {
             let source = attempt.candidate.binding.source_revision.as_ref().unwrap();
             if self
                 .observer
@@ -393,6 +402,22 @@ impl LocalGitIntegrator {
             {
                 return Err(LocalGitError::PreconditionsChanged);
             }
+        }
+        if !self.scope_paths.is_empty() {
+            let source = attempt
+                .candidate
+                .binding
+                .source_revision
+                .as_ref()
+                .ok_or(LocalGitError::BindingMismatch)?;
+            let base_rev = report.target_revision.as_ref().map(|r| r.value.as_str());
+            verify_actual_diff_with_git(
+                &self.observer.git,
+                base_rev,
+                &source.value,
+                &self.scope_paths,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1011,4 +1036,629 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+const DIFF_TREE_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+const MAX_SYMLINK_CHAIN_DEPTH: usize = 8;
+
+fn valid_git_rev(rev: &str) -> bool {
+    !rev.is_empty()
+        && rev.len() <= 128
+        && !rev.starts_with('-')
+        && rev.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn normalize_path_segments(raw: &str) -> Option<Vec<String>> {
+    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let normalized = raw.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.contains(':') {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return None;
+        }
+        segments.push(segment.to_lowercase());
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments)
+}
+
+fn segments_within_any_scope(path: &[String], scopes: &[Vec<String>]) -> bool {
+    scopes
+        .iter()
+        .any(|scope| path.len() >= scope.len() && path[..scope.len()] == scope[..])
+}
+
+fn resolve_symlink_target(
+    link_path: &str,
+    target: &str,
+) -> Result<(String, Vec<String>), LocalGitError> {
+    if target.is_empty()
+        || target.chars().any(char::is_control)
+        || target.starts_with('/')
+        || target.starts_with('\\')
+        || target.contains(':')
+    {
+        return Err(LocalGitError::DomainRejected);
+    }
+    let mut raw_components: Vec<String> = link_path
+        .replace('\\', "/")
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(str::to_owned)
+        .collect();
+    // Resolve relative to the symlink's parent directory.
+    if raw_components.pop().is_none() {
+        return Err(LocalGitError::DomainRejected);
+    }
+    for segment in target.replace('\\', "/").split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            if raw_components.pop().is_none() {
+                // Escaped above repository root.
+                return Err(LocalGitError::DomainRejected);
+            }
+        } else {
+            raw_components.push(segment.to_owned());
+        }
+    }
+    if raw_components.is_empty() {
+        return Err(LocalGitError::DomainRejected);
+    }
+    let resolved_raw = raw_components.join("/");
+    let resolved_folded = raw_components
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect::<Vec<_>>();
+    Ok((resolved_raw, resolved_folded))
+}
+
+async fn verify_symlink_target_within_scope(
+    git: &super::git_process::GitProcess,
+    source_rev: &str,
+    link_path: &str,
+    blob_oid: &str,
+    scopes: &[Vec<String>],
+) -> Result<(), LocalGitError> {
+    let mut current_path = link_path.to_owned();
+    let mut current_oid = blob_oid.to_owned();
+    for _ in 0..MAX_SYMLINK_CHAIN_DEPTH {
+        if !valid_git_rev(&current_oid) {
+            return Err(LocalGitError::DomainRejected);
+        }
+        let blob = git.run(&["cat-file", "blob", &current_oid], 4096).await?;
+        if blob.code != 0 {
+            return Err(LocalGitError::RepositoryUnavailable);
+        }
+        let target = std::str::from_utf8(&blob.bytes).map_err(|_| LocalGitError::DomainRejected)?;
+        let (resolved_raw, resolved_folded) = resolve_symlink_target(&current_path, target)?;
+        if !segments_within_any_scope(&resolved_folded, scopes) {
+            return Err(LocalGitError::DomainRejected);
+        }
+        let tree_entry = git
+            .run(&["ls-tree", "-z", source_rev, "--", &resolved_raw], 4096)
+            .await?;
+        if tree_entry.code != 0 {
+            return Err(LocalGitError::RepositoryUnavailable);
+        }
+        let Some(first) = tree_entry.bytes.split(|&b| b == 0).next() else {
+            return Ok(());
+        };
+        if first.is_empty() {
+            return Ok(());
+        }
+        let entry_str = std::str::from_utf8(first).map_err(|_| LocalGitError::DomainRejected)?;
+        let Some((header, _)) = entry_str.split_once('\t') else {
+            return Ok(());
+        };
+        let mut header_parts = header.split_ascii_whitespace();
+        let mode = header_parts.next().unwrap_or("");
+        let obj_type = header_parts.next().unwrap_or("");
+        let next_oid = header_parts.next().unwrap_or("");
+        if mode == "120000" && obj_type == "blob" {
+            current_path = resolved_raw;
+            current_oid = next_oid.to_owned();
+        } else {
+            return Ok(());
+        }
+    }
+    // Excessive or cyclic symlink chain rejected fail-closed.
+    Err(LocalGitError::DomainRejected)
+}
+
+async fn verify_actual_diff_with_git(
+    git: &super::git_process::GitProcess,
+    base_rev: Option<&str>,
+    source_rev: &str,
+    scope_paths: &[String],
+) -> Result<(), LocalGitError> {
+    if scope_paths.is_empty() {
+        return Ok(());
+    }
+    if !valid_git_rev(source_rev) || base_rev.is_some_and(|b| !valid_git_rev(b)) {
+        return Err(LocalGitError::BindingMismatch);
+    }
+    let normalized_scopes = scope_paths
+        .iter()
+        .map(|s| normalize_path_segments(s).ok_or(LocalGitError::InvalidConfiguration))
+        .collect::<Result<Vec<_>, _>>()?;
+    let output = match base_rev {
+        Some(base) => {
+            git.run(
+                &[
+                    "diff-tree",
+                    "-r",
+                    "--raw",
+                    "--no-renames",
+                    "--no-commit-id",
+                    "-z",
+                    base,
+                    source_rev,
+                ],
+                DIFF_TREE_OUTPUT_LIMIT,
+            )
+            .await?
+        }
+        None => {
+            git.run(
+                &[
+                    "diff-tree",
+                    "--root",
+                    "-r",
+                    "--raw",
+                    "--no-renames",
+                    "--no-commit-id",
+                    "-z",
+                    source_rev,
+                ],
+                DIFF_TREE_OUTPUT_LIMIT,
+            )
+            .await?
+        }
+    };
+    if output.code != 0 {
+        return Err(LocalGitError::RepositoryUnavailable);
+    }
+    let mut parts = output.bytes.split(|&b| b == 0);
+    while let Some(meta_bytes) = parts.next() {
+        if meta_bytes.is_empty() {
+            continue;
+        }
+        let Some(path_bytes) = parts.next() else {
+            return Err(LocalGitError::RepositoryUnavailable);
+        };
+        let meta = std::str::from_utf8(meta_bytes).map_err(|_| LocalGitError::DomainRejected)?;
+        let path = std::str::from_utf8(path_bytes).map_err(|_| LocalGitError::DomainRejected)?;
+        let Some(meta) = meta.strip_prefix(':') else {
+            return Err(LocalGitError::RepositoryUnavailable);
+        };
+        let fields: Vec<&str> = meta.split_ascii_whitespace().collect();
+        if fields.len() != 5 {
+            return Err(LocalGitError::RepositoryUnavailable);
+        }
+        let (_old_mode, new_mode, _old_oid, new_oid, _status) =
+            (fields[0], fields[1], fields[2], fields[3], fields[4]);
+        let path_segments = normalize_path_segments(path).ok_or(LocalGitError::DomainRejected)?;
+        if !segments_within_any_scope(&path_segments, &normalized_scopes) {
+            return Err(LocalGitError::DomainRejected);
+        }
+        if new_mode == "120000" {
+            verify_symlink_target_within_scope(git, source_rev, path, new_oid, &normalized_scopes)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Inspect the actual Git tree diff (`git diff-tree -r --raw --no-renames`)
+/// between `base_rev` and `source_rev` in `repo_path` (supporting both bare and
+/// working-tree repositories) and reject if any changed path falls outside
+/// `scope_paths` (segment-boundary + case-folded) or if any added/modified
+/// symlink (`120000`) escapes `scope_paths` or the repository root.
+pub async fn verify_actual_diff_within_scope(
+    repo_path: &std::path::Path,
+    base_rev: Option<&str>,
+    source_rev: &str,
+    scope_paths: &[String],
+) -> Result<(), LocalGitError> {
+    if scope_paths.is_empty() {
+        return Ok(());
+    }
+    let git_dir = if repo_path.join(".git").is_dir() {
+        repo_path.join(".git")
+    } else {
+        repo_path.to_path_buf()
+    };
+    let canonical = fs::canonicalize(&git_dir).map_err(|_| LocalGitError::RepositoryUnavailable)?;
+    let git = super::git_process::GitProcess {
+        executable: PathBuf::from("git"),
+        repository: canonical,
+        timeout_ms: 10_000,
+    };
+    verify_actual_diff_with_git(&git, base_rev, source_rev, scope_paths).await
+}
+
+#[cfg(test)]
+mod diff_scope_tests {
+    use super::*;
+    use std::path::Path;
+    use std::process::Command;
+
+    struct TempGitRepo(PathBuf);
+
+    impl Drop for TempGitRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .expect("git command should run");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn init_repo() -> (TempGitRepo, String) {
+        let root = std::env::temp_dir().join(format!("awr-diff-scope-{}", awr_core::Id::new()));
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.name", "AWR Test"]);
+        git(&root, &["config", "user.email", "awr-test@example.invalid"]);
+        fs::create_dir_all(root.join("src/api")).unwrap();
+        fs::write(root.join("src/api/mod.rs"), "pub fn base() {}\n").unwrap();
+        fs::write(root.join("README.md"), "root\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "base"]);
+        let base = git(&root, &["rev-parse", "HEAD"]);
+        (TempGitRepo(root), base)
+    }
+
+    fn commit_symlink_tree_entry(
+        root: &Path,
+        base_rev: &str,
+        link_path: &str,
+        target: &str,
+    ) -> String {
+        // Use git hash-object + update-index so the symlink entry (mode 120000)
+        // is committed deterministically on every platform regardless of FS flags.
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(target.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let oid = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+        git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{oid},{link_path}"),
+            ],
+        );
+        let tree = git(root, &["write-tree"]);
+        let commit = git(
+            root,
+            &["commit-tree", &tree, "-p", base_rev, "-m", "add symlink"],
+        );
+        git(root, &["reset", "--hard", "-q", base_rev]);
+        commit
+    }
+
+    #[tokio::test]
+    async fn allows_in_scope_and_case_folded_changes_and_rejects_out_of_scope() {
+        let (repo, base) = init_repo();
+        let scopes = vec!["src/api".to_string()];
+
+        // In-scope edit (case-folded match under src/api).
+        fs::create_dir_all(repo.0.join("src/API")).unwrap();
+        fs::write(repo.0.join("src/API/handler.rs"), "pub fn ok() {}\n").unwrap();
+        git(&repo.0, &["add", "."]);
+        git(&repo.0, &["commit", "-q", "-m", "in-scope"]);
+        let ok_rev = git(&repo.0, &["rev-parse", "HEAD"]);
+        verify_actual_diff_within_scope(&repo.0, Some(&base), &ok_rev, &scopes)
+            .await
+            .expect("in-scope change must pass");
+
+        // Segment-boundary prefix trick (`src/apiv2` must NOT match `src/api`).
+        git(&repo.0, &["reset", "--hard", "-q", &base]);
+        fs::create_dir_all(repo.0.join("src/apiv2")).unwrap();
+        fs::write(repo.0.join("src/apiv2/leak.rs"), "pub fn leak() {}\n").unwrap();
+        git(&repo.0, &["add", "."]);
+        git(&repo.0, &["commit", "-q", "-m", "segment-trick"]);
+        let trick_rev = git(&repo.0, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            verify_actual_diff_within_scope(&repo.0, Some(&base), &trick_rev, &scopes).await,
+            Err(LocalGitError::DomainRejected),
+            "src/apiv2 must be rejected for scope src/api"
+        );
+
+        // Out-of-scope file alongside in-scope file (even if omitted from self-report).
+        git(&repo.0, &["reset", "--hard", "-q", &base]);
+        fs::write(repo.0.join("src/api/mod.rs"), "pub fn v2() {}\n").unwrap();
+        fs::write(repo.0.join("README.md"), "unreported out-of-scope edit\n").unwrap();
+        git(&repo.0, &["add", "."]);
+        git(&repo.0, &["commit", "-q", "-m", "out-of-scope"]);
+        let oos_rev = git(&repo.0, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            verify_actual_diff_within_scope(&repo.0, Some(&base), &oos_rev, &scopes).await,
+            Err(LocalGitError::DomainRejected),
+            "out-of-scope file edit must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_symlink_120000_escaping_scope_or_repo_root_and_allows_internal_symlink() {
+        let (repo, base) = init_repo();
+        let scopes = vec!["src/api".to_string()];
+
+        // Safe internal symlink staying within src/api -> allowed.
+        let safe_link = commit_symlink_tree_entry(&repo.0, &base, "src/api/alias.rs", "./mod.rs");
+        verify_actual_diff_within_scope(&repo.0, Some(&base), &safe_link, &scopes)
+            .await
+            .expect("symlink staying inside scope_paths must pass");
+
+        // Relative symlink escaping scope_paths (points to ../secret.rs).
+        let escape_scope =
+            commit_symlink_tree_entry(&repo.0, &base, "src/api/escape.rs", "../other/secret.rs");
+        assert_eq!(
+            verify_actual_diff_within_scope(&repo.0, Some(&base), &escape_scope, &scopes).await,
+            Err(LocalGitError::DomainRejected),
+            "symlink escaping scope_paths must be rejected"
+        );
+
+        // Relative symlink escaping repository root.
+        let escape_root =
+            commit_symlink_tree_entry(&repo.0, &base, "src/api/root_escape", "../../../etc/passwd");
+        assert_eq!(
+            verify_actual_diff_within_scope(&repo.0, Some(&base), &escape_root, &scopes).await,
+            Err(LocalGitError::DomainRejected),
+            "symlink escaping repository root must be rejected"
+        );
+
+        // Absolute symlink target.
+        let abs_link =
+            commit_symlink_tree_entry(&repo.0, &base, "src/api/abs_escape", "/etc/passwd");
+        assert_eq!(
+            verify_actual_diff_within_scope(&repo.0, Some(&base), &abs_link, &scopes).await,
+            Err(LocalGitError::DomainRejected),
+            "absolute symlink must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_rejects_out_of_scope_and_symlink_escape_before_ref_update() {
+        use sha2::{Digest, Sha256};
+
+        let root =
+            std::env::temp_dir().join(format!("awr-preflight-scope-{}", awr_core::Id::new()));
+        let _guard = TempGitRepo(root.clone());
+        let work = root.join("work");
+        let bare = root.join("remote.git");
+        let reports = root.join("reports");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&reports).unwrap();
+        git(&root, &["init", "-q", "-b", "main", work.to_str().unwrap()]);
+        git(
+            &root,
+            &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
+        );
+        git(&work, &["config", "user.name", "AWR Test"]);
+        git(&work, &["config", "user.email", "awr-test@example.invalid"]);
+        fs::create_dir_all(work.join("src/api")).unwrap();
+        fs::write(work.join("src/api/mod.rs"), b"pub fn base() {}\n").unwrap();
+        fs::write(work.join("README.md"), b"base\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "base"]);
+        let base = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+
+        // Commit 1: in-scope change only.
+        let in_scope_bytes = b"pub fn ok() {}\n";
+        fs::write(work.join("src/api/mod.rs"), in_scope_bytes).unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "in-scope"]);
+        let ok_rev = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &[
+                "push",
+                "-q",
+                bare.to_str().unwrap(),
+                &format!("{ok_rev}:refs/heads/ok"),
+            ],
+        );
+
+        // Commit 2: claims only src/api/mod.rs in manifest, but secretly edits README.md too.
+        git(&work, &["reset", "--hard", "-q", &base]);
+        fs::write(work.join("src/api/mod.rs"), in_scope_bytes).unwrap();
+        fs::write(work.join("README.md"), b"secret out-of-scope edit\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "sneaky-oos"]);
+        let oos_rev = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &[
+                "push",
+                "-q",
+                bare.to_str().unwrap(),
+                &format!("{oos_rev}:refs/heads/oos"),
+            ],
+        );
+
+        // Commit 3: adds symlink 120000 escaping src/api.
+        git(&work, &["reset", "--hard", "-q", &base]);
+        let sym_rev = commit_symlink_tree_entry(&work, &base, "src/api/link.rs", "../secret.rs");
+        git(
+            &work,
+            &[
+                "push",
+                "-q",
+                bare.to_str().unwrap(),
+                &format!("{sym_rev}:refs/heads/sym"),
+            ],
+        );
+
+        let git_name = if cfg!(windows) { "git.exe" } else { "git" };
+        let executable = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|p| p.join(git_name))
+            .find(|p| p.is_file())
+            .map(|p| fs::canonicalize(p).unwrap())
+            .expect("git executable");
+
+        let config = LocalGitConfig {
+            version: 1,
+            adapter_id: "local-preflight".into(),
+            connector_id: "local-connector".into(),
+            tenant_id: "t".into(),
+            project_id: "p".into(),
+            workstream_id: awr_core::Id::from(1).to_string(),
+            work_id: "w".into(),
+            resource: "fixture://local-git".into(),
+            repository: fs::canonicalize(&bare).unwrap(),
+            git_executable: executable,
+            target_reference: "refs/heads/main".into(),
+            report_directory: fs::canonicalize(&reports).unwrap(),
+            command_timeout_ms: 5000,
+            inspection_timeout_ms: 15000,
+            max_blob_bytes: 1_048_576,
+            max_total_blob_bytes: 4_194_304,
+        };
+        let integrator = LocalGitIntegrator::open(LocalGitIntegrationConfig {
+            enabled: true,
+            repository: config.clone(),
+        })
+        .await
+        .unwrap()
+        .with_scope_paths(vec!["src/api".into()]);
+
+        let build_attempt = |source_rev: &str, blob_bytes: &[u8]| -> Attempt {
+            let manifest = ArtifactManifest {
+                entries: vec![ArtifactEntry {
+                    artifact_id: "api-mod".into(),
+                    sha256: format!("{:x}", Sha256::digest(blob_bytes)),
+                    byte_length: blob_bytes.len().to_string(),
+                    locator: "git-blob:src/api/mod.rs".into(),
+                }],
+            };
+            let candidate: DeliveryCandidate = serde_json::from_value(json!({
+                "binding": {
+                    "tenant_id": config.tenant_id,
+                    "project_id": config.project_id,
+                    "scope_id": "main",
+                    "workstream_id": config.workstream_id,
+                    "work_id": config.work_id,
+                    "candidate_id": "cand-1",
+                    "candidate_version": "1",
+                    "contract_hash": "c".repeat(64),
+                    "manifest_digest": manifest.digest().unwrap(),
+                    "source_revision": {
+                        "resource": config.resource,
+                        "format": RevisionFormat::GitSha1,
+                        "value": source_rev
+                    },
+                    "required_checks": ["local_git.manifest"],
+                    "target": {
+                        "resource": config.resource,
+                        "reference": config.target_reference,
+                        "precondition": {
+                            "kind": "exact",
+                            "revision": {
+                                "resource": config.resource,
+                                "format": RevisionFormat::GitSha1,
+                                "value": base
+                            }
+                        }
+                    }
+                },
+                "manifest": manifest
+            }))
+            .unwrap();
+            let request: IntegrationRequest = serde_json::from_value(json!({
+                "binding": candidate.binding,
+                "request_id": "req-1",
+                "operation": "fast_forward",
+                "review_round_id": "round-1",
+                "review_decision_id": "dec-1",
+                "verified_checks": [],
+            }))
+            .unwrap();
+            Attempt {
+                version: 1,
+                config_digest: integrator.observer.config_digest.clone(),
+                candidate,
+                request,
+                read_set: DeliveryReadSet {
+                    work_id: config.work_id.clone(),
+                    workstream_id: awr_core::Id::from(1),
+                    contract_hash: "c".repeat(64),
+                    ownership_version: "1".into(),
+                    source_snapshot_id: "snap-1".into(),
+                    authority_version: "1".into(),
+                    coordinator_epoch: "epoch-1".into(),
+                },
+                connector_version: "1".into(),
+                eligibility_digest: "d".repeat(64),
+            }
+        };
+
+        // In-scope commit passes preflight cleanly.
+        integrator
+            .preflight(&build_attempt(&ok_rev, in_scope_bytes))
+            .await
+            .expect("in-scope commit must pass integrator preflight");
+
+        // Out-of-scope commit (with matching in-scope manifest!) is caught and rejected at preflight.
+        assert_eq!(
+            integrator
+                .preflight(&build_attempt(&oos_rev, in_scope_bytes))
+                .await,
+            Err(LocalGitError::DomainRejected)
+        );
+
+        // Symlink 120000 escaping scope_paths is caught and rejected at preflight.
+        assert_eq!(
+            integrator
+                .preflight(&build_attempt(&sym_rev, b"pub fn base() {}\n"))
+                .await,
+            Err(LocalGitError::DomainRejected)
+        );
+        // Target ref was never mutated.
+        assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), base);
+    }
 }

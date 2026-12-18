@@ -35,10 +35,53 @@ fn children_of(conn: &Connection, project: Id, parent: &str) -> Result<Vec<Proje
     Ok(children)
 }
 
+/// Normalize a relative path into case-folded segments, rejecting absolute paths,
+/// Windows drive prefixes, empty paths, control characters, or `..` parent traversal.
+pub(crate) fn canonical_segments(raw: &str) -> Option<Vec<String>> {
+    if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let normalized = raw.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.contains(':') {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return None;
+        }
+        segments.push(segment.to_lowercase());
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments)
+}
+
+/// Is `path` the same as `scope` or inside it (segment-boundary, case-folded)?
+pub fn path_within_scope(path: &str, scope: &str) -> bool {
+    let (Some(p), Some(s)) = (canonical_segments(path), canonical_segments(scope)) else {
+        return false;
+    };
+    p.len() >= s.len() && p[..s.len()] == s[..]
+}
+
+/// Do two relative write-scope paths overlap (identical or segment-contained,
+/// case-folded)? Malformed paths fail closed (treated as overlapping).
+pub fn write_scopes_overlap(a: &str, b: &str) -> bool {
+    let (Some(aa), Some(bb)) = (canonical_segments(a), canonical_segments(b)) else {
+        return true;
+    };
+    let n = aa.len().min(bb.len());
+    aa[..n] == bb[..n]
+}
+
 /// Is `path` the same as `scope` or inside it?
 fn within(path: &str, scope: &str) -> bool {
-    let (path, scope) = (path.trim_end_matches('/'), scope.trim_end_matches('/'));
-    path == scope || path.starts_with(&format!("{scope}/"))
+    path_within_scope(path, scope)
 }
 
 fn binding_at(

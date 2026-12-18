@@ -56,6 +56,7 @@ fn contract_bytes(acceptance: &str) -> Vec<u8> {
         dependency_acceptance: Default::default(),
         execution_settlement: None,
         examples: None,
+        logical_resources: vec![],
         codec: WorkContract::CODEC.into(),
         work_id: WorkId::new("work-a").unwrap(),
         external_key: "W".into(),

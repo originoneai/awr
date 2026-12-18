@@ -1219,6 +1219,7 @@ fn map_contracts(
             dependency_acceptance,
             execution_settlement,
             examples,
+            logical_resources: Vec::new(),
         };
         contract
             .validate()

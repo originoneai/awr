@@ -16,6 +16,8 @@ pub(super) struct Assign {
     expected_responsibility_version: String,
     session_id: Option<String>,
     expected_session_version: Option<String>,
+    #[serde(default)]
+    expected_work_version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -27,6 +29,8 @@ pub(super) struct Take {
     expected_work_version: String,
     ttl_seconds: i32,
     assignment_request_key: Option<String>,
+    #[serde(default)]
+    parallel_intent: Option<claims::ParallelIntent>,
 }
 
 pub(super) enum Action {
@@ -49,6 +53,9 @@ impl Action {
                 return Err(invalid());
             }
             version(&a.expected_responsibility_version)?;
+            if let Some(expected_wv) = &a.expected_work_version {
+                version(expected_wv)?;
+            }
             return Ok(Self::Assign(a));
         }
         let a: Take = serde_json::from_value(args).map_err(|_| invalid())?;
@@ -67,8 +74,12 @@ impl Action {
 }
 
 fn lease_args(a: &Take) -> Value {
-    json!({"session_id":a.session_id,"expected_session_version":a.expected_session_version,
-        "expected_work_version":a.expected_work_version,"ttl_seconds":a.ttl_seconds})
+    let mut args = json!({"session_id":a.session_id,"expected_session_version":a.expected_session_version,
+        "expected_work_version":a.expected_work_version,"ttl_seconds":a.ttl_seconds});
+    if let Some(pi) = &a.parallel_intent {
+        args["parallel_intent"] = json!(pi);
+    }
+    args
 }
 
 /// Agents use the exact covering delegation's binding. Legacy non-Agent callers
@@ -423,6 +434,31 @@ pub(super) async fn apply(
                 &command.work_id,
             )
             .await?;
+            // Lock work_runtime FOR UPDATE (lock order step 5) before checking live claims
+            // and optionally validate expected_work_version when supplied.
+            let runtime = tx
+                .query_opt(
+                    "SELECT work_version, state, selected_completion_id
+                     FROM awr_team.work_runtime
+                     WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id=$3
+                     FOR UPDATE",
+                    &[&tenant, &project, &command.work_id],
+                )
+                .await?;
+            let current_work_version = runtime.as_ref().map(|r| r.get::<_, i64>(0)).unwrap_or(0);
+            if let Some(expected_wv) = &a.expected_work_version {
+                if current_work_version != version(expected_wv)? {
+                    return Err(PgError::PreconditionsChanged);
+                }
+            }
+            if runtime.as_ref().is_some_and(|r| {
+                matches!(
+                    r.get::<_, String>(1).as_str(),
+                    "completed" | "cancelled" | "archived"
+                ) || r.get::<_, Option<String>>(2).is_some()
+            }) {
+                return Err(PgError::PreconditionsChanged);
+            }
             let held: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM awr_team.claims WHERE tenant_id=$1
                 AND project_id=$2 AND work_id=$3 AND state='active' AND expires_at>clock_timestamp())",
                 &[&tenant,&project,&command.work_id]).await?.get(0);

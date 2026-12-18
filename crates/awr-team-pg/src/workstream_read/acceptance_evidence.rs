@@ -277,6 +277,7 @@ mod tests {
             dependency_acceptance: BTreeMap::new(),
             execution_settlement: None,
             examples: Some(examples),
+            logical_resources: vec![],
         }
     }
 
@@ -295,6 +296,7 @@ mod tests {
             dependency_acceptance: BTreeMap::new(),
             execution_settlement: None,
             examples: None,
+            logical_resources: vec![],
         }
     }
 

@@ -276,6 +276,8 @@ pub(super) async fn apply(
     } else {
         "unknown"
     };
+    let stale_fence_recovery =
+        !reconcile && r.get::<_, i64>("fence") != r.get::<_, i64>("work_last_fence");
     let kind = if reconcile {
         "reconcile"
     } else {
@@ -295,6 +297,9 @@ pub(super) async fn apply(
         "reviewed_receipt_id":match &action { Action::Reconcile(a)=>a.reviewed_receipt_id.as_deref(), Action::Attest(a)=>a.reviewed_receipt_id.as_deref() }});
     if let Some(stopped) = facts.executor_stopped {
         payload["executor_stopped"] = json!(stopped);
+    }
+    if stale_fence_recovery {
+        payload["stale_fence_recovery"] = json!(true);
     }
     if controlled_clear {
         payload["recovery_clear_basis"] = json!("controlled_run_report_receipt");
@@ -350,8 +355,7 @@ pub(super) async fn apply(
         .await?
         .get(0);
     let wv = advance_work(tx, tenant, project, &command.work_id).await?;
-    Ok(
-        json!({"execution_id":id,"execution_version":(ev+1).to_string(),"work_version":wv.to_string(),
+    let mut response = json!({"execution_id":id,"execution_version":(ev+1).to_string(),"work_version":wv.to_string(),
         "receipt_id":receipt_id,"receipt_kind":kind,"state":next,"effects_settled":settled,"scope_violation":exceeded,
         "resources_released":if settled {affected} else {0},"recovery_blocked":blocked,
         "terminal_reported":r.get::<_,bool>("terminal_reported") || facts.outcome!="unknown",
@@ -360,6 +364,9 @@ pub(super) async fn apply(
         "execution_coordinator_epoch":execution_epoch,"reporting_coordinator_epoch":auth.epoch,
         "previous_epoch_reconciled":epoch_review.is_some(),
         "next_action":if blocked {"Inspect remaining effects and recovery responsibility; do not restart or complete work."}
-            else {"Refresh work context and the live lease before another operation; settlement is not work acceptance."}}),
-    )
+            else {"Refresh work context and the live lease before another operation; settlement is not work acceptance."}});
+    if stale_fence_recovery {
+        response["stale_fence_recovery"] = json!(true);
+    }
+    Ok(response)
 }

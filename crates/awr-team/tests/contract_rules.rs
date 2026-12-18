@@ -6,6 +6,7 @@ fn sample() -> WorkContract {
         dependency_acceptance: Default::default(),
         execution_settlement: None,
         examples: None,
+        logical_resources: vec![],
         codec: WorkContract::CODEC.into(),
         work_id: WorkId::new("work-orders").unwrap(),
         external_key: "ORDERS-1".into(),
@@ -117,6 +118,58 @@ fn trusted_receipt_with_review_is_currently_verified() {
         },
     );
     assert_eq!(view, CompletionView::CurrentlyVerified);
+}
+
+#[test]
+fn logical_resources_are_backwards_compatible_and_canonicalized_in_hash() {
+    let base = sample();
+    let legacy_json = serde_json::to_value(&base).unwrap();
+    assert!(
+        legacy_json.get("logical_resources").is_none(),
+        "empty logical_resources must be omitted for backwards-compatible serialization"
+    );
+    let roundtrip: WorkContract = serde_json::from_value(legacy_json).unwrap();
+    assert!(roundtrip.logical_resources.is_empty());
+    assert_eq!(base.hash().unwrap(), roundtrip.hash().unwrap());
+
+    let mut a = sample();
+    a.logical_resources = vec![
+        DeclaredResource {
+            kind: "named".into(),
+            key: "db:migrations".into(),
+        },
+        DeclaredResource {
+            kind: "external".into(),
+            key: "stripe:webhooks".into(),
+        },
+    ];
+    let mut b = sample();
+    b.logical_resources = vec![
+        DeclaredResource {
+            kind: "external".into(),
+            key: "stripe:webhooks".into(),
+        },
+        DeclaredResource {
+            kind: "named".into(),
+            key: "db:migrations".into(),
+        },
+    ];
+    assert_eq!(a.hash().unwrap(), b.hash().unwrap());
+    assert_ne!(a.hash().unwrap(), base.hash().unwrap());
+
+    let mut bad_kind = sample();
+    bad_kind.logical_resources = vec![DeclaredResource {
+        kind: "bogus".into(),
+        key: "db:migrations".into(),
+    }];
+    assert!(bad_kind.validate().is_err());
+
+    let mut empty_key = sample();
+    empty_key.logical_resources = vec![DeclaredResource {
+        kind: "named".into(),
+        key: "   ".into(),
+    }];
+    assert!(empty_key.validate().is_err());
 }
 
 #[test]

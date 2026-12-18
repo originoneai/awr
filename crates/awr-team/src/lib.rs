@@ -31,8 +31,8 @@ pub use completion::{
 };
 pub use contract::{
     ContractExample, CrossWorkstreamDependencyPolicy, CrossWorkstreamReviewAssurance,
-    DependencyAcceptanceMode, ExecutionSettlementMode, ExecutionSettlementPolicy,
-    MAX_CONTRACT_EXAMPLES, WorkContract, WorkDefinitionState,
+    DeclaredResource, DependencyAcceptanceMode, ExecutionSettlementMode, ExecutionSettlementPolicy,
+    MAX_CONTRACT_EXAMPLES, MAX_LOGICAL_RESOURCES, WorkContract, WorkDefinitionState,
 };
 pub use directory::{
     DirectoryDepartment, DirectoryMember, DirectoryUnit, MAX_DEPARTMENT_DEPTH,

@@ -1937,8 +1937,24 @@ mod workspace_settlement_tests {
             let (c, e) = ready_intent(&store).await;
             let started = start(&store, &c, &e).await;
             let p = prepare(&store, B, "b-private").await;
-            let c_b=store.commands().execute(TENANT,PROJECT,B,command(&p,"claim-beta","claim.acquire",
-                json!({"session_id":"session-b","expected_session_version":"1","expected_work_version":"0","ttl_seconds":600}))).await.unwrap()["receipt"]["data"].clone();
+            let claim_cmd = command(
+                &p,
+                "claim-beta",
+                "claim.acquire",
+                json!({"session_id":"session-b","expected_session_version":"1","expected_work_version":"0","ttl_seconds":600}),
+            );
+            let before = snapshot(&admin).await;
+            let claim_result = store
+                .commands()
+                .execute(TENANT, PROJECT, B, claim_cmd)
+                .await;
+            if same_workspace {
+                // Claim-time write-scope overlap catches same-workspace conflicts before any claim or execution is created.
+                assert!(matches!(claim_result, Err(PgError::ResourceConflict)));
+                assert_eq!(snapshot(&admin).await, before);
+                continue;
+            }
+            let c_b = claim_result.unwrap()["receipt"]["data"].clone();
             let p = prepare(&store, B, "b-private").await;
             let e_b=store.commands().execute(TENANT,PROJECT,B,command(&p,"prepare-beta","execution.prepare",
                 json!({"session_id":"session-b","expected_session_version":"1","claim_id":c_b["claim_id"],"expected_fence":c_b["fence"],
@@ -1954,24 +1970,18 @@ mod workspace_settlement_tests {
                 "execution_id":e_b["execution_id"],"expected_execution_version":e_b["execution_version"],
                 "expected_work_version":p["data"]["runtime"]["work_version"],"execution_mode":"caller_managed"}),
             );
-            let before = snapshot(&admin).await;
             let result = store.commands().execute(TENANT, PROJECT, B, cmd).await;
-            if same_workspace {
-                assert!(matches!(result, Err(PgError::ResourceConflict)));
-                assert_eq!(snapshot(&admin).await, before);
-            } else {
-                assert_eq!(result.unwrap()["receipt"]["data"]["state"], "running");
-                let cmd = declaration(&store, &c, &started, "finish-alpha", "succeeded").await;
-                let result = store
-                    .commands()
-                    .execute(TENANT, PROJECT, A, cmd)
-                    .await
-                    .unwrap();
-                assert_eq!(result["receipt"]["data"]["effects_settled"], true);
-                let other=admin.query_one("SELECT state,worktree_id FROM awr_team.resource_reservations WHERE work_id='b-private'",&[]).await.unwrap();
-                assert_eq!(other.get::<_, String>(0), "reserved");
-                assert_eq!(other.get::<_, String>(1), "clone-beta");
-            }
+            assert_eq!(result.unwrap()["receipt"]["data"]["state"], "running");
+            let cmd = declaration(&store, &c, &started, "finish-alpha", "succeeded").await;
+            let result = store
+                .commands()
+                .execute(TENANT, PROJECT, A, cmd)
+                .await
+                .unwrap();
+            assert_eq!(result["receipt"]["data"]["effects_settled"], true);
+            let other=admin.query_one("SELECT state,worktree_id FROM awr_team.resource_reservations WHERE work_id='b-private'",&[]).await.unwrap();
+            assert_eq!(other.get::<_, String>(0), "reserved");
+            assert_eq!(other.get::<_, String>(1), "clone-beta");
         }
     }
 

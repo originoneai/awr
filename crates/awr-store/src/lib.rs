@@ -64,11 +64,13 @@ pub use companion::{
     COMPANION_DB_REL_PATH, CompanionClientBinding, CompanionNote, CompanionSummary,
     LocalCompanionStore,
 };
+pub use containment::{path_within_scope, write_scopes_overlap};
 pub use contract::WorkContract;
 pub use delta::{
     DeltaEvents, EntityDelta, EventReference, HistoryCount, ImportantEvent, SourceDelta,
 };
 pub use events::{BranchFilter, EventCursor, EventPage, EventQuery};
+pub use handoff::{PersonalHandoff, PersonalHandoffStatus};
 pub use object_catalog::{CatalogCursor, CatalogKind, CatalogPage, CatalogRow, CatalogScope};
 pub use operation_readset::SQLITE_COORDINATOR_EPOCH;
 pub use reconcile::{ReconcileAction, ReconcileReceipt, RuntimeFinding, RuntimeInspection};
@@ -76,6 +78,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 pub use scoped_read::{ScopedCursor, WorkstreamRead, WorkstreamReadSelection};
 pub use search::{SearchHit, SearchQuery, SearchReport};
 use serde::Serialize;
+pub use session::{DirtyDraftAdmissionRequest, DirtyDraftAdmitted, ParallelIntent};
 pub use source_changes::{ProjectionChange, SourceState};
 pub use source_terminal::{
     FinishedWorkPlan, FinishedWorkReconcile, PlannedClaim, PlannedSession, ReconcileSkip,

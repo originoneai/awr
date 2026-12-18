@@ -7,8 +7,74 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_CONTRACT_EXAMPLES: usize = 64;
+pub const MAX_LOGICAL_RESOURCES: usize = 128;
 const MAX_EXAMPLE_TEXT: usize = 4096;
 const MAX_CHECK_ID: usize = 128;
+
+/// Explicit logical or path resource bound declared on a work contract.
+///
+/// Path kinds (`file`, `dir`, `prefix`, `workspace`) are worktree-local, while
+/// `external`, `integration`, and `named` contend project-wide across worktrees.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredResource {
+    pub kind: String,
+    pub key: String,
+}
+
+impl DeclaredResource {
+    pub const ALLOWED_KINDS: &'static [&'static str] = &[
+        "file",
+        "dir",
+        "prefix",
+        "workspace",
+        "external",
+        "integration",
+        "named",
+    ];
+
+    pub fn validate(&self) -> TeamResult<()> {
+        if !Self::ALLOWED_KINDS.contains(&self.kind.as_str()) {
+            return Err(TeamError::InvalidContract(format!(
+                "unsupported logical_resources kind: {}",
+                self.kind
+            )));
+        }
+        if self.key.trim().is_empty()
+            || self.key.len() > 4096
+            || self.key.chars().any(char::is_control)
+        {
+            return Err(TeamError::InvalidContract(
+                "logical_resources key must be a nonblank bounded string without control characters"
+                    .into(),
+            ));
+        }
+        if self.kind == "workspace" && self.key.len() > 512 {
+            return Err(TeamError::InvalidContract(
+                "workspace logical_resources key exceeds 512 bytes".into(),
+            ));
+        }
+        if matches!(self.kind.as_str(), "file" | "dir" | "prefix") {
+            let normalized = self.key.replace('\\', "/");
+            if normalized.starts_with('/') || normalized.split('/').any(|seg| seg == "..") {
+                return Err(TeamError::InvalidContract(format!(
+                    "logical_resources path key must be relative without parent segments: {}",
+                    self.key
+                )));
+            }
+            let has_segment = normalized
+                .split('/')
+                .any(|seg| !seg.is_empty() && seg != ".");
+            if !has_segment {
+                return Err(TeamError::InvalidContract(format!(
+                    "logical_resources path key must contain a non-empty path segment: {}",
+                    self.key
+                )));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// One acceptance example linking an exact criterion to an optional Team check identifier.
 /// Mirrors personal-edition `awr_core::Example` (`id`, `criterion`, `kind`, `given`, `when`,
@@ -215,6 +281,10 @@ pub struct WorkContract {
     /// V7 onward: acceptance examples linking criteria to Team check identifiers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub examples: Option<Vec<ContractExample>>,
+    /// Optional declared logical/shared resource bounds (e.g. `external`,
+    /// `integration`, `named`, or typed path bounds). Backwards-compatible when omitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logical_resources: Vec<DeclaredResource>,
 }
 
 // V1 remains a closed wire contract, including rejection of an empty V2 field.
@@ -237,6 +307,8 @@ struct WireContract {
     execution_settlement: Option<ExecutionSettlementPolicy>,
     #[serde(default, deserialize_with = "present_examples")]
     examples: Option<Vec<ContractExample>>,
+    #[serde(default)]
+    logical_resources: Vec<DeclaredResource>,
 }
 
 fn present_settlement<'de, D: serde::Deserializer<'de>>(
@@ -312,6 +384,7 @@ impl TryFrom<WireContract> for WorkContract {
             dependency_acceptance,
             execution_settlement: wire.execution_settlement,
             examples: wire.examples,
+            logical_resources: wire.logical_resources,
         };
         contract.validate()?;
         Ok(contract)
@@ -453,6 +526,14 @@ impl WorkContract {
         if let Some(examples) = &self.examples {
             validate_examples(examples, &self.acceptance)?;
         }
+        if self.logical_resources.len() > MAX_LOGICAL_RESOURCES {
+            return Err(TeamError::InvalidContract(
+                "logical_resources hold at most 128 entries".into(),
+            ));
+        }
+        for resource in &self.logical_resources {
+            resource.validate()?;
+        }
         if self.completion_policy.trim().is_empty() {
             return Err(TeamError::InvalidContract(
                 "completion_policy required".into(),
@@ -525,6 +606,12 @@ impl WorkContract {
                     .then_with(|| a.then.cmp(&b.then))
             });
             value["examples"] = json!(examples);
+        }
+        if !self.logical_resources.is_empty() {
+            let mut logical_resources = self.logical_resources.clone();
+            logical_resources.sort();
+            logical_resources.dedup();
+            value["logical_resources"] = json!(logical_resources);
         }
         let _ = canonical_json(&value)?;
         Ok(value)

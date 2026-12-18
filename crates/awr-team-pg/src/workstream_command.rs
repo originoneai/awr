@@ -128,6 +128,12 @@ struct Checkpoint {
     client_info: Option<crate::feedback::ClientInfo>,
     progress: Option<crate::feedback::Progress>,
     usage: Option<crate::feedback::Usage>,
+    #[serde(default)]
+    claim_id: Option<String>,
+    #[serde(default)]
+    expected_fence: Option<String>,
+    #[serde(default)]
+    expected_lease_version: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -320,6 +326,19 @@ impl WorkstreamCommand {
                 }
                 if let Some(usage) = &a.usage {
                     usage.validate()?;
+                }
+                if a.claim_id.as_deref().is_some_and(|id| !identity(id)) {
+                    return Err(invalid());
+                }
+                if let Some(fence) = &a.expected_fence {
+                    if version(fence)? == 0 {
+                        return Err(invalid());
+                    }
+                }
+                if let Some(lease) = &a.expected_lease_version {
+                    if version(lease)? == 0 {
+                        return Err(invalid());
+                    }
                 }
                 Ok(Action::Checkpoint(a))
             }
@@ -710,7 +729,8 @@ impl WorkstreamCommandStore {
             task_intake::lock_task(&tx, tenant, project, &auth, &command).await?;
         }
         if matches!(command.op.as_str(), "execution.prepare" | "execution.start") {
-            continuity::require_clear(&tx, tenant, project, &auth, &command.work_id).await?;
+            continuity::require_clear_for_execution(&tx, tenant, project, &auth, &command.work_id)
+                .await?;
         }
         let applied = match action {
             Action::Adopt(a) => {
@@ -1048,6 +1068,106 @@ async fn apply(
                 ownership,
             )
             .await?;
+            // Enforce monotonic fencing on checkpoints: explicit fence/claim checks
+            // when supplied, and implicit eviction guard whenever a newer fence
+            // superseded this session's bound claim (via handoff or reclaim).
+            let runtime_fence: Option<i64> = tx
+                .query_opt(
+                    "SELECT last_fence FROM awr_team.work_runtime
+                     WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id=$3",
+                    &[&tenant, &project, &command.work_id],
+                )
+                .await?
+                .map(|r| r.get(0));
+            if a.claim_id.is_some()
+                || a.expected_fence.is_some()
+                || a.expected_lease_version.is_some()
+            {
+                if let Some(claim_id) = &a.claim_id {
+                    let row = tx
+                        .query_opt(
+                            "SELECT work_id, session_id, actor_id, fence, lease_version, state
+                             FROM awr_team.claims
+                             WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND scope_id='main'",
+                            &[&tenant, &project, claim_id],
+                        )
+                        .await?
+                        .ok_or(PgError::Forbidden)?;
+                    if row.get::<_, String>(0) != command.work_id
+                        || row.get::<_, String>(1) != a.session_id
+                        || row.get::<_, String>(2) != auth.actor_id
+                    {
+                        return Err(PgError::Forbidden);
+                    }
+                    let claim_fence: i64 = row.get(3);
+                    let claim_lease_version: i64 = row.get(4);
+                    let claim_state: String = row.get(5);
+                    if runtime_fence != Some(claim_fence)
+                        || a.expected_fence
+                            .as_deref()
+                            .is_some_and(|f| version(f).ok() != Some(claim_fence))
+                    {
+                        return Err(PgError::StaleFence);
+                    }
+                    if a.expected_lease_version
+                        .as_deref()
+                        .is_some_and(|l| version(l).ok() != Some(claim_lease_version))
+                    {
+                        return Err(PgError::PreconditionsChanged);
+                    }
+                    if claim_state == "handed_off" {
+                        return Err(PgError::StaleFence);
+                    }
+                    if claim_state != "active" {
+                        return Err(PgError::LeaseExpired);
+                    }
+                } else {
+                    if let Some(expected_fence) = &a.expected_fence {
+                        if runtime_fence != Some(version(expected_fence)?) {
+                            return Err(PgError::StaleFence);
+                        }
+                    }
+                    if let Some(expected_lease) = &a.expected_lease_version {
+                        let latest = tx
+                            .query_opt(
+                                "SELECT fence, lease_version, state FROM awr_team.claims
+                                 WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main'
+                                   AND work_id=$3 AND session_id=$4
+                                 ORDER BY fence DESC LIMIT 1",
+                                &[&tenant, &project, &command.work_id, &a.session_id],
+                            )
+                            .await?
+                            .ok_or(PgError::PreconditionsChanged)?;
+                        let claim_fence: i64 = latest.get(0);
+                        if runtime_fence != Some(claim_fence) {
+                            return Err(PgError::StaleFence);
+                        }
+                        if latest.get::<_, i64>(1) != version(expected_lease)? {
+                            return Err(PgError::PreconditionsChanged);
+                        }
+                        if latest.get::<_, String>(2) != "active" {
+                            return Err(PgError::LeaseExpired);
+                        }
+                    }
+                }
+            } else if let Some(last_fence) = runtime_fence {
+                let session_claim = tx
+                    .query_opt(
+                        "SELECT fence, state FROM awr_team.claims
+                         WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main'
+                           AND work_id=$3 AND session_id=$4
+                         ORDER BY fence DESC LIMIT 1",
+                        &[&tenant, &project, &command.work_id, &a.session_id],
+                    )
+                    .await?;
+                if let Some(row) = session_claim {
+                    let session_fence: i64 = row.get(0);
+                    let session_claim_state: String = row.get(1);
+                    if last_fence > session_fence || session_claim_state == "handed_off" {
+                        return Err(PgError::StaleFence);
+                    }
+                }
+            }
             let query: WorkstreamQuery = serde_json::from_value(
                 json!({"protocol_version":1,"op":"work.prepare","work_id":command.work_id,
                 "session_id":a.session_id,"max_context_bytes":262144}),

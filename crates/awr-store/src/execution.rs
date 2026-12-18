@@ -208,7 +208,7 @@ impl Store {
                 stderr: None,
                 receipt: None,
             };
-            event.payload = serde_json::json!({"execution":record,"claim_id":claim});
+            event.payload = serde_json::json!({"execution": record, "claim_id": claim});
             Ok(record)
         })
     }
@@ -316,6 +316,71 @@ impl Store {
             EventDraft::new(kind, "Recorded managed execution observation"),
             |tx, next, event| {
                 let mut e = at(tx, project, id)?;
+                // Enforce per-work monotonic fencing on all execution state
+                // transitions so evicted stale sessions cannot overwrite progress
+                // after claim transfer or expiry + reclamation.
+                crate::session::require_session_not_evicted(
+                    tx,
+                    project,
+                    e.work_item_id,
+                    e.session_id,
+                )?;
+                let reg_info: Option<(Option<String>, i64)> = tx
+                    .query_row(
+                        "SELECT json_extract(payload_json,'$.claim_id'), project_revision FROM events
+                         WHERE project_id=?1 AND event_type='execution.registered'
+                           AND json_extract(payload_json,'$.execution.id')=?2
+                         ORDER BY project_revision DESC LIMIT 1",
+                        params![project.to_string(), id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(db_error)?;
+                let current_fence =
+                    crate::session::current_work_fence(tx, project, e.work_item_id)?;
+                if let Some((Some(claim_id), reg_rev)) = reg_info {
+                    let claim_rowid: Option<i64> = tx
+                        .query_row(
+                            "SELECT rowid FROM claims WHERE project_id=?1 AND id=?2",
+                            params![project.to_string(), claim_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(db_error)?;
+                    if let Some(cid_rowid) = claim_rowid {
+                        let claims_at_reg: i64 = tx
+                            .query_row(
+                                "SELECT count(*) FROM claims WHERE project_id=?1 AND work_item_id=?2 AND rowid<=?3",
+                                params![project.to_string(), e.work_item_id.to_string(), cid_rowid],
+                                |r| r.get(0),
+                            )
+                            .map_err(db_error)?;
+                        let handoffs_at_reg: i64 = tx
+                            .query_row(
+                                "SELECT count(*) FROM events
+                                 WHERE project_id=?1 AND work_item_id=?2
+                                   AND event_type IN ('work.handoff','handoff.accepted')
+                                   AND project_revision<=?3",
+                                params![project.to_string(), e.work_item_id.to_string(), reg_rev],
+                                |r| r.get(0),
+                            )
+                            .map_err(db_error)?;
+                        let exec_fence = claims_at_reg.saturating_add(handoffs_at_reg).max(0) as u64;
+                        if current_fence != exec_fence {
+                            return Err(Error::ClaimConflict(format!(
+                                "stale fence: execution {id} was registered at fence {exec_fence}, but work {} is at fence {current_fence}",
+                                e.work_item_id
+                            ))
+                            .with_details(serde_json::json!({
+                                "reason": "stale_fence",
+                                "execution_id": id,
+                                "work_item_id": e.work_item_id,
+                                "execution_fence": exec_fence,
+                                "current_fence": current_fence,
+                            })));
+                        }
+                    }
+                }
                 if admitted {
                     crate::admission::require_with(
                         tx,
@@ -344,11 +409,25 @@ impl Store {
                 event.session_id = Some(e.session_id);
                 event.work_item_id = Some(e.work_item_id);
                 event.branch_id = e.branch_id;
-                event.payload = serde_json::json!({"execution":e});
+                event.payload = serde_json::json!({"execution": e});
                 Ok(e)
             },
         )
     }
+}
+
+pub(crate) fn latest_external_report_phase(
+    conn: &Connection,
+    project: Id,
+    execution: Id,
+) -> Result<Option<ExternalReportPhase>> {
+    let Some(event) = report_at(conn, project, "$.execution_id", &execution.to_string())? else {
+        return Ok(None);
+    };
+    let report: ExternalExecutionReport =
+        serde_json::from_value(event.payload["report"].clone())
+            .map_err(|_| Error::Storage("invalid external execution report record".into()))?;
+    Ok(Some(report.phase))
 }
 
 fn report_at(conn: &Connection, project: Id, selector: &str, value: &str) -> Result<Option<Event>> {

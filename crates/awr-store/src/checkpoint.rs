@@ -71,6 +71,9 @@ pub(crate) fn write_checkpoint(
     if workstream_binding.work_item_id != session.work_item_id.map(|id| id.to_string()) {
         return Err(WorkstreamError::BindingMismatch.into());
     }
+    if let Some(work_id) = session.work_item_id {
+        crate::session::require_session_not_evicted(tx, project, work_id, session.id)?;
+    }
     let checkpoint = Checkpoint {
         id: Id::new(),
         session_id: session.id,
@@ -129,6 +132,17 @@ impl Store {
         session: Id,
         draft: CheckpointDraft,
     ) -> Result<(Checkpoint, Event)> {
+        self.create_checkpoint_fenced(project, expected, session, None, draft)
+    }
+
+    pub fn create_checkpoint_fenced(
+        &mut self,
+        project: Id,
+        expected: Revision,
+        session: Id,
+        expected_fence: Option<u64>,
+        draft: CheckpointDraft,
+    ) -> Result<(Checkpoint, Event)> {
         validate_draft(&draft)?;
         self.runtime_transaction_with_event(
             project,
@@ -143,6 +157,21 @@ impl Store {
                     )));
                 }
                 require_branch(tx, project, current.branch_id)?;
+                if let (Some(work_id), Some(want_fence)) = (current.work_item_id, expected_fence) {
+                    let live_fence = crate::session::current_work_fence(tx, project, work_id)?;
+                    if live_fence != want_fence {
+                        return Err(Error::ClaimConflict(format!(
+                            "stale fence: expected fence {want_fence}, but work {work_id} is at fence {live_fence}"
+                        ))
+                        .with_details(serde_json::json!({
+                            "reason": "stale_fence",
+                            "work_item_id": work_id,
+                            "session_id": session,
+                            "expected_fence": want_fence,
+                            "current_fence": live_fence,
+                        })));
+                    }
+                }
                 write_checkpoint(tx, project, &current, expected, draft, event)
             },
         )

@@ -7,6 +7,10 @@ use fixture::Fixture;
 #[test]
 fn assignment_conflicts_only_expose_work_in_the_same_workstream() {
     let mut f = Fixture::new();
+    f.batch.work_items[0].paths = vec!["src/w0".into()];
+    f.batch.work_items[1].paths = vec!["src/w1".into()];
+    f.batch.work_items[3].paths = vec!["src/w3".into()];
+    f.reproject();
     let start = |key: &str| SessionDraft {
         work_item_key: Some(key.into()),
         agent_id: "writer".into(),
@@ -16,11 +20,35 @@ fn assignment_conflicts_only_expose_work_in_the_same_workstream() {
         claim: true,
         claim_ttl_ms: None,
     };
-    for key in ["W0", "W1"] {
-        f.store
-            .start_session(f.project, f.rev(), start(key))
-            .unwrap();
-    }
+    f.store
+        .start_session(f.project, f.rev(), start("W0"))
+        .unwrap();
+    // Cross-workstream double-claim without parallel_intent blocks without leaking W0's ID.
+    let cross_err = f
+        .store
+        .start_session(f.project, f.rev(), start("W1"))
+        .unwrap_err();
+    let cross_details = cross_err.report().details.unwrap();
+    assert_eq!(cross_details["reason"], "agent_has_active_work");
+    assert_eq!(cross_details["cross_workstream"], true);
+    assert!(!cross_details.to_string().contains(&f.works[0].to_string()));
+    // Explicitly opt into disjoint parallel work on W1 (stream 1).
+    f.store
+        .start_session_with_parallel_intent(
+            f.project,
+            f.rev(),
+            start("W1"),
+            None,
+            None,
+            None,
+            Some(awr_store::ParallelIntent {
+                channel_id: "stream-1".into(),
+                declared_scope: vec!["src/w1".into()],
+                budget_note: None,
+            }),
+            true,
+        )
+        .unwrap();
     let rev = f.rev();
     let err = f
         .store

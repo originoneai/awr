@@ -204,6 +204,10 @@ impl HandoffStore {
         let before = load_for_update(&tx, tenant, project, &req.handoff_id)
             .await?
             .ok_or_else(|| PgError::Protocol("handoff not found".into()))?;
+        // Operator tooling cannot bypass the consumption inspection step.
+        if before.status != HandoffStatus::Inspected {
+            return Err(PgError::PreconditionsChanged);
+        }
         let mut live_req = req.clone();
         crate::source::require_work_settled(&tx, tenant, project, &before.work_item_id).await?;
         live_req.now_ms = server_now_ms(&tx).await?;

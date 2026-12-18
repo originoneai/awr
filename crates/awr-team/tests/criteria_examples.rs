@@ -42,6 +42,7 @@ fn v7_contract(examples: Vec<ContractExample>) -> WorkContract {
         dependency_acceptance: BTreeMap::new(),
         execution_settlement: None,
         examples: Some(examples),
+        logical_resources: vec![],
     }
 }
 

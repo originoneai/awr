@@ -7,6 +7,10 @@ use awr_core::{
     apply_handoff_inspect, apply_handoff_propose, apply_handoff_reject, apply_handoff_timeout,
 };
 
+/// Default TTL (24 hours) applied when `handoff.propose` omits `expires_at_ms`
+/// so proposals cannot remain open indefinitely.
+const DEFAULT_HANDOFF_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Propose {
@@ -344,7 +348,7 @@ pub(super) async fn apply(
                 return Err(PgError::PreconditionsChanged);
             }
             ensure_person(tx, tenant, project, actor_person.as_str()).await?;
-            require_receiver(tx, tenant, project, &a.to_person_id).await?;
+            require_receiver(tx, tenant, project, command, &a.to_person_id).await?;
             let fence = live_fence(tx, tenant, project, &command.work_id).await?;
             if a.proposer_fence
                 .as_ref()
@@ -352,6 +356,21 @@ pub(super) async fn apply(
             {
                 return Err(PgError::PreconditionsChanged);
             }
+            // Auto-transition any clock-expired open handoff before enforcing
+            // the one-open-handoff uniqueness invariant so expired proposals
+            // never permanently block re-proposing.
+            auto_expire_open_handoffs(
+                tx,
+                tenant,
+                project,
+                &command.work_id,
+                &command.request_id,
+                now_ms,
+            )
+            .await?;
+            let expires_at_ms = a
+                .expires_at_ms
+                .or_else(|| now_ms.checked_add(DEFAULT_HANDOFF_TTL_MS));
             let req = ProposeHandoffRequest {
                 request_key: command.request_id.clone(),
                 handoff_id: a.handoff_id,
@@ -361,7 +380,7 @@ pub(super) async fn apply(
                 proposed_successor: a.proposed_successor,
                 proposer_execution_id: latest_execution,
                 proposer_fence: fence,
-                expires_at_ms: a.expires_at_ms,
+                expires_at_ms,
                 now_ms,
             };
             let h = apply_handoff_propose(project, &command.work_id, &actor_person, &req)
@@ -524,6 +543,19 @@ pub(super) async fn apply(
             if receipt["work_id"] != command.work_id || receipt["data"]["consumption"] != binding {
                 return Err(PgError::PreconditionsChanged);
             }
+            // Verify receiver continuity and write-scope disjointness BEFORE
+            // mutating task_responsibilities or invalidating the predecessor's
+            // claim so the task is never stranded unclaimed.
+            super::continuity::require_clear(tx, tenant, project, auth, &command.work_id).await?;
+            super::claims::require_scope_disjoint_for_work(
+                tx,
+                tenant,
+                project,
+                auth,
+                &command.work_id,
+                None,
+            )
+            .await?;
             let req = AcceptHandoffRequest {
                 request_key: command.request_id.clone(),
                 handoff_id: a.handoff_id,
@@ -676,31 +708,109 @@ async fn require_predecessor(
     Ok(())
 }
 
+async fn auto_expire_open_handoffs(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work_id: &str,
+    request_id: &str,
+    now_ms: i64,
+) -> PgResult<()> {
+    let rows = tx
+        .query(
+            "SELECT body_json FROM awr_team.team_handoffs
+             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+               AND status IN ('proposed', 'inspected')
+               AND expires_at_ms IS NOT NULL AND expires_at_ms <= $4
+             FOR UPDATE",
+            &[&tenant, &project, &work_id, &now_ms],
+        )
+        .await?;
+    for row in rows {
+        let before: TeamHandoff =
+            serde_json::from_value(row.get(0)).map_err(|_| PgError::SourceDivergence)?;
+        let req = TimeoutHandoffRequest {
+            request_key: format!("{request_id}:auto-timeout:{}", before.id),
+            handoff_id: before.id.clone(),
+            expected_version: before.version,
+            now_ms,
+        };
+        let timed_out = apply_handoff_timeout(&before, &req).map_err(map_core)?;
+        persist(tx, tenant, project, &timed_out).await?;
+    }
+    Ok(())
+}
+
 async fn require_receiver(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,
+    command: &WorkstreamCommand,
     person: &str,
 ) -> PgResult<()> {
-    let eligible: bool = tx
-        .query_one(
-            "SELECT EXISTS(SELECT 1 FROM awr_team.persons p
-         WHERE p.tenant_id=$1 AND p.project_id=$2 AND p.id=$3 AND p.status='active'
-           AND EXISTS(SELECT 1 FROM awr_team.project_memberships m JOIN awr_team.actors a
-             ON a.tenant_id=m.tenant_id AND a.id=m.actor_id
-             WHERE m.tenant_id=p.tenant_id AND m.project_id=p.project_id
-               AND a.status='active'
-               AND (m.actor_id=p.id OR EXISTS(SELECT 1 FROM awr_team.person_agent_bindings b
-                 WHERE b.tenant_id=p.tenant_id AND b.project_id=p.project_id AND b.person_id=p.id
-                   AND b.agent_id=m.actor_id AND b.status='active'))))",
+    let authority = version(&command.expected_authority_version)?;
+    let stream = command.workstream_id.to_string();
+    let rows = tx
+        .query(
+            "SELECT a.id, a.kind, m.role, m.independent_review, m.agent_review,
+                    m.assignment_grant, m.business_roles
+             FROM awr_team.persons p
+             JOIN awr_team.project_memberships m
+               ON m.tenant_id=p.tenant_id AND m.project_id=p.project_id
+             JOIN awr_team.actors a
+               ON a.tenant_id=m.tenant_id AND a.id=m.actor_id AND a.status='active'
+             WHERE p.tenant_id=$1 AND p.project_id=$2 AND p.id=$3 AND p.status='active'
+               AND (m.actor_id=p.id OR EXISTS(
+                   SELECT 1 FROM awr_team.person_agent_bindings b
+                   WHERE b.tenant_id=p.tenant_id AND b.project_id=p.project_id
+                     AND b.person_id=p.id AND b.agent_id=m.actor_id AND b.status='active'
+               ))",
             &[&tenant, &project, &person],
         )
-        .await?
-        .get(0);
-    if !eligible {
-        return Err(PgError::Forbidden);
+        .await?;
+    for row in rows {
+        let actor_id: String = row.get(0);
+        let kind: String = row.get(1);
+        let role: String = row.get(2);
+        let Some(mapped) = crate::workstream_auth::map_membership_role(&role) else {
+            continue;
+        };
+        let roles = crate::workstream_auth::decode_business_roles(row.get(6))?;
+        let actions = crate::workstream_auth::membership_action_ceiling(
+            &role,
+            mapped,
+            &kind,
+            row.get(3),
+            row.get(4),
+            row.get(5),
+            roles.as_ref(),
+        );
+        if ![
+            awr_team::Action::ClaimManageOwn,
+            awr_team::Action::ExecutionRequestAndReportOwn,
+        ]
+        .iter()
+        .all(|a| actions.contains(a))
+        {
+            continue;
+        }
+        let has_write_grant: bool = tx
+            .query_one(
+                "SELECT EXISTS(
+                    SELECT 1 FROM awr_team.workstream_grants g
+                    WHERE g.tenant_id=$1 AND g.project_id=$2
+                      AND g.workstream_id=$3 AND g.authority_version=$4
+                      AND g.actor_id=$5 AND g.active AND g.can_read AND g.can_write
+                )",
+                &[&tenant, &project, &stream, &authority, &actor_id],
+            )
+            .await?
+            .get(0);
+        if has_write_grant {
+            return Ok(());
+        }
     }
-    Ok(())
+    Err(PgError::Forbidden)
 }
 
 async fn live_fence(

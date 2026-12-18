@@ -187,6 +187,7 @@ fn contract(work: Work, delivery: bool) -> WorkContract {
             workspace_id: work.workspace.into(),
         }),
         examples: None,
+        logical_resources: vec![],
         codec: if delivery {
             WorkContract::CODEC_V4
         } else {

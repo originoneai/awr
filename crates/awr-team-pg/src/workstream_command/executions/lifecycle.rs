@@ -251,23 +251,9 @@ pub(super) async fn start(
         return Err(PgError::SourceDivergence);
     }
     require_paths(contract, &declared)?;
-    // Store the same canonical key reserve_bound would. Parent segments are
-    // rejected here, not only on the graph reserve entry.
-    let paths = declared
-        .iter()
-        .map(|path| crate::graph::normalize_resource_key("dir", path))
-        .collect::<PgResult<Vec<_>>>()?;
-    // Existing project locking serializes check+reserve+start. Directory
-    // bounds are conservative within a worktree's lexical namespace, not OS
-    // locks; shared external/integration identities remain project-global
-    // (WS-021).
-    let existing = tx
-        .query(
-            "SELECT resource_kind,canonical_key,worktree_id FROM awr_team.resource_reservations
-        WHERE tenant_id=$1 AND project_id=$2 AND state IN ('reserved','unknown')",
-            &[&tenant, &project],
-        )
-        .await?;
+    // Build the effective resource bounds to reserve: declared scope paths plus
+    // contract logical_resources (with their real resource kinds), or the
+    // conservative serial fallback when the task itself has an undeclared scope.
     let worktree_id = if a.execution_mode == "caller_managed" {
         settlement_policy
             .as_ref()
@@ -279,15 +265,51 @@ pub(super) async fn start(
     if settlement_policy.is_some() {
         settlement::normalized_scope(&declared)?;
     }
-    if paths.iter().any(|p| {
-        let candidate = crate::graph::ResourceBound {
-            kind: "dir".into(),
-            key: p.clone(),
-            worktree_id: worktree_id.clone(),
-        };
+    let paths = declared
+        .iter()
+        .map(|path| crate::graph::normalize_resource_key("dir", path))
+        .collect::<PgResult<Vec<_>>>()?;
+    let bounds = if declared.is_empty()
+        && contract.logical_resources.is_empty()
+        && !contract.scope_paths.is_empty()
+    {
+        // Explicitly empty execution scope under a declared contract.
+        Vec::new()
+    } else {
+        crate::graph::synthesize_effective_resources(
+            &declared,
+            &contract.logical_resources,
+            &worktree_id,
+        )?
+    };
+    let lock_keys: Vec<crate::lock_order::ResourceLockKey> = bounds
+        .iter()
+        .map(|b| {
+            crate::lock_order::ResourceLockKey::new(
+                b.kind.clone(),
+                b.key.clone(),
+                b.worktree_id.clone(),
+            )
+        })
+        .collect();
+    // Lock resources in sorted order (lock order step 6, after work_runtime step 5)
+    // before checking conflicts and inserting reservations.
+    crate::lock_order::lock_resources_sorted(tx, tenant, project, &lock_keys).await?;
+    // Existing project locking serializes check+reserve+start. Directory
+    // bounds are conservative within a worktree's lexical namespace, not OS
+    // locks; shared external/integration identities remain project-global
+    // (WS-021).
+    let existing = tx
+        .query(
+            "SELECT resource_kind,canonical_key,worktree_id FROM awr_team.resource_reservations
+        WHERE tenant_id=$1 AND project_id=$2 AND state IN ('reserved','unknown')",
+            &[&tenant, &project],
+        )
+        .await?;
+    if bounds.iter().any(|candidate| {
         existing.iter().any(|r| {
             crate::graph::resources_conflict(
-                &candidate,
+                candidate,
                 &crate::graph::ResourceBound {
                     kind: r.get::<_, String>(0),
                     key: r.get::<_, String>(1),
@@ -307,21 +329,22 @@ pub(super) async fn start(
         .parse()
         .map_err(|_| PgError::Protocol("invalid lease generation".into()))?;
     let mut resources = vec![];
-    for path in &paths {
+    for bound in &bounds {
         let id = crate::tx::new_id();
         tx.execute(
             "INSERT INTO awr_team.resource_reservations(
                 tenant_id,project_id,id,work_id,resource_kind,canonical_key,state,
                 execution_id,worktree_id,lease_generation,fence)
-            VALUES($1,$2,$3,$4,'dir',$5,'reserved',$6,$7,$8,$9)",
+            VALUES($1,$2,$3,$4,$5,$6,'reserved',$7,$8,$9,$10)",
             &[
                 &tenant,
                 &project,
                 &id,
                 &command.work_id,
-                path,
+                &bound.kind,
+                &bound.key,
                 &a.execution_id,
-                &worktree_id,
+                &bound.worktree_id,
                 &lease_generation,
                 &fence,
             ],
@@ -329,9 +352,9 @@ pub(super) async fn start(
         .await?;
         resources.push(json!({
             "reservation_id": id,
-            "kind": "dir",
-            "key": path,
-            "worktree_id": worktree_id,
+            "kind": bound.kind,
+            "key": bound.key,
+            "worktree_id": bound.worktree_id,
             "lease_generation": lease_generation.to_string(),
             "fence": fence.to_string(),
             "isolation": "lexical_worktree_bound_not_os_sandbox",
@@ -432,6 +455,11 @@ pub(super) async fn report(
     .await?;
     if !matches!(r.get::<_, String>("state").as_str(), "running" | "unknown") {
         return Err(PgError::PreconditionsChanged);
+    }
+    // Reject live caller reports from a superseded fence; stale-fence outcomes
+    // must go through explicit recovery (`execution.attest` / `execution.reconcile`).
+    if r.get::<_, i64>("fence") != r.get::<_, i64>("work_last_fence") {
+        return Err(PgError::StaleFence);
     }
     // Before any write: the request stays unused and nothing changes on refusal.
     settlement::require_terminal_declarations(&r, &a.outcome, a.workspace_settlement.as_ref())?;
