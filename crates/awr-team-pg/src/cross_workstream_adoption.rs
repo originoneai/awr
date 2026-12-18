@@ -1,11 +1,37 @@
 //! Consumer-owned, version-bound adoption on the authenticated command plane.
-use crate::workstream_auth::ReaderAuthority;
+use crate::workstream_auth::{
+    CrossWorkstreamBoundary, ReaderAuthority, authorize_cross_workstream_boundary,
+};
 use crate::workstream_command::{WorkstreamCommand, session, task_intake};
 use crate::{PgError, PgResult};
 use awr_team::{CrossWorkstreamDependencyPolicy, DependencyAcceptanceMode, WorkContract};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_postgres::Transaction;
+
+/// Exact diagnostic reason why a recorded cross-workstream adoption is no longer valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdoptionInvalidationReason {
+    ExportRevoked,
+    UpstreamContractChanged,
+    UpstreamSelectionChanged,
+    ArtifactUnavailable,
+    ReviewInvalidated,
+    AdoptionInvalid,
+}
+
+impl AdoptionInvalidationReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ExportRevoked => "export_revoked",
+            Self::UpstreamContractChanged => "upstream_contract_changed",
+            Self::UpstreamSelectionChanged => "upstream_selection_changed",
+            Self::ArtifactUnavailable => "artifact_unavailable",
+            Self::ReviewInvalidated => "review_invalidated",
+            Self::AdoptionInvalid => "adoption_invalid",
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +82,12 @@ pub(crate) async fn apply(
     ownership: i64,
     a: Adopt,
 ) -> PgResult<Value> {
+    authorize_cross_workstream_boundary(
+        auth,
+        CrossWorkstreamBoundary::Adopt,
+        command.workstream_id,
+        &command.work_id,
+    )?;
     session(
         tx,
         tenant,
@@ -126,6 +158,16 @@ pub(crate) async fn apply(
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
         &[&tenant,&project,&id,&command.work_id,&provider,&a.export_id,&export_version,&disclosure,&command.expected_contract_hash,
             &ownership,&(version+1),&auth.actor_id,&auth.client_id]).await?;
+    // If an earlier selective invalidation marked an existing dependency binding invalid,
+    // explicit re-adoption of a freshly verified export refreshes that binding.
+    tx.execute(
+        "UPDATE awr_team.dependency_bindings
+         SET valid=true, binding_hash=$5
+         WHERE tenant_id=$1 AND project_id=$2
+           AND downstream_work_id=$3 AND upstream_work_id=$4 AND NOT valid",
+        &[&tenant, &project, &command.work_id, &provider, &disclosure],
+    )
+    .await?;
     Ok(
         json!({"adoption_id":id,"adoption_version":(version+1).to_string(),"export_id":a.export_id,
         "export_version":export_version.to_string(),"provider_work_id":provider,"receipt_id":manifest["receipt_id"],
@@ -268,6 +310,134 @@ pub(crate) async fn require_execution_inputs(
     Ok(())
 }
 
+/// Diagnose the exact reason a pinned cross-workstream export/adoption is invalid
+/// without leaking private upstream payloads or granting upstream read authority.
+pub(crate) async fn diagnose_export_invalidation(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    snapshot: &str,
+    consumer: &str,
+    provider: &str,
+    export_id: &str,
+    policy: CrossWorkstreamDependencyPolicy,
+) -> PgResult<AdoptionInvalidationReason> {
+    let row = tx
+        .query_opt(
+            "SELECT status, manifest_json, proof_json, artifact_id, receipt_id
+             FROM awr_team.workstream_artifact_exports
+             WHERE tenant_id=$1 AND project_id=$2 AND id=$3
+               AND consumer_work_id=$4 AND provider_work_id=$5",
+            &[&tenant, &project, &export_id, &consumer, &provider],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(AdoptionInvalidationReason::AdoptionInvalid);
+    };
+    let status: String = row.get(0);
+    if status == "revoked" {
+        return Ok(AdoptionInvalidationReason::ExportRevoked);
+    }
+    let manifest: Value = row.get(1);
+    let proof: Value = row.get(2);
+    let artifact_id: String = row.get(3);
+    let receipt_id: String = row.get(4);
+
+    // Check underlying artifact availability and digest integrity (applies to both policies).
+    let expected_sha = manifest["artifact_sha256"].as_str().unwrap_or("");
+    let artifact_row = tx
+        .query_opt(
+            "SELECT content, sha256, byte_length, state
+             FROM awr_team.artifacts
+             WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            &[&tenant, &project, &artifact_id],
+        )
+        .await?;
+    let artifact_ok = match artifact_row {
+        Some(art) => match art.get::<_, Option<Vec<u8>>>(0) {
+            Some(bytes) => {
+                art.get::<_, String>(3) == "finalized"
+                    && !expected_sha.is_empty()
+                    && art.get::<_, String>(1) == expected_sha
+                    && crate::source::sha256_hex(&bytes) == expected_sha
+                    && art.get::<_, i64>(2) == bytes.len() as i64
+            }
+            None => false,
+        },
+        None => false,
+    };
+    if !artifact_ok {
+        return Ok(AdoptionInvalidationReason::ArtifactUnavailable);
+    }
+
+    if policy.version_policy == awr_core::DeliveryVersionPolicy::CurrentContract {
+        let active_contract = tx
+            .query_opt(
+                "SELECT contract_hash FROM awr_team.work_contracts
+                 WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
+                   AND scope_id='main' AND work_id=$4 AND definition_state='enabled'",
+                &[&tenant, &project, &snapshot, &provider],
+            )
+            .await?;
+        let contract_matches = active_contract.as_ref().is_some_and(|r| {
+            manifest["provider_contract_hash"].as_str() == Some(r.get::<_, String>(0).as_str())
+        });
+        if !contract_matches {
+            return Ok(AdoptionInvalidationReason::UpstreamContractChanged);
+        }
+
+        let runtime = tx
+            .query_opt(
+                "SELECT state, selected_completion_id, recovery_blocked
+                 FROM awr_team.work_runtime
+                 WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id=$3",
+                &[&tenant, &project, &provider],
+            )
+            .await?;
+        let selection_matches = runtime.as_ref().is_some_and(|r| {
+            r.get::<_, String>(0) == "completed"
+                && r.get::<_, Option<String>>(1).as_deref() == Some(receipt_id.as_str())
+                && !r.get::<_, bool>(2)
+        });
+        if !selection_matches {
+            return Ok(AdoptionInvalidationReason::UpstreamSelectionChanged);
+        }
+    }
+
+    if let Some(round_id) = proof["round"]["id"].as_str() {
+        let round_state: Option<String> = tx
+            .query_opt(
+                "SELECT state FROM awr_team.review_rounds
+                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                &[&tenant, &project, &round_id],
+            )
+            .await?
+            .map(|r| r.get(0));
+        if round_state.as_deref() != Some("approved") {
+            return Ok(AdoptionInvalidationReason::ReviewInvalidated);
+        }
+    }
+
+    Ok(AdoptionInvalidationReason::AdoptionInvalid)
+}
+
+pub(crate) async fn diagnose_invalidation(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    snapshot: &str,
+    consumer: &str,
+    provider: &str,
+    policy: CrossWorkstreamDependencyPolicy,
+    adoption: &tokio_postgres::Row,
+) -> PgResult<AdoptionInvalidationReason> {
+    let export_id: String = adoption.get(2);
+    diagnose_export_invalidation(
+        tx, tenant, project, snapshot, consumer, provider, &export_id, policy,
+    )
+    .await
+}
+
 /// Bounded consumer-only selectors for preparation and adoption CAS.
 pub(crate) async fn view(
     tx: &Transaction<'_>,
@@ -287,11 +457,36 @@ pub(crate) async fn view(
         let current = selection(tx, tenant, project, consumer, provider).await?;
         let receipt =
             adopted_receipt(tx, tenant, project, snapshot, consumer, provider, *policy).await?;
+        let invalidation_reason = if receipt.is_none() {
+            if let Some(ref adoption_row) = current {
+                Some(
+                    diagnose_invalidation(
+                        tx,
+                        tenant,
+                        project,
+                        snapshot,
+                        consumer,
+                        provider,
+                        *policy,
+                        adoption_row,
+                    )
+                    .await?
+                    .as_str(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let needs_readoption = current.is_some() && receipt.is_none();
         result.push(json!({"provider_work_id":provider,"policy":policy,
             "adoption_version":current.as_ref().map(|r|r.get::<_,i64>(1)).unwrap_or(0).to_string(),
             "adoption_id":current.as_ref().map(|r|r.get::<_,String>(0)),
             "export_id":current.as_ref().map(|r|r.get::<_,String>(2)),
             "receipt_id":receipt,"valid":receipt.is_some(),
+            "needs_readoption":needs_readoption,
+            "invalidation_reason":invalidation_reason,
             "adoption_available":true}));
     }
     Ok(result)

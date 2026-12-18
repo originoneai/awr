@@ -1,6 +1,8 @@
 //! Approved-artifact disclosure on the ordinary authenticated command plane.
 //! Publication grants bounded content access, never adoption or execution rights.
-use crate::workstream_auth::ReaderAuthority;
+use crate::workstream_auth::{
+    CrossWorkstreamBoundary, ReaderAuthority, authorize_cross_workstream_boundary,
+};
 use crate::workstream_command::{WorkstreamCommand, session};
 use crate::workstream_read::WorkstreamQuery;
 use crate::{PgError, PgResult};
@@ -10,6 +12,7 @@ use awr_team::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tokio_postgres::Transaction;
 
 #[derive(Deserialize)]
@@ -380,6 +383,292 @@ async fn artifact(
     Ok((bytes, r.get(3)))
 }
 
+async fn validate_active_cross_stream_graph(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+) -> PgResult<()> {
+    let rows = tx
+        .query(
+            "SELECT c.work_id, c.contract_json, o.workstream_id
+             FROM awr_team.work_contracts c
+             JOIN awr_team.workstream_snapshot_ownership o
+               ON o.tenant_id=c.tenant_id AND o.project_id=c.project_id
+              AND o.snapshot_id=c.snapshot_id AND o.scope_id=c.scope_id
+              AND o.work_id=c.work_id
+             WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.snapshot_id=$3
+               AND c.scope_id='main'
+             ORDER BY c.work_id",
+            &[&tenant, &project, &auth.snapshot],
+        )
+        .await?;
+    let mut work_ids = Vec::with_capacity(rows.len());
+    let mut ownership = Vec::with_capacity(rows.len());
+    let mut by_work: BTreeMap<String, awr_core::WorkstreamWorkBinding> = BTreeMap::new();
+    let mut contracts: Vec<(String, WorkContract)> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let work_id: String = row.get(0);
+        let contract: WorkContract =
+            serde_json::from_value(row.get(1)).map_err(|_| PgError::SourceDivergence)?;
+        let stream_id: awr_core::Id = row
+            .get::<_, String>(2)
+            .parse()
+            .map_err(|_| PgError::SourceDivergence)?;
+        let binding = awr_core::WorkstreamWorkBinding {
+            project_id: project.into(),
+            workstream_id: stream_id,
+            work_item_id: work_id.clone(),
+        };
+        work_ids.push(work_id.clone());
+        by_work.insert(work_id.clone(), binding.clone());
+        ownership.push(binding);
+        contracts.push((work_id, contract));
+    }
+    let mut edges = Vec::new();
+    for (work_id, contract) in &contracts {
+        let from = by_work[work_id].clone();
+        for dep in &contract.required_dependencies {
+            let to = by_work
+                .get(dep)
+                .cloned()
+                .ok_or(PgError::MissingDependency)?;
+            edges.push(awr_core::WorkstreamDependencyEdge {
+                from: from.clone(),
+                to,
+                required: true,
+            });
+        }
+    }
+    crate::graph::validate_cross_stream_graph(&auth.catalog, &work_ids, &ownership, &edges)
+}
+
+async fn propagate_export_revocation(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    snapshot: &str,
+    provider_work_id: &str,
+    export_id: &str,
+    export_version: i64,
+    primary_consumer: &str,
+    receipt_id: &str,
+) -> PgResult<Vec<Value>> {
+    crate::tx::bind_workstream_scope(tx, tenant, project).await?;
+
+    // Collect every consumer directly bound to this revoked export_id (both current_contract
+    // and fixed_delivery consumers are blocked when the approved export is revoked).
+    let mut direct_consumers = BTreeSet::from([primary_consumer.to_string()]);
+    let adopted_rows = tx
+        .query(
+            "SELECT DISTINCT consumer_work_id
+             FROM awr_team.workstream_artifact_adoptions
+             WHERE tenant_id=$1 AND project_id=$2 AND export_id=$3 AND selected",
+            &[&tenant, &project, &export_id],
+        )
+        .await?;
+    for row in adopted_rows {
+        direct_consumers.insert(row.get(0));
+    }
+
+    // Mark any existing dependency_bindings invalid for the revoked export's consumers.
+    let direct_vec: Vec<String> = direct_consumers.iter().cloned().collect();
+    tx.execute(
+        "UPDATE awr_team.dependency_bindings
+         SET valid=false
+         WHERE tenant_id=$1 AND project_id=$2
+           AND downstream_work_id=ANY($3) AND upstream_work_id=$4 AND valid=true",
+        &[&tenant, &project, &direct_vec, &provider_work_id],
+    )
+    .await?;
+
+    // Load active snapshot contracts to classify selective vs unaffected workstreams
+    // and to respect valid fixed cuts on downstream chains unrelated to this export.
+    let contract_rows = tx
+        .query(
+            "SELECT work_id, contract_json
+             FROM awr_team.work_contracts
+             WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main'",
+            &[&tenant, &project, &snapshot],
+        )
+        .await?;
+    let mut contracts: BTreeMap<String, WorkContract> = BTreeMap::new();
+    for row in contract_rows {
+        let work_id: String = row.get(0);
+        let contract: WorkContract =
+            serde_json::from_value(row.get(1)).map_err(|_| PgError::SourceDivergence)?;
+        contracts.insert(work_id, contract);
+    }
+
+    // Load currently completed works and their completion_dependencies.
+    let completed_rows = tx
+        .query(
+            "SELECT work_id, selected_completion_id
+             FROM awr_team.work_runtime
+             WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main'
+               AND state='completed' AND selected_completion_id IS NOT NULL",
+            &[&tenant, &project],
+        )
+        .await?;
+    let selected_completed: BTreeMap<String, String> = completed_rows
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+
+    let dep_rows = tx
+        .query(
+            "SELECT d.completion_id, d.predecessor_work_id, d.predecessor_completion_id, w.work_id
+             FROM awr_team.completion_dependencies d
+             JOIN awr_team.work_runtime w
+               ON w.tenant_id=d.tenant_id AND w.project_id=d.project_id
+              AND w.scope_id='main' AND w.state='completed'
+              AND w.selected_completion_id=d.completion_id
+             WHERE d.tenant_id=$1 AND d.project_id=$2",
+            &[&tenant, &project],
+        )
+        .await?;
+
+    let mut stale_receipts: BTreeSet<String> = BTreeSet::new();
+    let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in dep_rows {
+        let completion_id: String = row.get(0);
+        let predecessor_work: String = row.get(1);
+        let predecessor_receipt: String = row.get(2);
+        let consumer_work: String = row.get(3);
+        if direct_consumers.contains(&consumer_work)
+            && predecessor_work == provider_work_id
+            && predecessor_receipt == receipt_id
+        {
+            // Revoking the export invalidates both current_contract and fixed_delivery consumers
+            // whose selected completion depended on this export's receipt.
+            stale_receipts.insert(completion_id);
+            continue;
+        }
+        let fixed = contracts.get(&consumer_work).and_then(|c| {
+            match c.dependency_acceptance.get(&predecessor_work) {
+                Some(DependencyAcceptanceMode::CrossWorkstream(policy))
+                    if policy.version_policy == awr_core::DeliveryVersionPolicy::FixedDelivery =>
+                {
+                    Some(*policy)
+                }
+                _ => None,
+            }
+        });
+        if let Some(policy) = fixed {
+            let actual = crate::cross_workstream_adoption::adopted_receipt(
+                tx,
+                tenant,
+                project,
+                snapshot,
+                &consumer_work,
+                &predecessor_work,
+                policy,
+            )
+            .await?;
+            if actual.as_deref() != Some(predecessor_receipt.as_str()) {
+                stale_receipts.insert(completion_id);
+            }
+            continue;
+        }
+        dependents
+            .entry(predecessor_receipt)
+            .or_default()
+            .push(completion_id);
+    }
+
+    let mut pending: VecDeque<String> = stale_receipts.iter().cloned().collect();
+    while let Some(stale) = pending.pop_front() {
+        for downstream_receipt in dependents.get(&stale).into_iter().flatten() {
+            if stale_receipts.insert(downstream_receipt.clone()) {
+                pending.push_back(downstream_receipt.clone());
+            }
+        }
+    }
+
+    let mut reopened = Vec::new();
+    let mut reevaluate = direct_consumers;
+    for (work_id, prev_receipt) in &selected_completed {
+        if !stale_receipts.contains(prev_receipt) {
+            continue;
+        }
+        let work_version: i64 = tx
+            .query_one(
+                "UPDATE awr_team.work_runtime
+                 SET state='unclaimed', selected_completion_id=NULL, work_version=work_version+1
+                 WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id=$3
+                   AND state='completed' AND selected_completion_id=$4
+                 RETURNING work_version",
+                &[&tenant, &project, work_id, prev_receipt],
+            )
+            .await?
+            .get(0);
+        reevaluate.insert(work_id.clone());
+        reopened.push(json!({
+            "work_id": work_id,
+            "previous_completion_id": prev_receipt,
+            "work_version": work_version.to_string(),
+            "reason": "export_revoked",
+            "export_id": export_id,
+        }));
+    }
+
+    // Other consumers of provider_work_id bound to a different active export stay valid;
+    // independent workstreams with no dependency edge remain completely unaffected.
+    let mut leave_valid = BTreeSet::new();
+    let mut unaffected = BTreeSet::new();
+    for (work_id, contract) in &contracts {
+        if work_id == provider_work_id || reevaluate.contains(work_id) {
+            continue;
+        }
+        if contract
+            .required_dependencies
+            .iter()
+            .any(|dep| dep == provider_work_id)
+        {
+            leave_valid.insert(work_id.clone());
+        } else {
+            unaffected.insert(work_id.clone());
+        }
+    }
+
+    let reevaluate_vec: Vec<String> = reevaluate.into_iter().collect();
+    let leave_valid_vec: Vec<String> = leave_valid.into_iter().collect();
+    let unaffected_vec: Vec<String> = unaffected.into_iter().collect();
+    let event_id = crate::tx::new_id();
+    let body = json!({
+        "provider_work_id": provider_work_id,
+        "change": "delivery_revoked",
+        "reason": "export_revoked",
+        "export_id": export_id,
+        "export_version": export_version.to_string(),
+        "receipt_id": receipt_id,
+        "reevaluate": reevaluate_vec,
+        "leave_valid": leave_valid_vec,
+        "unaffected_work_ids": unaffected_vec,
+        "reopened": reopened,
+    });
+    tx.execute(
+        "INSERT INTO awr_team.selective_invalidation_events(
+            tenant_id, project_id, id, provider_work_id, change_kind,
+            reevaluate_json, leave_valid_json, unaffected_json, created_at_ms, body_json)
+         VALUES ($1,$2,$3,$4,'delivery_revoked',$5::jsonb,$6::jsonb,$7::jsonb,
+            (extract(epoch FROM clock_timestamp())*1000)::bigint,$8::jsonb)",
+        &[
+            &tenant,
+            &project,
+            &event_id,
+            &provider_work_id,
+            &json!(reevaluate_vec),
+            &json!(leave_valid_vec),
+            &json!(unaffected_vec),
+            &body,
+        ],
+    )
+    .await?;
+
+    Ok(reopened)
+}
+
 pub(crate) async fn apply(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -403,6 +692,7 @@ pub(crate) async fn apply(
                 &a.consumer_work_id,
             )
             .await?;
+            validate_active_cross_stream_graph(tx, tenant, project, auth).await?;
             let provider =
                 source_work(tx, tenant, project, &auth.snapshot, &command.work_id).await?;
             let consumer =
@@ -498,10 +788,25 @@ pub(crate) async fn apply(
             .await?;
             let r = tx.query_opt("UPDATE awr_team.workstream_artifact_exports SET status='revoked',version=version+1,
                 revoked_by_actor_id=$6,revoked_by_client_id=$7,revoked_at=clock_timestamp()
-                WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND provider_work_id=$4 AND version=$5 AND status='active' RETURNING version,disclosure_sha256",
+                WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND provider_work_id=$4 AND version=$5 AND status='active' RETURNING version,disclosure_sha256,receipt_id",
                 &[&tenant,&project,&a.export_id,&command.work_id,&positive(&a.expected_export_version)?,&auth.actor_id,&auth.client_id]).await?.ok_or(PgError::PreconditionsChanged)?;
+            let new_version: i64 = r.get(0);
+            let disclosure_sha256: String = r.get(1);
+            let receipt_id: String = r.get(2);
+            let reopened = propagate_export_revocation(
+                tx,
+                tenant,
+                project,
+                &auth.snapshot,
+                &command.work_id,
+                &a.export_id,
+                new_version,
+                &consumer,
+                &receipt_id,
+            )
+            .await?;
             Ok(
-                json!({"export_id":a.export_id,"export_version":r.get::<_,i64>(0).to_string(),"disclosure_sha256":r.get::<_,String>(1),"status":"revoked","adopted":false}),
+                json!({"export_id":a.export_id,"export_version":new_version.to_string(),"disclosure_sha256":disclosure_sha256,"status":"revoked","adopted":false,"invalidation_reason":"export_revoked","reopened_consumers":reopened}),
             )
         }
     }
@@ -643,6 +948,25 @@ pub(crate) async fn content_bytes(
     q: &WorkstreamQuery,
 ) -> PgResult<(Vec<u8>, Value)> {
     let export = q.export_id.as_deref().ok_or(PgError::Forbidden)?;
+    let owner_row = tx
+        .query_opt(
+            "SELECT workstream_id FROM awr_team.workstream_snapshot_ownership
+             WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
+               AND scope_id='main' AND work_id=$4",
+            &[&tenant, &project, &auth.snapshot, &work],
+        )
+        .await?
+        .ok_or(PgError::Forbidden)?;
+    let consumer_stream: awr_core::Id = owner_row
+        .get::<_, String>(0)
+        .parse()
+        .map_err(|_| PgError::Forbidden)?;
+    authorize_cross_workstream_boundary(
+        auth,
+        CrossWorkstreamBoundary::ReadContent,
+        consumer_stream,
+        work,
+    )?;
     let r = tx.query_opt("SELECT manifest_json,proof_json,disclosure_sha256,version FROM awr_team.workstream_artifact_exports
         WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND consumer_work_id=$4 AND status='active'", &[&tenant,&project,&export,&work]).await?.ok_or(PgError::Forbidden)?;
     let manifest: Value = r.get(0);
@@ -700,6 +1024,16 @@ pub(crate) async fn list(
     q: &WorkstreamQuery,
 ) -> PgResult<Value> {
     let consumer = source_work(tx, tenant, project, &auth.snapshot, work).await?;
+    let consumer_stream: awr_core::Id = consumer
+        .stream
+        .parse()
+        .map_err(|_| PgError::SourceDivergence)?;
+    authorize_cross_workstream_boundary(
+        auth,
+        CrossWorkstreamBoundary::Discover,
+        consumer_stream,
+        work,
+    )?;
     let binding = hash(
         &json!({"op":"delivery.exports","actor":auth.actor_id,"client":auth.client_id,"authority":auth.binding,"epoch":auth.epoch,
         "membership":auth.membership_version,"source":auth.snapshot,"work":work,"contract":consumer.hash,"stream":consumer.stream,"ownership":consumer.ownership}),

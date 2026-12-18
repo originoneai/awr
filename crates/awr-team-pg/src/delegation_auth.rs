@@ -2,19 +2,107 @@
 //! product permissions. Consumes stored person/agent grants; does not reimplement
 //! the person model or claim state machine.
 
-use crate::workstream_auth::{NavigationReadScope, ReaderAuthority};
+use crate::workstream_auth::{
+    CrossWorkstreamBoundary, CrossWorkstreamBoundaryPolicy, NavigationReadScope, ReaderAuthority,
+};
 use crate::{PgError, PgResult};
 use awr_core::{
     AgentAuthorization, AuthorizationStatus, AuthorizedAction, ExecutionSubjectKind,
-    bind_runtime_identity,
+    VerifiableCapability, bind_runtime_identity,
 };
 use awr_team::{Action, RoleTemplate, template_actions};
 use std::collections::BTreeSet;
+
+const BOUNDARY_ALLOW_PREFIX: &str = "cross_workstream:allow:";
+const BOUNDARY_DENY_PREFIX: &str = "cross_workstream:deny:";
 
 #[derive(Clone)]
 pub(crate) struct ReadDelegation {
     grant: AgentAuthorization,
     actions: BTreeSet<Action>,
+    boundaries: CrossWorkstreamBoundaryPolicy,
+}
+
+impl ReadDelegation {
+    pub(crate) fn permits_action_and_boundary(
+        &self,
+        action: Action,
+        boundary: CrossWorkstreamBoundary,
+    ) -> bool {
+        self.actions.contains(&action) && self.boundaries.allows(boundary)
+    }
+}
+
+/// Parse an `AgentAuthorization` together with optional cross-workstream
+/// boundary constraints carried either in policy metadata (`allowed_boundaries`,
+/// `denied_boundaries`, `cross_workstream_policy`) or as `VerifiableCapability::HostDeclared`
+/// entries (`cross_workstream:allow:<boundary>` / `cross_workstream:deny:<boundary>`).
+/// Unknown boundary values fail closed (`PgError::Forbidden`).
+pub(crate) fn parse_grant_and_boundaries(
+    mut body: serde_json::Value,
+) -> PgResult<(AgentAuthorization, CrossWorkstreamBoundaryPolicy)> {
+    let mut policy = CrossWorkstreamBoundaryPolicy::default();
+    if let Some(obj) = body.as_object_mut() {
+        let parse_list = |value: serde_json::Value| -> PgResult<BTreeSet<CrossWorkstreamBoundary>> {
+            let arr = value.as_array().ok_or(PgError::Forbidden)?;
+            let mut set = BTreeSet::new();
+            for item in arr {
+                let name = item.as_str().ok_or(PgError::Forbidden)?;
+                let boundary = CrossWorkstreamBoundary::parse(name).ok_or(PgError::Forbidden)?;
+                set.insert(boundary);
+            }
+            Ok(set)
+        };
+        if let Some(allowed) = obj.remove("allowed_boundaries") {
+            policy.allowed_boundaries = Some(parse_list(allowed)?);
+        }
+        if let Some(denied) = obj.remove("denied_boundaries") {
+            policy.denied_boundaries.extend(parse_list(denied)?);
+        }
+        if let Some(nested) = obj.remove("cross_workstream_policy") {
+            let nested_obj = nested.as_object().ok_or(PgError::Forbidden)?;
+            for (k, v) in nested_obj {
+                match k.as_str() {
+                    "allowed_boundaries" => {
+                        let parsed = parse_list(v.clone())?;
+                        policy.allowed_boundaries = Some(match policy.allowed_boundaries.take() {
+                            Some(prev) => prev.intersection(&parsed).copied().collect(),
+                            None => parsed,
+                        });
+                    }
+                    "denied_boundaries" => {
+                        policy.denied_boundaries.extend(parse_list(v.clone())?);
+                    }
+                    _ => return Err(PgError::Forbidden),
+                }
+            }
+        }
+    }
+    let grant: AgentAuthorization = serde_json::from_value(body)
+        .map_err(|e| PgError::Protocol(format!("corrupt agent authorization: {e}")))?;
+    let mut cap_allowed: Option<BTreeSet<CrossWorkstreamBoundary>> = None;
+    for cap in &grant.verifiable_capabilities {
+        if let VerifiableCapability::HostDeclared { capability_id, .. } = cap {
+            if let Some(rest) = capability_id.strip_prefix(BOUNDARY_ALLOW_PREFIX) {
+                let boundary = CrossWorkstreamBoundary::parse(rest).ok_or(PgError::Forbidden)?;
+                cap_allowed
+                    .get_or_insert_with(BTreeSet::new)
+                    .insert(boundary);
+            } else if let Some(rest) = capability_id.strip_prefix(BOUNDARY_DENY_PREFIX) {
+                let boundary = CrossWorkstreamBoundary::parse(rest).ok_or(PgError::Forbidden)?;
+                policy.denied_boundaries.insert(boundary);
+            } else if capability_id.starts_with("cross_workstream:") {
+                return Err(PgError::Forbidden);
+            }
+        }
+    }
+    if let Some(allowed) = cap_allowed {
+        policy.allowed_boundaries = Some(match policy.allowed_boundaries.take() {
+            Some(prev) => prev.intersection(&allowed).copied().collect(),
+            None => allowed,
+        });
+    }
+    Ok((grant, policy))
 }
 
 /// Map one WS-016 authorized action onto TMCP-010 product actions it may enable.
@@ -112,6 +200,8 @@ pub(crate) async fn resolve_agent_delegation(
     if !actor_requires_explicit_delegation(&auth.actor_kind) {
         auth.delegated_actions = None;
         auth.delegation_id = None;
+        auth.command_delegations = None;
+        auth.cross_workstream_boundaries = CrossWorkstreamBoundaryPolicy::default();
         return Ok(());
     }
 
@@ -134,22 +224,28 @@ pub(crate) async fn resolve_agent_delegation(
     } else {
         None
     };
-    let chosen = candidates.iter().find(|candidate| {
-        (!matches!(
-            requested_action,
-            Some(Action::PlanningEditDraft | Action::PlanningApprove | Action::PlanningPublish)
-        ) || matches!(
-            candidate.grant.scope,
-            awr_core::AuthorizationScope::Project { .. }
-        )) && work_id.filter(|w| !w.is_empty()).is_none_or(|work| {
-            candidate
-                .grant
-                .covers_task(project_id, work, task_stream.as_deref())
-        }) && requested_action.map_or(!candidate.actions.is_empty(), |action| {
-            candidate.actions.contains(&action)
+    let matching: Vec<ReadDelegation> = candidates
+        .iter()
+        .filter(|candidate| {
+            (!matches!(
+                requested_action,
+                Some(Action::PlanningEditDraft | Action::PlanningApprove | Action::PlanningPublish)
+            ) || matches!(
+                candidate.grant.scope,
+                awr_core::AuthorizationScope::Project { .. }
+            )) && work_id.filter(|w| !w.is_empty()).is_none_or(|work| {
+                candidate
+                    .grant
+                    .covers_task(project_id, work, task_stream.as_deref())
+            }) && requested_action.map_or(!candidate.actions.is_empty(), |action| {
+                candidate.actions.contains(&action)
+            })
         })
-    });
+        .cloned()
+        .collect();
+    let chosen = matching.first();
     install_delegation(auth, chosen);
+    auth.command_delegations = Some(matching);
     Ok(())
 }
 
@@ -253,6 +349,9 @@ fn install_delegation(auth: &mut ReaderAuthority, chosen: Option<&ReadDelegation
             .map(|candidate| candidate.actions.clone())
             .unwrap_or_default(),
     );
+    auth.cross_workstream_boundaries = chosen
+        .map(|candidate| candidate.boundaries.clone())
+        .unwrap_or_default();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,8 +384,8 @@ pub(crate) async fn resolve_verified_person_id(
         else {
             return Ok(None);
         };
-        let grant: AgentAuthorization =
-            serde_json::from_value(row.get(0)).map_err(|_| PgError::Forbidden)?;
+        let (grant, _boundaries) =
+            parse_grant_and_boundaries(row.get(0)).map_err(|_| PgError::Forbidden)?;
         if grant.subject_id != auth.actor_id || grant.client_id != auth.client_id {
             return Ok(None);
         }
@@ -549,8 +648,11 @@ async fn effective_delegations(
     let mut candidates = Vec::new();
     for row in rows {
         let body: serde_json::Value = row.get(0);
-        let grant: AgentAuthorization = serde_json::from_value(body)
-            .map_err(|e| PgError::Protocol(format!("corrupt agent authorization: {e}")))?;
+        let (grant, boundaries) = match parse_grant_and_boundaries(body) {
+            Ok(parsed) => parsed,
+            Err(PgError::Forbidden) => continue,
+            Err(err) => return Err(err),
+        };
         if !matches!(grant.subject_kind, ExecutionSubjectKind::Agent) {
             continue;
         }
@@ -587,14 +689,15 @@ async fn effective_delegations(
         candidates.push(ReadDelegation {
             grant,
             actions: intersected,
+            boundaries,
         });
     }
 
-    // Resolve narrowing before choosing an action. Otherwise an action removed
-    // by a child could fall back to the broader parent. Compute this before
-    // task filtering: an out-of-scope task cannot resurrect a narrowed parent.
-    // Independent grants may
-    // cover different actions, but are never unioned into synthetic authority.
+    // Resolve narrowing before choosing an action. Otherwise an action or
+    // cross-workstream boundary removed by a child could fall back to the
+    // broader parent. Compute this before task filtering: an out-of-scope task
+    // cannot resurrect a narrowed parent. Independent grants may cover
+    // different actions, but are never unioned into synthetic authority.
     let narrowed: BTreeSet<String> = candidates
         .iter()
         .filter_map(|child| {
@@ -603,9 +706,13 @@ async fn effective_delegations(
                 (parent.grant.id == parent_id
                     && child.actions.is_subset(&parent.actions)
                     && child.grant.scope.is_within(&parent.grant.scope)
+                    && child.boundaries.is_subset_of(&parent.boundaries)
                     && (child.actions.len() < parent.actions.len()
-                        || child.grant.scope != parent.grant.scope))
-                    .then(|| parent_id.to_owned())
+                        || child.grant.scope != parent.grant.scope
+                        || child
+                            .boundaries
+                            .is_strictly_narrower_than(&parent.boundaries)))
+                .then(|| parent_id.to_owned())
             })
         })
         .collect();
@@ -649,8 +756,9 @@ async fn deny_discovery(
         )
         .await?;
     for row in rows {
-        let grant: AgentAuthorization = serde_json::from_value(row.get(0))
-            .map_err(|_| PgError::Protocol("corrupt agent authorization".into()))?;
+        let Ok((grant, _)) = parse_grant_and_boundaries(row.get(0)) else {
+            continue;
+        };
         if grant.subject_kind != ExecutionSubjectKind::Agent
             || grant.subject_id != auth.actor_id
             || grant.client_id != auth.client_id
@@ -792,6 +900,16 @@ pub(crate) async fn resolve_agent_read_delegation(
             now_ms,
         )
         .await?;
+        if actor_requires_explicit_delegation(&auth.actor_kind)
+            && let Some(boundary) =
+                CrossWorkstreamBoundary::for_query_op(&request.op, request.export_id.is_some())
+            && let Some(matching) = auth.command_delegations.clone()
+        {
+            let chosen = matching.iter().find(|candidate| {
+                candidate.permits_action_and_boundary(Action::WorkRead, boundary)
+            });
+            install_delegation(auth, chosen);
+        }
         return restrict_read_scope(tx, auth, project, request).await;
     }
     let candidates = effective_delegations(tx, auth, project, None, now_ms).await?;
@@ -1097,8 +1215,8 @@ pub(crate) async fn restrict_read_scope(
     }
     let id = auth.delegation_id.as_deref().ok_or(PgError::Forbidden)?;
     let row=tx.query_opt("SELECT body_json FROM awr_team.agent_authorizations WHERE tenant_id=$1 AND project_id=$2 AND id=$3 FOR SHARE",&[&auth.tenant_id,&project,&id]).await?.ok_or(PgError::Forbidden)?;
-    let grant: AgentAuthorization =
-        serde_json::from_value(row.get(0)).map_err(|_| PgError::Forbidden)?;
+    let (grant, _boundaries) =
+        parse_grant_and_boundaries(row.get(0)).map_err(|_| PgError::Forbidden)?;
     let stream = match &grant.scope {
         awr_core::AuthorizationScope::Project { .. } => None,
         awr_core::AuthorizationScope::Workstream { workstream_id, .. } => {
@@ -1367,5 +1485,57 @@ mod tests {
             project_id: "p".into(),
         };
         assert_eq!(scope.project_id(), "p");
+    }
+
+    #[test]
+    fn boundary_policy_parses_capabilities_and_metadata_and_fails_closed() {
+        let mut body = serde_json::json!({
+            "id": "auth-boundary",
+            "authorizer_person_id": "person-a",
+            "responsible_person_id": "person-a",
+            "subject_kind": "agent",
+            "subject_id": "agent-a",
+            "client_id": "cli-a",
+            "session_id": null,
+            "model_id": null,
+            "scope": {"kind": "project", "project_id": "p"},
+            "actions": ["inspect", "start_work"],
+            "expires_at_ms": null,
+            "status": "active",
+            "revoked_at_ms": null,
+            "revoked_by": null,
+            "verifiable_capabilities": [{
+                "kind": "host_declared",
+                "host_id": "awr-boundary-policy",
+                "capability_id": "cross_workstream:deny:read_content",
+                "proof_digest": "0123456789abcdef"
+            }],
+            "self_reported_skill_hints": [],
+            "parent_authorization_id": null,
+            "maintainer_person_id": null,
+            "created_at_ms": 1000,
+            "binding_id": "bind-a"
+        });
+        let (_grant, policy) = parse_grant_and_boundaries(body.clone()).unwrap();
+        assert!(policy.allows(CrossWorkstreamBoundary::Discover));
+        assert!(!policy.allows(CrossWorkstreamBoundary::ReadContent));
+        assert!(policy.allows(CrossWorkstreamBoundary::Adopt));
+        assert!(policy.allows(CrossWorkstreamBoundary::RunExecution));
+
+        // Optional metadata allowed_boundaries narrows further.
+        body["allowed_boundaries"] = serde_json::json!(["discover", "read_content"]);
+        let (_grant, narrowed) = parse_grant_and_boundaries(body.clone()).unwrap();
+        assert!(narrowed.allows(CrossWorkstreamBoundary::Discover));
+        assert!(!narrowed.allows(CrossWorkstreamBoundary::ReadContent));
+        assert!(!narrowed.allows(CrossWorkstreamBoundary::Adopt));
+        assert!(!narrowed.allows(CrossWorkstreamBoundary::RunExecution));
+        assert!(narrowed.is_strictly_narrower_than(&policy));
+
+        // Unknown boundary string fails closed.
+        body["denied_boundaries"] = serde_json::json!(["unknown_boundary"]);
+        assert!(matches!(
+            parse_grant_and_boundaries(body),
+            Err(PgError::Forbidden)
+        ));
     }
 }

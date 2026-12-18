@@ -139,7 +139,7 @@ pub(super) async fn edge(
         "version_policy":cross.map(|p|json!(p.version_policy)).unwrap_or(json!("current_contract")),
         "review_assurance":mode,"required_version":null,"available_version":null,
         "adopted_version":null,"consumed_version":null,"adoption_valid":null,
-        "validity":"unavailable","reason":null,
+        "validity":"unavailable","reason":null,"invalidation_reason":null,
         "missing":{"provider_title":null,"required_version":null,"available_version":null,
             "adopted_version":null,"consumed_version":null}});
     let upstream = tx.query_opt("SELECT c.contract_hash,c.title,o.workstream_id
@@ -236,6 +236,7 @@ pub(super) async fn edge(
                         }
                     } else {
                         unavailable(&mut item, "adoption_invalid");
+                        item["invalidation_reason"] = json!("adoption_invalid");
                     }
                 }
                 Err(
@@ -245,23 +246,57 @@ pub(super) async fn edge(
                     | PgError::PreconditionsChanged
                     | PgError::MissingDependency,
                 ) => {
+                    use crate::cross_workstream_adoption::AdoptionInvalidationReason;
                     item["adoption_valid"] = json!(false);
-                    unavailable(&mut item, "adoption_unavailable");
-                    if readable
-                        && policy.version_policy == awr_core::DeliveryVersionPolicy::CurrentContract
-                        && export_contract_changed(
-                            tx,
-                            tenant,
-                            project,
-                            work,
-                            provider,
-                            &adoption,
-                            &upstream.as_ref().unwrap().get::<_, String>(0),
-                        )
-                        .await?
-                    {
-                        item["validity"] = json!("upstream_changed");
-                        item["reason"] = json!("upstream_contract_changed");
+                    let diagnosed = crate::cross_workstream_adoption::diagnose_invalidation(
+                        tx,
+                        tenant,
+                        project,
+                        &auth.snapshot,
+                        work,
+                        provider,
+                        policy,
+                        &adoption,
+                    )
+                    .await?;
+                    item["invalidation_reason"] = json!(diagnosed.as_str());
+                    match diagnosed {
+                        AdoptionInvalidationReason::ExportRevoked => {
+                            // Keep backwards-compatible reason="adoption_unavailable" while
+                            // surfacing exact invalidation_reason="export_revoked".
+                            unavailable(&mut item, "adoption_unavailable");
+                        }
+                        AdoptionInvalidationReason::UpstreamContractChanged => {
+                            if readable
+                                && policy.version_policy
+                                    == awr_core::DeliveryVersionPolicy::CurrentContract
+                                && export_contract_changed(
+                                    tx,
+                                    tenant,
+                                    project,
+                                    work,
+                                    provider,
+                                    &adoption,
+                                    &upstream.as_ref().unwrap().get::<_, String>(0),
+                                )
+                                .await?
+                            {
+                                item["validity"] = json!("upstream_changed");
+                                item["reason"] = json!("upstream_contract_changed");
+                            } else {
+                                unavailable(&mut item, "upstream_contract_changed");
+                            }
+                        }
+                        AdoptionInvalidationReason::UpstreamSelectionChanged => {
+                            unavailable(&mut item, "upstream_selection_changed");
+                        }
+                        AdoptionInvalidationReason::ArtifactUnavailable => {
+                            unavailable(&mut item, "artifact_unavailable");
+                        }
+                        AdoptionInvalidationReason::ReviewInvalidated
+                        | AdoptionInvalidationReason::AdoptionInvalid => {
+                            unavailable(&mut item, "adoption_unavailable");
+                        }
                     }
                 }
                 Err(error) => return Err(error),

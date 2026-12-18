@@ -50,6 +50,104 @@ fn token_id(token: &str) -> PgResult<&str> {
     Ok(parts[1])
 }
 
+/// Four independently verified cross-workstream authorization boundaries (§06):
+/// discover metadata, read approved artifact content, adopt an export, and run execution.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossWorkstreamBoundary {
+    Discover,
+    ReadContent,
+    Adopt,
+    RunExecution,
+}
+
+impl CrossWorkstreamBoundary {
+    pub const ALL: [Self; 4] = [
+        Self::Discover,
+        Self::ReadContent,
+        Self::Adopt,
+        Self::RunExecution,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Discover => "discover",
+            Self::ReadContent => "read_content",
+            Self::Adopt => "adopt",
+            Self::RunExecution => "run_execution",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "discover" => Some(Self::Discover),
+            "read_content" => Some(Self::ReadContent),
+            "adopt" => Some(Self::Adopt),
+            "run_execution" => Some(Self::RunExecution),
+            _ => None,
+        }
+    }
+
+    /// Map a workstream command operation to its cross-workstream boundary, if any.
+    pub(crate) fn for_command_op(op: &str) -> Option<Self> {
+        match op {
+            "delivery.adopt" => Some(Self::Adopt),
+            "execution.prepare" | "execution.start" => Some(Self::RunExecution),
+            _ => None,
+        }
+    }
+
+    /// Map a workstream query operation to its cross-workstream boundary, if any.
+    pub(crate) fn for_query_op(op: &str, has_export_id: bool) -> Option<Self> {
+        match op {
+            "delivery.exports" => Some(Self::Discover),
+            "artifact.content" | "artifact.segment" if has_export_id => Some(Self::ReadContent),
+            _ => None,
+        }
+    }
+}
+
+/// Optional per-boundary allow/deny policy constraints carried on a delegation
+/// or resolved authority. When `allowed_boundaries` is `None` and
+/// `denied_boundaries` is empty, existing role/grant/delegation rules govern unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CrossWorkstreamBoundaryPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_boundaries: Option<std::collections::BTreeSet<CrossWorkstreamBoundary>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub denied_boundaries: std::collections::BTreeSet<CrossWorkstreamBoundary>,
+}
+
+impl CrossWorkstreamBoundaryPolicy {
+    pub fn allows(&self, boundary: CrossWorkstreamBoundary) -> bool {
+        if self.denied_boundaries.contains(&boundary) {
+            return false;
+        }
+        self.allowed_boundaries
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&boundary))
+    }
+
+    pub fn effective_set(&self) -> std::collections::BTreeSet<CrossWorkstreamBoundary> {
+        CrossWorkstreamBoundary::ALL
+            .into_iter()
+            .filter(|b| self.allows(*b))
+            .collect()
+    }
+
+    pub fn is_subset_of(&self, parent: &Self) -> bool {
+        self.effective_set().is_subset(&parent.effective_set())
+    }
+
+    pub fn is_strictly_narrower_than(&self, parent: &Self) -> bool {
+        let child_set = self.effective_set();
+        let parent_set = parent.effective_set();
+        child_set.is_subset(&parent_set) && child_set.len() < parent_set.len()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ReaderAuthority {
     pub tenant_id: String,
@@ -83,6 +181,11 @@ pub(crate) struct ReaderAuthority {
     pub delegation_id: Option<String>,
     /// Transaction-local discovery candidates; never used for command admission.
     pub read_delegations: Option<Vec<crate::delegation_auth::ReadDelegation>>,
+    /// Transaction-local single-grant candidates covering the current command target.
+    /// Used only to check whether one covering grant allows both the action and boundary.
+    pub command_delegations: Option<Vec<crate::delegation_auth::ReadDelegation>>,
+    /// Fine-grained per-boundary cross-workstream constraints from the active delegation.
+    pub cross_workstream_boundaries: CrossWorkstreamBoundaryPolicy,
     /// Exact selector-free work.next visibility; never reusable command authority.
     pub navigation_read_scope: Option<NavigationReadScope>,
 }
@@ -510,6 +613,8 @@ async fn authenticate_reference(
         delegated_actions: delegation_required.then(std::collections::BTreeSet::new),
         delegation_id: None,
         read_delegations: None,
+        command_delegations: None,
+        cross_workstream_boundaries: CrossWorkstreamBoundaryPolicy::default(),
         navigation_read_scope: None,
     })
 }
@@ -881,6 +986,9 @@ pub(crate) fn authorize_command(
     ) {
         return Err(PgError::Forbidden);
     }
+    if let Some(boundary) = CrossWorkstreamBoundary::for_command_op(op) {
+        authorize_cross_workstream_boundary(auth, boundary, stream, work_id)?;
+    }
     // Neutral source/connector management follows its existing domain boundary:
     // management is not an ordinary developer write bit, including on replay.
     if required == DomainAuthority::ManageProject {
@@ -945,6 +1053,65 @@ pub(crate) fn authorize_command(
     }
 }
 
+/// Independently verify one of the four cross-workstream boundaries (§06):
+/// `Discover`, `ReadContent`, `Adopt`, and `RunExecution`.
+///
+/// Each boundary enforces both explicit per-boundary delegation constraints and
+/// the minimum live workstream/action authority for that stage, ensuring earlier
+/// stages never implicitly confer later stages.
+pub(crate) fn authorize_cross_workstream_boundary(
+    auth: &ReaderAuthority,
+    boundary: CrossWorkstreamBoundary,
+    stream: Id,
+    work_id: &str,
+) -> PgResult<()> {
+    let required_action = match boundary {
+        CrossWorkstreamBoundary::Discover | CrossWorkstreamBoundary::ReadContent => {
+            awr_team::Action::WorkRead
+        }
+        CrossWorkstreamBoundary::Adopt | CrossWorkstreamBoundary::RunExecution => {
+            awr_team::Action::ExecutionRequestAndReportOwn
+        }
+    };
+    let policy_allowed = if matches!(
+        boundary,
+        CrossWorkstreamBoundary::Adopt | CrossWorkstreamBoundary::RunExecution
+    ) && let Some(candidates) = &auth.command_delegations
+    {
+        // A single covering grant must authorize both the action and the requested boundary.
+        // Separate grants are never unioned into synthetic authority.
+        candidates
+            .iter()
+            .any(|candidate| candidate.permits_action_and_boundary(required_action, boundary))
+    } else {
+        auth.cross_workstream_boundaries.allows(boundary)
+    };
+    if !policy_allowed {
+        return Err(PgError::Forbidden);
+    }
+    auth.access
+        .authorize(&auth.catalog, stream, WorkstreamAction::Read)
+        .map_err(|_| PgError::Forbidden)?;
+    authorize_domain_action(auth, required_action, Some(stream), Some(work_id))?;
+    match boundary {
+        CrossWorkstreamBoundary::Discover | CrossWorkstreamBoundary::ReadContent => Ok(()),
+        CrossWorkstreamBoundary::Adopt => {
+            if !has_write(auth, stream) {
+                return Err(PgError::Forbidden);
+            }
+            Ok(())
+        }
+        CrossWorkstreamBoundary::RunExecution => {
+            if !has_write(auth, stream)
+                || !crate::delegation_auth::execution_side_effect_permitted(auth)
+            {
+                return Err(PgError::Forbidden);
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Shared read-side action gate (search/count/pagination/events/inspect).
 pub(crate) fn authorize_query(
     auth: &ReaderAuthority,
@@ -955,7 +1122,24 @@ pub(crate) fn authorize_query(
     let action = query_business_action(op).ok_or_else(|| {
         PgError::Unsupported(format!("unsupported workstream query capability: {op}"))
     })?;
-    authorize_domain_action(auth, action, stream, work_id)
+    authorize_domain_action(auth, action, stream, work_id)?;
+    if op == "delivery.exports" {
+        if !auth
+            .cross_workstream_boundaries
+            .allows(CrossWorkstreamBoundary::Discover)
+        {
+            return Err(PgError::Forbidden);
+        }
+        if let (Some(stream), Some(work)) = (stream, work_id) {
+            authorize_cross_workstream_boundary(
+                auth,
+                CrossWorkstreamBoundary::Discover,
+                stream,
+                work,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Capability metadata that makes `scope=main` historical semantics, old-client
@@ -970,6 +1154,7 @@ pub(crate) fn workstream_boundary_capabilities() -> serde_json::Value {
         "domain_entry_authorization": "shared_command_gate",
         "action_authorization": "tmcp_010_shared_decision",
         "delegation_action_intersection": "tmcp_030_ws016_intersect",
+        "cross_workstream_boundaries": CrossWorkstreamBoundary::ALL.map(CrossWorkstreamBoundary::as_str),
         "trusted_executor_upgrade": "never_from_product_roles",
         "delivery_routes": {"discover":"delivery.routes","configure":"delivery.route.configure",
             "reuse":"delivery.route.reuse","reuse_action":"work.assign",
@@ -1086,6 +1271,8 @@ mod tests {
             delegated_actions: None,
             delegation_id: None,
             read_delegations: None,
+            command_delegations: None,
+            cross_workstream_boundaries: CrossWorkstreamBoundaryPolicy::default(),
             navigation_read_scope: None,
         }
     }
@@ -1726,5 +1913,148 @@ mod tests {
             caps["permission_policy_version"],
             awr_team::PERMISSION_POLICY_VERSION
         );
+        assert_eq!(
+            caps["cross_workstream_boundaries"],
+            json!(["discover", "read_content", "adopt", "run_execution"])
+        );
+    }
+
+    #[test]
+    fn cross_workstream_boundaries_are_verified_independently() {
+        use std::collections::BTreeSet;
+        let base =
+            authority_with_role("worker", true, false, false, false, WorkstreamState::Active);
+        // Default unrestricted policy permits all 4 boundaries for a developer with write grant.
+        for boundary in CrossWorkstreamBoundary::ALL {
+            assert!(
+                authorize_cross_workstream_boundary(&base, boundary, id(1), "w").is_ok(),
+                "default policy should allow {boundary:?}"
+            );
+        }
+        // Reader can Discover and ReadContent, but never Adopt or RunExecution.
+        let reader = authority_with_role(
+            "reader",
+            false,
+            false,
+            false,
+            false,
+            WorkstreamState::Active,
+        );
+        assert!(
+            authorize_cross_workstream_boundary(
+                &reader,
+                CrossWorkstreamBoundary::Discover,
+                id(1),
+                "w"
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_cross_workstream_boundary(
+                &reader,
+                CrossWorkstreamBoundary::ReadContent,
+                id(1),
+                "w"
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            authorize_cross_workstream_boundary(
+                &reader,
+                CrossWorkstreamBoundary::Adopt,
+                id(1),
+                "w"
+            ),
+            Err(PgError::Forbidden)
+        ));
+        assert!(matches!(
+            authorize_cross_workstream_boundary(
+                &reader,
+                CrossWorkstreamBoundary::RunExecution,
+                id(1),
+                "w"
+            ),
+            Err(PgError::Forbidden)
+        ));
+
+        // Withholding each single boundary denies ONLY that boundary.
+        for withheld in CrossWorkstreamBoundary::ALL {
+            let mut auth = base.clone();
+            auth.cross_workstream_boundaries.denied_boundaries = BTreeSet::from([withheld]);
+            for boundary in CrossWorkstreamBoundary::ALL {
+                let res = authorize_cross_workstream_boundary(&auth, boundary, id(1), "w");
+                if boundary == withheld {
+                    assert!(
+                        matches!(res, Err(PgError::Forbidden)),
+                        "expected {boundary:?} to be denied"
+                    );
+                } else {
+                    assert!(
+                        res.is_ok(),
+                        "withholding {withheld:?} must not deny {boundary:?}"
+                    );
+                }
+            }
+        }
+
+        // Allow-list permits ONLY explicitly listed boundaries.
+        let mut discover_only = base.clone();
+        discover_only.cross_workstream_boundaries.allowed_boundaries =
+            Some(BTreeSet::from([CrossWorkstreamBoundary::Discover]));
+        assert!(
+            authorize_cross_workstream_boundary(
+                &discover_only,
+                CrossWorkstreamBoundary::Discover,
+                id(1),
+                "w"
+            )
+            .is_ok()
+        );
+        for other in [
+            CrossWorkstreamBoundary::ReadContent,
+            CrossWorkstreamBoundary::Adopt,
+            CrossWorkstreamBoundary::RunExecution,
+        ] {
+            assert!(matches!(
+                authorize_cross_workstream_boundary(&discover_only, other, id(1), "w"),
+                Err(PgError::Forbidden)
+            ));
+        }
+
+        // Denied Adopt blocks delivery.adopt while allowing execution.prepare (if RunExecution allowed),
+        // and denied RunExecution blocks execution.prepare/start while allowing delivery.adopt.
+        let mut adopt_only = base.clone();
+        adopt_only.cross_workstream_boundaries.denied_boundaries =
+            BTreeSet::from([CrossWorkstreamBoundary::RunExecution]);
+        assert!(
+            authorize_command(
+                &adopt_only,
+                id(1),
+                "w",
+                "delivery.adopt",
+                CommandAuthPhase::Admission
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            authorize_command(
+                &adopt_only,
+                id(1),
+                "w",
+                "execution.prepare",
+                CommandAuthPhase::Admission
+            ),
+            Err(PgError::Forbidden)
+        ));
+        assert!(matches!(
+            authorize_command(
+                &adopt_only,
+                id(1),
+                "w",
+                "execution.start",
+                CommandAuthPhase::Admission
+            ),
+            Err(PgError::Forbidden)
+        ));
     }
 }
