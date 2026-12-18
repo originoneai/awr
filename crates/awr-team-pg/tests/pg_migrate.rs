@@ -77,18 +77,18 @@ async fn schema71_durable_outbox_and_web_sessions_are_atomic_granted_and_rls_iso
     assert_eq!(rolled_back.get::<_, Option<String>>(1), None);
     assert_eq!(rolled_back.get::<_, Option<String>>(2), None);
 
-    // Idempotent upgrade to v71.
+    // Idempotent upgrade through v71 to current schema version.
     migrate(&admin).await.unwrap();
     migrate(&admin).await.unwrap();
     check_schema(&admin).await.unwrap();
-    assert_eq!(EXPECTED_SCHEMA_VERSION, 71);
+    assert!(EXPECTED_SCHEMA_VERSION >= 71);
     assert_eq!(
         admin
             .query_one("SELECT version FROM awr_team.schema_state", &[])
             .await
             .unwrap()
             .get::<_, i32>(0),
-        71
+        EXPECTED_SCHEMA_VERSION
     );
 
     // Both tables enforce RLS and FORCE ROW LEVEL SECURITY.

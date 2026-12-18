@@ -355,6 +355,21 @@ async fn inspect_recovery_guidance_keeps_missing_unknown_and_receipts_identity_b
     assert_eq!(rejected["data"]["action_guidance"], *guidance);
     assert_eq!(counts(&admin).await, before);
     admin.batch_execute("UPDATE awr_team.workstream_snapshot_ownership SET ownership_version=2 WHERE work_id='a'").await.unwrap();
+    let historical = store.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
+    assert_eq!(historical["data"]["state"], "committed");
+    assert_eq!(historical["data"]["ownership_matches_current"], false);
+    assert_eq!(historical["data"]["epoch_matches_current"], true);
+    assert_eq!(historical["data"]["replayable_by_caller"], true);
+    assert_eq!(historical["data"]["receipt"]["request_id"], "lost");
+    // Moving the work item to a different workstream still denies historical
+    // receipt inspection because strict workstream authority is preserved.
+    admin
+        .execute(
+            "UPDATE awr_team.workstream_snapshot_ownership SET workstream_id=$1 WHERE work_id='a'",
+            &[&awr_core::Id::from(2).to_string()],
+        )
+        .await
+        .unwrap();
     assert!(matches!(
         store.query(TENANT, PROJECT, A, q).await,
         Err(PgError::Forbidden)

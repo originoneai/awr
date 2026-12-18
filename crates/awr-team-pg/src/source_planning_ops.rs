@@ -316,7 +316,12 @@ pub(crate) async fn read_planning_command_receipt(
     bind_workstream_scope(tx, tenant_id, project_id).await?;
     let row = tx
         .query_opt(
-            "SELECT op, request_hash, actor_id, client_id, result_json, created_at::text, status
+            "SELECT op, request_hash, actor_id, client_id, result_json, created_at::text, status,
+                    (expires_at IS NOT NULL AND expires_at <= clock_timestamp()),
+                    CASE WHEN expires_at IS NOT NULL
+                         THEN (extract(epoch FROM expires_at) * 1000)::bigint
+                         ELSE NULL
+                    END
          FROM awr_team.planning_command_receipts
          WHERE tenant_id=$1 AND project_id=$2 AND request_id=$3",
             &[&tenant_id, &project_id, &request_id],
@@ -367,7 +372,7 @@ pub(crate) async fn read_planning_command_receipt(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    crate::delegation_auth::authorize_planning_outcome(
+    let visibility = crate::delegation_auth::authorize_planning_outcome(
         tx,
         auth,
         project_id,
@@ -381,8 +386,37 @@ pub(crate) async fn read_planning_command_receipt(
     let Some(row) = row else {
         return Ok(None);
     };
-    let completed = row.get::<_, String>(6) == "completed";
-    if row.get::<_, String>(0) == "planning.activate" {
+    let expired: bool = row.get(7);
+    if expired {
+        let expired_at_unix_ms = row.get::<_, Option<i64>>(8).unwrap_or(0);
+        return Ok(Some(json!({
+            "protocol": RECEIPT_PROTOCOL,
+            "request_id": request_id,
+            "state": "expired",
+            "expired_at_unix_ms": expired_at_unix_ms,
+            "already_recorded": false,
+            "result": null,
+            "retry": "manual_verification_required",
+            "next_step": "this planning receipt has expired; verify authoritative planning state manually instead of replaying blindly"
+        })));
+    }
+    let op: String = row.get(0);
+    let status: String = row.get(6);
+    let completed = status == "completed";
+    if visibility == crate::delegation_auth::PlanningOutcomeVisibility::SamePersonMinimal {
+        return Ok(Some(json!({
+            "protocol": RECEIPT_PROTOCOL,
+            "request_id": request_id,
+            "op": op,
+            "status": status,
+            "state": if completed { "committed_by_other_client" } else { "reserved_by_other_client" },
+            "already_recorded": completed,
+            "replayable_by_caller": false,
+            "result": null,
+            "next_step": "this planning request belongs to another client of your member account; verify authoritative planning state rather than replaying"
+        })));
+    }
+    if op == "planning.activate" {
         let outcome =
             super::writeback::journal::outcome_in_tx(tx, tenant_id, project_id, request_id).await?;
         if let Some(outcome) = outcome {
@@ -647,8 +681,9 @@ impl SourceStore {
             .execute(
                 "INSERT INTO awr_team.planning_command_receipts(
                     tenant_id, project_id, request_id, op, request_hash,
-                    actor_id, client_id, status, result_json)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,'reserved',$8)",
+                    actor_id, client_id, status, result_json, expires_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,'reserved',$8,
+                    clock_timestamp() + ($9::bigint * interval '1 second'))",
                 &[
                     &tenant_id,
                     &project_id,
@@ -658,6 +693,7 @@ impl SourceStore {
                     &auth.actor_id,
                     &auth.client_id,
                     &placeholder,
+                    &crate::workstream_command::RECEIPT_RETENTION_SECONDS,
                 ],
             )
             .await

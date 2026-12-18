@@ -91,6 +91,9 @@ pub(crate) const COMMANDS: &[&str] = &[
     "delivery.integration.reject_prepared",
 ];
 pub(crate) const RECEIPT_PROTOCOL: &str = "awr-team-workstream-command-v1";
+const PROJECT_UPDATE_PROTOCOL: &str = "awr-team-project-update-v1";
+/// Default retention window (7 days) for stored operation and planning receipts.
+pub const RECEIPT_RETENTION_SECONDS: i64 = 7 * 86_400;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -616,12 +619,9 @@ impl WorkstreamCommandStore {
             &command.op,
             CommandAuthPhase::Admission,
         )?;
-        if auth.epoch != command.coordinator_epoch {
-            return Err(PgError::EpochChanged);
-        }
-        if ownership != version(&command.expected_ownership_version)? {
-            return Err(PgError::PreconditionsChanged);
-        }
+        // Check idempotent replay BEFORE failing on epoch or ownership drift so
+        // an exact retry after disconnect recovers the original committed receipt
+        // instead of spuriously failing with stale preconditions.
         let request_hash = awr_team::request_hash(&json!({"protocol":RECEIPT_PROTOCOL,
             "tenant":tenant,"project":project,"actor":auth.actor_id,"client":auth.client_id,"command":command}))
             .map_err(|_| invalid())?;
@@ -630,19 +630,21 @@ impl WorkstreamCommandStore {
                 return Err(PgError::IdempotencyConflict);
             }
             let result: Value = row.get(1);
-            check_receipt(
-                &result,
-                &auth,
-                &command.work_id,
-                &stream.to_string(),
-                ownership,
-            )?;
+            check_receipt_scope(&result, &command.work_id, &stream.to_string())?;
+            let epoch_matches_current = result["coordinator_epoch"] == auth.epoch;
+            let ownership_matches_current = result["ownership_version"] == ownership.to_string();
             let responsibility = task_intake::view(
                 &crate::responsibility::current(&tx, tenant, project, &command.work_id).await?,
             );
             tx.commit().await?;
-            let mut response = json!({"replayed":true,"receipt":result,
-                "current_responsibility":responsibility,"execution_authorized":false});
+            let mut response = json!({
+                "replayed": true,
+                "receipt": result,
+                "epoch_matches_current": epoch_matches_current,
+                "ownership_matches_current": ownership_matches_current,
+                "current_responsibility": responsibility,
+                "execution_authorized": false
+            });
             if matches!(
                 command.op.as_str(),
                 "task.accept_assignment" | "task.claim_available"
@@ -660,6 +662,12 @@ impl WorkstreamCommandStore {
                 );
             }
             return Ok(response);
+        }
+        if auth.epoch != command.coordinator_epoch {
+            return Err(PgError::EpochChanged);
+        }
+        if ownership != version(&command.expected_ownership_version)? {
+            return Err(PgError::PreconditionsChanged);
         }
         if auth.project_status != "active" {
             return Err(PgError::ProjectNotAvailable);
@@ -874,9 +882,27 @@ impl WorkstreamCommandStore {
                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
                 &[&tenant,&project,&crate::tx::new_id(),&next,&(index as i32),&kind,&auth.actor_id,&command.work_id,&payload,&stream.to_string()]).await?;
         }
-        tx.execute("INSERT INTO awr_team.operations(tenant_id,project_id,id,actor_id,client_id,request_id,op,request_hash,state,committed_project_revision,result_json)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,'committed',$9,$10)",
-            &[&tenant,&project,&crate::tx::new_id(),&auth.actor_id,&auth.client_id,&command.request_id,&command.op,&request_hash,&next,&receipt]).await?;
+        let author_person_id =
+            crate::delegation_auth::resolve_verified_person_id(&tx, tenant, project, &auth).await?;
+        tx.execute(
+            "INSERT INTO awr_team.operations(tenant_id,project_id,id,actor_id,client_id,request_id,op,request_hash,state,committed_project_revision,result_json,expires_at,author_person_id)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,'committed',$9,$10,clock_timestamp() + ($11::bigint * interval '1 second'),$12)",
+            &[
+                &tenant,
+                &project,
+                &crate::tx::new_id(),
+                &auth.actor_id,
+                &auth.client_id,
+                &command.request_id,
+                &command.op,
+                &request_hash,
+                &next,
+                &receipt,
+                &RECEIPT_RETENTION_SECONDS,
+                &author_person_id,
+            ],
+        )
+        .await?;
         // Delivery/review ops audit belongs in THIS transaction (authenticated MCP
         // path), not only ReviewStore entrypoints — TMCP-040 CR on PR #134.
         record_command_delivery_ops_audit(&tx, tenant, project, &auth, &command, stream, &data)
@@ -1147,27 +1173,62 @@ async fn operation(
     auth: &ReaderAuthority,
     request: &str,
 ) -> PgResult<Option<tokio_postgres::Row>> {
-    Ok(tx.query_opt("SELECT request_hash,result_json,state FROM awr_team.operations WHERE tenant_id=$1 AND project_id=$2
-        AND actor_id=$3 AND client_id=$4 AND request_id=$5",
-        &[&tenant,&project,&auth.actor_id,&auth.client_id,&request]).await?)
+    Ok(tx
+        .query_opt(
+            "SELECT request_hash,result_json,state,
+                    (expires_at IS NOT NULL AND expires_at <= clock_timestamp()),
+                    CASE WHEN expires_at IS NOT NULL
+                         THEN (extract(epoch FROM expires_at) * 1000)::bigint
+                         ELSE NULL
+                    END
+             FROM awr_team.operations
+             WHERE tenant_id=$1 AND project_id=$2
+               AND actor_id=$3 AND client_id=$4 AND request_id=$5",
+            &[&tenant, &project, &auth.actor_id, &auth.client_id, &request],
+        )
+        .await?)
 }
-fn check_receipt(
-    result: &Value,
-    auth: &ReaderAuthority,
-    work: &str,
-    stream: &str,
-    ownership: i64,
-) -> PgResult<()> {
+
+fn check_receipt_scope(result: &Value, work: &str, stream: &str) -> PgResult<()> {
     if result["protocol"] != RECEIPT_PROTOCOL
         || result["work_id"] != work
         || result["workstream_id"] != stream
-        || result["ownership_version"] != ownership.to_string()
-        || result["coordinator_epoch"] != auth.epoch
     {
         return Err(PgError::Forbidden);
     }
     Ok(())
 }
+
+fn expired_inspect_response(request: &str, expired_at_unix_ms: i64) -> Value {
+    json!({
+        "state": "expired",
+        "request_id": request,
+        "expired_at_unix_ms": expired_at_unix_ms,
+        "retry": "manual_verification_required",
+        "action_guidance": {
+            "when": "The stored receipt has passed its retention expiry window.",
+            "because": "Expired receipts cannot establish whether a blind replay is still safe.",
+            "action": "Verify the current authoritative project or work state manually (for example via work.prepare, work.snapshot, or updates.list) instead of replaying blindly.",
+            "recheck_on": "Manual inspection of current authoritative state."
+        }
+    })
+}
+
+fn unknown_inspect_response(request: &str) -> Value {
+    // Absence is not proof that a timed-out concurrent command cannot commit.
+    json!({
+        "state": "unknown",
+        "request_id": request,
+        "retry": "conditional",
+        "action_guidance": {
+            "when": "The original response is missing or uncertain; a known rejection does not qualify.",
+            "because": "No committed receipt is visible, but an in-flight command may still commit.",
+            "action": "Retry only the same request_id and payload. For an explicit input rejection, inspect current state and correct the request instead. Never repeat external effects.",
+            "recheck_on": "Original command result, contract or authority changes."
+        }
+    })
+}
+
 pub(crate) async fn inspect(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -1183,18 +1244,124 @@ pub(crate) async fn inspect(
             return Err(PgError::Forbidden);
         }
         let receipt: Value = row.get(1);
-        check_receipt(&receipt, auth, work, stream, ownership)?;
-        Ok(json!({"state":"committed","receipt":receipt}))
-    } else {
-        // Absence is not proof that a timed-out concurrent command cannot commit.
-        Ok(
-            json!({"state":"unknown","request_id":request,"retry":"conditional",
-            "action_guidance":{
-                "when":"The original response is missing or uncertain; a known rejection does not qualify.",
-                "because":"No committed receipt is visible, but an in-flight command may still commit.",
-                "action":"Retry only the same request_id and payload. For an explicit input rejection, inspect current state and correct the request instead. Never repeat external effects.",
-                "recheck_on":"Original command result, contract or authority changes."
-            }}),
-        )
+        check_receipt_scope(&receipt, work, stream)?;
+        let expired: bool = row.get(3);
+        if expired {
+            let expired_at_unix_ms = row.get::<_, Option<i64>>(4).unwrap_or(0);
+            return Ok(expired_inspect_response(request, expired_at_unix_ms));
+        }
+        let epoch_matches_current = receipt["coordinator_epoch"] == auth.epoch;
+        let ownership_matches_current = receipt["ownership_version"] == ownership.to_string();
+        return Ok(json!({
+            "state": "committed",
+            "receipt": receipt,
+            "epoch_matches_current": epoch_matches_current,
+            "ownership_matches_current": ownership_matches_current,
+            "replayable_by_caller": true
+        }));
     }
+    // Same-member cross-client minimal inspection: only when the authenticated
+    // caller resolves to an active verified person_id and already holds live read
+    // authority on the workstream. Never disclose private payloads or cross-person rows.
+    if let Some(person_id) =
+        crate::delegation_auth::resolve_verified_person_id(tx, tenant, project, auth).await?
+    {
+        if let Some(row) = tx
+            .query_opt(
+                "SELECT op, committed_project_revision, result_json,
+                        (expires_at IS NOT NULL AND expires_at <= clock_timestamp()),
+                        CASE WHEN expires_at IS NOT NULL
+                             THEN (extract(epoch FROM expires_at) * 1000)::bigint
+                             ELSE NULL
+                        END
+                 FROM awr_team.operations
+                 WHERE tenant_id=$1 AND project_id=$2
+                   AND author_person_id=$3 AND request_id=$4
+                   AND state='committed'
+                   AND result_json->>'protocol'=$5
+                   AND result_json->>'work_id'=$6
+                   AND result_json->>'workstream_id'=$7
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT 1",
+                &[
+                    &tenant,
+                    &project,
+                    &person_id,
+                    &request,
+                    &RECEIPT_PROTOCOL,
+                    &work,
+                    &stream,
+                ],
+            )
+            .await?
+        {
+            let expired: bool = row.get(3);
+            if expired {
+                let expired_at_unix_ms = row.get::<_, Option<i64>>(4).unwrap_or(0);
+                return Ok(expired_inspect_response(request, expired_at_unix_ms));
+            }
+            let op: String = row.get(0);
+            let committed_project_revision: Option<i64> = row.get(1);
+            let result: Value = row.get(2);
+            let epoch_matches_current = result["coordinator_epoch"] == auth.epoch;
+            let ownership_matches_current = result["ownership_version"] == ownership.to_string();
+            return Ok(json!({
+                "state": "committed_by_other_client",
+                "request_id": request,
+                "op": op,
+                "work_id": work,
+                "committed_project_revision": committed_project_revision.map(|r| r.to_string()),
+                "epoch_matches_current": epoch_matches_current,
+                "ownership_matches_current": ownership_matches_current,
+                "replayable_by_caller": false
+            }));
+        }
+    }
+    Ok(unknown_inspect_response(request))
+}
+
+/// Inspect a project-level command receipt (such as `update.record`) without a
+/// `work_id` selector. Strictly confined to the originating `(actor_id, client_id)`
+/// and refuses work-scoped receipts so omitting `work_id` cannot bypass work auth.
+pub(crate) async fn inspect_project_command(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    request: &str,
+) -> PgResult<Value> {
+    if let Some(row) = operation(tx, tenant, project, auth, request).await? {
+        if row.get::<_, String>(2) != "committed" {
+            return Err(PgError::Forbidden);
+        }
+        let receipt: Value = row.get(1);
+        let is_project_command = receipt["protocol"] == PROJECT_UPDATE_PROTOCOL
+            || (receipt["protocol"] == RECEIPT_PROTOCOL
+                && receipt
+                    .get("work_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty());
+        if !is_project_command {
+            return Err(PgError::Forbidden);
+        }
+        let expired: bool = row.get(3);
+        if expired {
+            let expired_at_unix_ms = row.get::<_, Option<i64>>(4).unwrap_or(0);
+            return Ok(expired_inspect_response(request, expired_at_unix_ms));
+        }
+        let epoch_matches_current = receipt
+            .get("coordinator_epoch")
+            .and_then(Value::as_str)
+            .map(|epoch| epoch == auth.epoch)
+            .unwrap_or(true);
+        return Ok(json!({
+            "state": "committed",
+            "receipt": receipt,
+            "epoch_matches_current": epoch_matches_current,
+            "ownership_matches_current": true,
+            "replayable_by_caller": true
+        }));
+    }
+    Ok(unknown_inspect_response(request))
 }

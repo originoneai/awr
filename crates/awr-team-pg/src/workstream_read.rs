@@ -194,7 +194,6 @@ impl WorkstreamQuery {
         "work.snapshot",
         "work.observe",
         "work.recovery",
-        "command.inspect",
         "claim.inspect",
         "execution.inspect",
         "handoff.inspect",
@@ -214,6 +213,7 @@ impl WorkstreamQuery {
     pub(crate) fn supports_session_selection(&self) -> bool {
         self.op == "session.inspect"
             || self.op == "events.list"
+            || self.op == "command.inspect"
             || Self::WORK_SELECTION_OPERATIONS.contains(&self.op.as_str())
     }
     /// Maximum explicit raw-byte budget for stored artifact reads and encodings.
@@ -612,6 +612,13 @@ impl WorkstreamQuery {
         if exact_work && self.work_id.is_none() {
             return Err(PgError::query_field("work_id", "required"));
         }
+        if self.op == "command.inspect"
+            && self.workstream_id.is_some()
+            && self.work_id.is_none()
+            && self.session_id.is_none()
+        {
+            return Err(PgError::query_field("work_id", "work_selection"));
+        }
         if Self::WORK_SELECTION_OPERATIONS.contains(&self.op.as_str())
             && self.work_id.is_none()
             && self.session_id.is_none()
@@ -963,6 +970,31 @@ mod input_guidance_tests {
             claimed_selectors, 1,
             "claim.inspect appears exactly once in the shared set"
         );
+    }
+
+    #[test]
+    fn command_inspect_allows_workless_project_scope_but_rejects_workstream_only() {
+        for input in [
+            json!({"protocol_version":1,"op":"command.inspect","request_id":"upd-1"}),
+            json!({"protocol_version":1,"op":"command.inspect","request_id":"req-1","work_id":"work"}),
+            json!({"protocol_version":1,"op":"command.inspect","request_id":"req-1","session_id":"session"}),
+            json!({"protocol_version":1,"op":"command.inspect","request_id":"req-1","work_id":"work","session_id":"session"}),
+        ] {
+            let q: WorkstreamQuery = serde_json::from_value(input.clone()).unwrap();
+            assert!(q.validate().is_ok(), "{input}");
+        }
+        let stream_only: WorkstreamQuery = serde_json::from_value(json!({
+            "protocol_version":1,"op":"command.inspect","request_id":"req-1",
+            "workstream_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        }))
+        .unwrap();
+        let detail = stream_only
+            .validate()
+            .unwrap_err()
+            .query_input_diagnostic()
+            .unwrap();
+        assert_eq!(detail["invalid_field"], "/work_id");
+        assert_eq!(detail["constraint"], "required_selection");
     }
 
     #[test]
@@ -1596,34 +1628,35 @@ pub(crate) async fn session_binding(
 
 type BoxReadFuture<'a> = Pin<Box<dyn Future<Output = PgResult<Value>> + Send + 'a>>;
 
-fn is_unscoped_read_op(op: &str) -> bool {
-    matches!(
-        op,
-        "work.next"
-            | "work.inbox"
-            | "planning.candidates"
-            | "sources.inspect"
-            | "documents.list"
-            | "document.history"
-            | "lessons.list"
-            | "decisions.list"
-            | "updates.list"
-            | "update.inspect"
-            | "usage.summary"
-            | "goals.list"
-            | "goal.inspect"
-            | "dependencies.list"
-            | "review.queue"
-            | "review.rounds.list"
-            | "team.reviewers"
-            | "approvals.list"
-            | "handoff.list"
-            | "audit.requests"
-            | "audit.development"
-            | "capabilities"
-            | "workstreams.list"
-            | "source.content"
-    )
+fn is_unscoped_read_op(q: &WorkstreamQuery) -> bool {
+    (q.op == "command.inspect" && q.work_id.is_none() && q.session_id.is_none())
+        || matches!(
+            q.op.as_str(),
+            "work.next"
+                | "work.inbox"
+                | "planning.candidates"
+                | "sources.inspect"
+                | "documents.list"
+                | "document.history"
+                | "lessons.list"
+                | "decisions.list"
+                | "updates.list"
+                | "update.inspect"
+                | "usage.summary"
+                | "goals.list"
+                | "goal.inspect"
+                | "dependencies.list"
+                | "review.queue"
+                | "review.rounds.list"
+                | "team.reviewers"
+                | "approvals.list"
+                | "handoff.list"
+                | "audit.requests"
+                | "audit.development"
+                | "capabilities"
+                | "workstreams.list"
+                | "source.content"
+        )
 }
 
 pub(crate) async fn read(
@@ -1648,7 +1681,7 @@ pub(crate) async fn read(
     // Keep unrelated read branches (including document.history and capabilities)
     // off the shared dispatch stack so nested handoff/checkpoint work.prepare
     // reads stay well within the default thread stack budget.
-    if is_unscoped_read_op(&q.op) {
+    if is_unscoped_read_op(q) {
         return read_unscoped_op(tx, tenant, project, auth, directory_auth, q).await;
     }
     let mut selection = WorkstreamSelection {
@@ -1748,6 +1781,23 @@ fn read_unscoped_op<'a>(
         }
         if matches!(q.op.as_str(), "audit.requests" | "audit.development") {
             return activity::read(tx, tenant, project, auth, directory_auth, q).await;
+        }
+        if q.op == "command.inspect" {
+            let request_id = q.request_id.as_deref().ok_or(PgError::Forbidden)?;
+            let data = crate::workstream_command::inspect_project_command(
+                tx, tenant, project, auth, request_id,
+            )
+            .await?;
+            return Ok(json!({
+                "protocol_version": 1,
+                "scope_id": "main",
+                "selection_basis": "project",
+                "coordinator_epoch": auth.epoch,
+                "project_status": auth.project_status,
+                "source_snapshot_id": auth.snapshot,
+                "project_revision": auth.revision.to_string(),
+                "data": data
+            }));
         }
         if q.op == "capabilities" {
             let identity = navigation::identity_with_person(tx, tenant, project, auth).await?;
@@ -2034,6 +2084,14 @@ fn capabilities_response(identity: Value) -> Value {
         .collect();
     caps["business_role_presets"]["action_ceilings"] = Value::Object(ceilings);
     caps["project_entry"] = json!("work.next");
+    caps["receipt_contract"] = json!({
+        "version": 2,
+        "command_status_query": "command.inspect",
+        "retention_seconds": crate::workstream_command::RECEIPT_RETENTION_SECONDS,
+        "historical_receipt_inspection": true,
+        "same_member_cross_client_minimal_inspect": true,
+        "workless_project_command_inspect": true
+    });
     // WS-014: explicit scope=main / old-client / local-file boundaries.
     if let Some(obj) = caps.as_object_mut() {
         obj.extend(

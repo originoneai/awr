@@ -255,8 +255,70 @@ fn install_delegation(auth: &mut ReaderAuthority, chosen: Option<&ReadDelegation
     );
 }
 
-/// Project inspection stays explicit. A scoped proposer may recover only its
-/// own suggestion receipt, under one current grant covering all affected work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlanningOutcomeVisibility {
+    /// Originating `(actor_id, client_id)` or absent receipt.
+    Full,
+    /// Different client of the same verified active person; return a minimal
+    /// redacted summary without private payload details.
+    SamePersonMinimal,
+}
+
+/// Resolve the caller's verified active `person_id` without creating person rows.
+/// Agents with a covering delegation use that delegation's live person binding;
+/// humans and unbound queries require an unambiguous active person record.
+pub(crate) async fn resolve_verified_person_id(
+    tx: &tokio_postgres::Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    auth: &ReaderAuthority,
+) -> PgResult<Option<String>> {
+    if let Some(id) = auth.delegation_id.as_deref() {
+        let Some(row) = tx
+            .query_opt(
+                "SELECT body_json FROM awr_team.agent_authorizations
+                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND status='active'
+                 FOR SHARE",
+                &[&tenant_id, &project_id, &id],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let grant: AgentAuthorization =
+            serde_json::from_value(row.get(0)).map_err(|_| PgError::Forbidden)?;
+        if grant.subject_id != auth.actor_id || grant.client_id != auth.client_id {
+            return Ok(None);
+        }
+        if !live_person_binding_covers(tx, tenant_id, project_id, &grant, &auth.actor_id).await? {
+            return Ok(None);
+        }
+        return Ok(Some(grant.responsible_person_id.as_str().to_owned()));
+    }
+    resolve_verified_actor_person_id(tx, tenant_id, project_id, &auth.actor_id).await
+}
+
+/// Resolve a recorded actor's unambiguous active `person_id` (read-only).
+pub(crate) async fn resolve_verified_actor_person_id(
+    tx: &tokio_postgres::Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    actor_id: &str,
+) -> PgResult<Option<String>> {
+    let actor_ids = [actor_id.to_owned()];
+    let people = crate::review::resolve_person_ids(tx, tenant_id, project_id, &actor_ids).await?;
+    Ok(people
+        .get(actor_id)
+        .and_then(|person| person.active_person())
+        .map(|(person_id, _)| person_id.to_owned()))
+}
+
+/// Project inspection stays explicit. Full receipt details are restricted to the
+/// originating `(actor_id, client_id)`; another client of the same verified active
+/// person with project-wide authority gets only a minimal redacted summary, and
+/// unrelated identities are denied even if they hold project-wide `WorkRead`.
+/// A scoped proposer may recover only its own suggestion receipt, under one
+/// current grant covering all affected work.
 pub(crate) async fn authorize_planning_outcome(
     tx: &tokio_postgres::Transaction<'_>,
     auth: &mut ReaderAuthority,
@@ -264,7 +326,7 @@ pub(crate) async fn authorize_planning_outcome(
     receipt_identity: Option<(&str, &str, &str)>,
     affected_work_keys: Option<&[String]>,
     now_ms: i64,
-) -> PgResult<()> {
+) -> PgResult<PlanningOutcomeVisibility> {
     let actions = [
         Action::PlanningPropose,
         Action::PlanningEditDraft,
@@ -272,94 +334,128 @@ pub(crate) async fn authorize_planning_outcome(
         Action::PlanningPublish,
         Action::WorkRead,
     ];
-    if !actor_requires_explicit_delegation(&auth.actor_kind) {
-        return actions
+    let project_authorized = if !actor_requires_explicit_delegation(&auth.actor_kind) {
+        actions
             .iter()
             .find_map(|action| {
                 crate::workstream_auth::authorize_domain_action(auth, *action, None, None).ok()
             })
-            .ok_or(PgError::Forbidden);
-    }
-    let candidates = effective_delegations(tx, auth, project_id, None, now_ms).await?;
-    if let Some(candidate) = candidates.iter().find(|candidate| {
-        matches!(
-            candidate.grant.scope,
-            awr_core::AuthorizationScope::Project { .. }
-        ) && actions
-            .iter()
-            .any(|action| candidate.actions.contains(action))
-    }) {
-        install_delegation(auth, Some(candidate));
-        let action = actions
-            .iter()
-            .find(|action| candidate.actions.contains(action))
-            .unwrap();
-        return crate::workstream_auth::authorize_domain_action(auth, *action, None, None);
-    }
-    let mut tasks = Vec::new();
-    if let Some((op, actor, client)) = receipt_identity {
-        if op != "planning.propose" || actor != auth.actor_id || client != auth.client_id {
-            return Err(PgError::Forbidden);
-        }
-        let keys = affected_work_keys.ok_or(PgError::Forbidden)?;
-        if keys.is_empty() || keys.len() > 256 {
-            return Err(PgError::Forbidden);
-        }
-        for work in keys.iter().collect::<BTreeSet<_>>() {
-            let row = tx
-                .query_opt(
-                    "SELECT s.workstream_id FROM awr_team.workstream_snapshot_ownership s
-                 JOIN awr_team.workstream_ownership o
-                   ON o.tenant_id=s.tenant_id AND o.project_id=s.project_id
-                  AND o.work_id=s.work_id AND o.workstream_id=s.workstream_id
-                  AND o.ownership_version=s.ownership_version
-                 WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.snapshot_id=$3
-                   AND s.scope_id='main' AND s.work_id=$4 FOR SHARE OF o",
-                    &[&auth.tenant_id, &project_id, &auth.snapshot, &work.as_str()],
-                )
-                .await?
-                .ok_or(PgError::Forbidden)?;
-            let stream: awr_core::Id = row
-                .get::<_, String>(0)
-                .parse()
-                .map_err(|_| PgError::Forbidden)?;
-            auth.access
-                .authorize(&auth.catalog, stream, awr_core::WorkstreamAction::Read)
-                .map_err(|_| PgError::Forbidden)?;
-            tasks.push((work, stream));
-        }
-    }
-    let chosen = candidates
-        .iter()
-        .find(|candidate| {
-            candidate.actions.contains(&Action::PlanningPropose)
-                && tasks.iter().all(|(work, stream)| {
-                    candidate
-                        .grant
-                        .covers_task(project_id, work, Some(&stream.to_string()))
+            .ok_or(PgError::Forbidden)?;
+        true
+    } else {
+        let candidates = effective_delegations(tx, auth, project_id, None, now_ms).await?;
+        if let Some(candidate) = candidates.iter().find(|candidate| {
+            matches!(
+                candidate.grant.scope,
+                awr_core::AuthorizationScope::Project { .. }
+            ) && actions
+                .iter()
+                .any(|action| candidate.actions.contains(action))
+        }) {
+            install_delegation(auth, Some(candidate));
+            let action = actions
+                .iter()
+                .find(|action| candidate.actions.contains(action))
+                .unwrap();
+            crate::workstream_auth::authorize_domain_action(auth, *action, None, None)?;
+            true
+        } else {
+            let mut tasks = Vec::new();
+            if let Some((op, actor, client)) = receipt_identity {
+                if op != "planning.propose" || actor != auth.actor_id || client != auth.client_id {
+                    return Err(PgError::Forbidden);
+                }
+                let keys = affected_work_keys.ok_or(PgError::Forbidden)?;
+                if keys.is_empty() || keys.len() > 256 {
+                    return Err(PgError::Forbidden);
+                }
+                for work in keys.iter().collect::<BTreeSet<_>>() {
+                    let row = tx
+                        .query_opt(
+                            "SELECT s.workstream_id FROM awr_team.workstream_snapshot_ownership s
+                         JOIN awr_team.workstream_ownership o
+                           ON o.tenant_id=s.tenant_id AND o.project_id=s.project_id
+                          AND o.work_id=s.work_id AND o.workstream_id=s.workstream_id
+                          AND o.ownership_version=s.ownership_version
+                         WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.snapshot_id=$3
+                           AND s.scope_id='main' AND s.work_id=$4 FOR SHARE OF o",
+                            &[&auth.tenant_id, &project_id, &auth.snapshot, &work.as_str()],
+                        )
+                        .await?
+                        .ok_or(PgError::Forbidden)?;
+                    let stream: awr_core::Id = row
+                        .get::<_, String>(0)
+                        .parse()
+                        .map_err(|_| PgError::Forbidden)?;
+                    auth.access
+                        .authorize(&auth.catalog, stream, awr_core::WorkstreamAction::Read)
+                        .map_err(|_| PgError::Forbidden)?;
+                    tasks.push((work, stream));
+                }
+            }
+            let chosen = candidates
+                .iter()
+                .find(|candidate| {
+                    candidate.actions.contains(&Action::PlanningPropose)
+                        && tasks.iter().all(|(work, stream)| {
+                            candidate
+                                .grant
+                                .covers_task(project_id, work, Some(&stream.to_string()))
+                        })
                 })
-        })
-        .ok_or(PgError::Forbidden)?;
-    install_delegation(auth, Some(chosen));
-    if tasks.is_empty() {
-        // A missing receipt is unknown, never permission to execute or to
-        // inspect another caller's request. No request body is exposed.
-        return crate::workstream_auth::authorize_domain_action(
-            auth,
-            Action::PlanningPropose,
-            None,
-            None,
-        );
+                .ok_or(PgError::Forbidden)?;
+            install_delegation(auth, Some(chosen));
+            if tasks.is_empty() {
+                // A missing receipt is unknown, never permission to execute or to
+                // inspect another caller's request. No request body is exposed.
+                crate::workstream_auth::authorize_domain_action(
+                    auth,
+                    Action::PlanningPropose,
+                    None,
+                    None,
+                )?;
+                return Ok(PlanningOutcomeVisibility::Full);
+            }
+            for (work, stream) in tasks {
+                crate::workstream_auth::authorize_domain_action(
+                    auth,
+                    Action::PlanningPropose,
+                    Some(stream),
+                    Some(work),
+                )?;
+            }
+            return Ok(PlanningOutcomeVisibility::Full);
+        }
+    };
+    debug_assert!(project_authorized);
+    let Some((_, actor, client)) = receipt_identity else {
+        return Ok(PlanningOutcomeVisibility::Full);
+    };
+    if actor == auth.actor_id && client == auth.client_id {
+        return Ok(PlanningOutcomeVisibility::Full);
     }
-    for (work, stream) in tasks {
-        crate::workstream_auth::authorize_domain_action(
-            auth,
-            Action::PlanningPropose,
-            Some(stream),
-            Some(work),
-        )?;
+    let caller_person = resolve_verified_person_id(tx, &auth.tenant_id, project_id, auth).await?;
+    let receipt_person =
+        resolve_verified_actor_person_id(tx, &auth.tenant_id, project_id, actor).await?;
+    if caller_person.is_some() && caller_person == receipt_person {
+        return Ok(PlanningOutcomeVisibility::SamePersonMinimal);
     }
-    Ok(())
+    // Same active human member across two clients when no explicit `persons` row
+    // has been materialized yet: still same member (never cross-actor) unless
+    // the person record was explicitly disabled.
+    if actor == auth.actor_id && auth.actor_kind == "human" {
+        let person_status = tx
+            .query_opt(
+                "SELECT status FROM awr_team.persons
+                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                &[&auth.tenant_id, &project_id, &auth.actor_id],
+            )
+            .await?;
+        if person_status.is_none_or(|row| row.get::<_, String>(0) == "active") {
+            return Ok(PlanningOutcomeVisibility::SamePersonMinimal);
+        }
+    }
+    Err(PgError::Forbidden)
 }
 
 /// Suggestions are inert, but an Agent must have one live delegation covering
@@ -599,6 +695,27 @@ pub(crate) async fn resolve_agent_read_delegation(
         && actor_requires_explicit_delegation(&auth.actor_kind)
     {
         return resolve_source_read_delegation(tx, auth, project, request, now_ms).await;
+    }
+    if actor_requires_explicit_delegation(&auth.actor_kind)
+        && request.op == "command.inspect"
+        && request.work_id.is_none()
+        && request.session_id.is_none()
+    {
+        // Work-less project command inspection (for example `update.record`)
+        // requires a live Project-scoped read delegation; workstream/task
+        // grants cannot inspect project-level receipts.
+        let candidates = effective_delegations(tx, auth, project, None, now_ms).await?;
+        let chosen = candidates.iter().find(|candidate| {
+            matches!(
+                candidate.grant.scope,
+                awr_core::AuthorizationScope::Project { .. }
+            ) && candidate.actions.contains(&Action::WorkRead)
+        });
+        if chosen.is_none() {
+            return Err(PgError::Forbidden);
+        }
+        install_delegation(auth, chosen);
+        return restrict_read_scope(tx, auth, project, request).await;
     }
     if actor_requires_explicit_delegation(&auth.actor_kind)
         && request.work_id.is_none()
