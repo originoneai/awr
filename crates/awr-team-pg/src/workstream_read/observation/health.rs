@@ -8,6 +8,89 @@ use std::collections::BTreeMap;
 const PROGRESS_GAP_MS: i64 = 2 * STALE_AFTER_MS;
 const WAIT_REVIEW_MS: i64 = 24 * 60 * 60 * 1000;
 
+pub const DEFAULT_ACTIVE_STALE_MS: i64 = STALE_AFTER_MS;
+pub const DEFAULT_PROGRESS_GAP_MS: i64 = PROGRESS_GAP_MS;
+pub const DEFAULT_WAIT_REVIEW_MS: i64 = WAIT_REVIEW_MS;
+
+/// Configurable observation thresholds (in milliseconds). Threshold evaluation is
+/// read-only and never releases claims, resumes sessions, or authorizes execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthThresholds {
+    pub active_stale_ms: i64,
+    pub progress_gap_ms: i64,
+    pub wait_review_ms: i64,
+}
+
+impl Default for HealthThresholds {
+    fn default() -> Self {
+        Self {
+            active_stale_ms: DEFAULT_ACTIVE_STALE_MS,
+            progress_gap_ms: DEFAULT_PROGRESS_GAP_MS,
+            wait_review_ms: DEFAULT_WAIT_REVIEW_MS,
+        }
+    }
+}
+
+impl HealthThresholds {
+    pub fn validate(&self) -> PgResult<()> {
+        if self.active_stale_ms <= 0
+            || self.progress_gap_ms <= 0
+            || self.wait_review_ms <= 0
+            || self.progress_gap_ms < self.active_stale_ms
+        {
+            return Err(PgError::Protocol(
+                "health thresholds must be positive with progress_gap_ms >= active_stale_ms".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// False-positive tracking record so teams can measure healthy-work alerts before
+/// tuning [`HealthThresholds`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FalsePositiveObservation {
+    pub work_id: String,
+    pub observed_state: String,
+    pub confirmed_healthy: bool,
+    pub dismissed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_by_actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Aggregate false-positive telemetry derived from recorded observations.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FalsePositiveSummary {
+    pub total: usize,
+    pub confirmed_healthy: usize,
+    pub dismissed: usize,
+    pub false_positive_rate: f64,
+}
+
+pub fn summarize_false_positives(
+    observations: &[FalsePositiveObservation],
+) -> FalsePositiveSummary {
+    let total = observations.len();
+    let confirmed_healthy = observations.iter().filter(|o| o.confirmed_healthy).count();
+    let dismissed = observations
+        .iter()
+        .filter(|o| o.dismissed_at_ms.is_some())
+        .count();
+    let false_positive_rate = if total == 0 {
+        0.0
+    } else {
+        confirmed_healthy as f64 / total as f64
+    };
+    FalsePositiveSummary {
+        total,
+        confirmed_healthy,
+        dismissed,
+        false_positive_rate,
+    }
+}
+
 #[derive(Serialize)]
 pub(in crate::workstream_read) struct Scope<'a> {
     pub(in crate::workstream_read) work_id: &'a str,
@@ -16,23 +99,23 @@ pub(in crate::workstream_read) struct Scope<'a> {
     pub(in crate::workstream_read) ownership_version: i64,
 }
 
-#[derive(Default)]
-pub(in crate::workstream_read) struct Signals {
-    pub(super) work_activity: Option<i64>,
-    pub(super) open_wait: Option<i64>,
-    review: Option<i64>,
-    reported_wait: Option<(&'static str, i64)>,
-    runtime: Option<String>,
-    session: Option<String>,
-    recovery: bool,
-    terminal: bool,
-    lease_live: Option<bool>,
-    claimed: Option<i64>,
-    started: Option<i64>,
-    activity: Option<i64>,
-    report: Option<i64>,
-    progress: Option<i64>,
-    result: Option<i64>,
+#[derive(Clone, Debug, Default)]
+pub struct Signals {
+    pub work_activity: Option<i64>,
+    pub open_wait: Option<i64>,
+    pub review: Option<i64>,
+    pub reported_wait: Option<(&'static str, i64)>,
+    pub runtime: Option<String>,
+    pub session: Option<String>,
+    pub recovery: bool,
+    pub terminal: bool,
+    pub lease_live: Option<bool>,
+    pub claimed: Option<i64>,
+    pub started: Option<i64>,
+    pub activity: Option<i64>,
+    pub report: Option<i64>,
+    pub progress: Option<i64>,
+    pub result: Option<i64>,
 }
 
 /// Callers supply the already authorized page (without its look-ahead row)
@@ -185,6 +268,15 @@ impl Signals {
     }
 
     pub(in crate::workstream_read) fn summary(&self, now: i64, definition: &str) -> Value {
+        self.summary_with_thresholds(now, definition, &HealthThresholds::default())
+    }
+
+    pub fn summary_with_thresholds(
+        &self,
+        now: i64,
+        definition: &str,
+        thresholds: &HealthThresholds,
+    ) -> Value {
         let wait = self
             .open_wait
             .map(|t| ("open_wait", t))
@@ -212,27 +304,70 @@ impl Signals {
             ("inactive", "claim_not_live")
         } else if baseline.is_some_and(|t| t > now) || self.activity.is_some_and(|t| t > now) {
             ("unknown", "clock_mismatch")
-        } else if progress.is_some_and(|t| now.saturating_sub(t) < PROGRESS_GAP_MS) {
+        } else if progress.is_some_and(|t| now.saturating_sub(t) < thresholds.progress_gap_ms) {
             ("progressing", "recent_progress_report")
         } else if self.lease_live != Some(true) {
             ("unknown", "no_live_claim")
-        } else if baseline.is_none_or(|t| now.saturating_sub(t) < PROGRESS_GAP_MS) {
+        } else if baseline.is_none_or(|t| now.saturating_sub(t) < thresholds.progress_gap_ms) {
             ("unknown", "awaiting_progress_report")
         } else if self
             .activity
-            .is_some_and(|t| now.saturating_sub(t) <= STALE_AFTER_MS)
+            .is_some_and(|t| now.saturating_sub(t) <= thresholds.active_stale_ms)
         {
             ("activity_without_progress", "recent_activity_only")
         } else {
             ("silent", "no_recent_activity")
         };
         let since = wait.filter(|_| state == "waiting").map(|(_, t)| t);
-        let due = since.is_some_and(|t| now.saturating_sub(t) >= WAIT_REVIEW_MS);
+        let due = since.is_some_and(|t| now.saturating_sub(t) >= thresholds.wait_review_ms);
         json!({"state":state,"reason":reason,"wait_since_unix_ms":since,"wait_review_due":due,
             "needs_attention":due || matches!(state,"recovery"|"activity_without_progress"|"silent")})
     }
 
-    pub(super) fn detail(mut self, data: &Value, requested_session: Option<&str>) -> Value {
+    /// Evaluate recorded execution health signals under explicit configurable
+    /// thresholds and optional false-positive dismissal metadata. Always preserves
+    /// read-only governance flags (`automatic_release: false`,
+    /// `automatic_resume: false`, `execution_authorized: false`).
+    pub fn evaluate_with_thresholds(
+        &self,
+        now: i64,
+        definition: &str,
+        thresholds: &HealthThresholds,
+        false_positive: Option<&FalsePositiveObservation>,
+    ) -> PgResult<Value> {
+        thresholds.validate()?;
+        let mut result = self.summary_with_thresholds(now, definition, thresholds);
+        result["report_stale"] = json!(
+            self.report
+                .map(|t| now.saturating_sub(t) > thresholds.active_stale_ms)
+        );
+        result["thresholds_ms"] = json!({
+            "activity": thresholds.active_stale_ms,
+            "progress": thresholds.progress_gap_ms,
+            "wait_review": thresholds.wait_review_ms,
+        });
+        if let Some(fp) = false_positive {
+            result["false_positive"] = json!(fp);
+            if fp.confirmed_healthy && fp.dismissed_at_ms.is_some() {
+                result["dismissed_as_healthy"] = json!(true);
+            }
+        }
+        result["automatic_release"] = json!(false);
+        result["automatic_resume"] = json!(false);
+        result["execution_authorized"] = json!(false);
+        Ok(result)
+    }
+
+    pub(super) fn detail(self, data: &Value, requested_session: Option<&str>) -> Value {
+        self.detail_with_thresholds(data, requested_session, &HealthThresholds::default())
+    }
+
+    pub fn detail_with_thresholds(
+        mut self,
+        data: &Value,
+        requested_session: Option<&str>,
+        thresholds: &HealthThresholds,
+    ) -> Value {
         // A detailed read also has the work-wide recovery and delivery guards.
         let collaboration = &data["collaboration"];
         self.recovery |= data["execution"]["state"] == "unknown"
@@ -245,7 +380,11 @@ impl Signals {
             self.review = None;
         }
         let now = data["observed_at_unix_ms"].as_i64().unwrap_or_default();
-        let mut result = self.summary(now, data["definition_state"].as_str().unwrap_or_default());
+        let mut result = self.summary_with_thresholds(
+            now,
+            data["definition_state"].as_str().unwrap_or_default(),
+            thresholds,
+        );
         if data["dependencies_ready_advisory"] == false
             && !matches!(
                 result["state"].as_str(),
@@ -279,10 +418,13 @@ impl Signals {
             "changed_caller_report"
         }));
         result["last_activity_at_unix_ms"] = json!(self.activity);
-        result["report_stale"] = json!(self.report.map(|t| now.saturating_sub(t) > STALE_AFTER_MS));
+        result["report_stale"] = json!(
+            self.report
+                .map(|t| now.saturating_sub(t) > thresholds.active_stale_ms)
+        );
         result["lease_live"] = json!(self.lease_live);
         result["connectivity"] = json!("unknown");
-        result["thresholds_ms"] = json!({"activity":STALE_AFTER_MS,"progress":PROGRESS_GAP_MS,"wait_review":WAIT_REVIEW_MS});
+        result["thresholds_ms"] = json!({"activity":thresholds.active_stale_ms,"progress":thresholds.progress_gap_ms,"wait_review":thresholds.wait_review_ms});
         result["next_query"] = next;
         result["automatic_release"] = json!(false);
         result["automatic_resume"] = json!(false);

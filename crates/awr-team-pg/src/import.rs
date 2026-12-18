@@ -97,6 +97,93 @@ impl ImportStore {
         Ok(())
     }
 
+    /// Unfreeze a `projects.status = 'frozen'` project safely after explicit
+    /// re-verification. Rejects missing/empty receipts or receipts that do not
+    /// satisfy any active project-scope write freeze `release_condition`, and
+    /// records a `project.unfrozen` event atomically.
+    pub async fn unfreeze(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        actor_id: &str,
+        reason: &str,
+        verification_receipt: &crate::write_freeze::VerificationReceipt,
+    ) -> PgResult<()> {
+        if actor_id.trim().is_empty() || reason.trim().is_empty() {
+            return Err(invalid("actor_id and reason must not be empty"));
+        }
+        verification_receipt.validate(None)?;
+
+        let mut client = self.connect().await?;
+        let tx = client.transaction().await?;
+        bind_scope(&tx, tenant_id, project_id).await?;
+        lock_project(&tx, tenant_id, project_id).await?;
+        require_status(&tx, tenant_id, project_id, &["frozen"]).await?;
+
+        // Any active project-level write freeze must also be satisfied by this
+        // verification receipt before returning the project to active status.
+        let project_freezes = tx
+            .query(
+                "SELECT freeze_id, release_condition
+                 FROM awr_team.write_freezes
+                 WHERE tenant_id=$1 AND project_id=$2
+                   AND scope_kind='project' AND target_id=$2 AND status='active'
+                 FOR UPDATE",
+                &[&tenant_id, &project_id],
+            )
+            .await?;
+        let receipt_json =
+            serde_json::to_value(verification_receipt).map_err(|e| invalid(&e.to_string()))?;
+        for row in project_freezes {
+            let freeze_id: String = row.get(0);
+            let release_condition: String = row.get(1);
+            verification_receipt.validate(Some(&release_condition))?;
+            tx.execute(
+                "UPDATE awr_team.write_freezes
+                 SET status='unfrozen',
+                     unfrozen_at=clock_timestamp(),
+                     unfrozen_by_actor_id=$4,
+                     verification_receipt_json=$5,
+                     version=version+1
+                 WHERE tenant_id=$1 AND project_id=$2 AND freeze_id=$3 AND status='active'",
+                &[
+                    &tenant_id,
+                    &project_id,
+                    &freeze_id,
+                    &actor_id.trim(),
+                    &receipt_json,
+                ],
+            )
+            .await?;
+        }
+
+        let changed = tx
+            .execute(
+                "UPDATE awr_team.projects SET status='active'
+                 WHERE tenant_id=$1 AND id=$2 AND status='frozen'",
+                &[&tenant_id, &project_id],
+            )
+            .await?;
+        if changed != 1 {
+            return Err(PgError::ProjectNotAvailable);
+        }
+        crate::tx::emit_event(
+            &tx,
+            tenant_id,
+            project_id,
+            actor_id.trim(),
+            "",
+            "project.unfrozen",
+            json!({
+                "reason": reason.trim(),
+                "verification_receipt": receipt_json,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// A frozen, project-locked snapshot. All ordinary writers use the same lock.
     pub async fn export(&self, tenant_id: &str, project_id: &str) -> PgResult<Value> {
         self.export_inner(tenant_id, project_id, None).await

@@ -34,6 +34,171 @@ async fn credentials_shape(admin: &tokio_postgres::Client) -> (Vec<String>, Vec<
 // 67 on this branch: that version belongs to a change that has not landed, and the
 // migration list applies by version.
 #[tokio::test]
+async fn schema73_freezes_batches_and_history_are_atomic_granted_and_rls_isolated() {
+    let (_guard, admin, db) = common::historical_team_schema(68).await;
+    for sql in [
+        include_str!("../migrations/20261123000070_review_requested_reviewer.sql"),
+        include_str!("../migrations/20261206000071_durable_outbox_web_sessions.sql"),
+        include_str!("../migrations/20261218000072_operation_receipt_retention.sql"),
+    ] {
+        admin.batch_execute(sql).await.unwrap();
+    }
+    assert_eq!(
+        admin
+            .query_one("SELECT version FROM awr_team.schema_state", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        72
+    );
+
+    // Fault injection before schema_state update must roll back all v73 DDL atomically.
+    let ddl = include_str!("../migrations/20261218000073_freezes_batches_and_history.sql");
+    assert!(
+        admin
+            .batch_execute(&ddl.replace(
+                "UPDATE awr_team.schema_state",
+                "SELECT 1/0; UPDATE awr_team.schema_state"
+            ))
+            .await
+            .is_err()
+    );
+    admin.batch_execute("ROLLBACK").await.unwrap();
+    let rolled_back = admin
+        .query_one(
+            "SELECT (SELECT version FROM awr_team.schema_state),
+                to_regclass('awr_team.write_freezes')::text,
+                to_regclass('awr_team.batch_manifests')::text,
+                to_regclass('awr_team.batch_shards')::text,
+                to_regclass('awr_team.batch_aggregations')::text,
+                EXISTS(SELECT 1 FROM information_schema.columns
+                    WHERE table_schema='awr_team' AND table_name='work_contracts'
+                      AND column_name='deprecation_decision_id')",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rolled_back.get::<_, i32>(0), 72);
+    assert_eq!(rolled_back.get::<_, Option<String>>(1), None);
+    assert_eq!(rolled_back.get::<_, Option<String>>(2), None);
+    assert_eq!(rolled_back.get::<_, Option<String>>(3), None);
+    assert_eq!(rolled_back.get::<_, Option<String>>(4), None);
+    assert!(!rolled_back.get::<_, bool>(5));
+
+    // Idempotent upgrade through v73.
+    migrate(&admin).await.unwrap();
+    migrate(&admin).await.unwrap();
+    check_schema(&admin).await.unwrap();
+    assert_eq!(EXPECTED_SCHEMA_VERSION, 73);
+    assert_eq!(
+        admin
+            .query_one("SELECT version FROM awr_team.schema_state", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        EXPECTED_SCHEMA_VERSION
+    );
+
+    // All 4 new tables enforce RLS and FORCE ROW LEVEL SECURITY.
+    for table in [
+        "write_freezes",
+        "batch_manifests",
+        "batch_shards",
+        "batch_aggregations",
+    ] {
+        let rls = admin
+            .query_one(
+                "SELECT relrowsecurity, relforcerowsecurity FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = 'awr_team' AND c.relname = $1",
+                &[&table],
+            )
+            .await
+            .unwrap();
+        assert!(
+            rls.get::<_, bool>(0) && rls.get::<_, bool>(1),
+            "expected RLS + FORCE RLS on awr_team.{table}"
+        );
+    }
+
+    // Additive columns on work_contracts are nullable.
+    for col in ["deprecation_decision_id", "superseded_by_work_id"] {
+        let info = admin
+            .query_one(
+                "SELECT is_nullable, data_type FROM information_schema.columns
+                 WHERE table_schema='awr_team' AND table_name='work_contracts' AND column_name=$1",
+                &[&col],
+            )
+            .await
+            .unwrap();
+        assert_eq!(info.get::<_, String>(0), "YES");
+        assert_eq!(info.get::<_, String>(1), "text");
+    }
+
+    // Grants + default-deny RLS when no scope GUC is set.
+    awr_team_pg::Bootstrap::grant_app(&admin, "awr_app")
+        .await
+        .unwrap();
+    let app = common::app_client(&db).await;
+    for (table, privs) in [
+        (
+            "awr_team.write_freezes",
+            &["SELECT", "INSERT", "UPDATE"][..],
+        ),
+        (
+            "awr_team.batch_manifests",
+            &["SELECT", "INSERT", "UPDATE"][..],
+        ),
+        ("awr_team.batch_shards", &["SELECT", "INSERT", "UPDATE"][..]),
+        ("awr_team.batch_aggregations", &["SELECT", "INSERT"][..]),
+    ] {
+        for priv_name in privs {
+            let allowed: bool = app
+                .query_one(
+                    "SELECT has_table_privilege(current_user, $1, $2)",
+                    &[&table, &priv_name],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert!(allowed, "awr_app missing {priv_name} on {table}");
+        }
+    }
+
+    admin
+        .batch_execute(
+            "INSERT INTO awr_team.tenants(id,name,status) VALUES('t73','T73','active');
+             INSERT INTO awr_team.projects(tenant_id,id,key,mode,coordinator_epoch,status)
+               VALUES('t73','p73','p73','team','ep1','active');
+             INSERT INTO awr_team.write_freezes(tenant_id,project_id,freeze_id,scope_kind,target_id,trigger_kind,reason,release_condition,frozen_by_actor_id)
+               VALUES('t73','p73','frz-rls','project','p73','manual','Incident freeze','Verify state','actor-1');
+             INSERT INTO awr_team.batch_manifests(tenant_id,project_id,batch_id,parent_work_id,input_keys_json,input_manifest_digest,shard_boundaries_json,concurrency_cap,created_by_actor_id)
+               VALUES('t73','p73','bat-rls','w1','[\"k1\"]',repeat('a',64),'[{\"shard_id\":\"s1\",\"input_keys\":[\"k1\"]}]',1,'actor-1');
+             INSERT INTO awr_team.batch_shards(tenant_id,project_id,batch_id,shard_id,shard_index,input_keys_json,shard_input_digest)
+               VALUES('t73','p73','bat-rls','s1',0,'[\"k1\"]',repeat('a',64));
+             INSERT INTO awr_team.batch_aggregations(tenant_id,project_id,aggregation_id,batch_id,manifest_digest_verified,observed_input_digest,omitted_keys_json,duplicate_keys_json,stale_generation_rejections_json,passed,receipt_digest,verified_by_actor_id)
+               VALUES('t73','p73','agg-rls','bat-rls',true,repeat('a',64),'[]','[]','[]',true,repeat('b',64),'actor-1');",
+        )
+        .await
+        .unwrap();
+    for table in [
+        "write_freezes",
+        "batch_manifests",
+        "batch_shards",
+        "batch_aggregations",
+    ] {
+        assert_eq!(
+            app.query_one(&format!("SELECT count(*) FROM awr_team.{table}"), &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0),
+            0,
+            "expected default-deny RLS on awr_team.{table}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn schema71_durable_outbox_and_web_sessions_are_atomic_granted_and_rls_isolated() {
     let (_guard, admin, db) = common::historical_team_schema(68).await;
     // Apply schema 70 to reach the exact pre-v71 schema state.

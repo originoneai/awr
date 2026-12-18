@@ -29,8 +29,14 @@ pub(crate) use guidance::inspect_only;
 mod inbox;
 mod lessons;
 mod list;
+pub use list::{WorkDeprecationRecord, record_work_deprecation};
 mod navigation;
 mod observation;
+pub use observation::health::{
+    DEFAULT_ACTIVE_STALE_MS, DEFAULT_PROGRESS_GAP_MS, DEFAULT_WAIT_REVIEW_MS,
+    FalsePositiveObservation, FalsePositiveSummary, HealthThresholds, Signals as HealthSignals,
+    summarize_false_positives,
+};
 mod planning;
 mod portfolio;
 pub use portfolio::{PORTFOLIO_PAGE_MAX, PortfolioOverviewRequest};
@@ -1382,6 +1388,139 @@ impl WorkstreamReadStore {
 
     pub fn ops_audit(&self) -> crate::OpsAuditStore {
         crate::OpsAuditStore::from_pool(self.pool.clone())
+    }
+
+    /// Authenticated `work.list` / `work.search` with explicit server-side
+    /// `include_history` filtering. When `include_history` is `false`, `archived`
+    /// and `cancelled` items are excluded from both page items and `total`.
+    pub async fn list_work_with_history(
+        &self,
+        tenant: &str,
+        project: &str,
+        bearer: &str,
+        request: WorkstreamQuery,
+        include_history: bool,
+    ) -> PgResult<Value> {
+        if !matches!(request.op.as_str(), "work.list" | "work.search") {
+            return Err(PgError::Unsupported(
+                "list_work_with_history supports work.list and work.search only".into(),
+            ));
+        }
+        let mut client = self.pool.get().await?;
+        crate::check_schema(&client).await?;
+        let tx = client
+            .build_transaction()
+            .isolation_level(IsolationLevel::RepeatableRead)
+            .start()
+            .await?;
+        let mut auth = authenticate(&tx, tenant, project, bearer).await?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        crate::delegation_auth::resolve_agent_read_delegation(
+            &tx, &mut auth, project, &request, now_ms,
+        )
+        .await?;
+        let has_visible = auth.catalog.workstreams.iter().any(|s| {
+            auth.access
+                .authorize(&auth.catalog, s.id, WorkstreamAction::Read)
+                .is_ok()
+        });
+        if !has_visible {
+            return Err(PgError::Forbidden);
+        }
+        request.validate()?;
+        authorize_query(&auth, None, request.work_id.as_deref(), &request.op)?;
+        let selection = WorkstreamSelection {
+            explicit: request.workstream_id,
+            ..Default::default()
+        };
+        let resolved = resolve_workstream(
+            &auth.catalog,
+            &auth.access,
+            &selection,
+            WorkstreamAction::Read,
+        )?;
+        authorize_query(
+            &auth,
+            Some(resolved.workstream_id),
+            resolved
+                .work_item_id
+                .as_deref()
+                .or(request.work_id.as_deref()),
+            &request.op,
+        )?;
+        let stream = resolved.workstream_id.to_string();
+        let binding = hash(&json!({
+            "auth": auth.binding,
+            "snapshot": auth.snapshot,
+            "epoch": auth.epoch,
+            "stream": stream,
+            "authority": resolved.authority_version,
+            "grant": auth.grant_versions[&resolved.workstream_id],
+            "op": request.op,
+            "work": resolved.work_item_id,
+            "session": request.session_id,
+            "search": request.search,
+            "include_history": include_history
+        }))?;
+        let c = cursor(&request, &binding)?;
+        let limit = i64::from(request.limit.unwrap_or(20));
+        let data = list::read_with_history(
+            &tx,
+            tenant,
+            project,
+            &auth,
+            &stream,
+            &request,
+            &binding,
+            &c,
+            limit,
+            include_history,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(json!({
+            "protocol_version": 1,
+            "workstream_id": stream,
+            "authority_version": resolved.authority_version.to_string(),
+            "scope_id": "main",
+            "selection_basis": resolved.basis,
+            "coordinator_epoch": auth.epoch,
+            "project_status": auth.project_status,
+            "source_snapshot_id": auth.snapshot,
+            "project_revision": auth.revision.to_string(),
+            "include_history": include_history,
+            "data": data
+        }))
+    }
+
+    /// Record decision-linked deprecation metadata on a retired work item in the
+    /// active snapshot.
+    pub async fn record_work_deprecation(
+        &self,
+        tenant: &str,
+        project: &str,
+        work_id: &str,
+        decision_id: &str,
+        superseded_by: Option<&str>,
+    ) -> PgResult<WorkDeprecationRecord> {
+        let mut client = self.pool.get().await?;
+        crate::check_schema(&client).await?;
+        let tx = client.transaction().await?;
+        crate::tx::bind_workstream_scope(&tx, tenant, project).await?;
+        let record = list::record_work_deprecation(
+            &tx,
+            tenant,
+            project,
+            work_id,
+            decision_id,
+            superseded_by,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     pub async fn query(

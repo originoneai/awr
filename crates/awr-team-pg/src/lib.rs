@@ -1,6 +1,7 @@
 //! PostgreSQL coordination store for Team V1.
 //! Personal SQLite runtime does not depend on this crate.
 mod agent_authorization;
+mod batch_sharding;
 mod bootstrap;
 mod completion_independence;
 mod connections;
@@ -47,8 +48,15 @@ mod webhook_outbox;
 mod workstream_auth;
 mod workstream_command;
 mod workstream_read;
+mod write_freeze;
 
 pub use agent_authorization::AuthorizationStore;
+pub use batch_sharding::{
+    BatchAggregationReceipt, BatchManifestRecord, BatchShardRecord, BatchShardingStore, BatchState,
+    BatchStopCondition, ClaimShardRequest, CreateBatchRequest, ReportShardRequest,
+    ShardBoundarySpec, ShardClaimReceipt, ShardOutcome, ShardState, VerifyAggregationRequest,
+    compute_input_manifest_digest, validate_shard_partition,
+};
 pub use bootstrap::Bootstrap;
 pub use connections::{
     ConnectionScope, ConnectionStore, ConnectionSubject, MAX_CLIENT_NAME_CHARS, PgConnectionEffect,
@@ -173,8 +181,14 @@ pub use workstream_auth::{
 };
 pub use workstream_command::{UpdateRecordRequest, WorkstreamCommand, WorkstreamCommandStore};
 pub use workstream_read::{
-    PORTFOLIO_PAGE_MAX, PortfolioOverviewRequest, ProjectEntryIdentity, WorkstreamQuery,
-    WorkstreamReadStore,
+    DEFAULT_ACTIVE_STALE_MS, DEFAULT_PROGRESS_GAP_MS, DEFAULT_WAIT_REVIEW_MS,
+    FalsePositiveObservation, FalsePositiveSummary, HealthSignals, HealthThresholds,
+    PORTFOLIO_PAGE_MAX, PortfolioOverviewRequest, ProjectEntryIdentity, WorkDeprecationRecord,
+    WorkstreamQuery, WorkstreamReadStore, record_work_deprecation, summarize_false_positives,
+};
+pub use write_freeze::{
+    FreezeScopeKind, FreezeStatus, FreezeTriggerKind, UnfreezeRequest, VerificationReceipt,
+    WriteFreezeRecord, WriteFreezeRequest, WriteFreezeStore, resource_target_matches,
 };
 
 pub const SCHEMA: &str = "awr_team";
@@ -192,6 +206,6 @@ mod tests {
     #[test]
     fn schema_contract_is_stable() {
         assert_eq!(SCHEMA, "awr_team");
-        assert_eq!(EXPECTED_SCHEMA_VERSION, 72);
+        assert_eq!(EXPECTED_SCHEMA_VERSION, 73);
     }
 }

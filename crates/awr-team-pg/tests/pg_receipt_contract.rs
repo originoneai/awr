@@ -261,11 +261,11 @@ async fn schema72_operation_receipt_retention_is_atomic_and_preserves_existing_r
         71
     );
 
-    // Idempotent upgrade to v72.
+    // Idempotent upgrade through v72 to current schema version.
     migrate(&admin).await.unwrap();
     migrate(&admin).await.unwrap();
     check_schema(&admin).await.unwrap();
-    assert_eq!(EXPECTED_SCHEMA_VERSION, 72);
+    assert!(EXPECTED_SCHEMA_VERSION >= 72);
 
     // Existing rows retain defaults cleanly without synthetic events.
     let op_row = admin

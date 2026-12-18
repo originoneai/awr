@@ -497,7 +497,10 @@ pub use batch::*;
 mod status_summary;
 pub use status_summary::{StatusScope, summarize_status};
 mod status_action;
-pub use status_action::{action_status, action_status_page};
+pub use status_action::{
+    DEFAULT_PERSONAL_STALE_DAYS, StalePendingReviewItem, StaleReviewConfig, action_status,
+    action_status_page, action_status_with_stale_threshold,
+};
 mod outcome_history;
 pub use outcome_history::outcome_history;
 mod work_progress;

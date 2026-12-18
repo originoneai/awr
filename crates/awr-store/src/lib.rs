@@ -19,6 +19,7 @@ mod events;
 mod evidence;
 mod execution;
 mod finding;
+pub mod freeze_and_batch;
 mod gap;
 mod handoff;
 mod management;

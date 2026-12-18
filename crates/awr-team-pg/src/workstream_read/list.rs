@@ -9,17 +9,22 @@ const LIST_PAGE_QUERY: &str = "WITH page AS MATERIALIZED (
           CASE WHEN jsonb_typeof(c.contract_json->'acceptance')='array'
             THEN jsonb_array_length(c.contract_json->'acceptance')::bigint
             ELSE 0::bigint END AS acceptance_count,
-          c.definition_state
+          c.definition_state,c.deprecation_decision_id,c.superseded_by_work_id
         FROM awr_team.work_contracts c
         JOIN awr_team.workstream_snapshot_ownership o USING(tenant_id,project_id,snapshot_id,scope_id,work_id)
         WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.snapshot_id=$3 AND o.workstream_id=$4
+          AND ($9 OR (c.definition_state NOT IN ('archived','cancelled')
+            AND NOT EXISTS(SELECT 1 FROM awr_team.work_runtime wr
+              WHERE wr.tenant_id=c.tenant_id AND wr.project_id=c.project_id
+                AND wr.scope_id=c.scope_id AND wr.work_id=c.work_id
+                AND wr.state IN ('archived','cancelled'))))
           AND c.work_id>$5 AND strpos(lower(c.title),lower($6))>0 ORDER BY c.work_id LIMIT $7
         )
         SELECT c.work_id,c.title,c.contract_hash,c.ownership_version,
         r.state,t.owner_person_id,p.display_name,s.id,s.client_info_json,
         s.session_state,s.last_checkpoint_at_unix_ms,
         (extract(epoch FROM statement_timestamp())*1000)::bigint,t.work_id,
-        c.acceptance_count,c.definition_state
+        c.acceptance_count,c.definition_state,c.deprecation_decision_id,c.superseded_by_work_id
         FROM page c
         LEFT JOIN awr_team.work_runtime r USING(tenant_id,project_id,scope_id,work_id)
         LEFT JOIN awr_team.task_responsibilities t
@@ -40,6 +45,134 @@ const LIST_PAGE_QUERY: &str = "WITH page AS MATERIALIZED (
         ) s ON true
         ORDER BY c.work_id";
 
+/// Metadata linking a retired work item to its governing decision and optional
+/// replacement work item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkDeprecationRecord {
+    pub work_id: String,
+    pub snapshot_id: String,
+    pub definition_state: String,
+    pub deprecation_decision_id: String,
+    pub superseded_by_work_id: Option<String>,
+}
+
+/// Bind a retired (`archived` or `cancelled`) work item to the governing decision
+/// that deprecated it and an optional superseding work item.
+pub async fn record_work_deprecation(
+    tx: &Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    work_id: &str,
+    decision_id: &str,
+    superseded_by: Option<&str>,
+) -> PgResult<WorkDeprecationRecord> {
+    if work_id.trim().is_empty() || decision_id.trim().is_empty() {
+        return Err(PgError::Protocol(
+            "work_id and decision_id must not be empty".into(),
+        ));
+    }
+    if let Some(replacement) = superseded_by {
+        if replacement.trim().is_empty() || replacement.trim() == work_id.trim() {
+            return Err(PgError::Protocol(
+                "superseded_by_work_id must be a distinct non-empty work_id".into(),
+            ));
+        }
+        let exists: bool = tx
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM awr_team.work_items WHERE tenant_id=$1 AND project_id=$2 AND id=$3)",
+                &[&tenant_id, &project_id, &replacement.trim()],
+            )
+            .await?
+            .get(0);
+        if !exists {
+            return Err(PgError::Protocol(
+                "superseded_by_work_id does not exist in this project".into(),
+            ));
+        }
+    }
+
+    let project_row = tx
+        .query_opt(
+            "SELECT status, active_snapshot_id
+             FROM awr_team.projects
+             WHERE tenant_id=$1 AND id=$2
+             FOR UPDATE",
+            &[&tenant_id, &project_id],
+        )
+        .await?
+        .ok_or(PgError::ProjectNotAvailable)?;
+    if project_row.get::<_, String>(0) != "active" {
+        return Err(PgError::ProjectNotAvailable);
+    }
+    let snapshot_id: String = project_row
+        .get::<_, Option<String>>(1)
+        .ok_or(PgError::PreconditionsChanged)?;
+
+    let contract_row = tx
+        .query_opt(
+            "SELECT c.definition_state, r.state
+             FROM awr_team.work_contracts c
+             LEFT JOIN awr_team.work_runtime r
+               ON r.tenant_id=c.tenant_id AND r.project_id=c.project_id
+              AND r.scope_id=c.scope_id AND r.work_id=c.work_id
+             WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.snapshot_id=$3
+               AND c.scope_id='main' AND c.work_id=$4
+             FOR UPDATE OF c",
+            &[&tenant_id, &project_id, &snapshot_id, &work_id],
+        )
+        .await?
+        .ok_or_else(|| PgError::Protocol("work contract not found in active snapshot".into()))?;
+    let definition_state: String = contract_row.get(0);
+    let runtime_state: Option<String> = contract_row.get(1);
+    let retired = matches!(definition_state.as_str(), "archived" | "cancelled")
+        || matches!(runtime_state.as_deref(), Some("archived" | "cancelled"));
+    if !retired {
+        return Err(PgError::PreconditionsChanged);
+    }
+
+    let normalized_superseded = superseded_by.map(|s| s.trim().to_owned());
+    tx.execute(
+        "UPDATE awr_team.work_contracts
+         SET deprecation_decision_id=$5, superseded_by_work_id=$6
+         WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
+           AND scope_id='main' AND work_id=$4",
+        &[
+            &tenant_id,
+            &project_id,
+            &snapshot_id,
+            &work_id,
+            &decision_id.trim(),
+            &normalized_superseded,
+        ],
+    )
+    .await?;
+
+    crate::tx::emit_event(
+        tx,
+        tenant_id,
+        project_id,
+        "system",
+        work_id,
+        "work.deprecated",
+        json!({
+            "work_id": work_id,
+            "snapshot_id": snapshot_id,
+            "definition_state": definition_state,
+            "deprecation_decision_id": decision_id.trim(),
+            "superseded_by_work_id": normalized_superseded,
+        }),
+    )
+    .await?;
+
+    Ok(WorkDeprecationRecord {
+        work_id: work_id.to_owned(),
+        snapshot_id,
+        definition_state,
+        deprecation_decision_id: decision_id.trim().to_owned(),
+        superseded_by_work_id: normalized_superseded,
+    })
+}
+
 fn field(value: Value, at: i64, missing: &str) -> Value {
     if value.is_null() {
         json!({"value":null,"as_of_unix_ms":null,"reason":missing})
@@ -59,12 +192,35 @@ pub(super) async fn read(
     cursor: &Cursor,
     limit: i64,
 ) -> PgResult<Value> {
+    read_with_history(
+        tx, tenant, project, auth, stream, q, binding, cursor, limit, true,
+    )
+    .await
+}
+
+pub(super) async fn read_with_history(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    stream: &str,
+    q: &WorkstreamQuery,
+    binding: &str,
+    cursor: &Cursor,
+    limit: i64,
+    include_history: bool,
+) -> PgResult<Value> {
     let term = q.search.clone().unwrap_or_default();
     let total: i64 = tx.query_one("SELECT count(*) FROM awr_team.work_contracts c
         JOIN awr_team.workstream_snapshot_ownership o USING(tenant_id,project_id,snapshot_id,scope_id,work_id)
         WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.snapshot_id=$3 AND o.workstream_id=$4
+          AND ($6 OR (c.definition_state NOT IN ('archived','cancelled')
+            AND NOT EXISTS(SELECT 1 FROM awr_team.work_runtime wr
+              WHERE wr.tenant_id=c.tenant_id AND wr.project_id=c.project_id
+                AND wr.scope_id=c.scope_id AND wr.work_id=c.work_id
+                AND wr.state IN ('archived','cancelled'))))
           AND strpos(lower(c.title),lower($5))>0",
-        &[&tenant,&project,&auth.snapshot,&stream,&term]).await?.get(0);
+        &[&tenant,&project,&auth.snapshot,&stream,&term,&include_history]).await?.get(0);
     // Bound the page before metadata joins, including the look-ahead row.
     // Lateral selection retains the same ownership/session as observation::read_for_prepare.
     let rows = tx
@@ -79,6 +235,7 @@ pub(super) async fn read(
                 &term,
                 &(limit + 1),
                 &auth.epoch,
+                &include_history,
             ],
         )
         .await?;
@@ -180,7 +337,9 @@ pub(super) async fn read(
             None => field(Value::Null, observed, "no_session"),
         };
         let definition_state: String = r.get(14);
-        json!({"work_id":work,"title":r.get::<_,String>(1),"contract_hash":contract,
+        let deprecation_decision_id: Option<String> = r.get(15);
+        let superseded_by_work_id: Option<String> = r.get(16);
+        let mut entry = json!({"work_id":work,"title":r.get::<_,String>(1),"contract_hash":contract,
             "definition_state":definition_state,
             "execution_health":signals.get(&work).map(|s|s.summary(observed, &definition_state)),
             "historical_responsibility":historical.remove(&work),
@@ -194,7 +353,14 @@ pub(super) async fn read(
                 "next_action":field(report["next_action"].clone(),reported,missing),
                 "report":field(report_origin,reported,missing),
                 "acceptance_count":field(json!(acceptance_count),observed,"no_contract"),
-                "external_wait":field(external_wait,external_wait_at,"none")}})
+                "external_wait":field(external_wait,external_wait_at,"none")}});
+        if let Some(decision_id) = deprecation_decision_id {
+            entry["deprecation_decision_id"] = json!(decision_id);
+        }
+        if let Some(superseded_by) = superseded_by_work_id {
+            entry["superseded_by_work_id"] = json!(superseded_by);
+        }
+        entry
     }).collect();
     let next = if rows.len() > limit as usize {
         next_cursor(

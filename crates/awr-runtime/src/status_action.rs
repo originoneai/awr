@@ -6,8 +6,59 @@ use crate::{
 };
 use awr_core::*;
 use awr_store::Store;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Default threshold (in days) before inactive Personal work items are surfaced
+/// as `stale_pending_review`. Evaluation is strictly read-only and never
+/// auto-releases claims or auto-abandons work.
+pub const DEFAULT_PERSONAL_STALE_DAYS: u64 = 7;
+const MS_PER_DAY: i64 = 24 * 60 * 60 * 1000;
+
+/// Configurable Personal stale pending-review threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleReviewConfig {
+    pub stale_after_days: u64,
+}
+
+impl Default for StaleReviewConfig {
+    fn default() -> Self {
+        Self {
+            stale_after_days: DEFAULT_PERSONAL_STALE_DAYS,
+        }
+    }
+}
+
+impl StaleReviewConfig {
+    pub fn new(stale_after_days: u64) -> Result<Self> {
+        if stale_after_days == 0 {
+            return Err(Error::InvalidInput(
+                "stale_after_days must be at least 1".into(),
+            ));
+        }
+        Ok(Self { stale_after_days })
+    }
+
+    pub fn threshold_ms(self) -> i64 {
+        (self.stale_after_days as i64).saturating_mul(MS_PER_DAY)
+    }
+}
+
+/// Read-only observation of an active Personal work item that has exceeded the
+/// configured stale review threshold. Never releases claims or mutates runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StalePendingReviewItem {
+    pub key: String,
+    pub title: String,
+    pub status: WorkStatus,
+    pub last_activity_at_ms: i64,
+    pub age_ms: i64,
+    pub stale_threshold_ms: i64,
+    pub basis: String,
+    pub active_claim_count: usize,
+    pub automatic_release: bool,
+}
 
 pub fn action_status(
     store: &Store,
@@ -17,7 +68,17 @@ pub fn action_status(
     readiness: &ReadyReport,
     organization: &OrganizationReport,
 ) -> Result<Value> {
-    action_status_page(store, project, scope, works, readiness, organization, None)
+    action_status_with_stale_threshold(
+        store,
+        project,
+        scope,
+        works,
+        readiness,
+        organization,
+        None,
+        DEFAULT_PERSONAL_STALE_DAYS,
+        None,
+    )
 }
 
 pub fn action_status_page(
@@ -29,6 +90,41 @@ pub fn action_status_page(
     organization: &OrganizationReport,
     page: Option<(&str, usize, usize)>,
 ) -> Result<Value> {
+    action_status_with_stale_threshold(
+        store,
+        project,
+        scope,
+        works,
+        readiness,
+        organization,
+        page,
+        DEFAULT_PERSONAL_STALE_DAYS,
+        None,
+    )
+}
+
+/// Action status with configurable Personal stale pending-review threshold
+/// (`stale_after_days`, default [`DEFAULT_PERSONAL_STALE_DAYS`]) and optional
+/// deterministic observation clock (`now_ms`). Strictly read-only: never
+/// releases claims or modifies runtime state.
+#[allow(clippy::too_many_arguments)]
+pub fn action_status_with_stale_threshold(
+    store: &Store,
+    project: &Project,
+    scope: &StatusScope,
+    works: &[Projected<WorkItem>],
+    readiness: &ReadyReport,
+    organization: &OrganizationReport,
+    page: Option<(&str, usize, usize)>,
+    stale_after_days: u64,
+    now_ms: Option<i64>,
+) -> Result<Value> {
+    let stale_config = StaleReviewConfig::new(stale_after_days)?;
+    let stale_threshold_ms = stale_config.threshold_ms();
+    let now = match now_ms {
+        Some(ts) => ts,
+        None => now_millis()?,
+    };
     let selected = select_work(store, project, scope, works)?;
     let by_key: BTreeMap<_, _> = readiness
         .ready
@@ -41,6 +137,7 @@ pub fn action_status_page(
     let mut ready = vec![];
     let mut waiting = vec![];
     let mut blocked = vec![];
+    let mut stale_pending_review: Vec<StalePendingReviewItem> = vec![];
     let mut relevant: BTreeSet<&str> = scope.work.iter().map(String::as_str).collect();
     let inactive = inactive_streams(store, project.id)?;
     let mut selected_keys = BTreeSet::new();
@@ -105,6 +202,17 @@ pub fn action_status_page(
                 .push(json!({"id":e.id,"recorded_state":e.state,"reported_phase":phase}));
         }
         let mut item = progress_brief(store, project.id, w, readiness.branch_id)?;
+        if let Some(stale) = evaluate_stale_pending_review(
+            w,
+            &item["progress"],
+            &r.active_claims,
+            &waits,
+            now,
+            stale_threshold_ms,
+        ) {
+            item["stale_pending_review"] = json!(true);
+            stale_pending_review.push(stale);
+        }
         let codes: BTreeSet<_> = r
             .diagnostics
             .iter()
@@ -189,7 +297,6 @@ pub fn action_status_page(
     } else {
         json!({"when":"No actionable work in this selection","basis":"Current diagnostics and source status; history is not newly verified","next_action":"Inspect the cited current gap or selected completed work and its original evidence","recheck":"Source correction or explicit verification result"})
     };
-    let now = now_millis()?;
     let pending = store.inspect_runtime(project.id, now)?;
     let mut interrupted = store.interrupted_sessions(project.id, readiness.branch_id, now)?;
     if selected_keys.len() < works.len() {
@@ -233,6 +340,7 @@ pub fn action_status_page(
             "next_action":"Inspect original evidence and its recorded source SHA; never substitute current HEAD for historical proof",
             "details":["work show KEY","intake inspect --source-sha SHA","status --view full"]},
         "pending_operations":{"basis":"project-wide registered runtime findings; not a count of unfinished source tasks","total":pending.findings.len(),"items":pending.findings.iter().take(5).map(|f|json!({"code":f.code,"kind":f.object_kind,"id":f.object_id})).collect::<Vec<_>>(),"details":"recovery inspect"},
+        "stale_pending_review":{"stale_after_days":stale_config.stale_after_days,"threshold_ms":stale_threshold_ms,"count":stale_pending_review.len(),"items":stale_pending_review,"automatic_release":false,"automatic_abandon":false,"next_action":"Review stale items explicitly; confirm continuation, archive, or release claims manually. AWR never auto-releases claims."},
         "omissions":{"current":current.len().saturating_sub(5),"ready":ready.len().saturating_sub(5),"waiting":waiting.len().saturating_sub(5),"blocked":blocked.len().saturating_sub(5),
             "gaps":gaps.len().saturating_sub(5),"organization_scan_truncated":organization.truncated,"pending_operations":pending.findings.len().saturating_sub(5),"outside_scope":works.len()-selected.len(),
             "not_evaluated":["host-private or filesystem-only receipts","live execution probes"],"details":"status --view full; work show KEY; ready remains the claim queue"}});
@@ -253,6 +361,53 @@ pub fn action_status_page(
         )?;
     }
     Ok(response)
+}
+
+fn evaluate_stale_pending_review(
+    w: &Projected<WorkItem>,
+    progress: &Value,
+    active_claims: &[Claim],
+    waits: &[McpWait],
+    now: i64,
+    stale_threshold_ms: i64,
+) -> Option<StalePendingReviewItem> {
+    let mut latest: Option<(i64, &'static str)> = None;
+    let mut consider = |ts: i64, basis: &'static str| {
+        if latest.is_none_or(|(prev, _)| ts > prev) {
+            latest = Some((ts, basis));
+        }
+    };
+    if let Some(projected_at) = progress["source_next_action"]["projected_at"].as_i64() {
+        consider(projected_at, "source_projection");
+    }
+    if let Some(wait_ts) = waits.iter().map(|wait| wait.created_at).max() {
+        consider(wait_ts, "pending_wait");
+    }
+    if let Some(claim_ts) = active_claims.iter().map(|claim| claim.acquired_at).max() {
+        consider(claim_ts, "active_claim");
+    }
+    if let Some(checkpoint_ts) = progress["latest_checkpoint_next_action"]["recorded_at"].as_i64() {
+        consider(checkpoint_ts, "latest_checkpoint");
+    }
+    let (last_activity_at_ms, basis) = latest?;
+    if now < last_activity_at_ms {
+        return None;
+    }
+    let age_ms = now.saturating_sub(last_activity_at_ms);
+    if age_ms < stale_threshold_ms {
+        return None;
+    }
+    Some(StalePendingReviewItem {
+        key: w.item.meta.external_key.clone(),
+        title: short(&w.item.title),
+        status: w.item.status,
+        last_activity_at_ms,
+        age_ms,
+        stale_threshold_ms,
+        basis: basis.into(),
+        active_claim_count: active_claims.len(),
+        automatic_release: false,
+    })
 }
 
 fn queue_page(
