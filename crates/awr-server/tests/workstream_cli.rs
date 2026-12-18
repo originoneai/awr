@@ -1296,8 +1296,9 @@ async fn native_runtime_reads_match_mcp_for_receipt_visibility_and_unauthorized_
                         assert_eq!(actual["data"]["state"], "committed");
                         assert_eq!(actual["data"]["receipt"], reported["receipt"]);
                     } else {
-                        assert_eq!(actual["data"]["state"], "unknown");
+                        assert_eq!(actual["data"]["state"], "committed_by_other_client");
                         assert_eq!(actual["data"]["request_id"], "cli-permission-report");
+                        assert_eq!(actual["data"]["replayable_by_caller"], false);
                         assert!(actual["data"].get("receipt").is_none());
                     }
                 }
