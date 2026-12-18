@@ -58,7 +58,7 @@ fn pin(root: &Path) -> String {
 fn write_ledger(root: &Path, blocker: Option<&str>) {
     let work = |key: &str, blocker: Option<&str>| {
         let mut work = json!({"id": key, "title": format!("Save safely {key}"), "status": "planned", "goal": "G",
-            "acceptance": [ACC], "paths": ["crates/storage/src"], "next_action": "Do the work",
+            "acceptance": [ACC], "paths": [format!("crates/storage/src/{key}")], "next_action": "Do the work",
             "definition": definition(&pin(root))});
         if let Some(blocker) = blocker {
             work["blocker"] = json!(blocker);

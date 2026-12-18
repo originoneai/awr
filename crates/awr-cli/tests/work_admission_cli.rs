@@ -153,7 +153,7 @@ impl Project {
         let work = |id: &str, tags: Value, definition: Option<Value>| {
             let mut value = json!({"id": id, "title": format!("Work {id}"), "status": status, "goal": "G",
                 "acceptance": [if id == "R" { "The failure modes are listed" } else { criterion }],
-                "paths": ["crates/storage/src"], "tags": tags, "next_action": "Do the work"});
+                "paths": [format!("crates/storage/src/{id}")], "tags": tags, "next_action": "Do the work"});
             if let Some(definition) = definition {
                 value["definition"] = definition;
             }

@@ -611,10 +611,27 @@ fn work_can_be_claimed_again_after_a_claim_ran_out_and_the_old_session_cannot_ex
         "{new}"
     );
     assert_eq!(f.claim(old_claim).0, "expired");
-    // What the old session does afterwards neither revives its claim nor touches the one that replaced it.
+    // What the old session does afterwards is rejected by the newer claim's fence,
+    // neither reviving its own claim nor extending the one that replaced it.
     f.runs_out_in(new_claim, 10 * MINUTE);
     let held = f.expiry(new_claim);
-    f.checkpoint(old_session);
+    let rev = f.revision();
+    let evicted = f.run(&[
+        "session",
+        "checkpoint",
+        "--session",
+        old_session,
+        "--context-hash",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "--digest",
+        "Progress so far",
+        "--next-action",
+        "Go on",
+        "--expected-revision",
+        &rev,
+    ]);
+    let message = f.refused(&evicted, "CheckpointIncomplete");
+    assert!(message.contains("stale fence"), "{message}");
     assert_eq!(f.claim(old_claim).0, "expired");
     assert_eq!(f.expiry(new_claim), held);
     assert_eq!(f.claim(new_claim).0, "active");

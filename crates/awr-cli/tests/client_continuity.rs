@@ -458,11 +458,10 @@ fn l2_install_rejects_generic_host_identity() {
     assert!(!failed.status.success());
     let error: Value = serde_json::from_slice(&failed.stderr).unwrap();
     assert_eq!(error["code"], "Unsupported");
+    let msg = error["message"].as_str().unwrap();
     assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("codex and claude")
+        msg.contains("codex") && msg.contains("claude"),
+        "expected supported client list in Unsupported message, got: {msg}"
     );
 }
 

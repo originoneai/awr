@@ -980,7 +980,11 @@ fn a_new_claim_never_authorizes_an_earlier_queued_execution() {
             .store
             .start_execution(f.project, rev, execution.id, Fixture::worker())
             .unwrap_err();
-        assert!(matches!(error, Error::ClaimConflict(_)));
+        assert!(
+            matches!(error, Error::ClaimConflict(_))
+                || matches!(&error, Error::WithDetails { error, .. } if matches!(error.as_ref(), Error::ClaimConflict(_))),
+            "expected ClaimConflict, got: {error:?}"
+        );
         assert_eq!(f.revision(), rev);
         let pending = f.store.execution(f.project, execution.id).unwrap();
         assert_eq!(pending.state, ExecutionState::Registered);

@@ -340,10 +340,23 @@ pub fn action_status_with_stale_threshold(
             "next_action":"Inspect original evidence and its recorded source SHA; never substitute current HEAD for historical proof",
             "details":["work show KEY","intake inspect --source-sha SHA","status --view full"]},
         "pending_operations":{"basis":"project-wide registered runtime findings; not a count of unfinished source tasks","total":pending.findings.len(),"items":pending.findings.iter().take(5).map(|f|json!({"code":f.code,"kind":f.object_kind,"id":f.object_id})).collect::<Vec<_>>(),"details":"recovery inspect"},
-        "stale_pending_review":{"stale_after_days":stale_config.stale_after_days,"threshold_ms":stale_threshold_ms,"count":stale_pending_review.len(),"items":stale_pending_review,"automatic_release":false,"automatic_abandon":false,"next_action":"Review stale items explicitly; confirm continuation, archive, or release claims manually. AWR never auto-releases claims."},
         "omissions":{"current":current.len().saturating_sub(5),"ready":ready.len().saturating_sub(5),"waiting":waiting.len().saturating_sub(5),"blocked":blocked.len().saturating_sub(5),
             "gaps":gaps.len().saturating_sub(5),"organization_scan_truncated":organization.truncated,"pending_operations":pending.findings.len().saturating_sub(5),"outside_scope":works.len()-selected.len(),
             "not_evaluated":["host-private or filesystem-only receipts","live execution probes"],"details":"status --view full; work show KEY; ready remains the claim queue"}});
+    if !stale_pending_review.is_empty()
+        || now_ms.is_some()
+        || stale_after_days != DEFAULT_PERSONAL_STALE_DAYS
+    {
+        response["stale_pending_review"] = json!({
+            "stale_after_days": stale_config.stale_after_days,
+            "threshold_ms": stale_threshold_ms,
+            "count": stale_pending_review.len(),
+            "items": stale_pending_review,
+            "automatic_release": false,
+            "automatic_abandon": false,
+            "next_action": "Review stale items explicitly; confirm continuation, archive, or release claims manually. AWR never auto-releases claims."
+        });
+    }
     if interrupted.total > 0 {
         response["interrupted_sessions"] = json!(interrupted);
     }
