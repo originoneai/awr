@@ -34,6 +34,250 @@ async fn credentials_shape(admin: &tokio_postgres::Client) -> (Vec<String>, Vec<
 // 67 on this branch: that version belongs to a change that has not landed, and the
 // migration list applies by version.
 #[tokio::test]
+async fn schema74_evidence_revocation_and_escalations_are_atomic_granted_and_rls_isolated() {
+    let (_guard, admin, db) = common::historical_team_schema(68).await;
+    for sql in [
+        include_str!("../migrations/20261123000070_review_requested_reviewer.sql"),
+        include_str!("../migrations/20261206000071_durable_outbox_web_sessions.sql"),
+        include_str!("../migrations/20261218000072_operation_receipt_retention.sql"),
+        include_str!("../migrations/20261218000073_freezes_batches_and_history.sql"),
+    ] {
+        admin.batch_execute(sql).await.unwrap();
+    }
+    assert_eq!(
+        admin
+            .query_one("SELECT version FROM awr_team.schema_state", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        73
+    );
+
+    // Seed pre-existing v73 rows to confirm migration 74 preserves them cleanly.
+    admin
+        .batch_execute(
+            "INSERT INTO awr_team.tenants(id,name,status) VALUES('t74a','T74A','active'),('t74b','T74B','active');
+             INSERT INTO awr_team.actors(tenant_id,id,kind,display_name,status) VALUES
+               ('t74a','actor-a','human','Actor A','active'),
+               ('t74b','actor-b','human','Actor B','active');
+             INSERT INTO awr_team.projects(tenant_id,id,key,mode,coordinator_epoch,status) VALUES
+               ('t74a','p74a','p74a','team','ep1','active'),
+               ('t74b','p74b','p74b','team','ep1','active');
+             INSERT INTO awr_team.work_items(tenant_id,project_id,id,external_key) VALUES
+               ('t74a','p74a','w1','W1'),
+               ('t74b','p74b','w1','W1');
+             INSERT INTO awr_team.evidence(tenant_id,project_id,id,work_id,contract_hash,evidence_kind,trust_basis,digest,payload_json,created_by)
+               VALUES('t74a','p74a','ev-legacy','w1',repeat('a',64),'report','trusted_executor',repeat('b',64),'{\"passed\":true}','actor-a');
+             INSERT INTO awr_team.review_rounds(tenant_id,project_id,id,work_id,round_index,bundle_hash,contract_hash,author_actor_id,state)
+               VALUES('t74a','p74a','rr-legacy','w1',1,repeat('b',64),repeat('a',64),'actor-a','open');",
+        )
+        .await
+        .unwrap();
+
+    // Fault injection before schema_state update must roll back all v74 DDL atomically.
+    let ddl = include_str!("../migrations/20261218000074_evidence_revocation_and_escalations.sql");
+    assert!(
+        admin
+            .batch_execute(&ddl.replace(
+                "UPDATE awr_team.schema_state",
+                "SELECT 1/0; UPDATE awr_team.schema_state"
+            ))
+            .await
+            .is_err()
+    );
+    admin.batch_execute("ROLLBACK").await.unwrap();
+    let rolled_back = admin
+        .query_one(
+            "SELECT (SELECT version FROM awr_team.schema_state),
+                to_regclass('awr_team.rework_escalations')::text,
+                EXISTS(SELECT 1 FROM information_schema.columns
+                    WHERE table_schema='awr_team' AND table_name='evidence'
+                      AND column_name='status'),
+                EXISTS(SELECT 1 FROM information_schema.columns
+                    WHERE table_schema='awr_team' AND table_name='review_rounds'
+                      AND column_name='changed_files_json')",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rolled_back.get::<_, i32>(0), 73);
+    assert_eq!(rolled_back.get::<_, Option<String>>(1), None);
+    assert!(!rolled_back.get::<_, bool>(2));
+    assert!(!rolled_back.get::<_, bool>(3));
+
+    // Idempotent upgrade through v74.
+    migrate(&admin).await.unwrap();
+    migrate(&admin).await.unwrap();
+    check_schema(&admin).await.unwrap();
+    assert_eq!(EXPECTED_SCHEMA_VERSION, 74);
+    assert_eq!(
+        admin
+            .query_one("SELECT version FROM awr_team.schema_state", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        EXPECTED_SCHEMA_VERSION
+    );
+
+    // Pre-existing evidence row is preserved with active status and NULL revocation columns.
+    let legacy_ev = admin
+        .query_one(
+            "SELECT status, revoked_at IS NULL, revoked_by_actor_id, revoked_reason, payload_json
+             FROM awr_team.evidence WHERE tenant_id='t74a' AND project_id='p74a' AND id='ev-legacy'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy_ev.get::<_, String>(0), "active");
+    assert!(legacy_ev.get::<_, bool>(1));
+    assert_eq!(legacy_ev.get::<_, Option<String>>(2), None);
+    assert_eq!(legacy_ev.get::<_, Option<String>>(3), None);
+    assert_eq!(legacy_ev.get::<_, Value>(4), json!({"passed": true}));
+
+    // Pre-existing review_rounds row keeps NULL changed_files_json.
+    let legacy_round: Option<Value> = admin
+        .query_one(
+            "SELECT changed_files_json FROM awr_team.review_rounds
+             WHERE tenant_id='t74a' AND project_id='p74a' AND id='rr-legacy'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(legacy_round, None);
+
+    // rework_escalations enforces RLS + FORCE ROW LEVEL SECURITY.
+    let rls = admin
+        .query_one(
+            "SELECT relrowsecurity, relforcerowsecurity FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'awr_team' AND c.relname = 'rework_escalations'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(
+        rls.get::<_, bool>(0) && rls.get::<_, bool>(1),
+        "expected RLS + FORCE RLS on awr_team.rework_escalations"
+    );
+
+    // Grants + default-deny and cross-project RLS isolation on rework_escalations and revoke_evidence_row.
+    awr_team_pg::Bootstrap::grant_app(&admin, "awr_app")
+        .await
+        .unwrap();
+    let app = common::app_client(&db).await;
+    for priv_name in ["SELECT", "INSERT", "UPDATE"] {
+        let allowed: bool = app
+            .query_one(
+                "SELECT has_table_privilege(current_user, 'awr_team.rework_escalations', $1)",
+                &[&priv_name],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(
+            allowed,
+            "awr_app missing {priv_name} on awr_team.rework_escalations"
+        );
+    }
+    // Table-level UPDATE/DELETE on awr_team.evidence stays revoked for awr_app.
+    for priv_name in ["UPDATE", "DELETE"] {
+        let allowed: bool = app
+            .query_one(
+                "SELECT has_table_privilege(current_user, 'awr_team.evidence', $1)",
+                &[&priv_name],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(
+            !allowed,
+            "awr_app must not hold direct {priv_name} on awr_team.evidence"
+        );
+    }
+
+    admin
+        .batch_execute(
+            "INSERT INTO awr_team.rework_escalations(tenant_id,project_id,escalation_id,work_id,governance_binding,rejected_rounds,rework_limit,dispute_summary,status)
+             VALUES
+               ('t74a','p74a','esc-a','w1','bind-a',2,2,'Dispute A','open'),
+               ('t74b','p74b','esc-b','w1','bind-b',2,2,'Dispute B','open');",
+        )
+        .await
+        .unwrap();
+
+    // Default-deny with no scope GUC set.
+    assert_eq!(
+        app.query_one("SELECT count(*) FROM awr_team.rework_escalations", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    // Scoped to project B sees only project B's escalation and cannot revoke project A's evidence.
+    app.batch_execute(
+        "SELECT set_config('awr.tenant_id','t74b',false),
+                set_config('awr.project_id','p74b',false)",
+    )
+    .await
+    .unwrap();
+    let visible: Vec<String> = app
+        .query("SELECT escalation_id FROM awr_team.rework_escalations", &[])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(visible, vec!["esc-b".to_string()]);
+    assert!(
+        app.query_opt(
+            "SELECT * FROM awr_team.revoke_evidence_row('t74a','p74a','ev-legacy','actor-b','cross-tenant')",
+            &[],
+        )
+        .await
+        .is_err(),
+        "revoke_evidence_row must refuse cross-project scope"
+    );
+
+    // Scoped to project A sees only project A's escalation and can revoke project A's evidence.
+    app.batch_execute(
+        "SELECT set_config('awr.tenant_id','t74a',false),
+                set_config('awr.project_id','p74a',false)",
+    )
+    .await
+    .unwrap();
+    let visible_a: Vec<String> = app
+        .query("SELECT escalation_id FROM awr_team.rework_escalations", &[])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(visible_a, vec!["esc-a".to_string()]);
+    let revoked = app
+        .query_one(
+            "SELECT out_status, out_already_revoked FROM awr_team.revoke_evidence_row('t74a','p74a','ev-legacy','actor-a','retracted')",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked.get::<_, String>(0), "revoked");
+    assert!(!revoked.get::<_, bool>(1));
+    // Revoked status is monotonic and cannot be reverted even by admin.
+    assert!(
+        admin
+            .execute(
+                "UPDATE awr_team.evidence SET status='active', revoked_at=NULL, revoked_by_actor_id=NULL, revoked_reason=NULL
+                 WHERE tenant_id='t74a' AND project_id='p74a' AND id='ev-legacy'",
+                &[],
+            )
+            .await
+            .is_err(),
+        "revoked evidence must never revert to active"
+    );
+}
+
+#[tokio::test]
 async fn schema73_freezes_batches_and_history_are_atomic_granted_and_rls_isolated() {
     let (_guard, admin, db) = common::historical_team_schema(68).await;
     for sql in [
@@ -85,11 +329,11 @@ async fn schema73_freezes_batches_and_history_are_atomic_granted_and_rls_isolate
     assert_eq!(rolled_back.get::<_, Option<String>>(4), None);
     assert!(!rolled_back.get::<_, bool>(5));
 
-    // Idempotent upgrade through v73.
+    // Idempotent upgrade through v73 to current schema version.
     migrate(&admin).await.unwrap();
     migrate(&admin).await.unwrap();
     check_schema(&admin).await.unwrap();
-    assert_eq!(EXPECTED_SCHEMA_VERSION, 73);
+    assert!(EXPECTED_SCHEMA_VERSION >= 73);
     assert_eq!(
         admin
             .query_one("SELECT version FROM awr_team.schema_state", &[])
@@ -1839,9 +2083,15 @@ async fn schema46_member_origins_upgrade_is_atomic_and_never_backfills_legacy_re
             .cloned()
             .collect();
         for key in later {
+            let expected = if table == "evidence" && key == "status" {
+                // Schema v74 adds status NOT NULL DEFAULT 'active' for evidence revocation.
+                Some(json!("active"))
+            } else {
+                Some(Value::Null)
+            };
             assert_eq!(
                 row.as_object_mut().unwrap().remove(&key),
-                Some(Value::Null),
+                expected,
                 "{table}.{key}"
             );
         }

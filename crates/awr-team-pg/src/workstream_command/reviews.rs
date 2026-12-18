@@ -69,6 +69,8 @@ pub(super) struct OpenReview {
     expected_session_version: String,
     evidence_id: String,
     requested_reviewer: Option<RequestedReviewer>,
+    #[serde(default)]
+    changed_files: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
@@ -93,7 +95,7 @@ pub(super) struct Decide {
     reason: String,
     /// Findings of this decision; the severity of each is derived, never stated.
     #[serde(default)]
-    findings: Vec<awr_team::ReviewFinding>,
+    findings: Vec<crate::review_findings::SubmittedFinding>,
     /// How an approval deals with the blocking findings that were open.
     #[serde(default)]
     resolutions: Vec<crate::review_findings::Resolution>,
@@ -124,7 +126,7 @@ pub(super) struct DecideUnified {
     decision: String,
     reason: String,
     #[serde(default)]
-    findings: Vec<awr_team::ReviewFinding>,
+    findings: Vec<crate::review_findings::SubmittedFinding>,
     #[serde(default)]
     resolutions: Vec<crate::review_findings::Resolution>,
 }
@@ -1181,7 +1183,8 @@ async fn open(
     let requested_reviewer = json!(requested_reviewer);
     let row = tx
         .query_opt(
-            "SELECT work_id, contract_hash, digest, execution_id, output_digest, execution_result_digest, member_origins_json, created_by, input_digest
+            "SELECT work_id, contract_hash, digest, execution_id, output_digest, execution_result_digest,
+                    member_origins_json, created_by, input_digest, status, payload_json
              FROM awr_team.evidence WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             &[&tenant, &project, &a.evidence_id],
         )
@@ -1193,7 +1196,9 @@ async fn open(
     let execution_id: Option<String> = row.get(3);
     let artifact_digest: Option<String> = row.get(4);
     let execution_result_digest: Option<String> = row.get(5);
-    if work_id != command.work_id {
+    let ev_status: String = row.get(9);
+    let ev_payload: Value = row.get(10);
+    if work_id != command.work_id || ev_status != "active" {
         return Err(PgError::EvidenceInvalid);
     }
     // Completion and integration refuse evidence whose digests differ from the settled execution's result; say so
@@ -1299,13 +1304,36 @@ async fn open(
     let governance =
         crate::governance::current_binding(tx, tenant, project, &auth.snapshot, &command.work_id)
             .await?;
+    if governance.is_none() {
+        crate::governance::require_ungoverned_rework_within_limit(
+            tx,
+            tenant,
+            project,
+            &command.work_id,
+            &contract_hash,
+        )
+        .await?;
+    }
+    let changed_files_json = compute_changed_files_for_round(
+        tx,
+        tenant,
+        project,
+        &command.work_id,
+        &contract_hash,
+        governance.as_deref(),
+        &digest_v,
+        execution_id.as_deref(),
+        &ev_payload,
+        a.changed_files.as_deref(),
+    )
+    .await?;
     tx.execute(
         "INSERT INTO awr_team.review_rounds(
             tenant_id, project_id, id, work_id, round_index, bundle_hash,
             contract_hash, author_actor_id, state, author_person_id, evidence_id,
             execution_id, artifact_digest, execution_result_digest, author_client_id, member_origins_json,
-            governance_binding, requested_reviewer)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open',$9,$10,$11,$12,$13,$14,$15,$16,$17)",
+            governance_binding, requested_reviewer, changed_files_json)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open',$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
         &[
             &tenant,
             &project,
@@ -1324,6 +1352,7 @@ async fn open(
             &member_origins_json,
             &governance,
             &requested_reviewer,
+            &changed_files_json,
         ],
     )
     .await?;
@@ -1431,7 +1460,45 @@ async fn decide(
     if round_contract != contract_hash {
         return Err(PgError::ReviewRequired);
     }
-    require_governance_current(tx, tenant, project, auth, command, row.get(10)).await?;
+    if let Some(eid) = evidence_id.as_deref() {
+        let ev_status: Option<String> = tx
+            .query_opt(
+                "SELECT status FROM awr_team.evidence
+                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                &[&tenant, &project, &eid],
+            )
+            .await?
+            .map(|r| r.get(0));
+        if ev_status.as_deref() != Some("active") {
+            return Err(PgError::EvidenceInvalid);
+        }
+    } else {
+        let revoked_bundle: bool = tx
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM awr_team.evidence
+                 WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                   AND digest=$4 AND status='revoked')",
+                &[&tenant, &project, &work_id, &bundle_hash],
+            )
+            .await?
+            .get(0);
+        if revoked_bundle {
+            return Err(PgError::EvidenceInvalid);
+        }
+    }
+    let round_governance: Option<String> = row.get(10);
+    require_governance_current(tx, tenant, project, auth, command, round_governance.clone())
+        .await?;
+    if round_governance.is_none() {
+        crate::governance::require_ungoverned_rework_within_limit(
+            tx,
+            tenant,
+            project,
+            &work_id,
+            &round_contract,
+        )
+        .await?;
+    }
     let reviewer_kind: String = tx
         .query_opt(
             "SELECT kind FROM awr_team.actors WHERE tenant_id=$1 AND id=$2",
@@ -1613,6 +1680,19 @@ async fn decide(
         &[&tenant, &project, &a.round_id, &next],
     )
     .await?;
+    let rework_escalation = if decision == "reject" {
+        crate::governance::ensure_rework_escalation_if_capped(
+            tx,
+            tenant,
+            project,
+            &auth.snapshot,
+            &work_id,
+            contract_hash,
+        )
+        .await?
+    } else {
+        None
+    };
     let team_independent_acceptance =
         independence_kind == "team_independent" && decision == "approve";
     let mut applied = Applied {
@@ -1660,6 +1740,13 @@ async fn decide(
     if !findings.recorded.is_empty() || !findings.resolved.is_empty() {
         applied.data["findings"] = findings.summary();
     }
+    if let Some(escalation) = rework_escalation {
+        let escalation_json = json!(escalation);
+        applied.data["rework_escalation"] = escalation_json.clone();
+        applied
+            .preceding_events
+            .push(("work.rework_escalated", escalation_json));
+    }
     Ok(applied)
 }
 
@@ -1692,13 +1779,26 @@ async fn rework(
     if work_id != command.work_id {
         return Err(PgError::Forbidden);
     }
+    let round_contract: String = row.get(4);
     if state != "rejected"
         || !row.get::<_, bool>(5)
-        || row.get::<_, String>(4) != command.expected_contract_hash
+        || round_contract != command.expected_contract_hash
     {
         return Err(PgError::ReworkRequiresReturnedReview);
     }
-    require_governance_current(tx, tenant, project, auth, command, row.get(3)).await?;
+    let round_governance: Option<String> = row.get(3);
+    require_governance_current(tx, tenant, project, auth, command, round_governance.clone())
+        .await?;
+    if round_governance.is_none() {
+        crate::governance::require_ungoverned_rework_within_limit(
+            tx,
+            tenant,
+            project,
+            &work_id,
+            &round_contract,
+        )
+        .await?;
+    }
     let actor_person = resolve_person_id(tx, tenant, project, &auth.actor_id)
         .await
         .unwrap_or_else(|_| auth.actor_id.clone());
@@ -1785,7 +1885,7 @@ async fn complete(
     let ev = tx
         .query_opt(
             "SELECT work_id, contract_hash, digest, trust_basis, payload_json, artifact_id,
-                    output_digest, execution_result_digest, input_digest, execution_id, created_by
+                    output_digest, execution_result_digest, input_digest, execution_id, created_by, status
              FROM awr_team.evidence
              WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             &[&tenant, &project, &a.evidence_id],
@@ -1803,7 +1903,8 @@ async fn complete(
     let input_digest: Option<String> = ev.get(8);
     let execution_id: Option<String> = ev.get(9);
     let created_by: String = ev.get(10);
-    if ev_work != command.work_id || ev_contract != contract_hash {
+    let ev_status: String = ev.get(11);
+    if ev_work != command.work_id || ev_contract != contract_hash || ev_status != "active" {
         return Err(PgError::EvidenceInvalid);
     }
     let recomputed = evidence_digest(
@@ -2413,7 +2514,7 @@ async fn register_pr(
     if let Some(eid) = &a.test_evidence_id {
         let ev = tx
             .query_opt(
-                "SELECT work_id, contract_hash, digest FROM awr_team.evidence
+                "SELECT work_id, contract_hash, digest, status FROM awr_team.evidence
                  WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
                 &[&tenant, &project, eid],
             )
@@ -2421,7 +2522,8 @@ async fn register_pr(
             .ok_or(PgError::EvidenceInvalid)?;
         let w: String = ev.get(0);
         let c: String = ev.get(1);
-        if w != command.work_id || c != contract_hash {
+        let s: String = ev.get(3);
+        if w != command.work_id || c != contract_hash || s != "active" {
             return Err(PgError::EvidenceInvalid);
         }
         test_digest = Some(ev.get(2));
@@ -2707,7 +2809,7 @@ pub(crate) async fn inspect_evidence(
         .query_opt(
             "SELECT id, work_id, contract_hash, digest, trust_basis, execution_id,
                     output_digest, execution_result_digest, created_by, artifact_id,
-                    input_digest, payload_json
+                    input_digest, payload_json, status, revoked_by_actor_id, revoked_reason
              FROM awr_team.evidence
              WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             &[&tenant, &project, &evidence_id],
@@ -2779,11 +2881,15 @@ pub(crate) async fn inspect_evidence(
             }
         }
     };
-    Ok(json!({"evidence":{
+    let ev_status: String = row.get(12);
+    let revoked_by: Option<String> = row.get(13);
+    let revoked_reason: Option<String> = row.get(14);
+    let mut evidence_obj = json!({
         "evidence_id": row.get::<_,String>(0),
         "work_id": work_id,
         "contract_hash": contract_hash,
         "digest": stored_digest,
+        "status": ev_status,
         "trust_basis": row.get::<_,String>(4),
         "execution_id": execution_id,
         "artifact_digest": output_digest,
@@ -2791,7 +2897,14 @@ pub(crate) async fn inspect_evidence(
         "created_by": row.get::<_,String>(8),
         "artifact_id": row.get::<_,Option<String>>(9),
         "execution_consistency": consistency.to_json(),
-    }}))
+    });
+    if let Some(by) = revoked_by {
+        evidence_obj["revoked_by_actor_id"] = json!(by);
+    }
+    if let Some(reason) = revoked_reason {
+        evidence_obj["revoked_reason"] = json!(reason);
+    }
+    Ok(json!({"evidence": evidence_obj}))
 }
 
 pub(crate) const REVIEW_EVIDENCE_SCOPE_UNAVAILABLE: &str = "not_in_review_work_scope";
@@ -3004,7 +3117,8 @@ pub(crate) async fn inspect_review(
             "SELECT id, work_id, round_index, bundle_hash, contract_hash, state,
                     author_actor_id, author_person_id, evidence_id, execution_id,
                     artifact_digest, execution_result_digest, author_client_id, member_origins_json,
-                    COALESCE(requested_reviewer, jsonb_build_object('kind','role','role','reviewer'))
+                    COALESCE(requested_reviewer, jsonb_build_object('kind','role','role','reviewer')),
+                    changed_files_json
              FROM awr_team.review_rounds
              WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             &[&tenant, &project, &round_id],
@@ -3070,6 +3184,9 @@ pub(crate) async fn inspect_review(
     }});
     if let Some(origins) = row.get::<_, Option<Value>>(13) {
         data["review"]["member_origins"] = origins;
+    }
+    if let Some(changed_files) = row.get::<_, Option<Value>>(15) {
+        data["review"]["changed_files"] = changed_files;
     }
     let work: String = row.get(1);
     let evidence: Option<String> = row.get(8);
@@ -3155,4 +3272,484 @@ pub(crate) async fn inspect_completion(
             "provider_private_session": Value::Null,
         })),
     }))
+}
+
+fn parse_path_set_from_value(value: Option<&Value>) -> Option<std::collections::BTreeSet<String>> {
+    let arr = value?.as_array()?;
+    let mut out = std::collections::BTreeSet::new();
+    for entry in arr {
+        if let Some(raw) = entry.as_str() {
+            if let Ok(norm) = crate::review_findings::normalize_rel_path(raw) {
+                out.insert(norm);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn parse_file_digests(payload: &Value) -> Option<std::collections::BTreeMap<String, String>> {
+    let obj = payload.get("file_digests")?.as_object()?;
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in obj {
+        if let (Ok(norm), Some(digest)) =
+            (crate::review_findings::normalize_rel_path(k), v.as_str())
+        {
+            out.insert(norm, digest.to_owned());
+        }
+    }
+    Some(out)
+}
+
+fn collect_evidence_paths(
+    payload: Option<&Value>,
+    exec_observed: Option<&Value>,
+) -> Option<std::collections::BTreeSet<String>> {
+    let mut present = false;
+    let mut paths = std::collections::BTreeSet::new();
+    if let Some(set) = parse_path_set_from_value(exec_observed) {
+        present = true;
+        paths.extend(set);
+    }
+    if let Some(payload) = payload {
+        if let Some(set) = parse_path_set_from_value(payload.get("observed_paths")) {
+            present = true;
+            paths.extend(set);
+        }
+        if let Some(set) = parse_path_set_from_value(payload.get("changed_files")) {
+            present = true;
+            paths.extend(set);
+        }
+        if let Some(digests) = parse_file_digests(payload) {
+            present = true;
+            paths.extend(digests.into_keys());
+        }
+    }
+    present.then_some(paths)
+}
+
+/// Compute the sorted `changed_files_json` array for a re-review round relative
+/// to the most recent decided round under the same contract and governance binding.
+#[allow(clippy::too_many_arguments)]
+async fn compute_changed_files_for_round(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work_id: &str,
+    contract_hash: &str,
+    governance_binding: Option<&str>,
+    new_bundle_hash: &str,
+    new_execution_id: Option<&str>,
+    new_payload: &Value,
+    declared_changed_files: Option<&[String]>,
+) -> PgResult<Option<Value>> {
+    let declared_set = match declared_changed_files {
+        Some(list) => {
+            if list.len() > 256 {
+                return Err(invalid());
+            }
+            let mut set = std::collections::BTreeSet::new();
+            for raw in list {
+                set.insert(crate::review_findings::normalize_rel_path(raw)?);
+            }
+            Some(set)
+        }
+        None => None,
+    };
+    let prev = tx
+        .query_opt(
+            "SELECT p.bundle_hash, COALESCE(p.execution_id, pe.execution_id),
+                    pe.payload_json, px.observed_paths_json
+             FROM awr_team.review_rounds p
+             LEFT JOIN awr_team.evidence pe
+               ON pe.tenant_id=p.tenant_id AND pe.project_id=p.project_id AND pe.id=p.evidence_id
+             LEFT JOIN awr_team.executions px
+               ON px.tenant_id=p.tenant_id AND px.project_id=p.project_id
+              AND px.id=COALESCE(p.execution_id, pe.execution_id)
+             WHERE p.tenant_id=$1 AND p.project_id=$2 AND p.work_id=$3
+               AND p.contract_hash=$4
+               AND p.governance_binding IS NOT DISTINCT FROM $5
+               AND EXISTS(SELECT 1 FROM awr_team.review_decisions d
+                 WHERE d.tenant_id=p.tenant_id AND d.project_id=p.project_id AND d.review_round_id=p.id)
+             ORDER BY p.round_index DESC LIMIT 1",
+            &[&tenant, &project, &work_id, &contract_hash, &governance_binding],
+        )
+        .await?;
+    let Some(prev) = prev else {
+        return Ok(None);
+    };
+    let prev_bundle_hash: String = prev.get(0);
+    if prev_bundle_hash == new_bundle_hash {
+        return Ok(Some(json!([])));
+    }
+    let prev_exec_id: Option<String> = prev.get(1);
+    let prev_payload: Option<Value> = prev.get(2);
+    let prev_exec_observed: Option<Value> = prev.get(3);
+    let new_exec_observed: Option<Value> = match new_execution_id {
+        Some(eid) => tx
+            .query_opt(
+                "SELECT observed_paths_json FROM awr_team.executions
+                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                &[&tenant, &project, &eid],
+            )
+            .await?
+            .and_then(|r| r.get(0)),
+        None => None,
+    };
+    let evidence_observed = collect_evidence_paths(Some(new_payload), new_exec_observed.as_ref());
+    let prev_observed = collect_evidence_paths(prev_payload.as_ref(), prev_exec_observed.as_ref());
+    let new_exec_set = parse_path_set_from_value(new_exec_observed.as_ref());
+    let new_payload_changed = parse_path_set_from_value(new_payload.get("changed_files"));
+
+    let derived: Option<std::collections::BTreeSet<String>> = if let (Some(prev_d), Some(new_d)) = (
+        prev_payload.as_ref().and_then(parse_file_digests),
+        parse_file_digests(new_payload),
+    ) {
+        let mut diff = std::collections::BTreeSet::new();
+        for (path, digest) in &new_d {
+            if prev_d.get(path) != Some(digest) {
+                diff.insert(path.clone());
+            }
+        }
+        for path in prev_d.keys() {
+            if !new_d.contains_key(path) {
+                diff.insert(path.clone());
+            }
+        }
+        Some(diff)
+    } else if let Some(pc) = new_payload_changed {
+        match &new_exec_set {
+            Some(exec_paths) if !exec_paths.is_empty() => {
+                Some(pc.intersection(exec_paths).cloned().collect())
+            }
+            _ => Some(pc),
+        }
+    } else if let Some(exec_paths) = &new_exec_set
+        && !exec_paths.is_empty()
+        && (new_execution_id != prev_exec_id.as_deref() || prev_observed.is_none())
+    {
+        Some(exec_paths.clone())
+    } else if let Some(obs) = &evidence_observed
+        && !obs.is_empty()
+    {
+        if let Some(prev_obs) = prev_observed {
+            let sym_diff: std::collections::BTreeSet<String> =
+                obs.symmetric_difference(&prev_obs).cloned().collect();
+            if sym_diff.is_empty() {
+                Some(obs.clone())
+            } else {
+                Some(sym_diff)
+            }
+        } else {
+            Some(obs.clone())
+        }
+    } else {
+        None
+    };
+
+    let final_set = match declared_set {
+        Some(declared) => match evidence_observed {
+            Some(obs) => Some(declared.intersection(&obs).cloned().collect()),
+            None => Some(declared),
+        },
+        None => derived,
+    };
+    Ok(final_set.map(|set| json!(set.into_iter().collect::<Vec<_>>())))
+}
+
+/// Receipt returned after revoking an evidence record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceRevocationReceipt {
+    pub evidence_id: String,
+    pub work_id: String,
+    pub bundle_hash: String,
+    pub status: String,
+    pub revoked_by_actor_id: String,
+    pub revoked_reason: String,
+    pub already_revoked: bool,
+    pub invalidated_round_ids: Vec<String>,
+    pub affected_completion_ids: Vec<String>,
+    pub selected_completion_affected: bool,
+    pub recovery_blocked: bool,
+    pub downstream_risk: bool,
+}
+
+/// Transactional first-class evidence revocation.
+///
+/// Marks the `awr_team.evidence` row `status = 'revoked'` (preserving the immutable row),
+/// invalidates all open/approved `review_rounds` referencing it (preserving `review_decisions`),
+/// retains any historical `completion_receipts` unchanged, and sets `work_runtime.recovery_blocked = true`
+/// whenever the work's `selected_completion_id` depended on the revoked evidence.
+pub async fn revoke_evidence_in_tx(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    evidence_id: &str,
+    actor_id: &str,
+    reason: &str,
+) -> PgResult<EvidenceRevocationReceipt> {
+    if !identity(evidence_id)
+        || !identity(actor_id)
+        || reason.trim().is_empty()
+        || reason.len() > 2048
+        || reason
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(invalid());
+    }
+    // Canonical lock order: project row before evidence/rounds/runtime.
+    tx.query_opt(
+        "SELECT 1 FROM awr_team.projects WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+        &[&tenant, &project],
+    )
+    .await?
+    .ok_or(PgError::Forbidden)?;
+
+    let revoked = tx
+        .query_opt(
+            "SELECT out_work_id, out_bundle_hash, out_status, out_revoked_by_actor_id,
+                    out_revoked_reason, out_already_revoked
+             FROM awr_team.revoke_evidence_row($1, $2, $3, $4, $5)",
+            &[&tenant, &project, &evidence_id, &actor_id, &reason],
+        )
+        .await?
+        .ok_or(PgError::EvidenceInvalid)?;
+    let work_id: String = revoked.get(0);
+    let bundle_hash: String = revoked.get(1);
+    let status: String = revoked.get(2);
+    let revoked_by_actor_id: String = revoked.get(3);
+    let revoked_reason: String = revoked.get(4);
+    let already_revoked: bool = revoked.get(5);
+
+    let mut invalidated_round_ids: Vec<String> = tx
+        .query(
+            "UPDATE awr_team.review_rounds
+             SET state='invalidated'
+             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+               AND state IN ('open','approved')
+               AND (evidence_id=$4 OR bundle_hash=$5)
+             RETURNING id",
+            &[&tenant, &project, &work_id, &evidence_id, &bundle_hash],
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+    invalidated_round_ids.sort();
+
+    let affected_completion_ids: Vec<String> = tx
+        .query(
+            "SELECT DISTINCT cr.id
+             FROM awr_team.completion_receipts cr
+             WHERE cr.tenant_id=$1 AND cr.project_id=$2 AND cr.work_id=$3
+               AND (
+                   cr.evidence_id=$4
+                   OR cr.evidence_bundle_hash=$5
+                   OR EXISTS(
+                       SELECT 1 FROM awr_team.completion_evidence ce
+                       WHERE ce.tenant_id=cr.tenant_id AND ce.project_id=cr.project_id
+                         AND ce.completion_id=cr.id AND ce.evidence_id=$4
+                   )
+               )
+             ORDER BY cr.id",
+            &[&tenant, &project, &work_id, &evidence_id, &bundle_hash],
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect();
+
+    let runtime = tx
+        .query_opt(
+            "SELECT selected_completion_id, recovery_blocked
+             FROM awr_team.work_runtime
+             WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id=$3
+             FOR UPDATE",
+            &[&tenant, &project, &work_id],
+        )
+        .await?;
+    let mut selected_completion_affected = false;
+    let mut recovery_blocked = false;
+    if let Some(rt) = runtime {
+        let selected: Option<String> = rt.get(0);
+        let existing_blocked: bool = rt.get(1);
+        recovery_blocked = existing_blocked;
+        if selected
+            .as_deref()
+            .is_some_and(|sel| affected_completion_ids.iter().any(|id| id == sel))
+        {
+            selected_completion_affected = true;
+            recovery_blocked = true;
+            tx.execute(
+                "UPDATE awr_team.work_runtime
+                 SET recovery_blocked=TRUE, work_version=work_version+1
+                 WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id=$3",
+                &[&tenant, &project, &work_id],
+            )
+            .await?;
+        }
+    }
+    let downstream_risk = selected_completion_affected || !affected_completion_ids.is_empty();
+    let receipt = EvidenceRevocationReceipt {
+        evidence_id: evidence_id.to_owned(),
+        work_id: work_id.clone(),
+        bundle_hash,
+        status,
+        revoked_by_actor_id,
+        revoked_reason,
+        already_revoked,
+        invalidated_round_ids,
+        affected_completion_ids,
+        selected_completion_affected,
+        recovery_blocked,
+        downstream_risk,
+    };
+    if !already_revoked {
+        crate::tx::emit_event(
+            tx,
+            tenant,
+            project,
+            actor_id,
+            &work_id,
+            "evidence.revoked",
+            json!(&receipt),
+        )
+        .await?;
+    }
+    Ok(receipt)
+}
+
+impl super::WorkstreamCommandStore {
+    /// Authenticate the caller and revoke an evidence record, invalidating any bound
+    /// open/approved review rounds and flagging affected completions with `recovery_blocked`.
+    pub async fn revoke_evidence(
+        &self,
+        tenant: &str,
+        project: &str,
+        bearer: &str,
+        evidence_id: &str,
+        reason: &str,
+    ) -> PgResult<EvidenceRevocationReceipt> {
+        if !identity(evidence_id) {
+            return Err(invalid());
+        }
+        let mut client = self.pool.get().await?;
+        crate::check_schema(&client).await?;
+        let tx = client.transaction().await?;
+        let mut auth = authenticate_writer(&tx, tenant, project, bearer).await?;
+        if auth.project_status != "active" {
+            return Err(PgError::ProjectNotAvailable);
+        }
+        let work_id: String = tx
+            .query_opt(
+                "SELECT work_id FROM awr_team.evidence
+                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                &[&tenant, &project, &evidence_id],
+            )
+            .await?
+            .ok_or(PgError::EvidenceInvalid)?
+            .get(0);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        crate::delegation_auth::resolve_agent_delegation(
+            &tx,
+            &mut auth,
+            project,
+            Some(work_id.as_str()),
+            None,
+            Some(awr_team::Action::DeliverySubmitAndRequestReview),
+            now_ms,
+        )
+        .await?;
+        let (binding, _) = work_binding(&tx, tenant, project, &auth, &work_id).await?;
+        let stream = binding.workstream_id;
+        let has_stream_write = auth
+            .access
+            .authorize(&auth.catalog, stream, awr_core::WorkstreamAction::Write)
+            .is_ok();
+        let has_role_power = has_stream_write
+            || auth.independent_review
+            || matches!(
+                auth.role_template,
+                awr_team::RoleTemplate::Maintainer | awr_team::RoleTemplate::ProjectAdmin
+            );
+        if !has_role_power || auth.role == "reader" {
+            return Err(PgError::Forbidden);
+        }
+        if let Some(actions) = &auth.delegated_actions {
+            if !actions.contains(&awr_team::Action::DeliverySubmitAndRequestReview)
+                && !actions.contains(&awr_team::Action::ReviewDecide)
+                && !actions.contains(&awr_team::Action::DeliveryFinalize)
+            {
+                return Err(PgError::Forbidden);
+            }
+        }
+        let receipt =
+            revoke_evidence_in_tx(&tx, tenant, project, evidence_id, &auth.actor_id, reason)
+                .await?;
+        tx.commit().await?;
+        Ok(receipt)
+    }
+
+    /// Resolve an open rework escalation as an authenticated authorized supervisor/admin.
+    pub async fn resolve_rework_escalation(
+        &self,
+        tenant: &str,
+        project: &str,
+        bearer: &str,
+        escalation_id: &str,
+        chosen_option: &str,
+        decision_note: &str,
+    ) -> PgResult<crate::governance::ReworkEscalationRecord> {
+        let mut client = self.pool.get().await?;
+        crate::check_schema(&client).await?;
+        let tx = client.transaction().await?;
+        let auth = authenticate_writer(&tx, tenant, project, bearer).await?;
+        if auth.project_status != "active" {
+            return Err(PgError::ProjectNotAvailable);
+        }
+        let record = crate::governance::resolve_rework_escalation(
+            &tx,
+            tenant,
+            project,
+            escalation_id,
+            &auth.actor_id,
+            chosen_option,
+            decision_note,
+        )
+        .await?;
+        crate::tx::emit_event(
+            &tx,
+            tenant,
+            project,
+            &auth.actor_id,
+            &record.work_id,
+            "work.rework_escalation_resolved",
+            json!(&record),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    /// List rework escalations for `work_id` as an authenticated project member.
+    pub async fn list_rework_escalations(
+        &self,
+        tenant: &str,
+        project: &str,
+        bearer: &str,
+        work_id: &str,
+    ) -> PgResult<Vec<crate::governance::ReworkEscalationRecord>> {
+        let mut client = self.pool.get().await?;
+        crate::check_schema(&client).await?;
+        let tx = client.transaction().await?;
+        let auth = crate::workstream_auth::authenticate(&tx, tenant, project, bearer).await?;
+        let _ = work_binding(&tx, tenant, project, &auth, work_id).await?;
+        let records =
+            crate::governance::list_rework_escalations(&tx, tenant, project, work_id).await?;
+        tx.commit().await?;
+        Ok(records)
+    }
 }

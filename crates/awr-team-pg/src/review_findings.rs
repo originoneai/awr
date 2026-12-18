@@ -4,12 +4,125 @@
 //! return needs a blocking finding, an approval resolves the blocking findings that were open, and
 //! a completion needs none open. Other work keeps its review semantics and may still record them.
 use crate::{PgError, PgResult};
-use awr_core::DeliveryTier;
-use awr_team::{JudgedFinding, ReviewFinding, WorkContract, judge_finding};
-use serde::Deserialize;
+use awr_core::{Counterexample, DeliveryTier, Risk};
+use awr_team::{JudgedFinding, ReviewFinding, ReviewScope, WorkContract, judge_finding};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use tokio_postgres::Transaction;
+
+/// Scope metadata accepted on review findings in Team PostgreSQL commands.
+/// Extends `awr_team::ReviewScope` with an optional file `path` on `Delta`
+/// findings so round >= 2 re-reviews enforce file-level delta scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SubmittedReviewScope {
+    /// A blocking finding of an earlier round that is still open.
+    Unresolved { finding_key: String },
+    /// Content that changed since the reviewed bundle, optionally pinpointing a file path.
+    Delta {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+}
+
+/// One review finding submitted to `review.return`, `review.accept`, or `review.decide`.
+/// Accepts both `scope: {"kind": "delta", "path": "..."}` and top-level `path: "..."`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmittedFinding {
+    pub finding_key: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub criterion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterexample: Option<Counterexample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<Risk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SubmittedReviewScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl SubmittedFinding {
+    fn to_review_finding(&self) -> ReviewFinding {
+        ReviewFinding {
+            finding_key: self.finding_key.clone(),
+            summary: self.summary.clone(),
+            criterion: self.criterion.clone(),
+            rule: self.rule.clone(),
+            counterexample: self.counterexample.clone(),
+            risk: self.risk.clone(),
+            scope: self.scope.as_ref().map(|scope| match scope {
+                SubmittedReviewScope::Unresolved { finding_key } => ReviewScope::Unresolved {
+                    finding_key: finding_key.clone(),
+                },
+                SubmittedReviewScope::Delta { .. } => ReviewScope::Delta,
+            }),
+        }
+    }
+
+    fn resolved_path(&self) -> PgResult<Option<String>> {
+        let scope_path = match &self.scope {
+            Some(SubmittedReviewScope::Delta { path: Some(raw) }) => Some(normalize_rel_path(raw)?),
+            _ => None,
+        };
+        let top_path = self.path.as_deref().map(normalize_rel_path).transpose()?;
+        match (scope_path, top_path) {
+            (Some(a), Some(b)) if a != b => Err(invalid()),
+            (Some(a), _) => Ok(Some(a)),
+            (None, Some(b)) => Ok(Some(b)),
+            (None, None) => Ok(None),
+        }
+    }
+}
+
+/// Normalize a project-relative file path for re-review delta scope comparisons.
+pub fn normalize_rel_path(raw: &str) -> PgResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(char::is_control)
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+    {
+        return Err(invalid());
+    }
+    let mut segments = Vec::new();
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(invalid());
+        }
+        segments.push(segment);
+    }
+    if segments.is_empty() {
+        return Err(invalid());
+    }
+    Ok(segments.join("/"))
+}
+
+/// Evaluate whether a `Delta` finding's cited path is within the re-review changed files.
+pub fn is_delta_path_in_scope(
+    changed_files: Option<&[String]>,
+    bundle_changed: bool,
+    cited_path: Option<&str>,
+) -> bool {
+    if !bundle_changed {
+        return false;
+    }
+    if let (Some(cited), Some(changed)) = (cited_path, changed_files) {
+        if !changed.is_empty() {
+            return changed.iter().any(|path| path == cited);
+        }
+    }
+    true
+}
 
 /// How an approval deals with a blocking finding that was open.
 #[derive(Debug, Clone, Deserialize)]
@@ -106,7 +219,7 @@ pub(crate) async fn record(
     decision: &str,
     reviewer_actor: &str,
     reviewer_person: &str,
-    findings: &[ReviewFinding],
+    findings: &[SubmittedFinding],
     resolutions: &[Resolution],
 ) -> PgResult<Recorded> {
     let tier = governed_tier(tx, tenant, project, snapshot, work).await?;
@@ -116,10 +229,12 @@ pub(crate) async fn record(
     let round = if previous.is_some() { 2 } else { 1 };
     let mut keys = BTreeSet::new();
     let mut recorded = Vec::new();
-    for (index, finding) in findings.iter().enumerate() {
-        if !keys.insert(finding.finding_key.clone()) {
+    for (index, submitted) in findings.iter().enumerate() {
+        if !keys.insert(submitted.finding_key.clone()) {
             return Err(invalid());
         }
+        let cited_path = submitted.resolved_path()?;
+        let finding = submitted.to_review_finding();
         let taken: bool = tx
             .query_one(
                 "SELECT EXISTS(SELECT 1 FROM awr_team.review_findings
@@ -138,7 +253,7 @@ pub(crate) async fn record(
             return Err(PgError::review_finding_reference(index, field));
         }
         let mut judged = judge_finding(
-            finding,
+            &finding,
             round,
             &contract.acceptance,
             &contract.hard_rules,
@@ -146,14 +261,31 @@ pub(crate) async fn record(
             &unresolved,
         )
         .map_err(|_| invalid())?;
+        // Round >= 2 delta scope enforcement: Security / DataLoss findings and
+        // unresolved prior blocking findings always remain in-scope; non-security
+        // Delta findings on an unchanged bundle or untouched file are deferred.
         if judged.severity == "blocking"
             && finding.risk.is_none()
-            && matches!(finding.scope, Some(awr_team::ReviewScope::Delta))
-            && previous.as_ref().is_some_and(|p| !p.changed)
+            && matches!(finding.scope, Some(ReviewScope::Delta))
         {
-            judged.severity = "non_blocking".into();
-            judged.disposition = "deferred";
-            judged.basis="No change to the reviewed bundle. Reproduce a still-open finding or record this as a suggestion.".into();
+            if let Some(prev) = previous.as_ref() {
+                if !prev.changed {
+                    judged.severity = "non_blocking".into();
+                    judged.disposition = "deferred";
+                    judged.basis = "No change to the reviewed bundle. Reproduce a still-open finding or record this as a suggestion.".into();
+                } else if !is_delta_path_in_scope(
+                    prev.changed_files.as_deref(),
+                    prev.changed,
+                    cited_path.as_deref(),
+                ) {
+                    judged.severity = "non_blocking".into();
+                    judged.disposition = "deferred";
+                    judged.basis = format!(
+                        "File '{}' is outside the re-review changed_files scope; non-security findings on untouched files are deferred.",
+                        cited_path.as_deref().unwrap_or("")
+                    );
+                }
+            }
         }
         tx.execute(
             "INSERT INTO awr_team.review_findings(tenant_id,project_id,id,work_id,review_round_id,round_index,
@@ -170,7 +302,7 @@ pub(crate) async fn record(
                 &judged.severity,
                 &judged.disposition,
                 &judged.basis,
-                &json!(finding),
+                &json!(submitted),
                 &reviewer_actor,
                 &reviewer_person,
             ],
@@ -278,6 +410,7 @@ struct PreviousDecision {
     round_id: String,
     bundle: String,
     changed: bool,
+    changed_files: Option<Vec<String>>,
 }
 
 // The immutable decision survives invalidation of a superseded approval. Looking only at the
@@ -291,7 +424,7 @@ async fn previous_decision(
 ) -> PgResult<Option<PreviousDecision>> {
     let prior = tx
         .query_opt(
-            "SELECT p.id,p.bundle_hash,p.bundle_hash<>r.bundle_hash AS changed
+            "SELECT p.id,p.bundle_hash,p.bundle_hash<>r.bundle_hash AS changed,r.changed_files_json
          FROM awr_team.review_rounds r JOIN awr_team.review_rounds p
            ON p.tenant_id=r.tenant_id AND p.project_id=r.project_id AND p.work_id=r.work_id
            AND p.round_index<r.round_index AND p.contract_hash=r.contract_hash
@@ -303,11 +436,21 @@ async fn previous_decision(
             &[&tenant, &project, &work, &index],
         )
         .await?;
-    Ok(prior.map(|r| PreviousDecision {
-        round_id: r.get(0),
-        bundle: r.get(1),
-        changed: r.get(2),
-    }))
+    prior
+        .map(|r| {
+            let changed_files = r
+                .get::<_, Option<Value>>(3)
+                .map(serde_json::from_value::<Vec<String>>)
+                .transpose()
+                .map_err(|_| PgError::SourceDivergence)?;
+            Ok(PreviousDecision {
+                round_id: r.get(0),
+                bundle: r.get(1),
+                changed: r.get(2),
+                changed_files,
+            })
+        })
+        .transpose()
 }
 
 pub(crate) async fn re_review(
@@ -320,10 +463,12 @@ pub(crate) async fn re_review(
     let Some(previous) = previous_decision(tx, tenant, project, work, round_index).await? else {
         return Ok(None);
     };
+    let changed_files = previous.changed_files.unwrap_or_default();
     Ok(Some(json!({
         "previous_round_id": previous.round_id,
         "previous_bundle_hash": previous.bundle,
         "bundle_changed": previous.changed,
+        "changed_files": changed_files,
         "unresolved_blocking": open_blocking(tx, tenant, project, work).await?,
         "covers": "the unresolved blocking findings and the delta since the previous bundle",
     })))
@@ -384,4 +529,96 @@ pub(crate) async fn block(
         "findings": findings, "open_blocking": open_blocking, "deferred": deferred,
         "basis": "A finding's severity is derived from the record: only a blocking finding returns the work, the rest are deferred records that block nothing.",
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_rel_path_rejects_traversal_and_normalizes_dot_segments() {
+        assert_eq!(
+            normalize_rel_path("./src/retry.rs").unwrap(),
+            "src/retry.rs"
+        );
+        assert_eq!(
+            normalize_rel_path("src//sub/./file.rs").unwrap(),
+            "src/sub/file.rs"
+        );
+        for bad in [
+            "",
+            "  ",
+            "/etc/passwd",
+            "../secret.rs",
+            "src/../a.rs",
+            "a\\b.rs",
+            "a\nb",
+        ] {
+            assert!(normalize_rel_path(bad).is_err(), "expected err for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn submitted_finding_accepts_legacy_and_file_scoped_delta_shapes() {
+        let legacy: SubmittedFinding = serde_json::from_value(json!({
+            "finding_key": "F1",
+            "summary": "Legacy delta finding",
+            "scope": {"kind": "delta"}
+        }))
+        .unwrap();
+        assert_eq!(legacy.resolved_path().unwrap(), None);
+
+        let scoped: SubmittedFinding = serde_json::from_value(json!({
+            "finding_key": "F2",
+            "summary": "File-scoped delta finding",
+            "scope": {"kind": "delta", "path": "./src/retry.rs"}
+        }))
+        .unwrap();
+        assert_eq!(
+            scoped.resolved_path().unwrap().as_deref(),
+            Some("src/retry.rs")
+        );
+
+        let top_level: SubmittedFinding = serde_json::from_value(json!({
+            "finding_key": "F3",
+            "summary": "Top-level path delta finding",
+            "scope": {"kind": "delta"},
+            "path": "src/unrelated.rs"
+        }))
+        .unwrap();
+        assert_eq!(
+            top_level.resolved_path().unwrap().as_deref(),
+            Some("src/unrelated.rs")
+        );
+
+        let conflict: SubmittedFinding = serde_json::from_value(json!({
+            "finding_key": "F4",
+            "summary": "Conflicting paths",
+            "scope": {"kind": "delta", "path": "src/a.rs"},
+            "path": "src/b.rs"
+        }))
+        .unwrap();
+        assert!(conflict.resolved_path().is_err());
+    }
+
+    #[test]
+    fn delta_path_scope_filters_untouched_files_and_keeps_changed_ones() {
+        let changed = vec!["src/retry.rs".to_string()];
+        assert!(is_delta_path_in_scope(
+            Some(&changed),
+            true,
+            Some("src/retry.rs")
+        ));
+        assert!(!is_delta_path_in_scope(
+            Some(&changed),
+            true,
+            Some("src/unrelated.rs")
+        ));
+        assert!(!is_delta_path_in_scope(
+            Some(&changed),
+            false,
+            Some("src/retry.rs")
+        ));
+        assert!(is_delta_path_in_scope(None, true, Some("src/retry.rs")));
+    }
 }

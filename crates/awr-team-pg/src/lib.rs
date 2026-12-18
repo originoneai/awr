@@ -83,6 +83,11 @@ pub use execution::{
     ExecutionRecord, ExecutionStore, OutboxDelivery, admit_live_fence, exactly_once_supported,
     unknown_effect_retains_resources,
 };
+pub use governance::{
+    DEFAULT_REWORK_ROUND_LIMIT, REWORK_LIMIT, ReworkEscalationOption, ReworkEscalationRecord,
+    list_rework_escalations, open_rework_escalation, resolve_rework_escalation,
+    rework_limit_reached,
+};
 pub use graph::{
     DependencyEdge, EdgeMutation, GraphStore, ResourceBound, ResourceDomain, ResourceLeaseBind,
     SharedOutcomeRef, SplitProposal, necessary_dependencies_ready, paths_conflict,
@@ -133,6 +138,9 @@ pub use read::{
 };
 pub use responsibility::ResponsibilityStore;
 pub use review::{CompletionReceipt, EvidenceRecord, PrDelivery, ReviewRound, ReviewStore};
+pub use review_findings::{
+    SubmittedFinding, SubmittedReviewScope, is_delta_path_in_scope, normalize_rel_path,
+};
 #[doc(hidden)]
 pub use runner::fence_key;
 pub use runner::{CrashPoint, ReferenceRunner, RunnerOutcome};
@@ -179,6 +187,7 @@ pub use webhook_outbox::{
 pub use workstream_auth::{
     command_business_action, map_membership_role, query_business_action, workstream_credential_hash,
 };
+pub use workstream_command::reviews::{EvidenceRevocationReceipt, revoke_evidence_in_tx};
 pub use workstream_command::{UpdateRecordRequest, WorkstreamCommand, WorkstreamCommandStore};
 pub use workstream_read::{
     DEFAULT_ACTIVE_STALE_MS, DEFAULT_PROGRESS_GAP_MS, DEFAULT_WAIT_REVIEW_MS,
@@ -206,6 +215,6 @@ mod tests {
     #[test]
     fn schema_contract_is_stable() {
         assert_eq!(SCHEMA, "awr_team");
-        assert_eq!(EXPECTED_SCHEMA_VERSION, 73);
+        assert_eq!(EXPECTED_SCHEMA_VERSION, 74);
     }
 }
