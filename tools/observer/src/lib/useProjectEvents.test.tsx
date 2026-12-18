@@ -101,7 +101,16 @@ describe('useProjectEvents', () => {
       vi.advanceTimersByTime(260);
     });
     expect(invalidateSpy).toHaveBeenCalledTimes(1);
-    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['team'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['team'],
+      predicate: expect.any(Function),
+    });
+    const callArg = invalidateSpy.mock.calls[0]?.[0] as {
+      predicate?: (query: { queryKey: unknown[] }) => boolean;
+    };
+    expect(callArg.predicate?.({ queryKey: ['team', 'overview-model', 'P-001'] })).toBe(true);
+    expect(callArg.predicate?.({ queryKey: ['team', 'overview-model', 'OTHER'] })).toBe(false);
+    expect(callArg.predicate?.({ queryKey: ['team', 'shell'] })).toBe(false);
 
     act(() => {
       es.emit('revoked', '{"reason":"session_revoked"}');

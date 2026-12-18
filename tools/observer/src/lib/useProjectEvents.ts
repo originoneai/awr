@@ -207,8 +207,9 @@ export function useProjectEvents(projectKey: string | null, enabled: boolean): L
         if (disposed || source !== nextSource) return;
         consecutiveErrors += 1;
         hadDisconnect = true;
+        const closedState = typeof EventSource.CLOSED === 'number' ? EventSource.CLOSED : 2;
         if ((!sawReady && consecutiveErrors >= MAX_UNREADY_ERRORS)
-          || nextSource.readyState === EventSource.CLOSED) {
+          || nextSource.readyState === closedState) {
           closeSource();
           updateHealth('disconnected');
           reconnectTimer = setTimeout(() => {
