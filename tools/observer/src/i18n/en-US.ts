@@ -1213,6 +1213,7 @@ const enUS: Messages = {
       searchPlaceholder: 'Search archived or retired items',
       searchLabel: 'Search archived and retired items',
       emptyMatch: 'No archived or retired items match this search.',
+      emptyNone: 'No archived or retired items in this project.',
       hiddenNote: 'Hidden from active views by default.',
       states: {
         archived: 'Archived',

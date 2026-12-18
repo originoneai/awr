@@ -486,19 +486,17 @@ export function WorkPlanPage({ project }: { project: string }) {
           </button>
         ) : null}
 
-        {derived.historicalWorks.length > 0 ? (
-          <button
-            type="button"
-            className="work-plan-historical-toggle"
-            data-testid="work-plan-toggle-historical"
-            aria-pressed={showHistorical}
-            onClick={() => setShowHistorical((prev) => !prev)}
-          >
-            {showHistorical
-              ? t('projectOverview.historical.toggleHide')
-              : t('projectOverview.historical.toggleShow', { count: derived.historicalWorks.length })}
-          </button>
-        ) : null}
+        <button
+          type="button"
+          className="work-plan-historical-toggle"
+          data-testid="work-plan-toggle-historical"
+          aria-pressed={showHistorical}
+          onClick={() => setShowHistorical((prev) => !prev)}
+        >
+          {showHistorical
+            ? t('projectOverview.historical.toggleHide')
+            : t('projectOverview.historical.toggleShow', { count: derived.historicalWorks.length })}
+        </button>
 
         {showProgress ? <CompletionLegend /> : null}
         {showSearch ? (
@@ -527,7 +525,7 @@ export function WorkPlanPage({ project }: { project: string }) {
         </Section>
       </div>
 
-      {showHistorical && derived.historicalWorks.length > 0 ? (
+      {showHistorical ? (
         <div className="work-plan-historical" data-testid="work-plan-historical-section">
           <Section
             title={t('projectOverview.historical.title')}
@@ -564,7 +562,13 @@ export function WorkPlanPage({ project }: { project: string }) {
                 })}
                 navigationWidth={36}
                 stickyNavigation={false}
-                empty={<div className="work-plan-empty">{t('projectOverview.historical.emptyMatch')}</div>}
+                empty={(
+                  <div className="work-plan-empty">
+                    {t(derived.historicalWorks.length === 0
+                      ? 'projectOverview.historical.emptyNone'
+                      : 'projectOverview.historical.emptyMatch')}
+                  </div>
+                )}
               />
             </div>
           </Section>

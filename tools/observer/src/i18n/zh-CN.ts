@@ -1208,6 +1208,7 @@ const zhCN = {
       searchPlaceholder: '搜索历史或废弃项',
       searchLabel: '搜索历史与废弃项',
       emptyMatch: '没有匹配的历史或废弃项。',
+      emptyNone: '当前项目暂无历史或废弃项。',
       hiddenNote: '默认不计入当前活跃任务与统计。',
       states: {
         archived: '已归档',

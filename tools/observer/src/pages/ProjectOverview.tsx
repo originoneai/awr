@@ -1070,41 +1070,47 @@ export function ProjectOverview({ project }: { project: string }) {
               {t('projectViews.blockers')}
               <DisplayIcon icon={ArrowRightIcon} />
             </button>
-            {derived.historicalWorks.length > 0 ? (
-              <button
-                type="button"
-                className="project-link-btn project-historical-toggle"
-                data-testid="toggle-historical-works"
-                aria-pressed={showHistorical}
-                onClick={() => setShowHistorical((prev) => !prev)}
-              >
-                {showHistorical
-                  ? t('projectOverview.historical.toggleHide')
-                  : t('projectOverview.historical.toggleShow', { count: derived.historicalWorks.length })}
-              </button>
-            ) : null}
+            <button
+              type="button"
+              className="project-link-btn project-historical-toggle"
+              data-testid="toggle-historical-works"
+              aria-pressed={showHistorical}
+              onClick={() => setShowHistorical((prev) => !prev)}
+            >
+              {showHistorical
+                ? t('projectOverview.historical.toggleHide')
+                : t('projectOverview.historical.toggleShow', { count: derived.historicalWorks.length })}
+            </button>
           </div>
         </div>
-        {showHistorical && derived.historicalWorks.length > 0 ? (
+        {showHistorical ? (
           <section className="project-historical-panel" data-testid="historical-works-panel">
             <div className="project-historical-head">
               <div className="project-historical-title-group">
                 <h2>{t('projectOverview.historical.title')}</h2>
                 <span className="project-overview-sm">{t('projectOverview.historical.hiddenNote')}</span>
               </div>
-              <Input
-                allowClear
-                value={historicalSearch}
-                onChange={(event) => setHistoricalSearch(event.target.value)}
-                aria-label={t('projectOverview.historical.searchLabel')}
-                placeholder={t('projectOverview.historical.searchPlaceholder')}
-                className="project-historical-search"
-                data-testid="historical-works-search"
-              />
+              {derived.historicalWorks.length > 0 ? (
+                <Input
+                  allowClear
+                  value={historicalSearch}
+                  onChange={(event) => setHistoricalSearch(event.target.value)}
+                  aria-label={t('projectOverview.historical.searchLabel')}
+                  placeholder={t('projectOverview.historical.searchPlaceholder')}
+                  className="project-historical-search"
+                  data-testid="historical-works-search"
+                />
+              ) : null}
             </div>
             <RowList
               items={historicalRows}
-              empty={<div className="project-overview-empty">{t('projectOverview.historical.emptyMatch')}</div>}
+              empty={(
+                <div className="project-overview-empty">
+                  {t(derived.historicalWorks.length === 0
+                    ? 'projectOverview.historical.emptyNone'
+                    : 'projectOverview.historical.emptyMatch')}
+                </div>
+              )}
             />
           </section>
         ) : null}
