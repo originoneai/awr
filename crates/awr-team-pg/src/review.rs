@@ -706,19 +706,42 @@ impl ReviewStore {
             if crate::delivery_releases::evidence_payload_declares_failure(&evidence.payload) {
                 return Err(PgError::EvidenceInvalid);
             }
-            if let Ok(parsed_contract) =
-                serde_json::from_value::<awr_team::WorkContract>(contract.clone())
-                && crate::delivery_releases::DeliveryReleaseStore::has_unrecovered_verification_failure_with_contract_in_tx(
-                    &tx,
-                    tenant_id,
-                    project_id,
-                    work_id,
-                    &parsed_contract,
-                    &evidence.contract_hash,
+            if crate::delivery_releases::DeliveryReleaseStore::has_unrecovered_verification_failure_for_raw_contract_in_tx(
+                &tx,
+                tenant_id,
+                project_id,
+                work_id,
+                &contract,
+                &evidence.contract_hash,
+            )
+            .await?
+            {
+                return Err(PgError::EvidenceInvalid);
+            }
+            if let Some(sel_row) = tx
+                .query_opt(
+                    "SELECT s.binding_digest, c.body_json
+                     FROM awr_team.delivery_selections s
+                     JOIN awr_team.delivery_candidates c
+                       ON c.tenant_id = s.tenant_id AND c.project_id = s.project_id
+                      AND c.binding_digest = s.binding_digest
+                     WHERE s.tenant_id = $1 AND s.project_id = $2
+                       AND s.scope_id = 'main' AND s.work_id = $3",
+                    &[&tenant_id, &project_id, &work_id],
                 )
                 .await?
             {
-                return Err(PgError::EvidenceInvalid);
+                let binding_digest: String = sel_row.get(0);
+                let body_json: Value = sel_row.get(1);
+                let candidate: awr_team::delivery::DeliveryCandidate =
+                    serde_json::from_value(body_json).map_err(|_| PgError::SourceDivergence)?;
+                if !crate::delivery_releases::evidence_payload_matches_candidate(
+                    &evidence.payload,
+                    &candidate,
+                    &binding_digest,
+                ) {
+                    return Err(PgError::EvidenceInvalid);
+                }
             }
             let execution_id = evidence
                 .execution_id

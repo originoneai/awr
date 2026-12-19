@@ -203,6 +203,8 @@ pub struct VerifiedFact {
     pub missing_required_checks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed_checks_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked_evidence_ids: Vec<String>,
 }
@@ -750,7 +752,7 @@ impl DeliveryReleaseStore {
             load_active_selection(tx, tenant_id, project_id, work_id, contract_hash).await?;
         let implemented =
             project_implemented(tx, tenant_id, project_id, work_id, contract_hash).await?;
-        let verified = project_verified(
+        let (verified, has_non_passing_required_rerun) = project_verified_detailed(
             tx,
             tenant_id,
             project_id,
@@ -763,7 +765,75 @@ impl DeliveryReleaseStore {
             implemented.execution_id.as_deref(),
         )
         .await?;
-        Ok(verified.status == VerifiedFactStatus::Failed)
+        Ok(verified.status == VerifiedFactStatus::Failed || has_non_passing_required_rerun)
+    }
+
+    /// Legacy-compatible entry point for `ReviewStore::complete`, where the
+    /// loaded contract JSON may include an injected `contract_hash` field or
+    /// minimal legacy schema fields.
+    pub(crate) async fn has_unrecovered_verification_failure_for_raw_contract_in_tx(
+        tx: &Transaction<'_>,
+        tenant_id: &str,
+        project_id: &str,
+        work_id: &str,
+        raw_contract_json: &Value,
+        contract_hash: &str,
+    ) -> PgResult<bool> {
+        let mut cleaned = raw_contract_json.clone();
+        if let Some(obj) = cleaned.as_object_mut() {
+            obj.remove("contract_hash");
+        }
+        let contract = match serde_json::from_value::<WorkContract>(cleaned) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                let verification_requirements: Vec<String> = raw_contract_json
+                    .get("verification_requirements")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if verification_requirements.is_empty() {
+                    return Ok(false);
+                }
+                let completion_policy = raw_contract_json
+                    .get("completion_policy")
+                    .and_then(Value::as_str)
+                    .unwrap_or("trusted_execution_and_review")
+                    .to_owned();
+                WorkContract {
+                    codec: WorkContract::CODEC.into(),
+                    work_id: awr_team::WorkId::new(work_id)
+                        .unwrap_or_else(|_| awr_team::WorkId::new("legacy-work").unwrap()),
+                    external_key: work_id.to_owned(),
+                    goals: vec![],
+                    hard_rules: vec![],
+                    scope_paths: vec![],
+                    acceptance: vec![],
+                    required_dependencies: vec![],
+                    completion_policy,
+                    verification_requirements,
+                    dependency_acceptance: BTreeMap::new(),
+                    execution_settlement: None,
+                    examples: None,
+                    logical_resources: vec![],
+                    required_completion_stages: vec![],
+                    manual_attestation_policy: None,
+                }
+            }
+        };
+        Self::has_unrecovered_verification_failure_with_contract_in_tx(
+            tx,
+            tenant_id,
+            project_id,
+            work_id,
+            &contract,
+            contract_hash,
+        )
+        .await
     }
 
     async fn five_fact_projection_with_contract_in_tx(
@@ -1503,8 +1573,76 @@ impl ObservedCheckOutcome {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CheckOutcomeTracker {
+    latest: Option<ObservedCheckOutcome>,
+    latest_failed: Option<ObservedCheckOutcome>,
+    latest_passed: Option<ObservedCheckOutcome>,
+}
+
+impl CheckOutcomeTracker {
+    fn record(&mut self, candidate: ObservedCheckOutcome) {
+        let replace_latest = match &self.latest {
+            None => true,
+            Some(existing) if candidate.recency_key() > existing.recency_key() => true,
+            Some(existing)
+                if candidate.recency_key() == existing.recency_key()
+                    && candidate.outcome == "failed"
+                    && existing.outcome != "failed" =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if replace_latest {
+            self.latest = Some(candidate.clone());
+        }
+        if candidate.outcome == "failed" {
+            let replace_failed = self
+                .latest_failed
+                .as_ref()
+                .is_none_or(|e| candidate.recency_key() > e.recency_key());
+            if replace_failed {
+                self.latest_failed = Some(candidate);
+            }
+        } else if candidate.outcome == "passed" {
+            let replace_passed = self
+                .latest_passed
+                .as_ref()
+                .is_none_or(|e| candidate.recency_key() > e.recency_key());
+            if replace_passed {
+                self.latest_passed = Some(candidate);
+            }
+        }
+    }
+
+    /// An earlier failure remains unresolved until a strictly newer `"passed"`
+    /// outcome arrives for the same check; `"running"` and `"unknown"` reruns
+    /// never clear a failure.
+    fn has_unresolved_failure(&self) -> bool {
+        self.latest_failed.as_ref().is_some_and(|fail| {
+            self.latest_passed
+                .as_ref()
+                .is_none_or(|pass| pass.recency_key() <= fail.recency_key())
+        })
+    }
+
+    fn effective_passed(&self) -> Option<&ObservedCheckOutcome> {
+        if self.has_unresolved_failure() {
+            return None;
+        }
+        self.latest.as_ref().filter(|obs| obs.outcome == "passed")
+    }
+
+    fn is_non_passing_rerun(&self) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|obs| matches!(obs.outcome, "running" | "unknown"))
+    }
+}
+
 fn record_latest_outcome(
-    outcomes: &mut BTreeMap<String, ObservedCheckOutcome>,
+    outcomes: &mut BTreeMap<String, CheckOutcomeTracker>,
     check: &str,
     candidate: ObservedCheckOutcome,
 ) {
@@ -1512,15 +1650,10 @@ fn record_latest_outcome(
     if trimmed.is_empty() {
         return;
     }
-    match outcomes.get(trimmed) {
-        Some(existing) if existing.recency_key() > candidate.recency_key() => {}
-        Some(existing)
-            if existing.recency_key() == candidate.recency_key()
-                && (existing.outcome == "failed" || candidate.outcome != "failed") => {}
-        _ => {
-            outcomes.insert(trimmed.to_owned(), candidate);
-        }
-    }
+    outcomes
+        .entry(trimmed.to_owned())
+        .or_default()
+        .record(candidate);
 }
 
 fn extract_check_names(payload: &Value, array_field: &str) -> Vec<String> {
@@ -1784,6 +1917,35 @@ async fn project_verified(
     current_artifact_digest: Option<&str>,
     current_execution_id: Option<&str>,
 ) -> PgResult<VerifiedFact> {
+    let (fact, _) = project_verified_detailed(
+        tx,
+        tenant_id,
+        project_id,
+        work_id,
+        contract,
+        contract_hash,
+        current_epoch,
+        selected,
+        current_artifact_digest,
+        current_execution_id,
+    )
+    .await?;
+    Ok(fact)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn project_verified_detailed(
+    tx: &Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    work_id: &str,
+    contract: &WorkContract,
+    contract_hash: &str,
+    current_epoch: &str,
+    selected: Option<&ActiveCandidateSelection>,
+    current_artifact_digest: Option<&str>,
+    current_execution_id: Option<&str>,
+) -> PgResult<(VerifiedFact, bool)> {
     let mut required_checks = contract.verification_requirements.clone();
     if let Some(sel) = selected {
         for check in &sel.candidate.binding.required_checks {
@@ -1797,7 +1959,7 @@ async fn project_verified(
         .as_ref()
         .is_some_and(|policy| policy.allow_operator_recorded_integration);
     let mut runs = Vec::new();
-    let mut latest_check_outcomes: BTreeMap<String, ObservedCheckOutcome> = BTreeMap::new();
+    let mut latest_check_outcomes: BTreeMap<String, CheckOutcomeTracker> = BTreeMap::new();
     let mut latest_unscoped_evidence: Option<ObservedCheckOutcome> = None;
     let mut latest_unnamed_failure: Option<(i64, i64, String)> = None;
     let mut any_stale = false;
@@ -1970,12 +2132,19 @@ async fn project_verified(
         let origin_epoch = exec_epoch
             .as_deref()
             .or_else(|| evidence_event_epochs.get(&ev_id).map(String::as_str));
-        if !current_epoch.is_empty()
-            && let Some(ep) = origin_epoch
-            && ep != current_epoch
-        {
-            any_stale = true;
-            continue;
+        if !current_epoch.is_empty() {
+            let epoch_mismatch = match origin_epoch {
+                Some(ep) => ep != current_epoch,
+                // For candidate-bound selections, fail closed when a report
+                // cannot establish its originating coordinator epoch so
+                // untagged pre-rotation reports cannot regain credit after
+                // rotating and re-selecting the same candidate.
+                None => selected.is_some(),
+            };
+            if epoch_mismatch {
+                any_stale = true;
+                continue;
+            }
         }
         // When a delivery candidate is selected, evidence must positively bind to
         // that selection and never contradict any declared candidate field,
@@ -2187,19 +2356,48 @@ async fn project_verified(
     }
 
     // Single deterministic rule across initial verification, missing checks,
-    // failures, revocations, and fresh active re-runs (no fail-open fallbacks).
+    // failures, revocations, non-passing reruns, and fresh active re-runs.
+    let mut missing_required_set = BTreeSet::new();
     let mut missing_required_checks = Vec::new();
+    let mut missing_bytes: usize = 2;
     let mut failed_checks = Vec::new();
+    let mut failed_bytes: usize = 2;
+    let mut failed_checks_truncated = false;
     let mut failed_set = BTreeSet::new();
+    let mut has_non_passing_required_rerun = false;
+
+    let mut push_failed = |raw_name: &str| {
+        if failed_checks.len() >= MAX_PROJECTED_FAILED_CHECKS {
+            failed_checks_truncated = true;
+            return;
+        }
+        let (display, was_trunc) =
+            truncate_diagnostic_str(raw_name, MAX_DIAGNOSTIC_CHECK_NAME_BYTES);
+        let item_bytes = serde_json::to_vec(&display)
+            .map(|b| b.len() + 1)
+            .unwrap_or(MAX_DIAGNOSTIC_CHECK_NAME_BYTES + 4);
+        if !failed_checks.is_empty()
+            && failed_bytes + item_bytes > MAX_PROJECTED_FAILED_CHECKS_BYTES
+        {
+            failed_checks_truncated = true;
+            return;
+        }
+        if was_trunc {
+            failed_checks_truncated = true;
+        }
+        failed_bytes += item_bytes;
+        failed_checks.push(display);
+    };
 
     for req in &required_checks {
         match latest_check_outcomes.get(req) {
-            Some(obs) if obs.outcome == "failed" => {
+            Some(tracker) if tracker.has_unresolved_failure() => {
                 if failed_set.insert(req.clone()) {
-                    failed_checks.push(req.clone());
+                    push_failed(req);
                 }
             }
-            Some(obs) if obs.outcome == "passed" => {
+            Some(tracker) if tracker.effective_passed().is_some() => {
+                let obs = tracker.effective_passed().unwrap();
                 let superseded_by_unnamed_failure =
                     latest_unnamed_failure
                         .as_ref()
@@ -2208,21 +2406,35 @@ async fn project_verified(
                         });
                 if superseded_by_unnamed_failure {
                     if failed_set.insert(req.clone()) {
-                        failed_checks.push(req.clone());
+                        push_failed(req);
                     }
                 }
             }
-            _ => {
-                missing_required_checks.push(req.clone());
+            maybe_tracker => {
+                if maybe_tracker.is_some_and(CheckOutcomeTracker::is_non_passing_rerun) {
+                    has_non_passing_required_rerun = true;
+                }
+                if missing_required_set.insert(req.clone())
+                    && missing_required_checks.len() < MAX_PROJECTED_FAILED_CHECKS
+                {
+                    let (display, _) =
+                        truncate_diagnostic_str(req, MAX_DIAGNOSTIC_CHECK_NAME_BYTES);
+                    let item_bytes = serde_json::to_vec(&display)
+                        .map(|b| b.len() + 1)
+                        .unwrap_or(MAX_DIAGNOSTIC_CHECK_NAME_BYTES + 4);
+                    if missing_required_checks.is_empty()
+                        || missing_bytes + item_bytes <= MAX_PROJECTED_FAILED_CHECKS_BYTES
+                    {
+                        missing_bytes += item_bytes;
+                        missing_required_checks.push(display);
+                    }
+                }
             }
         }
     }
-    const MAX_PROJECTED_FAILED_CHECKS: usize = 64;
-    for (check, obs) in &latest_check_outcomes {
-        if obs.outcome == "failed" && failed_set.insert(check.clone()) {
-            if failed_checks.len() < MAX_PROJECTED_FAILED_CHECKS {
-                failed_checks.push(check.clone());
-            }
+    for (check, tracker) in &latest_check_outcomes {
+        if tracker.has_unresolved_failure() && failed_set.insert(check.clone()) {
+            push_failed(check);
         }
     }
 
@@ -2236,14 +2448,14 @@ async fn project_verified(
                 })
             });
 
-    let status = if !failed_checks.is_empty() || unnamed_failure_active {
+    let status = if !failed_set.is_empty() || unnamed_failure_active {
         VerifiedFactStatus::Failed
     } else if !required_checks.is_empty() {
-        if missing_required_checks.is_empty() {
+        if missing_required_set.is_empty() {
             VerifiedFactStatus::Satisfied
         } else if !revoked_evidence_ids.is_empty()
             && (runs.is_empty()
-                || missing_required_checks
+                || missing_required_set
                     .iter()
                     .any(|missing| revoked_checks.contains(missing)))
         {
@@ -2258,7 +2470,7 @@ async fn project_verified(
         .is_some_and(|ev| ev.outcome == "passed")
         || latest_check_outcomes
             .values()
-            .any(|obs| obs.outcome == "passed")
+            .any(|tracker| tracker.effective_passed().is_some())
     {
         VerifiedFactStatus::Satisfied
     } else if !revoked_evidence_ids.is_empty() {
@@ -2271,44 +2483,96 @@ async fn project_verified(
 
     let (runs, runs_truncated, total_runs) = bound_diagnostic_runs(runs, &required_checks);
 
-    Ok(VerifiedFact {
-        status,
-        required_checks,
-        runs,
-        runs_truncated,
-        total_runs,
-        missing_required_checks,
-        failed_checks,
-        revoked_evidence_ids,
-    })
+    Ok((
+        VerifiedFact {
+            status,
+            required_checks,
+            runs,
+            runs_truncated,
+            total_runs,
+            missing_required_checks,
+            failed_checks,
+            failed_checks_truncated,
+            revoked_evidence_ids,
+        },
+        has_non_passing_required_rerun,
+    ))
 }
 
+const MAX_DIAGNOSTIC_CHECK_NAME_BYTES: usize = 256;
+const MAX_PROJECTED_FAILED_CHECKS: usize = 64;
+const MAX_PROJECTED_FAILED_CHECKS_BYTES: usize = 8_192;
 const MAX_PROJECTED_VERIFICATION_RUNS: usize = 32;
 const MAX_PROJECTED_RUNS_BYTES: usize = 16_384;
+
+fn truncate_diagnostic_str(raw: &str, max_bytes: usize) -> (String, bool) {
+    if raw.len() <= max_bytes {
+        return (raw.to_owned(), false);
+    }
+    let suffix = "...";
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let mut end = budget.min(raw.len());
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    (format!("{}{suffix}", &raw[..end]), true)
+}
+
+fn sanitize_run_summary(mut run: VerificationRunSummary) -> (VerificationRunSummary, bool) {
+    let mut truncated = false;
+    let (check, t1) = truncate_diagnostic_str(&run.check, MAX_DIAGNOSTIC_CHECK_NAME_BYTES);
+    let (run_id, t2) = truncate_diagnostic_str(&run.run_id, MAX_DIAGNOSTIC_CHECK_NAME_BYTES);
+    let (source, t3) = truncate_diagnostic_str(&run.source, 128);
+    run.check = check;
+    run.run_id = run_id;
+    run.source = source;
+    truncated |= t1 || t2 || t3;
+    if let Some(digest) = run.input_digest.take() {
+        let (d, t4) = truncate_diagnostic_str(&digest, MAX_DIAGNOSTIC_CHECK_NAME_BYTES);
+        run.input_digest = Some(d);
+        truncated |= t4;
+    }
+    (run, truncated)
+}
 
 fn bound_diagnostic_runs(
     runs: Vec<VerificationRunSummary>,
     required_checks: &[String],
 ) -> (Vec<VerificationRunSummary>, bool, Option<usize>) {
     let total = runs.len();
-    if total <= MAX_PROJECTED_VERIFICATION_RUNS {
-        let fits = serde_json::to_vec(&runs).is_ok_and(|b| b.len() <= MAX_PROJECTED_RUNS_BYTES);
-        if fits {
-            return (runs, false, None);
-        }
-    }
     let required_set: BTreeSet<&str> = required_checks.iter().map(String::as_str).collect();
+    let mut any_field_truncated = false;
+    let mut sanitized = Vec::with_capacity(total);
+    let mut is_required = Vec::with_capacity(total);
+    for run in runs {
+        let req = required_set.contains(run.check.as_str());
+        let (clean, field_trunc) = sanitize_run_summary(run);
+        any_field_truncated |= field_trunc;
+        sanitized.push(clean);
+        is_required.push(req);
+    }
+
+    if total <= MAX_PROJECTED_VERIFICATION_RUNS
+        && serde_json::to_vec(&sanitized).is_ok_and(|b| b.len() <= MAX_PROJECTED_RUNS_BYTES)
+    {
+        return (
+            sanitized,
+            any_field_truncated,
+            any_field_truncated.then_some(total),
+        );
+    }
+
     // Preserve full-history correctness in aggregate status/failed_checks while
-    // keeping diagnostic summaries bounded so `work.observe` and `work.snapshot`
-    // stay well within context budgets. Prioritize failed runs, then required
-    // checks, then most recent remaining runs.
-    let mut ranked: Vec<(u8, usize)> = runs
+    // keeping diagnostic summaries strictly bounded in both count and byte size
+    // so `work.observe` and `work.snapshot` stay within context budgets.
+    // Prioritize failed runs, then required checks, then most recent remaining runs.
+    let mut ranked: Vec<(u8, usize)> = sanitized
         .iter()
         .enumerate()
         .map(|(idx, r)| {
             let tier = if r.outcome == "failed" {
                 0
-            } else if required_set.contains(r.check.as_str()) {
+            } else if is_required[idx] {
                 1
             } else {
                 2
@@ -2324,10 +2588,10 @@ fn bound_diagnostic_runs(
         if chosen_indices.len() >= MAX_PROJECTED_VERIFICATION_RUNS {
             break;
         }
-        let item_bytes = serde_json::to_vec(&runs[idx])
+        let item_bytes = serde_json::to_vec(&sanitized[idx])
             .map(|b| b.len() + 1)
-            .unwrap_or(512);
-        if !chosen_indices.is_empty() && approx_bytes + item_bytes > MAX_PROJECTED_RUNS_BYTES {
+            .unwrap_or(1024);
+        if approx_bytes + item_bytes > MAX_PROJECTED_RUNS_BYTES {
             continue;
         }
         approx_bytes += item_bytes;
@@ -2337,9 +2601,9 @@ fn bound_diagnostic_runs(
     chosen_indices.sort_unstable();
     let bounded: Vec<VerificationRunSummary> = chosen_indices
         .into_iter()
-        .map(|idx| runs[idx].clone())
+        .map(|idx| sanitized[idx].clone())
         .collect();
-    let truncated = bounded.len() < total;
+    let truncated = bounded.len() < total || any_field_truncated;
     (bounded, truncated, truncated.then_some(total))
 }
 
