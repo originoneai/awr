@@ -9,7 +9,7 @@ use awr_context_kernel::{
     Chunk as KernelChunk, ContextTier, Entity as KernelEntity, SourceContradiction,
     SourceProvenance, paginate_required_chunks,
 };
-use awr_core::{Error, Result, Revision};
+use awr_core::{Error, Id, Result, Revision};
 use awr_store::Store;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -48,8 +48,14 @@ pub struct PaginatedContextPage {
     pub page_tokens: usize,
     pub token_budget: usize,
     pub tier: ContextTier,
+    pub work_item_id: Id,
     pub work_item_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<Id>,
     pub project_revision: Revision,
+    pub page_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_readiness: Option<WriteReadinessVerdict>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_provenances: Vec<SourceProvenance>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -292,6 +298,45 @@ pub fn compile_context_paginated(
         scope,
     );
     let page_tokens = token_count(&rendered_page);
+    let page_hash = format!("sha256:{:x}", Sha256::digest(rendered_page.as_bytes()));
+
+    let mut write_readiness = None;
+    if let Some(session_id) = assembled.session_id {
+        let existing =
+            store.context_page_state(identity.project_id, identity.work_item_id, session_id)?;
+        if total_pages > 1 || existing.is_some() {
+            store.record_context_page_receipt(
+                identity.project_id,
+                identity.work_item_id,
+                session_id,
+                &pinned_version_digest,
+                total_pages,
+                request.token_budget,
+                identity.project_revision,
+                page_index,
+                &page_hash,
+            )?;
+            if let Some(state) =
+                store.context_page_state(identity.project_id, identity.work_item_id, session_id)?
+            {
+                let receipts: Vec<ConsumedPageReceipt> = state
+                    .receipts
+                    .iter()
+                    .map(|r| ConsumedPageReceipt {
+                        page_index: r.page_index,
+                        pinned_version_digest: r.pinned_version_digest.clone(),
+                    })
+                    .collect();
+                if let Ok(verdict) = WriteReadinessGuard::verify_all_pages_consumed(
+                    &receipts,
+                    state.manifest.total_pages,
+                    &state.manifest.pinned_version_digest,
+                ) {
+                    write_readiness = Some(verdict);
+                }
+            }
+        }
+    }
 
     crate::public_context(Ok(PaginatedContextPage {
         page_chunks,
@@ -303,10 +348,207 @@ pub fn compile_context_paginated(
         page_tokens,
         token_budget: request.token_budget,
         tier: ContextTier::Tier1HardConstraints,
+        work_item_id: identity.work_item_id,
         work_item_key: identity.work_item_key.clone(),
+        session_id: assembled.session_id,
         project_revision: identity.project_revision,
+        page_hash,
+        write_readiness,
         source_provenances: assembled.source_provenances,
         contradictions: assembled.contradictions,
         completeness: assembled.completeness,
     }))
+}
+
+/// Enforces version-pinned hard-constraint pagination readiness before admitting a Personal
+/// write for `(project_id, work_item_id, session_id)`.
+///
+/// - Returns `Ok(None)` when no multi-page hard-constraint context manifest was issued for
+///   this `(work_item_id, session_id)` (preserving all legacy single-page flows).
+/// - When a multi-page manifest exists, refreshes live source state (when `root` is provided),
+///   checks version alignment against the live hard-constraint digest, and calls
+///   [`WriteReadinessGuard::verify_all_pages_consumed`] against all persisted page receipts.
+pub fn enforce_paginated_write_readiness(
+    store: &mut Store,
+    root: Option<&Path>,
+    project_id: Id,
+    work_item_id: Id,
+    session_id: Id,
+) -> Result<Option<WriteReadinessVerdict>> {
+    let Some(state) = store.context_page_state(project_id, work_item_id, session_id)? else {
+        return Ok(None);
+    };
+    if !state.manifest.has_cross_page_constraints || state.manifest.total_pages <= 1 {
+        return Ok(None);
+    }
+
+    let mut required_total_pages = state.manifest.total_pages;
+    let mut required_version = state.manifest.pinned_version_digest.clone();
+
+    if let Some(root) = root {
+        if let Some(work) = store
+            .work_items(project_id)?
+            .into_iter()
+            .find(|w| w.item.meta.id == work_item_id)
+        {
+            let req = ContextRequest {
+                work_item_key: Some(work.item.meta.external_key.clone()),
+                session_id: Some(session_id),
+                token_budget: state.manifest.token_budget,
+                ..Default::default()
+            };
+            let assembled = assemble_for_pagination(store, root, &req)?;
+            let live_digest = compute_pinned_version_digest(
+                &assembled.identity,
+                assembled.workstream_identity.as_ref(),
+                &assembled.required,
+            )?;
+            if live_digest != required_version {
+                let mut chunk_lookup: BTreeMap<(&str, &str), &ContextChunk> = BTreeMap::new();
+                let mut kernel_chunks = Vec::with_capacity(assembled.required.len());
+                for chunk in &assembled.required {
+                    let sec = chunk.section.kernel_name();
+                    chunk_lookup.insert((sec, chunk.key.as_str()), chunk);
+                    kernel_chunks.push(KernelChunk {
+                        key: chunk.key.clone(),
+                        section: sec.into(),
+                        section_rank: chunk.section.rank(),
+                        encoding: "utf-8".into(),
+                        media: "text/plain".into(),
+                        text: chunk.text.clone(),
+                        entities: chunk
+                            .entities
+                            .iter()
+                            .map(|e| KernelEntity {
+                                kind: e.kind.clone(),
+                                id: e.id.to_string(),
+                                revision: e.revision.saturating_add(1),
+                            })
+                            .collect(),
+                        cost: None,
+                        tier: Some(ContextTier::Tier1HardConstraints),
+                        provenance: None,
+                    });
+                }
+                let identity = &assembled.identity;
+                let scope = assembled.workstream_identity.as_ref();
+                let windows = paginate_required_chunks(
+                    &kernel_chunks,
+                    &live_digest,
+                    state.manifest.token_budget as u64,
+                    |slice| {
+                        let refs: Vec<(&ContextChunk, bool)> = slice
+                            .iter()
+                            .filter_map(|kc| {
+                                chunk_lookup
+                                    .get(&(kc.section.as_str(), kc.key.as_str()))
+                                    .map(|c| (*c, true))
+                            })
+                            .collect();
+                        let rendered = render_chunks_for_page(
+                            identity,
+                            &refs,
+                            0,
+                            kernel_chunks.len().max(1),
+                            &live_digest,
+                            scope,
+                        );
+                        token_count(&rendered) as u64
+                    },
+                );
+                required_total_pages = windows.len().max(1);
+                required_version = live_digest;
+            }
+        }
+    }
+
+    let consumed: Vec<ConsumedPageReceipt> = state
+        .receipts
+        .iter()
+        .map(|r| ConsumedPageReceipt {
+            page_index: r.page_index,
+            pinned_version_digest: r.pinned_version_digest.clone(),
+        })
+        .collect();
+    verify_with_details(
+        work_item_id,
+        session_id,
+        &consumed,
+        required_total_pages,
+        &required_version,
+    )
+    .map(Some)
+}
+
+/// Read-only check of recorded paginated context receipts (for read-only hook gates such as
+/// `PreToolUse` `write_gate` where the store is opened read-only).
+pub fn check_recorded_write_readiness(
+    store: &Store,
+    project_id: Id,
+    work_item_id: Id,
+    session_id: Id,
+) -> Result<Option<WriteReadinessVerdict>> {
+    let Some(state) = store.context_page_state(project_id, work_item_id, session_id)? else {
+        return Ok(None);
+    };
+    if !state.manifest.has_cross_page_constraints || state.manifest.total_pages <= 1 {
+        return Ok(None);
+    }
+    let consumed: Vec<ConsumedPageReceipt> = state
+        .receipts
+        .iter()
+        .map(|r| ConsumedPageReceipt {
+            page_index: r.page_index,
+            pinned_version_digest: r.pinned_version_digest.clone(),
+        })
+        .collect();
+    verify_with_details(
+        work_item_id,
+        session_id,
+        &consumed,
+        state.manifest.total_pages,
+        &state.manifest.pinned_version_digest,
+    )
+    .map(Some)
+}
+
+fn verify_with_details(
+    work_item_id: Id,
+    session_id: Id,
+    consumed: &[ConsumedPageReceipt],
+    total_pages: usize,
+    pinned_version: &str,
+) -> Result<WriteReadinessVerdict> {
+    match WriteReadinessGuard::verify_all_pages_consumed(consumed, total_pages, pinned_version) {
+        Ok(verdict) => Ok(verdict),
+        Err(err) => {
+            let matching_pages: BTreeSet<usize> = consumed
+                .iter()
+                .filter(|r| r.pinned_version_digest == pinned_version && r.page_index < total_pages)
+                .map(|r| r.page_index)
+                .collect();
+            let missing_pages: Vec<usize> = (0..total_pages)
+                .filter(|idx| !matching_pages.contains(idx))
+                .collect();
+            let mismatched_versions: Vec<serde_json::Value> = consumed
+                .iter()
+                .filter(|r| r.pinned_version_digest != pinned_version)
+                .map(|r| {
+                    serde_json::json!({
+                        "page_index": r.page_index,
+                        "consumed_version": r.pinned_version_digest,
+                    })
+                })
+                .collect();
+            Err(err.with_details(serde_json::json!({
+                "work_item_id": work_item_id,
+                "session_id": session_id,
+                "pinned_version_digest": pinned_version,
+                "total_pages": total_pages,
+                "consumed_pages": matching_pages.into_iter().collect::<Vec<_>>(),
+                "missing_pages": missing_pages,
+                "mismatched_versions": mismatched_versions,
+            })))
+        }
+    }
 }

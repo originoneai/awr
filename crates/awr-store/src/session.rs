@@ -1360,6 +1360,11 @@ impl Store {
             EventDraft::new("work.claimed", "Acquired runtime work claim"),
             |tx, next, event| {
                 let session = session_at(tx, project, session)?;
+                if let Some(work_id) = session.work_item_id {
+                    crate::context_pages::verify_recorded_pages_tx(
+                        tx, project, work_id, session.id,
+                    )?;
+                }
                 let binding = crate::mcp::session_binding(tx, project, session.id)?;
                 acquire_with_options(
                     tx,

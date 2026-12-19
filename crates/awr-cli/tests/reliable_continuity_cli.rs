@@ -345,10 +345,15 @@ fn drop_after_commit_reconciles_via_command_inspect_with_zero_duplicate_submit()
                 "project_revision": "51",
                 "data": {
                     "state": "committed",
+                    "epoch_matches_current": true,
+                    "ownership_matches_current": true,
+                    "replayable_by_caller": true,
                     "receipt": {
                         "ok": true,
                         "op": "session.checkpoint",
                         "request_id": "req-drop-1",
+                        "work_id": "W-1",
+                        "workstream_id": WS_ID,
                         "committed_project_revision": "51",
                         "data": {"session_id": "SES-1", "session_version": "5", "state": "active"}
                     }
@@ -803,10 +808,14 @@ fn recover_surfaces_same_machine_local_changes_vs_cross_machine_remote_only_vs_c
                 "execution_authorized": false,
                 "session": {"id": "SES-PROV", "state": "active"},
                 "checkpoint": {
-                    "progress": {
-                        "summary": summary,
-                        "artifacts": [{"label": "git_commit", "reference": head}]
-                    }
+                    "id": "ckpt-prov-1",
+                    "contract_matches_current": true
+                },
+                "progress": {
+                    "summary": summary,
+                    "contract_matches_current": true,
+                    "origin": {"session_id": "SES-PROV"},
+                    "artifacts": [{"label": "git_commit", "reference": head}]
                 },
                 "guidance": {"code": "resume", "action": {"note": "Continue work"}}
             }
@@ -1004,10 +1013,15 @@ fn team_status_reconcile_and_dynamic_finish_phase_work() {
                 "data": {
                     "state": "committed",
                     "request_id": "req-status-1",
+                    "epoch_matches_current": true,
+                    "ownership_matches_current": true,
+                    "replayable_by_caller": true,
                     "receipt": {
                         "ok": true,
                         "op": "session.checkpoint",
                         "request_id": "req-status-1",
+                        "work_id": "W-1",
+                        "workstream_id": WS_ID,
                         "committed_project_revision": "81",
                         "data": {"session_id": "SES-1", "session_version": "4", "state": "active"}
                     }
@@ -1199,4 +1213,690 @@ fn review_check_foreign_ack_for_other_operation() {
         v["ok"], v["remote_response"]["reconciled"]
     );
     assert!(!out.status.success() || v["ok"] != true);
+}
+
+#[test]
+fn workspace_sync_matrix_covers_all_five_cases_and_contract_binding() {
+    let dir = TempProject::new("sync-matrix-5");
+    let head = init_git(dir.path());
+    let short_head = &head[..10];
+    let diverged = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    assert_ne!(head, diverged);
+
+    let rec = json!({
+        "protocol_version": 1,
+        "project_revision": "42",
+        "data": {"items": [{"session_id": "SES-M5", "state": "active"}], "current_contract_hash": CONTRACT_HASH}
+    });
+    let obs_with = |checkpoint: Value, progress: Value| {
+        json!({
+            "protocol_version": 1,
+            "project_revision": "42",
+            "data": {
+                "work_id": "W-1",
+                "observed_at_unix_ms": 1_700_000_000_000i64,
+                "execution_authorized": false,
+                "session": {"id": "SES-M5", "state": "active"},
+                "checkpoint": checkpoint,
+                "progress": progress,
+                "guidance": {"code": "resume", "action": {"note": "Continue work"}}
+            }
+        })
+    };
+
+    let (base, _recorded, server) = spawn_scripted_server(vec![
+        // Case 4: Cross-machine / unbound local provenance -> cross_machine_remote_only
+        MockAction::Json(200, rec.clone()),
+        MockAction::Json(
+            200,
+            obs_with(
+                json!({"id": "c1", "contract_matches_current": true}),
+                json!({"summary": "remote", "artifacts": [{"label": "git_commit", "reference": head}]}),
+            ),
+        ),
+        // Case 1: Same machine, clean, abbreviated matching commit -> clean_matches_checkpoint
+        MockAction::Json(200, rec.clone()),
+        MockAction::Json(
+            200,
+            obs_with(
+                json!({"id": "c2", "contract_matches_current": true}),
+                json!({"summary": "match", "origin": {"session_id": "SES-M5"}, "artifacts": [{"label": "commit_sha", "reference": short_head.to_ascii_uppercase()}]}),
+            ),
+        ),
+        // Case 2: Same machine, clean, diverged commit -> clean_diverged_from_checkpoint
+        MockAction::Json(200, rec.clone()),
+        MockAction::Json(
+            200,
+            obs_with(
+                json!({"id": "c3", "contract_matches_current": true}),
+                json!({"summary": "diverged", "artifacts": [{"label": "git_commit", "reference": diverged}]}),
+            ),
+        ),
+        // Case 3a: Same machine, clean, missing remote commit -> clean_remote_commit_unknown
+        MockAction::Json(200, rec.clone()),
+        MockAction::Json(
+            200,
+            obs_with(
+                json!({"id": "c4", "contract_matches_current": true}),
+                json!({"summary": "no commit artifact attached", "artifacts": []}),
+            ),
+        ),
+        // Case 3b: Same machine, clean, stale contract (`contract_matches_current: false`) -> clean_remote_commit_unknown
+        MockAction::Json(200, rec.clone()),
+        MockAction::Json(
+            200,
+            obs_with(
+                json!({"id": "c5", "contract_matches_current": false}),
+                json!({"summary": "old contract", "contract_matches_current": false, "artifacts": [{"label": "git_commit", "reference": head}]}),
+            ),
+        ),
+        // Case 5: Same machine, dirty local working tree -> same_machine_local_changes_present
+        MockAction::Json(200, rec),
+        MockAction::Json(
+            200,
+            obs_with(
+                json!({"id": "c6", "contract_matches_current": true}),
+                json!({"summary": "match", "artifacts": [{"label": "git_commit", "reference": head}]}),
+            ),
+        ),
+    ]);
+    write_team_binding(dir.path(), &base, "tok_m5_123");
+
+    // Case 4: cross-machine before binding
+    let v4: Value = serde_json::from_slice(
+        &run_awr(dir.path(), &["team", "recover", "W-1", "--json"], &[]).stdout,
+    )
+    .unwrap();
+    assert_eq!(v4["workspace_sync_status"], "cross_machine_remote_only");
+    assert_eq!(v4["workspace_provenance"]["remote_code_synced"], false);
+
+    // Bind session locally on this workstation.
+    let store = open_profile_companion(dir.path());
+    store
+        .upsert_binding("codex", "cx-m5", "W-1", Some("SES-M5"), "codex")
+        .unwrap();
+    drop(store);
+
+    // Case 1: same machine, clean, matching commit (case-insensitive abbreviated >=7 hex)
+    let v1: Value = serde_json::from_slice(
+        &run_awr(dir.path(), &["team", "recover", "W-1", "--json"], &[]).stdout,
+    )
+    .unwrap();
+    assert_eq!(v1["workspace_sync_status"], "clean_matches_checkpoint");
+    assert_eq!(v1["workspace_provenance"]["remote_code_synced"], true);
+    assert_eq!(v1["workspace_provenance"]["head_matches_checkpoint"], true);
+    assert_eq!(
+        v1["workspace_provenance"]["remote_commit_source"],
+        "progress.artifacts"
+    );
+
+    // Case 2: same machine, clean, diverged commit
+    let v2: Value = serde_json::from_slice(
+        &run_awr(dir.path(), &["team", "recover", "W-1", "--json"], &[]).stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        v2["workspace_sync_status"],
+        "clean_diverged_from_checkpoint"
+    );
+    assert_eq!(v2["workspace_provenance"]["remote_code_synced"], false);
+    assert_eq!(v2["workspace_provenance"]["head_matches_checkpoint"], false);
+    assert_eq!(v2["workspace_provenance"]["local_head_sha"], head);
+    assert_eq!(v2["workspace_provenance"]["remote_commit_sha"], diverged);
+    assert!(
+        v2["workspace_provenance"]["note"]
+            .as_str()
+            .unwrap()
+            .contains(&head)
+    );
+    assert!(
+        v2["workspace_provenance"]["note"]
+            .as_str()
+            .unwrap()
+            .contains(diverged)
+    );
+
+    // Case 3a: same machine, clean, missing remote commit SHA -> NEVER claims synced
+    let v3a: Value = serde_json::from_slice(
+        &run_awr(dir.path(), &["team", "recover", "W-1", "--json"], &[]).stdout,
+    )
+    .unwrap();
+    assert_eq!(v3a["workspace_sync_status"], "clean_remote_commit_unknown");
+    assert_eq!(v3a["workspace_provenance"]["remote_code_synced"], false);
+    assert!(v3a["workspace_provenance"]["remote_commit_sha"].is_null());
+
+    // Case 3b: same machine, clean, stale contract commit ignored -> NEVER claims synced
+    let v3b: Value = serde_json::from_slice(
+        &run_awr(dir.path(), &["team", "recover", "W-1", "--json"], &[]).stdout,
+    )
+    .unwrap();
+    assert_eq!(v3b["workspace_sync_status"], "clean_remote_commit_unknown");
+    assert_eq!(v3b["workspace_provenance"]["remote_code_synced"], false);
+    assert!(v3b["workspace_provenance"]["remote_commit_sha"].is_null());
+
+    // Case 5: dirty local working tree
+    fs::write(dir.path().join("README.md"), "# dirty local change\n").unwrap();
+    let v5: Value = serde_json::from_slice(
+        &run_awr(dir.path(), &["team", "recover", "W-1", "--json"], &[]).stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        v5["workspace_sync_status"],
+        "same_machine_local_changes_present"
+    );
+    assert_eq!(v5["workspace_provenance"]["remote_code_synced"], false);
+    assert_eq!(
+        v5["workspace_provenance"]["local_uncommitted_changes"],
+        true
+    );
+
+    server.join().unwrap();
+}
+
+#[test]
+fn command_inspect_rejects_mismatched_op_work_id_hash_and_other_client_preserving_draft() {
+    struct Case {
+        name: &'static str,
+        req_id: &'static str,
+        inspect_data: Value,
+        expected_code: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "mismatched-op",
+            req_id: "req-bad-op",
+            inspect_data: json!({
+                "state": "committed",
+                "epoch_matches_current": true,
+                "ownership_matches_current": true,
+                "replayable_by_caller": true,
+                "receipt": {
+                    "ok": true,
+                    "op": "session.start",
+                    "request_id": "req-bad-op",
+                    "work_id": "W-1",
+                    "workstream_id": WS_ID,
+                    "committed_project_revision": "51"
+                }
+            }),
+            expected_code: "TeamReceiptVerificationFailed",
+        },
+        Case {
+            name: "mismatched-work-id",
+            req_id: "req-bad-work",
+            inspect_data: json!({
+                "state": "committed",
+                "epoch_matches_current": true,
+                "ownership_matches_current": true,
+                "replayable_by_caller": true,
+                "receipt": {
+                    "ok": true,
+                    "op": "session.checkpoint",
+                    "request_id": "req-bad-work",
+                    "work_id": "W-OTHER",
+                    "workstream_id": WS_ID,
+                    "committed_project_revision": "51"
+                }
+            }),
+            expected_code: "TeamReceiptVerificationFailed",
+        },
+        Case {
+            name: "mismatched-request-hash",
+            req_id: "req-bad-hash",
+            inspect_data: json!({
+                "state": "committed",
+                "epoch_matches_current": true,
+                "ownership_matches_current": true,
+                "replayable_by_caller": true,
+                "receipt": {
+                    "ok": true,
+                    "op": "session.checkpoint",
+                    "request_id": "req-bad-hash",
+                    "work_id": "W-1",
+                    "workstream_id": WS_ID,
+                    "request_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+                    "committed_project_revision": "51"
+                }
+            }),
+            expected_code: "TeamReceiptVerificationFailed",
+        },
+        Case {
+            name: "other-client-no-proof",
+            req_id: "req-other-client",
+            inspect_data: json!({
+                "state": "committed_by_other_client",
+                "op": "session.checkpoint",
+                "request_id": "req-other-client",
+                "work_id": "W-1",
+                "committed_project_revision": "51",
+                "epoch_matches_current": true,
+                "ownership_matches_current": true,
+                "replayable_by_caller": false
+            }),
+            expected_code: "TeamReceiptCommittedByOtherClient",
+        },
+    ];
+
+    for case in cases {
+        let dir = TempProject::new(case.name);
+        let (base, recorded, server) = spawn_scripted_server(vec![
+            MockAction::Json(200, prepare_resp("W-1", "50")),
+            MockAction::Json(200, session_inspect_resp("SES-1", "4", "50")),
+            MockAction::DropAfterRead,
+            MockAction::Json(200, caps_with_inspect()),
+            MockAction::Json(
+                200,
+                json!({
+                    "protocol_version": 1,
+                    "project_revision": "51",
+                    "data": case.inspect_data
+                }),
+            ),
+        ]);
+        write_team_binding(dir.path(), &base, "tok_verify_123");
+
+        let out = run_awr(
+            dir.path(),
+            &[
+                "team",
+                "sync-checkpoint",
+                "--work",
+                "W-1",
+                "--session",
+                "SES-1",
+                "--summary",
+                "Preserved local draft summary",
+                "--next-action",
+                "Verify before replaying",
+                "--request-id",
+                case.req_id,
+                "--phase",
+                "blocked",
+                "--json",
+            ],
+            &[],
+        );
+        server.join().unwrap();
+        assert!(
+            !out.status.success(),
+            "case {} must fail closed, stdout={} stderr={}",
+            case.name,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err_text = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err_text.contains(case.expected_code),
+            "case {} expected error code {}, got: {err_text}",
+            case.name,
+            case.expected_code
+        );
+
+        // Must NEVER replay a second POST /command.
+        let reqs = recorded.lock().unwrap();
+        let command_posts = reqs.iter().filter(|(p, _)| p.ends_with("/command")).count();
+        assert_eq!(
+            command_posts, 1,
+            "case {} must not auto-replay after failed receipt verification",
+            case.name
+        );
+
+        // Local outbox draft MUST be preserved intact in manual_check state, with NO cached receipt.
+        let store = open_profile_companion(dir.path());
+        let entry = store.get_outbox_entry(case.req_id).unwrap().unwrap();
+        assert_eq!(entry.state, OutboxState::ManualCheck, "case {}", case.name);
+        assert!(
+            entry.payload_json.contains("Preserved local draft summary"),
+            "case {} must preserve unsent draft payload",
+            case.name
+        );
+        assert!(
+            entry.last_error.as_deref().is_some_and(|e| !e.is_empty()),
+            "case {} must record diagnostic reason",
+            case.name
+        );
+        assert!(
+            store.get_cached_receipt(case.req_id).unwrap().is_none(),
+            "case {} must not cache unverified receipt",
+            case.name
+        );
+    }
+}
+
+#[test]
+fn cli_paginated_context_write_gate_blocks_missing_page_and_version_drift_then_allows_complete_same_version()
+ {
+    let dir = TempProject::new("paginated-write-gate");
+    fs::create_dir_all(dir.path().join(".awr")).unwrap();
+    fs::write(
+        dir.path().join(".awr/project.toml"),
+        r#"[project]
+name = "Paginated Gate"
+external_key = "paginated-gate"
+
+[[sources]]
+domain = "ledger"
+role = "primary"
+path = "work.yaml"
+adapter = "yaml-ledger-v1"
+
+[[sources]]
+domain = "rules"
+role = "primary"
+path = "rules.md"
+adapter = "markdown-rules-v1"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("work.yaml"),
+        r#"goals:
+  - id: G-1
+    title: Enforce paginated hard-constraint consumption
+    status: active
+    success_criteria:
+      - Every hard constraint page is read before writing
+work_items:
+  - id: W-1
+    title: Apply guarded migration
+    status: in_progress
+    goal: G-1
+    next_action: Read all hard constraint pages before writing
+    acceptance:
+      - All constraints verified
+"#,
+    )
+    .unwrap();
+    let mut rules = String::new();
+    for i in 0..10 {
+        rules.push_str(&format!(
+            "# Mandatory Rule {i} {{#R-{i:02} severity=hard scope=project value=*}}\n\nRule {i:02} requires mandatory constraint verification across every module: {}\n\n",
+            "critical-invariant-clause ".repeat(35)
+        ));
+    }
+    fs::write(dir.path().join("rules.md"), &rules).unwrap();
+
+    // 1. Index project & start a claimed session via real CLI.
+    let idx_out = run_awr(dir.path(), &["source", "reindex", "--json"], &[]);
+    assert!(
+        idx_out.status.success(),
+        "source reindex failed: {}",
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+    let idx_val: Value = serde_json::from_slice(&idx_out.stdout).unwrap();
+    let rev1 = idx_val["project_revision"].as_u64().unwrap();
+
+    let start_out = run_awr(
+        dir.path(),
+        &[
+            "session",
+            "start",
+            "--work",
+            "W-1",
+            "--claim",
+            "--agent",
+            "agent-cli",
+            "--provider",
+            "test",
+            "--model",
+            "test",
+            "--expected-revision",
+            &rev1.to_string(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        start_out.status.success(),
+        "session start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let start_val: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    let session_id = start_val["session"]["id"].as_str().unwrap().to_owned();
+    let rev2 = start_val["project_revision"].as_u64().unwrap();
+
+    // 2. Read ONLY page 0 of a multi-page hard-constraint bundle via real `awr context compile`.
+    let p0_out = run_awr(
+        dir.path(),
+        &[
+            "context",
+            "compile",
+            "--work",
+            "W-1",
+            "--session",
+            &session_id,
+            "--budget",
+            "450",
+            "--page",
+            "0",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        p0_out.status.success(),
+        "context compile --page 0 failed: {}",
+        String::from_utf8_lossy(&p0_out.stderr)
+    );
+    let p0: Value = serde_json::from_slice(&p0_out.stdout).unwrap();
+    let total_pages = p0["total_pages"].as_u64().unwrap() as usize;
+    let version_v1 = p0["pinned_version_digest"].as_str().unwrap().to_owned();
+    let hash_v1 = version_v1.strip_prefix("sha256:").unwrap().to_owned();
+    assert!(
+        total_pages >= 2,
+        "expected hard constraints to span >= 2 pages, got {total_pages}"
+    );
+    assert!(p0["write_readiness"].is_null());
+
+    // 3. Attempt real `awr session checkpoint` while missing page 1+ -> MUST BE REJECTED!
+    let blocked_ckpt = run_awr(
+        dir.path(),
+        &[
+            "session",
+            "checkpoint",
+            "--session",
+            &session_id,
+            "--context-hash",
+            &hash_v1,
+            "--digest",
+            "Attempt with unread constraint pages",
+            "--next-action",
+            "Should be blocked",
+            "--expected-revision",
+            &rev2.to_string(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        !blocked_ckpt.status.success(),
+        "checkpoint must be rejected when page 1 was not read: stdout={}",
+        String::from_utf8_lossy(&blocked_ckpt.stdout)
+    );
+    let blocked_err = String::from_utf8_lossy(&blocked_ckpt.stderr);
+    assert!(
+        blocked_err.contains("ContextIncomplete") && blocked_err.contains("missing pages"),
+        "expected ContextIncomplete listing missing pages, got: {blocked_err}"
+    );
+
+    // 4. Consume ALL remaining pages of v1 at the exact same pinned version.
+    for idx in 1..total_pages {
+        let idx_str = idx.to_string();
+        let page_out = run_awr(
+            dir.path(),
+            &[
+                "context",
+                "compile",
+                "--work",
+                "W-1",
+                "--session",
+                &session_id,
+                "--budget",
+                "450",
+                "--page",
+                &idx_str,
+                "--expected-version",
+                &version_v1,
+                "--json",
+            ],
+            &[],
+        );
+        assert!(
+            page_out.status.success(),
+            "context compile --page {idx} failed: {}",
+            String::from_utf8_lossy(&page_out.stderr)
+        );
+        let page_val: Value = serde_json::from_slice(&page_out.stdout).unwrap();
+        assert_eq!(page_val["pinned_version_digest"], version_v1);
+        if idx + 1 == total_pages {
+            assert_eq!(page_val["write_readiness"]["writes_allowed"], true);
+        }
+    }
+
+    // 5. Retry the EXACT SAME `awr session checkpoint` -> NOW SUCCEEDS!
+    let ok_ckpt = run_awr(
+        dir.path(),
+        &[
+            "session",
+            "checkpoint",
+            "--session",
+            &session_id,
+            "--context-hash",
+            &hash_v1,
+            "--digest",
+            "Checkpoint after consuming all v1 hard-constraint pages",
+            "--next-action",
+            "Continue to verification",
+            "--expected-revision",
+            &rev2.to_string(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        ok_ckpt.status.success(),
+        "checkpoint should succeed after consuming all v1 pages: {}",
+        String::from_utf8_lossy(&ok_ckpt.stderr)
+    );
+    let ok_val: Value = serde_json::from_slice(&ok_ckpt.stdout).unwrap();
+    let _rev3 = ok_val["project_revision"].as_u64().unwrap();
+
+    // 6. Version drift test: mutate rules.md and reindex -> context version becomes v2 != v1.
+    let updated_rules = format!(
+        "{rules}\n# Mandatory Rule 99 {{#R-99 severity=hard scope=project value=*}}\n\nNever bypass post-update pagination checks.\n"
+    );
+    fs::write(dir.path().join("rules.md"), updated_rules).unwrap();
+    let reidx_out = run_awr(dir.path(), &["source", "reindex", "--json"], &[]);
+    assert!(reidx_out.status.success());
+    let reidx_val: Value = serde_json::from_slice(&reidx_out.stdout).unwrap();
+    let rev_v2 = reidx_val["project_revision"].as_u64().unwrap();
+
+    // Mix page 0 from v1 (still stored) with page 1 from v2 -> MUST BE REJECTED!
+    let v2_p1_out = run_awr(
+        dir.path(),
+        &[
+            "context",
+            "compile",
+            "--work",
+            "W-1",
+            "--session",
+            &session_id,
+            "--budget",
+            "450",
+            "--page",
+            "1",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(v2_p1_out.status.success());
+    let v2_p1: Value = serde_json::from_slice(&v2_p1_out.stdout).unwrap();
+    let version_v2 = v2_p1["pinned_version_digest"].as_str().unwrap().to_owned();
+    let hash_v2 = version_v2.strip_prefix("sha256:").unwrap().to_owned();
+    let total_pages_v2 = v2_p1["total_pages"].as_u64().unwrap() as usize;
+    assert_ne!(version_v2, version_v1);
+
+    let drift_ckpt = run_awr(
+        dir.path(),
+        &[
+            "session",
+            "checkpoint",
+            "--session",
+            &session_id,
+            "--context-hash",
+            &hash_v2,
+            "--digest",
+            "Attempt with mixed v1/v2 pages",
+            "--next-action",
+            "Must fail due to version drift",
+            "--expected-revision",
+            &rev_v2.to_string(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        !drift_ckpt.status.success(),
+        "checkpoint must be rejected on mixed v1/v2 pages: stdout={}",
+        String::from_utf8_lossy(&drift_ckpt.stdout)
+    );
+    let drift_err = String::from_utf8_lossy(&drift_ckpt.stderr);
+    assert!(
+        drift_err.contains("SourceConflict") && drift_err.contains("does not match required"),
+        "expected SourceConflict version drift error, got: {drift_err}"
+    );
+
+    // 7. Consume ALL pages of v2 (0..total_pages_v2) at version_v2 -> retry checkpoint SUCCEEDS!
+    for idx in 0..total_pages_v2 {
+        let idx_str = idx.to_string();
+        let page_out = run_awr(
+            dir.path(),
+            &[
+                "context",
+                "compile",
+                "--work",
+                "W-1",
+                "--session",
+                &session_id,
+                "--budget",
+                "450",
+                "--page",
+                &idx_str,
+                "--expected-version",
+                &version_v2,
+                "--json",
+            ],
+            &[],
+        );
+        assert!(
+            page_out.status.success(),
+            "v2 page {idx} failed: {}",
+            String::from_utf8_lossy(&page_out.stderr)
+        );
+    }
+
+    let ok_v2_ckpt = run_awr(
+        dir.path(),
+        &[
+            "session",
+            "checkpoint",
+            "--session",
+            &session_id,
+            "--context-hash",
+            &hash_v2,
+            "--digest",
+            "Checkpoint after consuming all v2 hard-constraint pages",
+            "--next-action",
+            "Done",
+            "--expected-revision",
+            &rev_v2.to_string(),
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        ok_v2_ckpt.status.success(),
+        "checkpoint should succeed after consuming all v2 pages: {}",
+        String::from_utf8_lossy(&ok_v2_ckpt.stderr)
+    );
 }

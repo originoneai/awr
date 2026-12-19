@@ -466,3 +466,142 @@ fn version_pinned_hard_constraint_pagination_and_write_readiness_guard() {
         Err(Error::SourceConflict(_))
     ));
 }
+
+#[test]
+fn persisted_context_page_receipts_block_store_writes_until_all_same_version_pages_consumed() {
+    let mut rules = String::new();
+    for i in 0..10 {
+        rules.push_str(&format!(
+            "# Mandatory Constraint {i} {{#R-{i:02} severity=hard scope=project value=*}}\n\nConstraint {i:02} requires strict invariant enforcement across modules: {}\n\n",
+            "mandatory-policy-clause ".repeat(35)
+        ));
+    }
+    let mut f = ContextFixture::new(&rules, 0);
+    let session = f
+        .store
+        .start_session(
+            f.project,
+            f.rev(),
+            SessionDraft {
+                work_item_key: Some("W-1".into()),
+                agent_id: "agent-page".into(),
+                provider: "test".into(),
+                model: "test".into(),
+                branch_id: None,
+                claim: true,
+                claim_ttl_ms: None,
+            },
+        )
+        .unwrap()
+        .0
+        .session;
+    let work_id = f.store.work_item(f.project, "W-1").unwrap().item.meta.id;
+
+    // 1. Legacy non-paginated session without a multi-page manifest is NOT blocked.
+    assert!(
+        enforce_paginated_write_readiness(
+            &mut f.store,
+            Some(&f.root),
+            f.project,
+            work_id,
+            session.id
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // 2. Paginated read of page 0 only persists manifest + page 0 receipt and blocks writes!
+    let req = ContextRequest {
+        work_item_key: Some("W-1".into()),
+        session_id: Some(session.id),
+        token_budget: 450,
+        ..Default::default()
+    };
+    let page0 = compile_context_paginated(&mut f.store, &f.root, &req, 0, None).unwrap();
+    assert!(page0.total_pages >= 2);
+    assert!(page0.write_readiness.is_none());
+
+    // Both `enforce_paginated_write_readiness` AND direct `Store::create_checkpoint` reject writes!
+    let gate_err = enforce_paginated_write_readiness(
+        &mut f.store,
+        Some(&f.root),
+        f.project,
+        work_id,
+        session.id,
+    )
+    .unwrap_err();
+    assert_eq!(gate_err.code(), "ContextIncomplete", "{gate_err:?}");
+
+    let raw_hash = page0
+        .pinned_version_digest
+        .strip_prefix("sha256:")
+        .unwrap()
+        .to_owned();
+    let store_err = f
+        .store
+        .create_checkpoint(
+            f.project,
+            f.rev(),
+            session.id,
+            CheckpointDraft {
+                context_hash: raw_hash.clone(),
+                digest: "Attempt before reading page 1".into(),
+                next_action: "Should fail".into(),
+                open_loops: vec![],
+                changed_entities: vec![],
+            },
+        )
+        .unwrap_err();
+    assert_eq!(store_err.code(), "ContextIncomplete", "{store_err:?}");
+
+    // 3. Read all remaining pages at the exact same pinned version -> writes now succeed!
+    for idx in 1..page0.total_pages {
+        let p = compile_context_paginated(
+            &mut f.store,
+            &f.root,
+            &req,
+            idx,
+            Some(&page0.pinned_version_digest),
+        )
+        .unwrap();
+        if idx + 1 == page0.total_pages {
+            assert!(p.write_readiness.as_ref().is_some_and(|v| v.writes_allowed));
+        }
+    }
+    let verdict = enforce_paginated_write_readiness(
+        &mut f.store,
+        Some(&f.root),
+        f.project,
+        work_id,
+        session.id,
+    )
+    .unwrap()
+    .expect("verdict present for multi-page session");
+    assert!(verdict.writes_allowed);
+
+    let (ckpt, _) = f
+        .store
+        .create_checkpoint(
+            f.project,
+            f.rev(),
+            session.id,
+            CheckpointDraft {
+                context_hash: raw_hash,
+                digest: "Checkpoint after consuming all hard-constraint pages".into(),
+                next_action: "Proceed".into(),
+                open_loops: vec![],
+                changed_entities: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(ckpt.session_id, session.id);
+
+    // 4. Schema v14 compatibility remains intact (verify_open / open_existing succeeds cleanly).
+    let reopened = Store::open_existing(&f.root.join(".awr/state.db")).unwrap();
+    assert!(
+        reopened
+            .context_page_state(f.project, work_id, session.id)
+            .unwrap()
+            .is_some()
+    );
+}

@@ -157,6 +157,14 @@ impl Store {
                     )));
                 }
                 require_branch(tx, project, current.branch_id)?;
+                if let Some(work_id) = current.work_item_id {
+                    crate::context_pages::verify_recorded_pages_tx(
+                        tx,
+                        project,
+                        work_id,
+                        session,
+                    )?;
+                }
                 if let (Some(work_id), Some(want_fence)) = (current.work_item_id, expected_fence) {
                     let live_fence = crate::session::current_work_fence(tx, project, work_id)?;
                     if live_fence != want_fence {

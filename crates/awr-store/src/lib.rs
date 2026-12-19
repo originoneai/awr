@@ -11,6 +11,7 @@ mod client;
 mod compaction;
 pub mod companion;
 mod containment;
+pub mod context_pages;
 mod contract;
 mod definition;
 mod delivery_adoption;
@@ -67,6 +68,7 @@ pub use companion::{
     LocalCompanionStore,
 };
 pub use containment::{path_within_scope, write_scopes_overlap};
+pub use context_pages::{ContextPageManifest, ContextPageSessionState, StoredContextPageReceipt};
 pub use contract::WorkContract;
 pub use delta::{
     DeltaEvents, EntityDelta, EventReference, HistoryCount, ImportantEvent, SourceDelta,

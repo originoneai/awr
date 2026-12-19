@@ -322,6 +322,18 @@ pub(crate) fn call(root: &Path, name: &str, args: Value, client: &str) -> Result
             let args: Checkpoint = parse_tool!(name, args);
             let (mut store, project) =
                 write_project(root, args.expected_revision).map_err(Error::for_checkpoint)?;
+            if let Ok(sess) = store.session(project.id, args.session)
+                && let Some(work_id) = sess.work_item_id
+            {
+                awr_context::enforce_paginated_write_readiness(
+                    &mut store,
+                    Some(root),
+                    project.id,
+                    work_id,
+                    args.session,
+                )
+                .map_err(Error::for_checkpoint)?;
+            }
             let (checkpoint, event) = Runtime::attach(&mut store, project.id)?
                 .checkpoint_as(
                     args.expected_revision,
@@ -359,19 +371,36 @@ pub(crate) fn call(root: &Path, name: &str, args: Value, client: &str) -> Result
             } else {
                 write_project(root, args.expected_revision)?
             };
-            let mut runtime = Runtime::attach(&mut store, project.id)?;
             let (claim, event) =
                 match args.action.as_str() {
                     "acquire" if args.claim.is_none() => {
+                        if let Ok(sess) = store.session(project.id, args.session)
+                            && let Some(work_id) = sess.work_item_id
+                        {
+                            awr_context::enforce_paginated_write_readiness(
+                                &mut store,
+                                Some(root),
+                                project.id,
+                                work_id,
+                                args.session,
+                            )?;
+                        }
                         let ttl_ms = requested_ttl(root, true, args.ttl_ms, args.no_expiry)?;
-                        runtime.acquire_claim(args.expected_revision, args.session, ttl_ms)?
+                        Runtime::attach(&mut store, project.id)?.acquire_claim(
+                            args.expected_revision,
+                            args.session,
+                            ttl_ms,
+                        )?
                     }
-                    "release" if args.ttl_ms.is_none() && !args.no_expiry => runtime.release_claim(
-                        args.expected_revision,
-                        args.session,
-                        args.claim
-                            .ok_or_else(|| Error::InvalidInput("release requires claim".into()))?,
-                    )?,
+                    "release" if args.ttl_ms.is_none() && !args.no_expiry => {
+                        Runtime::attach(&mut store, project.id)?.release_claim(
+                            args.expected_revision,
+                            args.session,
+                            args.claim.ok_or_else(|| {
+                                Error::InvalidInput("release requires claim".into())
+                            })?,
+                        )?
+                    }
                     _ => return Err(Error::InvalidInput(
                         "claim action requires acquire with optional ttl_ms or no_expiry, or release with claim"
                             .into(),

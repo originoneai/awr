@@ -374,7 +374,31 @@ pub fn compile_context(
     request: &ContextRequest,
 ) -> Result<WorkContextReport> {
     awr_core::ensure_public_data(request)?;
-    compile_context_selected(store, root, request, None, None)
+    let report = compile_context_selected(store, root, request, None, None)?;
+    if let (Some(ctx), Some(session_id)) = (
+        &report.work_context,
+        report.session_id.or(request.session_id),
+    ) && store
+        .context_page_state(
+            ctx.identity.project_id,
+            ctx.identity.work_item_id,
+            session_id,
+        )?
+        .is_some()
+    {
+        store.record_context_page_receipt(
+            ctx.identity.project_id,
+            ctx.identity.work_item_id,
+            session_id,
+            &ctx.context_hash,
+            1,
+            request.token_budget,
+            ctx.identity.project_revision,
+            0,
+            &ctx.context_hash,
+        )?;
+    }
+    Ok(report)
 }
 
 /// Read a named branch overlay without changing project defaults or any runtime ownership.
@@ -1455,6 +1479,7 @@ pub(crate) fn delta_facts(
 
 pub(crate) struct PaginationAssembly {
     pub identity: ContextIdentity,
+    pub session_id: Option<Id>,
     pub workstream_identity: Option<WorkstreamContextIdentity>,
     pub required: Vec<ContextChunk>,
     pub chunk_provenances: BTreeMap<(ContextSection, String), SourceProvenance>,
@@ -1681,6 +1706,11 @@ pub(crate) fn assemble_for_pagination(
     }
     Ok(PaginationAssembly {
         identity,
+        session_id: selection
+            .session
+            .as_ref()
+            .map(|s| s.id)
+            .or(request.session_id),
         workstream_identity,
         required,
         chunk_provenances,

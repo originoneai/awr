@@ -1,6 +1,6 @@
 use awr_context::{
     BootstrapRequest, ContextRequest, DeltaBaseline, DeltaContextRequest, DeltaRequest, bootstrap,
-    compile_context, context_delta,
+    compile_context, compile_context_paginated, context_delta,
 };
 use awr_core::{Error, Id, Result};
 use clap::Subcommand;
@@ -58,6 +58,12 @@ pub enum ContextCommand {
         checkpoint: Option<Id>,
         #[arg(long, conflicts_with = "checkpoint")]
         after_revision: Option<u64>,
+        /// Compile one 0-based page of version-pinned Tier 1 hard constraints within `--budget`.
+        #[arg(long)]
+        page: Option<usize>,
+        /// Expected `pinned_version_digest` from page 0 to reject mid-pagination version drift.
+        #[arg(long, requires = "page")]
+        expected_version: Option<String>,
     },
     /// Restore current work, critical rules and last checkpoint; compile L1 before execution.
     Bootstrap {
@@ -159,6 +165,8 @@ pub fn run(root: &Path, command: &ContextCommand, json_output: bool) -> Result<(
             budget,
             checkpoint,
             after_revision,
+            page,
+            expected_version,
         } => {
             let mut request = if let Some(path) = input {
                 let path = if path.is_absolute() {
@@ -195,6 +203,30 @@ pub fn run(root: &Path, command: &ContextCommand, json_output: bool) -> Result<(
             };
             if let Some(budget) = budget {
                 request.token_budget = *budget;
+            }
+            if let Some(page_index) = *page {
+                let page_report = compile_context_paginated(
+                    &mut db.store,
+                    root,
+                    &request,
+                    page_index,
+                    expected_version.as_deref(),
+                )?;
+                if json_output {
+                    let mut value = serde_json::to_value(&page_report)?;
+                    value["ok"] = serde_json::json!(true);
+                    value["paginated"] = serde_json::json!(true);
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                } else {
+                    print!("{}", page_report.rendered_page);
+                    println!(
+                        "\nPage {}/{} (pinned_version: {})",
+                        page_report.page_index + 1,
+                        page_report.total_pages,
+                        page_report.pinned_version_digest
+                    );
+                }
+                return Ok(());
             }
             let explicit_budget = budget.is_some() || input.is_some();
             let mut basis = if explicit_budget {

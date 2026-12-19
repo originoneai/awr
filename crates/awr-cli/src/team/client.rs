@@ -45,6 +45,10 @@ pub(super) struct TeamClient {
     authorization: HeaderValue,
     agent: ureq::Agent,
     capabilities_cache: RefCell<Option<TeamServerCapabilities>>,
+    binding_tenant_id: Option<String>,
+    binding_project_id: Option<String>,
+    binding_actor_id: Option<String>,
+    binding_client_id: Option<String>,
 }
 
 impl TeamClient {
@@ -71,7 +75,13 @@ impl TeamClient {
         let command_url = binding.command_url()?;
         let planning_suggest_url = binding.planning_suggest_url()?;
         let token = binding.read_bearer_token(project)?;
-        Self::with_urls_and_token(query_url, command_url, planning_suggest_url, token)
+        let mut client =
+            Self::with_urls_and_token(query_url, command_url, planning_suggest_url, token)?;
+        client.binding_tenant_id = binding.tenant_id.clone();
+        client.binding_project_id = binding.project_id.clone();
+        client.binding_actor_id = binding.actor_id.clone();
+        client.binding_client_id = binding.client_id.clone();
+        Ok(client)
     }
 
     pub(super) fn with_urls_and_token(
@@ -91,6 +101,10 @@ impl TeamClient {
             authorization,
             agent: agent(effective_timeout()),
             capabilities_cache: RefCell::new(None),
+            binding_tenant_id: None,
+            binding_project_id: None,
+            binding_actor_id: None,
+            binding_client_id: None,
         })
     }
 
@@ -417,23 +431,109 @@ impl TeamClient {
             .or_else(|| inspected.get("state"))
             .and_then(Value::as_str);
         match state {
-            Some("committed" | "committed_by_other_client") => {
-                let receipt = inspected
-                    .pointer("/data/receipt")
-                    .or_else(|| inspected.get("receipt"))
-                    .cloned()
-                    .unwrap_or_else(|| inspected.clone());
-                let rev =
-                    extract_revision_value(&receipt).or_else(|| extract_revision_value(&inspected));
-                let _ =
-                    store.mark_outbox_committed(req_id, Some(req_id), rev.as_deref(), &receipt)?;
-                Ok(InspectOutcome::Committed(json!({
-                    "ok": true,
-                    "replayed": true,
-                    "reconciled": true,
-                    "reconcile_state": state.unwrap_or("committed"),
-                    "receipt": receipt,
-                })))
+            Some("committed") => {
+                let payload_val = serde_json::from_str::<Value>(&entry.payload_json).ok();
+                let expected_actor = entry
+                    .actor_id
+                    .as_deref()
+                    .or(self.binding_actor_id.as_deref())
+                    .or_else(|| {
+                        caps.raw
+                            .pointer("/identity/actor_id")
+                            .and_then(Value::as_str)
+                    });
+                let expected_client = entry
+                    .client_id
+                    .as_deref()
+                    .or(self.binding_client_id.as_deref())
+                    .or_else(|| {
+                        caps.raw
+                            .pointer("/identity/client_id")
+                            .and_then(Value::as_str)
+                    });
+                match verify_committed_inspect_receipt(
+                    &inspected,
+                    req_id,
+                    &entry.op,
+                    work_id,
+                    workstream_id,
+                    expected_actor,
+                    expected_client,
+                    Some(&entry.payload_hash),
+                    payload_val.as_ref(),
+                    self.binding_tenant_id.as_deref(),
+                    self.binding_project_id.as_deref(),
+                ) {
+                    Ok(receipt) => {
+                        let rev = extract_revision_value(&receipt)
+                            .or_else(|| extract_revision_value(&inspected));
+                        let _ = store.mark_outbox_committed(
+                            req_id,
+                            Some(req_id),
+                            rev.as_deref(),
+                            &receipt,
+                        )?;
+                        Ok(InspectOutcome::Committed(json!({
+                            "ok": true,
+                            "replayed": true,
+                            "reconciled": true,
+                            "reconcile_state": "committed",
+                            "receipt": receipt,
+                        })))
+                    }
+                    Err(reason) => {
+                        let diag = format!(
+                            "command.inspect returned committed, but receipt verification failed: {reason}"
+                        );
+                        let _ = store.mark_outbox_manual_check(req_id, &diag);
+                        Err(CliFailure::client(
+                            "TeamReceiptVerificationFailed",
+                            "Team command.inspect receipt did not match local pending command intent; stopped replay and preserved unsent draft as manual_check.",
+                            json!({
+                                "request_id": req_id,
+                                "work_id": work_id,
+                                "expected_op": entry.op,
+                                "inspect_state": "committed",
+                                "verification_error": reason,
+                                "outbox_state": "manual_check",
+                                "draft_preserved": true,
+                            }),
+                        ))
+                    }
+                }
+            }
+            Some("committed_by_other_client") => {
+                let data = inspected
+                    .get("data")
+                    .filter(|v| v.is_object())
+                    .unwrap_or(&inspected);
+                let remote_op = data.get("op").and_then(Value::as_str);
+                let remote_work_id = data.get("work_id").and_then(Value::as_str);
+                let remote_rev = extract_revision_value(data);
+                let replayable = data.get("replayable_by_caller").and_then(Value::as_bool);
+                let diag = format!(
+                    "command.inspect returned committed_by_other_client (remote_op={remote_op:?}, local_op={}, replayable_by_caller={replayable:?}); lacking same-client payload proof, stopped replay and preserved unsent draft as manual_check",
+                    entry.op
+                );
+                let _ = store.mark_outbox_manual_check(req_id, &diag);
+                Err(CliFailure::client(
+                    "TeamReceiptCommittedByOtherClient",
+                    "Another client committed this request_id without same-client payload proof (replayable_by_caller=false); stopped automatic replay and preserved the local unsent draft as manual_check.",
+                    json!({
+                        "request_id": req_id,
+                        "work_id": work_id,
+                        "expected_op": entry.op,
+                        "remote_op": remote_op,
+                        "remote_work_id": remote_work_id,
+                        "committed_project_revision": remote_rev,
+                        "replayable_by_caller": replayable,
+                        "epoch_matches_current": data.get("epoch_matches_current").cloned().unwrap_or(Value::Null),
+                        "ownership_matches_current": data.get("ownership_matches_current").cloned().unwrap_or(Value::Null),
+                        "inspect_state": "committed_by_other_client",
+                        "outbox_state": "manual_check",
+                        "draft_preserved": true,
+                    }),
+                ))
             }
             Some("expired") => {
                 let _ = store.mark_outbox_manual_check(
@@ -521,15 +621,73 @@ impl TeamClient {
                     .or_else(|| inspected.get("state"))
                     .and_then(Value::as_str);
                 match state {
-                    Some("committed" | "committed_by_other_client") => {
-                        let receipt = inspected
-                            .pointer("/data/receipt")
-                            .or_else(|| inspected.get("receipt"))
-                            .cloned()
-                            .unwrap_or(inspected);
-                        return Ok(
-                            json!({"ok": true, "replayed": true, "reconciled": true, "receipt": receipt}),
-                        );
+                    Some("committed") => {
+                        let expected_op = cmd.get("op").and_then(Value::as_str).unwrap_or("");
+                        let expected_actor = self.binding_actor_id.as_deref().or_else(|| {
+                            caps.raw
+                                .pointer("/identity/actor_id")
+                                .and_then(Value::as_str)
+                        });
+                        let expected_client = self.binding_client_id.as_deref().or_else(|| {
+                            caps.raw
+                                .pointer("/identity/client_id")
+                                .and_then(Value::as_str)
+                        });
+                        match verify_committed_inspect_receipt(
+                            &inspected,
+                            rid,
+                            expected_op,
+                            wid,
+                            workstream_id,
+                            expected_actor,
+                            expected_client,
+                            None,
+                            Some(cmd),
+                            self.binding_tenant_id.as_deref(),
+                            self.binding_project_id.as_deref(),
+                        ) {
+                            Ok(receipt) => {
+                                return Ok(json!({
+                                    "ok": true,
+                                    "replayed": true,
+                                    "reconciled": true,
+                                    "reconcile_state": "committed",
+                                    "receipt": receipt,
+                                }));
+                            }
+                            Err(reason) => {
+                                return Err(CliFailure::client(
+                                    "TeamReceiptVerificationFailed",
+                                    "Team command.inspect receipt did not match local pending command intent; refusing automatic reconciliation.",
+                                    json!({
+                                        "request_id": rid,
+                                        "work_id": wid,
+                                        "expected_op": expected_op,
+                                        "inspect_state": "committed",
+                                        "verification_error": reason,
+                                    }),
+                                ));
+                            }
+                        }
+                    }
+                    Some("committed_by_other_client") => {
+                        let data = inspected
+                            .get("data")
+                            .filter(|v| v.is_object())
+                            .unwrap_or(&inspected);
+                        let remote_op = data.get("op").and_then(Value::as_str);
+                        return Err(CliFailure::client(
+                            "TeamReceiptCommittedByOtherClient",
+                            "Another client committed this request_id without same-client payload proof; refusing automatic reconciliation or replay.",
+                            json!({
+                                "request_id": rid,
+                                "work_id": wid,
+                                "expected_op": cmd.get("op").and_then(Value::as_str),
+                                "remote_op": remote_op,
+                                "replayable_by_caller": data.get("replayable_by_caller").cloned().unwrap_or(Value::Null),
+                                "inspect_state": "committed_by_other_client",
+                            }),
+                        ));
                     }
                     Some("unknown") => {}
                     _ => {
@@ -660,6 +818,184 @@ enum InspectOutcome {
     Committed(Value),
     SafeToReplay,
     TransientInspectFailure(CliFailure),
+}
+
+const WORKSTREAM_RECEIPT_PROTOCOL: &str = "awr-team-workstream-command-v1";
+
+#[allow(clippy::too_many_arguments)]
+fn verify_committed_inspect_receipt(
+    inspected: &Value,
+    expected_request_id: &str,
+    expected_op: &str,
+    expected_work_id: &str,
+    expected_workstream_id: Option<&str>,
+    expected_actor_id: Option<&str>,
+    expected_client_id: Option<&str>,
+    expected_payload_hash: Option<&str>,
+    expected_payload: Option<&Value>,
+    binding_tenant_id: Option<&str>,
+    binding_project_id: Option<&str>,
+) -> std::result::Result<Value, String> {
+    let data = inspected
+        .get("data")
+        .filter(|v| v.is_object())
+        .unwrap_or(inspected);
+
+    if data.get("replayable_by_caller").and_then(Value::as_bool) == Some(false) {
+        return Err("receipt is marked replayable_by_caller=false".into());
+    }
+    if data.get("epoch_matches_current").and_then(Value::as_bool) == Some(false) {
+        return Err("receipt coordinator epoch does not match current epoch".into());
+    }
+    if data
+        .get("ownership_matches_current")
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return Err("receipt ownership version does not match current ownership".into());
+    }
+
+    let Some(receipt) = data
+        .get("receipt")
+        .or_else(|| inspected.get("receipt"))
+        .filter(|v| v.is_object())
+    else {
+        return Err("committed inspect response is missing a verifiable receipt object".into());
+    };
+
+    let actual_req_id = receipt
+        .get("request_id")
+        .or_else(|| data.get("request_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "receipt is missing request_id".to_owned())?;
+    if actual_req_id != expected_request_id {
+        return Err(format!(
+            "receipt request_id `{actual_req_id}` does not match local `{expected_request_id}`"
+        ));
+    }
+
+    let actual_op = receipt
+        .get("op")
+        .or_else(|| data.get("op"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "receipt is missing op".to_owned())?;
+    if actual_op != expected_op {
+        return Err(format!(
+            "receipt op `{actual_op}` does not match local pending op `{expected_op}`"
+        ));
+    }
+
+    let actual_work_id = receipt
+        .get("work_id")
+        .or_else(|| data.get("work_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "receipt is missing work_id".to_owned())?;
+    if actual_work_id != expected_work_id {
+        return Err(format!(
+            "receipt work_id `{actual_work_id}` does not match local `{expected_work_id}`"
+        ));
+    }
+
+    if let Some(exp_ws) = expected_workstream_id.filter(|s| !s.trim().is_empty())
+        && let Some(actual_ws) = receipt
+            .get("workstream_id")
+            .or_else(|| data.get("workstream_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        && actual_ws != exp_ws
+    {
+        return Err(format!(
+            "receipt workstream_id `{actual_ws}` does not match local `{exp_ws}`"
+        ));
+    }
+
+    if let Some(exp_contract) = expected_payload
+        .and_then(|p| p.get("expected_contract_hash"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        && let Some(actual_contract) = receipt
+            .get("contract_hash")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        && actual_contract != exp_contract
+    {
+        return Err(format!(
+            "receipt contract_hash `{actual_contract}` does not match local `{exp_contract}`"
+        ));
+    }
+
+    if let Some(exp_actor) = expected_actor_id.filter(|s| !s.trim().is_empty())
+        && let Some(actual_actor) = receipt
+            .get("actor_id")
+            .or_else(|| data.get("actor_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        && actual_actor != exp_actor
+    {
+        return Err(format!(
+            "receipt actor_id `{actual_actor}` does not match local `{exp_actor}`"
+        ));
+    }
+
+    if let Some(exp_client) = expected_client_id.filter(|s| !s.trim().is_empty())
+        && let Some(actual_client) = receipt
+            .get("client_id")
+            .or_else(|| data.get("client_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        && actual_client != exp_client
+    {
+        return Err(format!(
+            "receipt client_id `{actual_client}` does not match local `{exp_client}`"
+        ));
+    }
+
+    if let Some(actual_hash) = receipt
+        .get("request_hash")
+        .or_else(|| data.get("request_hash"))
+        .or_else(|| receipt.get("payload_hash"))
+        .or_else(|| data.get("payload_hash"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let mut allowed_hashes: Vec<String> = Vec::new();
+        if let Some(local_hash) = expected_payload_hash.filter(|s| !s.trim().is_empty()) {
+            allowed_hashes.push(local_hash.to_owned());
+        }
+        if let Some(payload) = expected_payload {
+            if let Ok(h) = awr_team::request_hash(payload) {
+                allowed_hashes.push(h);
+            }
+            if let (Some(tenant), Some(project), Some(actor), Some(client)) = (
+                binding_tenant_id,
+                binding_project_id,
+                expected_actor_id,
+                expected_client_id,
+            ) && let Ok(server_hash) = awr_team::request_hash(&json!({
+                "protocol": WORKSTREAM_RECEIPT_PROTOCOL,
+                "tenant": tenant,
+                "project": project,
+                "actor": actor,
+                "client": client,
+                "command": payload,
+            })) {
+                allowed_hashes.push(server_hash);
+            }
+        }
+        if !allowed_hashes
+            .iter()
+            .any(|expected| expected.eq_ignore_ascii_case(actual_hash.trim()))
+        {
+            return Err(format!(
+                "receipt request_hash `{actual_hash}` does not match local pending command intent digest"
+            ));
+        }
+    }
+
+    Ok(receipt.clone())
 }
 
 pub(super) fn parse_capabilities(raw: &Value) -> TeamServerCapabilities {

@@ -550,6 +550,15 @@ fn run_personal_finish(
         None => args.summary.clone(),
     };
     let rev = db.store.project(project)?.project_revision;
+    if let Some(work_id) = session.work_item_id {
+        awr_context::enforce_paginated_write_readiness(
+            &mut db.store,
+            Some(root),
+            project,
+            work_id,
+            session.id,
+        )?;
+    }
     let (checkpoint, _) = Runtime::attach(&mut db.store, project)?.checkpoint(
         rev,
         session.id,

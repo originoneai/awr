@@ -1135,7 +1135,24 @@ fn write_gate(
     let store = Store::open_readonly(&crate::source::runtime_dir(root, false)?.join("state.db"))?;
     let project = store.project_by_root(root)?;
     let claimed = claimed_work(&store, &project, client, &event.native_session)?;
-    let (decision, path) = if let Some((_, work)) = &claimed {
+    let (decision, path) = if let Some((session, work)) = &claimed {
+        if let Err(err) = awr_context::check_recorded_write_readiness(
+            &store,
+            project.id,
+            work.meta.id,
+            session.id,
+        ) {
+            return Ok((
+                HookDecision::Deny {
+                    reason: err.to_string(),
+                },
+                json!({
+                    "gate": "context_pagination_incomplete",
+                    "work_item_id": work.meta.id,
+                    "session_id": session.id,
+                }),
+            ));
+        }
         if !hooks.write_gate_paths {
             return allow();
         }

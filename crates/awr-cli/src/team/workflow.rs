@@ -1246,7 +1246,7 @@ pub fn run_recover(project: &Path, args: &RecoverArgs, json_output: bool) -> Cli
     );
     let workspace_sync_status = workspace_provenance["workspace_sync_status"]
         .as_str()
-        .unwrap_or("clean_matches_checkpoint");
+        .unwrap_or("clean_remote_commit_unknown");
 
     let (diagnosis, next_action) = recovery_advice(&observation);
     let mut report = json!({
@@ -1423,7 +1423,7 @@ pub fn run_sync_outbox(
 }
 
 /// Evaluates same-machine vs cross-machine provenance and local working tree diff without
-/// leaking raw OS paths or falsely claiming uncommitted changes on another device are synced.
+/// leaking raw OS paths or falsely claiming uncommitted/diverged/unverified code is synced.
 pub(super) fn inspect_workspace_sync(
     root: &Path,
     store: Option<&LocalCompanionStore>,
@@ -1433,33 +1433,30 @@ pub(super) fn inspect_workspace_sync(
     local_binding: Option<&CompanionClientBinding>,
 ) -> Value {
     let current_ws = workstation_id(root);
-    let local_head_sha = git_head_sha(root);
+    let local_head_sha = git_head_sha(root).and_then(|s| normalize_git_commit_sha(&s));
     let local_dirty = git_has_user_uncommitted_changes(root);
 
-    let remote_checkpoint = remote_payload.and_then(|v| {
-        v.pointer("/data/observation/checkpoint")
-            .or_else(|| v.pointer("/observation/checkpoint"))
-            .or_else(|| v.pointer("/data/checkpoint"))
-            .or_else(|| v.pointer("/checkpoint"))
-            .filter(|c| !c.is_null())
-    });
-    let remote_workstation_id = remote_checkpoint
-        .and_then(extract_checkpoint_workstation_id)
+    let obs_root = remote_payload.and_then(observation_root);
+    let remote_checkpoint = obs_root
+        .and_then(|v| v.get("checkpoint"))
+        .filter(|c| !c.is_null());
+    let remote_progress = obs_root
+        .and_then(|v| v.get("progress"))
+        .filter(|p| !p.is_null());
+
+    let remote_workstation_id = remote_progress
+        .and_then(extract_workstation_id)
+        .or_else(|| remote_checkpoint.and_then(extract_workstation_id))
         .or_else(|| {
-            remote_payload.and_then(|v| {
-                v.pointer("/data/observation/workstation_id")
-                    .or_else(|| v.pointer("/data/workstation_id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
+            obs_root
+                .and_then(|v| v.get("workstation_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
         });
-    let checkpoint_commit_sha = remote_checkpoint
-        .and_then(extract_checkpoint_commit_sha)
-        .or_else(|| {
-            local_binding
-                .and_then(|b| b.last_published_ref.as_deref())
-                .and_then(extract_commit_sha_from_ref)
-        });
+
+    let (checkpoint_commit_sha, remote_commit_source) =
+        extract_remote_commit_sha(remote_payload, work_id, session_id);
 
     let recorded_session_ws = store.and_then(|s| {
         session_id
@@ -1476,6 +1473,7 @@ pub(super) fn inspect_workspace_sync(
     });
 
     let remote_has_prior_activity = remote_checkpoint.is_some()
+        || remote_progress.is_some()
         || session_id.is_some()
         || remote_payload.is_some_and(|v| {
             v.pointer("/data/items")
@@ -1496,30 +1494,53 @@ pub(super) fn inspect_workspace_sync(
         !remote_has_prior_activity
     };
 
-    let head_differs_from_checkpoint = match (&checkpoint_commit_sha, &local_head_sha) {
-        (Some(ckpt), Some(local)) => ckpt != local,
-        (Some(_), None) => true,
-        _ => false,
+    let head_matches_checkpoint = match (&local_head_sha, &checkpoint_commit_sha) {
+        (Some(local), Some(remote)) => Some(git_commits_match(local, remote)),
+        (None, Some(_)) => Some(false),
+        _ => None,
     };
 
     let (workspace_sync_status, remote_code_synced, note) = if !same_machine {
         (
             "cross_machine_remote_only",
             false,
-            "Prior Team session or checkpoint originated on another workstation or checkout. Remote state does not include unpushed/uncommitted local edits from the origin machine; fetch/pull and verify commits before editing.",
+            "Prior Team session or checkpoint originated on another workstation or checkout. Remote state does not include unpushed/uncommitted local edits from the origin machine; fetch/pull and verify commits before editing.".to_owned(),
         )
-    } else if local_dirty || head_differs_from_checkpoint {
+    } else if local_dirty {
         (
             "same_machine_local_changes_present",
             false,
-            "Same workstation detected, but the local working tree has uncommitted edits or HEAD differs from the last checkpoint commit.",
+            "Same workstation detected, but the local working tree has uncommitted edits not yet reflected in the remote checkpoint.".to_owned(),
         )
     } else {
-        (
-            "clean_matches_checkpoint",
-            true,
-            "Same workstation with a clean working tree matching the latest known checkpoint commit.",
-        )
+        match (&local_head_sha, &checkpoint_commit_sha) {
+            (Some(local), Some(remote)) if git_commits_match(local, remote) => (
+                "clean_matches_checkpoint",
+                true,
+                format!(
+                    "Same workstation with a clean working tree matching the current-contract remote commit ({remote})."
+                ),
+            ),
+            (Some(local), Some(remote)) => (
+                "clean_diverged_from_checkpoint",
+                false,
+                format!(
+                    "Same workstation with a clean working tree, but local HEAD ({local}) differs from the remote checkpoint commit ({remote}); fetch, pull, or verify commits before editing."
+                ),
+            ),
+            (None, Some(remote)) => (
+                "clean_diverged_from_checkpoint",
+                false,
+                format!(
+                    "Remote checkpoint records commit ({remote}), but local git HEAD could not be determined; verify checkout state before editing."
+                ),
+            ),
+            (_, None) => (
+                "clean_remote_commit_unknown",
+                false,
+                "Working tree is clean, but no current-contract remote commit SHA was present in the remote observation; remote code sync cannot be verified.".to_owned(),
+            ),
+        }
     };
 
     json!({
@@ -1528,23 +1549,312 @@ pub(super) fn inspect_workspace_sync(
         "same_machine": same_machine,
         "local_head_sha": local_head_sha,
         "checkpoint_commit_sha": checkpoint_commit_sha,
+        "remote_commit_sha": checkpoint_commit_sha,
+        "remote_commit_source": remote_commit_source,
+        "head_matches_checkpoint": head_matches_checkpoint,
         "local_uncommitted_changes": local_dirty,
         "remote_code_synced": remote_code_synced,
         "note": note,
     })
 }
 
-fn extract_checkpoint_workstation_id(checkpoint: &Value) -> Option<String> {
-    if let Some(ws) = checkpoint
+fn observation_root(payload: &Value) -> Option<&Value> {
+    payload
+        .pointer("/data/observation")
+        .filter(|v| v.is_object())
+        .or_else(|| payload.pointer("/observation").filter(|v| v.is_object()))
+        .or_else(|| payload.pointer("/data").filter(|v| v.is_object()))
+        .or_else(|| payload.is_object().then_some(payload))
+}
+
+fn extract_remote_commit_sha(
+    remote_payload: Option<&Value>,
+    work_id: &str,
+    session_id: Option<&str>,
+) -> (Option<String>, Option<&'static str>) {
+    let Some(obs) = remote_payload.and_then(observation_root) else {
+        return (None, None);
+    };
+
+    // Strict binding to requested work_id and active session_id.
+    if let Some(obs_work) = obs
+        .get("work_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        && obs_work != work_id
+    {
+        return (None, None);
+    }
+    if let Some(expected_sid) = session_id
+        && let Some(obs_sid) = obs
+            .pointer("/session/id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        && obs_sid != expected_sid
+    {
+        return (None, None);
+    }
+
+    let checkpoint = obs.get("checkpoint").filter(|c| c.is_object());
+    let checkpoint_stale = checkpoint
+        .and_then(|c| c.get("contract_matches_current"))
+        .and_then(Value::as_bool)
+        == Some(false);
+
+    // 1. Real Team server progress report (`data.progress.artifacts` / fields / summary).
+    if let Some(progress) = obs.get("progress").filter(|p| p.is_object()) {
+        let progress_contract = progress
+            .get("contract_matches_current")
+            .and_then(Value::as_bool);
+        let progress_matches_contract = match progress_contract {
+            Some(false) => false,
+            Some(true) => true,
+            None => !checkpoint_stale,
+        };
+        let progress_matches_session = match (
+            session_id,
+            progress
+                .pointer("/origin/session_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty()),
+        ) {
+            (Some(want), Some(got)) => want == got,
+            _ => true,
+        };
+        if progress_matches_contract && progress_matches_session {
+            if let Some((sha, src)) = extract_commit_from_progress_like(progress, "progress") {
+                return (Some(sha), Some(src));
+            }
+        }
+    }
+
+    // 2. Checkpoint object (only when bound to the current contract).
+    if let Some(ckpt) = checkpoint
+        && !checkpoint_stale
+    {
+        if let Some((sha, src)) = extract_commit_from_checkpoint(ckpt) {
+            return (Some(sha), Some(src));
+        }
+    }
+
+    // 3. Delivery / delivery_candidate / pr_deliveries commit refs when bound to current contract.
+    if !checkpoint_stale {
+        for (key, src) in [
+            ("delivery", "delivery"),
+            ("delivery_candidate", "delivery_candidate"),
+        ] {
+            if let Some(obj) = obs.get(key).filter(|v| v.is_object())
+                && obj.get("contract_matches_current").and_then(Value::as_bool) != Some(false)
+                && let Some(sha) = extract_commit_from_delivery_obj(obj)
+            {
+                return (Some(sha), Some(src));
+            }
+        }
+        if let Some(arr) = obs.get("pr_deliveries").and_then(Value::as_array) {
+            for item in arr {
+                if item.is_object()
+                    && item
+                        .get("contract_matches_current")
+                        .and_then(Value::as_bool)
+                        != Some(false)
+                    && let Some(sha) = extract_commit_from_delivery_obj(item)
+                {
+                    return (Some(sha), Some("pr_deliveries"));
+                }
+            }
+        }
+    }
+
+    (None, None)
+}
+
+fn extract_commit_from_progress_like(
+    obj: &Value,
+    prefix: &'static str,
+) -> Option<(String, &'static str)> {
+    if let Some(sha) = obj
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .and_then(|arr| extract_commit_from_artifacts(arr))
+    {
+        let src = if prefix == "progress" {
+            "progress.artifacts"
+        } else {
+            "checkpoint.artifacts"
+        };
+        return Some((sha, src));
+    }
+    if let Some(sha) = extract_direct_commit_field(
+        obj,
+        &["git_commit", "commit_sha", "head_commit", "head_sha"],
+    ) {
+        let src = if prefix == "progress" {
+            "progress.field"
+        } else {
+            "checkpoint.field"
+        };
+        return Some((sha, src));
+    }
+    for key in ["summary", "digest"] {
+        if let Some(text) = obj.get(key).and_then(Value::as_str)
+            && let Some(sha) = extract_commit_from_text(text)
+        {
+            let src = if prefix == "progress" {
+                "progress.summary"
+            } else {
+                "checkpoint.summary"
+            };
+            return Some((sha, src));
+        }
+    }
+    None
+}
+
+fn extract_commit_from_checkpoint(checkpoint: &Value) -> Option<(String, &'static str)> {
+    if let Some(sha) = extract_direct_commit_field(
+        checkpoint,
+        &["git_commit", "commit_sha", "head_commit", "head_sha"],
+    ) {
+        return Some((sha, "checkpoint.field"));
+    }
+    if let Some(sha) = checkpoint
+        .pointer("/progress/artifacts")
+        .or_else(|| checkpoint.get("artifacts"))
+        .and_then(Value::as_array)
+        .and_then(|arr| extract_commit_from_artifacts(arr))
+    {
+        return Some((sha, "checkpoint.artifacts"));
+    }
+    for ptr in ["/progress/summary", "/summary", "/digest"] {
+        if let Some(text) = checkpoint.pointer(ptr).and_then(Value::as_str)
+            && let Some(sha) = extract_commit_from_text(text)
+        {
+            return Some((sha, "checkpoint.summary"));
+        }
+    }
+    None
+}
+
+fn extract_commit_from_delivery_obj(obj: &Value) -> Option<String> {
+    if let Some(sha) = extract_direct_commit_field(
+        obj,
+        &[
+            "head_sha",
+            "commit_sha",
+            "git_commit",
+            "head_commit",
+            "head_commit_sha",
+            "head_ref_sha",
+        ],
+    ) {
+        return Some(sha);
+    }
+    obj.get("artifacts")
+        .and_then(Value::as_array)
+        .and_then(|arr| extract_commit_from_artifacts(arr))
+}
+
+fn extract_direct_commit_field(obj: &Value, fields: &[&str]) -> Option<String> {
+    for field in fields {
+        if let Some(raw) = obj.get(*field).and_then(Value::as_str)
+            && let Some(sha) = normalize_git_commit_sha(raw)
+        {
+            return Some(sha);
+        }
+    }
+    None
+}
+
+fn is_commit_artifact_label(label: &str) -> bool {
+    matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "git_commit" | "commit" | "commit_sha" | "head_commit" | "head_sha" | "git_head"
+    )
+}
+
+fn extract_commit_from_artifacts(artifacts: &[Value]) -> Option<String> {
+    // Prefer explicitly labeled git commit artifacts first.
+    if let Some(sha) = artifacts.iter().find_map(|item| {
+        let label = item.get("label").and_then(Value::as_str)?;
+        if !is_commit_artifact_label(label) {
+            return None;
+        }
+        item.get("reference")
+            .and_then(Value::as_str)
+            .and_then(normalize_git_commit_sha)
+    }) {
+        return Some(sha);
+    }
+    // Fallback: any artifact whose reference itself is a valid 7..=40 hex commit SHA
+    // (excluding unrelated workstation/request IDs).
+    artifacts.iter().find_map(|item| {
+        let label = item
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if label.contains("workstation") || label.contains("request") || label.contains("contract")
+        {
+            return None;
+        }
+        item.get("reference")
+            .and_then(Value::as_str)
+            .and_then(normalize_git_commit_sha)
+    })
+}
+
+fn extract_commit_from_text(text: &str) -> Option<String> {
+    if let Some(pos) = text.find("(commit: ") {
+        let rest = &text[pos + 9..];
+        if let Some(end) = rest.find(')') {
+            let cand = rest[..end].trim();
+            if let Some(sha) = normalize_git_commit_sha(cand) {
+                return Some(sha);
+            }
+        }
+    }
+    None
+}
+
+fn normalize_git_commit_sha(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !(7..=40).contains(&trimmed.len()) {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn git_commits_match(local: &str, remote: &str) -> bool {
+    let (Some(l), Some(r)) = (
+        normalize_git_commit_sha(local),
+        normalize_git_commit_sha(remote),
+    ) else {
+        return false;
+    };
+    if l.len() == r.len() {
+        l == r
+    } else if l.len() >= 7 && r.len() >= 7 {
+        l.starts_with(&r) || r.starts_with(&l)
+    } else {
+        false
+    }
+}
+
+fn extract_workstation_id(container: &Value) -> Option<String> {
+    if let Some(ws) = container
         .get("workstation_id")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     {
         return Some(ws.to_owned());
     }
-    checkpoint
+    container
         .pointer("/progress/artifacts")
-        .or_else(|| checkpoint.get("artifacts"))
+        .or_else(|| container.get("artifacts"))
         .and_then(Value::as_array)
         .and_then(|arr| {
             arr.iter().find_map(|item| {
@@ -1555,47 +1865,6 @@ fn extract_checkpoint_workstation_id(checkpoint: &Value) -> Option<String> {
                     .map(str::to_owned)
             })
         })
-}
-
-fn extract_checkpoint_commit_sha(checkpoint: &Value) -> Option<String> {
-    if let Some(sha) = checkpoint
-        .pointer("/progress/artifacts")
-        .or_else(|| checkpoint.get("artifacts"))
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter().find_map(|item| {
-                (item.get("label").and_then(Value::as_str) == Some("git_commit"))
-                    .then(|| item.get("reference").and_then(Value::as_str))
-                    .flatten()
-                    .filter(|s| awr_core::is_source_sha(s))
-                    .map(str::to_owned)
-            })
-        })
-    {
-        return Some(sha);
-    }
-    for ptr in ["/progress/summary", "/summary", "/digest"] {
-        if let Some(text) = checkpoint.pointer(ptr).and_then(Value::as_str) {
-            if let Some(pos) = text.find("(commit: ") {
-                let rest = &text[pos + 9..];
-                if let Some(end) = rest.find(')') {
-                    let cand = rest[..end].trim();
-                    if awr_core::is_source_sha(cand) {
-                        return Some(cand.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn extract_commit_sha_from_ref(published_ref: &str) -> Option<String> {
-    published_ref
-        .rsplit_once('@')
-        .map(|(_, sha)| sha.trim())
-        .filter(|sha| awr_core::is_source_sha(sha))
-        .map(str::to_owned)
 }
 
 fn git_has_user_uncommitted_changes(root: &Path) -> bool {

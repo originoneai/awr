@@ -92,6 +92,15 @@ fn register(root: &Path, session: Id, intent: ExecutionIntent) -> Result<(Execut
     let mut db = QueryProject::open(root)?;
     db.finish()?;
     let bound = db.store.session(db.project.id, session)?;
+    if let Some(work_id) = bound.work_item_id {
+        awr_context::enforce_paginated_write_readiness(
+            &mut db.store,
+            Some(root),
+            db.project.id,
+            work_id,
+            session,
+        )?;
+    }
     if let Some(existing) = db
         .store
         .execution_by_key(db.project.id, &intent.operation_key)?

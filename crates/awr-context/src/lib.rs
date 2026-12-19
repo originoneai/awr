@@ -41,7 +41,8 @@ pub use invalidation::{
 };
 pub use pagination::{
     ConsumedPageReceipt, PaginatedChunk, PaginatedContextPage, WriteReadinessGuard,
-    WriteReadinessVerdict, compile_context_paginated,
+    WriteReadinessVerdict, check_recorded_write_readiness, compile_context_paginated,
+    enforce_paginated_write_readiness,
 };
 pub use related::{
     DecisionFact, DecisionGap, DependencyFact, EvidenceGap, EvidenceSummary, RelatedWorkContext,

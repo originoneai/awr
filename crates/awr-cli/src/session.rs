@@ -735,6 +735,16 @@ pub fn run(root: &Path, command: &SessionCommand, json_output: bool) -> Result<(
                 open_loops: open_loop.clone(),
                 changed_entities: changed_entity.clone(),
             };
+            if let Some(work_id) = session.work_item_id {
+                awr_context::enforce_paginated_write_readiness(
+                    &mut db.store,
+                    Some(root),
+                    project,
+                    work_id,
+                    session.id,
+                )
+                .map_err(Error::for_checkpoint)?;
+            }
             let (checkpoint, event) = Runtime::attach(&mut db.store, project)?
                 .checkpoint_with_interruption(
                     *expected_revision,
@@ -841,6 +851,15 @@ pub fn work(root: &Path, command: &WorkCommand, json_output: bool) -> Result<()>
     match command {
         WorkCommand::Claim(args) => {
             let session = db.selected_for_claim(&args.selection, &args.work)?;
+            if let Some(work_id) = session.work_item_id {
+                awr_context::enforce_paginated_write_readiness(
+                    &mut db.store,
+                    Some(root),
+                    project,
+                    work_id,
+                    session.id,
+                )?;
+            }
             let ttl_ms = claim_ttl(&db.project.root, args.ttl_ms, args.no_expiry)?;
             let (claim, event) = Runtime::attach(&mut db.store, project)?.acquire_claim(
                 args.expected_revision,

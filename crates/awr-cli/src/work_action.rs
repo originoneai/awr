@@ -26,6 +26,15 @@ pub fn run(root: &Path, args: &ActionArgs, action: WorkAction, json_output: bool
     let root = root.canonicalize()?;
     let database = crate::source::runtime_dir(&root, false)?.join("state.db");
     let mut store = Store::open_existing(&database)?;
+    let project = store.project_by_root(&root)?;
+    let work_id = store.work_item(project.id, &args.work)?.item.meta.id;
+    awr_context::enforce_paginated_write_readiness(
+        &mut store,
+        Some(&root),
+        project.id,
+        work_id,
+        args.session,
+    )?;
     let result = awr_runtime::perform_work_action(
         &mut store,
         &root,
@@ -113,13 +122,22 @@ pub fn complete(root: &Path, args: &CompleteArgs, json_output: bool) -> Result<(
     let root = root.canonicalize()?;
     let database = crate::source::runtime_dir(&root, false)?.join("state.db");
     let mut store = Store::open_existing(&database)?;
-    let actual = store.project_by_root(&root)?.project_revision;
+    let project = store.project_by_root(&root)?;
+    let actual = project.project_revision;
     if actual != args.expected_revision {
         return Err(Error::RevisionConflict {
             expected: args.expected_revision,
             actual,
         });
     }
+    let work_id = store.work_item(project.id, &args.work)?.item.meta.id;
+    awr_context::enforce_paginated_write_readiness(
+        &mut store,
+        Some(&root),
+        project.id,
+        work_id,
+        args.session,
+    )?;
     let bytes = awr_source::read_capped(&args.input, 64 * 1024)?;
     let input: CompletionInput = serde_json::from_slice(&bytes).map_err(|error| {
         Error::InvalidInput(format!(

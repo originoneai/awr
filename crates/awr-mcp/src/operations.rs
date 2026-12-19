@@ -773,6 +773,17 @@ fn search(view: &mut ReadProject, args: SearchArgs) -> Result<Value> {
 }
 fn transition(root: &Path, args: TransitionArgs) -> Result<CallToolResult> {
     let mut store = Store::open_existing(&database(root)?)?;
+    if let Ok(project) = store.project_by_root(root)
+        && let Ok(work) = store.work_item(project.id, &args.work)
+    {
+        awr_context::enforce_paginated_write_readiness(
+            &mut store,
+            Some(root),
+            project.id,
+            work.item.meta.id,
+            args.session,
+        )?;
+    }
     let result = if args.action == WorkAction::Complete {
         if args.next_action.is_some() || args.summary.is_some() || args.blocker.is_some() {
             return Err(Error::InvalidInput(

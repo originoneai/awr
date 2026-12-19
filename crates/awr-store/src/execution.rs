@@ -170,6 +170,7 @@ impl Store {
             let work = s.work_item_id.ok_or_else(|| {
                 Error::InvalidInput("execution needs a work-bound session".into())
             })?;
+            crate::context_pages::verify_recorded_pages_tx(tx, project, work, session)?;
             if s.status != "active" {
                 return Err(Error::InvalidTransition(
                     "new execution needs an active session".into(),
