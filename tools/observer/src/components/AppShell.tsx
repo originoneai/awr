@@ -221,7 +221,10 @@ export function AppShell({ children, perspectiveFacts: suppliedPerspectiveFacts 
   const selectedProject = projectItems.find((project) => project.key === projectKey);
   const activeProject = selectedProject?.key
     ?? (!projectKey && projectItems.length === 1 ? projectItems[0].key : null);
-  const liveEventsHealth = useProjectEvents(activeProject, shellSource === 'live' && !revoked);
+  const liveEventsHealth = useProjectEvents(
+    activeProject,
+    shellSource === 'live' && projects.data?.browser_access !== false && !revoked,
+  );
   // A role name or an action ceiling cannot establish a project privilege.
   const permissions = useQuery({
     ...capabilitiesQueryOptions(activeProject ?? '', revoked),

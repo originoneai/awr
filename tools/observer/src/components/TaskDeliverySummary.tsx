@@ -310,18 +310,27 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
 
   // Fact 3: Approved (simulated reviews remain visually and textually distinct from independent human approval)
   if (round) {
-    const simulatedOnly = facts.simulatedReview || fiveFacts.approvedStatus === 'simulated_only';
+    const simulatedOnly = facts.simulatedReview
+      || fiveFacts.approvedStatus === 'simulated_only'
+      || fiveFacts.approvedIndependenceKind === 'simulated_member_independent';
+    const approvedByFacts = facts.reviewApproved || fiveFacts.approvedStatus === 'satisfied';
+    const effectiveMethod = method
+      ?? (fiveFacts.approvedStatus === 'satisfied'
+        ? (fiveFacts.approvedIndependenceKind === 'simulated_member_independent'
+          ? t('acceptance.simulatedReview')
+          : t('acceptance.humanIndependentReview'))
+        : null);
     steps.push({
       key: 'review',
       title: t('acceptance.fiveFacts.approved'),
       text: review.isPending ? t('common.loading') : review.isError ? t('acceptance.statusUnknown')
         : fiveFacts.approvedStatus === 'invalidated' ? t('acceptance.fiveFacts.statusApprovalInvalidated')
-          : facts.reviewApproved ? (method ? t('projectAcceptance.reviewBy', { method }) : t('acceptance.statusApproved'))
+          : approvedByFacts ? (effectiveMethod ? t('projectAcceptance.reviewBy', { method: effectiveMethod }) : t('acceptance.statusApproved'))
             : facts.reviewState === 'open' ? t('acceptance.statusReviewPending')
               : facts.reviewState === 'rejected' ? t('outcomeReviews.states.rejected') : t('acceptance.unconfirmed'),
       tone: review.isPending ? 'neutral'
         : fiveFacts.approvedStatus === 'invalidated' ? 'warning'
-          : facts.reviewApproved ? (simulatedOnly ? 'warning' : 'positive') : 'warning',
+          : approvedByFacts ? (simulatedOnly ? 'warning' : 'positive') : 'warning',
     });
     if (facts.reviewApproved) {
       steps.push({

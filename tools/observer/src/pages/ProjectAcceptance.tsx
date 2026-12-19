@@ -543,28 +543,46 @@ export function ProjectAcceptance({ project }: { project: string }) {
       snapshot: snapshotData,
       language,
     });
-    const externalReleaseStep = fiveFacts.release.status !== 'missing'
-      ? formatReleaseStep({ release: fiveFacts.release, mergedConfirmed: integrationConfirmed, t })
+    const mergedConfirmed = integrationConfirmed || fiveFacts.mergedStatus === 'satisfied';
+    const externalReleaseStep = (fiveFacts.release.status !== 'missing' || fiveFacts.mergedStatus === 'satisfied')
+      ? formatReleaseStep({ release: fiveFacts.release, mergedConfirmed, t })
       : { text: t('acceptance.unconfirmed'), tone: 'neutral' as const };
+    const implementedPresent = candidatePresent || fiveFacts.implementedStatus === 'satisfied';
+    const verificationStep: Pick<DeliveryStep, 'text' | 'tone'> = (() => {
+      if (snapshotLoading) return { text: t('common.loading'), tone: 'neutral' };
+      if (snapshotFailed) return { text: t('acceptance.statusUnknown'), tone: 'warning' };
+      if (fiveFacts.verifiedStatus === 'satisfied') {
+        return { text: t('acceptance.statusPassRecord'), tone: 'positive' };
+      }
+      if (fiveFacts.verifiedStatus === 'revoked') {
+        return { text: t('acceptance.fiveFacts.statusVerificationRevoked'), tone: 'negative' };
+      }
+      if (fiveFacts.verifiedStatus === 'failed') {
+        return { text: t('acceptance.fiveFacts.statusVerificationFailed'), tone: 'negative' };
+      }
+      if (fiveFacts.verifiedStatus === 'stale') {
+        return { text: t('acceptance.fiveFacts.statusVerificationStale'), tone: 'warning' };
+      }
+      if (fiveFacts.verifiedStatus === 'missing' || fiveFacts.verifiedStatus === 'not_executed') {
+        return { text: t('acceptance.statusNoRecord'), tone: 'neutral' };
+      }
+      if (verification.length === 0) {
+        return { text: t('acceptance.statusNoRecord'), tone: 'neutral' };
+      }
+      return verification.every((entry) => at(entry, ['outcome']) === 'passed')
+        ? { text: t('acceptance.statusPassRecord'), tone: 'positive' }
+        : { text: t('acceptance.statusCheckRecord'), tone: 'warning' };
+    })();
 
     const steps: DeliveryStep[] = [
       {
         key: 'candidate', title: t('acceptance.stepCandidate'),
-        text: snapshotLoading ? t('common.loading') : snapshotFailed ? t('acceptance.statusUnknown') : candidatePresent ? t('acceptance.statusRecorded') : t('acceptance.statusNotGenerated'),
-        tone: snapshotFailed ? 'warning' : snapshotLoading ? 'neutral' : candidatePresent ? 'positive' : 'neutral',
+        text: snapshotLoading ? t('common.loading') : snapshotFailed ? t('acceptance.statusUnknown') : implementedPresent ? t('acceptance.statusRecorded') : t('acceptance.statusNotGenerated'),
+        tone: snapshotFailed ? 'warning' : snapshotLoading ? 'neutral' : implementedPresent ? 'positive' : 'neutral',
       },
       {
         key: 'verification', title: t('acceptance.stepVerification'),
-        text: snapshotLoading
-          ? t('common.loading')
-          : snapshotFailed
-            ? t('acceptance.statusUnknown')
-            : verification.length === 0
-              ? t('acceptance.statusNoRecord')
-              : verification.every((entry) => at(entry, ['outcome']) === 'passed')
-                ? t('acceptance.statusPassRecord')
-                : t('acceptance.statusCheckRecord'),
-        tone: snapshotFailed ? 'warning' : snapshotLoading || verification.length === 0 ? 'neutral' : verification.every((entry) => at(entry, ['outcome']) === 'passed') ? 'positive' : 'warning',
+        ...verificationStep,
       },
       // Team's closure receipt does not attest business sign-off; external release reads live receipt fields when recorded.
       { key: 'business', title: t('acceptance.businessConfirmation'), text: t('acceptance.unconfirmed'), tone: 'neutral' },
