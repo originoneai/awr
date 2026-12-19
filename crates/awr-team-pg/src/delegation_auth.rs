@@ -349,6 +349,7 @@ fn install_delegation(auth: &mut ReaderAuthority, chosen: Option<&ReadDelegation
             .map(|candidate| candidate.actions.clone())
             .unwrap_or_default(),
     );
+    auth.command_delegations = None;
     auth.cross_workstream_boundaries = chosen
         .map(|candidate| candidate.boundaries.clone())
         .unwrap_or_default();
