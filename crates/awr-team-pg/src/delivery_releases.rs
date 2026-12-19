@@ -731,6 +731,46 @@ impl DeliveryReleaseStore {
         ))
     }
 
+    /// Validate an evidence payload and execution epoch against any active
+    /// `delivery_selections` + `delivery_candidates` binding for `work_id`.
+    /// Used by legacy `ReviewStore::complete` so stale/rotated selections,
+    /// cross-epoch executions on re-selected candidates, and contradictory
+    /// declared candidate fields fail closed consistently with the projection.
+    pub(crate) async fn validate_evidence_against_active_selection_in_tx(
+        tx: &Transaction<'_>,
+        tenant_id: &str,
+        project_id: &str,
+        work_id: &str,
+        contract_hash: &str,
+        payload: &Value,
+        exec_epoch: Option<&str>,
+    ) -> PgResult<()> {
+        let Some(sel) =
+            load_active_selection(tx, tenant_id, project_id, work_id, contract_hash).await?
+        else {
+            return Ok(());
+        };
+        if !sel.is_current {
+            return Err(PgError::PreconditionsChanged);
+        }
+        if !evidence_payload_matches_candidate(payload, &sel.candidate, &sel.binding_digest) {
+            return Err(PgError::EvidenceInvalid);
+        }
+        let current_epoch: String = tx
+            .query_opt(
+                "SELECT coordinator_epoch FROM awr_team.projects
+                 WHERE tenant_id = $1 AND id = $2",
+                &[&tenant_id, &project_id],
+            )
+            .await?
+            .map(|r| r.get(0))
+            .unwrap_or_default();
+        if !current_epoch.is_empty() && exec_epoch != Some(current_epoch.as_str()) {
+            return Err(PgError::EvidenceInvalid);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn has_unrecovered_verification_failure_with_contract_in_tx(
         tx: &Transaction<'_>,
         tenant_id: &str,
@@ -1673,6 +1713,41 @@ fn extract_check_names(payload: &Value, array_field: &str) -> Vec<String> {
     names
 }
 
+/// Extract failed check names from `payload["failed_checks"]`, supporting both
+/// plain string items (e.g. `"report"`) and structured objects (e.g.
+/// `{"check": "report", "reason": "..."}`). Returns `(named_checks, has_unstructured)`
+/// where `has_unstructured` is `true` if any non-blank element lacks a check name.
+fn extract_failed_checks(payload: &Value) -> (Vec<String>, bool) {
+    let mut names = Vec::new();
+    let mut has_unstructured = false;
+    if let Some(checks) = payload.get("failed_checks").and_then(Value::as_array) {
+        for item in checks {
+            if let Some(s) = item.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && !names.iter().any(|existing| existing == trimmed) {
+                    names.push(trimmed.to_owned());
+                }
+            } else if let Some(obj) = item.as_object() {
+                let extracted = ["check", "name", "id"]
+                    .into_iter()
+                    .find_map(|key| obj.get(key).and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(name) = extracted {
+                    if !names.iter().any(|existing| existing == name) {
+                        names.push(name.to_owned());
+                    }
+                } else {
+                    has_unstructured = true;
+                }
+            } else {
+                has_unstructured = true;
+            }
+        }
+    }
+    (names, has_unstructured)
+}
+
 struct ActiveCandidateSelection {
     binding_digest: String,
     selection_version: i64,
@@ -1964,26 +2039,28 @@ async fn project_verified_detailed(
     let mut latest_unnamed_failure: Option<(i64, i64, String)> = None;
     let mut any_stale = false;
 
+    // Query ALL applied verification observations in `delivery_facts` (not just
+    // the overwritten single head row in `delivery_fact_heads`) so an earlier
+    // adapter failure is never erased by a newer `running` or `unknown` rerun.
     let fact_rows = tx
         .query(
             "SELECT f.envelope_json, (extract(epoch FROM i.recorded_at) * 1000000)::bigint,
-                    h.generation, f.id,
+                    x.generation, f.id,
                     x.binding_digest, x.selection_version, x.connector_version,
                     dc.enabled, dc.version, dc.fact_source,
                     x.source_snapshot_id, x.ownership_version,
                     x.coordinator_epoch, dc.coordinator_epoch
-             FROM awr_team.delivery_fact_heads h
-             JOIN awr_team.delivery_facts f
-               ON f.tenant_id = h.tenant_id AND f.project_id = h.project_id AND f.id = h.fact_id
+             FROM awr_team.delivery_facts f
              JOIN awr_team.delivery_inbox i
                ON i.tenant_id = f.tenant_id AND i.project_id = f.project_id AND i.id = f.inbox_id
              JOIN awr_team.delivery_inspections x
                ON x.tenant_id = i.tenant_id AND x.project_id = i.project_id AND x.id = i.inspection_id
              JOIN awr_team.delivery_connectors dc
-               ON dc.tenant_id = h.tenant_id AND dc.project_id = h.project_id AND dc.id = h.connector_id
-             WHERE h.tenant_id = $1 AND h.project_id = $2 AND h.work_id = $3
+               ON dc.tenant_id = i.tenant_id AND dc.project_id = i.project_id AND dc.id = i.connector_id
+             WHERE f.tenant_id = $1 AND f.project_id = $2 AND dc.work_id = $3
+               AND i.state = 'applied'
                AND f.envelope_json->'record'->>'kind' = 'verification'
-             ORDER BY h.generation DESC, i.recorded_at DESC, h.slot ASC",
+             ORDER BY x.generation DESC, i.recorded_at DESC, f.slot ASC, f.id DESC",
             &[&tenant_id, &project_id, &work_id],
         )
         .await?;
@@ -2190,7 +2267,9 @@ async fn project_verified_detailed(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let verified_checks = extract_check_names(&payload, "verified_checks");
-        let explicit_failed_checks = extract_check_names(&payload, "failed_checks");
+        let (explicit_failed_checks, has_unstructured_failure) = extract_failed_checks(&payload);
+        let declares_any_failure =
+            passed == Some(false) || !explicit_failed_checks.is_empty() || has_unstructured_failure;
 
         if passed == Some(false) {
             let candidate = ObservedCheckOutcome {
@@ -2211,7 +2290,7 @@ async fn project_verified_detailed(
             {
                 named_failures.push(check.to_owned());
             }
-            if named_failures.is_empty() {
+            if named_failures.is_empty() || has_unstructured_failure {
                 let fail_key = (recorded_at_us, 0_i64, ev_id.clone());
                 if latest_unnamed_failure
                     .as_ref()
@@ -2219,14 +2298,9 @@ async fn project_verified_detailed(
                 {
                     latest_unnamed_failure = Some(fail_key);
                 }
-            } else {
-                for failed_check in &named_failures {
-                    record_latest_outcome(
-                        &mut latest_check_outcomes,
-                        failed_check,
-                        candidate.clone(),
-                    );
-                }
+            }
+            for failed_check in &named_failures {
+                record_latest_outcome(&mut latest_check_outcomes, failed_check, candidate.clone());
             }
             runs.push(VerificationRunSummary {
                 check: single_check.unwrap_or("evidence.report").to_owned(),
@@ -2242,7 +2316,7 @@ async fn project_verified_detailed(
                 record_id: ev_id.clone(),
                 outcome: "passed",
             };
-            if explicit_failed_checks.is_empty()
+            if !declares_any_failure
                 && latest_unscoped_evidence
                     .as_ref()
                     .is_none_or(|existing| existing.recency_key() < pass_candidate.recency_key())
@@ -2250,12 +2324,13 @@ async fn project_verified_detailed(
                 latest_unscoped_evidence = Some(pass_candidate.clone());
             }
             if let Some(check) = single_check
+                && !has_unstructured_failure
                 && !explicit_failed_checks.iter().any(|f| f == check)
             {
                 record_latest_outcome(&mut latest_check_outcomes, check, pass_candidate.clone());
             }
             for check in &verified_checks {
-                if !explicit_failed_checks.iter().any(|f| f == check) {
+                if !has_unstructured_failure && !explicit_failed_checks.iter().any(|f| f == check) {
                     record_latest_outcome(
                         &mut latest_check_outcomes,
                         check,
@@ -2263,13 +2338,19 @@ async fn project_verified_detailed(
                     );
                 }
             }
-            if !explicit_failed_checks.is_empty() {
+            if !explicit_failed_checks.is_empty() || has_unstructured_failure {
                 let fail_candidate = ObservedCheckOutcome {
                     recorded_at_us,
                     generation: 0,
                     record_id: ev_id.clone(),
                     outcome: "failed",
                 };
+                if latest_unscoped_evidence
+                    .as_ref()
+                    .is_none_or(|existing| existing.recency_key() < fail_candidate.recency_key())
+                {
+                    latest_unscoped_evidence = Some(fail_candidate.clone());
+                }
                 for failed_check in &explicit_failed_checks {
                     record_latest_outcome(
                         &mut latest_check_outcomes,
@@ -2277,19 +2358,32 @@ async fn project_verified_detailed(
                         fail_candidate.clone(),
                     );
                 }
+                if has_unstructured_failure {
+                    if let Some(check) = single_check {
+                        record_latest_outcome(&mut latest_check_outcomes, check, fail_candidate);
+                    } else {
+                        let fail_key = (recorded_at_us, 0_i64, ev_id.clone());
+                        if latest_unnamed_failure
+                            .as_ref()
+                            .is_none_or(|existing| existing < &fail_key)
+                        {
+                            latest_unnamed_failure = Some(fail_key);
+                        }
+                    }
+                }
             }
             runs.push(VerificationRunSummary {
                 check: single_check.unwrap_or("evidence.report").to_owned(),
                 run_id: ev_id,
-                outcome: if explicit_failed_checks.is_empty() {
-                    "passed".into()
-                } else {
+                outcome: if declares_any_failure {
                     "failed".into()
+                } else {
+                    "passed".into()
                 },
                 input_digest,
                 source: trust_basis,
             });
-        } else if !explicit_failed_checks.is_empty() {
+        } else if !explicit_failed_checks.is_empty() || has_unstructured_failure {
             let fail_candidate = ObservedCheckOutcome {
                 recorded_at_us,
                 generation: 0,
@@ -2308,6 +2402,19 @@ async fn project_verified_detailed(
                     failed_check,
                     fail_candidate.clone(),
                 );
+            }
+            if has_unstructured_failure {
+                if let Some(check) = single_check {
+                    record_latest_outcome(&mut latest_check_outcomes, check, fail_candidate);
+                } else {
+                    let fail_key = (recorded_at_us, 0_i64, ev_id.clone());
+                    if latest_unnamed_failure
+                        .as_ref()
+                        .is_none_or(|existing| existing < &fail_key)
+                    {
+                        latest_unnamed_failure = Some(fail_key);
+                    }
+                }
             }
             runs.push(VerificationRunSummary {
                 check: single_check

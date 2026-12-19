@@ -254,8 +254,8 @@ pub(crate) async fn artifact_refs(
     }
     let mut references = Vec::with_capacity(targets.len());
     for target in targets {
-        let row = tx
-            .query_opt(
+        let rows = tx
+            .query(
                 "SELECT a.sha256,a.byte_length,a.state,a.content,e.digest,e.input_digest,
                      e.output_digest,e.execution_result_digest,e.payload_json,a.id
              FROM awr_team.artifacts a JOIN awr_team.evidence e
@@ -264,7 +264,7 @@ pub(crate) async fn artifact_refs(
                AND a.sha256=$5 AND ($6::text IS NULL OR a.id=$6)
                AND e.status='active' AND e.revoked_at IS NULL
                AND e.payload_json->>'delivery_candidate_digest'=$7
-             ORDER BY a.id,e.id LIMIT 1",
+             ORDER BY a.id,e.id",
                 &[
                     &tenant,
                     &project,
@@ -275,53 +275,58 @@ pub(crate) async fn artifact_refs(
                     &selected,
                 ],
             )
-            .await?
-            .ok_or(PgError::EvidenceInvalid)?;
-        let bytes: Vec<u8> = row
-            .get::<_, Option<Vec<u8>>>(3)
-            .ok_or(PgError::EvidenceInvalid)?;
-        let input: Option<String> = row.get(5);
-        let output: Option<String> = row.get(6);
-        let result: Option<String> = row.get(7);
-        let payload: Value = row.get(8);
-        if row.get::<_, String>(2) != "finalized"
-            || bytes.len() > crate::WorkstreamQuery::MAX_ARTIFACT_BYTES
-            || row.get::<_, String>(0) != target.sha256
-            || crate::source::sha256_hex(&bytes) != target.sha256
-            || row.get::<_, i64>(1) != bytes.len() as i64
-            || target
-                .byte_length
-                .is_some_and(|length| length != bytes.len().to_string())
-            || output.as_deref() != Some(target.sha256)
-            || (target.pinned.is_some() && payload != *evidence.payload)
-            || !crate::delivery_releases::evidence_payload_matches_candidate(
-                &payload, candidate, selected,
-            )
-            || crate::delivery_releases::evidence_payload_declares_failure(&payload)
-            || crate::review::evidence_digest(
-                binding.work_id.as_str(),
-                &binding.contract_hash,
-                input.as_deref(),
-                output.as_deref(),
-                result.as_deref(),
-                &payload,
-            )? != row.get::<_, String>(4)
-        {
-            return Err(PgError::EvidenceInvalid);
+            .await?;
+        let mut matched: Option<(String, usize)> = None;
+        for row in rows {
+            let Some(bytes) = row.get::<_, Option<Vec<u8>>>(3) else {
+                continue;
+            };
+            let input: Option<String> = row.get(5);
+            let output: Option<String> = row.get(6);
+            let result: Option<String> = row.get(7);
+            let payload: Value = row.get(8);
+            if row.get::<_, String>(2) != "finalized"
+                || bytes.len() > crate::WorkstreamQuery::MAX_ARTIFACT_BYTES
+                || row.get::<_, String>(0) != target.sha256
+                || crate::source::sha256_hex(&bytes) != target.sha256
+                || row.get::<_, i64>(1) != bytes.len() as i64
+                || target
+                    .byte_length
+                    .is_some_and(|length| length != bytes.len().to_string())
+                || output.as_deref() != Some(target.sha256)
+                || (target.pinned.is_some() && payload != *evidence.payload)
+                || !crate::delivery_releases::evidence_payload_matches_candidate(
+                    &payload, candidate, selected,
+                )
+                || crate::delivery_releases::evidence_payload_declares_failure(&payload)
+                || crate::review::evidence_digest(
+                    binding.work_id.as_str(),
+                    &binding.contract_hash,
+                    input.as_deref(),
+                    output.as_deref(),
+                    result.as_deref(),
+                    &payload,
+                )? != row.get::<_, String>(4)
+            {
+                continue;
+            }
+            matched = Some((row.get::<_, String>(9), bytes.len()));
+            break;
         }
+        let (matched_artifact_id, matched_len) = matched.ok_or(PgError::EvidenceInvalid)?;
         let mut query = serde_json::json!({"protocol_version":1,"op":"artifact.content",
-            "work_id":binding.work_id,"artifact_id":row.get::<_,String>(9),
+            "work_id":binding.work_id,"artifact_id":matched_artifact_id,
             "expected_sha256":target.sha256});
-        if bytes.len() > 65_536 {
-            query["max_context_bytes"] = serde_json::json!(bytes.len());
+        if matched_len > 65_536 {
+            query["max_context_bytes"] = serde_json::json!(matched_len);
         }
         let mut reference = serde_json::json!({
             "manifest_artifact_id": target.manifest_id,
             "primary_evidence": target.pinned.is_some(),
             "query": query,
-            "byte_length":bytes.len().to_string()
+            "byte_length": matched_len.to_string()
         });
-        if bytes.len() > 2048 {
+        if matched_len > 2048 {
             let mut segment = reference["query"].clone();
             segment["op"] = serde_json::json!("artifact.segment");
             segment.as_object_mut().unwrap().remove("max_context_bytes");

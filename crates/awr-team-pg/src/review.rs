@@ -718,31 +718,6 @@ impl ReviewStore {
             {
                 return Err(PgError::EvidenceInvalid);
             }
-            if let Some(sel_row) = tx
-                .query_opt(
-                    "SELECT s.binding_digest, c.body_json
-                     FROM awr_team.delivery_selections s
-                     JOIN awr_team.delivery_candidates c
-                       ON c.tenant_id = s.tenant_id AND c.project_id = s.project_id
-                      AND c.binding_digest = s.binding_digest
-                     WHERE s.tenant_id = $1 AND s.project_id = $2
-                       AND s.scope_id = 'main' AND s.work_id = $3",
-                    &[&tenant_id, &project_id, &work_id],
-                )
-                .await?
-            {
-                let binding_digest: String = sel_row.get(0);
-                let body_json: Value = sel_row.get(1);
-                let candidate: awr_team::delivery::DeliveryCandidate =
-                    serde_json::from_value(body_json).map_err(|_| PgError::SourceDivergence)?;
-                if !crate::delivery_releases::evidence_payload_matches_candidate(
-                    &evidence.payload,
-                    &candidate,
-                    &binding_digest,
-                ) {
-                    return Err(PgError::EvidenceInvalid);
-                }
-            }
             let execution_id = evidence
                 .execution_id
                 .as_deref()
@@ -750,7 +725,7 @@ impl ReviewStore {
             let exec = tx
                 .query_opt(
                     "SELECT state, contract_hash, input_digest, executor_actor_id,
-                            scope_id, result_digest
+                            scope_id, result_digest, coordinator_epoch
                      FROM awr_team.executions
                      WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
                     &[&tenant_id, &project_id, &execution_id],
@@ -763,6 +738,17 @@ impl ReviewStore {
             let exec_executor: String = exec.get(3);
             let exec_scope: String = exec.get(4);
             let exec_result: Option<String> = exec.get(5);
+            let exec_epoch: Option<String> = exec.get(6);
+            crate::delivery_releases::DeliveryReleaseStore::validate_evidence_against_active_selection_in_tx(
+                &tx,
+                tenant_id,
+                project_id,
+                work_id,
+                &evidence.contract_hash,
+                &evidence.payload,
+                exec_epoch.as_deref(),
+            )
+            .await?;
             if exec_state != "succeeded" || exec_contract != evidence.contract_hash {
                 return Err(PgError::EvidenceInvalid);
             }
