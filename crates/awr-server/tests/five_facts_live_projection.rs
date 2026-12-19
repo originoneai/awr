@@ -11,6 +11,9 @@ mod common;
 mod fixture;
 
 use awr_core::{Id, Workstream, WorkstreamCatalog, WorkstreamState};
+use awr_server::delivery_adapter::trait_adapter::{
+    AdapterReleaseObservation, AdapterRollbackObservation,
+};
 use awr_server::service::{ProjectBinding, ServiceConfig};
 use awr_team::delivery::{
     ArtifactEntry, ArtifactManifest, CandidateBinding, DELIVERY_PROTOCOL,
@@ -22,16 +25,14 @@ use awr_team::{
     CompletionStage, ProjectId, RequestId, ScopeId, SourceActivationPlan, TenantId, WorkContract,
     WorkId, WorkstreamBundle, WorkstreamContract,
 };
-use awr_team_pg::{
-    DeliveryReleaseStore, IngestRequest, PostReleaseCheckStatus, RecordReleaseRequest,
-    RecordRollbackRequest, ReleaseTrustLevel, SourceFile, SourceStore, WorkstreamReadStore,
-};
-use fixture::{A, PROJECT, TENANT};
+use awr_team_pg::{IngestRequest, SourceFile, SourceStore, WorkstreamReadStore};
+use fixture::{A, PROJECT, TENANT, enable_writes};
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
 struct Server {
-    url: String,
+    query_url: String,
+    command_url: String,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -63,7 +64,8 @@ async fn start(store: WorkstreamReadStore) -> Server {
         axum::serve(listener, router).await.unwrap();
     });
     Server {
-        url: format!("http://{address}/v1/projects/one/query"),
+        query_url: format!("http://{address}/v1/projects/one/query"),
+        command_url: format!("http://{address}/v1/projects/one/command"),
         task,
     }
 }
@@ -74,7 +76,7 @@ fn http() -> reqwest::Client {
 
 async fn query_http(server: &Server, body: Value) -> Value {
     let response = http()
-        .post(&server.url)
+        .post(&server.query_url)
         .bearer_auth(A)
         .json(&body)
         .send()
@@ -83,6 +85,49 @@ async fn query_http(server: &Server, body: Value) -> Value {
     let status = response.status();
     let payload: Value = response.json().await.unwrap();
     assert_eq!(status, 200, "unexpected HTTP status {status}: {payload}");
+    payload
+}
+
+async fn command_http(server: &Server, body: Value) -> (reqwest::StatusCode, Value) {
+    let response = http()
+        .post(&server.command_url)
+        .bearer_auth(A)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let payload: Value = response.json().await.unwrap();
+    (status, payload)
+}
+
+async fn command_http_ok(
+    server: &Server,
+    work_id: &str,
+    request_id: &str,
+    op: &str,
+    args: Value,
+) -> Value {
+    let prepared = query_http(
+        server,
+        json!({ "protocol_version": 1, "op": "work.prepare", "work_id": work_id }),
+    )
+    .await;
+    let body = json!({
+        "protocol_version": 1,
+        "request_id": request_id,
+        "op": op,
+        "workstream_id": prepared["workstream_id"],
+        "work_id": work_id,
+        "coordinator_epoch": prepared["coordinator_epoch"],
+        "expected_project_revision": prepared["project_revision"],
+        "expected_authority_version": prepared["authority_version"],
+        "expected_ownership_version": prepared["data"]["ownership_version"],
+        "expected_contract_hash": prepared["data"]["contract_hash"],
+        "args": args,
+    });
+    let (status, payload) = command_http(server, body).await;
+    assert_eq!(status, 200, "{op} failed with HTTP {status}: {payload}");
     payload
 }
 
@@ -415,10 +460,9 @@ async fn seed_merge_observation(
 async fn live_http_read_endpoints_project_five_facts_across_verification_merge_release_and_rollback()
  {
     let (_guard, admin, db, store) = fixture::setup().await;
+    enable_writes(&admin).await;
     let work_id = "a";
     let (contract_hash, snapshot_id) = publish_five_stage_contract(&db, work_id).await;
-    let release_store =
-        DeliveryReleaseStore::from_config(common::with_app_role(&common::test_config(), &db));
     let server = start(store).await;
 
     let result_digest = "a".repeat(64);
@@ -578,33 +622,134 @@ async fn live_http_read_endpoints_project_five_facts_across_verification_merge_r
         json!(["released_or_delivered"])
     );
 
-    // Stage 2: RELEASED -> live HTTP responses transition to satisfied & goal_closable = true.
-    let release = release_store
-        .record_release(&RecordReleaseRequest {
-            tenant_id: TENANT.into(),
-            project_id: PROJECT.into(),
-            work_id: work_id.into(),
-            completion_receipt_id: None,
-            target_environment: "production".into(),
-            recipient: Some("prod-cluster".into()),
-            release_version: "v2.1.0".into(),
-            artifact_digest: result_digest.clone(),
-            delivery_receipt_ref: "deploy://prod/v2.1.0".into(),
-            post_release_check_status: PostReleaseCheckStatus::Passed,
-            trust_level: ReleaseTrustLevel::AdapterObservation,
-            automatically_verified: true,
-            recorded_by_actor_id: "agent".into(),
-            reason: Some("production rollout verified".into()),
-        })
-        .await
+    // Stage 2: RELEASED via real HTTP /v1/projects/one/command (`delivery.release.record`),
+    // fed through `AdapterReleaseObservation` rather than direct storage writes.
+    // First confirm contract-gated manual attestation rejects disallowed `operator_recorded`.
+    let prepared_before_release = query_http(
+        &server,
+        json!({ "protocol_version": 1, "op": "work.prepare", "work_id": work_id }),
+    )
+    .await;
+    let (denied_status, denied_body) = command_http(
+        &server,
+        json!({
+            "protocol_version": 1,
+            "request_id": "rel-manual-denied",
+            "op": "delivery.release.record",
+            "workstream_id": prepared_before_release["workstream_id"],
+            "work_id": work_id,
+            "coordinator_epoch": prepared_before_release["coordinator_epoch"],
+            "expected_project_revision": prepared_before_release["project_revision"],
+            "expected_authority_version": prepared_before_release["authority_version"],
+            "expected_ownership_version": prepared_before_release["data"]["ownership_version"],
+            "expected_contract_hash": prepared_before_release["data"]["contract_hash"],
+            "args": {
+                "session_id": "session-a",
+                "expected_session_version": "1",
+                "target_environment": "production",
+                "release_version": "v2.1.0-manual",
+                "artifact_digest": result_digest.clone(),
+                "delivery_receipt_ref": "manual://prod/v2.1.0",
+                "post_release_check_status": "passed",
+                "trust_level": "operator_recorded",
+                "automatically_verified": false,
+                "reason": "manual attempt without contract policy"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        denied_status, 403,
+        "operator_recorded release without contract policy must be Forbidden: {denied_body}"
+    );
+
+    let (forged_status, forged_body) = command_http(
+        &server,
+        json!({
+            "protocol_version": 1,
+            "request_id": "rel-manual-forged",
+            "op": "delivery.release.record",
+            "workstream_id": prepared_before_release["workstream_id"],
+            "work_id": work_id,
+            "coordinator_epoch": prepared_before_release["coordinator_epoch"],
+            "expected_project_revision": prepared_before_release["project_revision"],
+            "expected_authority_version": prepared_before_release["authority_version"],
+            "expected_ownership_version": prepared_before_release["data"]["ownership_version"],
+            "expected_contract_hash": prepared_before_release["data"]["contract_hash"],
+            "args": {
+                "session_id": "session-a",
+                "expected_session_version": "1",
+                "target_environment": "production",
+                "release_version": "v2.1.0-forged",
+                "artifact_digest": result_digest.clone(),
+                "delivery_receipt_ref": "manual://prod/forged",
+                "post_release_check_status": "passed",
+                "trust_level": "operator_recorded",
+                "automatically_verified": true
+            }
+        }),
+    )
+    .await;
+    assert_ne!(
+        forged_status, 200,
+        "operator_recorded + automatically_verified=true must fail closed: {forged_body}"
+    );
+
+    let release_obs = AdapterReleaseObservation {
+        provider_id: "deploy_adapter".into(),
+        work_id: work_id.into(),
+        target_environment: "production".into(),
+        recipient: Some("prod-cluster".into()),
+        release_version: "v2.1.0".into(),
+        artifact_digest: result_digest.clone(),
+        delivery_receipt_ref: "deploy://prod/v2.1.0".into(),
+        post_release_check_status: "passed".into(),
+        automatically_verified: true,
+        completion_receipt_id: None,
+        reason: Some("production rollout verified".into()),
+        observed_at_unix_ms: 1_700_000_000_000,
+    };
+    let release_args = release_obs
+        .to_record_release_command_args("session-a", "1")
         .unwrap();
+    let release_reply = command_http_ok(
+        &server,
+        work_id,
+        "rel-prod-1",
+        "delivery.release.record",
+        release_args.clone(),
+    )
+    .await;
+    assert_eq!(release_reply["replayed"], false);
+    let release_id = release_reply["receipt"]["data"]["release_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Exact idempotent replay on HTTP command endpoint returns the original release receipt.
+    let replay_body = json!({
+        "protocol_version": 1,
+        "request_id": "rel-prod-1",
+        "op": "delivery.release.record",
+        "workstream_id": prepared_before_release["workstream_id"],
+        "work_id": work_id,
+        "coordinator_epoch": prepared_before_release["coordinator_epoch"],
+        "expected_project_revision": prepared_before_release["project_revision"],
+        "expected_authority_version": prepared_before_release["authority_version"],
+        "expected_ownership_version": prepared_before_release["data"]["ownership_version"],
+        "expected_contract_hash": prepared_before_release["data"]["contract_hash"],
+        "args": release_args,
+    });
+    let (replay_status, replay_payload) = command_http(&server, replay_body).await;
+    assert_eq!(replay_status, 200, "exact replay failed: {replay_payload}");
+    assert_eq!(replay_payload["replayed"], true);
+    assert_eq!(replay_payload["receipt"]["data"]["release_id"], release_id);
 
     let released_ff = fetch_all_live_five_facts(&server, work_id).await;
     assert_eq!(released_ff["merged"]["status"], "satisfied");
     assert_eq!(released_ff["released_or_delivered"]["status"], "satisfied");
     assert_eq!(
         released_ff["released_or_delivered"]["current_effective_release_id"],
-        release.release_id
+        release_id
     );
     assert_eq!(
         released_ff["released_or_delivered"]["current_effective_version"],
@@ -632,25 +777,34 @@ async fn live_http_read_endpoints_project_five_facts_across_verification_merge_r
     assert_eq!(released_ff["goal_closable"], true);
     assert_eq!(released_ff["missing_required_stages"], json!([]));
 
-    // Stage 3: ROLLED BACK -> live HTTP responses transition to rolled_back & goal_closable = false
-    // while retaining the full chronological release + rollback history.
-    let rollback = release_store
-        .record_rollback(&RecordRollbackRequest {
-            tenant_id: TENANT.into(),
-            project_id: PROJECT.into(),
-            work_id: work_id.into(),
-            rollback_of_release_id: release.release_id.clone(),
-            restored_release_version: "v2.0.9".into(),
-            restored_artifact_digest: "9".repeat(64),
-            delivery_receipt_ref: "deploy://prod/rollback-v2.0.9".into(),
-            post_release_check_status: PostReleaseCheckStatus::Passed,
-            trust_level: ReleaseTrustLevel::AdapterObservation,
-            automatically_verified: true,
-            recorded_by_actor_id: "agent".into(),
-            reason: "latency regression on production canary".into(),
-        })
-        .await
-        .unwrap();
+    // Stage 3: ROLLED BACK via real HTTP /v1/projects/one/command (`delivery.release.rollback`).
+    let rollback_obs = AdapterRollbackObservation {
+        provider_id: "deploy_adapter".into(),
+        work_id: work_id.into(),
+        rollback_of_release_id: release_id.clone(),
+        restored_release_version: "v2.0.9".into(),
+        restored_artifact_digest: "9".repeat(64),
+        delivery_receipt_ref: "deploy://prod/rollback-v2.0.9".into(),
+        post_release_check_status: "passed".into(),
+        automatically_verified: true,
+        reason: "latency regression on production canary".into(),
+        observed_at_unix_ms: 1_700_000_060_000,
+    };
+    let rollback_reply = command_http_ok(
+        &server,
+        work_id,
+        "rel-prod-rb-1",
+        "delivery.release.rollback",
+        rollback_obs
+            .to_record_rollback_command_args("session-a", "1")
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(rollback_reply["replayed"], false);
+    let rollback_id = rollback_reply["receipt"]["data"]["release_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let rolled_back_ff = fetch_all_live_five_facts(&server, work_id).await;
     assert_eq!(rolled_back_ff["merged"]["status"], "satisfied");
@@ -660,7 +814,7 @@ async fn live_http_read_endpoints_project_five_facts_across_verification_merge_r
     );
     assert_eq!(
         rolled_back_ff["released_or_delivered"]["current_effective_release_id"],
-        rollback.release_id
+        rollback_id
     );
     assert_eq!(
         rolled_back_ff["released_or_delivered"]["current_effective_version"],
@@ -674,10 +828,10 @@ async fn live_http_read_endpoints_project_five_facts_across_verification_merge_r
         .as_array()
         .unwrap();
     assert_eq!(history.len(), 2);
-    assert_eq!(history[0]["release_id"], release.release_id);
+    assert_eq!(history[0]["release_id"], release_id);
     assert_eq!(history[0]["is_current_effective"], false);
-    assert_eq!(history[1]["release_id"], rollback.release_id);
-    assert_eq!(history[1]["rollback_of_release_id"], release.release_id);
+    assert_eq!(history[1]["release_id"], rollback_id);
+    assert_eq!(history[1]["rollback_of_release_id"], release_id);
     assert_eq!(history[1]["is_current_effective"], true);
     assert_eq!(rolled_back_ff["goal_closable"], false);
     assert_eq!(

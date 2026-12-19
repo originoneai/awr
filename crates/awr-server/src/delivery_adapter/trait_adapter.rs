@@ -59,6 +59,159 @@ pub struct AdapterObservationBatch {
     pub records: Vec<DeliveryEnvelope>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterReleaseRequest {
+    pub work_id: String,
+    pub target_environment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_artifact_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<AdapterRefreshTrigger>,
+}
+
+/// Provider-neutral observation of an external deployment / release receipt.
+/// Converts into arguments for the authorized `delivery.release.record` command
+/// with `trust_level = "adapter_observation"` (never self-approving work).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterReleaseObservation {
+    pub provider_id: String,
+    pub work_id: String,
+    pub target_environment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
+    pub release_version: String,
+    pub artifact_digest: String,
+    pub delivery_receipt_ref: String,
+    pub post_release_check_status: String,
+    pub automatically_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_receipt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub observed_at_unix_ms: u64,
+}
+
+impl AdapterReleaseObservation {
+    pub fn validate(&self) -> Result<(), DeliveryAdapterError> {
+        let valid_digest = self.artifact_digest.len() == 64
+            && self
+                .artifact_digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let valid_post_check = matches!(
+            self.post_release_check_status.as_str(),
+            "passed" | "failed" | "pending" | "not_required" | "unknown"
+        );
+        if self.provider_id.trim().is_empty()
+            || self.work_id.trim().is_empty()
+            || self.target_environment.trim().is_empty()
+            || self.release_version.trim().is_empty()
+            || self.delivery_receipt_ref.trim().is_empty()
+            || !valid_digest
+            || !valid_post_check
+        {
+            return Err(DeliveryAdapterError::InvalidResponse);
+        }
+        Ok(())
+    }
+
+    /// Build arguments for the authorized `delivery.release.record` command.
+    pub fn to_record_release_command_args(
+        &self,
+        session_id: &str,
+        expected_session_version: &str,
+    ) -> Result<serde_json::Value, DeliveryAdapterError> {
+        self.validate()?;
+        let mut args = serde_json::json!({
+            "session_id": session_id,
+            "expected_session_version": expected_session_version,
+            "target_environment": self.target_environment,
+            "release_version": self.release_version,
+            "artifact_digest": self.artifact_digest,
+            "delivery_receipt_ref": self.delivery_receipt_ref,
+            "post_release_check_status": self.post_release_check_status,
+            "trust_level": "adapter_observation",
+            "automatically_verified": self.automatically_verified,
+        });
+        if let Some(recipient) = &self.recipient {
+            args["recipient"] = serde_json::json!(recipient);
+        }
+        if let Some(receipt_id) = &self.completion_receipt_id {
+            args["completion_receipt_id"] = serde_json::json!(receipt_id);
+        }
+        if let Some(reason) = &self.reason {
+            args["reason"] = serde_json::json!(reason);
+        }
+        Ok(args)
+    }
+}
+
+/// Provider-neutral observation of an external rollback receipt.
+/// Converts into arguments for the authorized `delivery.release.rollback` command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterRollbackObservation {
+    pub provider_id: String,
+    pub work_id: String,
+    pub rollback_of_release_id: String,
+    pub restored_release_version: String,
+    pub restored_artifact_digest: String,
+    pub delivery_receipt_ref: String,
+    pub post_release_check_status: String,
+    pub automatically_verified: bool,
+    pub reason: String,
+    pub observed_at_unix_ms: u64,
+}
+
+impl AdapterRollbackObservation {
+    pub fn validate(&self) -> Result<(), DeliveryAdapterError> {
+        let valid_digest = self.restored_artifact_digest.len() == 64
+            && self
+                .restored_artifact_digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let valid_post_check = matches!(
+            self.post_release_check_status.as_str(),
+            "passed" | "failed" | "pending" | "not_required" | "unknown"
+        );
+        if self.provider_id.trim().is_empty()
+            || self.work_id.trim().is_empty()
+            || self.rollback_of_release_id.trim().is_empty()
+            || self.restored_release_version.trim().is_empty()
+            || self.delivery_receipt_ref.trim().is_empty()
+            || self.reason.trim().is_empty()
+            || !valid_digest
+            || !valid_post_check
+        {
+            return Err(DeliveryAdapterError::InvalidResponse);
+        }
+        Ok(())
+    }
+
+    /// Build arguments for the authorized `delivery.release.rollback` command.
+    pub fn to_record_rollback_command_args(
+        &self,
+        session_id: &str,
+        expected_session_version: &str,
+    ) -> Result<serde_json::Value, DeliveryAdapterError> {
+        self.validate()?;
+        Ok(serde_json::json!({
+            "session_id": session_id,
+            "expected_session_version": expected_session_version,
+            "rollback_of_release_id": self.rollback_of_release_id,
+            "restored_release_version": self.restored_release_version,
+            "restored_artifact_digest": self.restored_artifact_digest,
+            "delivery_receipt_ref": self.delivery_receipt_ref,
+            "post_release_check_status": self.post_release_check_status,
+            "trust_level": "adapter_observation",
+            "automatically_verified": self.automatically_verified,
+            "reason": self.reason,
+        }))
+    }
+}
+
 /// Finite, provider-neutral adapter error without provider stderr or secrets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,6 +319,17 @@ pub trait DeliveryAdapter: Send + Sync {
         &'a self,
         req: &'a AdapterInspectRequest,
     ) -> AdapterFuture<'a, AdapterObservationBatch>;
+
+    /// Observe an external deployment / release receipt for a target environment.
+    /// Providers that only manage source repositories return
+    /// `UnsupportedProviderCapability` by default; release-channel adapters
+    /// override this hook to feed `delivery.release.record`.
+    fn observe_release<'a>(
+        &'a self,
+        _req: &'a AdapterReleaseRequest,
+    ) -> AdapterFuture<'a, Option<AdapterReleaseObservation>> {
+        Box::pin(async { Err(DeliveryAdapterError::UnsupportedProviderCapability) })
+    }
 }
 
 pub(super) fn extract_content_proof(

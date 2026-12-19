@@ -9,8 +9,8 @@
 use crate::error::{PgError, PgResult};
 use crate::tx::{bind_workstream_scope, emit_event, new_id};
 use awr_team::delivery::{
-    DeliveryEnvelope, DeliveryRecord, FactSource, IntegrationContentWitness, IntegrationOutcome,
-    VerificationOutcome,
+    DeliveryCandidate, DeliveryEnvelope, DeliveryRecord, FactSource, IntegrationContentWitness,
+    IntegrationOutcome, VerificationOutcome,
 };
 use awr_team::{CompletionStage, WorkContract};
 use serde::{Deserialize, Serialize};
@@ -329,6 +329,24 @@ impl DeliveryReleaseStore {
         tx: &Transaction<'_>,
         req: &RecordReleaseRequest,
     ) -> PgResult<DeliveryReleaseRecord> {
+        let record = Self::record_release_core_in_tx(tx, req).await?;
+        emit_event(
+            tx,
+            &req.tenant_id,
+            &req.project_id,
+            req.recorded_by_actor_id.trim(),
+            &req.work_id,
+            "delivery.release.recorded",
+            release_recorded_event_payload(&record),
+        )
+        .await?;
+        Ok(record)
+    }
+
+    pub(crate) async fn record_release_core_in_tx(
+        tx: &Transaction<'_>,
+        req: &RecordReleaseRequest,
+    ) -> PgResult<DeliveryReleaseRecord> {
         validate_text(&req.tenant_id, 128, "tenant_id")?;
         validate_text(&req.project_id, 128, "project_id")?;
         validate_text(&req.work_id, 128, "work_id")?;
@@ -411,26 +429,7 @@ impl DeliveryReleaseStore {
                 ],
             )
             .await?;
-        let record = release_from_row(&row)?;
-        emit_event(
-            tx,
-            &req.tenant_id,
-            &req.project_id,
-            req.recorded_by_actor_id.trim(),
-            &req.work_id,
-            "delivery.release.recorded",
-            json!({
-                "release_id": record.release_id,
-                "target_environment": record.target_environment,
-                "release_version": record.release_version,
-                "artifact_digest": record.artifact_digest,
-                "post_release_check_status": record.post_release_check_status.as_str(),
-                "trust_level": record.trust_level.as_str(),
-                "automatically_verified": record.automatically_verified,
-            }),
-        )
-        .await?;
-        Ok(record)
+        release_from_row(&row)
     }
 
     /// Record a rollback of an earlier release while retaining complete chronological history.
@@ -448,6 +447,24 @@ impl DeliveryReleaseStore {
     }
 
     pub async fn record_rollback_in_tx(
+        tx: &Transaction<'_>,
+        req: &RecordRollbackRequest,
+    ) -> PgResult<DeliveryReleaseRecord> {
+        let record = Self::record_rollback_core_in_tx(tx, req).await?;
+        emit_event(
+            tx,
+            &req.tenant_id,
+            &req.project_id,
+            req.recorded_by_actor_id.trim(),
+            &req.work_id,
+            "delivery.release.rolled_back",
+            release_rolled_back_event_payload(&record),
+        )
+        .await?;
+        Ok(record)
+    }
+
+    pub(crate) async fn record_rollback_core_in_tx(
         tx: &Transaction<'_>,
         req: &RecordRollbackRequest,
     ) -> PgResult<DeliveryReleaseRecord> {
@@ -544,26 +561,7 @@ impl DeliveryReleaseStore {
                 ],
             )
             .await?;
-        let record = release_from_row(&row)?;
-        emit_event(
-            tx,
-            &req.tenant_id,
-            &req.project_id,
-            req.recorded_by_actor_id.trim(),
-            &req.work_id,
-            "delivery.release.rolled_back",
-            json!({
-                "release_id": record.release_id,
-                "rollback_of_release_id": record.rollback_of_release_id,
-                "target_environment": record.target_environment,
-                "restored_release_version": record.release_version,
-                "trust_level": record.trust_level.as_str(),
-                "automatically_verified": record.automatically_verified,
-                "reason": record.reason,
-            }),
-        )
-        .await?;
-        Ok(record)
+        release_from_row(&row)
     }
 
     /// Return the full chronological release and rollback history for a work item.
@@ -727,6 +725,7 @@ impl DeliveryReleaseStore {
             &contract,
             &contract_hash,
             implemented.artifact_digest.as_deref(),
+            implemented.execution_id.as_deref(),
         )
         .await?;
         let approved = project_approved(tx, tenant_id, project_id, work_id, &contract_hash).await?;
@@ -890,6 +889,249 @@ impl DeliveryReleaseStore {
             received_at_unix_ms: r.get(7),
         }))
     }
+}
+
+fn release_recorded_event_payload(record: &DeliveryReleaseRecord) -> Value {
+    json!({
+        "release_id": record.release_id,
+        "target_environment": record.target_environment,
+        "release_version": record.release_version,
+        "artifact_digest": record.artifact_digest,
+        "post_release_check_status": record.post_release_check_status.as_str(),
+        "trust_level": record.trust_level.as_str(),
+        "automatically_verified": record.automatically_verified,
+    })
+}
+
+fn release_rolled_back_event_payload(record: &DeliveryReleaseRecord) -> Value {
+    json!({
+        "release_id": record.release_id,
+        "rollback_of_release_id": record.rollback_of_release_id,
+        "target_environment": record.target_environment,
+        "restored_release_version": record.release_version,
+        "trust_level": record.trust_level.as_str(),
+        "automatically_verified": record.automatically_verified,
+        "reason": record.reason,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReleaseRecordArgs {
+    pub(crate) session_id: String,
+    pub(crate) expected_session_version: String,
+    #[serde(default)]
+    pub(crate) completion_receipt_id: Option<String>,
+    pub(crate) target_environment: String,
+    #[serde(default)]
+    pub(crate) recipient: Option<String>,
+    pub(crate) release_version: String,
+    pub(crate) artifact_digest: String,
+    pub(crate) delivery_receipt_ref: String,
+    pub(crate) post_release_check_status: PostReleaseCheckStatus,
+    pub(crate) trust_level: ReleaseTrustLevel,
+    pub(crate) automatically_verified: bool,
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReleaseRollbackArgs {
+    pub(crate) session_id: String,
+    pub(crate) expected_session_version: String,
+    pub(crate) rollback_of_release_id: String,
+    pub(crate) restored_release_version: String,
+    pub(crate) restored_artifact_digest: String,
+    pub(crate) delivery_receipt_ref: String,
+    pub(crate) post_release_check_status: PostReleaseCheckStatus,
+    pub(crate) trust_level: ReleaseTrustLevel,
+    pub(crate) automatically_verified: bool,
+    pub(crate) reason: String,
+}
+
+pub(crate) enum ReleaseCommandAction {
+    Record(ReleaseRecordArgs),
+    Rollback(ReleaseRollbackArgs),
+}
+
+fn valid_cmd_identity(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control)
+}
+
+fn valid_cmd_positive_version(s: &str) -> bool {
+    !s.is_empty()
+        && !(s.len() > 1 && s.starts_with('0'))
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<i64>().is_ok_and(|v| v > 0)
+}
+
+fn valid_cmd_text(value: &str, max_bytes: usize) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && value.len() <= max_bytes
+        && !value.chars().any(|c| c.is_control() && c != '\n')
+}
+
+impl ReleaseCommandAction {
+    pub(crate) fn parse(op: &str, args: Value) -> PgResult<Self> {
+        let invalid = PgError::invalid_command_fields;
+        match op {
+            "delivery.release.record" => {
+                let a: ReleaseRecordArgs = serde_json::from_value(args).map_err(|_| invalid())?;
+                if !valid_cmd_identity(&a.session_id)
+                    || !valid_cmd_positive_version(&a.expected_session_version)
+                    || !valid_cmd_text(&a.target_environment, 128)
+                    || !valid_cmd_text(&a.release_version, 256)
+                    || validate_sha256(&a.artifact_digest, "artifact_digest").is_err()
+                    || !valid_cmd_text(&a.delivery_receipt_ref, 2048)
+                    || a.completion_receipt_id
+                        .as_deref()
+                        .is_some_and(|id| !valid_cmd_identity(id))
+                    || a.recipient
+                        .as_deref()
+                        .is_some_and(|r| !valid_cmd_text(r, 256))
+                    || a.reason
+                        .as_deref()
+                        .is_some_and(|r| !valid_cmd_text(r, 2048))
+                {
+                    return Err(invalid());
+                }
+                Ok(Self::Record(a))
+            }
+            "delivery.release.rollback" => {
+                let a: ReleaseRollbackArgs = serde_json::from_value(args).map_err(|_| invalid())?;
+                if !valid_cmd_identity(&a.session_id)
+                    || !valid_cmd_positive_version(&a.expected_session_version)
+                    || !valid_cmd_identity(&a.rollback_of_release_id)
+                    || !valid_cmd_text(&a.restored_release_version, 256)
+                    || validate_sha256(&a.restored_artifact_digest, "restored_artifact_digest")
+                        .is_err()
+                    || !valid_cmd_text(&a.delivery_receipt_ref, 2048)
+                    || !valid_cmd_text(&a.reason, 2048)
+                {
+                    return Err(invalid());
+                }
+                Ok(Self::Rollback(a))
+            }
+            _ => Err(invalid()),
+        }
+    }
+}
+
+fn can_record_adapter_release(auth: &crate::workstream_auth::ReaderAuthority) -> bool {
+    auth.actor_kind == "system"
+        || auth.role == "admin"
+        || auth.business_roles.as_ref().is_some_and(|roles| {
+            roles.contains(&awr_team::BusinessRole::Deliverer)
+                || roles.contains(&awr_team::BusinessRole::Supervisor)
+        })
+}
+
+pub(crate) async fn apply_release_command(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &crate::workstream_auth::ReaderAuthority,
+    command: &crate::workstream_command::WorkstreamCommand,
+    ownership: i64,
+    action: ReleaseCommandAction,
+) -> PgResult<(Value, (&'static str, Value))> {
+    let (session_id, expected_session_version, trust_level) = match &action {
+        ReleaseCommandAction::Record(a) => (
+            a.session_id.as_str(),
+            a.expected_session_version.as_str(),
+            a.trust_level,
+        ),
+        ReleaseCommandAction::Rollback(a) => (
+            a.session_id.as_str(),
+            a.expected_session_version.as_str(),
+            a.trust_level,
+        ),
+    };
+    crate::workstream_command::session(
+        tx,
+        tenant,
+        project,
+        auth,
+        command,
+        session_id,
+        expected_session_version,
+        ownership,
+    )
+    .await?;
+    if trust_level == ReleaseTrustLevel::AdapterObservation && !can_record_adapter_release(auth) {
+        return Err(PgError::Forbidden);
+    }
+
+    let (record, event) = match action {
+        ReleaseCommandAction::Record(a) => {
+            let record = DeliveryReleaseStore::record_release_core_in_tx(
+                tx,
+                &RecordReleaseRequest {
+                    tenant_id: tenant.to_owned(),
+                    project_id: project.to_owned(),
+                    work_id: command.work_id.clone(),
+                    completion_receipt_id: a.completion_receipt_id,
+                    target_environment: a.target_environment,
+                    recipient: a.recipient,
+                    release_version: a.release_version,
+                    artifact_digest: a.artifact_digest,
+                    delivery_receipt_ref: a.delivery_receipt_ref,
+                    post_release_check_status: a.post_release_check_status,
+                    trust_level: a.trust_level,
+                    automatically_verified: a.automatically_verified,
+                    recorded_by_actor_id: auth.actor_id.clone(),
+                    reason: a.reason,
+                },
+            )
+            .await?;
+            let payload = release_recorded_event_payload(&record);
+            (record, ("delivery.release.recorded", payload))
+        }
+        ReleaseCommandAction::Rollback(a) => {
+            let record = DeliveryReleaseStore::record_rollback_core_in_tx(
+                tx,
+                &RecordRollbackRequest {
+                    tenant_id: tenant.to_owned(),
+                    project_id: project.to_owned(),
+                    work_id: command.work_id.clone(),
+                    rollback_of_release_id: a.rollback_of_release_id,
+                    restored_release_version: a.restored_release_version,
+                    restored_artifact_digest: a.restored_artifact_digest,
+                    delivery_receipt_ref: a.delivery_receipt_ref,
+                    post_release_check_status: a.post_release_check_status,
+                    trust_level: a.trust_level,
+                    automatically_verified: a.automatically_verified,
+                    recorded_by_actor_id: auth.actor_id.clone(),
+                    reason: a.reason,
+                },
+            )
+            .await?;
+            let payload = release_rolled_back_event_payload(&record);
+            (record, ("delivery.release.rolled_back", payload))
+        }
+    };
+
+    let data = json!({
+        "release_id": record.release_id,
+        "work_id": record.work_id,
+        "completion_receipt_id": record.completion_receipt_id,
+        "target_environment": record.target_environment,
+        "recipient": record.recipient,
+        "release_version": record.release_version,
+        "artifact_digest": record.artifact_digest,
+        "delivery_receipt_ref": record.delivery_receipt_ref,
+        "post_release_check_status": record.post_release_check_status,
+        "trust_level": record.trust_level,
+        "automatically_verified": record.automatically_verified,
+        "rollback_of_release_id": record.rollback_of_release_id,
+        "is_current_effective": record.is_current_effective,
+        "recorded_by_actor_id": record.recorded_by_actor_id,
+        "created_at_unix_ms": record.created_at_unix_ms,
+        "execution_authorized": false,
+    });
+    Ok((data, event))
 }
 
 fn validate_text(value: &str, max_bytes: usize, field: &str) -> PgResult<()> {
@@ -1197,6 +1439,50 @@ fn extract_check_names(payload: &Value, array_field: &str) -> Vec<String> {
     names
 }
 
+struct ActiveCandidateSelection {
+    binding_digest: String,
+    selection_version: i64,
+    recorded_at_us: i64,
+    candidate: DeliveryCandidate,
+}
+
+async fn load_active_selection(
+    tx: &Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    work_id: &str,
+) -> PgResult<Option<ActiveCandidateSelection>> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT s.binding_digest, s.selection_version, c.body_json,
+                    (extract(epoch FROM c.recorded_at) * 1000000)::bigint
+             FROM awr_team.delivery_selections s
+             JOIN awr_team.delivery_candidates c
+               ON c.tenant_id = s.tenant_id AND c.project_id = s.project_id
+              AND c.binding_digest = s.binding_digest
+             WHERE s.tenant_id = $1 AND s.project_id = $2
+               AND s.scope_id = 'main' AND s.work_id = $3",
+            &[&tenant_id, &project_id, &work_id],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let binding_digest: String = row.get(0);
+    let selection_version: i64 = row.get(1);
+    let body_json: Value = row.get(2);
+    let recorded_at_us: i64 = row.get(3);
+    let candidate: DeliveryCandidate =
+        serde_json::from_value(body_json).map_err(|_| PgError::SourceDivergence)?;
+    Ok(Some(ActiveCandidateSelection {
+        binding_digest,
+        selection_version,
+        recorded_at_us,
+        candidate,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn project_verified(
     tx: &Transaction<'_>,
     tenant_id: &str,
@@ -1205,8 +1491,21 @@ async fn project_verified(
     contract: &WorkContract,
     contract_hash: &str,
     current_artifact_digest: Option<&str>,
+    current_execution_id: Option<&str>,
 ) -> PgResult<VerifiedFact> {
-    let required_checks = contract.verification_requirements.clone();
+    let selected = load_active_selection(tx, tenant_id, project_id, work_id).await?;
+    let mut required_checks = contract.verification_requirements.clone();
+    if let Some(sel) = selected.as_ref() {
+        for check in &sel.candidate.binding.required_checks {
+            if !required_checks.iter().any(|existing| existing == check) {
+                required_checks.push(check.clone());
+            }
+        }
+    }
+    let allow_operator_integration = contract
+        .manual_attestation_policy
+        .as_ref()
+        .is_some_and(|policy| policy.allow_operator_recorded_integration);
     let mut runs = Vec::new();
     let mut latest_check_outcomes: BTreeMap<String, ObservedCheckOutcome> = BTreeMap::new();
     let mut latest_unscoped_evidence: Option<ObservedCheckOutcome> = None;
@@ -1216,12 +1515,18 @@ async fn project_verified(
     let fact_rows = tx
         .query(
             "SELECT f.envelope_json, (extract(epoch FROM i.recorded_at) * 1000000)::bigint,
-                    h.generation, f.id
+                    h.generation, f.id,
+                    x.binding_digest, x.selection_version, x.connector_version,
+                    dc.enabled, dc.version, dc.fact_source
              FROM awr_team.delivery_fact_heads h
              JOIN awr_team.delivery_facts f
                ON f.tenant_id = h.tenant_id AND f.project_id = h.project_id AND f.id = h.fact_id
              JOIN awr_team.delivery_inbox i
                ON i.tenant_id = f.tenant_id AND i.project_id = f.project_id AND i.id = f.inbox_id
+             JOIN awr_team.delivery_inspections x
+               ON x.tenant_id = i.tenant_id AND x.project_id = i.project_id AND x.id = i.inspection_id
+             JOIN awr_team.delivery_connectors dc
+               ON dc.tenant_id = h.tenant_id AND dc.project_id = h.project_id AND dc.id = h.connector_id
              WHERE h.tenant_id = $1 AND h.project_id = $2 AND h.work_id = $3
                AND f.envelope_json->'record'->>'kind' = 'verification'
              ORDER BY h.generation DESC, i.recorded_at DESC, h.slot ASC",
@@ -1233,8 +1538,14 @@ async fn project_verified(
         let recorded_at_us: i64 = row.get(1);
         let generation: i64 = row.get(2);
         let fact_id: String = row.get(3);
+        let inspection_binding_digest: String = row.get(4);
+        let inspection_selection_version: i64 = row.get(5);
+        let inspection_connector_version: i64 = row.get(6);
+        let connector_enabled: bool = row.get(7);
+        let connector_version: i64 = row.get(8);
+        let connector_fact_source: String = row.get(9);
         if let Ok(envelope) = serde_json::from_value::<DeliveryEnvelope>(envelope_val)
-            && let DeliveryRecord::Verification(run) = envelope.record
+            && let DeliveryRecord::Verification(run) = &envelope.record
         {
             let outcome = match run.outcome {
                 VerificationOutcome::Passed => "passed",
@@ -1242,7 +1553,27 @@ async fn project_verified(
                 VerificationOutcome::Running => "running",
                 VerificationOutcome::Unknown => "unknown",
             };
-            if run.binding.contract_hash == contract_hash {
+            let source_allowed = run.provenance.source == FactSource::AdapterObservation
+                || (allow_operator_integration
+                    && run.provenance.source == FactSource::OperatorRecorded);
+            let connector_current = connector_enabled
+                && inspection_connector_version == connector_version
+                && run.provenance.source.as_str() == connector_fact_source
+                && source_allowed;
+            let selection_current = match selected.as_ref() {
+                Some(sel) => {
+                    run.binding.digest().ok().as_deref() == Some(sel.binding_digest.as_str())
+                        && inspection_binding_digest == sel.binding_digest
+                        && inspection_selection_version == sel.selection_version
+                        && envelope
+                            .record
+                            .validate_against(&sel.candidate.binding)
+                            .is_ok()
+                }
+                None => true,
+            };
+            if connector_current && run.binding.contract_hash == contract_hash && selection_current
+            {
                 record_latest_outcome(
                     &mut latest_check_outcomes,
                     &run.check,
@@ -1254,10 +1585,14 @@ async fn project_verified(
                     },
                 );
                 runs.push(VerificationRunSummary {
-                    check: run.check,
-                    run_id: run.run_id,
+                    check: run.check.clone(),
+                    run_id: run.run_id.clone(),
                     outcome: outcome.to_owned(),
-                    input_digest: run.binding.source_revision.map(|r| r.value),
+                    input_digest: run
+                        .binding
+                        .source_revision
+                        .as_ref()
+                        .map(|r| r.value.clone()),
                     source: run.provenance.source.as_str().to_owned(),
                 });
             } else {
@@ -1269,7 +1604,8 @@ async fn project_verified(
     // Strictly evaluate ACTIVE, non-revoked evidence rows only.
     let ev_rows = tx
         .query(
-            "SELECT id, contract_hash, input_digest, output_digest, trust_basis, payload_json,
+            "SELECT id, contract_hash, execution_id, artifact_id, input_digest, output_digest,
+                    execution_result_digest, trust_basis, payload_json,
                     (extract(epoch FROM created_at) * 1000000)::bigint
              FROM awr_team.evidence
              WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
@@ -1283,21 +1619,73 @@ async fn project_verified(
     for row in ev_rows {
         let ev_id: String = row.get(0);
         let ev_hash: String = row.get(1);
-        let input_digest: Option<String> = row.get(2);
-        let output_digest: Option<String> = row.get(3);
-        let trust_basis: String = row.get(4);
-        let payload: Value = row.get(5);
-        let recorded_at_us: i64 = row.get(6);
+        let ev_execution_id: Option<String> = row.get(2);
+        let _ev_artifact_id: Option<String> = row.get(3);
+        let input_digest: Option<String> = row.get(4);
+        let output_digest: Option<String> = row.get(5);
+        let execution_result_digest: Option<String> = row.get(6);
+        let trust_basis: String = row.get(7);
+        let payload: Value = row.get(8);
+        let recorded_at_us: i64 = row.get(9);
         if ev_hash != contract_hash {
             any_stale = true;
             continue;
         }
-        if let (Some(expected_digest), Some(ev_digest)) =
-            (current_artifact_digest, output_digest.as_deref())
-            && ev_digest != expected_digest
-        {
-            any_stale = true;
-            continue;
+        // When a delivery candidate is selected, evidence must pertain to that selection
+        // rather than a prior candidate revision.
+        if let Some(sel) = selected.as_ref() {
+            if let Some(ev_cand_digest) = payload
+                .get("delivery_candidate_digest")
+                .and_then(Value::as_str)
+            {
+                if ev_cand_digest != sel.binding_digest {
+                    any_stale = true;
+                    continue;
+                }
+            } else {
+                let matches_manifest = payload.get("manifest_digest").and_then(Value::as_str)
+                    == Some(sel.candidate.binding.manifest_digest.as_str());
+                let matches_source_rev = sel
+                    .candidate
+                    .binding
+                    .source_revision
+                    .as_ref()
+                    .is_some_and(|rev| {
+                        payload.get("source_revision").and_then(Value::as_str)
+                            == Some(rev.value.as_str())
+                    });
+                if !matches_manifest && !matches_source_rev && recorded_at_us < sel.recorded_at_us {
+                    any_stale = true;
+                    continue;
+                }
+            }
+        }
+        // Distinguish the declared deliverable digest (`execution_result_digest` /
+        // `payload_json->>'output_digest'`) from an auxiliary attachment hash (`output_digest`).
+        let declared_deliverable_digest = execution_result_digest
+            .as_deref()
+            .or_else(|| payload.get("output_digest").and_then(Value::as_str));
+        if let Some(expected_digest) = current_artifact_digest {
+            if let Some(declared) = declared_deliverable_digest {
+                if declared != expected_digest {
+                    any_stale = true;
+                    continue;
+                }
+            } else if let Some(att_digest) = output_digest.as_deref() {
+                let bound_to_current_exec = current_execution_id.is_some()
+                    && ev_execution_id.as_deref() == current_execution_id;
+                if att_digest != expected_digest && !bound_to_current_exec {
+                    any_stale = true;
+                    continue;
+                }
+            } else {
+                let bound_to_current_exec = current_execution_id.is_some()
+                    && ev_execution_id.as_deref() == current_execution_id;
+                if !bound_to_current_exec {
+                    any_stale = true;
+                    continue;
+                }
+            }
         }
 
         let passed = payload.get("passed").and_then(Value::as_bool);

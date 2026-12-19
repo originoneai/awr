@@ -36,6 +36,8 @@ pub(crate) const COMMANDS: &[&str] = &[
     "lesson.confirm",
     "lesson.revoke",
     "lesson.mark_not_applicable",
+    "lesson.adopt",
+    "lesson.adjust",
     "lesson.promote",
     "decision.request",
     "decision.respond",
@@ -73,6 +75,8 @@ pub(crate) const COMMANDS: &[&str] = &[
     "delivery.register_pr",
     "delivery.observe_pr",
     "delivery.finalize",
+    "delivery.release.record",
+    "delivery.release.rollback",
     "delivery.export.publish",
     "delivery.export.revoke",
     "delivery.adopt",
@@ -113,6 +117,7 @@ pub(crate) const FREEZE_BLOCKED_OPS: &[&str] = &[
     "delivery.submit_and_request_review",
     "delivery.register_pr",
     "delivery.finalize",
+    "delivery.release.record",
     "delivery.export.publish",
     "delivery.adopt",
     "delivery.connector.configure",
@@ -149,6 +154,7 @@ pub(crate) const FREEZE_EXEMPT_OPS: &[&str] = &[
     "delivery.evidence.submit",
     "delivery.observe_pr",
     "delivery.export.revoke",
+    "delivery.release.rollback",
     "delivery.source.abandon",
     "delivery.integration.reject_prepared",
     "review.return",
@@ -156,6 +162,8 @@ pub(crate) const FREEZE_EXEMPT_OPS: &[&str] = &[
     "lesson.confirm",
     "lesson.revoke",
     "lesson.mark_not_applicable",
+    "lesson.adopt",
+    "lesson.adjust",
     "lesson.promote",
     "decision.request",
     "decision.respond",
@@ -270,6 +278,7 @@ enum Action {
     Delivery(delivery::Action),
     Export(crate::cross_workstream_exports::Action),
     Adopt(crate::cross_workstream_adoption::Adopt),
+    Release(Box<crate::delivery_releases::ReleaseCommandAction>),
 }
 
 struct Applied {
@@ -342,6 +351,14 @@ impl WorkstreamCommand {
             return Ok(Action::Export(
                 crate::cross_workstream_exports::Action::parse(&self.op, self.args.clone())?,
             ));
+        }
+        if matches!(
+            self.op.as_str(),
+            "delivery.release.record" | "delivery.release.rollback"
+        ) {
+            return Ok(Action::Release(Box::new(
+                crate::delivery_releases::ReleaseCommandAction::parse(&self.op, self.args.clone())?,
+            )));
         }
         if self.op.starts_with("lesson.") {
             return Ok(Action::Lesson(Box::new(lessons::Action::parse(
@@ -969,6 +986,16 @@ impl WorkstreamCommandStore {
                     data,
                 }
             }
+            Action::Release(a) => {
+                let (data, event) = Box::pin(crate::delivery_releases::apply_release_command(
+                    &tx, tenant, project, &auth, &command, ownership, *a,
+                ))
+                .await?;
+                Applied {
+                    preceding_events: vec![event],
+                    data,
+                }
+            }
             Action::Delivery(_) => {
                 unreachable!("neutral dispatch precedes the generic transaction")
             }
@@ -1170,6 +1197,8 @@ async fn record_command_delivery_ops_audit(
         }
         "delivery.register_pr" => ("delivery.register_pr", "delivery", "delivery_id"),
         "delivery.observe_pr" => ("delivery.observe_pr", "delivery", "delivery_id"),
+        "delivery.release.record" => ("delivery.release.record", "delivery", "release_id"),
+        "delivery.release.rollback" => ("delivery.release.rollback", "delivery", "release_id"),
         "work.complete" | "delivery.finalize" => ("delivery.finalize", "completion", "receipt_id"),
         _ => return Ok(()),
     };
@@ -1247,7 +1276,8 @@ async fn apply(
         | Action::Decision(_)
         | Action::Delivery(_)
         | Action::Export(_)
-        | Action::Adopt(_) => Err(invalid()), // Specialized dispatch only.
+        | Action::Adopt(_)
+        | Action::Release(_) => Err(invalid()), // Specialized dispatch only.
         Action::Start(a) => {
             let active: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM awr_team.sessions
                 WHERE tenant_id=$1 AND project_id=$2 AND actor_id=$3 AND client_id=$4 AND conversation_id=$5 AND work_id=$6 AND state='active')",
@@ -1724,13 +1754,19 @@ mod freeze_policy_tests {
         assert!(command_blocked_by_write_freeze("handoff.accept"));
         assert!(command_blocked_by_write_freeze("work.complete"));
         assert!(command_blocked_by_write_freeze("delivery.export.publish"));
+        assert!(command_blocked_by_write_freeze("delivery.release.record"));
         assert!(!command_blocked_by_write_freeze("session.checkpoint"));
         assert!(!command_blocked_by_write_freeze("session.end"));
         assert!(!command_blocked_by_write_freeze("claim.release"));
         assert!(!command_blocked_by_write_freeze("execution.cancel"));
         assert!(!command_blocked_by_write_freeze("execution.reconcile"));
         assert!(!command_blocked_by_write_freeze("delivery.export.revoke"));
+        assert!(!command_blocked_by_write_freeze(
+            "delivery.release.rollback"
+        ));
         assert!(!command_blocked_by_write_freeze("lesson.revoke"));
+        assert!(!command_blocked_by_write_freeze("lesson.adopt"));
+        assert!(!command_blocked_by_write_freeze("lesson.adjust"));
         // Fail-closed default for unknown future operations.
         assert!(command_blocked_by_write_freeze("unknown.future.mutation"));
     }

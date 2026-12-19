@@ -1315,11 +1315,76 @@ fn add_remaining_closed_command_schemas(command: &mut Value) {
     ] {
         add_closed_command_args_schema(command, op, &required, &optional);
     }
+
+    let release_text = |limit: u64| json!({"type":"string","minLength":1,"maxLength":limit,"x-nonblank-utf8":true,"x-max-utf8-bytes":limit});
+    let nullable_release_text = |limit: u64| json!({"type":["string","null"],"minLength":1,"maxLength":limit,"x-nonblank-utf8":true,"x-max-utf8-bytes":limit});
+    let post_release_check =
+        json!({"type":"string","enum":["passed","failed","pending","not_required","unknown"]});
+    let release_trust = json!({"type":"string","enum":["adapter_observation","operator_recorded"]});
+    command["properties"]["args"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .extend(
+            json!({
+                "target_environment": release_text(128),
+                "recipient": nullable_release_text(256),
+                "release_version": release_text(256),
+                "artifact_digest": json!({"type":"string","pattern":"^[0-9a-f]{64}$"}),
+                "delivery_receipt_ref": release_text(2048),
+                "post_release_check_status": post_release_check,
+                "trust_level": release_trust,
+                "automatically_verified": {"type":"boolean"},
+                "rollback_of_release_id": json!({"type":"string","minLength":1,"maxLength":128,"x-identity-utf8":{"maxUtf8Bytes":128,"rejectControls":true}}),
+                "restored_release_version": release_text(256),
+                "restored_artifact_digest": json!({"type":"string","pattern":"^[0-9a-f]{64}$"})
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+    for (op, required, optional) in [
+        (
+            "delivery.release.record",
+            vec![
+                "session_id",
+                "expected_session_version",
+                "target_environment",
+                "release_version",
+                "artifact_digest",
+                "delivery_receipt_ref",
+                "post_release_check_status",
+                "trust_level",
+                "automatically_verified",
+            ],
+            vec!["completion_receipt_id", "recipient", "reason"],
+        ),
+        (
+            "delivery.release.rollback",
+            vec![
+                "session_id",
+                "expected_session_version",
+                "rollback_of_release_id",
+                "restored_release_version",
+                "restored_artifact_digest",
+                "delivery_receipt_ref",
+                "post_release_check_status",
+                "trust_level",
+                "automatically_verified",
+                "reason",
+            ],
+            vec![],
+        ),
+    ] {
+        add_closed_command_args_schema(command, op, &required, &optional);
+        command["allOf"].as_array_mut().unwrap().last_mut().unwrap()["then"]["properties"]["args"]
+            ["properties"]["reason"] = release_text(2048);
+    }
 }
 
 fn add_lesson_input_schema(command: &mut Value, query: &mut Value) {
     let text = |limit: u64| json!({"type":"string","minLength":1,"maxLength":limit,"x-nonblank-utf8":true,"x-max-utf8-bytes":limit});
     let identity = json!({"type":"string","minLength":1,"maxLength":128,"x-identity-utf8":{"maxUtf8Bytes":128,"rejectControls":true}});
+    let offer_token = json!({"type":"string","minLength":1,"maxLength":512,"x-nonblank-utf8":true,"x-max-utf8-bytes":512});
     let content = json!({"type":"object","additionalProperties":false,
         "required":["title","original_words","when_to_use","not_applicable","observed_result","scope","dependencies"],
         "properties":{"title":text(200),"original_words":text(8192),"when_to_use":text(2048),
@@ -1332,13 +1397,29 @@ fn add_lesson_input_schema(command: &mut Value, query: &mut Value) {
                 "properties":{"documents":{"type":"array","maxItems":20,"items":{"type":"object","additionalProperties":false,
                     "required":["path","sha256"],"properties":{"path":text(1024),"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}},
                     "decision_ids":{"type":"array","maxItems":20,"items":identity}}}}});
-    command["properties"]["args"]["properties"].as_object_mut().unwrap().extend(
-        json!({"content":content,"lesson_id":identity,"expected_lesson_version":{"type":"string","pattern":"^[1-9][0-9]*$"}}).as_object().unwrap().clone());
+    command["properties"]["args"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .extend(
+            json!({
+                "content": content,
+                "lesson_id": identity,
+                "expected_lesson_version": {"type":"string","pattern":"^[1-9][0-9]*$"},
+                "offer_token": offer_token,
+                "revocation_reason": text(2048),
+                "action_ref": text(256)
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
     for op in [
         "lesson.propose",
         "lesson.confirm",
         "lesson.revoke",
         "lesson.mark_not_applicable",
+        "lesson.adopt",
+        "lesson.adjust",
         "lesson.promote",
     ] {
         let mut required = vec!["session_id", "expected_session_version"];
@@ -1347,18 +1428,24 @@ fn add_lesson_input_schema(command: &mut Value, query: &mut Value) {
         } else {
             required.extend(["lesson_id", "expected_lesson_version"]);
         }
-        if op == "lesson.mark_not_applicable" {
+        if matches!(op, "lesson.mark_not_applicable" | "lesson.adjust") {
             required.push("reason");
         }
-        let optional = if op == "lesson.confirm" {
-            vec!["content"]
-        } else {
-            vec![]
+        let optional = match op {
+            "lesson.confirm" => vec!["content"],
+            "lesson.revoke" => vec!["revocation_reason"],
+            "lesson.mark_not_applicable" => vec!["offer_token"],
+            "lesson.adopt" | "lesson.adjust" => vec!["offer_token", "action_ref", "note"],
+            _ => vec![],
         };
         add_closed_command_args_schema(command, op, &required, &optional);
-        if op == "lesson.mark_not_applicable" {
-            command["allOf"].as_array_mut().unwrap().last_mut().unwrap()["then"]["properties"]["args"]
-                ["properties"]["reason"] = text(2048);
+        let branch_props = &mut command["allOf"].as_array_mut().unwrap().last_mut().unwrap()["then"]
+            ["properties"]["args"]["properties"];
+        if matches!(op, "lesson.mark_not_applicable" | "lesson.adjust") {
+            branch_props["reason"] = text(2048);
+        }
+        if matches!(op, "lesson.adopt" | "lesson.adjust") {
+            branch_props["note"] = text(2048);
         }
     }
     query["allOf"].as_array_mut().unwrap().push(json!({
@@ -5382,6 +5469,8 @@ mod tests {
             "lesson.confirm",
             "lesson.revoke",
             "lesson.mark_not_applicable",
+            "lesson.adopt",
+            "lesson.adjust",
             "lesson.promote",
         ] {
             assert!(
@@ -5433,8 +5522,54 @@ mod tests {
                 );
                 assert_eq!(
                     args["properties"].get("reason").is_some(),
-                    op == "lesson.mark_not_applicable"
+                    matches!(op, "lesson.mark_not_applicable" | "lesson.adjust")
                 );
+                assert_eq!(
+                    args["properties"].get("offer_token").is_some(),
+                    matches!(
+                        op,
+                        "lesson.mark_not_applicable" | "lesson.adopt" | "lesson.adjust"
+                    )
+                );
+                assert_eq!(
+                    args["properties"].get("revocation_reason").is_some(),
+                    op == "lesson.revoke"
+                );
+                assert_eq!(
+                    args["properties"].get("action_ref").is_some(),
+                    matches!(op, "lesson.adopt" | "lesson.adjust")
+                );
+                assert_eq!(
+                    args["properties"].get("note").is_some(),
+                    matches!(op, "lesson.adopt" | "lesson.adjust")
+                );
+            }
+        }
+        for op in ["delivery.release.record", "delivery.release.rollback"] {
+            assert!(
+                command["properties"]["op"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(op))
+            );
+            let branch = command["allOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["if"]["properties"]["op"]["const"] == op)
+                .unwrap();
+            let args = &branch["then"]["properties"]["args"];
+            assert_eq!(args["additionalProperties"], false);
+            let required = args["required"].as_array().unwrap();
+            for key in [
+                "session_id",
+                "expected_session_version",
+                "delivery_receipt_ref",
+                "post_release_check_status",
+                "trust_level",
+                "automatically_verified",
+            ] {
+                assert!(required.contains(&json!(key)), "{op} missing {key}");
             }
         }
         let query = &tools

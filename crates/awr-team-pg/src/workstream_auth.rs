@@ -656,7 +656,9 @@ pub fn command_business_action(op: &str) -> Option<awr_team::Action> {
         | "lesson.propose"
         | "lesson.confirm"
         | "lesson.revoke"
-        | "lesson.mark_not_applicable" => SessionMaintainOwn,
+        | "lesson.mark_not_applicable"
+        | "lesson.adopt"
+        | "lesson.adjust" => SessionMaintainOwn,
         "decision.request" => ClaimManageOwn,
         "claim.acquire" | "claim.renew" | "claim.release" | "handoff.propose"
         | "handoff.accept" | "handoff.reject" | "handoff.cancel" | "handoff.timeout"
@@ -680,7 +682,9 @@ pub fn command_business_action(op: &str) -> Option<awr_team::Action> {
         | "delivery.integration.prepare"
         | "delivery.integration.reject_prepared"
         | "delivery.export.publish"
-        | "delivery.export.revoke" => DeliveryFinalize,
+        | "delivery.export.revoke"
+        | "delivery.release.record"
+        | "delivery.release.rollback" => DeliveryFinalize,
         "planning.propose" => PlanningPropose,
         "planning.edit_draft" | "update.record" => PlanningEditDraft,
         "planning.approve" | "admission.decide" => PlanningApprove,
@@ -885,14 +889,26 @@ pub(crate) enum CommandAuthPhase {
 /// unsupported capabilities and must be refused by callers.
 pub(crate) fn command_authority(op: &str) -> Option<DomainAuthority> {
     Some(match op {
-        "session.checkpoint" | "session.end" | "claim.release" | "execution.cancel"
-        | "execution.report" | "handoff.reject" | "handoff.cancel" | "handoff.timeout"
-        | "lesson.revoke" | "handoff.inspect" | "review.return" | "work.rework"
-        | "decision.cancel" => DomainAuthority::WritePreserve,
+        "session.checkpoint"
+        | "session.end"
+        | "claim.release"
+        | "execution.cancel"
+        | "execution.report"
+        | "handoff.reject"
+        | "handoff.cancel"
+        | "handoff.timeout"
+        | "lesson.revoke"
+        | "handoff.inspect"
+        | "review.return"
+        | "work.rework"
+        | "decision.cancel"
+        | "delivery.release.rollback" => DomainAuthority::WritePreserve,
         "session.start"
         | "lesson.propose"
         | "lesson.confirm"
         | "lesson.mark_not_applicable"
+        | "lesson.adopt"
+        | "lesson.adjust"
         | "lesson.promote"
         | "decision.request"
         | "decision.respond"
@@ -916,6 +932,7 @@ pub(crate) fn command_authority(op: &str) -> Option<DomainAuthority> {
         | "delivery.finalize"
         | "delivery.export.publish"
         | "delivery.export.revoke"
+        | "delivery.release.record"
         | "delivery.adopt"
         | "delivery.integration.prepare"
         | "delivery.integration.reject_prepared"

@@ -1659,3 +1659,404 @@ async fn verification_missing_partial_failed_revoked_and_rerun_recovery() {
     );
     assert!(unnamed_recovered.goal_closable);
 }
+
+#[tokio::test]
+async fn verification_distinguishes_auxiliary_log_from_mismatched_deliverable_and_recovers_on_rerun()
+ {
+    let (_guard, admin, db) = common::fresh_team_schema().await;
+    seed_project(&admin, TENANT, PROJECT, SNAPSHOT).await;
+    let store =
+        DeliveryReleaseStore::from_config(common::with_app_role(&common::test_config(), &db));
+
+    let work_id = "work-aux-digest";
+    let contract = make_contract(
+        work_id,
+        vec!["ci.test".into()],
+        vec![CompletionStage::Implemented, CompletionStage::Verified],
+        None,
+    );
+    let hash = seed_work(&admin, TENANT, PROJECT, SNAPSHOT, &contract).await;
+    let current_digest = "a".repeat(64);
+    let other_digest = "9".repeat(64);
+    let log_digest = "7".repeat(64);
+    let exec_id = "exec-aux-1";
+
+    admin
+        .execute(
+            "INSERT INTO awr_team.executions(
+                tenant_id, project_id, id, work_id, fence, contract_hash,
+                input_digest, executor_actor_id, state, result_digest
+             ) VALUES ($1,$2,$3,$4,1,$5,$6,$7,'succeeded',$8)",
+            &[
+                &TENANT,
+                &PROJECT,
+                &exec_id,
+                &work_id,
+                &hash,
+                &"b".repeat(64),
+                &ACTOR_DEV,
+                &current_digest,
+            ],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.artifacts(
+                tenant_id, project_id, id, object_key, sha256, byte_length, media_type, state, created_by
+             ) VALUES ($1,$2,'art-aux-log','obj/ci.log',$3,24,'text/plain','finalized',$4)",
+            &[&TENANT, &PROJECT, &log_digest, &ACTOR_DEV],
+        )
+        .await
+        .unwrap();
+
+    // 1. Unattached report declaring a DIFFERENT deliverable `output_digest` -> Stale, never Satisfied.
+    admin
+        .execute(
+            "INSERT INTO awr_team.evidence(
+                tenant_id, project_id, id, work_id, execution_id, artifact_id, contract_hash,
+                input_digest, output_digest, execution_result_digest, evidence_kind, trust_basis,
+                digest, payload_json, created_by
+             ) VALUES ($1,$2,'ev-wrong-deliverable',$3,NULL,NULL,$4,$5,NULL,$6,'report','trusted_executor',
+                       $7,$8,$9)",
+            &[
+                &TENANT,
+                &PROJECT,
+                &work_id,
+                &hash,
+                &"b".repeat(64),
+                &other_digest,
+                &"c".repeat(64),
+                &json!({ "passed": true, "output_digest": other_digest, "verified_checks": ["ci.test"] }),
+                &ACTOR_DEV,
+            ],
+        )
+        .await
+        .unwrap();
+    let stale_unattached = store
+        .five_fact_projection(TENANT, PROJECT, work_id)
+        .await
+        .unwrap();
+    assert_eq!(stale_unattached.verified.status, VerifiedFactStatus::Stale);
+    assert!(!stale_unattached.goal_closable);
+
+    // 2. Arbitrary auxiliary log attachment with no execution_id and no matching deliverable digest -> still Stale.
+    admin
+        .execute(
+            "INSERT INTO awr_team.evidence(
+                tenant_id, project_id, id, work_id, execution_id, artifact_id, contract_hash,
+                input_digest, output_digest, execution_result_digest, evidence_kind, trust_basis,
+                digest, payload_json, created_by
+             ) VALUES ($1,$2,'ev-unlinked-log',$3,NULL,'art-aux-log',$4,$5,$6,NULL,'report','trusted_executor',
+                       $7,$8,$9)",
+            &[
+                &TENANT,
+                &PROJECT,
+                &work_id,
+                &hash,
+                &"b".repeat(64),
+                &log_digest,
+                &"d".repeat(64),
+                &json!({ "passed": true, "verified_checks": ["ci.test"] }),
+                &ACTOR_DEV,
+            ],
+        )
+        .await
+        .unwrap();
+    let stale_log = store
+        .five_fact_projection(TENANT, PROJECT, work_id)
+        .await
+        .unwrap();
+    assert_eq!(stale_log.verified.status, VerifiedFactStatus::Stale);
+    assert!(!stale_log.goal_closable);
+
+    // 3. Auxiliary log attachment paired with the MATCHING deliverable `execution_result_digest` -> Satisfied!
+    admin
+        .execute(
+            "INSERT INTO awr_team.evidence(
+                tenant_id, project_id, id, work_id, execution_id, artifact_id, contract_hash,
+                input_digest, output_digest, execution_result_digest, evidence_kind, trust_basis,
+                digest, payload_json, created_by
+             ) VALUES ($1,$2,'ev-matched-with-log',$3,$4,'art-aux-log',$5,$6,$7,$8,'report','trusted_executor',
+                       $9,$10,$11)",
+            &[
+                &TENANT,
+                &PROJECT,
+                &work_id,
+                &exec_id,
+                &hash,
+                &"b".repeat(64),
+                &log_digest,
+                &current_digest,
+                &"e".repeat(64),
+                &json!({ "passed": true, "output_digest": current_digest, "verified_checks": ["ci.test"] }),
+                &ACTOR_DEV,
+            ],
+        )
+        .await
+        .unwrap();
+    let recovered = store
+        .five_fact_projection(TENANT, PROJECT, work_id)
+        .await
+        .unwrap();
+    assert_eq!(recovered.verified.status, VerifiedFactStatus::Satisfied);
+    assert!(recovered.goal_closable);
+}
+
+#[tokio::test]
+async fn release_command_blocks_under_write_freeze_while_rollback_remains_available() {
+    use awr_core::{Id, Workstream, WorkstreamCatalog, WorkstreamState};
+    use awr_team::{SourceActivationPlan, WorkstreamBundle, WorkstreamContract};
+    use awr_team_pg::{
+        FreezeScopeKind, FreezeTriggerKind, IngestRequest, SourceFile, SourceStore,
+        WorkstreamCommand, WorkstreamQuery, WorkstreamReadStore, WriteFreezeRequest,
+        WriteFreezeStore, workstream_credential_hash,
+    };
+
+    let (_guard, admin, db) = common::fresh_team_schema().await;
+    let token = "awr1.rel-admin.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let hash = workstream_credential_hash(token).unwrap();
+    admin
+        .batch_execute(
+            "INSERT INTO awr_team.tenants(id,name,status) VALUES('t-rel','Rel','active');
+             INSERT INTO awr_team.actors(tenant_id,id,kind,display_name,status) VALUES
+               ('t-rel','rel-admin','human','Admin','active'),
+               ('t-rel','rel-rev','human','Reviewer','active');
+             INSERT INTO awr_team.projects(tenant_id,id,key,mode,coordinator_epoch,status) VALUES
+               ('t-rel','p-rel','p-rel','team','ep-rel','active');
+             INSERT INTO awr_team.project_memberships(tenant_id,project_id,actor_id,role) VALUES
+               ('t-rel','p-rel','rel-admin','admin'),
+               ('t-rel','p-rel','rel-rev','reviewer');
+             INSERT INTO awr_team.work_scopes(tenant_id,project_id,id,name,status) VALUES
+               ('t-rel','p-rel','main','Main','active');",
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.credentials(tenant_id,id,actor_id,client_id,secret_hash)
+             VALUES('t-rel','rel-admin','rel-admin','cli-rel',$1)",
+            &[&hash],
+        )
+        .await
+        .unwrap();
+    let contract = make_contract(
+        "work-rel-freeze",
+        vec![],
+        vec![CompletionStage::ReleasedOrDelivered],
+        None,
+    );
+    let bundle = WorkstreamBundle {
+        codec: WorkstreamBundle::CODEC.into(),
+        catalog: WorkstreamCatalog {
+            version: 1,
+            project_id: "p-rel".into(),
+            legacy_default: None,
+            workstreams: vec![Workstream {
+                id: Id::from(1),
+                project_id: "p-rel".into(),
+                external_key: "main".into(),
+                title: "main".into(),
+                state: WorkstreamState::Active,
+                authority_version: 1,
+                goal_keys: vec!["main".into()],
+                acceptance_contracts: vec![],
+            }],
+        },
+        contracts: vec![WorkstreamContract {
+            workstream_id: Id::from(1),
+            contract,
+        }],
+    };
+    let app_cfg = common::with_app_role(&common::test_config(), &db);
+    let source = SourceStore::from_config(app_cfg.clone());
+    let ingested = source
+        .ingest(IngestRequest {
+            tenant_id: "t-rel".into(),
+            project_id: "p-rel".into(),
+            actor_id: "rel-admin".into(),
+            parser_version: "workstreams/1".into(),
+            files: vec![SourceFile {
+                path: "workstreams.json".into(),
+                bytes: serde_json::to_vec(&bundle).unwrap(),
+            }],
+        })
+        .await
+        .unwrap();
+    source
+        .approve(
+            "t-rel",
+            "p-rel",
+            &ingested.proposal_id,
+            "rel-rev",
+            &ingested.manifest_digest,
+        )
+        .await
+        .unwrap();
+    source
+        .activate_workstreams(
+            "t-rel",
+            "p-rel",
+            "rel-admin",
+            &ingested.proposal_id,
+            &SourceActivationPlan {
+                candidate_digest: ingested.manifest_digest.clone(),
+                parser_version: ingested.parser_version.clone(),
+                expected_authority_epoch: ingested.base_epoch.clone(),
+                approved_candidate_digest: ingested.manifest_digest.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let ws_id = Id::from(1).to_string();
+    admin
+        .execute(
+            "INSERT INTO awr_team.workstream_grants(tenant_id,project_id,actor_id,client_id,workstream_id,authority_version,can_read,can_write)
+             VALUES('t-rel','p-rel','rel-admin','cli-rel',$1,1,true,true)",
+            &[&ws_id],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.sessions(tenant_id,project_id,id,scope_id,work_id,actor_id,client_id,conversation_id,state,workstream_id,ownership_version)
+             VALUES('t-rel','p-rel','sess-rel','main','work-rel-freeze','rel-admin','cli-rel','conv-rel','active',$1,1)",
+            &[&ws_id],
+        )
+        .await
+        .unwrap();
+
+    let reads = WorkstreamReadStore::from_config(app_cfg.clone());
+    let prepare_q: WorkstreamQuery = serde_json::from_value(json!({
+        "protocol_version": 1,
+        "op": "work.prepare",
+        "work_id": "work-rel-freeze",
+    }))
+    .unwrap();
+    let prep = reads
+        .query("t-rel", "p-rel", token, prepare_q)
+        .await
+        .unwrap();
+    let make_cmd = |req_id: &str, op: &str, args: serde_json::Value| -> WorkstreamCommand {
+        serde_json::from_value(json!({
+            "protocol_version": 1,
+            "request_id": req_id,
+            "op": op,
+            "workstream_id": prep["workstream_id"],
+            "work_id": "work-rel-freeze",
+            "coordinator_epoch": prep["coordinator_epoch"],
+            "expected_project_revision": prep["project_revision"],
+            "expected_authority_version": prep["authority_version"],
+            "expected_ownership_version": prep["data"]["ownership_version"],
+            "expected_contract_hash": prep["data"]["contract_hash"],
+            "args": args,
+        }))
+        .unwrap()
+    };
+
+    // 1. Record an initial release while unfrozen.
+    let first_rel = reads
+        .commands()
+        .execute(
+            "t-rel",
+            "p-rel",
+            token,
+            make_cmd(
+                "rel-cmd-1",
+                "delivery.release.record",
+                json!({
+                    "session_id": "sess-rel",
+                    "expected_session_version": "1",
+                    "target_environment": "production",
+                    "release_version": "v1.0.0",
+                    "artifact_digest": "a".repeat(64),
+                    "delivery_receipt_ref": "deploy://prod/v1.0.0",
+                    "post_release_check_status": "passed",
+                    "trust_level": "adapter_observation",
+                    "automatically_verified": true,
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    let first_release_id = first_rel["receipt"]["data"]["release_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Activate a work-scoped write freeze.
+    WriteFreezeStore::from_config(app_cfg.clone())
+        .freeze(&WriteFreezeRequest {
+            tenant_id: "t-rel".into(),
+            project_id: "p-rel".into(),
+            scope_kind: FreezeScopeKind::Work,
+            target_id: "work-rel-freeze".into(),
+            trigger_kind: FreezeTriggerKind::Manual,
+            frozen_by_actor_id: "rel-admin".into(),
+            reason: "Incident active".into(),
+            release_condition: "Rollback verified".into(),
+        })
+        .await
+        .unwrap();
+
+    // 3. Forward release (`delivery.release.record`) MUST be blocked under freeze.
+    let blocked = reads
+        .commands()
+        .execute(
+            "t-rel",
+            "p-rel",
+            token,
+            make_cmd(
+                "rel-cmd-blocked",
+                "delivery.release.record",
+                json!({
+                    "session_id": "sess-rel",
+                    "expected_session_version": "1",
+                    "target_environment": "production",
+                    "release_version": "v1.1.0",
+                    "artifact_digest": "b".repeat(64),
+                    "delivery_receipt_ref": "deploy://prod/v1.1.0",
+                    "post_release_check_status": "passed",
+                    "trust_level": "adapter_observation",
+                    "automatically_verified": true,
+                }),
+            ),
+        )
+        .await;
+    assert!(
+        matches!(blocked, Err(PgError::ProjectNotAvailable)),
+        "delivery.release.record must be blocked under active freeze, got {blocked:?}"
+    );
+
+    // 4. Emergency rollback (`delivery.release.rollback`) remains allowed while frozen.
+    let rb = reads
+        .commands()
+        .execute(
+            "t-rel",
+            "p-rel",
+            token,
+            make_cmd(
+                "rel-cmd-rollback",
+                "delivery.release.rollback",
+                json!({
+                    "session_id": "sess-rel",
+                    "expected_session_version": "1",
+                    "rollback_of_release_id": first_release_id,
+                    "restored_release_version": "v0.9.9",
+                    "restored_artifact_digest": "9".repeat(64),
+                    "delivery_receipt_ref": "deploy://prod/rb-v0.9.9",
+                    "post_release_check_status": "passed",
+                    "trust_level": "adapter_observation",
+                    "automatically_verified": true,
+                    "reason": "Emergency incident mitigation during write freeze",
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rb["receipt"]["data"]["release_version"], "v0.9.9");
+    assert_eq!(
+        rb["receipt"]["data"]["rollback_of_release_id"],
+        first_release_id
+    );
+}

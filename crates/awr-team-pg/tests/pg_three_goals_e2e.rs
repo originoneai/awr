@@ -35,14 +35,13 @@ use awr_team::{
 use awr_team_pg::{
     ApprovedFactStatus, AuthorizationStore, BatchShardingStore, BatchStopCondition,
     ClaimShardRequest, CreateBatchRequest, DeliveryReleaseStore, FreezeScopeKind, FreezeStatus,
-    FreezeTriggerKind, HandoffStore, ImplementedFactStatus, IngestRequest,
-    LessonEngagementDisposition, LessonOfferTokenClaims, MergedFactStatus, PgError,
-    PlanningDraftRequest, PlanningSuggestRequest, PostReleaseCheckStatus, RecordReleaseRequest,
-    ReleaseTrustLevel, ReleasedFactStatus, ReportShardRequest, ShardBoundarySpec, ShardOutcome,
-    ShardState, SourceFile, SourceStore, UnfreezeRequest, VerificationReceipt, VerifiedFactStatus,
-    VerifyAggregationRequest, WorkstreamCommand, WorkstreamQuery, WorkstreamReadStore,
-    WriteFreezeRequest, WriteFreezeStore, compute_input_manifest_digest, mint_lesson_offer_token,
-    workstream_credential_hash,
+    FreezeTriggerKind, HandoffStore, ImplementedFactStatus, IngestRequest, LessonOfferTokenClaims,
+    MergedFactStatus, PgError, PlanningDraftRequest, PlanningSuggestRequest,
+    PostReleaseCheckStatus, RecordReleaseRequest, ReleaseTrustLevel, ReleasedFactStatus,
+    ReportShardRequest, ShardBoundarySpec, ShardOutcome, ShardState, SourceFile, SourceStore,
+    UnfreezeRequest, VerificationReceipt, VerifiedFactStatus, VerifyAggregationRequest,
+    WorkstreamCommand, WorkstreamQuery, WorkstreamReadStore, WriteFreezeRequest, WriteFreezeStore,
+    compute_input_manifest_digest, mint_lesson_offer_token, workstream_credential_hash,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -2500,49 +2499,52 @@ async fn order_export_phase_6(f: &order_export_env::OrderExportFixture) {
         .unwrap()
         .to_owned();
 
-    let delivered = f
-        .reads
-        .commands()
-        .record_lesson_delivery(
-            TENANT,
-            PROJECT,
-            "dev-a",
-            "dev-a-codex",
-            &async_offer_token,
-            "async-export-v2",
-            &lesson_id,
-            2,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        delivered.disposition,
-        LessonEngagementDisposition::Delivered
-    );
-
-    let adopted = f
-        .reads
-        .commands()
-        .record_lesson_engagement(
-            TENANT,
-            PROJECT,
-            "async-export-v2",
-            &lesson_id,
-            2,
-            LessonEngagementDisposition::Adopted,
-            Some("commit-async-v2-cancel-check"),
-            Some("Re-checked cancellation state before writing async export file"),
-        )
-        .await
-        .unwrap();
-    assert_eq!(adopted.disposition, LessonEngagementDisposition::Adopted);
-
-    // Mark secondary lesson `not_applicable` through the real command layer
-    // (`WorkstreamCommandStore::execute` -> `lesson.mark_not_applicable`) from the
-    // consuming task `async-export-v2` with its verifiable `offer_token`.
+    // Adopt primary lesson on `async-export-v2` and mark secondary lesson `not_applicable`
+    // strictly through the authorized command entrypoint (`WorkstreamCommandStore::execute` ->
+    // `lesson.adopt` / `lesson.mark_not_applicable`) with verifiable `offer_token`s.
     let na_async_sess = f
         .start_sess(DEV_A_CODEX_TOKEN, "async-export-v2", "oer-na-async-sess")
         .await;
+    let adopt_receipt = f
+        .exec_ok(
+            DEV_A_CODEX_TOKEN,
+            "async-export-v2",
+            "oer-adopt-primary-async",
+            "lesson.adopt",
+            json!({
+                "session_id": na_async_sess,
+                "expected_session_version": "1",
+                "lesson_id": lesson_id,
+                "expected_lesson_version": "2",
+                "offer_token": async_offer_token,
+                "action_ref": "commit-async-v2-cancel-check",
+                "note": "Re-checked cancellation state before writing async export file",
+            }),
+        )
+        .await;
+    assert_eq!(adopt_receipt["lesson_version"], "2");
+    assert_eq!(adopt_receipt["disposition"], "adopted");
+    assert_eq!(adopt_receipt["duplicate_engagement"], false);
+
+    // Repeating `lesson.adopt` with a fresh request_id deduplicates cleanly without inflating counts.
+    let dup_adopt = f
+        .exec_ok(
+            DEV_A_CODEX_TOKEN,
+            "async-export-v2",
+            "oer-adopt-primary-async-dup",
+            "lesson.adopt",
+            json!({
+                "session_id": na_async_sess,
+                "expected_session_version": "1",
+                "lesson_id": lesson_id,
+                "expected_lesson_version": "2",
+                "offer_token": async_offer_token,
+            }),
+        )
+        .await;
+    assert_eq!(dup_adopt["disposition"], "adopted");
+    assert_eq!(dup_adopt["duplicate_engagement"], true);
+
     let na_receipt = f
         .exec_ok(
             DEV_A_CODEX_TOKEN,
@@ -2594,6 +2596,131 @@ async fn order_export_phase_6(f: &order_export_env::OrderExportFixture) {
     assert_eq!(na_stats.outcomes.not_adopted, 1);
     assert_eq!(na_stats.outcomes.completed, 0);
 
+    Box::pin(order_export_phase_6_adjust_and_revoke(
+        f,
+        &lesson_sess,
+        &na_async_sess,
+        &lesson_id,
+        &stale_offer_token,
+    ))
+    .await;
+}
+
+async fn order_export_phase_6_adjust_and_revoke(
+    f: &order_export_env::OrderExportFixture,
+    lesson_sess: &str,
+    na_async_sess: &str,
+    lesson_id: &str,
+    stale_offer_token: &str,
+) {
+    use order_export_env::*;
+    // Confirm `lesson.adjust` works via the authorized command entrypoint and rejects
+    // private `candidate` lessons and `revoked` lessons cleanly.
+    let cand_prop = f
+        .exec_ok(
+            DEV_A_CODEX_TOKEN,
+            "backend-retry",
+            "oer-lesson-cand-only",
+            "lesson.propose",
+            json!({
+                "session_id": lesson_sess,
+                "expected_session_version": "1",
+                "content": {
+                    "title": "Draft private candidate lesson",
+                    "original_words": "Private unconfirmed candidate note on retry jitter",
+                    "when_to_use": "Only after confirmation",
+                    "not_applicable": "Before confirmation",
+                    "observed_result": "Draft observation",
+                    "scope": { "path_prefixes": ["src/export/retry"], "task_tags": ["retry"] },
+                    "dependencies": { "documents": [], "decision_ids": [] }
+                }
+            }),
+        )
+        .await;
+    let cand_lesson_id = cand_prop["lesson_id"].as_str().unwrap().to_owned();
+    assert!(matches!(
+        f.exec(
+            DEV_A_CODEX_TOKEN,
+            "async-export-v2",
+            "oer-adopt-private-cand",
+            "lesson.adopt",
+            json!({
+                "session_id": na_async_sess,
+                "expected_session_version": "1",
+                "lesson_id": cand_lesson_id,
+                "expected_lesson_version": "1",
+            }),
+        )
+        .await,
+        Err(PgError::Forbidden)
+    ));
+    assert!(matches!(
+        f.exec(
+            DEV_A_CODEX_TOKEN,
+            "async-export-v2",
+            "oer-adjust-private-cand",
+            "lesson.adjust",
+            json!({
+                "session_id": na_async_sess,
+                "expected_session_version": "1",
+                "lesson_id": cand_lesson_id,
+                "expected_lesson_version": "1",
+                "reason": "Should be rejected for unconfirmed candidate",
+            }),
+        )
+        .await,
+        Err(PgError::Forbidden)
+    ));
+    f.exec_ok(
+        DEV_A_CODEX_TOKEN,
+        "backend-retry",
+        "oer-lesson-cand-confirm",
+        "lesson.confirm",
+        json!({
+            "session_id": lesson_sess,
+            "expected_session_version": "1",
+            "lesson_id": cand_lesson_id,
+            "expected_lesson_version": "1",
+        }),
+    )
+    .await;
+    let prep_for_adjust = f.prepare(DEV_A_CODEX_TOKEN, "async-export-v2").await;
+    let adjust_offer_token = prep_for_adjust["data"]["lessons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["lesson_id"] == cand_lesson_id)
+        .unwrap()["offer_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let adjust_receipt = f
+        .exec_ok(
+            DEV_A_CODEX_TOKEN,
+            "async-export-v2",
+            "oer-adjust-confirmed",
+            "lesson.adjust",
+            json!({
+                "session_id": na_async_sess,
+                "expected_session_version": "1",
+                "lesson_id": cand_lesson_id,
+                "expected_lesson_version": "2",
+                "reason": "Adapted jitter multiplier for async export worker pool",
+                "offer_token": adjust_offer_token,
+                "action_ref": "commit-async-v2-jitter",
+            }),
+        )
+        .await;
+    assert_eq!(adjust_receipt["disposition"], "adjusted");
+    assert_eq!(adjust_receipt["duplicate_engagement"], false);
+    let adjust_stats = f
+        .reads
+        .lesson_stats(TENANT, PROJECT, DEV_A_CODEX_TOKEN, Some(&cand_lesson_id))
+        .await
+        .unwrap();
+    assert_eq!(adjust_stats.delivered_count, 1);
+    assert_eq!(adjust_stats.adjusted_count, 1);
+
     // Author revokes primary lesson with `revocation_reason`.
     f.exec_ok(
         DEV_A_CODEX_TOKEN,
@@ -2621,7 +2748,42 @@ async fn order_export_phase_6(f: &order_export_env::OrderExportFixture) {
         "revoked lesson must immediately disappear from work.prepare"
     );
 
-    // Previously minted `offer_token` is immediately rejected after revocation.
+    // Previously minted `offer_token` and command entrypoints are immediately rejected after revocation.
+    assert!(matches!(
+        f.exec(
+            DEV_A_CODEX_TOKEN,
+            "backend-retry",
+            "oer-adopt-after-revoke",
+            "lesson.adopt",
+            json!({
+                "session_id": lesson_sess,
+                "expected_session_version": "1",
+                "lesson_id": lesson_id,
+                "expected_lesson_version": "2",
+                "offer_token": stale_offer_token,
+            }),
+        )
+        .await,
+        Err(PgError::PreconditionsChanged)
+    ));
+    assert!(matches!(
+        f.exec(
+            DEV_A_CODEX_TOKEN,
+            "backend-retry",
+            "oer-adjust-after-revoke",
+            "lesson.adjust",
+            json!({
+                "session_id": lesson_sess,
+                "expected_session_version": "1",
+                "lesson_id": lesson_id,
+                "expected_lesson_version": "2",
+                "reason": "Cannot adjust a revoked lesson",
+                "offer_token": stale_offer_token,
+            }),
+        )
+        .await,
+        Err(PgError::PreconditionsChanged)
+    ));
     assert!(matches!(
         f.reads
             .commands()

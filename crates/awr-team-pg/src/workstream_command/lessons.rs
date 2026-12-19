@@ -64,6 +64,10 @@ pub(super) struct Change {
     revocation_reason: Option<String>,
     #[serde(default)]
     offer_token: Option<String>,
+    #[serde(default)]
+    action_ref: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
 }
 
 pub(super) enum Action {
@@ -238,9 +242,16 @@ impl Action {
             || !identity(&a.lesson_id)
             || version(&a.expected_lesson_version)? == 0
             || (args.get("content").is_some() && op != "lesson.confirm")
-            || (args.get("reason").is_some() && op != "lesson.mark_not_applicable")
+            || (args.get("reason").is_some()
+                && !matches!(op, "lesson.mark_not_applicable" | "lesson.adjust"))
             || (args.get("revocation_reason").is_some() && op != "lesson.revoke")
-            || (args.get("offer_token").is_some() && op != "lesson.mark_not_applicable")
+            || (args.get("offer_token").is_some()
+                && !matches!(
+                    op,
+                    "lesson.mark_not_applicable" | "lesson.adopt" | "lesson.adjust"
+                ))
+            || (args.get("action_ref").is_some() && !matches!(op, "lesson.adopt" | "lesson.adjust"))
+            || (args.get("note").is_some() && !matches!(op, "lesson.adopt" | "lesson.adjust"))
         {
             return Err(invalid());
         }
@@ -257,9 +268,21 @@ impl Action {
                 return Err(invalid());
             }
         }
+        if let Some(action_ref) = &a.action_ref {
+            if !text(action_ref, 256) {
+                return Err(invalid());
+            }
+        }
+        if let Some(note) = &a.note {
+            if !text(note, 2048) {
+                return Err(invalid());
+            }
+        }
         match op {
-            "lesson.confirm" | "lesson.revoke" | "lesson.promote" => (),
-            "lesson.mark_not_applicable" if a.reason.as_deref().is_some_and(|s| text(s, 2048)) => {
+            "lesson.confirm" | "lesson.revoke" | "lesson.promote" | "lesson.adopt" => (),
+            "lesson.mark_not_applicable" | "lesson.adjust"
+                if a.reason.as_deref().is_some_and(|s| text(s, 2048)) =>
+            {
                 ()
             }
             _ => return Err(invalid()),
@@ -562,6 +585,142 @@ async fn upsert_not_applicable_engagement(
     Ok(())
 }
 
+/// Upsert a confirmed lesson adoption/adjustment into `awr_team.lesson_engagements`,
+/// deduplicating repeated calls for the same `(work_id, lesson_id, lesson_version)`
+/// while preserving prior disposition history. Returns `true` when already recorded
+/// with the same disposition.
+#[allow(clippy::too_many_arguments)]
+async fn upsert_consumed_engagement(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work_id: &str,
+    lesson_id: &str,
+    lesson_version: i64,
+    actor_id: &str,
+    offer_token_digest: Option<&str>,
+    disposition: LessonEngagementDisposition,
+    action_ref: Option<&str>,
+    note: Option<&str>,
+) -> PgResult<bool> {
+    let disp_str = disposition.as_str();
+    let existing = tx
+        .query_opt(
+            "SELECT disposition, action_ref, note, revision_history_json, outcome_status,
+                    (extract(epoch FROM updated_at)*1000)::bigint
+             FROM awr_team.lesson_engagements
+             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+               AND lesson_id=$4 AND lesson_version=$5
+             FOR UPDATE",
+            &[&tenant, &project, &work_id, &lesson_id, &lesson_version],
+        )
+        .await?;
+
+    if let Some(prev) = existing {
+        let prev_disp: String = prev.get(0);
+        if prev_disp == disp_str {
+            if offer_token_digest.is_some() {
+                tx.execute(
+                    "UPDATE awr_team.lesson_engagements
+                        SET offer_token_digest = COALESCE(offer_token_digest, $6::text),
+                            delivered_at = COALESCE(delivered_at, clock_timestamp()),
+                            delivered_by_actor_id = COALESCE(delivered_by_actor_id, $7::text),
+                            updated_at = clock_timestamp()
+                      WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                        AND lesson_id=$4 AND lesson_version=$5",
+                    &[
+                        &tenant,
+                        &project,
+                        &work_id,
+                        &lesson_id,
+                        &lesson_version,
+                        &offer_token_digest,
+                        &actor_id,
+                    ],
+                )
+                .await?;
+            }
+            return Ok(true);
+        }
+        let prev_action_ref: Option<String> = prev.get(1);
+        let prev_note: Option<String> = prev.get(2);
+        let mut history: Vec<Value> = prev
+            .get::<_, Value>(3)
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let prev_outcome: String = prev.get(4);
+        let prev_updated_ms: i64 = prev.get(5);
+        history.push(json!({
+            "disposition": prev_disp,
+            "action_ref": prev_action_ref,
+            "note": prev_note,
+            "outcome_status": prev_outcome,
+            "recorded_at_unix_ms": prev_updated_ms,
+        }));
+        let history_json = Value::Array(history);
+        tx.execute(
+            "UPDATE awr_team.lesson_engagements
+                SET offer_token_digest = COALESCE(offer_token_digest, $6::text),
+                    delivered_at = COALESCE(delivered_at, CASE WHEN $6::text IS NOT NULL THEN clock_timestamp() ELSE NULL END),
+                    delivered_by_actor_id = COALESCE(delivered_by_actor_id, CASE WHEN $6::text IS NOT NULL THEN $7::text ELSE NULL END),
+                    disposition = $8,
+                    action_ref = $9,
+                    note = $10,
+                    revision_history_json = $11,
+                    outcome_status = 'pending',
+                    updated_at = clock_timestamp()
+              WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                AND lesson_id=$4 AND lesson_version=$5",
+            &[
+                &tenant,
+                &project,
+                &work_id,
+                &lesson_id,
+                &lesson_version,
+                &offer_token_digest,
+                &actor_id,
+                &disp_str,
+                &action_ref,
+                &note,
+                &history_json,
+            ],
+        )
+        .await?;
+    } else {
+        tx.execute(
+            "INSERT INTO awr_team.lesson_engagements(
+                tenant_id, project_id, work_id, lesson_id, lesson_version,
+                offer_token_digest, delivered_at, delivered_by_actor_id,
+                disposition, action_ref, note, revision_history_json,
+                outcome_status, updated_at
+             )
+             VALUES (
+                $1,$2,$3,$4,$5,
+                $6::text,
+                CASE WHEN $6::text IS NOT NULL THEN clock_timestamp() ELSE NULL END,
+                CASE WHEN $6::text IS NOT NULL THEN $7::text ELSE NULL END,
+                $8, $9, $10, '[]'::jsonb,
+                'pending', clock_timestamp()
+             )",
+            &[
+                &tenant,
+                &project,
+                &work_id,
+                &lesson_id,
+                &lesson_version,
+                &offer_token_digest,
+                &actor_id,
+                &disp_str,
+                &action_ref,
+                &note,
+            ],
+        )
+        .await?;
+    }
+    Ok(false)
+}
+
 pub(super) async fn apply(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -608,12 +767,17 @@ pub(super) async fn apply(
             )
         }
         Action::Change(a) => {
-            // Only `lesson.mark_not_applicable` may target a confirmed lesson created in
+            // Cross-task consumption/feedback commands (`lesson.mark_not_applicable`,
+            // `lesson.adopt`, `lesson.adjust`) may target a confirmed lesson created in
             // another task, subject to strict source-work read authorization, offer-token
             // or scope-eligibility binding, active status, and deduplication.
             // `lesson.confirm`, `lesson.revoke`, and `lesson.promote` always stay bound
             // strictly to `lessons.work_id == command.work_id`.
-            let r = if command.op == "lesson.mark_not_applicable" {
+            let is_cross_task_op = matches!(
+                command.op.as_str(),
+                "lesson.mark_not_applicable" | "lesson.adopt" | "lesson.adjust"
+            );
+            let r = if is_cross_task_op {
                 tx.query_opt(
                     "SELECT work_id,author_person_id,stage,status,version,content_json,
                             recheck_required,recheck_reason,promoted_rule_ref,
@@ -656,8 +820,14 @@ pub(super) async fn apply(
             if command.op == "lesson.revoke" && author != person {
                 return Err(PgError::Forbidden);
             }
-            if command.op == "lesson.mark_not_applicable" {
-                if stage == "candidate" && (source_work_id != command.work_id || author != person) {
+            if is_cross_task_op {
+                if matches!(command.op.as_str(), "lesson.adopt" | "lesson.adjust") {
+                    if !matches!(stage.as_str(), "project" | "team_rule") {
+                        return Err(PgError::Forbidden);
+                    }
+                } else if stage == "candidate"
+                    && (source_work_id != command.work_id || author != person)
+                {
                     return Err(PgError::Forbidden);
                 }
                 let now_ms: i64 = tx
@@ -698,7 +868,7 @@ pub(super) async fn apply(
                         now_ms,
                     )?;
                 } else if source_work_id != command.work_id {
-                    // Legacy callers omitting `offer_token` still must prove the consuming work
+                    // Callers omitting `offer_token` still must prove the consuming work
                     // item's active contract matches the lesson's declared path/tag scope.
                     let consuming_row = tx
                         .query_opt(
@@ -785,6 +955,39 @@ pub(super) async fn apply(
                 }
                 "lesson.promote" if stage == "project" => {
                     stage = "team_rule".into();
+                }
+                "lesson.adopt" | "lesson.adjust" => {
+                    if persisted_recheck {
+                        return Err(PgError::PreconditionsChanged);
+                    }
+                    bump_version = false;
+                    let target_disposition = if command.op == "lesson.adopt" {
+                        LessonEngagementDisposition::Adopted
+                    } else {
+                        LessonEngagementDisposition::Adjusted
+                    };
+                    let token_digest = a
+                        .offer_token
+                        .as_deref()
+                        .map(|tok| sha256_hex(tok.as_bytes()));
+                    let effective_note = match command.op.as_str() {
+                        "lesson.adjust" => a.note.as_deref().or(a.reason.as_deref()),
+                        _ => a.note.as_deref(),
+                    };
+                    duplicate_feedback = upsert_consumed_engagement(
+                        tx,
+                        tenant,
+                        project,
+                        &command.work_id,
+                        &a.lesson_id,
+                        v,
+                        &auth.actor_id,
+                        token_digest.as_deref(),
+                        target_disposition,
+                        a.action_ref.as_deref(),
+                        effective_note,
+                    )
+                    .await?;
                 }
                 "lesson.mark_not_applicable" => {
                     bump_version = false;
@@ -892,10 +1095,12 @@ pub(super) async fn apply(
                 v + 1
             } else {
                 // Third-party applicability feedback never bumps lessons.version,
-                // but does re-evaluate staleness so reaching the counterexample threshold
-                // automatically pauses distribution until reconfirmation.
-                let _ =
-                    persist_lesson_staleness_check(tx, tenant, project, &a.lesson_id, None).await?;
+                // and reaching the counterexample threshold pauses distribution
+                // until reconfirmation.
+                if command.op == "lesson.mark_not_applicable" {
+                    let _ = persist_lesson_staleness_check(tx, tenant, project, &a.lesson_id, None)
+                        .await?;
+                }
                 v
             };
 
@@ -923,6 +1128,12 @@ pub(super) async fn apply(
     });
     if command.op == "lesson.mark_not_applicable" {
         data["duplicate_feedback"] = json!(duplicate_feedback);
+    } else if command.op == "lesson.adopt" {
+        data["disposition"] = json!("adopted");
+        data["duplicate_engagement"] = json!(duplicate_feedback);
+    } else if command.op == "lesson.adjust" {
+        data["disposition"] = json!("adjusted");
+        data["duplicate_engagement"] = json!(duplicate_feedback);
     }
     Ok(Applied {
         data,
