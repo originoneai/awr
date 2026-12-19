@@ -548,6 +548,179 @@ mod worker_scope_enforcement_pg {
     }
 
     #[tokio::test]
+    async fn audit19_freeze_after_prepare() {
+        for follow_resource_mappings in [false] {
+            let repo = git::GitFixture::integration(false);
+            let f = integration_fixture::setup_integration_with_candidate(Some(
+                repo.integration_candidate(),
+            ))
+            .await;
+
+            // Update work item "a"'s authoritative contract in PostgreSQL to scope_paths = ["src/export"].
+            let row = f
+                .admin
+                .query_one(
+                    "SELECT snapshot_id, contract_json FROM awr_team.work_contracts
+                     WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id='a'",
+                    &[&TENANT, &PROJECT],
+                )
+                .await
+                .unwrap();
+            let snapshot_id: String = row.get(0);
+            let mut contract: WorkContract = serde_json::from_value(row.get(1)).unwrap();
+            contract.scope_paths = vec!["src/export".into()];
+            let new_hash = contract.hash().unwrap();
+            f.admin
+                .execute(
+                    "UPDATE awr_team.work_contracts SET contract_json=$1, contract_hash=$2
+                     WHERE tenant_id=$3 AND project_id=$4 AND snapshot_id=$5 AND scope_id='main' AND work_id='a'",
+                    &[&json!(contract), &new_hash, &TENANT, &PROJECT, &snapshot_id],
+                )
+                .await
+                .unwrap();
+
+            let p = prepare(&f.reads, A, "a").await;
+            let set = integration_fixture::set(&p);
+            assert_eq!(set.contract_hash, new_hash);
+
+            // Switch connector "git" to local_git against this bare repository.
+            f.store
+                .configure_connector(
+                    TENANT,
+                    PROJECT,
+                    WORKER,
+                    ConfigureDeliveryConnector {
+                        request_id: "configure-local-git-scope".into(),
+                        read_set: set.clone(),
+                        expected_connector_version: "1".into(),
+                        mapping: DeliveryConnectorMapping {
+                            connector_id: "git".into(),
+                            provider: "local_git".into(),
+                            resource: repo.config.resource.clone(),
+                            principal_actor_id: "integrator".into(),
+                            principal_client_id: "cli-worker".into(),
+                            fact_source: FactSource::AdapterObservation,
+                            enabled: true,
+                            source_locator: None,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+
+            let claim_id = f.selection.claim_id.clone();
+            let fence = f.selection.fence.clone();
+            let lease_version = f.selection.lease_version.clone();
+            let initial_digest = f.selection.candidate.binding.digest().unwrap();
+
+            let clean_rev = commit_tree_with_files_and_optional_symlink(
+                &repo,
+                &[("src/export/retry.rs", EXPORT_RETRY_CONTENT)],
+                None,
+                "refs/heads/cand-clean",
+            );
+            let (clean_id, _) = prepare_approved_intent_for_commit(
+                &f,
+                &repo,
+                &set,
+                &claim_id,
+                &fence,
+                &lease_version,
+                "clean",
+                "2",
+                "2",
+                Some(initial_digest),
+                &clean_rev,
+            )
+            .await;
+            let freeze = WriteFreezeStore::from_config(f.config.clone())
+                .freeze(&WriteFreezeRequest {
+                    tenant_id: TENANT.into(),
+                    project_id: PROJECT.into(),
+                    scope_kind: FreezeScopeKind::Work,
+                    target_id: "a".into(),
+                    trigger_kind: FreezeTriggerKind::Manual,
+                    frozen_by_actor_id: "supervisor".into(),
+                    reason: "Pause before any repository write".into(),
+                    release_condition: "Supervisor checks the candidate".into(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(freeze.status, FreezeStatus::Active);
+            assert_eq!(repo.bare(&["rev-parse", "refs/heads/main"]), repo.base);
+            // Start the REAL LocalGitWorkerRuntime against PostgreSQL + Git.
+            let runtime = LocalGitWorkerRuntime::start(
+                &service(),
+                Some(worker_config(
+                    &repo,
+                    if follow_resource_mappings {
+                        "scope-worker-mapped"
+                    } else {
+                        "scope-worker-direct"
+                    },
+                    follow_resource_mappings,
+                )),
+                DeliverySyncStore::from_config(f.config.clone()),
+                |_| Some(WORKER.into()),
+            )
+            .await
+            .unwrap();
+
+            for _ in 0..60 {
+                if repo.bare(&["rev-parse", "refs/heads/main"]) != repo.base {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            runtime.shutdown().await;
+            let head = repo.bare(&["rev-parse", "refs/heads/main"]);
+            eprintln!(
+                "freeze={:?} approved_candidate={clean_rev} target_after_worker={head} intent={clean_id}",
+                freeze.status
+            );
+            assert_eq!(head, repo.base, "worker must not advance a frozen task");
+        }
+    }
+
+    #[tokio::test]
+    async fn audit19_selected_candidate_must_match_verification() {
+        let f = integration_fixture::setup_integration().await;
+        let mut q = query("work.observe");
+        q.work_id = Some("a".into());
+        let before = f.reads.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
+        assert_eq!(
+            before["data"]["five_facts"]["verified"]["status"],
+            "satisfied"
+        );
+        let mut next = f.selection.clone();
+        next.request_id = "new-revision".into();
+        next.expected_selected_digest = Some(f.request.candidate_digest.clone());
+        next.candidate.binding.candidate_version = "2".into();
+        next.candidate
+            .binding
+            .source_revision
+            .as_mut()
+            .unwrap()
+            .value = "d".repeat(64);
+        let res = f
+            .store
+            .select_candidate(TENANT, PROJECT, A, next)
+            .await
+            .unwrap();
+        assert_eq!(res["data"]["selection_version"], "2");
+        let after = f.reads.query(TENANT, PROJECT, A, q).await.unwrap();
+        let verified = &after["data"]["five_facts"]["verified"];
+        eprintln!(
+            "selection=2 revision={} verified={}",
+            "d".repeat(64),
+            verified
+        );
+        assert_ne!(
+            verified["status"], "satisfied",
+            "CI for candidate 1 should not count for candidate 2"
+        );
+    }
+    #[tokio::test]
     async fn real_local_git_worker_enforces_scope_paths_against_mixed_diff_prefix_trick_and_symlink_then_accepts_clean_commit()
      {
         for follow_resource_mappings in [false, true] {

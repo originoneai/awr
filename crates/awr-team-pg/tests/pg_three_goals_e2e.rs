@@ -7400,3 +7400,141 @@ async fn fix_b3_cross_task_lesson_feedback_auth_revocation_and_dedup() {
     let f = Box::pin(setup()).await;
     Box::pin(b3_run_cross_task_feedback_checks(&f)).await;
 }
+
+#[tokio::test]
+async fn audit19_stale_verification() {
+    use order_export_env::*;
+    let f = Box::pin(setup()).await;
+    let runner_token = RUNNER_BACKEND_TOKEN;
+    let work_id = "backend-retry";
+    let tag = "audit-unattached";
+    let declared_scope = ["src/export/retry"];
+    let observed_paths = ["src/export/retry/cancel.rs"];
+    let artifact_text = "backend-retry-new-output";
+    let runner_sess = f
+        .start_sess(runner_token, work_id, &format!("{tag}-runner-sess"))
+        .await;
+    let p = f.prepare(runner_token, work_id).await;
+    let claim = if p["data"]["responsibility"]["relation"] == "pool" {
+        f.exec_ok(
+                    runner_token,
+                    work_id,
+                    &format!("{tag}-claim"),
+                    "task.claim_available",
+                    json!({
+                        "session_id": runner_sess,
+                        "expected_session_version": "1",
+                        "expected_responsibility_version": p["data"]["responsibility"]["version"],
+                        "expected_work_version": p["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),
+                        "ttl_seconds": 600,
+                    }),
+                )
+                .await
+    } else {
+        f.exec_ok(
+                    runner_token,
+                    work_id,
+                    &format!("{tag}-claim"),
+                    "claim.acquire",
+                    json!({
+                        "session_id": runner_sess,
+                        "expected_session_version": "1",
+                        "expected_work_version": p["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),
+                        "ttl_seconds": 600,
+                    }),
+                )
+                .await
+    };
+
+    let p = f.prepare(runner_token, work_id).await;
+    let intent = f
+        .exec_ok(
+            runner_token,
+            work_id,
+            &format!("{tag}-exec-prep"),
+            "execution.prepare",
+            json!({
+                "session_id": runner_sess,
+                "expected_session_version": "1",
+                "claim_id": claim["claim_id"],
+                "expected_fence": claim["fence"],
+                "expected_lease_version": claim["lease_version"],
+                "expected_work_version": p["data"]["runtime"]["work_version"],
+                "input_digest": INPUT_DIGEST,
+                "declared_scope": declared_scope,
+            }),
+        )
+        .await;
+
+    let p = f.prepare(runner_token, work_id).await;
+    let started = f
+        .exec(
+            runner_token,
+            work_id,
+            &format!("{tag}-exec-start"),
+            "execution.start",
+            json!({
+                "session_id": runner_sess,
+                "expected_session_version": "1",
+                "claim_id": claim["claim_id"],
+                "expected_fence": claim["fence"],
+                "expected_lease_version": claim["lease_version"],
+                "expected_work_version": p["data"]["runtime"]["work_version"],
+                "execution_id": intent["execution_id"],
+                "expected_execution_version": intent["execution_version"],
+                "execution_mode": "caller_managed",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(started["execution_authorized"], true);
+    let exec_version = started["receipt"]["data"]["execution_version"].clone();
+
+    let output_digest = sha256_hex(artifact_text.as_bytes());
+    f.exec_ok(
+        runner_token,
+        work_id,
+        &format!("{tag}-exec-attest"),
+        "execution.attest",
+        json!({
+            "session_id": runner_sess,
+            "expected_session_version": "1",
+            "execution_id": intent["execution_id"],
+            "expected_execution_version": exec_version,
+            "facts": {
+                "outcome": "succeeded",
+                "input_digest": INPUT_DIGEST,
+                "output_digest": output_digest,
+                "environment_digest": ENV_DIGEST,
+                "observed_paths": observed_paths,
+                "executor_stopped": true,
+                "note": format!("Trusted execution succeeded for {work_id} ({tag})"),
+            }
+        }),
+    )
+    .await;
+
+    let other = sha256_hex(b"other output");
+    f.exec_ok(runner_token,work_id,"submit-other-digest","evidence.submit",json!({
+        "session_id":runner_sess, "expected_session_version":"1",
+        "input_digest":INPUT_DIGEST,"dirty_tree":false,
+        "payload":{"passed":true,"output_digest":other,"verified_checks":["cargo.test.export_retry"]}
+    })).await;
+    let mut q = make_query("work.observe");
+    q.work_id = Some(work_id.into());
+    let observed = f
+        .reads
+        .query(TENANT, PROJECT, runner_token, q)
+        .await
+        .unwrap();
+    let facts = &observed["data"]["five_facts"];
+    eprintln!(
+        "current={output_digest}, declared={other}, verified={}",
+        facts["verified"]
+    );
+    assert_eq!(facts["implemented"]["artifact_digest"], output_digest);
+    assert_ne!(
+        facts["verified"]["status"], "satisfied",
+        "report pertains to another result"
+    );
+}

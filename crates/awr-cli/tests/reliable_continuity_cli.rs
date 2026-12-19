@@ -250,6 +250,19 @@ fn spawn_scripted_server(
                     {
                         resp_val["receipt"]["request_id"] = json!(req_id);
                     }
+                    if resp_val["data"]["receipt"]["request_hash"] == "__PG_RECEIPT__" {
+                        let calls = rec_clone.lock().unwrap();
+                        let cmd = &calls
+                            .iter()
+                            .find(|(path, _)| path.ends_with("/command"))
+                            .unwrap()
+                            .1;
+                        let h=awr_team::request_hash(&json!({
+                            "protocol":"awr-team-workstream-command-v1","tenant":"org-1","project":"01M1B1BPROJECT",
+                            "actor":"alice","client":"alice-cli","command":cmd
+                        })).unwrap();
+                        resp_val["data"]["receipt"]["request_hash"] = json!(h);
+                    }
                     let body_bytes = serde_json::to_vec(&resp_val).unwrap();
                     let reason = match status {
                         200 => "OK",
@@ -1899,4 +1912,234 @@ work_items:
         "checkpoint should succeed after consuming all v2 pages: {}",
         String::from_utf8_lossy(&ok_v2_ckpt.stderr)
     );
+}
+
+fn audit_reconcile_after_drop(remove_ids: bool) {
+    let dir = TempProject::new("drop-reconcile");
+    let (base, recorded, server) = spawn_scripted_server(vec![
+        // 1. work.prepare
+        MockAction::Json(200, prepare_resp("W-1", "50")),
+        // 2. session.inspect
+        MockAction::Json(200, session_inspect_resp("SES-1", "4", "50")),
+        // 3. POST /command commits on server, then drops TCP connection before sending reply!
+        MockAction::DropAfterRead,
+        // 4. Client retries: FIRST queries capabilities
+        MockAction::Json(200, caps_with_inspect()),
+        // 5. Client queries command.inspect -> server confirms original request committed!
+        MockAction::Json(
+            200,
+            json!({
+                "protocol_version": 1,
+                "project_revision": "51",
+                "data": {
+                    "state": "committed",
+                    "epoch_matches_current": true,
+                    "ownership_matches_current": true,
+                    "replayable_by_caller": true,
+                    "receipt": {
+                        "ok": true, "request_hash": "__PG_RECEIPT__",
+                        "op": "session.checkpoint",
+                        "request_id": "req-drop-1",
+                        "work_id": "W-1",
+                        "workstream_id": WS_ID,
+                        "committed_project_revision": "51",
+                        "data": {"session_id": "SES-1", "session_version": "5", "state": "active"}
+                    }
+                }
+            }),
+        ),
+    ]);
+    write_team_binding(dir.path(), &base, "tok_drop_123");
+
+    if remove_ids {
+        let file = dir.path().join(".awr/team-binding.json");
+        let mut val: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for field in ["tenant_id", "project_id"] {
+            val.as_object_mut().unwrap().remove(field);
+        }
+        fs::write(&file, serde_json::to_vec(&val).unwrap()).unwrap();
+    }
+    let out = run_awr(
+        dir.path(),
+        &[
+            "team",
+            "sync-checkpoint",
+            "--work",
+            "W-1",
+            "--session",
+            "SES-1",
+            "--summary",
+            "Blocked waiting for upstream schema",
+            "--next-action",
+            "Unblock schema review",
+            "--request-id",
+            "req-drop-1",
+            "--phase",
+            "blocked",
+            "--json",
+        ],
+        &[],
+    );
+    eprintln!(
+        "sparse={remove_ids}, ok={}, error={}",
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "sync-checkpoint should succeed via command.inspect reconciliation: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(resp["ok"], true);
+    assert_eq!(resp["phase"], "blocked");
+    assert_eq!(resp["remote_response"]["reconciled"], true);
+
+    server.join().unwrap();
+    let reqs = recorded.lock().unwrap();
+    // Crucial: ONLY ONE POST /command was ever sent — ZERO duplicate command submissions!
+    let command_posts: Vec<_> = reqs
+        .iter()
+        .filter(|(p, _)| p.ends_with("/command"))
+        .collect();
+    assert_eq!(
+        command_posts.len(),
+        1,
+        "must never duplicate-submit after commit: {reqs:?}"
+    );
+    assert_eq!(command_posts[0].1["args"]["progress"]["phase"], "blocked");
+    assert!(command_posts[0].1["args"]["client_info"].is_object());
+    assert!(
+        reqs.iter()
+            .any(|(_, b)| b["op"] == "command.inspect" && b["request_id"] == "req-drop-1")
+    );
+}
+#[test]
+fn audit19_full_binding() {
+    audit_reconcile_after_drop(false);
+}
+#[test]
+fn audit19_ordinary_binding() {
+    audit_reconcile_after_drop(true);
+}
+#[test]
+fn audit19_base_commit_is_not_final_commit() {
+    let dir = TempProject::new("sync-matrix-5");
+    let head = init_git(dir.path());
+    let short_head = &head[..10];
+    let diverged = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    assert_ne!(head, diverged);
+
+    let rec = json!({
+        "protocol_version": 1,
+        "project_revision": "42",
+        "data": {"items": [{"session_id": "SES-M5", "state": "active"}], "current_contract_hash": CONTRACT_HASH}
+    });
+    let obs_with = |checkpoint: Value, progress: Value| {
+        json!({
+            "protocol_version": 1,
+            "project_revision": "42",
+            "data": {
+                "work_id": "W-1",
+                "observed_at_unix_ms": 1_700_000_000_000i64,
+                "execution_authorized": false,
+                "session": {"id": "SES-M5", "state": "active"},
+                "checkpoint": checkpoint,
+                "progress": progress,
+                "guidance": {"code": "resume", "action": {"note": "Continue work"}}
+            }
+        })
+    };
+
+    let (base, _recorded, server) = spawn_scripted_server(vec![
+        // Case 4: Cross-machine / unbound local provenance -> cross_machine_remote_only
+        MockAction::Json(200, rec.clone()),
+        MockAction::Json(
+            200,
+            obs_with(
+                json!({"id": "c1", "contract_matches_current": true}),
+                json!({"summary": "remote", "artifacts": [{"label": "git_commit", "reference": head}]}),
+            ),
+        ),
+        // Case 1: Same machine, clean, abbreviated matching commit -> clean_matches_checkpoint
+        MockAction::Json(200, rec.clone()),
+        MockAction::Json(
+            200,
+            obs_with(
+                json!({"id": "c2", "contract_matches_current": true}),
+                json!({"summary": "match", "origin": {"session_id": "SES-M5"}, "artifacts": [{"label": "commit_sha", "reference": short_head.to_ascii_uppercase()}]}),
+            ),
+        ),
+        // Case 2: Same machine, clean, diverged commit -> clean_diverged_from_checkpoint
+        MockAction::Json(200, rec.clone()),
+        MockAction::Json(
+            200,
+            obs_with(
+                json!({"id": "c3", "contract_matches_current": true}),
+                json!({"summary": format!("ready (commit: {diverged})"), "artifacts": [{"label": "base_commit", "reference": head}]}),
+            ),
+        ),
+    ]);
+    write_team_binding(dir.path(), &base, "tok_m5_123");
+
+    // Case 4: cross-machine before binding
+    let v4: Value = serde_json::from_slice(
+        &run_awr(dir.path(), &["team", "recover", "W-1", "--json"], &[]).stdout,
+    )
+    .unwrap();
+    assert_eq!(v4["workspace_sync_status"], "cross_machine_remote_only");
+    assert_eq!(v4["workspace_provenance"]["remote_code_synced"], false);
+
+    // Bind session locally on this workstation.
+    let store = open_profile_companion(dir.path());
+    store
+        .upsert_binding("codex", "cx-m5", "W-1", Some("SES-M5"), "codex")
+        .unwrap();
+    drop(store);
+
+    // Case 1: same machine, clean, matching commit (case-insensitive abbreviated >=7 hex)
+    let v1: Value = serde_json::from_slice(
+        &run_awr(dir.path(), &["team", "recover", "W-1", "--json"], &[]).stdout,
+    )
+    .unwrap();
+    assert_eq!(v1["workspace_sync_status"], "clean_matches_checkpoint");
+    assert_eq!(v1["workspace_provenance"]["remote_code_synced"], true);
+    assert_eq!(v1["workspace_provenance"]["head_matches_checkpoint"], true);
+    assert_eq!(
+        v1["workspace_provenance"]["remote_commit_source"],
+        "progress.artifacts"
+    );
+
+    // Case 2: same machine, clean, diverged commit
+    let v2: Value = serde_json::from_slice(
+        &run_awr(dir.path(), &["team", "recover", "W-1", "--json"], &[]).stdout,
+    )
+    .unwrap();
+    eprintln!(
+        "base={head} expected={diverged} inferred={} synced={}",
+        v2["workspace_provenance"]["remote_commit_sha"],
+        v2["workspace_provenance"]["remote_code_synced"]
+    );
+    assert_eq!(
+        v2["workspace_sync_status"],
+        "clean_diverged_from_checkpoint"
+    );
+    assert_eq!(v2["workspace_provenance"]["remote_code_synced"], false);
+    assert_eq!(v2["workspace_provenance"]["head_matches_checkpoint"], false);
+    assert_eq!(v2["workspace_provenance"]["local_head_sha"], head);
+    assert_eq!(v2["workspace_provenance"]["remote_commit_sha"], diverged);
+    assert!(
+        v2["workspace_provenance"]["note"]
+            .as_str()
+            .unwrap()
+            .contains(&head)
+    );
+    assert!(
+        v2["workspace_provenance"]["note"]
+            .as_str()
+            .unwrap()
+            .contains(diverged)
+    );
+
+    server.join().unwrap();
 }

@@ -1448,3 +1448,74 @@ async fn handoff_hardening_viewer_rejection_default_ttl_auto_expiry_atomic_accep
         .get(0);
     assert_eq!(ho2_status, "inspected");
 }
+
+#[tokio::test]
+async fn audit19_claimed_subtree_limits_execution() {
+    let (_guard, admin, _, store) = setup().await;
+    admin.batch_execute(
+            "UPDATE awr_team.actors SET kind='system' WHERE id='agent';
+             UPDATE awr_team.workstream_grants SET can_write=true,can_attest_execution=true,grant_version=grant_version+1",
+    ).await.unwrap();
+    let writer = store.commands();
+    for work in ["a", "b-private"] {
+        update_contract(&admin, work, vec!["src"], vec![], None).await;
+    }
+    let mut claims = vec![];
+    for (token, work, session, channel, path) in [
+        (A, "a", "session-a", "channel-a", "src/a"),
+        (B, "b-private", "session-b", "channel-b", "src/b"),
+    ] {
+        let pi = json!({"channel_id": channel, "declared_scope": [path], "budget_note":"independent subtrees"});
+        let claim = writer
+            .execute(
+                TENANT,
+                PROJECT,
+                token,
+                claim_cmd(&store, token, work, session, channel, Some(pi)).await,
+            )
+            .await
+            .unwrap()["receipt"]["data"]
+            .clone();
+        assert_eq!(claim["parallel_intent"]["declared_scope"], json!([path]));
+        claims.push(claim);
+    }
+    let claim = &claims[0];
+    let p = prepare(&store, A, "a").await;
+    let prep = writer.execute(TENANT, PROJECT, A, command(&p, "prep-cross", "execution.prepare", json!({
+        "session_id":"session-a", "expected_session_version":"1", "claim_id":claim["claim_id"],
+        "expected_fence":claim["fence"], "expected_lease_version":claim["lease_version"],
+        "expected_work_version":p["data"]["runtime"]["work_version"], "input_digest":"a".repeat(64),
+        "declared_scope":["src/b"]
+    }))).await;
+    if matches!(
+        prep,
+        Err(PgError::ScopeExceeded | PgError::ResourceConflict)
+    ) {
+        return;
+    }
+    let prep = prep.unwrap()["receipt"]["data"].clone();
+    let p = prepare(&store, A, "a").await;
+    let start = writer.execute(TENANT,PROJECT,A, command(&p, "start-cross","execution.start",json!({
+        "session_id":"session-a", "expected_session_version":"1", "claim_id":claim["claim_id"],
+        "expected_fence":claim["fence"],"expected_lease_version":claim["lease_version"],
+        "expected_work_version":p["data"]["runtime"]["work_version"], "execution_id":prep["execution_id"],
+        "expected_execution_version":prep["execution_version"], "execution_mode":"reference_write_v1",
+        "expected_input_digest":"a".repeat(64)
+    }))).await;
+    let rows=admin.query("SELECT work_id,canonical_key FROM awr_team.resource_reservations WHERE state='reserved'", &[]).await.unwrap();
+    for row in rows {
+        eprintln!(
+            "work={} reserved={} while claims are a=src/a, b-private=src/b",
+            row.get::<_, String>(0),
+            row.get::<_, String>(1)
+        );
+    }
+    eprintln!(
+        "authorized={:?}",
+        start.as_ref().map(|v| &v["execution_authorized"])
+    );
+    assert!(matches!(
+        start,
+        Err(PgError::ScopeExceeded | PgError::ResourceConflict)
+    ));
+}
