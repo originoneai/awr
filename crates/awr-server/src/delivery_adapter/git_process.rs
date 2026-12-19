@@ -16,12 +16,14 @@ pub(super) struct GitProcess {
     pub timeout_ms: u64,
 }
 
-/// Safe, cross-platform cancellation handle for an in-flight `GitProcess`
-/// command. Safe to trigger synchronously from another OS thread (e.g. a
-/// PostgreSQL write-freeze listener or in-process freeze hook).
+/// Cross-platform cancellation handle for an in-flight `GitProcess` command.
+/// Safe to trigger synchronously from another OS thread (e.g. a PostgreSQL
+/// write-freeze listener or in-process freeze hook), even after the child closes
+/// its stdout/stderr pipes.
 pub(super) struct GitCancelHandle {
     cancelled: AtomicBool,
-    child: Mutex<Option<tokio::process::Child>>,
+    #[cfg(unix)]
+    live_pid: Mutex<Option<u32>>,
     notify: tokio::sync::Notify,
 }
 
@@ -29,7 +31,8 @@ impl GitCancelHandle {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             cancelled: AtomicBool::new(false),
-            child: Mutex::new(None),
+            #[cfg(unix)]
+            live_pid: Mutex::new(None),
             notify: tokio::sync::Notify::new(),
         })
     }
@@ -40,28 +43,49 @@ impl GitCancelHandle {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
         {
-            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(child) = guard.as_mut() {
-                let _ = child.start_kill();
+            let guard = self.live_pid.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pid) = *guard {
+                // SAFETY: `live_pid` is only populated with our newly spawned
+                // child PID and is always cleared before `child.wait()` reaps
+                // the zombie (either via `waitid(..., WEXITED | WNOWAIT)` or
+                // under this same lock before reaping), so the kernel cannot
+                // have recycled `pid`.
+                unsafe {
+                    let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
             }
         }
         self.notify.notify_waiters();
     }
 
-    fn install_child(&self, mut child: tokio::process::Child) -> Result<(), tokio::process::Child> {
-        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(unix)]
+    fn arm_pid(&self, pid: Option<u32>) -> bool {
+        let mut guard = self.live_pid.lock().unwrap_or_else(|e| e.into_inner());
         if self.cancelled.load(Ordering::SeqCst) {
-            let _ = child.start_kill();
-            return Err(child);
+            return false;
         }
-        *guard = Some(child);
-        Ok(())
+        *guard = pid;
+        true
     }
 
-    fn take_child(&self) -> Option<tokio::process::Child> {
-        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        guard.take()
+    #[cfg(unix)]
+    fn clear_pid(&self) {
+        let mut guard = self.live_pid.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    #[cfg(unix)]
+    fn kill_and_clear_pid(&self) {
+        let mut guard = self.live_pid.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pid) = guard.take() {
+            // SAFETY: `pid` is still our un-reaped direct child; clearing it
+            // under the lock before `child.wait()` guarantees no PID reuse.
+            unsafe {
+                let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
     }
 }
 
@@ -255,13 +279,14 @@ impl GitProcess {
     }
 
     /// Execute a fixed Git command while honoring an external cancellation
-    /// handle (such as an active write freeze arriving while the subprocess is
-    /// pending). Terminates and reaps the child immediately on cancellation.
+    /// handle (such as an active write freeze or lost freeze listener arriving
+    /// while the subprocess is pending — including after stdout/stderr close).
+    /// Terminates and reaps the child immediately on cancellation.
     pub async fn run_cancellable(
         &self,
         args: &[&str],
         limit: usize,
-        cancel: &GitCancelHandle,
+        cancel: &Arc<GitCancelHandle>,
     ) -> Result<Output, LocalGitError> {
         if cancel.is_cancelled() {
             return Err(LocalGitError::AuthorizationUnavailable);
@@ -278,44 +303,91 @@ impl GitProcess {
             .stderr
             .take()
             .ok_or(LocalGitError::RepositoryUnavailable)?;
-        if let Err(mut already_cancelled) = cancel.install_child(child) {
-            let _ =
-                tokio::time::timeout(Duration::from_millis(500), already_cancelled.wait()).await;
+
+        #[cfg(unix)]
+        let child_pid = child.id();
+        #[cfg(unix)]
+        if !cancel.arm_pid(child_pid) {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
             return Err(LocalGitError::AuthorizationUnavailable);
         }
+
         let operation = async {
             let notified = cancel.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if cancel.is_cancelled() {
-                if let Some(mut c) = cancel.take_child() {
-                    let _ = c.start_kill();
-                    let _ = tokio::time::timeout(Duration::from_millis(500), c.wait()).await;
-                }
+                #[cfg(unix)]
+                cancel.kill_and_clear_pid();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
                 return Err(LocalGitError::AuthorizationUnavailable);
             }
-            let pipes = async {
-                tokio::try_join!(read_limited(stdout, limit), read_limited(stderr, 16384))
+
+            #[cfg(unix)]
+            let wait_exit = async {
+                if let Some(pid) = child_pid {
+                    let cancel_for_wait = Arc::clone(cancel);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        loop {
+                            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                            // Wait for the child to exit WITHOUT reaping it (`WNOWAIT`)
+                            // so `live_pid` stays valid until the process has exited,
+                            // then clear `live_pid` before `child.wait()` reaps it.
+                            let rc = unsafe {
+                                libc::waitid(
+                                    libc::P_PID,
+                                    pid as libc::id_t,
+                                    &mut info,
+                                    libc::WEXITED | libc::WNOWAIT,
+                                )
+                            };
+                            if rc == 0 {
+                                break;
+                            }
+                            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                                continue;
+                            }
+                            break;
+                        }
+                        cancel_for_wait.clear_pid();
+                    })
+                    .await;
+                } else {
+                    cancel.clear_pid();
+                }
+                child
+                    .wait()
+                    .await
+                    .map_err(|_| LocalGitError::RepositoryUnavailable)
             };
+            #[cfg(not(unix))]
+            let wait_exit = async {
+                child
+                    .wait()
+                    .await
+                    .map_err(|_| LocalGitError::RepositoryUnavailable)
+            };
+
+            let run_all = async {
+                tokio::try_join!(
+                    read_limited(stdout, limit),
+                    read_limited(stderr, 16384),
+                    wait_exit
+                )
+            };
+
             tokio::select! {
                 biased;
                 _ = notified.as_mut() => {
-                    if let Some(mut c) = cancel.take_child() {
-                        let _ = c.start_kill();
-                        let _ = tokio::time::timeout(Duration::from_millis(500), c.wait()).await;
-                    }
+                    #[cfg(unix)]
+                    cancel.kill_and_clear_pid();
                     Err(LocalGitError::AuthorizationUnavailable)
                 }
-                pipe_res = pipes => {
-                    let Some(mut c) = cancel.take_child() else {
-                        return Err(LocalGitError::AuthorizationUnavailable);
-                    };
-                    match pipe_res {
-                        Ok((bytes, _)) => {
-                            let status = c
-                                .wait()
-                                .await
-                                .map_err(|_| LocalGitError::RepositoryUnavailable)?;
+                res = run_all => {
+                    match res {
+                        Ok((bytes, _, status)) => {
                             if cancel.is_cancelled() && status.code().is_none() {
                                 return Err(LocalGitError::AuthorizationUnavailable);
                             }
@@ -325,24 +397,27 @@ impl GitProcess {
                             })
                         }
                         Err(err) => {
-                            let _ = c.start_kill();
-                            let _ = tokio::time::timeout(Duration::from_millis(500), c.wait()).await;
+                            #[cfg(unix)]
+                            cancel.kill_and_clear_pid();
                             Err(err)
                         }
                     }
                 }
             }
         };
-        match tokio::time::timeout(Duration::from_millis(self.timeout_ms), operation).await {
-            Ok(result) => result,
-            Err(_) => {
-                if let Some(mut c) = cancel.take_child() {
-                    let _ = c.start_kill();
-                    let _ = tokio::time::timeout(Duration::from_millis(500), c.wait()).await;
+
+        let result =
+            match tokio::time::timeout(Duration::from_millis(self.timeout_ms), operation).await {
+                Ok(res) => res,
+                Err(_) => {
+                    #[cfg(unix)]
+                    cancel.kill_and_clear_pid();
+                    Err(LocalGitError::TimedOut)
                 }
-                Err(LocalGitError::TimedOut)
-            }
-        }
+            };
+        #[cfg(unix)]
+        cancel.clear_pid();
+        result
     }
 
     pub async fn text(&self, args: &[&str]) -> Result<Option<String>, LocalGitError> {

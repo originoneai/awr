@@ -543,28 +543,27 @@ impl LocalGitIntegrator {
                 return Err(LocalGitError::PreconditionsChanged.into());
             }
         }
-        let effective_scope_paths: &[String] = if !attempt.scope_paths.is_empty() {
-            &attempt.scope_paths
-        } else if !allowed_scope_paths.is_empty() {
-            allowed_scope_paths
-        } else {
-            &self.scope_paths
-        };
-        if !effective_scope_paths.is_empty() {
-            let source = attempt
-                .candidate
-                .binding
-                .source_revision
-                .as_ref()
-                .ok_or(LocalGitError::BindingMismatch)?;
-            let base_rev = report.target_revision.as_ref().map(|r| r.value.as_str());
-            verify_actual_diff_with_git_detailed(
-                &self.observer.git,
-                base_rev,
-                &source.value,
-                effective_scope_paths,
-            )
-            .await?;
+        let source = attempt
+            .candidate
+            .binding
+            .source_revision
+            .as_ref()
+            .ok_or(LocalGitError::BindingMismatch)?;
+        let base_rev = report.target_revision.as_ref().map(|r| r.value.as_str());
+        for scope_list in [
+            attempt.scope_paths.as_slice(),
+            allowed_scope_paths,
+            self.scope_paths.as_slice(),
+        ] {
+            if !scope_list.is_empty() {
+                verify_actual_diff_with_git_detailed(
+                    &self.observer.git,
+                    base_rev,
+                    &source.value,
+                    scope_list,
+                )
+                .await?;
+            }
         }
         Ok(())
     }

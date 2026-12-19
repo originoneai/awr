@@ -5,7 +5,7 @@ use tokio_postgres::Row;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ParallelIntent {
+pub(crate) struct ParallelIntent {
     pub channel_id: String,
     #[serde(default)]
     pub declared_scope: Vec<String>,
@@ -273,7 +273,7 @@ pub(super) async fn require_resolved_effects(
     Ok(())
 }
 
-pub(super) async fn load_claim_parallel_intent(
+pub(crate) async fn load_claim_parallel_intent(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,

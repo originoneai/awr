@@ -1692,15 +1692,22 @@ fn extract_remote_commit_sha(
             ("delivery", "delivery"),
             ("delivery_candidate", "delivery_candidate"),
         ] {
-            if let Some(obj) = obs.get(key).filter(|v| v.is_object())
-                && obj.get("contract_matches_current").and_then(Value::as_bool) != Some(false)
-            {
-                collect_commits_from_delivery_obj(obj, src, &mut candidates);
+            if let Some(obj) = obs.get(key).filter(|v| v.is_object()) {
+                let state = obj.get("state").and_then(Value::as_str);
+                let active = state.is_none() || state == Some("active");
+                if active
+                    && obj.get("contract_matches_current").and_then(Value::as_bool) != Some(false)
+                {
+                    collect_commits_from_delivery_obj(obj, src, &mut candidates);
+                }
             }
         }
         if let Some(arr) = obs.get("pr_deliveries").and_then(Value::as_array) {
             for item in arr {
+                let state = item.get("state").and_then(Value::as_str);
+                let pr_active = state.is_none() || state == Some("active");
                 if item.is_object()
+                    && pr_active
                     && item
                         .get("contract_matches_current")
                         .and_then(Value::as_bool)
@@ -1777,10 +1784,8 @@ fn collect_commits_from_progress_like(
         "checkpoint.summary"
     };
     for key in ["summary", "digest"] {
-        if let Some(text) = obj.get(key).and_then(Value::as_str)
-            && let Some(sha) = extract_commit_from_text(text)
-        {
-            out.push((sha, summary_src));
+        if let Some(text) = obj.get(key).and_then(Value::as_str) {
+            collect_commits_from_text(text, summary_src, out);
         }
     }
 }
@@ -1802,10 +1807,8 @@ fn collect_commits_from_checkpoint(checkpoint: &Value, out: &mut Vec<(String, &'
         collect_commits_from_artifacts(arr, "checkpoint.artifacts", out);
     }
     for ptr in ["/progress/summary", "/summary", "/digest"] {
-        if let Some(text) = checkpoint.pointer(ptr).and_then(Value::as_str)
-            && let Some(sha) = extract_commit_from_text(text)
-        {
-            out.push((sha, "checkpoint.summary"));
+        if let Some(text) = checkpoint.pointer(ptr).and_then(Value::as_str) {
+            collect_commits_from_text(text, "checkpoint.summary", out);
         }
     }
 }
@@ -1887,17 +1890,22 @@ fn collect_commits_from_artifacts(
     }
 }
 
-fn extract_commit_from_text(text: &str) -> Option<String> {
-    if let Some(pos) = text.find("(commit: ") {
+fn collect_commits_from_text(
+    mut text: &str,
+    source: &'static str,
+    out: &mut Vec<(String, &'static str)>,
+) {
+    while let Some(pos) = text.find("(commit: ") {
         let rest = &text[pos + 9..];
-        if let Some(end) = rest.find(')') {
-            let cand = rest[..end].trim();
-            if let Some(sha) = normalize_git_commit_sha(cand) {
-                return Some(sha);
-            }
+        let Some(end) = rest.find(')') else {
+            break;
+        };
+        let cand = rest[..end].trim();
+        if let Some(sha) = normalize_git_commit_sha(cand) {
+            out.push((sha, source));
         }
+        text = &rest[end + 1..];
     }
-    None
 }
 
 fn normalize_git_commit_sha(raw: &str) -> Option<String> {

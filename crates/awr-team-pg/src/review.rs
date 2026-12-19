@@ -338,7 +338,8 @@ impl ReviewStore {
         lock_project(&tx, tenant_id, project_id).await?;
         let row = tx
             .query_opt(
-                "SELECT work_id, author_actor_id, bundle_hash, state, round_index, contract_hash
+                "SELECT work_id, author_actor_id, bundle_hash, state, round_index, contract_hash,
+                        evidence_id
                  FROM awr_team.review_rounds
                  WHERE tenant_id=$1 AND project_id=$2 AND id=$3
                  FOR UPDATE",
@@ -352,8 +353,38 @@ impl ReviewStore {
         let bundle_hash: String = row.get(2);
         let state: String = row.get(3);
         let round_index: i32 = row.get(4);
+        let evidence_id: Option<String> = row.get(6);
         if state != "open" {
             return Err(PgError::ReviewRequired);
+        }
+        if let Some(eid) = evidence_id.as_deref() {
+            let ev_active = tx
+                .query_opt(
+                    "SELECT status, revoked_at IS NOT NULL FROM awr_team.evidence
+                     WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                    &[&tenant_id, &project_id, &eid],
+                )
+                .await?
+                .is_some_and(|r| r.get::<_, String>(0) == "active" && !r.get::<_, bool>(1));
+            if !ev_active {
+                return Err(PgError::EvidenceInvalid);
+            }
+        } else {
+            let bundle_valid: bool = tx
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM awr_team.evidence
+                       WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                         AND digest=$4 AND status='active' AND revoked_at IS NULL)
+                     AND NOT EXISTS(SELECT 1 FROM awr_team.evidence
+                       WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                         AND digest=$4 AND (status='revoked' OR revoked_at IS NOT NULL))",
+                    &[&tenant_id, &project_id, &work_id, &bundle_hash],
+                )
+                .await?
+                .get(0);
+            if !bundle_valid {
+                return Err(PgError::EvidenceInvalid);
+            }
         }
         // Reviewer: real, active, approval-capable member (status +
         // membership role), and not an agent (CR #42 P2-5). Independence is

@@ -323,9 +323,14 @@ async fn run_write_freeze_listener(
 
     loop {
         tokio::select! {
+            biased;
             _ = &mut stop_rx => break,
             maybe_payload = msg_rx.recv() => {
                 let Some(payload) = maybe_payload else {
+                    // Fail closed: losing the PostgreSQL freeze-watch connection while
+                    // an external write is in flight must immediately cancel the write
+                    // rather than leaving it unprotected.
+                    on_freeze();
                     break;
                 };
                 if target.matches_notification_payload(&payload) {

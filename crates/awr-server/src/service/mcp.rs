@@ -1002,6 +1002,17 @@ fn add_remaining_closed_command_schemas(command: &mut Value) {
     let git_sha = json!({"type":"string","pattern":"^[0-9a-f]{40}$"});
     let nullable_git_sha = json!({"type":["string","null"],"pattern":"^[0-9a-f]{40}$"});
     let canonical_path = json!({"type":"string","minLength":1,"maxLength":4096});
+    let parallel_intent = json!({
+        "type":["object","null"],"additionalProperties":false,
+        "required":["channel_id"],
+        "properties":{
+            "channel_id":identity.clone(),
+            "declared_scope":{"type":"array","maxItems":128,"items":canonical_path.clone()},
+            "budget_note":{"type":["string","null"],"minLength":1,"maxLength":1024,
+                "x-nonblank-utf8":true}
+        },
+        "description":"Optional parallel execution channel and narrowed write-scope subtree (intersected with contract.scope_paths)."
+    });
     let recovery_facts = json!({
         "type":"object","additionalProperties":false,
         "required":["outcome","input_digest","environment_digest","observed_paths","note"],
@@ -1034,6 +1045,7 @@ fn add_remaining_closed_command_schemas(command: &mut Value) {
         .unwrap();
     fields.extend(
         json!({
+            "parallel_intent":parallel_intent,
             "reviewed_receipt_id":nullable_identity.clone(),
             "facts":recovery_facts,
             "clear_recovery_block":{"type":"boolean"},
@@ -1182,7 +1194,7 @@ fn add_remaining_closed_command_schemas(command: &mut Value) {
                 "expected_work_version",
                 "ttl_seconds",
             ],
-            vec![],
+            vec!["parallel_intent"],
         ),
         (
             "claim.renew",

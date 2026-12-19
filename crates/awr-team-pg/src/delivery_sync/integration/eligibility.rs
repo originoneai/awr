@@ -384,12 +384,33 @@ pub(super) async fn resolve(
         });
         facts.push(json!({"fact_id":row.get::<_,String>(0),"generation":row.get::<_,i64>(2).to_string(),"envelope_digest":hash(&json!(envelope))?}));
     }
+    let exec_claim_id: Option<String> = exec.get("claim_id");
+    let selection_claim_id: Option<String> = tx
+        .query_opt(
+            "SELECT claim_id FROM awr_team.delivery_selections
+             WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id=$3",
+            &[&tenant, &project, &set.work_id],
+        )
+        .await?
+        .and_then(|r| r.get(0));
+    let effective_scope_paths = effective_integration_scope_paths(
+        tx,
+        tenant,
+        project,
+        &set.work_id,
+        &contract.scope_paths,
+        exec_claim_id.as_deref(),
+        selection_claim_id.as_deref(),
+    )
+    .await?;
+
     let mut binding = json!({"read_set":set,"candidate_digest":selected,"selection_version":selection.to_string(),
             "connector_id":request.connector_id,"connector_version":request.connector_version,
             "worker_actor_id":connector.get::<_,String>(6),"worker_client_id":connector.get::<_,String>(7),
             "policy":policy,"evidence_id":request.evidence_id,"evidence_digest":evidence_digest,"artifact_id":artifact_id,"artifacts":artifacts,
             "review_round_id":request.review_round_id,"review_decision_id":request.review_decision_id,
-            "reviewer_actor_id":reviewer,"reviewer_client_id":reviewer_client,"approval_basis":basis,"settlement":settlement,"verification_facts":facts});
+            "reviewer_actor_id":reviewer,"reviewer_client_id":reviewer_client,"approval_basis":basis,"settlement":settlement,"verification_facts":facts,
+            "scope_paths":effective_scope_paths});
     if let Some(basis) = member_review_basis {
         binding["member_review_basis"] = basis;
     }
@@ -401,6 +422,65 @@ pub(super) async fn resolve(
         candidate,
         checks,
         binding,
-        scope_paths: contract.scope_paths,
+        scope_paths: effective_scope_paths,
     })
+}
+
+fn intersect_scope_lists(base: &[String], narrowing: &[String]) -> PgResult<Vec<String>> {
+    if narrowing.is_empty() {
+        return Ok(base.to_vec());
+    }
+    if base.is_empty() {
+        return Ok(narrowing.to_vec());
+    }
+    let mut result = Vec::new();
+    for a in base {
+        for b in narrowing {
+            let candidate = if crate::graph::path_within_scope(a, b) {
+                Some(b)
+            } else if crate::graph::path_within_scope(b, a) {
+                Some(a)
+            } else {
+                None
+            };
+            if let Some(path) = candidate
+                && !result.iter().any(|existing: &String| existing == path)
+            {
+                result.push(path.clone());
+            }
+        }
+    }
+    if result.is_empty() {
+        return Err(PgError::ScopeExceeded);
+    }
+    Ok(result)
+}
+
+async fn effective_integration_scope_paths(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work_id: &str,
+    contract_scope_paths: &[String],
+    exec_claim_id: Option<&str>,
+    selection_claim_id: Option<&str>,
+) -> PgResult<Vec<String>> {
+    let mut effective = contract_scope_paths.to_vec();
+    let mut seen_claims = Vec::new();
+    for claim_id in [exec_claim_id, selection_claim_id].into_iter().flatten() {
+        if !claim_id.is_empty() && !seen_claims.contains(&claim_id) {
+            seen_claims.push(claim_id);
+        }
+    }
+    for claim_id in seen_claims {
+        if let Some(pi) = crate::workstream_command::claims::load_claim_parallel_intent(
+            tx, tenant, project, work_id, claim_id,
+        )
+        .await?
+            && !pi.declared_scope.is_empty()
+        {
+            effective = intersect_scope_lists(&effective, &pi.declared_scope)?;
+        }
+    }
+    Ok(effective)
 }

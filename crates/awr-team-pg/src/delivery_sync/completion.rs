@@ -259,6 +259,7 @@ pub(crate) async fn artifact_refs(
                ON e.tenant_id=a.tenant_id AND e.project_id=a.project_id AND e.artifact_id=a.id
              WHERE a.tenant_id=$1 AND a.project_id=$2 AND e.work_id=$3 AND e.contract_hash=$4
                AND a.sha256=$5 AND ($6::text IS NULL OR a.id=$6)
+               AND e.status='active' AND e.revoked_at IS NULL
                AND e.payload_json->>'delivery_candidate_digest'=$7
              ORDER BY a.id,e.id LIMIT 1",
                 &[

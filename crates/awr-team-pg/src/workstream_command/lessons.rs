@@ -957,7 +957,22 @@ pub(super) async fn apply(
                     stage = "team_rule".into();
                 }
                 "lesson.adopt" | "lesson.adjust" => {
-                    if persisted_recheck {
+                    let active_docs = active_source_digests(tx, tenant, project).await?;
+                    let live = evaluate_lesson_content_staleness(
+                        tx,
+                        tenant,
+                        project,
+                        &a.lesson_id,
+                        v,
+                        &existing_content,
+                        persisted_recheck,
+                        persisted_recheck_reason.as_deref(),
+                        confirmed_at_ms,
+                        updated_at_ms,
+                        &active_docs,
+                    )
+                    .await?;
+                    if persisted_recheck || live.stale {
                         return Err(PgError::PreconditionsChanged);
                     }
                     bump_version = false;
