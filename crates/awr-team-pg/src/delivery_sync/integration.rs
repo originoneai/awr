@@ -180,22 +180,11 @@ pub(super) async fn integration_write_frozen_in_tx(
 ) -> PgResult<bool> {
     let stream_id_str = workstream_id.to_string();
     let mut ws_owned = vec![stream_id_str];
-    if let Ok(ws_meta) = auth.catalog.get(workstream_id) {
-        if !ws_meta.external_key.is_empty() && !ws_owned.contains(&ws_meta.external_key) {
-            ws_owned.push(ws_meta.external_key.clone());
-        }
-    } else if let Some(row) = tx
-        .query_opt(
-            "SELECT external_key FROM awr_team.workstreams
-             WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
-            &[&tenant, &project, &workstream_id.to_string()],
-        )
-        .await?
+    if let Ok(ws_meta) = auth.catalog.get(workstream_id)
+        && !ws_meta.external_key.is_empty()
+        && !ws_owned.contains(&ws_meta.external_key)
     {
-        let external_key: String = row.get(0);
-        if !external_key.is_empty() && !ws_owned.contains(&external_key) {
-            ws_owned.push(external_key);
-        }
+        ws_owned.push(ws_meta.external_key.clone());
     }
     let ws_targets: Vec<&str> = ws_owned.iter().map(String::as_str).collect();
     let mut resources: Vec<&str> = Vec::new();

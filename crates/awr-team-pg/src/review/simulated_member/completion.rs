@@ -84,6 +84,7 @@ pub(crate) async fn verify(
          WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3 AND r.id=$4 AND d.id=$5
            AND e.work_id=$6 AND x.work_id=e.work_id AND d.work_id=e.work_id
            AND e.contract_hash=$7 AND x.contract_hash=e.contract_hash AND r.contract_hash=e.contract_hash
+           AND e.status='active' AND e.revoked_at IS NULL
            AND r.execution_id=x.id AND r.artifact_digest=e.output_digest
            AND r.execution_result_digest=e.execution_result_digest AND d.bundle_hash=e.digest
            AND x.state='succeeded' AND x.scope_id='main' AND r.state='approved' AND d.decision='approve'",

@@ -60,6 +60,52 @@ impl PgPool {
         }
     }
 
+    pub(crate) fn config(&self) -> PgResult<tokio_postgres::Config> {
+        match &self.source {
+            PoolSource::Url(url) => parse_config(url),
+            PoolSource::Config(config) => Ok(config.clone()),
+        }
+    }
+
+    /// Start a dedicated OS-thread PostgreSQL `LISTEN` watcher for write-freeze
+    /// notifications so cancellation fires promptly even if the caller runs on
+    /// a single-threaded Tokio runtime busy with synchronous I/O.
+    pub(crate) async fn spawn_write_freeze_listener(
+        &self,
+        target: crate::write_freeze::WriteFreezeTarget,
+        on_freeze: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> PgResult<tokio::sync::oneshot::Sender<()>> {
+        let config = self.config()?;
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<PgResult<()>>();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        std::thread::Builder::new()
+            .name("awr-pg-freeze-watch".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(PgError::Protocol(format!(
+                            "freeze listener runtime init failed: {err}"
+                        ))));
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    run_write_freeze_listener(config, target, on_freeze, ready_tx, stop_rx).await;
+                });
+            })
+            .map_err(|err| {
+                PgError::Protocol(format!("freeze listener thread spawn failed: {err}"))
+            })?;
+        ready_rx
+            .await
+            .map_err(|_| PgError::Protocol("freeze listener terminated before ready".into()))??;
+        Ok(stop_tx)
+    }
+
     pub async fn get(&self) -> PgResult<PgClient> {
         let pool = self
             .inner
@@ -193,6 +239,104 @@ fn build_pool(config: tokio_postgres::Config) -> PgResult<Pool> {
         .timeouts(timeouts())
         .build()
         .map_err(|error| PgError::Protocol(format!("pool build failed: {error}")))
+}
+
+async fn drive_notification_connection<S, T>(
+    mut connection: tokio_postgres::Connection<S, T>,
+    msg_tx: tokio::sync::mpsc::UnboundedSender<String>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    while let Some(item) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+        match item {
+            Ok(tokio_postgres::AsyncMessage::Notification(notification)) => {
+                if notification.channel() == crate::write_freeze::WRITE_FREEZE_NOTIFY_CHANNEL
+                    && msg_tx.send(notification.payload().to_owned()).is_err()
+                {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+async fn run_write_freeze_listener(
+    config: tokio_postgres::Config,
+    target: crate::write_freeze::WriteFreezeTarget,
+    on_freeze: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ready_tx: tokio::sync::oneshot::Sender<PgResult<()>>,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (client, conn_task) = if tls_required(&config) {
+        #[cfg(feature = "tls")]
+        {
+            let connector = match rustls_connector() {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+            match config.connect(connector).await {
+                Ok((client, connection)) => {
+                    let task = tokio::spawn(drive_notification_connection(connection, msg_tx));
+                    (client, task)
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err.into()));
+                    return;
+                }
+            }
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            let _ = ready_tx.send(Err(tls_disabled_error()));
+            return;
+        }
+    } else {
+        match config.connect(tokio_postgres::NoTls).await {
+            Ok((client, connection)) => {
+                let task = tokio::spawn(drive_notification_connection(connection, msg_tx));
+                (client, task)
+            }
+            Err(err) => {
+                let _ = ready_tx.send(Err(err.into()));
+                return;
+            }
+        }
+    };
+
+    let listen_sql = format!(
+        "LISTEN {}",
+        crate::write_freeze::WRITE_FREEZE_NOTIFY_CHANNEL
+    );
+    if let Err(err) = client.batch_execute(&listen_sql).await {
+        conn_task.abort();
+        let _ = ready_tx.send(Err(err.into()));
+        return;
+    }
+    let _ = ready_tx.send(Ok(()));
+
+    loop {
+        tokio::select! {
+            _ = &mut stop_rx => break,
+            maybe_payload = msg_rx.recv() => {
+                let Some(payload) = maybe_payload else {
+                    break;
+                };
+                if target.matches_notification_payload(&payload) {
+                    on_freeze();
+                    break;
+                }
+            }
+        }
+    }
+    drop(client);
+    conn_task.abort();
 }
 
 /// Connect a single dedicated client (owner migration / bootstrap path).

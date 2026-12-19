@@ -1184,7 +1184,8 @@ async fn open(
     let row = tx
         .query_opt(
             "SELECT work_id, contract_hash, digest, execution_id, output_digest, execution_result_digest,
-                    member_origins_json, created_by, input_digest, status, payload_json
+                    member_origins_json, created_by, input_digest, status, payload_json,
+                    revoked_at IS NOT NULL
              FROM awr_team.evidence WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             &[&tenant, &project, &a.evidence_id],
         )
@@ -1198,7 +1199,8 @@ async fn open(
     let execution_result_digest: Option<String> = row.get(5);
     let ev_status: String = row.get(9);
     let ev_payload: Value = row.get(10);
-    if work_id != command.work_id || ev_status != "active" {
+    let ev_revoked: bool = row.get(11);
+    if work_id != command.work_id || ev_status != "active" || ev_revoked {
         return Err(PgError::EvidenceInvalid);
     }
     // Completion and integration refuse evidence whose digests differ from the settled execution's result; say so
@@ -1461,15 +1463,15 @@ async fn decide(
         return Err(PgError::ReviewRequired);
     }
     if let Some(eid) = evidence_id.as_deref() {
-        let ev_status: Option<String> = tx
+        let ev_active = tx
             .query_opt(
-                "SELECT status FROM awr_team.evidence
+                "SELECT status, revoked_at IS NOT NULL FROM awr_team.evidence
                  WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
                 &[&tenant, &project, &eid],
             )
             .await?
-            .map(|r| r.get(0));
-        if ev_status.as_deref() != Some("active") {
+            .is_some_and(|r| r.get::<_, String>(0) == "active" && !r.get::<_, bool>(1));
+        if !ev_active {
             return Err(PgError::EvidenceInvalid);
         }
     } else {
@@ -1477,7 +1479,7 @@ async fn decide(
             .query_one(
                 "SELECT EXISTS(SELECT 1 FROM awr_team.evidence
                  WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
-                   AND digest=$4 AND status='revoked')",
+                   AND digest=$4 AND (status='revoked' OR revoked_at IS NOT NULL))",
                 &[&tenant, &project, &work_id, &bundle_hash],
             )
             .await?
@@ -1903,7 +1905,8 @@ async fn complete(
     let ev = tx
         .query_opt(
             "SELECT work_id, contract_hash, digest, trust_basis, payload_json, artifact_id,
-                    output_digest, execution_result_digest, input_digest, execution_id, created_by, status
+                    output_digest, execution_result_digest, input_digest, execution_id, created_by,
+                    status, revoked_at IS NOT NULL
              FROM awr_team.evidence
              WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             &[&tenant, &project, &a.evidence_id],
@@ -1922,7 +1925,12 @@ async fn complete(
     let execution_id: Option<String> = ev.get(9);
     let created_by: String = ev.get(10);
     let ev_status: String = ev.get(11);
-    if ev_work != command.work_id || ev_contract != contract_hash || ev_status != "active" {
+    let ev_revoked: bool = ev.get(12);
+    if ev_work != command.work_id
+        || ev_contract != contract_hash
+        || ev_status != "active"
+        || ev_revoked
+    {
         return Err(PgError::EvidenceInvalid);
     }
     let recomputed = evidence_digest(
@@ -2554,7 +2562,7 @@ async fn register_pr(
     if let Some(eid) = &a.test_evidence_id {
         let ev = tx
             .query_opt(
-                "SELECT work_id, contract_hash, digest, status FROM awr_team.evidence
+                "SELECT work_id, contract_hash, digest, status, revoked_at IS NOT NULL FROM awr_team.evidence
                  WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
                 &[&tenant, &project, eid],
             )
@@ -2563,7 +2571,8 @@ async fn register_pr(
         let w: String = ev.get(0);
         let c: String = ev.get(1);
         let s: String = ev.get(3);
-        if w != command.work_id || c != contract_hash || s != "active" {
+        let revoked: bool = ev.get(4);
+        if w != command.work_id || c != contract_hash || s != "active" || revoked {
             return Err(PgError::EvidenceInvalid);
         }
         test_digest = Some(ev.get(2));

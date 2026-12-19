@@ -119,10 +119,16 @@ pub(super) async fn resolve(
     }
     let ev = tx.query_opt(
         "SELECT work_id,contract_hash,digest,trust_basis,payload_json,artifact_id,output_digest,
-                execution_result_digest,input_digest,execution_id,created_by
+                execution_result_digest,input_digest,execution_id,created_by,status,
+                revoked_at IS NOT NULL AS is_revoked
          FROM awr_team.evidence WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
         &[&tenant,&project,&request.evidence_id],
     ).await?.ok_or(PgError::EvidenceInvalid)?;
+    let ev_status: String = ev.get("status");
+    let ev_revoked: bool = ev.get("is_revoked");
+    if ev_status != "active" || ev_revoked {
+        return Err(PgError::EvidenceInvalid);
+    }
     let payload: Value = ev.get("payload_json");
     let input: Option<String> = ev.get("input_digest");
     let output: Option<String> = ev.get("output_digest");

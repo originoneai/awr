@@ -9,7 +9,165 @@ use crate::error::{PgError, PgResult};
 use crate::tx::{bind_workstream_scope, emit_event, new_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio_postgres::{Row, Transaction};
+
+pub const WRITE_FREEZE_NOTIFY_CHANNEL: &str = "awr_team_write_freeze";
+
+/// Scope and resource targets used to match incoming write freezes against an
+/// in-flight external write execution.
+#[derive(Clone, Debug)]
+pub struct WriteFreezeTarget {
+    pub tenant_id: String,
+    pub project_id: String,
+    pub workstream_targets: Vec<String>,
+    pub work_id: Option<String>,
+    pub resources: Vec<String>,
+}
+
+impl WriteFreezeTarget {
+    pub fn matches_freeze(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        scope_kind: FreezeScopeKind,
+        target_id: &str,
+    ) -> bool {
+        if self.tenant_id != tenant_id || self.project_id != project_id {
+            return false;
+        }
+        match scope_kind {
+            FreezeScopeKind::Project => target_id == project_id,
+            FreezeScopeKind::Workstream => self.workstream_targets.iter().any(|ws| ws == target_id),
+            FreezeScopeKind::Work => self.work_id.as_deref() == Some(target_id),
+            FreezeScopeKind::Resource => self
+                .resources
+                .iter()
+                .any(|res| resource_target_matches(target_id, res)),
+        }
+    }
+
+    pub(crate) fn matches_notification_payload(&self, payload: &str) -> bool {
+        let Ok(value) = serde_json::from_str::<Value>(payload) else {
+            return false;
+        };
+        let (Some(tenant_id), Some(project_id), Some(scope_raw), Some(target_id)) = (
+            value.get("tenant_id").and_then(Value::as_str),
+            value.get("project_id").and_then(Value::as_str),
+            value.get("scope_kind").and_then(Value::as_str),
+            value.get("target_id").and_then(Value::as_str),
+        ) else {
+            return false;
+        };
+        let Ok(scope_kind) = FreezeScopeKind::parse(scope_raw) else {
+            return false;
+        };
+        self.matches_freeze(tenant_id, project_id, scope_kind, target_id)
+    }
+}
+
+type FreezeCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct RegisteredFreezeWatch {
+    id: u64,
+    target: WriteFreezeTarget,
+    on_freeze: FreezeCallback,
+}
+
+static IN_PROCESS_FREEZE_WATCHERS: OnceLock<Mutex<Vec<RegisteredFreezeWatch>>> = OnceLock::new();
+static NEXT_FREEZE_WATCH_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Active watch handle cancelling an in-flight external write when a matching
+/// write freeze commits (via both in-process notification and PG LISTEN/NOTIFY).
+pub struct WriteFreezeWatchGuard {
+    id: u64,
+    stop_pg_listener: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for WriteFreezeWatchGuard {
+    fn drop(&mut self) {
+        if let Some(stop_tx) = self.stop_pg_listener.take() {
+            let _ = stop_tx.send(());
+        }
+        if let Some(lock) = IN_PROCESS_FREEZE_WATCHERS.get()
+            && let Ok(mut list) = lock.lock()
+        {
+            list.retain(|entry| entry.id != self.id);
+        }
+    }
+}
+
+pub(crate) fn register_freeze_watch(
+    target: WriteFreezeTarget,
+    on_freeze: FreezeCallback,
+    stop_pg_listener: Option<tokio::sync::oneshot::Sender<()>>,
+) -> WriteFreezeWatchGuard {
+    let id = NEXT_FREEZE_WATCH_ID.fetch_add(1, Ordering::Relaxed);
+    let lock = IN_PROCESS_FREEZE_WATCHERS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut list) = lock.lock() {
+        list.push(RegisteredFreezeWatch {
+            id,
+            target,
+            on_freeze,
+        });
+    }
+    WriteFreezeWatchGuard {
+        id,
+        stop_pg_listener,
+    }
+}
+
+pub(crate) fn notify_in_process_freeze_event(
+    tenant_id: &str,
+    project_id: &str,
+    scope_kind: FreezeScopeKind,
+    target_id: &str,
+) {
+    let callbacks: Vec<FreezeCallback> = {
+        let Some(lock) = IN_PROCESS_FREEZE_WATCHERS.get() else {
+            return;
+        };
+        let Ok(list) = lock.lock() else {
+            return;
+        };
+        list.iter()
+            .filter(|entry| {
+                entry
+                    .target
+                    .matches_freeze(tenant_id, project_id, scope_kind, target_id)
+            })
+            .map(|entry| Arc::clone(&entry.on_freeze))
+            .collect()
+    };
+    for callback in callbacks {
+        callback();
+    }
+}
+
+pub(crate) async fn emit_freeze_pg_notify_in_tx(
+    tx: &Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    scope_kind: FreezeScopeKind,
+    target_id: &str,
+) -> PgResult<()> {
+    let payload = json!({
+        "tenant_id": tenant_id,
+        "project_id": project_id,
+        "scope_kind": scope_kind.as_str(),
+        "target_id": target_id,
+    })
+    .to_string();
+    tx.execute(
+        "SELECT pg_notify($1, $2)",
+        &[&WRITE_FREEZE_NOTIFY_CHANNEL, &payload],
+    )
+    .await?;
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -200,6 +358,12 @@ impl WriteFreezeStore {
         bind_workstream_scope(&tx, &req.tenant_id, &req.project_id).await?;
         let record = Self::freeze_in_tx(&tx, req).await?;
         tx.commit().await?;
+        notify_in_process_freeze_event(
+            &record.tenant_id,
+            &record.project_id,
+            record.scope_kind,
+            &record.target_id,
+        );
         Ok(record)
     }
 
@@ -267,6 +431,14 @@ impl WriteFreezeStore {
                 "reason": record.reason,
                 "release_condition": record.release_condition,
             }),
+        )
+        .await?;
+        emit_freeze_pg_notify_in_tx(
+            tx,
+            &record.tenant_id,
+            &record.project_id,
+            record.scope_kind,
+            &record.target_id,
         )
         .await?;
         Ok(record)

@@ -1557,13 +1557,19 @@ async fn load_evidence(
     let row = tx
         .query_opt(
             "SELECT work_id, contract_hash, digest, trust_basis, payload_json, artifact_id, output_digest,
-                    execution_result_digest, input_digest, execution_id, created_by
+                    execution_result_digest, input_digest, execution_id, created_by, status,
+                    revoked_at IS NOT NULL
              FROM awr_team.evidence
              WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             &[&tenant_id, &project_id, &evidence_id],
         )
         .await?
         .ok_or(PgError::EvidenceInvalid)?;
+    let status: String = row.get(11);
+    let is_revoked: bool = row.get(12);
+    if status != "active" || is_revoked {
+        return Err(PgError::EvidenceInvalid);
+    }
     Ok(LoadedEvidence {
         work_id: row.get(0),
         contract_hash: row.get(1),

@@ -2447,4 +2447,336 @@ mod worker_scope_enforcement_pg {
         assert_eq!(view_a["state"], "prepared");
         runtime.shutdown().await;
     }
+
+    async fn ready_intent(f: &integration_fixture::Fixture) -> (String, String) {
+        let prepared = f.prepared().await;
+        let id = prepared["integration_id"].as_str().unwrap().to_owned();
+        let lease = f.leased(&id).await;
+        (id, lease["lease_id"].as_str().unwrap().to_owned())
+    }
+
+    async fn setup_local_integrator(
+        repo: git::GitFixture,
+        candidate: DeliveryCandidate,
+    ) -> (
+        git::GitFixture,
+        integration_fixture::Fixture,
+        LocalGitIntegrator,
+    ) {
+        let f = integration_fixture::setup_integration_with_candidate(Some(candidate)).await;
+        let integrator = LocalGitIntegrator::open(LocalGitIntegrationConfig {
+            enabled: true,
+            repository: repo.config.clone(),
+        })
+        .await
+        .unwrap();
+        (repo, f, integrator)
+    }
+
+    #[tokio::test]
+    async fn codex_r1_stale_candidate_report_cannot_satisfy_verified() {
+        let f = integration_fixture::setup_integration().await;
+        let mut q = query("work.observe");
+        q.work_id = Some("a".into());
+        let mut next = f.selection.clone();
+        let old = next
+            .candidate
+            .binding
+            .source_revision
+            .as_ref()
+            .unwrap()
+            .value
+            .clone();
+        next.request_id = "new-revision".into();
+        next.expected_selected_digest = Some(f.request.candidate_digest.clone());
+        next.candidate.binding.candidate_version = "2".into();
+        next.candidate
+            .binding
+            .source_revision
+            .as_mut()
+            .unwrap()
+            .value = "d".repeat(64);
+        let sel_res = f
+            .store
+            .select_candidate(TENANT, PROJECT, A, next)
+            .await
+            .unwrap();
+        let new_digest = sel_res["data"]["candidate_digest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let baseline = f.reads.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
+        let ff = &baseline["data"]["five_facts"];
+        assert_ne!(ff["verified"]["status"], "satisfied");
+
+        // 1. Late report carrying the prior candidate's source_revision must not satisfy v2.
+        let _ = integration_fixture::run(
+            &f.reads,
+            A,
+            "old-reported-late",
+            "evidence.submit",
+            json!({
+                "session_id": "session-a",
+                "expected_session_version": "1",
+                "dirty_tree": false,
+                "input_digest": integration_fixture::INPUT,
+                "payload": {
+                    "passed": true,
+                    "output_digest": ff["implemented"]["artifact_digest"],
+                    "source_revision": old,
+                    "manifest_digest": "c".repeat(64),
+                    "verified_checks": ["report"],
+                }
+            }),
+        )
+        .await;
+        let observed = f.reads.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
+        assert_ne!(
+            observed["data"]["five_facts"]["verified"]["status"], "satisfied",
+            "late report naming prior candidate source_revision must not satisfy new selection"
+        );
+
+        // 2. Late report omitting candidate fields altogether must not satisfy v2 either.
+        let _ = integration_fixture::run(
+            &f.reads,
+            A,
+            "unbound-reported-late",
+            "evidence.submit",
+            json!({
+                "session_id": "session-a",
+                "expected_session_version": "1",
+                "dirty_tree": false,
+                "input_digest": integration_fixture::INPUT,
+                "payload": {
+                    "passed": true,
+                    "output_digest": ff["implemented"]["artifact_digest"],
+                    "verified_checks": ["report"],
+                }
+            }),
+        )
+        .await;
+        let observed_unbound = f.reads.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
+        assert_ne!(
+            observed_unbound["data"]["five_facts"]["verified"]["status"], "satisfied",
+            "late unbound report must not satisfy an active candidate selection"
+        );
+
+        // 3. Fresh report positively bound to candidate v2 satisfies verified.
+        let _ = integration_fixture::run(
+            &f.reads,
+            A,
+            "fresh-v2-report",
+            "evidence.submit",
+            json!({
+                "session_id": "session-a",
+                "expected_session_version": "1",
+                "dirty_tree": false,
+                "input_digest": integration_fixture::INPUT,
+                "payload": {
+                    "passed": true,
+                    "output_digest": ff["implemented"]["artifact_digest"],
+                    "delivery_candidate_digest": new_digest,
+                    "verified_checks": ["report"],
+                }
+            }),
+        )
+        .await;
+        let observed_fresh = f.reads.query(TENANT, PROJECT, A, q).await.unwrap();
+        assert_eq!(
+            observed_fresh["data"]["five_facts"]["verified"]["status"], "satisfied",
+            "fresh report bound to candidate v2 must satisfy verified"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_r1_revoked_evidence_blocked_before_prepare_and_recheck() {
+        // Case 1: evidence revoked before prepare_integration is rejected.
+        let f = integration_fixture::setup_integration().await;
+        assert_eq!(
+            f.admin
+                .execute(
+                    "UPDATE awr_team.evidence
+                     SET status='revoked', revoked_at=clock_timestamp(),
+                         revoked_by_actor_id='reviewer', revoked_reason='invalid review input'
+                     WHERE id=$1",
+                    &[&f.request.evidence_id],
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let res = f
+            .store
+            .prepare_integration(TENANT, PROJECT, SUPERVISOR, f.request.clone())
+            .await;
+        assert!(
+            matches!(res, Err(PgError::EvidenceInvalid)),
+            "revoked evidence must fail prepare_integration: {res:?}"
+        );
+        drop(f);
+
+        // Case 2: evidence revoked AFTER prepare + lease fails dispatch_integration.
+        let f2 = integration_fixture::setup_integration().await;
+        let (intent_id, lease_id) = ready_intent(&f2).await;
+        assert_eq!(
+            f2.admin
+                .execute(
+                    "UPDATE awr_team.evidence
+                     SET status='revoked', revoked_at=clock_timestamp(),
+                         revoked_by_actor_id='reviewer', revoked_reason='revoked post-prepare'
+                     WHERE id=$1",
+                    &[&f2.request.evidence_id],
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let dispatch_res = f2
+            .store
+            .dispatch_integration(
+                TENANT,
+                PROJECT,
+                WORKER,
+                f2.dispatch_request("dispatch-revoked", &intent_id, &lease_id),
+            )
+            .await;
+        assert!(
+            matches!(dispatch_res, Err(PgError::EvidenceInvalid)),
+            "revoked evidence must fail dispatch_integration: {:?}",
+            dispatch_res.err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_r1_freeze_while_git_pending_cancels_before_cas() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut repo = git::GitFixture::integration(false);
+        let marker = repo.root.join("before-cas");
+        let resume = repo.root.join("continue");
+        let wrapper = repo.root.join("git-delay");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *'update-ref --no-deref'*)\nprintf x > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.02; done;; esac\nexec '{}' \"$@\"\n",
+                marker.display(),
+                resume.display(),
+                repo.config.git_executable.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        repo.config.git_executable = wrapper;
+        let candidate = repo.integration_candidate();
+        let (repo, f, integrator) = setup_local_integrator(repo, candidate).await;
+        let (id, lease) = ready_intent(&f).await;
+        let store = WriteFreezeStore::from_config(f.config.clone());
+        let pause = async {
+            tokio::time::timeout(Duration::from_secs(6), async {
+                while !marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let freeze = store
+                .freeze(&WriteFreezeRequest {
+                    tenant_id: TENANT.into(),
+                    project_id: PROJECT.into(),
+                    scope_kind: FreezeScopeKind::Work,
+                    target_id: "a".into(),
+                    trigger_kind: FreezeTriggerKind::Manual,
+                    frozen_by_actor_id: "supervisor".into(),
+                    reason: "Pause pending external write".into(),
+                    release_condition: "Only resume after confirmation".into(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(freeze.status, FreezeStatus::Active);
+            let head = repo.bare(&["rev-parse", "refs/heads/main"]);
+            assert_eq!(head, repo.base);
+            std::fs::write(&resume, b"go").unwrap();
+        };
+        let (exec, ()) = tokio::join!(
+            integrator.execute(
+                &f.store,
+                WORKER,
+                f.dispatch_request("freeze-last-gap", &id, &lease)
+            ),
+            pause
+        );
+        let snap = exec.unwrap();
+        assert_ne!(snap.report.outcome, IntegrationOutcome::Applied);
+        let after = repo.bare(&["rev-parse", "refs/heads/main"]);
+        assert_eq!(
+            after, repo.base,
+            "pending git CAS must be cancelled when write freeze becomes active"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_r1_freeze_via_pg_notify_only_cancels_pending_git() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut repo = git::GitFixture::integration(false);
+        let marker = repo.root.join("before-cas-notify");
+        let resume = repo.root.join("continue-notify");
+        let wrapper = repo.root.join("git-delay-notify");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *'update-ref --no-deref'*)\nprintf x > '{}'\nwhile [ ! -e '{}' ]; do /bin/sleep 0.02; done;; esac\nexec '{}' \"$@\"\n",
+                marker.display(),
+                resume.display(),
+                repo.config.git_executable.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        repo.config.git_executable = wrapper;
+        let candidate = repo.integration_candidate();
+        let (repo, f, integrator) = setup_local_integrator(repo, candidate).await;
+        let (id, lease) = ready_intent(&f).await;
+
+        // Simulate a separate OS process inserting a write freeze and committing PG NOTIFY
+        // directly (bypassing any in-process notification callback).
+        let external_freeze = async {
+            tokio::time::timeout(Duration::from_secs(6), async {
+                while !marker.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let payload = json!({
+                "tenant_id": TENANT,
+                "project_id": PROJECT,
+                "scope_kind": "work",
+                "target_id": "a",
+            })
+            .to_string();
+            f.admin
+                .execute("SELECT pg_notify('awr_team_write_freeze', $1)", &[&payload])
+                .await
+                .unwrap();
+            // Give the dedicated OS-thread PG LISTEN connection a brief window to kill git-delay.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            std::fs::write(&resume, b"go").unwrap();
+        };
+        let (exec, ()) = tokio::join!(
+            integrator.execute(
+                &f.store,
+                WORKER,
+                f.dispatch_request("freeze-pg-notify-only", &id, &lease)
+            ),
+            external_freeze
+        );
+        let snap = exec.unwrap();
+        assert_ne!(snap.report.outcome, IntegrationOutcome::Applied);
+        let after = repo.bare(&["rev-parse", "refs/heads/main"]);
+        assert_eq!(
+            after, repo.base,
+            "external PG NOTIFY write freeze must cancel pending git CAS"
+        );
+    }
 }

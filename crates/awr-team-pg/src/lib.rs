@@ -217,7 +217,8 @@ pub use workstream_read::{
 };
 pub use write_freeze::{
     FreezeScopeKind, FreezeStatus, FreezeTriggerKind, UnfreezeRequest, VerificationReceipt,
-    WriteFreezeRecord, WriteFreezeRequest, WriteFreezeStore, resource_target_matches,
+    WriteFreezeRecord, WriteFreezeRequest, WriteFreezeStore, WriteFreezeTarget,
+    WriteFreezeWatchGuard, resource_target_matches,
 };
 
 pub const SCHEMA: &str = "awr_team";

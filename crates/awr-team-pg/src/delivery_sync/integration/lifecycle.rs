@@ -694,6 +694,127 @@ impl DeliverySyncStore {
         Ok(())
     }
 
+    /// Subscribe to real-time write-freeze signals covering this integration
+    /// permit before `recheck_integration` and the external Git write execute.
+    /// The returned guard cancels the callback immediately when a matching
+    /// freeze commits in this process or via PostgreSQL `LISTEN/NOTIFY`.
+    pub async fn watch_integration_freeze(
+        &self,
+        tenant: &str,
+        project: &str,
+        permit: &DeliveryIntegrationPermit,
+        allowed_scope_paths: &[String],
+        on_freeze: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> PgResult<crate::write_freeze::WriteFreezeWatchGuard> {
+        let set = &permit.read_set;
+        let mut ws_targets = vec![set.workstream_id.to_string()];
+        let mut resources: Vec<String> = Vec::new();
+        for path in permit
+            .scope_paths()
+            .iter()
+            .chain(allowed_scope_paths.iter())
+        {
+            if !path.is_empty() && !resources.contains(path) {
+                resources.push(path.clone());
+            }
+        }
+        for path in candidate_manifest_paths(permit.candidate()) {
+            if !path.is_empty() && !resources.contains(&path) {
+                resources.push(path);
+            }
+        }
+        let target_resource = &permit.candidate().binding.target.resource;
+        if !target_resource.is_empty() && !resources.contains(target_resource) {
+            resources.push(target_resource.clone());
+        }
+
+        let mut client = self.pool.get().await?;
+        crate::check_schema(&client).await?;
+        let tx = client.transaction().await?;
+        crate::tx::bind_workstream_scope(&tx, tenant, project).await?;
+
+        let mut extra_ws_ids = vec![set.workstream_id];
+        if let Some(intent_row) = tx
+            .query_opt(
+                "SELECT request_json FROM awr_team.delivery_integration_intents
+                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND work_id=$4",
+                &[
+                    &tenant,
+                    &project,
+                    &permit.request.request_id.as_str(),
+                    &set.work_id,
+                ],
+            )
+            .await?
+            && let Some(prepare_val) = intent_row.get::<_, Value>(0).get("prepare").cloned()
+            && let Ok(prepare) = serde_json::from_value::<PrepareDeliveryIntegration>(prepare_val)
+        {
+            let prep_ws = prepare.read_set.workstream_id;
+            if !extra_ws_ids.contains(&prep_ws) {
+                extra_ws_ids.push(prep_ws);
+            }
+            let prep_ws_str = prep_ws.to_string();
+            if !ws_targets.contains(&prep_ws_str) {
+                ws_targets.push(prep_ws_str);
+            }
+        }
+        if let Some(cat_row) = tx
+            .query_opt(
+                "SELECT catalog_json FROM awr_team.workstream_catalogs
+                 WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3",
+                &[&tenant, &project, &set.source_snapshot_id],
+            )
+            .await?
+            && let Ok(catalog) =
+                serde_json::from_value::<awr_core::WorkstreamCatalog>(cat_row.get(0))
+        {
+            for ws_id in &extra_ws_ids {
+                if let Ok(ws_meta) = catalog.get(*ws_id)
+                    && !ws_meta.external_key.is_empty()
+                    && !ws_targets.contains(&ws_meta.external_key)
+                {
+                    ws_targets.push(ws_meta.external_key.clone());
+                }
+            }
+        }
+        let (contract_scopes, contract_logical) = load_contract_resources_in_tx(
+            &tx,
+            tenant,
+            project,
+            &set.source_snapshot_id,
+            &set.work_id,
+        )
+        .await?;
+        for path in contract_scopes {
+            if !path.is_empty() && !resources.contains(&path) {
+                resources.push(path);
+            }
+        }
+        for logical in contract_logical {
+            if !logical.key.is_empty() && !resources.contains(&logical.key) {
+                resources.push(logical.key);
+            }
+        }
+        tx.commit().await?;
+
+        let target = crate::write_freeze::WriteFreezeTarget {
+            tenant_id: tenant.to_owned(),
+            project_id: project.to_owned(),
+            workstream_targets: ws_targets,
+            work_id: Some(set.work_id.clone()),
+            resources,
+        };
+        let stop_tx = self
+            .pool
+            .spawn_write_freeze_listener(target.clone(), std::sync::Arc::clone(&on_freeze))
+            .await?;
+        Ok(crate::write_freeze::register_freeze_watch(
+            target,
+            on_freeze,
+            Some(stop_tx),
+        ))
+    }
+
     /// Observe the immutable original dispatch even after selection/source
     /// changes. Current connector authority is required; no permit is issued.
     pub async fn reserve_integration_inspection(

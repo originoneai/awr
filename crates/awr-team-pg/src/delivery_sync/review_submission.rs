@@ -193,7 +193,7 @@ pub(crate) async fn inspect(
             "SELECT payload_json,artifact_id,output_digest,contract_hash,digest,
                     input_digest,execution_result_digest
              FROM awr_team.evidence WHERE tenant_id=$1 AND project_id=$2
-               AND work_id=$3 AND id=$4",
+               AND work_id=$3 AND id=$4 AND status='active' AND revoked_at IS NULL",
             &[&tenant, &project, &work, &id],
         )
         .await?

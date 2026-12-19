@@ -491,6 +491,7 @@ impl DeliverySyncStore {
             .query_opt(
                 "SELECT id FROM awr_team.evidence
             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND contract_hash=$4
+              AND status='active' AND revoked_at IS NULL
             ORDER BY created_at DESC,id DESC LIMIT 1",
                 &[&tenant, &project, &work, &current_contract],
             )

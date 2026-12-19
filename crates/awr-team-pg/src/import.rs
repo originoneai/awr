@@ -93,7 +93,21 @@ impl ImportStore {
         } else {
             require_status(&tx, tenant_id, project_id, &["frozen"]).await?;
         }
+        crate::write_freeze::emit_freeze_pg_notify_in_tx(
+            &tx,
+            tenant_id,
+            project_id,
+            crate::write_freeze::FreezeScopeKind::Project,
+            project_id,
+        )
+        .await?;
         tx.commit().await?;
+        crate::write_freeze::notify_in_process_freeze_event(
+            tenant_id,
+            project_id,
+            crate::write_freeze::FreezeScopeKind::Project,
+            project_id,
+        );
         Ok(())
     }
 

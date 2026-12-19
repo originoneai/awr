@@ -1,7 +1,7 @@
 //! Opt-in fast-forward effects. Recovery observes the original request only.
 use super::{
     LocalGitAdapter, LocalGitConfig, LocalGitError, LocalGitReport, REPORT_LIMIT, digest,
-    domain_error, publish, publish_once, read_file, text,
+    domain_error, git_process::GitCancelHandle, publish, publish_once, read_file, text,
 };
 use awr_team::delivery::*;
 use awr_team_pg::{
@@ -10,7 +10,7 @@ use awr_team_pg::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, time::Duration};
+use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -329,7 +329,26 @@ impl LocalGitIntegrator {
         let encoded = bytes(&attempt)?;
         if publish_once(&marker, &encoded)? {
             let config = &self.observer.config;
-            let admission: Result<(), PreflightFailure> = async {
+            let cancel = GitCancelHandle::new();
+            let cancel_cb = Arc::clone(&cancel);
+            let mut effective_watch_scopes: Vec<String> = allowed_scope_paths.to_vec();
+            for path in &self.scope_paths {
+                if !effective_watch_scopes.contains(path) {
+                    effective_watch_scopes.push(path.clone());
+                }
+            }
+            let freeze_watch_res = store
+                .watch_integration_freeze(
+                    &config.tenant_id,
+                    &config.project_id,
+                    &permit,
+                    &effective_watch_scopes,
+                    Arc::new(move || cancel_cb.cancel()),
+                )
+                .await;
+            let admission: Result<awr_team_pg::WriteFreezeWatchGuard, PreflightFailure> = async {
+                let watch =
+                    freeze_watch_res.map_err(|e| PreflightFailure::from(domain_error(e)))?;
                 self.preflight(&attempt, allowed_scope_paths).await?;
                 store
                     .recheck_integration(&config.tenant_id, &config.project_id, credential, &permit)
@@ -350,7 +369,25 @@ impl LocalGitIntegrator {
                             );
                         }
                         PreflightFailure::from(domain_error(e))
-                    })
+                    })?;
+                if cancel.is_cancelled() {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "service": "awr-local-git-integrator",
+                            "tenant_id": config.tenant_id,
+                            "project_id": config.project_id,
+                            "work_id": config.work_id,
+                            "integration_id": attempt.request.request_id.as_str(),
+                            "event": "integration_blocked_by_freeze",
+                            "stage": "before_exec",
+                        })
+                    );
+                    return Err(PreflightFailure::from(
+                        LocalGitError::AuthorizationUnavailable,
+                    ));
+                }
+                Ok(watch)
             }
             .await;
             let (outcome, out_of_scope_paths) = match admission {
@@ -360,7 +397,7 @@ impl LocalGitIntegrator {
                     },
                     failure.out_of_scope_paths,
                 ),
-                Ok(()) => {
+                Ok(_freeze_watch) => {
                     let source = attempt
                         .candidate
                         .binding
@@ -376,7 +413,7 @@ impl LocalGitIntegrator {
                     let outcome = match self
                         .observer
                         .git
-                        .run(
+                        .run_cancellable(
                             &[
                                 "update-ref",
                                 "--no-deref",
@@ -385,11 +422,28 @@ impl LocalGitIntegrator {
                                 &old,
                             ],
                             4096,
+                            &cancel,
                         )
                         .await
                     {
                         Ok(output) => LocalGitAttemptOutcome::Exited { code: output.code },
-                        Err(diagnostic) => LocalGitAttemptOutcome::Uncertain { diagnostic },
+                        Err(diagnostic) => {
+                            if cancel.is_cancelled() {
+                                eprintln!(
+                                    "{}",
+                                    json!({
+                                        "service": "awr-local-git-integrator",
+                                        "tenant_id": config.tenant_id,
+                                        "project_id": config.project_id,
+                                        "work_id": config.work_id,
+                                        "integration_id": attempt.request.request_id.as_str(),
+                                        "event": "integration_blocked_by_freeze",
+                                        "stage": "in_flight_cancelled",
+                                    })
+                                );
+                            }
+                            LocalGitAttemptOutcome::Uncertain { diagnostic }
+                        }
                     };
                     (outcome, Vec::new())
                 }

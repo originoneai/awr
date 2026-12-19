@@ -1,11 +1,68 @@
 use super::LocalGitError;
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{io::AsyncReadExt, process::Command};
 
 pub(super) struct GitProcess {
     pub executable: PathBuf,
     pub repository: PathBuf,
     pub timeout_ms: u64,
+}
+
+/// Safe, cross-platform cancellation handle for an in-flight `GitProcess`
+/// command. Safe to trigger synchronously from another OS thread (e.g. a
+/// PostgreSQL write-freeze listener or in-process freeze hook).
+pub(super) struct GitCancelHandle {
+    cancelled: AtomicBool,
+    child: Mutex<Option<tokio::process::Child>>,
+    notify: tokio::sync::Notify,
+}
+
+impl GitCancelHandle {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: AtomicBool::new(false),
+            child: Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        {
+            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(child) = guard.as_mut() {
+                let _ = child.start_kill();
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn install_child(&self, mut child: tokio::process::Child) -> Result<(), tokio::process::Child> {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancelled.load(Ordering::SeqCst) {
+            let _ = child.start_kill();
+            return Err(child);
+        }
+        *guard = Some(child);
+        Ok(())
+    }
+
+    fn take_child(&self) -> Option<tokio::process::Child> {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    }
 }
 
 #[cfg(test)]
@@ -110,9 +167,7 @@ async fn read_limited(
 }
 
 impl GitProcess {
-    /// Only fixed Git subcommands with separately validated object/ref/path arguments.
-    /// No shell, hooks, working-tree filters, replacement objects or lazy network fetches.
-    pub async fn run(&self, args: &[&str], limit: usize) -> Result<Output, LocalGitError> {
+    fn build_command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(&self.executable);
         command
             .arg("--no-replace-objects")
@@ -159,7 +214,14 @@ impl GitProcess {
         if let Some(path) = std::env::var_os("PATH") {
             command.env("PATH", path);
         }
-        let mut child = command
+        command
+    }
+
+    /// Only fixed Git subcommands with separately validated object/ref/path arguments.
+    /// No shell, hooks, working-tree filters, replacement objects or lazy network fetches.
+    pub async fn run(&self, args: &[&str], limit: usize) -> Result<Output, LocalGitError> {
+        let mut child = self
+            .build_command(args)
             .spawn()
             .map_err(|_| LocalGitError::RepositoryUnavailable)?;
         let stdout = child
@@ -190,6 +252,97 @@ impl GitProcess {
         tokio::time::timeout(Duration::from_millis(self.timeout_ms), operation)
             .await
             .map_err(|_| LocalGitError::TimedOut)?
+    }
+
+    /// Execute a fixed Git command while honoring an external cancellation
+    /// handle (such as an active write freeze arriving while the subprocess is
+    /// pending). Terminates and reaps the child immediately on cancellation.
+    pub async fn run_cancellable(
+        &self,
+        args: &[&str],
+        limit: usize,
+        cancel: &GitCancelHandle,
+    ) -> Result<Output, LocalGitError> {
+        if cancel.is_cancelled() {
+            return Err(LocalGitError::AuthorizationUnavailable);
+        }
+        let mut child = self
+            .build_command(args)
+            .spawn()
+            .map_err(|_| LocalGitError::RepositoryUnavailable)?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or(LocalGitError::RepositoryUnavailable)?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or(LocalGitError::RepositoryUnavailable)?;
+        if let Err(mut already_cancelled) = cancel.install_child(child) {
+            let _ =
+                tokio::time::timeout(Duration::from_millis(500), already_cancelled.wait()).await;
+            return Err(LocalGitError::AuthorizationUnavailable);
+        }
+        let operation = async {
+            let notified = cancel.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if cancel.is_cancelled() {
+                if let Some(mut c) = cancel.take_child() {
+                    let _ = c.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(500), c.wait()).await;
+                }
+                return Err(LocalGitError::AuthorizationUnavailable);
+            }
+            let pipes = async {
+                tokio::try_join!(read_limited(stdout, limit), read_limited(stderr, 16384))
+            };
+            tokio::select! {
+                biased;
+                _ = notified.as_mut() => {
+                    if let Some(mut c) = cancel.take_child() {
+                        let _ = c.start_kill();
+                        let _ = tokio::time::timeout(Duration::from_millis(500), c.wait()).await;
+                    }
+                    Err(LocalGitError::AuthorizationUnavailable)
+                }
+                pipe_res = pipes => {
+                    let Some(mut c) = cancel.take_child() else {
+                        return Err(LocalGitError::AuthorizationUnavailable);
+                    };
+                    match pipe_res {
+                        Ok((bytes, _)) => {
+                            let status = c
+                                .wait()
+                                .await
+                                .map_err(|_| LocalGitError::RepositoryUnavailable)?;
+                            if cancel.is_cancelled() && status.code().is_none() {
+                                return Err(LocalGitError::AuthorizationUnavailable);
+                            }
+                            Ok(Output {
+                                code: status.code().unwrap_or(-1),
+                                bytes,
+                            })
+                        }
+                        Err(err) => {
+                            let _ = c.start_kill();
+                            let _ = tokio::time::timeout(Duration::from_millis(500), c.wait()).await;
+                            Err(err)
+                        }
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(Duration::from_millis(self.timeout_ms), operation).await {
+            Ok(result) => result,
+            Err(_) => {
+                if let Some(mut c) = cancel.take_child() {
+                    let _ = c.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(500), c.wait()).await;
+                }
+                Err(LocalGitError::TimedOut)
+            }
+        }
     }
 
     pub async fn text(&self, args: &[&str]) -> Result<Option<String>, LocalGitError> {

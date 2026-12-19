@@ -715,6 +715,7 @@ impl DeliveryReleaseStore {
             .get(0);
         let required_stages = effective_required_stages(&contract, has_delivery_target);
 
+        let selected = load_active_selection(tx, tenant_id, project_id, work_id).await?;
         let implemented =
             project_implemented(tx, tenant_id, project_id, work_id, &contract_hash).await?;
         let verified = project_verified(
@@ -724,17 +725,28 @@ impl DeliveryReleaseStore {
             work_id,
             &contract,
             &contract_hash,
+            selected.as_ref(),
             implemented.artifact_digest.as_deref(),
             implemented.execution_id.as_deref(),
         )
         .await?;
-        let approved = project_approved(tx, tenant_id, project_id, work_id, &contract_hash).await?;
+        let approved = project_approved(
+            tx,
+            tenant_id,
+            project_id,
+            work_id,
+            &contract_hash,
+            selected.as_ref(),
+        )
+        .await?;
         let merged = project_merged(
             tx,
             tenant_id,
             project_id,
             work_id,
             &contract,
+            &contract_hash,
+            selected.as_ref(),
             &required_stages,
             has_delivery_target,
         )
@@ -1442,8 +1454,54 @@ fn extract_check_names(payload: &Value, array_field: &str) -> Vec<String> {
 struct ActiveCandidateSelection {
     binding_digest: String,
     selection_version: i64,
-    recorded_at_us: i64,
     candidate: DeliveryCandidate,
+}
+
+fn extract_source_revision(payload: &Value) -> Option<&str> {
+    let val = payload.get("source_revision")?;
+    val.as_str()
+        .or_else(|| val.get("value").and_then(Value::as_str))
+}
+
+fn evidence_matches_selected(payload: &Value, sel: &ActiveCandidateSelection) -> bool {
+    let has_cand_digest = payload.get("delivery_candidate_digest").is_some();
+    if has_cand_digest
+        && payload
+            .get("delivery_candidate_digest")
+            .and_then(Value::as_str)
+            != Some(sel.binding_digest.as_str())
+    {
+        return false;
+    }
+    let has_manifest = payload.get("manifest_digest").is_some();
+    if has_manifest
+        && payload.get("manifest_digest").and_then(Value::as_str)
+            != Some(sel.candidate.binding.manifest_digest.as_str())
+    {
+        return false;
+    }
+    let has_source_rev = payload.get("source_revision").is_some();
+    let sel_source_rev = sel
+        .candidate
+        .binding
+        .source_revision
+        .as_ref()
+        .map(|r| r.value.as_str());
+    if has_source_rev && extract_source_revision(payload) != sel_source_rev {
+        return false;
+    }
+    if let Some(version_val) = payload.get("candidate_version")
+        && version_val.as_str() != Some(sel.candidate.binding.candidate_version.as_str())
+    {
+        return false;
+    }
+    if has_cand_digest {
+        return true;
+    }
+    if has_manifest {
+        return sel_source_rev.is_none() || has_source_rev;
+    }
+    sel_source_rev.is_some() && has_source_rev
 }
 
 async fn load_active_selection(
@@ -1454,8 +1512,7 @@ async fn load_active_selection(
 ) -> PgResult<Option<ActiveCandidateSelection>> {
     let Some(row) = tx
         .query_opt(
-            "SELECT s.binding_digest, s.selection_version, c.body_json,
-                    (extract(epoch FROM c.recorded_at) * 1000000)::bigint
+            "SELECT s.binding_digest, s.selection_version, c.body_json
              FROM awr_team.delivery_selections s
              JOIN awr_team.delivery_candidates c
                ON c.tenant_id = s.tenant_id AND c.project_id = s.project_id
@@ -1471,13 +1528,11 @@ async fn load_active_selection(
     let binding_digest: String = row.get(0);
     let selection_version: i64 = row.get(1);
     let body_json: Value = row.get(2);
-    let recorded_at_us: i64 = row.get(3);
     let candidate: DeliveryCandidate =
         serde_json::from_value(body_json).map_err(|_| PgError::SourceDivergence)?;
     Ok(Some(ActiveCandidateSelection {
         binding_digest,
         selection_version,
-        recorded_at_us,
         candidate,
     }))
 }
@@ -1490,12 +1545,12 @@ async fn project_verified(
     work_id: &str,
     contract: &WorkContract,
     contract_hash: &str,
+    selected: Option<&ActiveCandidateSelection>,
     current_artifact_digest: Option<&str>,
     current_execution_id: Option<&str>,
 ) -> PgResult<VerifiedFact> {
-    let selected = load_active_selection(tx, tenant_id, project_id, work_id).await?;
     let mut required_checks = contract.verification_requirements.clone();
-    if let Some(sel) = selected.as_ref() {
+    if let Some(sel) = selected {
         for check in &sel.candidate.binding.required_checks {
             if !required_checks.iter().any(|existing| existing == check) {
                 required_checks.push(check.clone());
@@ -1560,7 +1615,7 @@ async fn project_verified(
                 && inspection_connector_version == connector_version
                 && run.provenance.source.as_str() == connector_fact_source
                 && source_allowed;
-            let selection_current = match selected.as_ref() {
+            let selection_current = match selected {
                 Some(sel) => {
                     run.binding.digest().ok().as_deref() == Some(sel.binding_digest.as_str())
                         && inspection_binding_digest == sel.binding_digest
@@ -1631,34 +1686,14 @@ async fn project_verified(
             any_stale = true;
             continue;
         }
-        // When a delivery candidate is selected, evidence must pertain to that selection
-        // rather than a prior candidate revision.
-        if let Some(sel) = selected.as_ref() {
-            if let Some(ev_cand_digest) = payload
-                .get("delivery_candidate_digest")
-                .and_then(Value::as_str)
-            {
-                if ev_cand_digest != sel.binding_digest {
-                    any_stale = true;
-                    continue;
-                }
-            } else {
-                let matches_manifest = payload.get("manifest_digest").and_then(Value::as_str)
-                    == Some(sel.candidate.binding.manifest_digest.as_str());
-                let matches_source_rev = sel
-                    .candidate
-                    .binding
-                    .source_revision
-                    .as_ref()
-                    .is_some_and(|rev| {
-                        payload.get("source_revision").and_then(Value::as_str)
-                            == Some(rev.value.as_str())
-                    });
-                if !matches_manifest && !matches_source_rev && recorded_at_us < sel.recorded_at_us {
-                    any_stale = true;
-                    continue;
-                }
-            }
+        // When a delivery candidate is selected, evidence must positively bind to
+        // that selection and never contradict any declared candidate field,
+        // regardless of when the report was submitted.
+        if let Some(sel) = selected
+            && !evidence_matches_selected(&payload, sel)
+        {
+            any_stale = true;
+            continue;
         }
         // Distinguish the declared deliverable digest (`execution_result_digest` /
         // `payload_json->>'output_digest'`) from an auxiliary attachment hash (`output_digest`).
@@ -1913,10 +1948,11 @@ async fn project_approved(
     project_id: &str,
     work_id: &str,
     contract_hash: &str,
+    selected: Option<&ActiveCandidateSelection>,
 ) -> PgResult<ApprovedFact> {
     let round = tx
         .query_opt(
-            "SELECT id, round_index, state, contract_hash
+            "SELECT id, round_index, state, contract_hash, evidence_id
              FROM awr_team.review_rounds
              WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
              ORDER BY round_index DESC LIMIT 1",
@@ -1937,6 +1973,34 @@ async fn project_approved(
     let round_index: i32 = round.get(1);
     let round_state: String = round.get(2);
     let round_contract_hash: String = round.get(3);
+    let round_evidence_id: Option<String> = round.get(4);
+
+    let mut evidence_invalidated = false;
+    if let Some(eid) = round_evidence_id.as_deref() {
+        let ev_row = tx
+            .query_opt(
+                "SELECT status, revoked_at IS NOT NULL, payload_json
+                 FROM awr_team.evidence
+                 WHERE tenant_id = $1 AND project_id = $2 AND id = $3",
+                &[&tenant_id, &project_id, &eid],
+            )
+            .await?;
+        match ev_row {
+            None => evidence_invalidated = true,
+            Some(row) => {
+                let ev_status: String = row.get(0);
+                let ev_revoked: bool = row.get(1);
+                let ev_payload: Value = row.get(2);
+                if ev_status != "active" || ev_revoked {
+                    evidence_invalidated = true;
+                } else if let Some(sel) = selected
+                    && !evidence_matches_selected(&ev_payload, sel)
+                {
+                    evidence_invalidated = true;
+                }
+            }
+        }
+    }
 
     let decision = tx
         .query_opt(
@@ -1957,7 +2021,10 @@ async fn project_approved(
         None => (None, None, None, None),
     };
 
-    let status = if round_state == "invalidated" || round_contract_hash != contract_hash {
+    let status = if round_state == "invalidated"
+        || round_contract_hash != contract_hash
+        || evidence_invalidated
+    {
         ApprovedFactStatus::Invalidated
     } else if round_state == "approved" && decision_kind.as_deref() == Some("approve") {
         if independence_kind.as_deref() == Some(crate::review::simulated_member::INDEPENDENCE) {
@@ -1979,12 +2046,15 @@ async fn project_approved(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn project_merged(
     tx: &Transaction<'_>,
     tenant_id: &str,
     project_id: &str,
     work_id: &str,
     contract: &WorkContract,
+    contract_hash: &str,
+    selected: Option<&ActiveCandidateSelection>,
     required_stages: &[CompletionStage],
     has_delivery_target: bool,
 ) -> PgResult<MergedFact> {
@@ -2013,6 +2083,8 @@ async fn project_merged(
             project_id,
             row.get(0),
             row.get(1),
+            contract_hash,
+            selected,
             allow_operator_integration,
         )
         .await?
@@ -2040,6 +2112,8 @@ async fn project_merged(
             project_id,
             row.get(0),
             row.get(1),
+            contract_hash,
+            selected,
             allow_operator_integration,
         )
         .await?
@@ -2065,12 +2139,15 @@ async fn project_merged(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn evaluate_integration_observation_row(
     tx: &Transaction<'_>,
     tenant_id: &str,
     project_id: &str,
     envelope_val: Value,
     inbox_id: String,
+    contract_hash: &str,
+    selected: Option<&ActiveCandidateSelection>,
     allow_operator_integration: bool,
 ) -> PgResult<Option<MergedFact>> {
     let Ok(envelope) = serde_json::from_value::<DeliveryEnvelope>(envelope_val) else {
@@ -2080,6 +2157,14 @@ async fn evaluate_integration_observation_row(
         return Ok(None);
     };
     if obs.outcome != IntegrationOutcome::Applied {
+        return Ok(None);
+    }
+    if obs.binding.contract_hash != contract_hash {
+        return Ok(None);
+    }
+    if let Some(sel) = selected
+        && obs.binding.digest().ok().as_deref() != Some(sel.binding_digest.as_str())
+    {
         return Ok(None);
     }
     let Some(result_rev) = obs.result_revision.as_ref() else {
