@@ -1115,3 +1115,88 @@ fn team_status_reconcile_and_dynamic_finish_phase_work() {
         ckpt_req["args"]
     );
 }
+
+#[test]
+fn review_check_clean_but_different_head() {
+    let dir = TempProject::new("review-head");
+    let head = init_git(dir.path());
+    let remote = "1111111111111111111111111111111111111111";
+    assert_ne!(head, remote);
+    let (base, _, server) = spawn_scripted_server(vec![
+        MockAction::Json(
+            200,
+            json!({"protocol_version":1,"project_revision":"42","data":{"items":[{"session_id":"SES-PROV","state":"active"}],"current_contract_hash":CONTRACT_HASH}}),
+        ),
+        MockAction::Json(
+            200,
+            json!({"protocol_version":1,"project_revision":"42","data":{
+                "work_id":"W-1","observed_at_unix_ms":1_700_000_000_000i64,"execution_authorized":false,
+                "session":{"id":"SES-PROV","state":"active"},
+                "checkpoint":{"id":"old-checkpoint","contract_matches_current":true},
+                "progress":{"summary":"previous commit","artifacts":[{"label":"git_commit","reference":remote}]},
+                "guidance":{"code":"resume","action":{"note":"Continue work"}}
+            }}),
+        ),
+    ]);
+    write_team_binding(dir.path(), &base, "synthetic-review-local");
+    let store = open_profile_companion(dir.path());
+    store
+        .upsert_binding("codex", "cx-prov", "W-1", Some("SES-PROV"), "codex")
+        .unwrap();
+    drop(store);
+    let out = run_awr(dir.path(), &["team", "recover", "W-1", "--json"], &[]);
+    assert!(out.status.success());
+    server.join().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    eprintln!(
+        "Different commit, status={} declared_synced={}",
+        v["workspace_sync_status"], v["workspace_provenance"]["remote_code_synced"]
+    );
+    assert_ne!(v["workspace_provenance"]["remote_code_synced"], true);
+}
+#[test]
+fn review_check_foreign_ack_for_other_operation() {
+    let dir = TempProject::new("review-receipt");
+    let (base, _, server) = spawn_scripted_server(vec![
+        MockAction::Json(200, prepare_resp("W-1", "50")),
+        MockAction::Json(200, session_inspect_resp("SES-1", "4", "50")),
+        MockAction::DropAfterRead,
+        MockAction::Json(200, caps_with_inspect()),
+        MockAction::Json(
+            200,
+            json!({"protocol_version":1,"project_revision":"51","data":{
+                "state":"committed_by_other_client","op":"session.start","request_id":"review-checkpoint","work_id":"W-1",
+                "committed_project_revision":"51","epoch_matches_current":true,"ownership_matches_current":true,"replayable_by_caller":false
+            }}),
+        ),
+    ]);
+    write_team_binding(dir.path(), &base, "synthetic-review-local");
+    let out = run_awr(
+        dir.path(),
+        &[
+            "team",
+            "sync-checkpoint",
+            "--work",
+            "W-1",
+            "--session",
+            "SES-1",
+            "--summary",
+            "Awaiting validation",
+            "--next-action",
+            "Run validation",
+            "--request-id",
+            "review-checkpoint",
+            "--phase",
+            "blocked",
+            "--json",
+        ],
+        &[],
+    );
+    server.join().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    eprintln!(
+        "checkpoint with another client's session.start receipt. ok={} reconciled={}",
+        v["ok"], v["remote_response"]["reconciled"]
+    );
+    assert!(!out.status.success() || v["ok"] != true);
+}

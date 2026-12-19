@@ -5751,3 +5751,91 @@ async fn concurrency_100_round_dual_client_contention() {
     assert_eq!(class4_rounds, 25);
     assert_eq!(total_rounds, 100);
 }
+
+#[tokio::test]
+async fn review_check_frozen_claim() {
+    use concurrency_env::*;
+    let f = Box::pin(setup()).await;
+    let wid = "c1-w-18";
+    let sid = start_session(&f.store, TENANT, PROJECT, WORKER_1_TOKEN, wid, "probe-s1").await;
+    let freezes = WriteFreezeStore::from_config(f.app_cfg.clone());
+    let locked = freezes
+        .freeze(&WriteFreezeRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            scope_kind: FreezeScopeKind::Work,
+            target_id: wid.into(),
+            trigger_kind: FreezeTriggerKind::UnknownExternalEffect,
+            reason: "Result not confirmed".into(),
+            release_condition: "Confirm prior action".into(),
+            frozen_by_actor_id: "supervisor".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(locked.status, FreezeStatus::Active);
+    assert!(matches!(
+        freezes
+            .check_write_allowed_pool(TENANT, PROJECT, None, Some(wid), &[])
+            .await,
+        Err(PgError::ProjectNotAvailable)
+    ));
+    let p = prepare_work(&f.store, TENANT, PROJECT, WORKER_1_TOKEN, wid).await;
+    let cmd = make_command(
+        &p,
+        "probe-claim",
+        "claim.acquire",
+        json!({"session_id":sid,"expected_session_version":"1","expected_work_version":p["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),"ttl_seconds":600}),
+    );
+    let res = f
+        .store
+        .commands()
+        .execute(TENANT, PROJECT, WORKER_1_TOKEN, cmd)
+        .await;
+    eprintln!(
+        "freeze active, helper denies. Command claim.acquire success={} active claims={}",
+        res.is_ok(),
+        active_claim_count(&f.admin, &[wid]).await
+    );
+    assert!(res.is_err(), "frozen work should not be claimable");
+}
+
+#[tokio::test]
+async fn review_check_feedback_from_recipient() {
+    use order_export_env::*;
+    let f = Box::pin(setup()).await;
+    let a = "backend-retry";
+    let b = "async-export-v2";
+    let who = DEV_A_CODEX_TOKEN;
+    let sa = f.start_sess(who, a, "review-source-session").await;
+    let lesson=f.exec_ok(who,a,"review-propose","lesson.propose",json!({"session_id":sa,"expected_session_version":"1","content":{
+     "title":"Synchronous export lock","original_words":"Use a local lock for synchronous export",
+     "when_to_use":"Synchronous jobs","not_applicable":"Asynchronous jobs","observed_result":"Serializes exports",
+     "scope":{"path_prefixes":["src/export/retry"],"task_tags":[]},"dependencies":{"documents":[],"decision_ids":[]}
+ }})).await["lesson_id"].as_str().unwrap().to_owned();
+    f.exec_ok(who,a,"review-confirm","lesson.confirm",json!({"session_id":sa,"expected_session_version":"1","lesson_id":lesson,"expected_lesson_version":"1"})).await;
+    let sb = f.start_sess(who, b, "review-target-session").await;
+    let recv = f.prepare(who, b).await;
+    assert!(
+        recv["data"]["lessons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["lesson_id"] == lesson)
+    );
+    let cmd = make_command(
+        &recv,
+        "review-feedback",
+        "lesson.mark_not_applicable",
+        json!({"session_id":sb,"expected_session_version":"1","lesson_id":lesson,"expected_lesson_version":"2","reason":"Not applicable to asynchronous export"}),
+    );
+    let res = f.reads.commands().execute(TENANT, PROJECT, who, cmd).await;
+    eprintln!(
+        "Lesson in B work.prepare; feedback from B accepted={}, failure={:?}",
+        res.is_ok(),
+        res.as_ref().err()
+    );
+    assert!(
+        res.is_ok(),
+        "cannot provide feedback from the task consuming the lesson"
+    );
+}

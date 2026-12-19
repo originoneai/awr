@@ -1379,3 +1379,52 @@ async fn migration_v75_registers_cleanly_and_is_idempotent() {
         EXPECTED_SCHEMA_VERSION
     );
 }
+
+async fn check_required_evidence(revoke: bool) {
+    let (_g, admin, db) = common::fresh_team_schema().await;
+    seed_project(&admin, TENANT, PROJECT, SNAPSHOT).await;
+    let store =
+        DeliveryReleaseStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let id = "work-evidence";
+    let c = make_contract(
+        id,
+        vec!["ci.test".into(), "ci.export".into()],
+        vec![CompletionStage::Verified],
+        None,
+    );
+    let hash = seed_work(&admin, TENANT, PROJECT, SNAPSHOT, &c).await;
+    let checks: &[&str] = if revoke {
+        &["ci.test", "ci.export"]
+    } else {
+        &[]
+    };
+    let (_, evidence) = seed_implemented_and_verified(&admin, id, &hash, checks).await;
+    if revoke {
+        let before = store
+            .five_fact_projection(TENANT, PROJECT, id)
+            .await
+            .unwrap();
+        assert!(before.goal_closable);
+        let changed=admin.execute("UPDATE awr_team.evidence SET status='revoked', revoked_at=clock_timestamp(),revoked_by_actor_id=$1,revoked_reason='invalid test environment' WHERE id=$2",&[&ACTOR_REV,&evidence]).await.unwrap();
+        assert_eq!(changed, 1);
+    }
+    let after = store
+        .five_fact_projection(TENANT, PROJECT, id)
+        .await
+        .unwrap();
+    eprintln!(
+        "required=2, provided={}, revoked={revoke}, verdict={:?} closable={}",
+        checks.len(),
+        after.verified.status,
+        after.goal_closable
+    );
+    assert!(!after.goal_closable);
+}
+#[tokio::test]
+async fn review_check_missing_required_checks() {
+    check_required_evidence(false).await;
+}
+#[tokio::test]
+async fn review_check_revoked_only_report() {
+    check_required_evidence(true).await;
+}
