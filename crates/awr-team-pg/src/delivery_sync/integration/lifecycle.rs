@@ -359,14 +359,14 @@ impl DeliverySyncStore {
         if intent.state == "leased" && intent.lease_live {
             return Err(PgError::ClaimHeld);
         }
-        revalidate(&tx, tenant, project, &intent).await?;
+        let eligibility = revalidate(&tx, tenant, project, &intent).await?;
         let lease_id = crate::tx::new_id();
         let row = tx.query_one("UPDATE awr_team.delivery_integration_intents SET state='leased',lease_id=$4,
             lease_actor_id=$5,lease_client_id=$6,lease_authority_binding=$7,lease_expires_at=clock_timestamp()+make_interval(secs=>$8::integer)
             WHERE tenant_id=$1 AND project_id=$2 AND id=$3 RETURNING lease_expires_at::text",
             &[&tenant,&project,&request.integration_id,&lease_id,&auth.actor_id,&auth.client_id,&worker_binding(&tx,tenant,project,&auth,set,bearer).await?,&request.lease_seconds]).await?;
         let receipt = auth::finish(&tx,tenant,project,&auth,set,op,&request.request_id,&request_hash,
-            json!({"integration_id":request.integration_id,"state":"leased","lease_id":lease_id,"expires_at":row.get::<_,String>(0)})).await?;
+            json!({"integration_id":request.integration_id,"state":"leased","lease_id":lease_id,"expires_at":row.get::<_,String>(0),"scope_paths":eligibility.scope_paths})).await?;
         tx.commit().await?;
         Ok(receipt)
     }
@@ -499,6 +499,7 @@ impl DeliverySyncStore {
             connector_id: intent.prepare.connector_id,
             connector_version: intent.prepare.connector_version,
             eligibility_digest: intent.eligibility_digest,
+            scope_paths: eligibility.scope_paths,
         };
         tx.commit().await?;
         Ok(DeliveryIntegrationDispatch {
@@ -554,7 +555,7 @@ impl DeliverySyncStore {
             return Err(PgError::Forbidden);
         }
         let eligible = revalidate(&tx, tenant, project, &intent).await?;
-        if eligible.candidate != permit.candidate {
+        if eligible.candidate != permit.candidate || eligible.scope_paths != permit.scope_paths {
             return Err(PgError::PreconditionsChanged);
         }
         // Resolving bytes can consume time. Authentication and the durable lease
@@ -942,6 +943,27 @@ impl DeliverySyncStore {
         let stored: Value = row.get(1);
         let prepare: PrepareDeliveryIntegration = serde_json::from_value(stored["prepare"].clone())
             .map_err(|_| PgError::SourceDivergence)?;
+        let scope_paths: Vec<String> = tx
+            .query_opt(
+                "SELECT contract_json FROM awr_team.work_contracts
+                 WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
+                   AND scope_id='main' AND work_id=$4 AND contract_hash=$5",
+                &[
+                    &tenant,
+                    &project,
+                    &prepare.read_set.source_snapshot_id,
+                    &work,
+                    &prepare.read_set.contract_hash,
+                ],
+            )
+            .await?
+            .map(|r| {
+                serde_json::from_value::<awr_team::WorkContract>(r.get(0))
+                    .map(|c| c.scope_paths)
+                    .map_err(|_| PgError::SourceDivergence)
+            })
+            .transpose()?
+            .unwrap_or_default();
         let candidate: Value = tx
             .query_one(
                 "SELECT body_json FROM awr_team.delivery_candidates
@@ -1004,6 +1026,7 @@ impl DeliverySyncStore {
             "current_binding":current["current_binding"],
             "target_changed":current["target_changed"],
             "candidate":candidate,"original_read_set":prepare.read_set,
+            "scope_paths":scope_paths,
             "connector_id":prepare.connector_id,"connector_version":prepare.connector_version,
             "execution_authorized":false,"acceptance_ready":false,"source_synchronized":false,
             "request_binding":"original_candidate_and_read_set",

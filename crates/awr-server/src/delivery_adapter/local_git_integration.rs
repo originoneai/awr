@@ -56,6 +56,9 @@ pub struct LocalGitIntegrationReport {
     /// Explicitly absent in legacy reports; never reconstructed from a flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_witness: Option<IntegrationContentWitness>,
+    /// Bounded offending diff paths when merge-time write-scope preflight rejected the candidate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub out_of_scope_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -76,6 +79,8 @@ struct Attempt {
     read_set: DeliveryReadSet,
     connector_version: String,
     eligibility_digest: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scope_paths: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,6 +88,23 @@ struct Attempt {
 struct CommandResult {
     request_digest: String,
     outcome: LocalGitAttemptOutcome,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    out_of_scope_paths: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PreflightFailure {
+    diagnostic: LocalGitError,
+    out_of_scope_paths: Vec<String>,
+}
+
+impl From<LocalGitError> for PreflightFailure {
+    fn from(diagnostic: LocalGitError) -> Self {
+        Self {
+            diagnostic,
+            out_of_scope_paths: Vec::new(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -182,6 +204,11 @@ impl LocalGitIntegrator {
         if view["connector_id"] != config.connector_id {
             return Err(LocalGitError::BindingMismatch);
         }
+        let scope_paths: Vec<String> = match view.get("scope_paths") {
+            Some(value) if !value.is_null() => serde_json::from_value(value.clone())
+                .map_err(|_| LocalGitError::InvalidStoreResponse)?,
+            _ => Vec::new(),
+        };
         let attempt = Attempt {
             version: 1,
             config_digest: self.observer.config_digest.clone(),
@@ -199,6 +226,7 @@ impl LocalGitIntegrator {
                 .as_str()
                 .ok_or(LocalGitError::InvalidStoreResponse)?
                 .into(),
+            scope_paths,
         };
         self.validate(&attempt)?;
         if attempt.request.request_id.as_str() != id {
@@ -214,6 +242,18 @@ impl LocalGitIntegrator {
         store: &DeliverySyncStore,
         credential: &str,
         request: DispatchDeliveryIntegration,
+    ) -> Result<LocalGitIntegrationSnapshot, LocalGitError> {
+        self.execute_with_scope_paths(store, credential, request, &[])
+            .await
+    }
+
+    /// Execute a dispatched integration while enforcing per-intent allowed write scopes.
+    pub async fn execute_with_scope_paths(
+        &self,
+        store: &DeliverySyncStore,
+        credential: &str,
+        request: DispatchDeliveryIntegration,
+        allowed_scope_paths: &[String],
     ) -> Result<LocalGitIntegrationSnapshot, LocalGitError> {
         let (original, _) = self
             .original(store, credential, &request.integration_id)
@@ -236,8 +276,14 @@ impl LocalGitIntegrator {
             .map_err(domain_error)?;
         match dispatch.permit {
             Some(permit) => {
-                self.execute_permit(store, credential, permit, &inspection)
-                    .await
+                self.execute_permit_with_scope_paths(
+                    store,
+                    credential,
+                    permit,
+                    &inspection,
+                    allowed_scope_paths,
+                )
+                .await
             }
             None => self.query_attempt(&original, &inspection).await,
         }
@@ -252,6 +298,18 @@ impl LocalGitIntegrator {
         permit: DeliveryIntegrationPermit,
         inspection_id: &str,
     ) -> Result<LocalGitIntegrationSnapshot, LocalGitError> {
+        self.execute_permit_with_scope_paths(store, credential, permit, inspection_id, &[])
+            .await
+    }
+
+    async fn execute_permit_with_scope_paths(
+        &self,
+        store: &DeliverySyncStore,
+        credential: &str,
+        permit: DeliveryIntegrationPermit,
+        inspection_id: &str,
+        allowed_scope_paths: &[String],
+    ) -> Result<LocalGitIntegrationSnapshot, LocalGitError> {
         let attempt = Attempt {
             version: 1,
             config_digest: self.observer.config_digest.clone(),
@@ -260,6 +318,7 @@ impl LocalGitIntegrator {
             read_set: permit.read_set().clone(),
             connector_version: permit.connector_version().into(),
             eligibility_digest: permit.eligibility_digest().into(),
+            scope_paths: permit.scope_paths().to_vec(),
         };
         self.validate(&attempt)?;
         if permit.connector_id() != self.observer.config.connector_id || !text(inspection_id, 128) {
@@ -270,16 +329,21 @@ impl LocalGitIntegrator {
         let encoded = bytes(&attempt)?;
         if publish_once(&marker, &encoded)? {
             let config = &self.observer.config;
-            let admission = async {
-                self.preflight(&attempt).await?;
+            let admission: Result<(), PreflightFailure> = async {
+                self.preflight(&attempt, allowed_scope_paths).await?;
                 store
                     .recheck_integration(&config.tenant_id, &config.project_id, credential, &permit)
                     .await
-                    .map_err(domain_error)
+                    .map_err(|e| PreflightFailure::from(domain_error(e)))
             }
             .await;
-            let outcome = match admission {
-                Err(diagnostic) => LocalGitAttemptOutcome::NotStarted { diagnostic },
+            let (outcome, out_of_scope_paths) = match admission {
+                Err(failure) => (
+                    LocalGitAttemptOutcome::NotStarted {
+                        diagnostic: failure.diagnostic,
+                    },
+                    failure.out_of_scope_paths,
+                ),
                 Ok(()) => {
                     let source = attempt
                         .candidate
@@ -293,7 +357,7 @@ impl LocalGitIntegrator {
                     };
                     // Fixed CAS of this named ref only. No push, helpers, working
                     // tree edits, merge/squash/rebase, caller shell or hooks.
-                    match self
+                    let outcome = match self
                         .observer
                         .git
                         .run(
@@ -310,7 +374,8 @@ impl LocalGitIntegrator {
                     {
                         Ok(output) => LocalGitAttemptOutcome::Exited { code: output.code },
                         Err(diagnostic) => LocalGitAttemptOutcome::Uncertain { diagnostic },
-                    }
+                    };
+                    (outcome, Vec::new())
                 }
             };
             publish(
@@ -318,6 +383,7 @@ impl LocalGitIntegrator {
                 &bytes(&CommandResult {
                     request_digest: digest(&encoded),
                     outcome,
+                    out_of_scope_paths,
                 })?,
             )?;
         }
@@ -340,7 +406,11 @@ impl LocalGitIntegrator {
         Ok(())
     }
 
-    async fn preflight(&self, attempt: &Attempt) -> Result<(), LocalGitError> {
+    async fn preflight(
+        &self,
+        attempt: &Attempt,
+        allowed_scope_paths: &[String],
+    ) -> Result<(), PreflightFailure> {
         if attempt.request.operation != IntegrationOperation::FastForward
             || attempt
                 .candidate
@@ -351,7 +421,7 @@ impl LocalGitIntegrator {
             || matches!(&attempt.candidate.binding.target.precondition,
                 TargetPrecondition::Exact(r) if r.format != self.observer.format)
         {
-            return Err(LocalGitError::BindingMismatch);
+            return Err(LocalGitError::BindingMismatch.into());
         }
         // The configured total budget must cover both source and target bytes;
         // otherwise an effect could be launched that its recovery cannot verify.
@@ -369,7 +439,7 @@ impl LocalGitIntegrator {
             })
             .ok_or(LocalGitError::OutputLimit)?;
         if total > self.observer.config.max_total_blob_bytes / 2 {
-            return Err(LocalGitError::OutputLimit);
+            return Err(LocalGitError::OutputLimit.into());
         }
         let report = tokio::time::timeout(
             Duration::from_millis(self.observer.config.inspection_timeout_ms),
@@ -385,7 +455,7 @@ impl LocalGitIntegrator {
             || !report.target_stable
             || !report.target_precondition_matches
         {
-            return Err(LocalGitError::PreconditionsChanged);
+            return Err(LocalGitError::PreconditionsChanged.into());
         }
         if let Some(target) = &report.target_revision {
             let source = attempt.candidate.binding.source_revision.as_ref().unwrap();
@@ -400,10 +470,17 @@ impl LocalGitIntegrator {
                 .code
                 != 0
             {
-                return Err(LocalGitError::PreconditionsChanged);
+                return Err(LocalGitError::PreconditionsChanged.into());
             }
         }
-        if !self.scope_paths.is_empty() {
+        let effective_scope_paths: &[String] = if !attempt.scope_paths.is_empty() {
+            &attempt.scope_paths
+        } else if !allowed_scope_paths.is_empty() {
+            allowed_scope_paths
+        } else {
+            &self.scope_paths
+        };
+        if !effective_scope_paths.is_empty() {
             let source = attempt
                 .candidate
                 .binding
@@ -411,11 +488,11 @@ impl LocalGitIntegrator {
                 .as_ref()
                 .ok_or(LocalGitError::BindingMismatch)?;
             let base_rev = report.target_revision.as_ref().map(|r| r.value.as_str());
-            verify_actual_diff_with_git(
+            verify_actual_diff_with_git_detailed(
                 &self.observer.git,
                 base_rev,
                 &source.value,
-                &self.scope_paths,
+                effective_scope_paths,
             )
             .await?;
         }
@@ -485,16 +562,17 @@ impl LocalGitIntegrator {
         if recorded.as_ref().is_some_and(|b| *b != encoded) {
             return Err(LocalGitError::ReportConflict);
         }
-        let outcome = read_file(&result)?
-            .map(|encoded| {
+        let (outcome, out_of_scope_paths) = match read_file(&result)? {
+            Some(encoded) => {
                 let result: CommandResult = serde_json::from_slice(&encoded)
                     .map_err(|_| LocalGitError::ReportUnavailable)?;
                 if recorded.is_none() || result.request_digest != request_digest {
                     return Err(LocalGitError::ReportConflict);
                 }
-                Ok(result.outcome)
-            })
-            .transpose()?;
+                (Some(result.outcome), result.out_of_scope_paths)
+            }
+            None => (None, Vec::new()),
+        };
         let observation = tokio::time::timeout(
             Duration::from_millis(self.observer.config.inspection_timeout_ms),
             self.observer.observe(
@@ -549,6 +627,7 @@ impl LocalGitIntegrator {
             diagnostic,
             outcome: terminal,
             content_witness,
+            out_of_scope_paths,
         })
     }
 
@@ -802,10 +881,12 @@ impl LocalGitIntegrator {
             }
             Err(error) => return Err(domain_error(error)),
         };
-        Ok(
-            json!({"observation":ingested,"integration":confirmed,"unchanged":false,
-                "read_only":false,"execution_authorized":false,"acceptance_ready":false,"source_synchronized":false}),
-        )
+        let mut response = json!({"observation":ingested,"integration":confirmed,"unchanged":false,
+            "read_only":false,"execution_authorized":false,"acceptance_ready":false,"source_synchronized":false});
+        if !snapshot.report.out_of_scope_paths.is_empty() {
+            response["out_of_scope_paths"] = json!(snapshot.report.out_of_scope_paths);
+        }
+        Ok(response)
     }
 
     fn previous_original_report(
@@ -1040,6 +1121,21 @@ fn now_ms() -> u64 {
 
 const DIFF_TREE_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const MAX_SYMLINK_CHAIN_DEPTH: usize = 8;
+const MAX_DIAGNOSTIC_OFFENDING_PATHS: usize = 32;
+const MAX_DIAGNOSTIC_PATH_BYTES: usize = 512;
+
+fn sanitize_diagnostic_entry(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .take(MAX_DIAGNOSTIC_PATH_BYTES)
+        .collect();
+    if cleaned.is_empty() {
+        "<invalid-path>".into()
+    } else {
+        cleaned
+    }
+}
 
 fn valid_git_rev(rev: &str) -> bool {
     !rev.is_empty()
@@ -1130,27 +1226,33 @@ async fn verify_symlink_target_within_scope(
     link_path: &str,
     blob_oid: &str,
     scopes: &[Vec<String>],
-) -> Result<(), LocalGitError> {
+) -> Result<(), (LocalGitError, Option<String>)> {
     let mut current_path = link_path.to_owned();
     let mut current_oid = blob_oid.to_owned();
     for _ in 0..MAX_SYMLINK_CHAIN_DEPTH {
         if !valid_git_rev(&current_oid) {
-            return Err(LocalGitError::DomainRejected);
+            return Err((LocalGitError::DomainRejected, None));
         }
-        let blob = git.run(&["cat-file", "blob", &current_oid], 4096).await?;
+        let blob = git
+            .run(&["cat-file", "blob", &current_oid], 4096)
+            .await
+            .map_err(|e| (e, None))?;
         if blob.code != 0 {
-            return Err(LocalGitError::RepositoryUnavailable);
+            return Err((LocalGitError::RepositoryUnavailable, None));
         }
-        let target = std::str::from_utf8(&blob.bytes).map_err(|_| LocalGitError::DomainRejected)?;
-        let (resolved_raw, resolved_folded) = resolve_symlink_target(&current_path, target)?;
+        let target =
+            std::str::from_utf8(&blob.bytes).map_err(|_| (LocalGitError::DomainRejected, None))?;
+        let (resolved_raw, resolved_folded) = resolve_symlink_target(&current_path, target)
+            .map_err(|e| (e, Some(target.to_owned())))?;
         if !segments_within_any_scope(&resolved_folded, scopes) {
-            return Err(LocalGitError::DomainRejected);
+            return Err((LocalGitError::DomainRejected, Some(target.to_owned())));
         }
         let tree_entry = git
             .run(&["ls-tree", "-z", source_rev, "--", &resolved_raw], 4096)
-            .await?;
+            .await
+            .map_err(|e| (e, None))?;
         if tree_entry.code != 0 {
-            return Err(LocalGitError::RepositoryUnavailable);
+            return Err((LocalGitError::RepositoryUnavailable, None));
         }
         let Some(first) = tree_entry.bytes.split(|&b| b == 0).next() else {
             return Ok(());
@@ -1158,7 +1260,8 @@ async fn verify_symlink_target_within_scope(
         if first.is_empty() {
             return Ok(());
         }
-        let entry_str = std::str::from_utf8(first).map_err(|_| LocalGitError::DomainRejected)?;
+        let entry_str = std::str::from_utf8(first)
+            .map_err(|_| (LocalGitError::DomainRejected, Some(resolved_raw.clone())))?;
         let Some((header, _)) = entry_str.split_once('\t') else {
             return Ok(());
         };
@@ -1174,20 +1277,23 @@ async fn verify_symlink_target_within_scope(
         }
     }
     // Excessive or cyclic symlink chain rejected fail-closed.
-    Err(LocalGitError::DomainRejected)
+    Err((
+        LocalGitError::DomainRejected,
+        Some("<symlink-cycle>".into()),
+    ))
 }
 
-async fn verify_actual_diff_with_git(
+async fn verify_actual_diff_with_git_detailed(
     git: &super::git_process::GitProcess,
     base_rev: Option<&str>,
     source_rev: &str,
     scope_paths: &[String],
-) -> Result<(), LocalGitError> {
+) -> Result<(), PreflightFailure> {
     if scope_paths.is_empty() {
         return Ok(());
     }
     if !valid_git_rev(source_rev) || base_rev.is_some_and(|b| !valid_git_rev(b)) {
-        return Err(LocalGitError::BindingMismatch);
+        return Err(LocalGitError::BindingMismatch.into());
     }
     let normalized_scopes = scope_paths
         .iter()
@@ -1228,37 +1334,85 @@ async fn verify_actual_diff_with_git(
         }
     };
     if output.code != 0 {
-        return Err(LocalGitError::RepositoryUnavailable);
+        return Err(LocalGitError::RepositoryUnavailable.into());
     }
+    let mut offending_paths = Vec::new();
     let mut parts = output.bytes.split(|&b| b == 0);
     while let Some(meta_bytes) = parts.next() {
         if meta_bytes.is_empty() {
             continue;
         }
         let Some(path_bytes) = parts.next() else {
-            return Err(LocalGitError::RepositoryUnavailable);
+            return Err(LocalGitError::RepositoryUnavailable.into());
         };
         let meta = std::str::from_utf8(meta_bytes).map_err(|_| LocalGitError::DomainRejected)?;
-        let path = std::str::from_utf8(path_bytes).map_err(|_| LocalGitError::DomainRejected)?;
+        let path = match std::str::from_utf8(path_bytes) {
+            Ok(p) => p,
+            Err(_) => {
+                if offending_paths.len() < MAX_DIAGNOSTIC_OFFENDING_PATHS {
+                    offending_paths.push("<non-utf8-path>".into());
+                }
+                continue;
+            }
+        };
         let Some(meta) = meta.strip_prefix(':') else {
-            return Err(LocalGitError::RepositoryUnavailable);
+            return Err(LocalGitError::RepositoryUnavailable.into());
         };
         let fields: Vec<&str> = meta.split_ascii_whitespace().collect();
         if fields.len() != 5 {
-            return Err(LocalGitError::RepositoryUnavailable);
+            return Err(LocalGitError::RepositoryUnavailable.into());
         }
         let (_old_mode, new_mode, _old_oid, new_oid, _status) =
             (fields[0], fields[1], fields[2], fields[3], fields[4]);
-        let path_segments = normalize_path_segments(path).ok_or(LocalGitError::DomainRejected)?;
-        if !segments_within_any_scope(&path_segments, &normalized_scopes) {
-            return Err(LocalGitError::DomainRejected);
+        let in_scope = normalize_path_segments(path)
+            .is_some_and(|segments| segments_within_any_scope(&segments, &normalized_scopes));
+        if !in_scope {
+            if offending_paths.len() < MAX_DIAGNOSTIC_OFFENDING_PATHS {
+                offending_paths.push(sanitize_diagnostic_entry(path));
+            }
+            continue;
         }
         if new_mode == "120000" {
-            verify_symlink_target_within_scope(git, source_rev, path, new_oid, &normalized_scopes)
-                .await?;
+            if let Err((err, target)) = verify_symlink_target_within_scope(
+                git,
+                source_rev,
+                path,
+                new_oid,
+                &normalized_scopes,
+            )
+            .await
+            {
+                if err != LocalGitError::DomainRejected {
+                    return Err(err.into());
+                }
+                if offending_paths.len() < MAX_DIAGNOSTIC_OFFENDING_PATHS {
+                    let detail = match target {
+                        Some(t) => format!("{path} -> {t}"),
+                        None => path.to_owned(),
+                    };
+                    offending_paths.push(sanitize_diagnostic_entry(&detail));
+                }
+            }
         }
     }
+    if !offending_paths.is_empty() {
+        return Err(PreflightFailure {
+            diagnostic: LocalGitError::DomainRejected,
+            out_of_scope_paths: offending_paths,
+        });
+    }
     Ok(())
+}
+
+async fn verify_actual_diff_with_git(
+    git: &super::git_process::GitProcess,
+    base_rev: Option<&str>,
+    source_rev: &str,
+    scope_paths: &[String],
+) -> Result<(), LocalGitError> {
+    verify_actual_diff_with_git_detailed(git, base_rev, source_rev, scope_paths)
+        .await
+        .map_err(|e| e.diagnostic)
 }
 
 /// Inspect the actual Git tree diff (`git diff-tree -r --raw --no-renames`)
@@ -1391,8 +1545,12 @@ mod diff_scope_tests {
         verify_actual_diff_within_scope(&repo.0, Some(&base), &ok_rev, &scopes)
             .await
             .expect("in-scope change must pass");
+        // Trailing-slash scope normalization (`src/api/`) must behave identically.
+        verify_actual_diff_within_scope(&repo.0, Some(&base), &ok_rev, &["src/api/".to_string()])
+            .await
+            .expect("trailing-slash scope must accept in-scope change");
 
-        // Segment-boundary prefix trick (`src/apiv2` must NOT match `src/api`).
+        // Segment-boundary prefix trick (`src/apiv2` must NOT match `src/api` or `src/api/`).
         git(&repo.0, &["reset", "--hard", "-q", &base]);
         fs::create_dir_all(repo.0.join("src/apiv2")).unwrap();
         fs::write(repo.0.join("src/apiv2/leak.rs"), "pub fn leak() {}\n").unwrap();
@@ -1404,11 +1562,27 @@ mod diff_scope_tests {
             Err(LocalGitError::DomainRejected),
             "src/apiv2 must be rejected for scope src/api"
         );
+        assert_eq!(
+            verify_actual_diff_within_scope(
+                &repo.0,
+                Some(&base),
+                &trick_rev,
+                &["src/api/".to_string()],
+            )
+            .await,
+            Err(LocalGitError::DomainRejected),
+            "src/apiv2 must be rejected for scope src/api/"
+        );
 
-        // Out-of-scope file alongside in-scope file (even if omitted from self-report).
+        // Out-of-scope file (including case-variant path) alongside in-scope file.
         git(&repo.0, &["reset", "--hard", "-q", &base]);
         fs::write(repo.0.join("src/api/mod.rs"), "pub fn v2() {}\n").unwrap();
-        fs::write(repo.0.join("README.md"), "unreported out-of-scope edit\n").unwrap();
+        fs::create_dir_all(repo.0.join("SRC/Billing")).unwrap();
+        fs::write(
+            repo.0.join("SRC/Billing/Ledger.rs"),
+            "unreported case-variant out-of-scope edit\n",
+        )
+        .unwrap();
         git(&repo.0, &["add", "."]);
         git(&repo.0, &["commit", "-q", "-m", "out-of-scope"]);
         let oos_rev = git(&repo.0, &["rev-parse", "HEAD"]);
@@ -1634,29 +1808,33 @@ mod diff_scope_tests {
                 },
                 connector_version: "1".into(),
                 eligibility_digest: "d".repeat(64),
+                scope_paths: Vec::new(),
             }
         };
 
         // In-scope commit passes preflight cleanly.
         integrator
-            .preflight(&build_attempt(&ok_rev, in_scope_bytes))
+            .preflight(&build_attempt(&ok_rev, in_scope_bytes), &[])
             .await
             .expect("in-scope commit must pass integrator preflight");
 
         // Out-of-scope commit (with matching in-scope manifest!) is caught and rejected at preflight.
-        assert_eq!(
-            integrator
-                .preflight(&build_attempt(&oos_rev, in_scope_bytes))
-                .await,
-            Err(LocalGitError::DomainRejected)
-        );
+        let oos_err = integrator
+            .preflight(&build_attempt(&oos_rev, in_scope_bytes), &[])
+            .await
+            .unwrap_err();
+        assert_eq!(oos_err.diagnostic, LocalGitError::DomainRejected);
+        assert_eq!(oos_err.out_of_scope_paths, vec!["README.md".to_string()]);
 
         // Symlink 120000 escaping scope_paths is caught and rejected at preflight.
+        let sym_err = integrator
+            .preflight(&build_attempt(&sym_rev, b"pub fn base() {}\n"), &[])
+            .await
+            .unwrap_err();
+        assert_eq!(sym_err.diagnostic, LocalGitError::DomainRejected);
         assert_eq!(
-            integrator
-                .preflight(&build_attempt(&sym_rev, b"pub fn base() {}\n"))
-                .await,
-            Err(LocalGitError::DomainRejected)
+            sym_err.out_of_scope_paths,
+            vec!["src/api/link.rs -> ../secret.rs".to_string()]
         );
         // Target ref was never mutated.
         assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), base);

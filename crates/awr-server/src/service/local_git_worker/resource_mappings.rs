@@ -119,7 +119,8 @@ async fn bind(
                 repository: spec.repository.clone(),
             })
             .await
-            .map_err(git_failure)?,
+            .map_err(git_failure)?
+            .with_scope_paths(current.scope_paths),
         )
     } else {
         None

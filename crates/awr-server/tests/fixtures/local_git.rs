@@ -268,10 +268,14 @@ impl GitFixture {
         fixture.config.project_id = "reader-project".into();
         fixture.config.connector_id = "git".into();
         fixture.config.resource = "fixture://integration-repository".into();
+        // Reset to `base` before committing the in-scope package so the candidate diff
+        // contains only `src/api/result.json` (and not `Self::new`'s `deliverable.txt`).
+        fixture.git(&["reset", "--hard", &fixture.base]);
         fixture.commit("src/api/result.json", b"Reviewed package bytes");
         fixture.source = fixture.git(&["rev-parse", "HEAD"]);
         fixture.git(&[
             "push",
+            "--force",
             fixture.config.repository.to_str().unwrap(),
             "HEAD:refs/heads/candidate",
         ]);

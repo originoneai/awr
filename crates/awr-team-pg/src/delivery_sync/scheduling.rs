@@ -247,6 +247,7 @@ impl DeliverySyncStore {
             &[&tenant,&project,&query.work_id,&query.connector_id,&resource,&after,&upper,&(query.limit+1)]).await?;
         let mut result = json!({"protocol":"awr-delivery-schedule-v1","read_only":true,
             "state_basis":"at_read","project_revision":auth.revision.to_string(),"read_set":set,
+            "scope_paths":contract.scope_paths,
             "connector":{"connector_id":query.connector_id,"connector_version":connector_version,
                 "provider":provider,"resource":resource},"selection_state":selection_state,"selection":selection,
             "integrations":[],"next_cursor":null,"truncated":false,
@@ -289,8 +290,36 @@ impl DeliverySyncStore {
             let state: String = row.get(1);
             let dispatched_at: Option<String> = row.get(8);
             let query_original = dispatched_at.is_some();
+            let intent_scope_paths: Vec<String> = if prepare.read_set.source_snapshot_id
+                == auth.snapshot
+                && prepare.read_set.contract_hash == set.contract_hash
+            {
+                contract.scope_paths.clone()
+            } else {
+                tx.query_opt(
+                    "SELECT contract_json FROM awr_team.work_contracts
+                         WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
+                           AND scope_id='main' AND work_id=$4 AND contract_hash=$5",
+                    &[
+                        &tenant,
+                        &project,
+                        &prepare.read_set.source_snapshot_id,
+                        &query.work_id,
+                        &prepare.read_set.contract_hash,
+                    ],
+                )
+                .await?
+                .map(|r| {
+                    serde_json::from_value::<WorkContract>(r.get(0))
+                        .map(|c| c.scope_paths)
+                        .map_err(|_| PgError::SourceDivergence)
+                })
+                .transpose()?
+                .unwrap_or_default()
+            };
             items.push(json!({"integration_id":id,"state":state,"candidate":candidate,
                 "integration_request":request,"original_read_set":prepare.read_set,
+                "scope_paths":intent_scope_paths,
                 "original_connector_version":prepare.connector_version,"selection_version":prepare.selection_version,
                 "candidate_digest":prepare.candidate_digest,"lease_id":row.get::<_,Option<String>>(5),
                 "lease_expires_at":row.get::<_,Option<String>>(6),"lease_live":row.get::<_,Option<bool>>(7).unwrap_or(false),

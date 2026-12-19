@@ -77,6 +77,7 @@ pub struct DeliveryIntegrationPermit {
     connector_id: String,
     connector_version: String,
     eligibility_digest: String,
+    scope_paths: Vec<String>,
 }
 
 impl DeliveryIntegrationPermit {
@@ -98,12 +99,16 @@ impl DeliveryIntegrationPermit {
     pub fn eligibility_digest(&self) -> &str {
         &self.eligibility_digest
     }
+    pub fn scope_paths(&self) -> &[String] {
+        &self.scope_paths
+    }
 }
 
 struct Eligibility {
     candidate: DeliveryCandidate,
     checks: Vec<VerificationRef>,
     binding: Value,
+    scope_paths: Vec<String>,
 }
 
 fn command(

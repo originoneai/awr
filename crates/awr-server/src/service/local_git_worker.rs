@@ -159,12 +159,12 @@ impl LocalGitWorkerRuntime {
                     .find(|p| p.key == spec.project)
                     .ok_or_else(|| "local Git worker project is unavailable".to_string())?
                     .clone();
-                let admitted =
+                let admitted_scope_paths =
                     tokio::time::timeout(Duration::from_millis(spec.operation_timeout_ms), async {
                         if spec.follow_resource_mappings {
                             resource_mappings::discover(&spec, &binding, &credential, &store, None)
                                 .await?;
-                            return Ok::<_, LocalGitWorkerFailure>(());
+                            return Ok::<_, LocalGitWorkerFailure>(Vec::new());
                         }
                         let schedule = store
                             .schedule(
@@ -197,12 +197,11 @@ impl LocalGitWorkerRuntime {
                         {
                             return Err(LocalGitWorkerFailure::PreconditionsChanged);
                         }
-                        Ok::<_, LocalGitWorkerFailure>(())
+                        Ok::<_, LocalGitWorkerFailure>(page.scope_paths)
                     })
                     .await
                     .map_err(|_| "local Git worker startup check timed out".to_string())?
                     .map_err(|code| format!("local Git worker startup check failed: {code:?}"))?;
-                let () = admitted;
                 let observer = tokio::time::timeout(
                     Duration::from_millis(spec.operation_timeout_ms),
                     LocalGitAdapter::open(spec.repository.clone()),
@@ -223,7 +222,8 @@ impl LocalGitWorkerRuntime {
                         .map_err(|_| "local Git worker integrator check timed out".to_string())?
                         .map_err(|code| {
                             format!("local Git worker integrator check failed: {code:?}")
-                        })?,
+                        })?
+                        .with_scope_paths(admitted_scope_paths),
                     )
                 } else {
                     None
@@ -401,6 +401,8 @@ struct Page {
     read_set: DeliveryReadSet,
     connector: Connector,
     selection_state: String,
+    #[serde(default)]
+    scope_paths: Vec<String>,
     integrations: Vec<Intent>,
     next_cursor: Option<String>,
     truncated: bool,
@@ -411,6 +413,8 @@ struct Intent {
     state: String,
     lease_live: bool,
     query_original: bool,
+    #[serde(default)]
+    scope_paths: Vec<String>,
 }
 fn page(spec: &LocalGitWorkerSpec, value: Value) -> Result<Page, LocalGitWorkerFailure> {
     let page: Page =
@@ -435,6 +439,7 @@ async fn original(
     worker: &Worker,
     store: &DeliverySyncStore,
     set: &DeliveryReadSet,
+    page_scope_paths: &[String],
     intent: Intent,
     stop: &mut watch::Receiver<bool>,
 ) -> Option<Result<(), LocalGitWorkerFailure>> {
@@ -488,12 +493,23 @@ async fn original(
         let Some(lease_id) = lease["data"]["lease_id"].as_str() else {
             return Some(Err(LocalGitWorkerFailure::InvalidQueueResponse));
         };
+        let lease_scope_paths: Vec<String> = lease["data"]
+            .get("scope_paths")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let effective_scope_paths: &[String] = if !intent.scope_paths.is_empty() {
+            &intent.scope_paths
+        } else if !lease_scope_paths.is_empty() {
+            &lease_scope_paths
+        } else {
+            page_scope_paths
+        };
         observe(&worker.snapshot, |s| {
             s.dispatch_attempts = s.dispatch_attempts.saturating_add(1)
         });
         if let Err(error) = bounded(stop, milliseconds, async {
             integrator
-                .execute(
+                .execute_with_scope_paths(
                     store,
                     bearer,
                     DispatchDeliveryIntegration {
@@ -502,6 +518,7 @@ async fn original(
                         integration_id: intent.integration_id.clone(),
                         lease_id: lease_id.into(),
                     },
+                    effective_scope_paths,
                 )
                 .await
                 .map_err(git_failure)
@@ -545,6 +562,23 @@ async fn original(
                     s.unknown = s.unknown.saturating_add(1);
                 }
             });
+            if value
+                .get("out_of_scope_paths")
+                .and_then(Value::as_array)
+                .is_some_and(|paths| !paths.is_empty())
+            {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "service": "awr-local-git-worker",
+                        "project": worker.spec.project,
+                        "worker_id": worker.spec.worker_id,
+                        "integration_id": intent.integration_id,
+                        "event": "scope_violation_rejected",
+                        "out_of_scope_paths": value["out_of_scope_paths"],
+                    })
+                );
+            }
             Ok(())
         })
         .await?,
@@ -635,7 +669,16 @@ async fn poll(
             observe(&worker.snapshot, |s| {
                 s.visited_intents = s.visited_intents.saturating_add(1)
             });
-            if let Err(error) = original(worker, store, &page.read_set, intent, stop).await? {
+            if let Err(error) = original(
+                worker,
+                store,
+                &page.read_set,
+                &page.scope_paths,
+                intent,
+                stop,
+            )
+            .await?
+            {
                 if error == LocalGitWorkerFailure::AuthorizationUnavailable {
                     return Some(Err(error));
                 }

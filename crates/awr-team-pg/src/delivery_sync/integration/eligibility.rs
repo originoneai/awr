@@ -395,5 +395,6 @@ pub(super) async fn resolve(
         candidate,
         checks,
         binding,
+        scope_paths: contract.scope_paths,
     })
 }
