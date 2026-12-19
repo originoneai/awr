@@ -195,6 +195,10 @@ pub struct VerifiedFact {
     pub status: VerifiedFactStatus,
     pub required_checks: Vec<String>,
     pub runs: Vec<VerificationRunSummary>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runs_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_runs: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_required_checks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -723,6 +727,43 @@ impl DeliveryReleaseStore {
             )
             .await?,
         ))
+    }
+
+    pub(crate) async fn has_unrecovered_verification_failure_with_contract_in_tx(
+        tx: &Transaction<'_>,
+        tenant_id: &str,
+        project_id: &str,
+        work_id: &str,
+        contract: &WorkContract,
+        contract_hash: &str,
+    ) -> PgResult<bool> {
+        let current_epoch: String = tx
+            .query_opt(
+                "SELECT coordinator_epoch FROM awr_team.projects
+                 WHERE tenant_id = $1 AND id = $2",
+                &[&tenant_id, &project_id],
+            )
+            .await?
+            .map(|r| r.get(0))
+            .unwrap_or_default();
+        let selected =
+            load_active_selection(tx, tenant_id, project_id, work_id, contract_hash).await?;
+        let implemented =
+            project_implemented(tx, tenant_id, project_id, work_id, contract_hash).await?;
+        let verified = project_verified(
+            tx,
+            tenant_id,
+            project_id,
+            work_id,
+            contract,
+            contract_hash,
+            &current_epoch,
+            selected.as_ref(),
+            implemented.artifact_digest.as_deref(),
+            implemented.execution_id.as_deref(),
+        )
+        .await?;
+        Ok(verified.status == VerifiedFactStatus::Failed)
     }
 
     async fn five_fact_projection_with_contract_in_tx(
@@ -1540,45 +1581,69 @@ fn source_revision_matches(
     true
 }
 
-fn evidence_matches_selected(payload: &Value, sel: &ActiveCandidateSelection) -> bool {
-    if !sel.is_current {
-        return false;
+/// Returns `true` when an evidence payload explicitly declares verification
+/// failure — either via `"passed": false` or via a non-empty `"failed_checks"`
+/// array (even when `"passed"` is omitted, null, or inconsistently `true`).
+pub(crate) fn evidence_payload_declares_failure(payload: &Value) -> bool {
+    if payload.get("passed").and_then(Value::as_bool) == Some(false) {
+        return true;
     }
+    payload
+        .get("failed_checks")
+        .and_then(Value::as_array)
+        .is_some_and(|checks| {
+            checks
+                .iter()
+                .any(|item| item.as_str().map_or(true, |s| !s.trim().is_empty()))
+        })
+}
+
+/// Shared strict check verifying that an evidence payload binds positively to
+/// `candidate` (identified by `binding_digest`) and does not contradict any
+/// declared candidate field (`candidate_id`, `candidate_version`,
+/// `manifest_digest`, `target.{resource,reference,precondition}`,
+/// `source_revision`). Used identically across projection, integration
+/// admission, and completion/receipt binding.
+pub(crate) fn evidence_payload_matches_candidate(
+    payload: &Value,
+    candidate: &DeliveryCandidate,
+    binding_digest: &str,
+) -> bool {
     let has_cand_digest = payload.get("delivery_candidate_digest").is_some();
     if has_cand_digest
         && payload
             .get("delivery_candidate_digest")
             .and_then(Value::as_str)
-            != Some(sel.binding_digest.as_str())
+            != Some(binding_digest)
     {
         return false;
     }
     if let Some(cand_id_val) = payload.get("candidate_id")
-        && cand_id_val.as_str() != Some(sel.candidate.binding.candidate_id.as_str())
+        && cand_id_val.as_str() != Some(candidate.binding.candidate_id.as_str())
     {
         return false;
     }
     if let Some(version_val) = payload.get("candidate_version")
-        && version_val.as_str() != Some(sel.candidate.binding.candidate_version.as_str())
+        && version_val.as_str() != Some(candidate.binding.candidate_version.as_str())
     {
         return false;
     }
     let has_manifest = payload.get("manifest_digest").is_some();
     if has_manifest
         && payload.get("manifest_digest").and_then(Value::as_str)
-            != Some(sel.candidate.binding.manifest_digest.as_str())
+            != Some(candidate.binding.manifest_digest.as_str())
     {
         return false;
     }
     for res_field in ["resource", "target_resource"] {
         if let Some(res_val) = payload.get(res_field)
-            && res_val.as_str() != Some(sel.candidate.binding.target.resource.as_str())
+            && res_val.as_str() != Some(candidate.binding.target.resource.as_str())
         {
             return false;
         }
     }
     if let Some(ref_val) = payload.get("target_reference")
-        && ref_val.as_str() != sel.candidate.binding.target.reference.as_deref()
+        && ref_val.as_str() != candidate.binding.target.reference.as_deref()
     {
         return false;
     }
@@ -1587,18 +1652,17 @@ fn evidence_matches_selected(payload: &Value, sel: &ActiveCandidateSelection) ->
             return false;
         };
         if let Some(res_val) = target_obj.get("resource")
-            && res_val.as_str() != Some(sel.candidate.binding.target.resource.as_str())
+            && res_val.as_str() != Some(candidate.binding.target.resource.as_str())
         {
             return false;
         }
         if let Some(ref_val) = target_obj.get("reference")
-            && ref_val.as_str() != sel.candidate.binding.target.reference.as_deref()
+            && ref_val.as_str() != candidate.binding.target.reference.as_deref()
         {
             return false;
         }
         if let Some(precond_val) = target_obj.get("precondition") {
-            let Ok(expected_precond) =
-                serde_json::to_value(&sel.candidate.binding.target.precondition)
+            let Ok(expected_precond) = serde_json::to_value(&candidate.binding.target.precondition)
             else {
                 return false;
             };
@@ -1608,7 +1672,7 @@ fn evidence_matches_selected(payload: &Value, sel: &ActiveCandidateSelection) ->
         }
     }
     let has_source_rev = payload.get("source_revision").is_some();
-    let sel_source_rev = sel.candidate.binding.source_revision.as_ref();
+    let sel_source_rev = candidate.binding.source_revision.as_ref();
     if has_source_rev
         && !source_revision_matches(payload.get("source_revision").unwrap(), sel_source_rev)
     {
@@ -1621,6 +1685,11 @@ fn evidence_matches_selected(payload: &Value, sel: &ActiveCandidateSelection) ->
         return true;
     }
     has_manifest && (sel_source_rev.is_none() || has_source_rev)
+}
+
+fn evidence_matches_selected(payload: &Value, sel: &ActiveCandidateSelection) -> bool {
+    sel.is_current
+        && evidence_payload_matches_candidate(payload, &sel.candidate, &sel.binding_digest)
 }
 
 async fn load_active_selection(
@@ -1636,7 +1705,8 @@ async fn load_active_selection(
                     s.ownership_version, c.body_json,
                     COALESCE(w.last_fence = s.fence, FALSE) AS fence_current,
                     p.active_snapshot_id,
-                    COALESCE(o.ownership_version = s.ownership_version, FALSE) AS ownership_current
+                    COALESCE(o.ownership_version = s.ownership_version, FALSE) AS ownership_current,
+                    COALESCE(p.coordinator_epoch = '' OR cl.coordinator_epoch = p.coordinator_epoch, FALSE) AS epoch_current
              FROM awr_team.delivery_selections s
              JOIN awr_team.delivery_candidates c
                ON c.tenant_id = s.tenant_id AND c.project_id = s.project_id
@@ -1646,6 +1716,9 @@ async fn load_active_selection(
               AND w.scope_id = s.scope_id AND w.work_id = s.work_id
              LEFT JOIN awr_team.projects p
                ON p.tenant_id = s.tenant_id AND p.id = s.project_id
+             LEFT JOIN awr_team.claims cl
+               ON cl.tenant_id = s.tenant_id AND cl.project_id = s.project_id
+              AND cl.id = s.claim_id
              LEFT JOIN awr_team.workstream_snapshot_ownership o
                ON o.tenant_id = s.tenant_id AND o.project_id = s.project_id
               AND o.scope_id = s.scope_id AND o.work_id = s.work_id
@@ -1666,6 +1739,7 @@ async fn load_active_selection(
     let fence_current: bool = row.get(5);
     let active_snapshot_id: Option<String> = row.get(6);
     let ownership_current: bool = row.get(7);
+    let epoch_current: bool = row.get(8);
     let snapshot_current = match active_snapshot_id.as_deref() {
         Some(current_snap) => {
             crate::delivery_sync::completion::carried_across_snapshots(
@@ -1685,6 +1759,7 @@ async fn load_active_selection(
     let is_current = fence_current
         && snapshot_current
         && ownership_current
+        && epoch_current
         && candidate.binding.contract_hash == contract_hash;
     Ok(Some(ActiveCandidateSelection {
         binding_digest,
@@ -1828,9 +1903,36 @@ async fn project_verified(
         }
     }
 
+    // Resolve originating coordinator epochs recorded on `evidence.recorded`
+    // events in one O(N) scan so reports submitted without an `execution_id`
+    // cannot regain credit after a coordinator epoch rotation.
+    let evidence_event_epochs: std::collections::HashMap<String, String> =
+        if current_epoch.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            tx.query(
+                "SELECT payload_json->>'evidence_id', payload_json->>'coordinator_epoch'
+             FROM awr_team.events
+             WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
+               AND event_type = 'evidence.recorded'
+               AND payload_json ? 'coordinator_epoch'",
+                &[&tenant_id, &project_id, &work_id],
+            )
+            .await?
+            .into_iter()
+            .filter_map(|r| {
+                let eid: Option<String> = r.get(0);
+                let ep: Option<String> = r.get(1);
+                eid.zip(ep)
+            })
+            .collect()
+        };
+
     // Strictly evaluate ALL active, non-revoked evidence rows for this work item
     // (never truncating at LIMIT 64 so unrelated passing reports cannot push a
     // failed required check out of the window and resurrect an older pass).
+    // Diagnostic run summaries returned in `VerifiedFact::runs` are bounded
+    // separately below so large histories never exhaust observation budgets.
     let ev_rows = tx
         .query(
             "SELECT e.id, e.contract_hash, e.execution_id, e.artifact_id, e.input_digest,
@@ -1865,8 +1967,11 @@ async fn project_verified(
             any_stale = true;
             continue;
         }
+        let origin_epoch = exec_epoch
+            .as_deref()
+            .or_else(|| evidence_event_epochs.get(&ev_id).map(String::as_str));
         if !current_epoch.is_empty()
-            && let Some(ep) = exec_epoch.as_deref()
+            && let Some(ep) = origin_epoch
             && ep != current_epoch
         {
             any_stale = true;
@@ -2112,9 +2217,12 @@ async fn project_verified(
             }
         }
     }
+    const MAX_PROJECTED_FAILED_CHECKS: usize = 64;
     for (check, obs) in &latest_check_outcomes {
         if obs.outcome == "failed" && failed_set.insert(check.clone()) {
-            failed_checks.push(check.clone());
+            if failed_checks.len() < MAX_PROJECTED_FAILED_CHECKS {
+                failed_checks.push(check.clone());
+            }
         }
     }
 
@@ -2161,14 +2269,78 @@ async fn project_verified(
         VerifiedFactStatus::Missing
     };
 
+    let (runs, runs_truncated, total_runs) = bound_diagnostic_runs(runs, &required_checks);
+
     Ok(VerifiedFact {
         status,
         required_checks,
         runs,
+        runs_truncated,
+        total_runs,
         missing_required_checks,
         failed_checks,
         revoked_evidence_ids,
     })
+}
+
+const MAX_PROJECTED_VERIFICATION_RUNS: usize = 32;
+const MAX_PROJECTED_RUNS_BYTES: usize = 16_384;
+
+fn bound_diagnostic_runs(
+    runs: Vec<VerificationRunSummary>,
+    required_checks: &[String],
+) -> (Vec<VerificationRunSummary>, bool, Option<usize>) {
+    let total = runs.len();
+    if total <= MAX_PROJECTED_VERIFICATION_RUNS {
+        let fits = serde_json::to_vec(&runs).is_ok_and(|b| b.len() <= MAX_PROJECTED_RUNS_BYTES);
+        if fits {
+            return (runs, false, None);
+        }
+    }
+    let required_set: BTreeSet<&str> = required_checks.iter().map(String::as_str).collect();
+    // Preserve full-history correctness in aggregate status/failed_checks while
+    // keeping diagnostic summaries bounded so `work.observe` and `work.snapshot`
+    // stay well within context budgets. Prioritize failed runs, then required
+    // checks, then most recent remaining runs.
+    let mut ranked: Vec<(u8, usize)> = runs
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            let tier = if r.outcome == "failed" {
+                0
+            } else if required_set.contains(r.check.as_str()) {
+                1
+            } else {
+                2
+            };
+            (tier, idx)
+        })
+        .collect();
+    ranked.sort_unstable();
+
+    let mut chosen_indices = Vec::with_capacity(MAX_PROJECTED_VERIFICATION_RUNS.min(total));
+    let mut approx_bytes: usize = 2; // "[]"
+    for (_, idx) in ranked {
+        if chosen_indices.len() >= MAX_PROJECTED_VERIFICATION_RUNS {
+            break;
+        }
+        let item_bytes = serde_json::to_vec(&runs[idx])
+            .map(|b| b.len() + 1)
+            .unwrap_or(512);
+        if !chosen_indices.is_empty() && approx_bytes + item_bytes > MAX_PROJECTED_RUNS_BYTES {
+            continue;
+        }
+        approx_bytes += item_bytes;
+        chosen_indices.push(idx);
+    }
+    // Preserve original relative recency ordering among selected entries.
+    chosen_indices.sort_unstable();
+    let bounded: Vec<VerificationRunSummary> = chosen_indices
+        .into_iter()
+        .map(|idx| runs[idx].clone())
+        .collect();
+    let truncated = bounded.len() < total;
+    (bounded, truncated, truncated.then_some(total))
 }
 
 async fn project_approved(

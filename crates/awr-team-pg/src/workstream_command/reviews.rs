@@ -1142,6 +1142,7 @@ async fn submit(
                 "digest": digest_v,
                 "trust_basis": trust_basis,
                 "execution_id": a.execution_id,
+                "coordinator_epoch": auth.epoch,
             }),
         )],
     };
@@ -1991,7 +1992,19 @@ async fn complete(
     } {
         return Err(PgError::EvidenceInvalid);
     } else {
-        if payload.get("passed").and_then(Value::as_bool) == Some(false) {
+        if crate::delivery_releases::evidence_payload_declares_failure(&payload) {
+            return Err(PgError::EvidenceInvalid);
+        }
+        if crate::delivery_releases::DeliveryReleaseStore::has_unrecovered_verification_failure_with_contract_in_tx(
+            tx,
+            tenant,
+            project,
+            &command.work_id,
+            contract,
+            contract_hash,
+        )
+        .await?
+        {
             return Err(PgError::EvidenceInvalid);
         }
         let execution_id = execution_id.as_deref().ok_or(PgError::EvidenceInvalid)?;
@@ -2111,8 +2124,32 @@ async fn complete(
         let round_id: String = pinned.get(0);
         let round_contract: String = pinned.get(1);
         let round_state: String = pinned.get(2);
+        let pinned_evidence_id: Option<String> = pinned.get(3);
         if round_contract != ev_contract || round_state != "approved" {
             return Err(PgError::ReviewRequired);
+        }
+        let round_evidence_valid = if let Some(pinned_eid) = pinned_evidence_id.as_deref() {
+            pinned_eid == a.evidence_id.as_str()
+                && tx
+                    .query_opt(
+                        "SELECT status, revoked_at IS NOT NULL FROM awr_team.evidence
+                         WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                        &[&tenant, &project, &pinned_eid],
+                    )
+                    .await?
+                    .is_some_and(|r| r.get::<_, String>(0) == "active" && !r.get::<_, bool>(1))
+        } else {
+            !tx.query_one(
+                "SELECT EXISTS(SELECT 1 FROM awr_team.evidence
+                   WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                     AND digest=$4 AND (status<>'active' OR revoked_at IS NOT NULL))",
+                &[&tenant, &project, &command.work_id, &ev_digest],
+            )
+            .await?
+            .get::<_, bool>(0)
+        };
+        if !round_evidence_valid {
+            return Err(PgError::EvidenceInvalid);
         }
         require_governance_current(tx, tenant, project, auth, command, pinned.get(9)).await?;
 

@@ -1213,7 +1213,7 @@ fn valid_git_rev(rev: &str) -> bool {
         && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn normalize_path_segments(raw: &str) -> Option<Vec<String>> {
+fn normalize_scope_path_segments(raw: &str) -> Option<Vec<String>> {
     if raw.trim().is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
@@ -1237,119 +1237,225 @@ fn normalize_path_segments(raw: &str) -> Option<Vec<String>> {
     Some(segments)
 }
 
+/// Parse an actual Git tree entry path strictly on Git's `/` separator.
+/// Rejects literal backslashes (`\`) so Unix filenames such as `src\adjacent.rs`
+/// are never misinterpreted as children of `src/` and ambiguous Windows separators
+/// fail closed.
+fn normalize_git_tree_path_segments(raw: &str) -> Option<Vec<String>> {
+    if raw.trim().is_empty()
+        || raw.chars().any(char::is_control)
+        || raw.contains('\\')
+        || raw.starts_with('/')
+        || raw.contains(':')
+    {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return None;
+        }
+        segments.push(segment.to_lowercase());
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments)
+}
+
 fn segments_within_any_scope(path: &[String], scopes: &[Vec<String>]) -> bool {
     scopes
         .iter()
         .any(|scope| path.len() >= scope.len() && path[..scope.len()] == scope[..])
 }
 
-fn resolve_symlink_target(
-    link_path: &str,
-    target: &str,
-) -> Result<(String, Vec<String>), LocalGitError> {
+const MAX_SYMLINK_WALK_STEPS: usize = 512;
+
+#[derive(Default)]
+struct TreeSymlinkIndex {
+    /// Lowercased `/`-separated Git tree path -> `Some(blob_oid)`, or `None` if
+    /// distinct case-variant entries collide on that path (fail closed).
+    by_lower_path: std::collections::HashMap<String, Option<String>>,
+    /// Cache of `blob_oid -> raw target string`.
+    targets: std::collections::HashMap<String, String>,
+}
+
+impl TreeSymlinkIndex {
+    fn insert_symlink(&mut self, path: &str, oid: &str) {
+        let lower = path
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>()
+            .join("/");
+        self.by_lower_path
+            .entry(lower)
+            .and_modify(|existing| {
+                if existing.as_deref() != Some(oid) {
+                    *existing = None;
+                }
+            })
+            .or_insert_with(|| Some(oid.to_owned()));
+    }
+}
+
+async fn load_tree_symlink_index(
+    git: &super::git_process::GitProcess,
+    source_rev: &str,
+) -> Result<TreeSymlinkIndex, LocalGitError> {
+    let output = git
+        .run(&["ls-tree", "-r", "-z", source_rev], DIFF_TREE_OUTPUT_LIMIT)
+        .await?;
+    if output.code != 0 {
+        return Err(LocalGitError::RepositoryUnavailable);
+    }
+    let mut index = TreeSymlinkIndex::default();
+    for entry in output.bytes.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+            return Err(LocalGitError::RepositoryUnavailable);
+        };
+        let (header_bytes, path_bytes) = (&entry[..tab_pos], &entry[tab_pos + 1..]);
+        let header =
+            std::str::from_utf8(header_bytes).map_err(|_| LocalGitError::DomainRejected)?;
+        let fields: Vec<&str> = header.split_ascii_whitespace().collect();
+        if fields.len() != 3 {
+            return Err(LocalGitError::RepositoryUnavailable);
+        }
+        let (mode, obj_type, oid) = (fields[0], fields[1], fields[2]);
+        if mode == "120000" && obj_type == "blob" {
+            let path =
+                std::str::from_utf8(path_bytes).map_err(|_| LocalGitError::DomainRejected)?;
+            index.insert_symlink(path, oid);
+        }
+    }
+    Ok(index)
+}
+
+async fn load_symlink_target(
+    git: &super::git_process::GitProcess,
+    blob_oid: &str,
+    index: &mut TreeSymlinkIndex,
+) -> Result<String, LocalGitError> {
+    if let Some(cached) = index.targets.get(blob_oid) {
+        return Ok(cached.clone());
+    }
+    if !valid_git_rev(blob_oid) {
+        return Err(LocalGitError::DomainRejected);
+    }
+    let blob = git.run(&["cat-file", "blob", blob_oid], 4096).await?;
+    if blob.code != 0 {
+        return Err(LocalGitError::RepositoryUnavailable);
+    }
+    let target = std::str::from_utf8(&blob.bytes).map_err(|_| LocalGitError::DomainRejected)?;
     if target.is_empty()
         || target.chars().any(char::is_control)
         || target.starts_with('/')
-        || target.starts_with('\\')
+        || target.contains('\\')
         || target.contains(':')
     {
         return Err(LocalGitError::DomainRejected);
     }
-    let mut raw_components: Vec<String> = link_path
-        .replace('\\', "/")
+    index.targets.insert(blob_oid.to_owned(), target.to_owned());
+    Ok(target.to_owned())
+}
+
+/// Resolve a symlink component-by-component in Git-tree order so intermediate
+/// symlinks are expanded BEFORE subsequent `..` parent traversals are applied,
+/// enforcing repository-root and allowed-scope boundaries at every step.
+async fn verify_symlink_target_within_scope(
+    git: &super::git_process::GitProcess,
+    link_path: &str,
+    blob_oid: &str,
+    scopes: &[Vec<String>],
+    index: &mut TreeSymlinkIndex,
+) -> Result<(), (LocalGitError, Option<String>)> {
+    let initial_target = load_symlink_target(git, blob_oid, index)
+        .await
+        .map_err(|e| (e, None))?;
+    let mut current_dir: Vec<String> = link_path
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
         .map(str::to_owned)
         .collect();
-    // Resolve relative to the symlink's parent directory.
-    if raw_components.pop().is_none() {
-        return Err(LocalGitError::DomainRejected);
+    if current_dir.pop().is_none() {
+        return Err((LocalGitError::DomainRejected, Some(initial_target)));
     }
-    for segment in target.replace('\\', "/").split('/') {
-        if segment.is_empty() || segment == "." {
-            continue;
+    let mut queue: std::collections::VecDeque<String> = initial_target
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(str::to_owned)
+        .collect();
+    let mut hops: usize = 1;
+    let mut steps: usize = 0;
+
+    while let Some(segment) = queue.pop_front() {
+        steps += 1;
+        if steps > MAX_SYMLINK_WALK_STEPS {
+            return Err((
+                LocalGitError::DomainRejected,
+                Some("<symlink-cycle>".into()),
+            ));
         }
         if segment == ".." {
-            if raw_components.pop().is_none() {
+            if current_dir.pop().is_none() {
                 // Escaped above repository root.
-                return Err(LocalGitError::DomainRejected);
+                return Err((LocalGitError::DomainRejected, Some(initial_target)));
             }
-        } else {
-            raw_components.push(segment.to_owned());
+            continue;
+        }
+        current_dir.push(segment);
+        let candidate_lower = current_dir
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("/");
+        if let Some(maybe_oid) = index.by_lower_path.get(&candidate_lower).cloned() {
+            let Some(next_oid) = maybe_oid else {
+                return Err((LocalGitError::DomainRejected, Some(initial_target)));
+            };
+            hops += 1;
+            if hops > MAX_SYMLINK_CHAIN_DEPTH {
+                return Err((
+                    LocalGitError::DomainRejected,
+                    Some("<symlink-cycle>".into()),
+                ));
+            }
+            let next_target = load_symlink_target(git, &next_oid, index)
+                .await
+                .map_err(|e| (e, Some(initial_target.clone())))?;
+            // Resolve intermediate/chained symlink relative to its own parent directory.
+            current_dir.pop();
+            let expanded: Vec<String> = next_target
+                .split('/')
+                .filter(|s| !s.is_empty() && *s != ".")
+                .map(str::to_owned)
+                .collect();
+            if expanded.len() + queue.len() > MAX_SYMLINK_WALK_STEPS {
+                return Err((
+                    LocalGitError::DomainRejected,
+                    Some("<symlink-cycle>".into()),
+                ));
+            }
+            for seg in expanded.into_iter().rev() {
+                queue.push_front(seg);
+            }
         }
     }
-    if raw_components.is_empty() {
-        return Err(LocalGitError::DomainRejected);
-    }
-    let resolved_raw = raw_components.join("/");
-    let resolved_folded = raw_components
-        .iter()
-        .map(|s| s.to_lowercase())
-        .collect::<Vec<_>>();
-    Ok((resolved_raw, resolved_folded))
-}
 
-async fn verify_symlink_target_within_scope(
-    git: &super::git_process::GitProcess,
-    source_rev: &str,
-    link_path: &str,
-    blob_oid: &str,
-    scopes: &[Vec<String>],
-) -> Result<(), (LocalGitError, Option<String>)> {
-    let mut current_path = link_path.to_owned();
-    let mut current_oid = blob_oid.to_owned();
-    for _ in 0..MAX_SYMLINK_CHAIN_DEPTH {
-        if !valid_git_rev(&current_oid) {
-            return Err((LocalGitError::DomainRejected, None));
-        }
-        let blob = git
-            .run(&["cat-file", "blob", &current_oid], 4096)
-            .await
-            .map_err(|e| (e, None))?;
-        if blob.code != 0 {
-            return Err((LocalGitError::RepositoryUnavailable, None));
-        }
-        let target =
-            std::str::from_utf8(&blob.bytes).map_err(|_| (LocalGitError::DomainRejected, None))?;
-        let (resolved_raw, resolved_folded) = resolve_symlink_target(&current_path, target)
-            .map_err(|e| (e, Some(target.to_owned())))?;
-        if !segments_within_any_scope(&resolved_folded, scopes) {
-            return Err((LocalGitError::DomainRejected, Some(target.to_owned())));
-        }
-        let tree_entry = git
-            .run(&["ls-tree", "-z", source_rev, "--", &resolved_raw], 4096)
-            .await
-            .map_err(|e| (e, None))?;
-        if tree_entry.code != 0 {
-            return Err((LocalGitError::RepositoryUnavailable, None));
-        }
-        let Some(first) = tree_entry.bytes.split(|&b| b == 0).next() else {
-            return Ok(());
-        };
-        if first.is_empty() {
-            return Ok(());
-        }
-        let entry_str = std::str::from_utf8(first)
-            .map_err(|_| (LocalGitError::DomainRejected, Some(resolved_raw.clone())))?;
-        let Some((header, _)) = entry_str.split_once('\t') else {
-            return Ok(());
-        };
-        let mut header_parts = header.split_ascii_whitespace();
-        let mode = header_parts.next().unwrap_or("");
-        let obj_type = header_parts.next().unwrap_or("");
-        let next_oid = header_parts.next().unwrap_or("");
-        if mode == "120000" && obj_type == "blob" {
-            current_path = resolved_raw;
-            current_oid = next_oid.to_owned();
-        } else {
-            return Ok(());
-        }
+    if current_dir.is_empty() {
+        return Err((LocalGitError::DomainRejected, Some(initial_target)));
     }
-    // Excessive or cyclic symlink chain rejected fail-closed.
-    Err((
-        LocalGitError::DomainRejected,
-        Some("<symlink-cycle>".into()),
-    ))
+    let resolved_folded: Vec<String> = current_dir.iter().map(|s| s.to_lowercase()).collect();
+    if !segments_within_any_scope(&resolved_folded, scopes) {
+        return Err((LocalGitError::DomainRejected, Some(initial_target)));
+    }
+    Ok(())
 }
 
 async fn verify_actual_diff_with_git_detailed(
@@ -1366,7 +1472,7 @@ async fn verify_actual_diff_with_git_detailed(
     }
     let normalized_scopes = scope_paths
         .iter()
-        .map(|s| normalize_path_segments(s).ok_or(LocalGitError::InvalidConfiguration))
+        .map(|s| normalize_scope_path_segments(s).ok_or(LocalGitError::InvalidConfiguration))
         .collect::<Result<Vec<_>, _>>()?;
     let mut offending_paths = Vec::new();
     match base_rev {
@@ -1389,6 +1495,7 @@ async fn verify_actual_diff_with_git_detailed(
             if output.code != 0 {
                 return Err(LocalGitError::RepositoryUnavailable.into());
             }
+            let mut symlink_index: Option<TreeSymlinkIndex> = None;
             let mut parts = output.bytes.split(|&b| b == 0);
             while let Some(meta_bytes) = parts.next() {
                 if meta_bytes.is_empty() {
@@ -1417,7 +1524,7 @@ async fn verify_actual_diff_with_git_detailed(
                 }
                 let (_old_mode, new_mode, _old_oid, new_oid, _status) =
                     (fields[0], fields[1], fields[2], fields[3], fields[4]);
-                let in_scope = normalize_path_segments(path).is_some_and(|segments| {
+                let in_scope = normalize_git_tree_path_segments(path).is_some_and(|segments| {
                     segments_within_any_scope(&segments, &normalized_scopes)
                 });
                 if !in_scope {
@@ -1427,12 +1534,19 @@ async fn verify_actual_diff_with_git_detailed(
                     continue;
                 }
                 if new_mode == "120000" {
+                    let index = match symlink_index.as_mut() {
+                        Some(idx) => idx,
+                        None => {
+                            let loaded = load_tree_symlink_index(git, source_rev).await?;
+                            symlink_index.insert(loaded)
+                        }
+                    };
                     if let Err((err, target)) = verify_symlink_target_within_scope(
                         git,
-                        source_rev,
                         path,
                         new_oid,
                         &normalized_scopes,
+                        index,
                     )
                     .await
                     {
@@ -1461,6 +1575,8 @@ async fn verify_actual_diff_with_git_detailed(
             if output.code != 0 {
                 return Err(LocalGitError::RepositoryUnavailable.into());
             }
+            let mut symlink_index = TreeSymlinkIndex::default();
+            let mut symlinks_to_check: Vec<(&str, &str)> = Vec::new();
             for entry in output.bytes.split(|&b| b == 0) {
                 if entry.is_empty() {
                     continue;
@@ -1484,8 +1600,11 @@ async fn verify_actual_diff_with_git_detailed(
                 if fields.len() != 3 {
                     return Err(LocalGitError::RepositoryUnavailable.into());
                 }
-                let (mode, _obj_type, oid) = (fields[0], fields[1], fields[2]);
-                let in_scope = normalize_path_segments(path).is_some_and(|segments| {
+                let (mode, obj_type, oid) = (fields[0], fields[1], fields[2]);
+                if mode == "120000" && obj_type == "blob" {
+                    symlink_index.insert_symlink(path, oid);
+                }
+                let in_scope = normalize_git_tree_path_segments(path).is_some_and(|segments| {
                     segments_within_any_scope(&segments, &normalized_scopes)
                 });
                 if !in_scope {
@@ -1495,25 +1614,28 @@ async fn verify_actual_diff_with_git_detailed(
                     continue;
                 }
                 if mode == "120000" {
-                    if let Err((err, target)) = verify_symlink_target_within_scope(
-                        git,
-                        source_rev,
-                        path,
-                        oid,
-                        &normalized_scopes,
-                    )
-                    .await
-                    {
-                        if err != LocalGitError::DomainRejected {
-                            return Err(err.into());
-                        }
-                        if offending_paths.len() < MAX_DIAGNOSTIC_OFFENDING_PATHS {
-                            let detail = match target {
-                                Some(t) => format!("{path} -> {t}"),
-                                None => path.to_owned(),
-                            };
-                            offending_paths.push(sanitize_diagnostic_entry(&detail));
-                        }
+                    symlinks_to_check.push((path, oid));
+                }
+            }
+            for (path, oid) in symlinks_to_check {
+                if let Err((err, target)) = verify_symlink_target_within_scope(
+                    git,
+                    path,
+                    oid,
+                    &normalized_scopes,
+                    &mut symlink_index,
+                )
+                .await
+                {
+                    if err != LocalGitError::DomainRejected {
+                        return Err(err.into());
+                    }
+                    if offending_paths.len() < MAX_DIAGNOSTIC_OFFENDING_PATHS {
+                        let detail = match target {
+                            Some(t) => format!("{path} -> {t}"),
+                            None => path.to_owned(),
+                        };
+                        offending_paths.push(sanitize_diagnostic_entry(&detail));
                     }
                 }
             }

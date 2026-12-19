@@ -223,6 +223,14 @@ impl ReviewStore {
             ],
         )
         .await?;
+        let project_epoch: String = tx
+            .query_opt(
+                "SELECT coordinator_epoch FROM awr_team.projects WHERE tenant_id=$1 AND id=$2",
+                &[&tenant_id, &project_id],
+            )
+            .await?
+            .map(|r| r.get(0))
+            .unwrap_or_default();
         crate::tx::emit_event(
             &tx,
             tenant_id,
@@ -230,7 +238,12 @@ impl ReviewStore {
             actor_id,
             work_id,
             "evidence.recorded",
-            json!({"evidence_id": id, "trust_basis": trust_basis, "digest": digest}),
+            json!({
+                "evidence_id": id,
+                "trust_basis": trust_basis,
+                "digest": digest,
+                "coordinator_epoch": project_epoch,
+            }),
         )
         .await?;
         tx.commit().await?;
@@ -690,7 +703,21 @@ impl ReviewStore {
             // of the same contract and input by the delegated executor —
             // actor kind alone proves nothing (CR #42 P2-1). A report that
             // admits failure (passed=false) can never complete.
-            if evidence.payload.get("passed").and_then(Value::as_bool) == Some(false) {
+            if crate::delivery_releases::evidence_payload_declares_failure(&evidence.payload) {
+                return Err(PgError::EvidenceInvalid);
+            }
+            if let Ok(parsed_contract) =
+                serde_json::from_value::<awr_team::WorkContract>(contract.clone())
+                && crate::delivery_releases::DeliveryReleaseStore::has_unrecovered_verification_failure_with_contract_in_tx(
+                    &tx,
+                    tenant_id,
+                    project_id,
+                    work_id,
+                    &parsed_contract,
+                    &evidence.contract_hash,
+                )
+                .await?
+            {
                 return Err(PgError::EvidenceInvalid);
             }
             let execution_id = evidence
@@ -775,8 +802,15 @@ impl ReviewStore {
             )
             .await?
             .map(|row| row.get(0));
-        let mut review =
-            current_review(&tx, tenant_id, project_id, work_id, &evidence.digest).await?;
+        let mut review = current_review(
+            &tx,
+            tenant_id,
+            project_id,
+            work_id,
+            &evidence.digest,
+            evidence_id,
+        )
+        .await?;
         if policy == "ordinary_confirm" {
             review.required = false;
         }
@@ -2216,10 +2250,11 @@ async fn current_review(
     project_id: &str,
     work_id: &str,
     bundle_hash: &str,
+    evidence_id: &str,
 ) -> PgResult<ReviewPolicy> {
     let row = tx
         .query_opt(
-            "SELECT id, author_actor_id, state FROM awr_team.review_rounds
+            "SELECT id, author_actor_id, state, evidence_id FROM awr_team.review_rounds
              WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND bundle_hash=$4
              ORDER BY round_index DESC LIMIT 1",
             &[&tenant_id, &project_id, &work_id, &bundle_hash],
@@ -2236,6 +2271,33 @@ async fn current_review(
             let round_id: String = row.get(0);
             let author: String = row.get(1);
             let state: String = row.get(2);
+            let round_evidence_id: Option<String> = row.get(3);
+            // Revalidate the round's bound evidence inside the completion
+            // transaction so an active duplicate with the same digest cannot
+            // reuse an approval whose pinned or historical evidence was revoked.
+            let round_evidence_valid = if let Some(pinned_eid) = round_evidence_id.as_deref() {
+                pinned_eid == evidence_id
+                    && tx
+                        .query_opt(
+                            "SELECT status, revoked_at IS NOT NULL FROM awr_team.evidence
+                             WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                            &[&tenant_id, &project_id, &pinned_eid],
+                        )
+                        .await?
+                        .is_some_and(|r| r.get::<_, String>(0) == "active" && !r.get::<_, bool>(1))
+            } else {
+                tx.query_one(
+                    "SELECT EXISTS(SELECT 1 FROM awr_team.evidence
+                       WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                         AND digest=$4 AND status='active' AND revoked_at IS NULL)
+                     AND NOT EXISTS(SELECT 1 FROM awr_team.evidence
+                       WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                         AND digest=$4 AND (status<>'active' OR revoked_at IS NOT NULL))",
+                    &[&tenant_id, &project_id, &work_id, &bundle_hash],
+                )
+                .await?
+                .get(0)
+            };
             // Pin the round first, then read ITS decisions only: the latest
             // round and the latest decision must not be picked from
             // different rounds (CR #42 P2-4).
@@ -2251,7 +2313,7 @@ async fn current_review(
             Ok(ReviewPolicy {
                 required: true,
                 author_may_self_approve: false,
-                approved: state == "approved",
+                approved: state == "approved" && round_evidence_valid,
                 reviewer_is_author: reviewer.as_deref() == Some(author.as_str()),
             })
         }

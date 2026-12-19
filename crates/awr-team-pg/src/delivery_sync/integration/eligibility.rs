@@ -140,8 +140,10 @@ pub(super) async fn resolve(
         .ok_or(PgError::EvidenceInvalid)?;
     if ev.get::<_, String>("work_id") != set.work_id
         || ev.get::<_, String>("contract_hash") != set.contract_hash
-        || payload["delivery_candidate_digest"] != selected
-        || payload["passed"] == false
+        || !crate::delivery_releases::evidence_payload_matches_candidate(
+            &payload, &candidate, &selected,
+        )
+        || crate::delivery_releases::evidence_payload_declares_failure(&payload)
         || crate::review::evidence_digest(
             &set.work_id,
             &set.contract_hash,
@@ -383,6 +385,18 @@ pub(super) async fn resolve(
             run_id: verification.run_id.clone(),
         });
         facts.push(json!({"fact_id":row.get::<_,String>(0),"generation":row.get::<_,i64>(2).to_string(),"envelope_digest":hash(&json!(envelope))?}));
+    }
+    if crate::delivery_releases::DeliveryReleaseStore::has_unrecovered_verification_failure_with_contract_in_tx(
+        tx,
+        tenant,
+        project,
+        &set.work_id,
+        &contract,
+        &set.contract_hash,
+    )
+    .await?
+    {
+        return Err(PgError::EvidenceInvalid);
     }
     let exec_claim_id: Option<String> = exec.get("claim_id");
     let selection_claim_id: Option<String> = tx

@@ -1471,6 +1471,19 @@ pub async fn persist_lesson_staleness_check(
             return Err(invalid());
         }
     }
+    // Lock the lesson row before evaluating and persisting staleness so
+    // concurrent engagement mutations serialize on a consistent lock order.
+    let exists = tx
+        .query_opt(
+            "SELECT 1 FROM awr_team.lessons
+             WHERE tenant_id=$1 AND project_id=$2 AND id=$3
+             FOR UPDATE",
+            &[&tenant, &project, &lesson_id],
+        )
+        .await?;
+    if exists.is_none() {
+        return Err(PgError::Forbidden);
+    }
     let mut assessment = evaluate_lesson_staleness(tx, tenant, project, lesson_id).await?;
     if let Some(reason) = explicit_counterexample {
         let entry = format!("explicit_counterexample:{}", reason.trim());
@@ -1916,7 +1929,8 @@ pub async fn record_lesson_delivery(
                     (extract(epoch FROM confirmed_at)*1000)::bigint,
                     (extract(epoch FROM updated_at)*1000)::bigint
              FROM awr_team.lessons
-             WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+             WHERE tenant_id=$1 AND project_id=$2 AND id=$3
+             FOR SHARE",
             &[&tenant, &project, &lesson_id],
         )
         .await?
@@ -2024,15 +2038,17 @@ pub async fn record_lesson_engagement(
         }
     }
 
-    // Immediately reject adoption/adjustment/reporting against a revoked, mismatched,
-    // or live-stale lesson (matching `lesson.adopt` / `lesson.adjust` commands).
+    // Lock the lesson row FIRST (matching the canonical lessons -> engagements
+    // lock order) before validating status, version, persisted pause state, and
+    // live staleness so concurrent threshold pauses or revocations serialize cleanly.
     let lesson = tx
         .query_opt(
             "SELECT stage, status, version, recheck_required, recheck_reason, content_json,
                     (extract(epoch FROM confirmed_at)*1000)::bigint,
                     (extract(epoch FROM updated_at)*1000)::bigint
              FROM awr_team.lessons
-             WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+             WHERE tenant_id=$1 AND project_id=$2 AND id=$3
+             FOR UPDATE",
             &[&tenant, &project, &lesson_id],
         )
         .await?

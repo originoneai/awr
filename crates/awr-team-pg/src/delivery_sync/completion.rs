@@ -211,8 +211,11 @@ pub(crate) async fn artifact_refs(
     {
         return Err(PgError::EvidenceInvalid);
     }
-    if evidence.payload["delivery_candidate_digest"].as_str() != Some(selected)
-        || evidence.payload["passed"] == false
+    if !crate::delivery_releases::evidence_payload_matches_candidate(
+        evidence.payload,
+        candidate,
+        selected,
+    ) || crate::delivery_releases::evidence_payload_declares_failure(evidence.payload)
     {
         return Err(PgError::EvidenceInvalid);
     }
@@ -291,7 +294,10 @@ pub(crate) async fn artifact_refs(
                 .is_some_and(|length| length != bytes.len().to_string())
             || output.as_deref() != Some(target.sha256)
             || (target.pinned.is_some() && payload != *evidence.payload)
-            || payload["passed"] == false
+            || !crate::delivery_releases::evidence_payload_matches_candidate(
+                &payload, candidate, selected,
+            )
+            || crate::delivery_releases::evidence_payload_declares_failure(&payload)
             || crate::review::evidence_digest(
                 binding.work_id.as_str(),
                 &binding.contract_hash,
