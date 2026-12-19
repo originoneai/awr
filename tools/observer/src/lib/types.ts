@@ -887,6 +887,86 @@ export interface LessonsListData {
   execution_authorized?: false;
 }
 
+export interface FiveFactsReleaseHistoryEntry {
+  release_id: string;
+  tenant_id?: string;
+  project_id?: string;
+  work_id?: string;
+  completion_receipt_id?: string | null;
+  target_environment: string;
+  recipient?: string | null;
+  release_version: string;
+  artifact_digest?: string;
+  delivery_receipt_ref?: string;
+  post_release_check_status?: 'passed' | 'failed' | 'pending' | 'not_required' | 'unknown' | string;
+  trust_level?: 'adapter_observation' | 'operator_recorded' | string;
+  automatically_verified: boolean;
+  rollback_of_release_id?: string | null;
+  is_current_effective?: boolean;
+  recorded_by_actor_id?: string;
+  reason?: string | null;
+  created_at_unix_ms?: number;
+}
+
+export interface FiveFactsProjection {
+  work_id?: string;
+  contract_hash?: string;
+  required_completion_stages?: string[];
+  implemented?: {
+    status: 'satisfied' | 'reported_only' | 'missing' | string;
+    artifact_digest?: string | null;
+    execution_id?: string | null;
+    implementer_actor_id?: string | null;
+  };
+  verified?: {
+    status: 'satisfied' | 'failed' | 'revoked' | 'stale' | 'not_executed' | 'missing' | string;
+    required_checks?: string[];
+    runs?: Array<{
+      check: string;
+      run_id: string;
+      outcome: string;
+      input_digest?: string | null;
+      source?: string;
+    }>;
+    missing_required_checks?: string[];
+    failed_checks?: string[];
+    revoked_evidence_ids?: string[];
+  };
+  approved?: {
+    status: 'satisfied' | 'invalidated' | 'simulated_only' | 'missing' | string;
+    reviewer_actor_id?: string | null;
+    independence_kind?: string | null;
+    approval_basis?: string | null;
+    round_id?: string | null;
+    round_index?: number | null;
+  };
+  merged?: {
+    status: 'satisfied' | 'not_applicable' | 'pending' | 'missing' | string;
+    target_commit?: string | null;
+    content_proof_kind?: string | null;
+    target_checks_verified?: boolean | null;
+    trust_level?: 'adapter_observation' | 'operator_recorded' | string | null;
+    automatically_verified?: boolean;
+  };
+  released_or_delivered?: {
+    status: 'satisfied' | 'not_applicable' | 'pending' | 'rolled_back' | 'missing' | string;
+    current_effective_release_id?: string | null;
+    current_effective_version?: string | null;
+    target_environment?: string | null;
+    trust_level?: 'adapter_observation' | 'operator_recorded' | string | null;
+    automatically_verified?: boolean;
+    history?: FiveFactsReleaseHistoryEntry[];
+  };
+  goal_closable?: boolean;
+  missing_required_stages?: string[];
+  post_delivery_risk?: {
+    has_risk: boolean;
+    revoked_export_ids?: string[];
+    invalidated_review_round_ids?: string[];
+    reasons?: string[];
+  };
+}
+
 export interface WorkSnapshotData {
   context_complete?: boolean;
   work_id?: string;
@@ -907,7 +987,9 @@ export interface WorkSnapshotData {
     claim?: Record<string, unknown> | null;
     execution?: { claim_id?: string; execution_id?: string };
     collaboration?: WorkCollaboration | null;
+    five_facts?: FiveFactsProjection | null;
   };
+  five_facts?: FiveFactsProjection | null;
   acceptance_evidence?: AcceptanceEvidence | null;
   visible_contract?: WorkContract | null;
   published_contract?: WorkContract | null;

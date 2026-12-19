@@ -20,6 +20,9 @@ export interface LiveReleaseFact {
   automaticallyVerified: boolean;
   operatorRecorded: boolean;
   targetEnvironment: string | null;
+  currentEffectiveVersion: string | null;
+  historyCount: number;
+  rollbackCount: number;
 }
 
 export interface FiveFactsSummaryData {
@@ -28,17 +31,35 @@ export interface FiveFactsSummaryData {
   approvedStatus: string | null;
   approvedIndependenceKind: string | null;
   mergedStatus: string | null;
+  goalClosable: boolean | null;
   release: LiveReleaseFact;
   postDeliveryRisk: boolean;
 }
 
-function readFiveFactsObject(delivery?: JsonObject, completion?: JsonObject): JsonObject | null {
+function readFiveFactsObject(
+  delivery?: JsonObject,
+  completion?: JsonObject,
+  snapshot?: WorkSnapshotData,
+): JsonObject | null {
   const deliveryRecord = asObject(delivery?.delivery);
   const completionRecord = asObject(completion?.completion);
+  const snapshotObj = asObject(snapshot);
+  const observationObj = asObject(snapshot?.observation);
   return asObject(deliveryRecord?.five_facts)
     ?? asObject(delivery?.five_facts)
     ?? asObject(completionRecord?.five_facts)
-    ?? asObject(completion?.five_facts);
+    ?? asObject(completion?.five_facts)
+    ?? asObject(observationObj?.five_facts)
+    ?? asObject(snapshotObj?.five_facts);
+}
+
+function safeDisplayVersion(raw: string | null, language: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 48) return null;
+  // Plain numeric semver-like tags (e.g. "v2.1.0", "2.0.9") stay readable without leaking internal identifiers.
+  if (/^v?\d+(?:\.\d+){1,3}$/.test(trimmed)) return trimmed;
+  return readableNarrative(trimmed, language);
 }
 
 /**
@@ -48,13 +69,15 @@ function readFiveFactsObject(delivery?: JsonObject, completion?: JsonObject): Js
 export function extractFiveFactsSummary({
   delivery,
   completion,
+  snapshot,
   language,
 }: {
   delivery?: JsonObject;
   completion?: JsonObject;
+  snapshot?: WorkSnapshotData;
   language: string;
 }): FiveFactsSummaryData {
-  const fiveFacts = readFiveFactsObject(delivery, completion);
+  const fiveFacts = readFiveFactsObject(delivery, completion, snapshot);
   const implemented = asObject(fiveFacts?.implemented);
   const verified = asObject(fiveFacts?.verified);
   const approved = asObject(fiveFacts?.approved);
@@ -65,7 +88,7 @@ export function extractFiveFactsSummary({
   const deliveryRecord = asObject(delivery?.delivery);
   const completionRecord = asObject(completion?.completion);
   const releaseHistory = asArray(
-    deliveryRecord?.releases ?? delivery?.releases ?? releasedFromFiveFacts?.history,
+    releasedFromFiveFacts?.history ?? deliveryRecord?.releases ?? delivery?.releases,
   )
     .map(asObject)
     .filter((item): item is JsonObject => item !== null);
@@ -93,10 +116,14 @@ export function extractFiveFactsSummary({
   }
 
   const trustLevel = asText(releaseSource?.trust_level)?.toLowerCase() ?? null;
-  const automaticallyVerified = releaseSource?.automatically_verified === true || trustLevel === 'adapter_observation';
+  const automaticallyVerified = releaseSource?.automatically_verified === true
+    && trustLevel !== 'operator_recorded';
   const operatorRecorded = trustLevel === 'operator_recorded' || (!automaticallyVerified && releaseStatus === 'satisfied');
   const rawEnv = asText(releaseSource?.target_environment ?? releaseSource?.environment);
   const targetEnvironment = rawEnv ? readableNarrative(rawEnv, language) : null;
+  const rawVersion = asText(releaseSource?.current_effective_version ?? releaseSource?.release_version);
+  const currentEffectiveVersion = safeDisplayVersion(rawVersion, language);
+  const rollbackCount = releaseHistory.filter((item) => asText(item.rollback_of_release_id) !== null).length;
 
   return {
     implementedStatus: asText(implemented?.status)?.toLowerCase() ?? null,
@@ -104,11 +131,15 @@ export function extractFiveFactsSummary({
     approvedStatus: asText(approved?.status)?.toLowerCase() ?? null,
     approvedIndependenceKind: asText(approved?.independence_kind)?.toLowerCase() ?? null,
     mergedStatus: asText(merged?.status)?.toLowerCase() ?? null,
+    goalClosable: typeof fiveFacts?.goal_closable === 'boolean' ? fiveFacts.goal_closable : null,
     release: {
       status: releaseStatus,
       automaticallyVerified,
       operatorRecorded,
       targetEnvironment,
+      currentEffectiveVersion,
+      historyCount: releaseHistory.length,
+      rollbackCount,
     },
     postDeliveryRisk: postRisk?.has_risk === true,
   };
@@ -125,6 +156,15 @@ export function formatReleaseStep({
   t: TFunction;
 }): Pick<DeliveryStep, 'text' | 'tone'> {
   if (release.status === 'satisfied') {
+    if (release.targetEnvironment && release.currentEffectiveVersion) {
+      return {
+        text: t('acceptance.fiveFacts.statusReleasedEnvVersion', {
+          env: release.targetEnvironment,
+          version: release.currentEffectiveVersion,
+        }),
+        tone: 'positive',
+      };
+    }
     if (release.targetEnvironment) {
       return {
         text: t('acceptance.fiveFacts.statusReleasedEnv', { env: release.targetEnvironment }),
@@ -139,6 +179,12 @@ export function formatReleaseStep({
     };
   }
   if (release.status === 'rolled_back') {
+    if (release.currentEffectiveVersion) {
+      return {
+        text: t('acceptance.fiveFacts.statusRolledBackVersion', { version: release.currentEffectiveVersion }),
+        tone: 'negative',
+      };
+    }
     return { text: t('acceptance.fiveFacts.statusRolledBack'), tone: 'negative' };
   }
   if (release.status === 'not_applicable') {
@@ -183,6 +229,7 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
   const fiveFacts = extractFiveFactsSummary({
     delivery: deliveryData,
     completion: completionData,
+    snapshot,
     language: i18n.language,
   });
   const loading = delivery.isPending || (round && review.isPending)
@@ -232,10 +279,13 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
     if (fiveFacts.verifiedStatus === 'failed') {
       return { text: t('acceptance.fiveFacts.statusVerificationFailed'), tone: 'negative' };
     }
+    if (fiveFacts.verifiedStatus === 'revoked') {
+      return { text: t('acceptance.fiveFacts.statusVerificationRevoked'), tone: 'negative' };
+    }
     if (fiveFacts.verifiedStatus === 'stale') {
       return { text: t('acceptance.fiveFacts.statusVerificationStale'), tone: 'warning' };
     }
-    if (fiveFacts.verifiedStatus === 'not_executed') {
+    if (fiveFacts.verifiedStatus === 'not_executed' || fiveFacts.verifiedStatus === 'missing') {
       return { text: t('acceptance.fiveFacts.statusVerificationNotRun'), tone: 'warning' };
     }
     const evidence = snapshot.acceptance_evidence;
@@ -362,12 +412,29 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
 
   const conclusion = facts.completionConflict ? t('acceptance.statusConflict')
     : loading ? t('common.loading') : failed ? t('acceptance.statusUnknown')
-      : facts.completionConfirmed ? t('acceptance.statusCompleted')
-        : mergedConfirmed && fiveFacts.release.status !== 'satisfied' && fiveFacts.release.status !== 'not_applicable'
-          ? t('acceptance.fiveFacts.statusMergedReleaseUnconfirmed')
-          : facts.deliveryComplete || facts.completionKnown ? t('acceptance.statusCompletionUnconfirmed') : t('acceptance.noCompletionReceipt');
-  const confirmed = !loading && !failed && !facts.completionConflict && facts.completionConfirmed;
+      : fiveFacts.release.status === 'rolled_back'
+        ? t('acceptance.fiveFacts.statusRolledBack')
+        : facts.completionConfirmed && fiveFacts.goalClosable !== false
+          ? t('acceptance.statusCompleted')
+          : mergedConfirmed && fiveFacts.release.status !== 'satisfied' && fiveFacts.release.status !== 'not_applicable'
+            ? t('acceptance.fiveFacts.statusMergedReleaseUnconfirmed')
+            : fiveFacts.goalClosable === true
+              ? t('acceptance.statusCompleted')
+              : facts.deliveryComplete || facts.completionKnown ? t('acceptance.statusCompletionUnconfirmed') : t('acceptance.noCompletionReceipt');
+  const confirmed = !loading && !failed && !facts.completionConflict
+    && fiveFacts.release.status !== 'rolled_back'
+    && ((facts.completionConfirmed && fiveFacts.goalClosable !== false) || fiveFacts.goalClosable === true);
   const Icon = confirmed ? CircleCheckIcon : InfoIcon;
+  const releaseHistoryNote = fiveFacts.release.historyCount > 0
+    ? (fiveFacts.release.rollbackCount > 0
+      ? t('acceptance.fiveFacts.releaseHistoryWithRollbacks', {
+        count: fiveFacts.release.historyCount,
+        rollbacks: fiveFacts.release.rollbackCount,
+      })
+      : fiveFacts.release.historyCount === 1
+        ? t('acceptance.fiveFacts.releaseHistorySingle')
+        : t('acceptance.fiveFacts.releaseHistorySummary', { count: fiveFacts.release.historyCount }))
+    : null;
 
   return (
     <section className="obs-focus task-focus task-focus-delivery" data-testid="task-focus"
@@ -385,6 +452,11 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
       </div>
       <h2 className="obs-focus-title" data-testid="delivery-step-acceptance">{conclusion}</h2>
       <DeliverySteps steps={steps} testId="task-delivery" />
+      {releaseHistoryNote ? (
+        <Notice tone={fiveFacts.release.status === 'rolled_back' ? 'warning' : 'info'} className="task-delivery-release-history">
+          <span data-testid="delivery-release-history">{releaseHistoryNote}</span>
+        </Notice>
+      ) : null}
       {fiveFacts.postDeliveryRisk ? (
         <Notice tone="warning" className="task-delivery-risk-notice">
           <span data-testid="delivery-post-risk">{t('acceptance.fiveFacts.postDeliveryRisk')}</span>

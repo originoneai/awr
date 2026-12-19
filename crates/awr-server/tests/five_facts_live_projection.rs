@@ -1,0 +1,687 @@
+#![cfg(feature = "pg-tests")]
+//! End-to-end live `awr-server` HTTP + PostgreSQL integration tests proving that
+//! `work.observe`, `work.snapshot`, `delivery.inspect`, and `completion.inspect`
+//! project live `five_facts` from PostgreSQL across:
+//! 1. Strict verification checks (missing required checks -> revoked evidence -> fresh active re-run)
+//! 2. Merged (not yet released) -> Released -> Rolled Back transitions.
+
+#[path = "../../awr-team-pg/tests/common/mod.rs"]
+mod common;
+#[path = "../../awr-team-pg/tests/fixtures/workstream_access.rs"]
+mod fixture;
+
+use awr_core::{Id, Workstream, WorkstreamCatalog, WorkstreamState};
+use awr_server::service::{ProjectBinding, ServiceConfig};
+use awr_team::delivery::{
+    ArtifactEntry, ArtifactManifest, CandidateBinding, DELIVERY_PROTOCOL,
+    DELIVERY_PROTOCOL_VERSION, DeliveryCandidate, DeliveryEnvelope, DeliveryRecord, DeliveryTarget,
+    FactProvenance, FactSource, IntegrationObservation, IntegrationOutcome, RevisionFormat,
+    RevisionRef, TargetPrecondition,
+};
+use awr_team::{
+    CompletionStage, ProjectId, RequestId, ScopeId, SourceActivationPlan, TenantId, WorkContract,
+    WorkId, WorkstreamBundle, WorkstreamContract,
+};
+use awr_team_pg::{
+    DeliveryReleaseStore, IngestRequest, PostReleaseCheckStatus, RecordReleaseRequest,
+    RecordRollbackRequest, ReleaseTrustLevel, SourceFile, SourceStore, WorkstreamReadStore,
+};
+use fixture::{A, PROJECT, TENANT};
+use serde_json::{Value, json};
+use tokio_postgres::Client;
+
+struct Server {
+    url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn start(store: WorkstreamReadStore) -> Server {
+    store.check_schema().await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = ServiceConfig {
+        version: 1,
+        listen: address,
+        allowed_hosts: vec![],
+        allowed_web_origins: vec![],
+        oauth: None,
+        web_sso: None,
+        projects: vec![ProjectBinding {
+            key: "one".into(),
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+        }],
+    };
+    let router = awr_server::service::router(config, address, store).unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    Server {
+        url: format!("http://{address}/v1/projects/one/query"),
+        task,
+    }
+}
+
+fn http() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
+async fn query_http(server: &Server, body: Value) -> Value {
+    let response = http()
+        .post(&server.url)
+        .bearer_auth(A)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let payload: Value = response.json().await.unwrap();
+    assert_eq!(status, 200, "unexpected HTTP status {status}: {payload}");
+    payload
+}
+
+async fn fetch_all_live_five_facts(server: &Server, work_id: &str) -> Value {
+    let observe = query_http(
+        server,
+        json!({ "protocol_version": 1, "op": "work.observe", "work_id": work_id }),
+    )
+    .await;
+    let snapshot = query_http(
+        server,
+        json!({
+            "protocol_version": 1,
+            "op": "work.snapshot",
+            "work_id": work_id,
+            "max_context_bytes": 262144
+        }),
+    )
+    .await;
+    let delivery = query_http(
+        server,
+        json!({ "protocol_version": 1, "op": "delivery.inspect", "work_id": work_id }),
+    )
+    .await;
+    let completion = query_http(
+        server,
+        json!({ "protocol_version": 1, "op": "completion.inspect", "work_id": work_id }),
+    )
+    .await;
+
+    let observe_ff = observe["data"]["five_facts"].clone();
+    let snapshot_ff = snapshot["data"]["observation"]["five_facts"].clone();
+    let delivery_ff = delivery["data"]["delivery"]["five_facts"].clone();
+    let completion_ff = completion["data"]["five_facts"].clone();
+
+    assert!(
+        observe_ff.is_object(),
+        "work.observe must include live five_facts: {observe}"
+    );
+    assert_eq!(
+        snapshot_ff, observe_ff,
+        "work.snapshot observation.five_facts must match work.observe five_facts"
+    );
+    assert_eq!(
+        delivery_ff, observe_ff,
+        "delivery.inspect delivery.five_facts must match work.observe five_facts"
+    );
+    assert_eq!(
+        completion_ff, observe_ff,
+        "completion.inspect five_facts must match work.observe five_facts"
+    );
+    observe_ff
+}
+
+async fn publish_five_stage_contract(db: &str, work_id: &str) -> (String, String) {
+    let contract = WorkContract {
+        codec: WorkContract::CODEC.into(),
+        work_id: WorkId::new(work_id).unwrap(),
+        external_key: work_id.into(),
+        goals: vec!["ship live five-fact release flow".into()],
+        hard_rules: vec!["preserve strict stage separation".into()],
+        scope_paths: vec!["src".into()],
+        acceptance: vec!["verified and released cleanly".into()],
+        required_dependencies: vec![],
+        dependency_acceptance: Default::default(),
+        execution_settlement: None,
+        examples: None,
+        logical_resources: vec![],
+        required_completion_stages: vec![
+            CompletionStage::Implemented,
+            CompletionStage::Verified,
+            CompletionStage::Approved,
+            CompletionStage::Merged,
+            CompletionStage::ReleasedOrDelivered,
+        ],
+        manual_attestation_policy: None,
+        completion_policy: "review".into(),
+        verification_requirements: vec!["ci.test".into(), "ci.export".into()],
+    };
+    let expected_hash = contract.hash().unwrap();
+    let bundle = WorkstreamBundle {
+        codec: WorkstreamBundle::CODEC.into(),
+        catalog: WorkstreamCatalog {
+            version: 1,
+            project_id: PROJECT.into(),
+            legacy_default: None,
+            workstreams: vec![
+                Workstream {
+                    id: Id::from(1),
+                    project_id: PROJECT.into(),
+                    external_key: "alpha".into(),
+                    title: "alpha".into(),
+                    state: WorkstreamState::Active,
+                    authority_version: 1,
+                    goal_keys: vec!["alpha".into()],
+                    acceptance_contracts: vec![],
+                },
+                Workstream {
+                    id: Id::from(2),
+                    project_id: PROJECT.into(),
+                    external_key: "private-beta".into(),
+                    title: "private-beta".into(),
+                    state: WorkstreamState::Active,
+                    authority_version: 1,
+                    goal_keys: vec!["private-beta".into()],
+                    acceptance_contracts: vec![],
+                },
+            ],
+        },
+        contracts: vec![WorkstreamContract {
+            workstream_id: Id::from(1),
+            contract,
+        }],
+    };
+    let source = SourceStore::from_config(common::with_app_role(&common::test_config(), db));
+    let ingested = source
+        .ingest(IngestRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            actor_id: "agent".into(),
+            parser_version: "workstreams/1".into(),
+            files: vec![SourceFile {
+                path: "workstreams.json".into(),
+                bytes: serde_json::to_vec(&bundle).unwrap(),
+            }],
+        })
+        .await
+        .unwrap();
+    source
+        .approve(
+            TENANT,
+            PROJECT,
+            &ingested.proposal_id,
+            "reviewer",
+            &ingested.manifest_digest,
+        )
+        .await
+        .unwrap();
+    let activation = source
+        .activate_workstreams(
+            TENANT,
+            PROJECT,
+            "agent",
+            &ingested.proposal_id,
+            &SourceActivationPlan {
+                candidate_digest: ingested.manifest_digest.clone(),
+                parser_version: ingested.parser_version.clone(),
+                expected_authority_epoch: ingested.base_epoch.clone(),
+                approved_candidate_digest: ingested.manifest_digest.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    (expected_hash, activation.snapshot_id)
+}
+
+async fn insert_evidence(
+    admin: &Client,
+    work_id: &str,
+    ev_id: &str,
+    exec_id: &str,
+    art_id: &str,
+    contract_hash: &str,
+    result_digest: &str,
+    payload: Value,
+) {
+    admin
+        .execute(
+            "INSERT INTO awr_team.evidence(
+                tenant_id, project_id, id, work_id, execution_id, artifact_id, contract_hash,
+                input_digest, output_digest, evidence_kind, trust_basis, digest, payload_json, created_by
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'report','trusted_executor',$10,$11,'agent')",
+            &[
+                &TENANT,
+                &PROJECT,
+                &ev_id,
+                &work_id,
+                &exec_id,
+                &art_id,
+                &contract_hash,
+                &"b".repeat(64),
+                &result_digest,
+                &"c".repeat(64),
+                &payload,
+            ],
+        )
+        .await
+        .unwrap();
+}
+
+async fn seed_merge_observation(
+    admin: &Client,
+    snapshot_id: &str,
+    work_id: &str,
+    contract_hash: &str,
+    commit: &str,
+) {
+    let manifest = ArtifactManifest {
+        entries: vec![ArtifactEntry {
+            artifact_id: "pkg".into(),
+            sha256: "a".repeat(64),
+            byte_length: "32".into(),
+            locator: "git-blob:src/service.rs".into(),
+        }],
+    };
+    let revision = RevisionRef {
+        resource: "repo:live".into(),
+        format: RevisionFormat::GitSha1,
+        value: commit.to_owned(),
+    };
+    let binding = CandidateBinding {
+        tenant_id: TenantId::new(TENANT).unwrap(),
+        project_id: ProjectId::new(PROJECT).unwrap(),
+        scope_id: ScopeId::new("main").unwrap(),
+        workstream_id: Id::from(1).to_string(),
+        work_id: WorkId::new(work_id).unwrap(),
+        candidate_id: RequestId::new("cand-live-a").unwrap(),
+        candidate_version: "1".into(),
+        contract_hash: contract_hash.to_owned(),
+        manifest_digest: manifest.digest().unwrap(),
+        source_revision: Some(revision.clone()),
+        source_fetch_ref: None,
+        required_checks: vec!["ci.test".into(), "ci.export".into()],
+        target: DeliveryTarget {
+            resource: "repo:live".into(),
+            reference: Some("refs/heads/main".into()),
+            precondition: TargetPrecondition::Exact(RevisionRef {
+                resource: "repo:live".into(),
+                format: RevisionFormat::GitSha1,
+                value: "0".repeat(40),
+            }),
+        },
+    };
+    let candidate = DeliveryCandidate {
+        binding: binding.clone(),
+        manifest,
+    };
+    let binding_digest = binding.digest().unwrap();
+
+    admin
+        .execute(
+            "INSERT INTO awr_team.delivery_connectors(
+                tenant_id, project_id, id, scope_id, workstream_id, work_id,
+                provider, resource, principal_actor_id, principal_client_id,
+                fact_source, version, coordinator_epoch, enabled, inspection_generation, configured_by_actor_id
+             ) VALUES ($1,$2,'conn-live','main',$3,$4,'local_git','repo:live','agent','cli-a',
+                       'adapter_observation',1,'epoch-a',true,1,'agent')",
+            &[&TENANT, &PROJECT, &Id::from(1).to_string(), &work_id],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.delivery_candidates(
+                tenant_id, project_id, binding_digest, work_id, candidate_id, candidate_version, body_json
+             ) VALUES ($1,$2,$3,$4,'cand-live-a','1',$5)",
+            &[
+                &TENANT,
+                &PROJECT,
+                &binding_digest,
+                &work_id,
+                &serde_json::to_value(&candidate).unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.delivery_inspections(
+                tenant_id, project_id, id, connector_id, connector_version, generation,
+                binding_digest, selection_version, source_snapshot_id, ownership_version,
+                coordinator_epoch, actor_id, client_id, authority_binding, expires_at
+             ) VALUES ($1,$2,'insp-live','conn-live',1,1,$3,1,$4,1,'epoch-a','agent','cli-a',
+                       repeat('f',64),clock_timestamp() + interval '1 hour')",
+            &[&TENANT, &PROJECT, &binding_digest, &snapshot_id],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.delivery_inbox(
+                tenant_id, project_id, id, connector_id, event_id, inspection_id,
+                input_digest, state, receipt_json
+             ) VALUES ($1,$2,'inbox-live','conn-live','evt-live-1','insp-live',
+                       repeat('e',64),'applied','{}'::jsonb)",
+            &[&TENANT, &PROJECT],
+        )
+        .await
+        .unwrap();
+    let obs = IntegrationObservation {
+        binding: binding.clone(),
+        request_id: None,
+        external_reference: "target:live-a".into(),
+        outcome: IntegrationOutcome::Applied,
+        result_revision: Some(revision),
+        contains_manifest_digest: Some(binding.manifest_digest),
+        provenance: FactProvenance {
+            source: FactSource::AdapterObservation,
+            reference: "report:live-a".into(),
+            observed_at_unix_ms: Some(1_700_000_000_000),
+            recorded_at_unix_ms: 1_700_000_000_000,
+        },
+    };
+    let envelope = DeliveryEnvelope {
+        protocol: DELIVERY_PROTOCOL.into(),
+        protocol_version: DELIVERY_PROTOCOL_VERSION,
+        record: DeliveryRecord::IntegrationObservation(obs),
+    };
+    admin
+        .execute(
+            "INSERT INTO awr_team.delivery_facts(
+                tenant_id, project_id, id, inbox_id, slot, envelope_json
+             ) VALUES ($1,$2,'fact-merge-1','inbox-live','slot-obs',$3)",
+            &[&TENANT, &PROJECT, &serde_json::to_value(&envelope).unwrap()],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.delivery_fact_heads(
+                tenant_id, project_id, connector_id, work_id, slot, generation, fact_id
+             ) VALUES ($1,$2,'conn-live',$3,'slot-obs',1,'fact-merge-1')",
+            &[&TENANT, &PROJECT, &work_id],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn live_http_read_endpoints_project_five_facts_across_verification_merge_release_and_rollback()
+ {
+    let (_guard, admin, db, store) = fixture::setup().await;
+    let work_id = "a";
+    let (contract_hash, snapshot_id) = publish_five_stage_contract(&db, work_id).await;
+    let release_store =
+        DeliveryReleaseStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let server = start(store).await;
+
+    let result_digest = "a".repeat(64);
+    let exec_id = "exec-live-a";
+    let art_id = "art-live-a";
+    admin
+        .execute(
+            "INSERT INTO awr_team.executions(
+                tenant_id, project_id, id, work_id, fence, contract_hash,
+                input_digest, executor_actor_id, state, result_digest
+             ) VALUES ($1,$2,$3,$4,1,$5,$6,'agent','succeeded',$7)",
+            &[
+                &TENANT,
+                &PROJECT,
+                &exec_id,
+                &work_id,
+                &contract_hash,
+                &"b".repeat(64),
+                &result_digest,
+            ],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.artifacts(
+                tenant_id, project_id, id, object_key, sha256, byte_length, media_type, state, created_by
+             ) VALUES ($1,$2,$3,'obj/live-a',$4,32,'application/octet-stream','finalized','agent')",
+            &[&TENANT, &PROJECT, &art_id, &result_digest],
+        )
+        .await
+        .unwrap();
+
+    // Step 0a: Evidence with missing required checks MUST fail closed over live HTTP.
+    insert_evidence(
+        &admin,
+        work_id,
+        "ev-missing-checks",
+        exec_id,
+        art_id,
+        &contract_hash,
+        &result_digest,
+        json!({ "passed": true, "verified_checks": [] }),
+    )
+    .await;
+    let missing_ff = fetch_all_live_five_facts(&server, work_id).await;
+    assert_eq!(missing_ff["implemented"]["status"], "satisfied");
+    assert_eq!(missing_ff["verified"]["status"], "missing");
+    assert_eq!(
+        missing_ff["verified"]["missing_required_checks"],
+        json!(["ci.test", "ci.export"])
+    );
+    assert_eq!(missing_ff["goal_closable"], false);
+
+    // Step 0b: Passing evidence revoked -> status becomes "revoked" over live HTTP.
+    insert_evidence(
+        &admin,
+        work_id,
+        "ev-revoked-checks",
+        exec_id,
+        art_id,
+        &contract_hash,
+        &result_digest,
+        json!({ "passed": true, "verified_checks": ["ci.test", "ci.export"] }),
+    )
+    .await;
+    admin
+        .execute(
+            "UPDATE awr_team.evidence
+             SET status = 'revoked', revoked_at = clock_timestamp(),
+                 revoked_by_actor_id = 'reviewer', revoked_reason = 'invalidated runner'
+             WHERE tenant_id = $1 AND project_id = $2 AND id IN ('ev-missing-checks', 'ev-revoked-checks')",
+            &[&TENANT, &PROJECT],
+        )
+        .await
+        .unwrap();
+    let revoked_ff = fetch_all_live_five_facts(&server, work_id).await;
+    assert_eq!(revoked_ff["verified"]["status"], "revoked");
+    assert_eq!(revoked_ff["goal_closable"], false);
+    assert_eq!(
+        revoked_ff["verified"]["revoked_evidence_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Step 0c: Fresh active re-run + independent review + merge (Stage 1: MERGED, not yet released).
+    insert_evidence(
+        &admin,
+        work_id,
+        "ev-active-rerun",
+        exec_id,
+        art_id,
+        &contract_hash,
+        &result_digest,
+        json!({ "passed": true, "verified_checks": ["ci.test", "ci.export"] }),
+    )
+    .await;
+    for person in ["person-dev", "person-rev"] {
+        admin
+            .execute(
+                "INSERT INTO awr_team.persons(tenant_id, project_id, id, display_name, status)
+                 VALUES ($1,$2,$3,$3,'active') ON CONFLICT DO NOTHING",
+                &[&TENANT, &PROJECT, &person],
+            )
+            .await
+            .unwrap();
+    }
+    admin
+        .execute(
+            "INSERT INTO awr_team.review_rounds(
+                tenant_id, project_id, id, work_id, round_index, bundle_hash,
+                contract_hash, author_actor_id, author_person_id, state
+             ) VALUES ($1,$2,'rr-live-1',$3,1,repeat('d',64),$4,'agent','person-dev','approved')",
+            &[&TENANT, &PROJECT, &work_id, &contract_hash],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.review_decisions(
+                tenant_id, project_id, id, review_round_id, work_id, bundle_hash,
+                reviewer_actor_id, reviewer_person_id, decision, reason,
+                independence_kind, approval_basis
+             ) VALUES ($1,$2,'dec-live-1','rr-live-1',$3,repeat('d',64),'reviewer','person-rev',
+                       'approve','looks good','team_independent','human_independent_review')",
+            &[&TENANT, &PROJECT, &work_id],
+        )
+        .await
+        .unwrap();
+    let commit = "1".repeat(40);
+    seed_merge_observation(&admin, &snapshot_id, work_id, &contract_hash, &commit).await;
+
+    let merged_ff = fetch_all_live_five_facts(&server, work_id).await;
+    assert_eq!(merged_ff["work_id"], work_id);
+    assert_eq!(merged_ff["contract_hash"], contract_hash);
+    assert_eq!(merged_ff["implemented"]["status"], "satisfied");
+    assert_eq!(merged_ff["verified"]["status"], "satisfied");
+    assert_eq!(merged_ff["approved"]["status"], "satisfied");
+    assert_eq!(
+        merged_ff["approved"]["independence_kind"],
+        "team_independent"
+    );
+    assert_eq!(merged_ff["merged"]["status"], "satisfied");
+    assert_eq!(merged_ff["merged"]["target_commit"], commit);
+    assert_eq!(merged_ff["merged"]["automatically_verified"], true);
+    assert_eq!(merged_ff["released_or_delivered"]["status"], "pending");
+    assert_eq!(
+        merged_ff["released_or_delivered"]["history"],
+        json!([]),
+        "merged work must have no fabricated release receipt"
+    );
+    assert_eq!(merged_ff["goal_closable"], false);
+    assert_eq!(
+        merged_ff["missing_required_stages"],
+        json!(["released_or_delivered"])
+    );
+
+    // Stage 2: RELEASED -> live HTTP responses transition to satisfied & goal_closable = true.
+    let release = release_store
+        .record_release(&RecordReleaseRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            work_id: work_id.into(),
+            completion_receipt_id: None,
+            target_environment: "production".into(),
+            recipient: Some("prod-cluster".into()),
+            release_version: "v2.1.0".into(),
+            artifact_digest: result_digest.clone(),
+            delivery_receipt_ref: "deploy://prod/v2.1.0".into(),
+            post_release_check_status: PostReleaseCheckStatus::Passed,
+            trust_level: ReleaseTrustLevel::AdapterObservation,
+            automatically_verified: true,
+            recorded_by_actor_id: "agent".into(),
+            reason: Some("production rollout verified".into()),
+        })
+        .await
+        .unwrap();
+
+    let released_ff = fetch_all_live_five_facts(&server, work_id).await;
+    assert_eq!(released_ff["merged"]["status"], "satisfied");
+    assert_eq!(released_ff["released_or_delivered"]["status"], "satisfied");
+    assert_eq!(
+        released_ff["released_or_delivered"]["current_effective_release_id"],
+        release.release_id
+    );
+    assert_eq!(
+        released_ff["released_or_delivered"]["current_effective_version"],
+        "v2.1.0"
+    );
+    assert_eq!(
+        released_ff["released_or_delivered"]["target_environment"],
+        "production"
+    );
+    assert_eq!(
+        released_ff["released_or_delivered"]["trust_level"],
+        "adapter_observation"
+    );
+    assert_eq!(
+        released_ff["released_or_delivered"]["automatically_verified"],
+        true
+    );
+    assert_eq!(
+        released_ff["released_or_delivered"]["history"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(released_ff["goal_closable"], true);
+    assert_eq!(released_ff["missing_required_stages"], json!([]));
+
+    // Stage 3: ROLLED BACK -> live HTTP responses transition to rolled_back & goal_closable = false
+    // while retaining the full chronological release + rollback history.
+    let rollback = release_store
+        .record_rollback(&RecordRollbackRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            work_id: work_id.into(),
+            rollback_of_release_id: release.release_id.clone(),
+            restored_release_version: "v2.0.9".into(),
+            restored_artifact_digest: "9".repeat(64),
+            delivery_receipt_ref: "deploy://prod/rollback-v2.0.9".into(),
+            post_release_check_status: PostReleaseCheckStatus::Passed,
+            trust_level: ReleaseTrustLevel::AdapterObservation,
+            automatically_verified: true,
+            recorded_by_actor_id: "agent".into(),
+            reason: "latency regression on production canary".into(),
+        })
+        .await
+        .unwrap();
+
+    let rolled_back_ff = fetch_all_live_five_facts(&server, work_id).await;
+    assert_eq!(rolled_back_ff["merged"]["status"], "satisfied");
+    assert_eq!(
+        rolled_back_ff["released_or_delivered"]["status"],
+        "rolled_back"
+    );
+    assert_eq!(
+        rolled_back_ff["released_or_delivered"]["current_effective_release_id"],
+        rollback.release_id
+    );
+    assert_eq!(
+        rolled_back_ff["released_or_delivered"]["current_effective_version"],
+        "v2.0.9"
+    );
+    assert_eq!(
+        rolled_back_ff["released_or_delivered"]["target_environment"],
+        "production"
+    );
+    let history = rolled_back_ff["released_or_delivered"]["history"]
+        .as_array()
+        .unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["release_id"], release.release_id);
+    assert_eq!(history[0]["is_current_effective"], false);
+    assert_eq!(history[1]["release_id"], rollback.release_id);
+    assert_eq!(history[1]["rollback_of_release_id"], release.release_id);
+    assert_eq!(history[1]["is_current_effective"], true);
+    assert_eq!(rolled_back_ff["goal_closable"], false);
+    assert_eq!(
+        rolled_back_ff["missing_required_stages"],
+        json!(["released_or_delivered"])
+    );
+}

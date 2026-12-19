@@ -571,12 +571,16 @@ function validReadResponse(reply, op, demoFuture = false) {
       || observation?.contract_hash != null && observation.contract_hash !== data.contract_hash) return false;
     const waits = observation?.structured_waits;
     if (waits !== undefined && !validStructuredWaits(waits)) return false;
+    if (observation?.five_facts !== undefined
+      && !validFiveFacts(observation.five_facts, data.work_id, data.contract_hash)) return false;
     if (data.acceptance_evidence !== undefined && mapAcceptanceEvidence(data.acceptance_evidence) === null) return false;
     return true;
   }
   if (op === 'work.observe') {
     return validExecutionHealth(data.execution_health)
-      && (data.structured_waits === undefined || validStructuredWaits(data.structured_waits));
+      && (data.structured_waits === undefined || validStructuredWaits(data.structured_waits))
+      && (data.five_facts === undefined
+        || validFiveFacts(data.five_facts, data.work_id ?? null, data.contract_hash ?? null));
   }
   if (op === 'sources.inspect') return validRequiredSources(reply);
   if (op === 'documents.list') return validDocuments(reply);
@@ -593,9 +597,18 @@ function validReadResponse(reply, op, demoFuture = false) {
   if (op === 'handoff.list') return validHandoffs(reply);
   if (op === 'dependencies.list') return validDependencies(reply);
   if (op === 'usage.summary') return validUsageSummary(reply);
-  if (op === 'delivery.inspect' && data.delivery?.dependencies !== undefined) {
-    return Array.isArray(data.delivery.dependencies) && data.delivery.dependencies.every((item) =>
-      validDependency(item, data.delivery.work_id) && !('work_title' in item) && !('dependency_position' in item));
+  if (op === 'completion.inspect') {
+    if (data.five_facts !== undefined && !validFiveFacts(data.five_facts, null, null)) return false;
+    return true;
+  }
+  if (op === 'delivery.inspect') {
+    if (data.delivery?.five_facts !== undefined
+      && !validFiveFacts(data.delivery.five_facts, data.delivery.work_id ?? null, null)) return false;
+    if (data.delivery?.dependencies !== undefined) {
+      return Array.isArray(data.delivery.dependencies) && data.delivery.dependencies.every((item) =>
+        validDependency(item, data.delivery.work_id) && !('work_title' in item) && !('dependency_position' in item));
+    }
+    return true;
   }
   return true;
 }
@@ -2056,6 +2069,65 @@ const ACCEPTANCE_CHECK_OUTCOMES = new Set(['passed', 'failed', 'running', 'unkno
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+const FIVE_FACT_IMPLEMENTED_STATUSES = new Set(['satisfied', 'reported_only', 'missing']);
+const FIVE_FACT_VERIFIED_STATUSES = new Set(['satisfied', 'failed', 'revoked', 'stale', 'not_executed', 'missing']);
+const FIVE_FACT_APPROVED_STATUSES = new Set(['satisfied', 'invalidated', 'simulated_only', 'missing']);
+const FIVE_FACT_MERGED_STATUSES = new Set(['satisfied', 'not_applicable', 'pending', 'missing']);
+const FIVE_FACT_RELEASED_STATUSES = new Set(['satisfied', 'not_applicable', 'pending', 'rolled_back', 'missing']);
+const FIVE_FACT_TRUST_LEVELS = new Set(['adapter_observation', 'operator_recorded']);
+
+function validFiveFacts(value, expectedWorkId = null, expectedContractHash = null) {
+  if (!isPlainObject(value)) return false;
+  if (value.work_id !== undefined) {
+    if (!isBoundedId(value.work_id)) return false;
+    if (expectedWorkId !== null && value.work_id !== expectedWorkId) return false;
+  }
+  if (value.contract_hash !== undefined) {
+    if (typeof value.contract_hash !== 'string' || value.contract_hash.length === 0) return false;
+    if (expectedContractHash !== null && value.contract_hash !== expectedContractHash) return false;
+  }
+  if (value.goal_closable !== undefined && typeof value.goal_closable !== 'boolean') return false;
+  if (value.required_completion_stages !== undefined && (!Array.isArray(value.required_completion_stages)
+    || !value.required_completion_stages.every((s) => typeof s === 'string' && s.length > 0))) return false;
+  if (value.missing_required_stages !== undefined && (!Array.isArray(value.missing_required_stages)
+    || !value.missing_required_stages.every((s) => typeof s === 'string' && s.length > 0))) return false;
+
+  const checkStage = (obj, allowedStatuses) => {
+    if (obj === undefined) return true;
+    if (!isPlainObject(obj) || !allowedStatuses.has(obj.status)) return false;
+    if (obj.trust_level !== undefined && obj.trust_level !== null && !FIVE_FACT_TRUST_LEVELS.has(obj.trust_level)) {
+      return false;
+    }
+    if (obj.automatically_verified !== undefined && typeof obj.automatically_verified !== 'boolean') return false;
+    if (obj.trust_level === 'operator_recorded' && obj.automatically_verified === true) return false;
+    return true;
+  };
+
+  if (!checkStage(value.implemented, FIVE_FACT_IMPLEMENTED_STATUSES)) return false;
+  if (!checkStage(value.verified, FIVE_FACT_VERIFIED_STATUSES)) return false;
+  if (!checkStage(value.approved, FIVE_FACT_APPROVED_STATUSES)) return false;
+  if (!checkStage(value.merged, FIVE_FACT_MERGED_STATUSES)) return false;
+  if (!checkStage(value.released_or_delivered, FIVE_FACT_RELEASED_STATUSES)) return false;
+
+  if (value.released_or_delivered?.history !== undefined) {
+    if (!Array.isArray(value.released_or_delivered.history)) return false;
+    for (const item of value.released_or_delivered.history) {
+      if (!isPlainObject(item) || !isBoundedId(item.release_id) || typeof item.release_version !== 'string') {
+        return false;
+      }
+      if (item.trust_level !== undefined && !FIVE_FACT_TRUST_LEVELS.has(item.trust_level)) return false;
+      if (typeof item.automatically_verified !== 'boolean') return false;
+      if (item.trust_level === 'operator_recorded' && item.automatically_verified === true) return false;
+    }
+  }
+  if (value.post_delivery_risk !== undefined) {
+    if (!isPlainObject(value.post_delivery_risk) || typeof value.post_delivery_risk.has_risk !== 'boolean') {
+      return false;
+    }
+  }
+  return true;
 }
 
 function mapAcceptanceEvidence(value) {
@@ -4816,7 +4888,13 @@ function createTeamBridge(opts) {
       if (observation.structured_waits !== undefined && !validStructuredWaits(observation.structured_waits)) {
         return { ok: false, error: { code: 'BadGateway', message: 'Invalid structured wait observation' } };
       }
+      if (observation.five_facts !== undefined && !validFiveFacts(observation.five_facts, work, data.contract_hash)) {
+        return { ok: false, error: { code: 'BadGateway', message: 'Invalid five-fact projection in Team snapshot' } };
+      }
       progress = mapObservation(observation);
+      if (observation.five_facts !== undefined) {
+        progress.five_facts = observation.five_facts;
+      }
       progress.github = observeGithub.background(progress.pr_reference);
     }
     // prepare may omit its optional hint to respect the caller's byte budget.

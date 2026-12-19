@@ -2509,7 +2509,7 @@ fn read_scoped_op<'a>(
             "work.observe" => {
                 let work = resolved.work_item_id.as_deref().ok_or(PgError::Forbidden)?;
                 let (_, ownership) = work_binding(tx, tenant, project, auth, work).await?;
-                observation::read(
+                let mut observed = observation::read(
                     tx,
                     tenant,
                     project,
@@ -2519,7 +2519,20 @@ fn read_scoped_op<'a>(
                     ownership,
                     q.session_id.as_deref(),
                 )
-                .await?
+                .await?;
+                if let Some(five_facts) =
+                    crate::delivery_releases::DeliveryReleaseStore::five_fact_projection_for_snapshot_in_tx(
+                        tx,
+                        tenant,
+                        project,
+                        &auth.snapshot,
+                        work,
+                    )
+                    .await?
+                {
+                    observed["five_facts"] = json!(five_facts);
+                }
+                observed
             }
             "execution.inspect" => {
                 let work = resolved.work_item_id.as_deref().ok_or(PgError::Forbidden)?;
@@ -2599,8 +2612,23 @@ fn read_scoped_op<'a>(
             "completion.inspect" => {
                 let work = resolved.work_item_id.as_deref().ok_or(PgError::Forbidden)?;
                 let _ = work_binding(tx, tenant, project, auth, work).await?;
-                crate::workstream_command::reviews::inspect_completion(tx, tenant, project, work)
+                let mut value = crate::workstream_command::reviews::inspect_completion(
+                    tx, tenant, project, work,
+                )
+                .await?;
+                if let Some(five_facts) =
+                    crate::delivery_releases::DeliveryReleaseStore::five_fact_projection_for_snapshot_in_tx(
+                        tx,
+                        tenant,
+                        project,
+                        &auth.snapshot,
+                        work,
+                    )
                     .await?
+                {
+                    value["five_facts"] = json!(five_facts);
+                }
+                value
             }
             "delivery.inspect" => {
                 let work = resolved.work_item_id.as_deref().ok_or(PgError::Forbidden)?;
@@ -2629,6 +2657,18 @@ fn read_scoped_op<'a>(
                     dependencies::for_work(tx, tenant, project, auth, work, &stream, &contract)
                         .await?
                 );
+                if let Some(five_facts) =
+                    crate::delivery_releases::DeliveryReleaseStore::five_fact_projection_for_snapshot_in_tx(
+                        tx,
+                        tenant,
+                        project,
+                        &auth.snapshot,
+                        work,
+                    )
+                    .await?
+                {
+                    value["delivery"]["five_facts"] = json!(five_facts);
+                }
                 value
             }
             "command.inspect" => {
@@ -2959,6 +2999,18 @@ fn read_prepare_or_snapshot<'a>(
             // Full context completeness takes priority over a standalone
             // observation's advice. Both sections must give the same action.
             observed["guidance"] = hint;
+            if let Some(five_facts) =
+                crate::delivery_releases::DeliveryReleaseStore::five_fact_projection_for_snapshot_in_tx(
+                    tx,
+                    tenant,
+                    project,
+                    &auth.snapshot,
+                    work,
+                )
+                .await?
+            {
+                observed["five_facts"] = json!(five_facts);
+            }
             data["snapshot"] = json!({
                 "version":1,
                 "consistency":"repeatable_read",

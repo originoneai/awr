@@ -1428,3 +1428,234 @@ async fn review_check_missing_required_checks() {
 async fn review_check_revoked_only_report() {
     check_required_evidence(true).await;
 }
+
+#[tokio::test]
+async fn verification_missing_partial_failed_revoked_and_rerun_recovery() {
+    let (_guard, admin, db) = common::fresh_team_schema().await;
+    seed_project(&admin, TENANT, PROJECT, SNAPSHOT).await;
+    let store =
+        DeliveryReleaseStore::from_config(common::with_app_role(&common::test_config(), &db));
+
+    // Helper to append an active evidence row bound to the same execution/artifact.
+    async fn insert_evidence_row(
+        admin: &Client,
+        work_id: &str,
+        ev_id: &str,
+        exec_id: &str,
+        art_id: &str,
+        contract_hash: &str,
+        output_digest: &str,
+        payload: serde_json::Value,
+    ) {
+        admin
+            .execute(
+                "INSERT INTO awr_team.evidence(
+                    tenant_id, project_id, id, work_id, execution_id, artifact_id, contract_hash,
+                    input_digest, output_digest, evidence_kind, trust_basis, digest, payload_json, created_by
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'report', 'trusted_executor', $10, $11, $12)",
+                &[
+                    &TENANT,
+                    &PROJECT,
+                    &ev_id,
+                    &work_id,
+                    &exec_id,
+                    &art_id,
+                    &contract_hash,
+                    &"b".repeat(64),
+                    &output_digest,
+                    &"c".repeat(64),
+                    &payload,
+                    &ACTOR_DEV,
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    // 1. Missing 1 of 2 required checks -> Missing, goal_closable = false.
+    let work_id = "work-verify-lifecycle";
+    let contract = make_contract(
+        work_id,
+        vec!["ci.test".into(), "ci.export".into()],
+        vec![CompletionStage::Implemented, CompletionStage::Verified],
+        None,
+    );
+    let hash = seed_work(&admin, TENANT, PROJECT, SNAPSHOT, &contract).await;
+    let (art_id, first_ev) =
+        seed_implemented_and_verified(&admin, work_id, &hash, &["ci.test"]).await;
+    let exec_id = format!("exec-{work_id}");
+    let out_digest = "a".repeat(64);
+
+    let partial = store
+        .five_fact_projection(TENANT, PROJECT, work_id)
+        .await
+        .unwrap();
+    assert_eq!(partial.verified.status, VerifiedFactStatus::Missing);
+    assert_eq!(partial.verified.missing_required_checks, vec!["ci.export"]);
+    assert!(partial.verified.failed_checks.is_empty());
+    assert!(!partial.goal_closable);
+
+    // 2. Named failed check -> Failed, goal_closable = false.
+    insert_evidence_row(
+        &admin,
+        work_id,
+        "ev-verify-fail-1",
+        &exec_id,
+        &art_id,
+        &hash,
+        &out_digest,
+        json!({ "passed": false, "check": "ci.export" }),
+    )
+    .await;
+    let failed = store
+        .five_fact_projection(TENANT, PROJECT, work_id)
+        .await
+        .unwrap();
+    assert_eq!(failed.verified.status, VerifiedFactStatus::Failed);
+    assert_eq!(failed.verified.failed_checks, vec!["ci.export"]);
+    assert!(!failed.goal_closable);
+
+    // 3. Fresh active re-run passes the failed check -> Satisfied, goal_closable = true.
+    insert_evidence_row(
+        &admin,
+        work_id,
+        "ev-verify-pass-2",
+        &exec_id,
+        &art_id,
+        &hash,
+        &out_digest,
+        json!({ "passed": true, "verified_checks": ["ci.test", "ci.export"] }),
+    )
+    .await;
+    let recovered_from_fail = store
+        .five_fact_projection(TENANT, PROJECT, work_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered_from_fail.verified.status,
+        VerifiedFactStatus::Satisfied
+    );
+    assert!(recovered_from_fail.verified.failed_checks.is_empty());
+    assert!(
+        recovered_from_fail
+            .verified
+            .missing_required_checks
+            .is_empty()
+    );
+    assert!(recovered_from_fail.goal_closable);
+
+    // 4. Revoking all passing evidence rows -> Revoked, revoked_evidence_ids populated, goal_closable = false.
+    for ev in [first_ev.as_str(), "ev-verify-fail-1", "ev-verify-pass-2"] {
+        admin
+            .execute(
+                "UPDATE awr_team.evidence
+                 SET status = 'revoked', revoked_at = clock_timestamp(),
+                     revoked_by_actor_id = $1, revoked_reason = 'ci runner compromised'
+                 WHERE tenant_id = $2 AND project_id = $3 AND id = $4",
+                &[&ACTOR_REV, &TENANT, &PROJECT, &ev],
+            )
+            .await
+            .unwrap();
+    }
+    let revoked = store
+        .five_fact_projection(TENANT, PROJECT, work_id)
+        .await
+        .unwrap();
+    assert_eq!(revoked.verified.status, VerifiedFactStatus::Revoked);
+    assert_eq!(
+        revoked.verified.missing_required_checks,
+        vec!["ci.test", "ci.export"]
+    );
+    assert_eq!(revoked.verified.revoked_evidence_ids.len(), 3);
+    assert!(revoked.verified.runs.is_empty());
+    assert!(!revoked.goal_closable);
+
+    // 5. Fresh active re-run after revocation -> Satisfied & goal_closable = true under the same rule.
+    insert_evidence_row(
+        &admin,
+        work_id,
+        "ev-verify-rerun-3",
+        &exec_id,
+        &art_id,
+        &hash,
+        &out_digest,
+        json!({ "passed": true, "verified_checks": ["ci.test", "ci.export"] }),
+    )
+    .await;
+    let recovered_from_revoke = store
+        .five_fact_projection(TENANT, PROJECT, work_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered_from_revoke.verified.status,
+        VerifiedFactStatus::Satisfied
+    );
+    assert!(
+        recovered_from_revoke
+            .verified
+            .missing_required_checks
+            .is_empty()
+    );
+    assert!(recovered_from_revoke.verified.failed_checks.is_empty());
+    assert!(recovered_from_revoke.goal_closable);
+
+    // 6. Contract with no named required_checks still rejects revoked-only evidence and recovers on re-run.
+    let unnamed_id = "work-unnamed-revoke";
+    let unnamed_contract = make_contract(
+        unnamed_id,
+        vec![],
+        vec![CompletionStage::Implemented, CompletionStage::Verified],
+        None,
+    );
+    let unnamed_hash = seed_work(&admin, TENANT, PROJECT, SNAPSHOT, &unnamed_contract).await;
+    let (unnamed_art, unnamed_ev) =
+        seed_implemented_and_verified(&admin, unnamed_id, &unnamed_hash, &[]).await;
+    assert!(
+        store
+            .five_fact_projection(TENANT, PROJECT, unnamed_id)
+            .await
+            .unwrap()
+            .goal_closable
+    );
+    admin
+        .execute(
+            "UPDATE awr_team.evidence
+             SET status = 'revoked', revoked_at = clock_timestamp(),
+                 revoked_by_actor_id = $1, revoked_reason = 'stale snapshot'
+             WHERE tenant_id = $2 AND project_id = $3 AND id = $4",
+            &[&ACTOR_REV, &TENANT, &PROJECT, &unnamed_ev],
+        )
+        .await
+        .unwrap();
+    let unnamed_revoked = store
+        .five_fact_projection(TENANT, PROJECT, unnamed_id)
+        .await
+        .unwrap();
+    assert_eq!(unnamed_revoked.verified.status, VerifiedFactStatus::Revoked);
+    assert_eq!(
+        unnamed_revoked.verified.revoked_evidence_ids,
+        vec![unnamed_ev]
+    );
+    assert!(!unnamed_revoked.goal_closable);
+
+    insert_evidence_row(
+        &admin,
+        unnamed_id,
+        "ev-unnamed-rerun",
+        &format!("exec-{unnamed_id}"),
+        &unnamed_art,
+        &unnamed_hash,
+        &out_digest,
+        json!({ "passed": true }),
+    )
+    .await;
+    let unnamed_recovered = store
+        .five_fact_projection(TENANT, PROJECT, unnamed_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        unnamed_recovered.verified.status,
+        VerifiedFactStatus::Satisfied
+    );
+    assert!(unnamed_recovered.goal_closable);
+}

@@ -175,6 +175,7 @@ pub struct ImplementedFact {
 pub enum VerifiedFactStatus {
     Satisfied,
     Failed,
+    Revoked,
     Stale,
     NotExecuted,
     Missing,
@@ -194,6 +195,12 @@ pub struct VerifiedFact {
     pub status: VerifiedFactStatus,
     pub required_checks: Vec<String>,
     pub runs: Vec<VerificationRunSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_required_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_evidence_ids: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -647,6 +654,54 @@ impl DeliveryReleaseStore {
     ) -> PgResult<FiveFactCompletionProjection> {
         let (contract, contract_hash) =
             load_active_contract(tx, tenant_id, project_id, work_id).await?;
+        Self::five_fact_projection_with_contract_in_tx(
+            tx,
+            tenant_id,
+            project_id,
+            work_id,
+            contract,
+            contract_hash,
+        )
+        .await
+    }
+
+    /// Compute the five-fact projection pinned to a specific source snapshot inside
+    /// an existing transaction (for live `work.observe` / `work.snapshot` /
+    /// `delivery.inspect` / `completion.inspect` reads). Returns `Ok(None)` when
+    /// no contract exists for `(snapshot_id, work_id)`.
+    pub(crate) async fn five_fact_projection_for_snapshot_in_tx(
+        tx: &Transaction<'_>,
+        tenant_id: &str,
+        project_id: &str,
+        snapshot_id: &str,
+        work_id: &str,
+    ) -> PgResult<Option<FiveFactCompletionProjection>> {
+        let Some((contract, contract_hash)) =
+            load_contract_for_snapshot(tx, tenant_id, project_id, snapshot_id, work_id).await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            Self::five_fact_projection_with_contract_in_tx(
+                tx,
+                tenant_id,
+                project_id,
+                work_id,
+                contract,
+                contract_hash,
+            )
+            .await?,
+        ))
+    }
+
+    async fn five_fact_projection_with_contract_in_tx(
+        tx: &Transaction<'_>,
+        tenant_id: &str,
+        project_id: &str,
+        work_id: &str,
+        contract: WorkContract,
+        contract_hash: String,
+    ) -> PgResult<FiveFactCompletionProjection> {
         let has_delivery_target: bool = tx
             .query_one(
                 "SELECT EXISTS(
@@ -671,6 +726,7 @@ impl DeliveryReleaseStore {
             work_id,
             &contract,
             &contract_hash,
+            implemented.artifact_digest.as_deref(),
         )
         .await?;
         let approved = project_approved(tx, tenant_id, project_id, work_id, &contract_hash).await?;
@@ -876,6 +932,32 @@ async fn lock_work_item(
     Ok(())
 }
 
+async fn load_contract_for_snapshot(
+    tx: &Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    snapshot_id: &str,
+    work_id: &str,
+) -> PgResult<Option<(WorkContract, String)>> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT contract_json, contract_hash
+             FROM awr_team.work_contracts
+             WHERE tenant_id = $1 AND project_id = $2
+               AND snapshot_id = $3 AND scope_id = 'main' AND work_id = $4",
+            &[&tenant_id, &project_id, &snapshot_id, &work_id],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let contract_json: Value = row.get(0);
+    let contract_hash: String = row.get(1);
+    let contract: WorkContract =
+        serde_json::from_value(contract_json).map_err(|_| PgError::SourceDivergence)?;
+    Ok(Some((contract, contract_hash)))
+}
+
 async fn load_active_contract(
     tx: &Transaction<'_>,
     tenant_id: &str,
@@ -1029,6 +1111,8 @@ async fn project_implemented(
                ON a.tenant_id = e.tenant_id AND a.project_id = e.project_id AND a.id = e.artifact_id
              WHERE e.tenant_id = $1 AND e.project_id = $2 AND e.work_id = $3
                AND e.contract_hash = $4
+               AND e.status = 'active'
+               AND e.revoked_at IS NULL
              ORDER BY e.created_at DESC, e.id DESC LIMIT 1",
             &[&tenant_id, &project_id, &work_id, &contract_hash],
         )
@@ -1061,6 +1145,58 @@ async fn project_implemented(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObservedCheckOutcome {
+    recorded_at_us: i64,
+    generation: i64,
+    record_id: String,
+    outcome: &'static str,
+}
+
+impl ObservedCheckOutcome {
+    fn recency_key(&self) -> (i64, i64, &str) {
+        (
+            self.recorded_at_us,
+            self.generation,
+            self.record_id.as_str(),
+        )
+    }
+}
+
+fn record_latest_outcome(
+    outcomes: &mut BTreeMap<String, ObservedCheckOutcome>,
+    check: &str,
+    candidate: ObservedCheckOutcome,
+) {
+    let trimmed = check.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match outcomes.get(trimmed) {
+        Some(existing) if existing.recency_key() >= candidate.recency_key() => {}
+        _ => {
+            outcomes.insert(trimmed.to_owned(), candidate);
+        }
+    }
+}
+
+fn extract_check_names(payload: &Value, array_field: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(checks) = payload.get(array_field).and_then(Value::as_array) {
+        for name in checks
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !names.iter().any(|existing| existing == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names
+}
+
 async fn project_verified(
     tx: &Transaction<'_>,
     tenant_id: &str,
@@ -1068,27 +1204,35 @@ async fn project_verified(
     work_id: &str,
     contract: &WorkContract,
     contract_hash: &str,
+    current_artifact_digest: Option<&str>,
 ) -> PgResult<VerifiedFact> {
     let required_checks = contract.verification_requirements.clone();
     let mut runs = Vec::new();
-    let mut current_outcomes: BTreeMap<String, String> = BTreeMap::new();
-    let mut any_failed = false;
+    let mut latest_check_outcomes: BTreeMap<String, ObservedCheckOutcome> = BTreeMap::new();
+    let mut latest_unscoped_evidence: Option<ObservedCheckOutcome> = None;
+    let mut latest_unnamed_failure: Option<(i64, i64, String)> = None;
     let mut any_stale = false;
 
     let fact_rows = tx
         .query(
-            "SELECT f.envelope_json
+            "SELECT f.envelope_json, (extract(epoch FROM i.recorded_at) * 1000000)::bigint,
+                    h.generation, f.id
              FROM awr_team.delivery_fact_heads h
              JOIN awr_team.delivery_facts f
                ON f.tenant_id = h.tenant_id AND f.project_id = h.project_id AND f.id = h.fact_id
+             JOIN awr_team.delivery_inbox i
+               ON i.tenant_id = f.tenant_id AND i.project_id = f.project_id AND i.id = f.inbox_id
              WHERE h.tenant_id = $1 AND h.project_id = $2 AND h.work_id = $3
                AND f.envelope_json->'record'->>'kind' = 'verification'
-             ORDER BY h.generation DESC, h.slot ASC",
+             ORDER BY h.generation DESC, i.recorded_at DESC, h.slot ASC",
             &[&tenant_id, &project_id, &work_id],
         )
         .await?;
     for row in fact_rows {
         let envelope_val: Value = row.get(0);
+        let recorded_at_us: i64 = row.get(1);
+        let generation: i64 = row.get(2);
+        let fact_id: String = row.get(3);
         if let Ok(envelope) = serde_json::from_value::<DeliveryEnvelope>(envelope_val)
             && let DeliveryRecord::Verification(run) = envelope.record
         {
@@ -1099,12 +1243,16 @@ async fn project_verified(
                 VerificationOutcome::Unknown => "unknown",
             };
             if run.binding.contract_hash == contract_hash {
-                if run.outcome == VerificationOutcome::Failed {
-                    any_failed = true;
-                }
-                current_outcomes
-                    .entry(run.check.clone())
-                    .or_insert_with(|| outcome.to_owned());
+                record_latest_outcome(
+                    &mut latest_check_outcomes,
+                    &run.check,
+                    ObservedCheckOutcome {
+                        recorded_at_us,
+                        generation,
+                        record_id: fact_id,
+                        outcome,
+                    },
+                );
                 runs.push(VerificationRunSummary {
                     check: run.check,
                     run_id: run.run_id,
@@ -1118,61 +1266,128 @@ async fn project_verified(
         }
     }
 
+    // Strictly evaluate ACTIVE, non-revoked evidence rows only.
     let ev_rows = tx
         .query(
-            "SELECT id, contract_hash, input_digest, trust_basis, payload_json
+            "SELECT id, contract_hash, input_digest, output_digest, trust_basis, payload_json,
+                    (extract(epoch FROM created_at) * 1000000)::bigint
              FROM awr_team.evidence
              WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
                AND evidence_kind IN ('report', 'artifact')
-             ORDER BY created_at DESC, id DESC LIMIT 32",
+               AND status = 'active'
+               AND revoked_at IS NULL
+             ORDER BY created_at DESC, id DESC LIMIT 64",
             &[&tenant_id, &project_id, &work_id],
         )
         .await?;
-    let mut current_evidence_passed = false;
     for row in ev_rows {
         let ev_id: String = row.get(0);
         let ev_hash: String = row.get(1);
         let input_digest: Option<String> = row.get(2);
-        let trust_basis: String = row.get(3);
-        let payload: Value = row.get(4);
+        let output_digest: Option<String> = row.get(3);
+        let trust_basis: String = row.get(4);
+        let payload: Value = row.get(5);
+        let recorded_at_us: i64 = row.get(6);
         if ev_hash != contract_hash {
             any_stale = true;
             continue;
         }
+        if let (Some(expected_digest), Some(ev_digest)) =
+            (current_artifact_digest, output_digest.as_deref())
+            && ev_digest != expected_digest
+        {
+            any_stale = true;
+            continue;
+        }
+
         let passed = payload.get("passed").and_then(Value::as_bool);
+        let single_check = payload
+            .get("check")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let verified_checks = extract_check_names(&payload, "verified_checks");
+        let explicit_failed_checks = extract_check_names(&payload, "failed_checks");
+
         if passed == Some(false) {
-            any_failed = true;
+            let candidate = ObservedCheckOutcome {
+                recorded_at_us,
+                generation: 0,
+                record_id: ev_id.clone(),
+                outcome: "failed",
+            };
+            if latest_unscoped_evidence
+                .as_ref()
+                .is_none_or(|existing| existing.recency_key() < candidate.recency_key())
+            {
+                latest_unscoped_evidence = Some(candidate.clone());
+            }
+            let mut named_failures = explicit_failed_checks;
+            if let Some(check) = single_check
+                && !named_failures.iter().any(|c| c == check)
+            {
+                named_failures.push(check.to_owned());
+            }
+            if named_failures.is_empty() {
+                let fail_key = (recorded_at_us, 0_i64, ev_id.clone());
+                if latest_unnamed_failure
+                    .as_ref()
+                    .is_none_or(|existing| existing < &fail_key)
+                {
+                    latest_unnamed_failure = Some(fail_key);
+                }
+            } else {
+                for failed_check in &named_failures {
+                    record_latest_outcome(
+                        &mut latest_check_outcomes,
+                        failed_check,
+                        candidate.clone(),
+                    );
+                }
+            }
             runs.push(VerificationRunSummary {
-                check: payload
-                    .get("check")
-                    .and_then(Value::as_str)
-                    .unwrap_or("evidence.report")
-                    .to_owned(),
+                check: single_check.unwrap_or("evidence.report").to_owned(),
                 run_id: ev_id,
                 outcome: "failed".into(),
                 input_digest,
                 source: trust_basis,
             });
         } else if passed == Some(true) {
-            current_evidence_passed = true;
-            if let Some(check) = payload.get("check").and_then(Value::as_str) {
-                current_outcomes
-                    .entry(check.to_owned())
-                    .or_insert_with(|| "passed".into());
+            let pass_candidate = ObservedCheckOutcome {
+                recorded_at_us,
+                generation: 0,
+                record_id: ev_id.clone(),
+                outcome: "passed",
+            };
+            if latest_unscoped_evidence
+                .as_ref()
+                .is_none_or(|existing| existing.recency_key() < pass_candidate.recency_key())
+            {
+                latest_unscoped_evidence = Some(pass_candidate.clone());
             }
-            if let Some(checks) = payload.get("verified_checks").and_then(Value::as_array) {
-                for c in checks.iter().filter_map(Value::as_str) {
-                    current_outcomes
-                        .entry(c.to_owned())
-                        .or_insert_with(|| "passed".into());
+            if let Some(check) = single_check {
+                record_latest_outcome(&mut latest_check_outcomes, check, pass_candidate.clone());
+            }
+            for check in &verified_checks {
+                record_latest_outcome(&mut latest_check_outcomes, check, pass_candidate.clone());
+            }
+            if !explicit_failed_checks.is_empty() {
+                let fail_candidate = ObservedCheckOutcome {
+                    recorded_at_us,
+                    generation: 0,
+                    record_id: ev_id.clone(),
+                    outcome: "failed",
+                };
+                for failed_check in &explicit_failed_checks {
+                    record_latest_outcome(
+                        &mut latest_check_outcomes,
+                        failed_check,
+                        fail_candidate.clone(),
+                    );
                 }
             }
             runs.push(VerificationRunSummary {
-                check: payload
-                    .get("check")
-                    .and_then(Value::as_str)
-                    .unwrap_or("evidence.report")
-                    .to_owned(),
+                check: single_check.unwrap_or("evidence.report").to_owned(),
                 run_id: ev_id,
                 outcome: "passed".into(),
                 input_digest,
@@ -1181,25 +1396,113 @@ async fn project_verified(
         }
     }
 
-    let status = if any_failed {
+    // Query revoked current-contract evidence strictly for diagnostics and to
+    // distinguish Revoked from Missing when no active verification satisfies checks.
+    let revoked_rows = tx
+        .query(
+            "SELECT id, payload_json
+             FROM awr_team.evidence
+             WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
+               AND evidence_kind IN ('report', 'artifact')
+               AND contract_hash = $4
+               AND (status = 'revoked' OR revoked_at IS NOT NULL)
+             ORDER BY created_at DESC, id DESC LIMIT 32",
+            &[&tenant_id, &project_id, &work_id, &contract_hash],
+        )
+        .await?;
+    let mut revoked_evidence_ids = Vec::with_capacity(revoked_rows.len());
+    let mut revoked_checks = BTreeSet::new();
+    for row in revoked_rows {
+        let ev_id: String = row.get(0);
+        let payload: Value = row.get(1);
+        revoked_evidence_ids.push(ev_id);
+        if let Some(check) = payload
+            .get("check")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            revoked_checks.insert(check.to_owned());
+        }
+        for check in extract_check_names(&payload, "verified_checks") {
+            revoked_checks.insert(check);
+        }
+    }
+
+    // Single deterministic rule across initial verification, missing checks,
+    // failures, revocations, and fresh active re-runs (no fail-open fallbacks).
+    let mut missing_required_checks = Vec::new();
+    let mut failed_checks = Vec::new();
+    let mut failed_set = BTreeSet::new();
+
+    for req in &required_checks {
+        match latest_check_outcomes.get(req) {
+            Some(obs) if obs.outcome == "failed" => {
+                if failed_set.insert(req.clone()) {
+                    failed_checks.push(req.clone());
+                }
+            }
+            Some(obs) if obs.outcome == "passed" => {
+                let superseded_by_unnamed_failure =
+                    latest_unnamed_failure
+                        .as_ref()
+                        .is_some_and(|(fail_us, fail_gen, fail_id)| {
+                            (*fail_us, *fail_gen, fail_id.as_str()) > obs.recency_key()
+                        });
+                if superseded_by_unnamed_failure {
+                    if failed_set.insert(req.clone()) {
+                        failed_checks.push(req.clone());
+                    }
+                }
+            }
+            _ => {
+                missing_required_checks.push(req.clone());
+            }
+        }
+    }
+    for (check, obs) in &latest_check_outcomes {
+        if obs.outcome == "failed" && failed_set.insert(check.clone()) {
+            failed_checks.push(check.clone());
+        }
+    }
+
+    let unnamed_failure_active =
+        latest_unnamed_failure
+            .as_ref()
+            .is_some_and(|(fail_us, fail_gen, fail_id)| {
+                latest_unscoped_evidence.as_ref().is_none_or(|ev| {
+                    ev.outcome == "failed"
+                        || (*fail_us, *fail_gen, fail_id.as_str()) >= ev.recency_key()
+                })
+            });
+
+    let status = if !failed_checks.is_empty() || unnamed_failure_active {
         VerifiedFactStatus::Failed
     } else if !required_checks.is_empty() {
-        let all_checks_passed = required_checks
-            .iter()
-            .all(|req| current_outcomes.get(req).map(String::as_str) == Some("passed"));
-        if all_checks_passed || (current_outcomes.is_empty() && current_evidence_passed) {
+        if missing_required_checks.is_empty() {
             VerifiedFactStatus::Satisfied
+        } else if !revoked_evidence_ids.is_empty()
+            && (runs.is_empty()
+                || missing_required_checks
+                    .iter()
+                    .any(|missing| revoked_checks.contains(missing)))
+        {
+            VerifiedFactStatus::Revoked
         } else if any_stale && runs.is_empty() {
             VerifiedFactStatus::Stale
-        } else if runs.is_empty() {
-            VerifiedFactStatus::NotExecuted
         } else {
-            VerifiedFactStatus::NotExecuted
+            VerifiedFactStatus::Missing
         }
-    } else if current_evidence_passed
-        || current_outcomes.values().any(|outcome| outcome == "passed")
+    } else if latest_unscoped_evidence
+        .as_ref()
+        .is_some_and(|ev| ev.outcome == "passed")
+        || latest_check_outcomes
+            .values()
+            .any(|obs| obs.outcome == "passed")
     {
         VerifiedFactStatus::Satisfied
+    } else if !revoked_evidence_ids.is_empty() {
+        VerifiedFactStatus::Revoked
     } else if any_stale {
         VerifiedFactStatus::Stale
     } else {
@@ -1210,6 +1513,9 @@ async fn project_verified(
         status,
         required_checks,
         runs,
+        missing_required_checks,
+        failed_checks,
+        revoked_evidence_ids,
     })
 }
 

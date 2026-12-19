@@ -299,19 +299,22 @@ function stubTaskMocks({
 
 function renderTaskDetail(path: string) {
   const queryClient = createAppQueryClient({ retry: false });
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <RevocationProvider>
-        <MemoryRouter initialEntries={[path]}>
-          <ScopeProvider>
-            <Routes>
-              <Route path="/tasks/:task" element={<TaskDetailPage />} />
-            </Routes>
-          </ScopeProvider>
-        </MemoryRouter>
-      </RevocationProvider>
-    </QueryClientProvider>,
-  );
+  return {
+    queryClient,
+    ...render(
+      <QueryClientProvider client={queryClient}>
+        <RevocationProvider>
+          <MemoryRouter initialEntries={[path]}>
+            <ScopeProvider>
+              <Routes>
+                <Route path="/tasks/:task" element={<TaskDetailPage />} />
+              </Routes>
+            </ScopeProvider>
+          </MemoryRouter>
+        </RevocationProvider>
+      </QueryClientProvider>,
+    ),
+  };
 }
 
 afterEach(async () => {
@@ -986,6 +989,373 @@ describe('TaskDetailPage read-only progress and recovery', () => {
         language === 'zh-CN' ? '已合并，尚未确认发布' : 'Merged — release not yet confirmed',
       );
       expect(container.textContent).not.toMatch(/comp-1|int-1|T-MERGED-1|team_independent/);
+      expect(findHumanLanguageViolations(container)).toEqual([]);
+      const a11y = await axe(container);
+      expect(a11y.violations).toEqual([]);
+    },
+  );
+
+  it.each(['zh-CN', 'en-US'] as const)(
+    'updates the same TaskDetailPage across live Merged -> Released -> Rolled Back transitions and revoked verification (%s)',
+    async (language) => {
+      await act(async () => { await i18n.changeLanguage(language); });
+      const workId = 'T-LIVE-FIVE';
+      const contractHash = 'a'.repeat(64);
+      const commit = '1'.repeat(40);
+      const model = buildOverviewModel({ workId, title: '订单导出上线', status: 'verified' });
+
+      type Stage = 'merged' | 'released' | 'rolled_back' | 'revoked';
+      let currentStage: Stage = 'merged';
+
+      const buildLiveFiveFacts = (stage: Stage) => {
+        const releaseEntry = {
+          release_id: 'rel-prod-1',
+          tenant_id: 'reader-tenant',
+          project_id: 'reader-project',
+          work_id: workId,
+          completion_receipt_id: 'comp-live-1',
+          target_environment: 'production',
+          recipient: 'prod-cluster',
+          release_version: 'v2.1.0',
+          artifact_digest: 'a'.repeat(64),
+          delivery_receipt_ref: 'deploy://prod/v2.1.0',
+          post_release_check_status: 'passed',
+          trust_level: 'adapter_observation',
+          automatically_verified: true,
+          rollback_of_release_id: null,
+          is_current_effective: stage === 'released',
+          recorded_by_actor_id: 'agent',
+          reason: 'production rollout verified',
+          created_at_unix_ms: NOW,
+        };
+        const rollbackEntry = {
+          release_id: 'rel-prod-rb-2',
+          tenant_id: 'reader-tenant',
+          project_id: 'reader-project',
+          work_id: workId,
+          completion_receipt_id: 'comp-live-1',
+          target_environment: 'production',
+          recipient: 'prod-cluster',
+          release_version: 'v2.0.9',
+          artifact_digest: '9'.repeat(64),
+          delivery_receipt_ref: 'deploy://prod/rollback-v2.0.9',
+          post_release_check_status: 'passed',
+          trust_level: 'adapter_observation',
+          automatically_verified: true,
+          rollback_of_release_id: 'rel-prod-1',
+          is_current_effective: true,
+          recorded_by_actor_id: 'agent',
+          reason: 'latency regression on production canary',
+          created_at_unix_ms: NOW + 60_000,
+        };
+        return {
+          work_id: workId,
+          contract_hash: contractHash,
+          required_completion_stages: [
+            'implemented',
+            'verified',
+            'approved',
+            'merged',
+            'released_or_delivered',
+          ],
+          implemented: {
+            status: 'satisfied',
+            artifact_digest: 'a'.repeat(64),
+            execution_id: 'exec-live-1',
+            implementer_actor_id: 'agent',
+          },
+          verified: stage === 'revoked'
+            ? {
+              status: 'revoked',
+              required_checks: ['ci.test', 'ci.export'],
+              runs: [],
+              missing_required_checks: ['ci.test', 'ci.export'],
+              revoked_evidence_ids: ['ev-revoked-1'],
+            }
+            : {
+              status: 'satisfied',
+              required_checks: ['ci.test', 'ci.export'],
+              runs: [{
+                check: 'evidence.report',
+                run_id: 'ev-active-1',
+                outcome: 'passed',
+                input_digest: 'b'.repeat(64),
+                source: 'trusted_executor',
+              }],
+            },
+          approved: {
+            status: 'satisfied',
+            reviewer_actor_id: 'reviewer',
+            independence_kind: 'team_independent',
+            approval_basis: 'human_independent_review',
+            round_id: 'rr-live-1',
+            round_index: 1,
+          },
+          merged: {
+            status: 'satisfied',
+            target_commit: commit,
+            content_proof_kind: 'exact_revision',
+            target_checks_verified: true,
+            trust_level: 'adapter_observation',
+            automatically_verified: true,
+          },
+          released_or_delivered: stage === 'released'
+            ? {
+              status: 'satisfied',
+              current_effective_release_id: 'rel-prod-1',
+              current_effective_version: 'v2.1.0',
+              target_environment: 'production',
+              trust_level: 'adapter_observation',
+              automatically_verified: true,
+              history: [releaseEntry],
+            }
+            : stage === 'rolled_back'
+              ? {
+                status: 'rolled_back',
+                current_effective_release_id: 'rel-prod-rb-2',
+                current_effective_version: 'v2.0.9',
+                target_environment: 'production',
+                trust_level: 'adapter_observation',
+                automatically_verified: true,
+                history: [releaseEntry, rollbackEntry],
+              }
+              : {
+                status: 'pending',
+                current_effective_release_id: null,
+                current_effective_version: null,
+                target_environment: null,
+                trust_level: null,
+                automatically_verified: false,
+                history: [],
+              },
+          goal_closable: stage === 'released',
+          missing_required_stages: stage === 'released'
+            ? []
+            : stage === 'revoked'
+              ? ['verified', 'released_or_delivered']
+              : ['released_or_delivered'],
+          post_delivery_risk: {
+            has_risk: false,
+            revoked_export_ids: [],
+            invalidated_review_round_ids: [],
+            reasons: [],
+          },
+        };
+      };
+
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const fiveFacts = buildLiveFiveFacts(currentStage);
+        if (url.includes('/api/team/projects')) {
+          return json({ ok: true, projects: [{ key: 'P-001', title: '订单协作平台' }], freshness: FRESHNESS });
+        }
+        if (url.includes('/api/team/overview-model')) return json(model);
+        if (url.includes('/api/team/overview')) {
+          return json({
+            ok: true,
+            project: 'P-001',
+            workstreams: [{ id: 'WS-1', title: '订单主线' }],
+            works: [{
+              key: workId,
+              title: '订单导出上线',
+              status: 'completed',
+              owner_person: '林悦',
+              agent: 'Claude Code',
+              next_step: null,
+              detail_loaded: false,
+              workstream_id: 'WS-1',
+              contract_hash: contractHash,
+            }],
+            coverage: { scope: { status: 'succeeded', enumerated: 1, truncated: false, next_cursor: null }, streams: [], works_enumerated: 1, works_total: 1, succeeded: 1, failed: 0, truncated: false },
+            freshness: FRESHNESS,
+          });
+        }
+        if (url.includes('/api/team/activity')) return json({ ok: true, data: { items: [], next_cursor: null }, freshness: FRESHNESS });
+        if (url.includes('/api/team/read')) {
+          const body = JSON.parse(String(init?.body));
+          if (body.query.op === 'work.snapshot') {
+            return json({
+              ok: true,
+              result: {
+                protocol_version: 1,
+                data: {
+                  work_id: workId,
+                  contract_hash: contractHash,
+                  observation: {
+                    runtime: { state: 'completed', selected_completion_id: 'comp-live-1' },
+                    collaboration: {
+                      delivery_required: true,
+                      candidate: { current: true, digest: 'cand-1' },
+                      review: { id: 'rr-live-1', state: 'approved', current_candidate: true },
+                      integration: { id: 'int-live-1', state: 'confirmed', current_binding: true, target_changed: false },
+                    },
+                    five_facts: fiveFacts,
+                  },
+                },
+              },
+              freshness: FRESHNESS,
+            });
+          }
+          if (body.query.op === 'review.inspect') {
+            return json({
+              ok: true,
+              result: {
+                protocol_version: 1,
+                data: {
+                  review: {
+                    work_id: workId,
+                    round_id: 'rr-live-1',
+                    contract_hash: contractHash,
+                    evidence_id: 'ev-active-1',
+                    execution_id: 'exec-live-1',
+                    state: 'approved',
+                    candidate_current: true,
+                    candidate_digest: 'cand-1',
+                    evidence_provenance: { review_contract_matches_current: true },
+                    submission: { delivery_required: true, candidate_current: true, candidate_digest: 'cand-1' },
+                    decisions: [{
+                      decision_id: 'dec-live-1',
+                      decision: 'approve',
+                      human_approval: true,
+                      team_independent_acceptance: true,
+                      independence_kind: 'team_independent',
+                      approval_basis: 'human_independent_review',
+                    }],
+                  },
+                },
+              },
+              freshness: FRESHNESS,
+            });
+          }
+          if (body.query.op === 'delivery.integration.inspect') {
+            return json({
+              ok: true,
+              result: {
+                protocol_version: 1,
+                data: {
+                  integration_id: 'int-live-1',
+                  current_binding: true,
+                  target_changed: false,
+                  confirmation_current: true,
+                  state: 'confirmed',
+                  confirmation: { envelope: { record: { data: { outcome: 'applied' } } } },
+                },
+              },
+              freshness: FRESHNESS,
+            });
+          }
+          if (body.query.op === 'completion.inspect') {
+            return json({
+              ok: true,
+              result: {
+                protocol_version: 1,
+                data: {
+                  runtime_state: 'completed',
+                  selected_completion_id: 'comp-live-1',
+                  completion: {
+                    receipt_id: 'comp-live-1',
+                    contract_hash: contractHash,
+                    evidence_id: 'ev-active-1',
+                    execution_id: 'exec-live-1',
+                    review_round_id: 'rr-live-1',
+                    approved_by: {
+                      review_round_id: 'rr-live-1',
+                      review_decision_id: 'dec-live-1',
+                      human_approval: true,
+                      team_independent_acceptance: true,
+                      independence_kind: 'team_independent',
+                    },
+                  },
+                  five_facts: fiveFacts,
+                },
+              },
+              freshness: FRESHNESS,
+            });
+          }
+          if (body.query.op === 'delivery.inspect') {
+            return json({
+              ok: true,
+              result: {
+                protocol_version: 1,
+                data: {
+                  delivery: {
+                    work_id: workId,
+                    awr_acceptance: { complete: true, runtime_state: 'completed', selected_completion_id: 'comp-live-1' },
+                    five_facts: fiveFacts,
+                  },
+                },
+              },
+              freshness: FRESHNESS,
+            });
+          }
+          if (body.query.op === 'goals.list' || body.query.op === 'lessons.list') {
+            return json({ ok: true, result: { protocol_version: 1, data: { items: [], total: 0, next_cursor: null } }, freshness: FRESHNESS });
+          }
+        }
+        return json({ ok: false, error: { code: 'Unsupported', message: url } });
+      }));
+
+      // 1. Merged (not yet released)
+      const { container, queryClient } = renderTaskDetail(`/tasks/${workId}?scope=P-001`);
+      await screen.findByTestId('delivery-step-implemented');
+      await waitFor(() => {
+        expect(screen.getByTestId('delivery-step-external').textContent).toBe(
+          language === 'zh-CN' ? '已合并，尚未确认发布' : 'Merged — release not yet confirmed',
+        );
+      });
+      expect(screen.getByTestId('delivery-step-integration').textContent).toBe(
+        language === 'zh-CN' ? '已合并到主线' : 'Merged into target branch',
+      );
+      expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe(
+        language === 'zh-CN' ? '已合并，尚未确认发布' : 'Merged — release not yet confirmed',
+      );
+      expect(screen.queryByTestId('delivery-release-history')).toBeNull();
+      expect(findHumanLanguageViolations(container)).toEqual([]);
+
+      // 2. Released on the same mounted page
+      currentStage = 'released';
+      await act(async () => { await queryClient.invalidateQueries(); });
+      await waitFor(() => {
+        expect(screen.getByTestId('delivery-step-external').textContent).toBe(
+          language === 'zh-CN' ? '已确认发布 · production · v2.1.0' : 'Confirmed released · production · v2.1.0',
+        );
+      });
+      expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe(
+        language === 'zh-CN' ? '已按约定结项' : 'Closed under the agreed criteria',
+      );
+      expect(screen.getByTestId('delivery-release-history').textContent).toBe(
+        language === 'zh-CN' ? '共 1 条发布记录' : '1 release record',
+      );
+      expect(findHumanLanguageViolations(container)).toEqual([]);
+
+      // 3. Rolled back on the same mounted page
+      currentStage = 'rolled_back';
+      await act(async () => { await queryClient.invalidateQueries(); });
+      await waitFor(() => {
+        expect(screen.getByTestId('delivery-step-external').textContent).toBe(
+          language === 'zh-CN' ? '已回滚至 v2.0.9，需重新确认' : 'Rolled back to v2.0.9 — attention needed',
+        );
+      });
+      expect(screen.getByTestId('delivery-step-integration').textContent).toBe(
+        language === 'zh-CN' ? '已合并到主线' : 'Merged into target branch',
+      );
+      expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe(
+        language === 'zh-CN' ? '已回滚，需重新确认' : 'Rolled back — attention needed',
+      );
+      expect(screen.getByTestId('delivery-release-history').textContent).toBe(
+        language === 'zh-CN' ? '共 2 条发布记录（含 1 次回滚）' : '2 release records (1 rollback)',
+      );
+      expect(findHumanLanguageViolations(container)).toEqual([]);
+
+      // 4. Revoked verification surfaces distinctly instead of falling back to "Verified"
+      currentStage = 'revoked';
+      await act(async () => { await queryClient.invalidateQueries(); });
+      await waitFor(() => {
+        expect(screen.getByTestId('delivery-step-verified').textContent).toBe(
+          language === 'zh-CN' ? '验证记录已撤销' : 'Verification revoked',
+        );
+      });
+      expect(container.textContent).not.toMatch(/comp-live-1|int-live-1|rel-prod-1|team_independent/);
       expect(findHumanLanguageViolations(container)).toEqual([]);
       const a11y = await axe(container);
       expect(a11y.violations).toEqual([]);

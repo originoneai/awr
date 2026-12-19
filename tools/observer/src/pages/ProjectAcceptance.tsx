@@ -540,6 +540,7 @@ export function ProjectAcceptance({ project }: { project: string }) {
     const fiveFacts = extractFiveFactsSummary({
       delivery: delivery.isError ? undefined : delivery.data?.result.data,
       completion: completion.isError ? undefined : completion.data?.result.data,
+      snapshot: snapshotData,
       language,
     });
     const externalReleaseStep = fiveFacts.release.status !== 'missing'
