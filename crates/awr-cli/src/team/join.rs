@@ -126,6 +126,16 @@ pub fn run(project: &Path, args: &JoinArgs, json_output: bool) -> CliResult<()> 
         let caps = client.query_raw(&json!({"protocol_version": 1, "op": "capabilities"}))?;
         let actor = verified_id(&caps, "actor_id", binding.actor_id.as_deref())?;
         let client = verified_id(&caps, "client_id", binding.client_id.as_deref())?;
+        if let Some(tenant) =
+            verified_optional_id(&caps, "tenant_id", binding.tenant_id.as_deref())?
+        {
+            binding.tenant_id = Some(tenant);
+        }
+        if let Some(project) =
+            verified_optional_id(&caps, "project_id", binding.project_id.as_deref())?
+        {
+            binding.project_id = Some(project);
+        }
         binding.actor_id = Some(actor);
         binding.client_id = Some(client);
         binding.credential_file = credential_location(local_path, &binding)?;
@@ -196,6 +206,27 @@ fn verified_id(caps: &Value, field: &str, expected: Option<&str>) -> Result<Stri
         )));
     }
     Ok(id.to_owned())
+}
+
+fn verified_optional_id(
+    caps: &Value,
+    field: &str,
+    expected: Option<&str>,
+) -> Result<Option<String>, Error> {
+    let Some(id) = caps
+        .pointer(&format!("/identity/{field}"))
+        .or_else(|| caps.get(field))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+    else {
+        return Ok(None);
+    };
+    if expected.is_some_and(|value| value != id) {
+        return Err(Error::InvalidInput(format!(
+            "The signed-in {field} does not match the invitation. Check the account and credential."
+        )));
+    }
+    Ok(Some(id.to_owned()))
 }
 
 fn credential_location(path: &Path, binding: &TeamBinding) -> Result<String, Error> {

@@ -59,6 +59,8 @@ pub(super) async fn identity_with_person(
         .map(|(id, name)| (json!(id), json!(name)))
         .unwrap_or((Value::Null, Value::Null));
     let mut identity = identity(auth);
+    identity["tenant_id"] = json!(tenant);
+    identity["project_id"] = json!(project);
     identity["person_id"] = person_id;
     identity["person_display_name"] = person_display_name;
     Ok(identity)

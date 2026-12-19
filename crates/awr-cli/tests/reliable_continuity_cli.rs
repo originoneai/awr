@@ -322,7 +322,12 @@ fn caps_with_inspect() -> Value {
         "protocol_version": 1,
         "command_status_query": "command.inspect",
         "receipt_contract": {"version": 1},
-        "identity": {"actor_id": "alice", "client_id": "alice-cli"},
+        "identity": {
+            "actor_id": "alice",
+            "client_id": "alice-cli",
+            "tenant_id": "org-1",
+            "project_id": "01M1B1BPROJECT"
+        },
         "queries": ["capabilities", "command.inspect", "session.inspect"],
         "commands": ["session.checkpoint"]
     })
@@ -332,7 +337,12 @@ fn caps_without_inspect() -> Value {
     json!({
         "protocol": "awr-team-workstream",
         "protocol_version": 1,
-        "identity": {"actor_id": "alice", "client_id": "alice-cli"},
+        "identity": {
+            "actor_id": "alice",
+            "client_id": "alice-cli",
+            "tenant_id": "org-1",
+            "project_id": "01M1B1BPROJECT"
+        },
         "queries": ["capabilities", "work.prepare", "session.inspect"],
         "commands": ["session.checkpoint"]
     })
@@ -2142,4 +2152,405 @@ fn audit19_base_commit_is_not_final_commit() {
     );
 
     server.join().unwrap();
+}
+
+#[test]
+fn base_commit_only_without_final_commit_reports_unknown_and_never_synced() {
+    let dir = TempProject::new("base-commit-only");
+    let head = init_git(dir.path());
+    let rec = json!({
+        "protocol_version": 1,
+        "project_revision": "42",
+        "data": {"items": [{"session_id": "SES-BASE", "state": "active"}], "current_contract_hash": CONTRACT_HASH}
+    });
+    let obs = json!({
+        "protocol_version": 1,
+        "project_revision": "42",
+        "data": {
+            "work_id": "W-1",
+            "observed_at_unix_ms": 1_700_000_000_000i64,
+            "execution_authorized": false,
+            "session": {"id": "SES-BASE", "state": "active"},
+            "checkpoint": {"id": "c-base", "contract_matches_current": true},
+            "progress": {
+                "summary": "Still investigating baseline history",
+                "artifacts": [
+                    {"label": "base_commit", "reference": head},
+                    {"label": "parent_commit", "reference": head},
+                    {"label": "merge_base", "reference": head},
+                    {"label": "start_commit", "reference": head},
+                    {"label": "unlabeled_hex_artifact", "reference": head}
+                ]
+            },
+            "guidance": {"code": "resume", "action": {"note": "Continue work"}}
+        }
+    });
+    let (base, _recorded, server) =
+        spawn_scripted_server(vec![MockAction::Json(200, rec), MockAction::Json(200, obs)]);
+    write_team_binding(dir.path(), &base, "tok_base_only");
+    let store = open_profile_companion(dir.path());
+    store
+        .upsert_binding("codex", "cx-base", "W-1", Some("SES-BASE"), "codex")
+        .unwrap();
+    drop(store);
+
+    let out = run_awr(dir.path(), &["team", "recover", "W-1", "--json"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["workspace_sync_status"], "clean_remote_commit_unknown");
+    assert_eq!(v["workspace_provenance"]["remote_code_synced"], false);
+    assert!(v["workspace_provenance"]["remote_commit_sha"].is_null());
+}
+
+#[test]
+fn conflicting_remote_commit_signals_report_conflict_and_never_synced() {
+    let dir = TempProject::new("commit-conflict");
+    let head = init_git(dir.path());
+    let other = "cafebabecafebabecafebabecafebabecafebabe";
+    assert_ne!(head, other);
+
+    let rec = json!({
+        "protocol_version": 1,
+        "project_revision": "42",
+        "data": {"items": [{"session_id": "SES-CONF", "state": "active"}], "current_contract_hash": CONTRACT_HASH}
+    });
+    // Conflict 1: progress.artifacts `git_commit` disagrees with progress.summary `(commit: ...)`
+    let obs_summary_conflict = json!({
+        "protocol_version": 1,
+        "project_revision": "42",
+        "data": {
+            "work_id": "W-1",
+            "observed_at_unix_ms": 1_700_000_000_000i64,
+            "execution_authorized": false,
+            "session": {"id": "SES-CONF", "state": "active"},
+            "checkpoint": {"id": "c-conf-1", "contract_matches_current": true},
+            "progress": {
+                "summary": format!("ready (commit: {other})"),
+                "artifacts": [{"label": "git_commit", "reference": head}]
+            },
+            "guidance": {"code": "resume", "action": {"note": "Continue work"}}
+        }
+    });
+    // Conflict 2: progress.artifacts `git_commit` disagrees with delivery.head_sha
+    let obs_delivery_conflict = json!({
+        "protocol_version": 1,
+        "project_revision": "42",
+        "data": {
+            "work_id": "W-1",
+            "observed_at_unix_ms": 1_700_000_000_000i64,
+            "execution_authorized": false,
+            "session": {"id": "SES-CONF", "state": "active"},
+            "checkpoint": {"id": "c-conf-2", "contract_matches_current": true},
+            "progress": {
+                "summary": "Delivered patch",
+                "artifacts": [{"label": "git_commit", "reference": head}]
+            },
+            "delivery": {
+                "contract_matches_current": true,
+                "head_sha": other
+            },
+            "guidance": {"code": "resume", "action": {"note": "Continue work"}}
+        }
+    });
+
+    let (base, _recorded, server) = spawn_scripted_server(vec![
+        MockAction::Json(200, rec.clone()),
+        MockAction::Json(200, obs_summary_conflict),
+        MockAction::Json(200, rec),
+        MockAction::Json(200, obs_delivery_conflict),
+    ]);
+    write_team_binding(dir.path(), &base, "tok_conf_123");
+    let store = open_profile_companion(dir.path());
+    store
+        .upsert_binding("codex", "cx-conf", "W-1", Some("SES-CONF"), "codex")
+        .unwrap();
+    drop(store);
+
+    for case in ["artifact-vs-summary", "artifact-vs-delivery"] {
+        let out = run_awr(dir.path(), &["team", "recover", "W-1", "--json"], &[]);
+        assert!(
+            out.status.success(),
+            "case {case}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            v["workspace_sync_status"], "clean_remote_commit_conflict",
+            "case {case}"
+        );
+        assert_eq!(
+            v["workspace_provenance"]["remote_code_synced"], false,
+            "case {case}"
+        );
+        assert_eq!(
+            v["workspace_provenance"]["head_matches_checkpoint"], false,
+            "case {case}"
+        );
+        assert_eq!(
+            v["workspace_provenance"]["remote_commit_source"], "conflicting",
+            "case {case}"
+        );
+        let note = v["workspace_provenance"]["note"].as_str().unwrap();
+        assert!(
+            note.contains(&head) && note.contains(other),
+            "case {case}: {note}"
+        );
+        let conflicts = v["workspace_provenance"]["conflicting_remote_commits"]
+            .as_array()
+            .expect("conflicting_remote_commits array");
+        assert!(conflicts.len() >= 2, "case {case}: {conflicts:?}");
+    }
+
+    server.join().unwrap();
+}
+
+#[test]
+fn team_join_persists_verified_tenant_and_project_ids_from_capabilities_and_rejects_mismatch() {
+    let dir = TempProject::new("join-trusted-ids");
+    let caps = json!({
+        "protocol": "awr-team-workstream",
+        "protocol_version": 1,
+        "command_status_query": "command.inspect",
+        "receipt_contract": {"version": 1},
+        "identity": {
+            "actor_id": "alice",
+            "client_id": "alice-cli",
+            "tenant_id": "org-trusted-9",
+            "project_id": "01M9TRUSTEDPROJ"
+        },
+        "queries": ["capabilities", "command.inspect"],
+        "commands": ["session.checkpoint"]
+    });
+    let (base, _recorded, server) = spawn_scripted_server(vec![
+        MockAction::Json(200, caps.clone()),
+        MockAction::Json(200, caps),
+    ]);
+    let join_url = format!("{base}/v1/projects/demo/mcp");
+
+    // 1. Ordinary join without --tenant-id / --project-id auto-populates both from trusted capabilities.
+    let ok_join = run_awr(
+        dir.path(),
+        &[
+            "team",
+            "join",
+            &join_url,
+            "--token-env",
+            "AWR_TEST_JOIN_TOK",
+            "--json",
+        ],
+        &[("AWR_TEST_JOIN_TOK", "tok_join_trusted_123")],
+    );
+    assert!(
+        ok_join.status.success(),
+        "join failed: {}",
+        String::from_utf8_lossy(&ok_join.stderr)
+    );
+    let binding_raw: Value =
+        serde_json::from_slice(&fs::read(dir.path().join(".awr/team-binding.json")).unwrap())
+            .unwrap();
+    assert_eq!(binding_raw["tenant_id"], "org-trusted-9");
+    assert_eq!(binding_raw["project_id"], "01M9TRUSTEDPROJ");
+    assert_eq!(binding_raw["actor_id"], "alice");
+    assert_eq!(binding_raw["client_id"], "alice-cli");
+
+    // 2. Explicit --tenant-id conflicting with verified capabilities is rejected.
+    let bad_join = run_awr(
+        dir.path(),
+        &[
+            "team",
+            "join",
+            &join_url,
+            "--tenant-id",
+            "org-wrong",
+            "--token-env",
+            "AWR_TEST_JOIN_TOK",
+            "--force",
+            "--json",
+        ],
+        &[("AWR_TEST_JOIN_TOK", "tok_join_trusted_123")],
+    );
+    assert!(!bad_join.status.success());
+    let err_text = String::from_utf8_lossy(&bad_join.stderr);
+    assert!(err_text.contains("tenant_id"), "{err_text}");
+
+    server.join().unwrap();
+}
+
+#[test]
+fn ordinary_binding_rejects_tampered_hash_other_client_and_legacy_missing_server_ids() {
+    // 1. Ordinary binding + capabilities WITH tenant_id/project_id + tampered request_hash -> REJECTED!
+    let dir_tamper = TempProject::new("ord-tamper");
+    let (base1, rec1, srv1) = spawn_scripted_server(vec![
+        MockAction::Json(200, prepare_resp("W-1", "50")),
+        MockAction::Json(200, session_inspect_resp("SES-1", "4", "50")),
+        MockAction::DropAfterRead,
+        MockAction::Json(200, caps_with_inspect()),
+        MockAction::Json(
+            200,
+            json!({
+                "protocol_version": 1,
+                "project_revision": "51",
+                "data": {
+                    "state": "committed",
+                    "epoch_matches_current": true,
+                    "ownership_matches_current": true,
+                    "replayable_by_caller": true,
+                    "receipt": {
+                        "ok": true,
+                        "request_hash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                        "op": "session.checkpoint",
+                        "request_id": "req-ord-tamper",
+                        "work_id": "W-1",
+                        "workstream_id": WS_ID,
+                        "committed_project_revision": "51"
+                    }
+                }
+            }),
+        ),
+    ]);
+    write_team_binding(dir_tamper.path(), &base1, "tok_ord_tamper");
+    let file1 = dir_tamper.path().join(".awr/team-binding.json");
+    let mut b1: Value = serde_json::from_slice(&fs::read(&file1).unwrap()).unwrap();
+    b1.as_object_mut().unwrap().remove("tenant_id");
+    b1.as_object_mut().unwrap().remove("project_id");
+    fs::write(&file1, serde_json::to_vec(&b1).unwrap()).unwrap();
+
+    let out1 = run_awr(
+        dir_tamper.path(),
+        &[
+            "team",
+            "sync-checkpoint",
+            "--work",
+            "W-1",
+            "--session",
+            "SES-1",
+            "--summary",
+            "Tamper check on ordinary binding",
+            "--next-action",
+            "Verify",
+            "--request-id",
+            "req-ord-tamper",
+            "--json",
+        ],
+        &[],
+    );
+    srv1.join().unwrap();
+    assert!(!out1.status.success());
+    let err1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(err1.contains("TeamReceiptVerificationFailed"), "{err1}");
+    assert_eq!(
+        rec1.lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p.ends_with("/command"))
+            .count(),
+        1
+    );
+    let store1 = open_profile_companion(dir_tamper.path());
+    assert_eq!(
+        store1
+            .get_outbox_entry("req-ord-tamper")
+            .unwrap()
+            .unwrap()
+            .state,
+        OutboxState::ManualCheck
+    );
+
+    // 2. Ordinary binding + legacy server capabilities WITHOUT tenant_id/project_id -> fails closed with actionable guidance!
+    let dir_legacy = TempProject::new("ord-legacy-caps");
+    let legacy_caps = json!({
+        "protocol": "awr-team-workstream",
+        "protocol_version": 1,
+        "command_status_query": "command.inspect",
+        "receipt_contract": {"version": 1},
+        "identity": {"actor_id": "alice", "client_id": "alice-cli"},
+        "queries": ["capabilities", "command.inspect", "session.inspect"],
+        "commands": ["session.checkpoint"]
+    });
+    let (base2, rec2, srv2) = spawn_scripted_server(vec![
+        MockAction::Json(200, prepare_resp("W-1", "50")),
+        MockAction::Json(200, session_inspect_resp("SES-1", "4", "50")),
+        MockAction::DropAfterRead,
+        MockAction::Json(200, legacy_caps),
+        MockAction::Json(
+            200,
+            json!({
+                "protocol_version": 1,
+                "project_revision": "51",
+                "data": {
+                    "state": "committed",
+                    "epoch_matches_current": true,
+                    "ownership_matches_current": true,
+                    "replayable_by_caller": true,
+                    "receipt": {
+                        "ok": true,
+                        "request_hash": "__PG_RECEIPT__",
+                        "op": "session.checkpoint",
+                        "request_id": "req-ord-legacy",
+                        "work_id": "W-1",
+                        "workstream_id": WS_ID,
+                        "committed_project_revision": "51"
+                    }
+                }
+            }),
+        ),
+    ]);
+    write_team_binding(dir_legacy.path(), &base2, "tok_ord_legacy");
+    let file2 = dir_legacy.path().join(".awr/team-binding.json");
+    let mut b2: Value = serde_json::from_slice(&fs::read(&file2).unwrap()).unwrap();
+    b2.as_object_mut().unwrap().remove("tenant_id");
+    b2.as_object_mut().unwrap().remove("project_id");
+    fs::write(&file2, serde_json::to_vec(&b2).unwrap()).unwrap();
+
+    let out2 = run_awr(
+        dir_legacy.path(),
+        &[
+            "team",
+            "sync-checkpoint",
+            "--work",
+            "W-1",
+            "--session",
+            "SES-1",
+            "--summary",
+            "Legacy server missing tenant/project in capabilities",
+            "--next-action",
+            "Upgrade or re-join",
+            "--request-id",
+            "req-ord-legacy",
+            "--json",
+        ],
+        &[],
+    );
+    srv2.join().unwrap();
+    assert!(!out2.status.success());
+    let err2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(err2.contains("TeamReceiptVerificationFailed"), "{err2}");
+    assert!(
+        err2.contains("cannot verify server-salted request_hash")
+            && err2.contains("awr team join --force"),
+        "{err2}"
+    );
+    assert_eq!(
+        rec2.lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p.ends_with("/command"))
+            .count(),
+        1
+    );
+    let store2 = open_profile_companion(dir_legacy.path());
+    assert_eq!(
+        store2
+            .get_outbox_entry("req-ord-legacy")
+            .unwrap()
+            .unwrap()
+            .state,
+        OutboxState::ManualCheck
+    );
 }

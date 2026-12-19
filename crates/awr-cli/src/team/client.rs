@@ -437,20 +437,20 @@ impl TeamClient {
                     .actor_id
                     .as_deref()
                     .or(self.binding_actor_id.as_deref())
-                    .or_else(|| {
-                        caps.raw
-                            .pointer("/identity/actor_id")
-                            .and_then(Value::as_str)
-                    });
+                    .or_else(|| caps_identity_field(&caps.raw, "actor_id"));
                 let expected_client = entry
                     .client_id
                     .as_deref()
                     .or(self.binding_client_id.as_deref())
-                    .or_else(|| {
-                        caps.raw
-                            .pointer("/identity/client_id")
-                            .and_then(Value::as_str)
-                    });
+                    .or_else(|| caps_identity_field(&caps.raw, "client_id"));
+                let effective_tenant = self
+                    .binding_tenant_id
+                    .as_deref()
+                    .or_else(|| caps_identity_field(&caps.raw, "tenant_id"));
+                let effective_project = self
+                    .binding_project_id
+                    .as_deref()
+                    .or_else(|| caps_identity_field(&caps.raw, "project_id"));
                 match verify_committed_inspect_receipt(
                     &inspected,
                     req_id,
@@ -461,8 +461,8 @@ impl TeamClient {
                     expected_client,
                     Some(&entry.payload_hash),
                     payload_val.as_ref(),
-                    self.binding_tenant_id.as_deref(),
-                    self.binding_project_id.as_deref(),
+                    effective_tenant,
+                    effective_project,
                 ) {
                     Ok(receipt) => {
                         let rev = extract_revision_value(&receipt)
@@ -623,16 +623,22 @@ impl TeamClient {
                 match state {
                     Some("committed") => {
                         let expected_op = cmd.get("op").and_then(Value::as_str).unwrap_or("");
-                        let expected_actor = self.binding_actor_id.as_deref().or_else(|| {
-                            caps.raw
-                                .pointer("/identity/actor_id")
-                                .and_then(Value::as_str)
-                        });
-                        let expected_client = self.binding_client_id.as_deref().or_else(|| {
-                            caps.raw
-                                .pointer("/identity/client_id")
-                                .and_then(Value::as_str)
-                        });
+                        let expected_actor = self
+                            .binding_actor_id
+                            .as_deref()
+                            .or_else(|| caps_identity_field(&caps.raw, "actor_id"));
+                        let expected_client = self
+                            .binding_client_id
+                            .as_deref()
+                            .or_else(|| caps_identity_field(&caps.raw, "client_id"));
+                        let effective_tenant = self
+                            .binding_tenant_id
+                            .as_deref()
+                            .or_else(|| caps_identity_field(&caps.raw, "tenant_id"));
+                        let effective_project = self
+                            .binding_project_id
+                            .as_deref()
+                            .or_else(|| caps_identity_field(&caps.raw, "project_id"));
                         match verify_committed_inspect_receipt(
                             &inspected,
                             rid,
@@ -643,8 +649,8 @@ impl TeamClient {
                             expected_client,
                             None,
                             Some(cmd),
-                            self.binding_tenant_id.as_deref(),
-                            self.binding_project_id.as_deref(),
+                            effective_tenant,
+                            effective_project,
                         ) {
                             Ok(receipt) => {
                                 return Ok(json!({
@@ -989,6 +995,11 @@ fn verify_committed_inspect_receipt(
             .iter()
             .any(|expected| expected.eq_ignore_ascii_case(actual_hash.trim()))
         {
+            if binding_tenant_id.is_none() || binding_project_id.is_none() {
+                return Err(format!(
+                    "cannot verify server-salted request_hash `{actual_hash}` without trusted tenant_id/project_id; run `awr team join --force` or upgrade server capabilities"
+                ));
+            }
             return Err(format!(
                 "receipt request_hash `{actual_hash}` does not match local pending command intent digest"
             ));
@@ -996,6 +1007,13 @@ fn verify_committed_inspect_receipt(
     }
 
     Ok(receipt.clone())
+}
+
+fn caps_identity_field<'a>(caps: &'a Value, field: &str) -> Option<&'a str> {
+    caps.pointer(&format!("/identity/{field}"))
+        .or_else(|| caps.get(field))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
 }
 
 pub(super) fn parse_capabilities(raw: &Value) -> TeamServerCapabilities {
