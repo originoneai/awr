@@ -155,6 +155,70 @@ async fn worker(
     Ok(())
 }
 
+async fn check_intent_freeze_in_tx(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    set: &DeliveryReadSet,
+    intent: &Intent,
+    extra_scope_paths: &[String],
+) -> PgResult<()> {
+    let (mut scope_paths, mut logical_resources) =
+        load_contract_resources_in_tx(tx, tenant, project, &auth.snapshot, &set.work_id).await?;
+    if intent.prepare.read_set.source_snapshot_id != auth.snapshot {
+        let (orig_scopes, orig_logical) = load_contract_resources_in_tx(
+            tx,
+            tenant,
+            project,
+            &intent.prepare.read_set.source_snapshot_id,
+            &set.work_id,
+        )
+        .await?;
+        scope_paths.extend(orig_scopes);
+        logical_resources.extend(orig_logical);
+    }
+    scope_paths.extend(extra_scope_paths.iter().cloned());
+    scope_paths.extend(
+        load_candidate_manifest_paths_in_tx(
+            tx,
+            tenant,
+            project,
+            &set.work_id,
+            &intent.prepare.candidate_digest,
+        )
+        .await?,
+    );
+    let target_resource = Some(intent.request.binding.target.resource.as_str());
+    check_integration_freeze_in_tx(
+        tx,
+        tenant,
+        project,
+        auth,
+        set.workstream_id,
+        &set.work_id,
+        &scope_paths,
+        &logical_resources,
+        target_resource,
+    )
+    .await?;
+    if intent.prepare.read_set.workstream_id != set.workstream_id {
+        check_integration_freeze_in_tx(
+            tx,
+            tenant,
+            project,
+            auth,
+            intent.prepare.read_set.workstream_id,
+            &set.work_id,
+            &scope_paths,
+            &logical_resources,
+            target_resource,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn release_guard(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -269,6 +333,21 @@ impl DeliverySyncStore {
             tx.commit().await?;
             return Ok(receipt);
         }
+        let (contract_scopes, contract_logical) =
+            load_contract_resources_in_tx(&tx, tenant, project, &auth.snapshot, &set.work_id)
+                .await?;
+        check_integration_freeze_in_tx(
+            &tx,
+            tenant,
+            project,
+            &auth,
+            set.workstream_id,
+            &set.work_id,
+            &contract_scopes,
+            &contract_logical,
+            None,
+        )
+        .await?;
         let eligibility = eligibility::resolve(
             &tx,
             tenant,
@@ -276,6 +355,20 @@ impl DeliverySyncStore {
             &auth,
             &request,
             crate::BindingStage::Prepare,
+        )
+        .await?;
+        let mut prepare_resources = eligibility.scope_paths.clone();
+        prepare_resources.extend(candidate_manifest_paths(&eligibility.candidate));
+        check_integration_freeze_in_tx(
+            &tx,
+            tenant,
+            project,
+            &auth,
+            set.workstream_id,
+            &set.work_id,
+            &prepare_resources,
+            &contract_logical,
+            Some(eligibility.candidate.binding.target.resource.as_str()),
         )
         .await?;
         let id = crate::tx::new_id();
@@ -359,6 +452,7 @@ impl DeliverySyncStore {
         if intent.state == "leased" && intent.lease_live {
             return Err(PgError::ClaimHeld);
         }
+        check_intent_freeze_in_tx(&tx, tenant, project, &auth, set, &intent, &[]).await?;
         let eligibility = revalidate(&tx, tenant, project, &intent).await?;
         let lease_id = crate::tx::new_id();
         let row = tx.query_one("UPDATE awr_team.delivery_integration_intents SET state='leased',lease_id=$4,
@@ -449,6 +543,7 @@ impl DeliverySyncStore {
         {
             return Err(PgError::Forbidden);
         }
+        check_intent_freeze_in_tx(&tx, tenant, project, &auth, set, &intent, &[]).await?;
         let eligibility = revalidate(&tx, tenant, project, &intent).await?;
         let receipt = auth::finish(&tx,tenant,project,&auth,set,op,&request.request_id,&request_hash,
             json!({"integration_id":request.integration_id,"state":"dispatched","lease_id":request.lease_id,
@@ -554,6 +649,16 @@ impl DeliverySyncStore {
         {
             return Err(PgError::Forbidden);
         }
+        check_intent_freeze_in_tx(
+            &tx,
+            tenant,
+            project,
+            &auth,
+            set,
+            &intent,
+            permit.scope_paths(),
+        )
+        .await?;
         let eligible = revalidate(&tx, tenant, project, &intent).await?;
         if eligible.candidate != permit.candidate || eligible.scope_paths != permit.scope_paths {
             return Err(PgError::PreconditionsChanged);

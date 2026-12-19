@@ -104,7 +104,10 @@ mod worker_scope_enforcement_pg {
             LocalGitError, LocalGitIntegrationConfig, LocalGitIntegrationReport,
             LocalGitIntegrator, local_git_integration::LocalGitAttemptOutcome,
         },
-        service::{ProjectBinding, ServiceConfig, local_git_worker::LocalGitWorkerRuntime},
+        service::{
+            ProjectBinding, ServiceConfig, delivery_sync::WorkerState,
+            local_git_worker::LocalGitWorkerRuntime,
+        },
     };
     use awr_team::{WorkContract, delivery::*};
     use awr_team_pg::*;
@@ -971,5 +974,1477 @@ mod worker_scope_enforcement_pg {
 
             runtime.shutdown().await;
         }
+    }
+
+    async fn setup_export_work_fixture(
+        repo: &git::GitFixture,
+    ) -> (integration_fixture::Fixture, DeliveryReadSet) {
+        let f = integration_fixture::setup_integration_with_candidate(Some(
+            repo.integration_candidate(),
+        ))
+        .await;
+        let row = f
+            .admin
+            .query_one(
+                "SELECT snapshot_id, contract_json FROM awr_team.work_contracts
+                 WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id='a'",
+                &[&TENANT, &PROJECT],
+            )
+            .await
+            .unwrap();
+        let snapshot_id: String = row.get(0);
+        let mut contract: WorkContract = serde_json::from_value(row.get(1)).unwrap();
+        contract.scope_paths = vec!["src/export".into()];
+        let new_hash = contract.hash().unwrap();
+        f.admin
+            .execute(
+                "UPDATE awr_team.work_contracts SET contract_json=$1, contract_hash=$2
+                 WHERE tenant_id=$3 AND project_id=$4 AND snapshot_id=$5 AND scope_id='main' AND work_id='a'",
+                &[&json!(contract), &new_hash, &TENANT, &PROJECT, &snapshot_id],
+            )
+            .await
+            .unwrap();
+        let p = prepare(&f.reads, A, "a").await;
+        let set = integration_fixture::set(&p);
+        assert_eq!(set.contract_hash, new_hash);
+        f.store
+            .configure_connector(
+                TENANT,
+                PROJECT,
+                WORKER,
+                ConfigureDeliveryConnector {
+                    request_id: "configure-local-git-freeze-test".into(),
+                    read_set: set.clone(),
+                    expected_connector_version: "1".into(),
+                    mapping: DeliveryConnectorMapping {
+                        connector_id: "git".into(),
+                        provider: "local_git".into(),
+                        resource: repo.config.resource.clone(),
+                        principal_actor_id: "integrator".into(),
+                        principal_client_id: "cli-worker".into(),
+                        fact_source: FactSource::AdapterObservation,
+                        enabled: true,
+                        source_locator: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        (f, set)
+    }
+
+    async fn unfreeze_with_receipt(
+        store: &WriteFreezeStore,
+        freeze: &WriteFreezeRecord,
+        evidence_ref: &str,
+    ) {
+        let unfrozen = store
+            .unfreeze(&UnfreezeRequest {
+                tenant_id: TENANT.into(),
+                project_id: PROJECT.into(),
+                freeze_id: freeze.freeze_id.clone(),
+                unfrozen_by_actor_id: "supervisor".into(),
+                verification_receipt: VerificationReceipt {
+                    verified_condition: freeze.release_condition.clone(),
+                    evidence_ref: evidence_ref.into(),
+                    verified_by_actor_id: "supervisor".into(),
+                    summary: Some("Verified release condition before lifting freeze".into()),
+                    evidence_digest: None,
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(unfrozen.status, FreezeStatus::Unfrozen);
+    }
+
+    #[tokio::test]
+    async fn freeze_after_prepare_blocks_direct_and_resource_mapped_worker_then_resumes_after_unfreeze_and_preserves_inspect()
+     {
+        for (follow_resource_mappings, scope_kind, target_id) in [
+            (false, FreezeScopeKind::Resource, "src/export"),
+            (true, FreezeScopeKind::Workstream, "alpha"),
+        ] {
+            let repo = git::GitFixture::integration(false);
+            let (f, set) = setup_export_work_fixture(&repo).await;
+            let freeze_store = WriteFreezeStore::from_config(f.config.clone());
+
+            let claim_id = f.selection.claim_id.clone();
+            let fence = f.selection.fence.clone();
+            let lease_version = f.selection.lease_version.clone();
+            let initial_digest = f.selection.candidate.binding.digest().unwrap();
+
+            // Verify freeze BEFORE prepare blocks new prepare_integration fail-closed.
+            let pre_freeze = freeze_store
+                .freeze(&WriteFreezeRequest {
+                    tenant_id: TENANT.into(),
+                    project_id: PROJECT.into(),
+                    scope_kind,
+                    target_id: target_id.into(),
+                    trigger_kind: FreezeTriggerKind::Manual,
+                    frozen_by_actor_id: "supervisor".into(),
+                    reason: "Freeze before prepare".into(),
+                    release_condition: "Clear before prepare".into(),
+                })
+                .await
+                .unwrap();
+            let blocked_prepare = f
+                .store
+                .prepare_integration(
+                    TENANT,
+                    PROJECT,
+                    SUPERVISOR,
+                    PrepareDeliveryIntegration {
+                        request_id: "prepare-while-frozen".into(),
+                        read_set: set.clone(),
+                        connector_id: "git".into(),
+                        connector_version: "2".into(),
+                        candidate_digest: initial_digest.clone(),
+                        selection_version: "1".into(),
+                        evidence_id: f.request.evidence_id.clone(),
+                        review_round_id: f.request.review_round_id.clone(),
+                        review_decision_id: f.request.review_decision_id.clone(),
+                        operation: IntegrationOperation::FastForward,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(blocked_prepare, Err(PgError::ProjectNotAvailable)),
+                "prepare_integration must fail closed while frozen, got {blocked_prepare:?}"
+            );
+            unfreeze_with_receipt(&freeze_store, &pre_freeze, "evidence://clear-pre-freeze").await;
+
+            // Prepare an approved clean candidate, then freeze AFTER prepare.
+            let clean_rev = commit_tree_with_files_and_optional_symlink(
+                &repo,
+                &[("src/export/retry.rs", EXPORT_RETRY_CONTENT)],
+                None,
+                "refs/heads/cand-freeze-resume",
+            );
+            let (clean_id, _) = prepare_approved_intent_for_commit(
+                &f,
+                &repo,
+                &set,
+                &claim_id,
+                &fence,
+                &lease_version,
+                "clean-resume",
+                "2",
+                "2",
+                Some(initial_digest),
+                &clean_rev,
+            )
+            .await;
+
+            let freeze = freeze_store
+                .freeze(&WriteFreezeRequest {
+                    tenant_id: TENANT.into(),
+                    project_id: PROJECT.into(),
+                    scope_kind,
+                    target_id: target_id.into(),
+                    trigger_kind: FreezeTriggerKind::Manual,
+                    frozen_by_actor_id: "supervisor".into(),
+                    reason: "Pause integration after prepare".into(),
+                    release_condition: "Supervisor signed off on candidate".into(),
+                })
+                .await
+                .unwrap();
+
+            // Schedule must mark the work and queued intent as write_frozen, and inspect_integration must succeed.
+            let scheduled = f
+                .store
+                .schedule(
+                    TENANT,
+                    PROJECT,
+                    WORKER,
+                    DeliveryScheduleQuery {
+                        work_id: "a".into(),
+                        connector_id: "git".into(),
+                        cursor: None,
+                        limit: 4,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(scheduled["write_frozen"], true);
+            assert_eq!(scheduled["integrations"][0]["write_frozen"], true);
+            let inspected_while_frozen = f
+                .store
+                .inspect_integration(TENANT, PROJECT, WORKER, "a", &clean_id)
+                .await
+                .unwrap();
+            assert_eq!(inspected_while_frozen["state"], "prepared");
+
+            // Start the real LocalGitWorker (direct or resource-mapped) while frozen.
+            let runtime = LocalGitWorkerRuntime::start(
+                &service(),
+                Some(worker_config(
+                    &repo,
+                    if follow_resource_mappings {
+                        "freeze-worker-mapped"
+                    } else {
+                        "freeze-worker-direct"
+                    },
+                    follow_resource_mappings,
+                )),
+                DeliverySyncStore::from_config(f.config.clone()),
+                |_| Some(WORKER.into()),
+            )
+            .await
+            .unwrap();
+            let monitor = runtime.monitor();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if monitor.snapshots().first().is_some_and(|s| s.polls >= 4) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .expect("worker should keep polling cleanly while task is frozen");
+            let snap = &monitor.snapshots()[0];
+            assert_eq!(snap.state, WorkerState::Running);
+            assert_eq!(snap.failure_code, None);
+            assert_eq!(
+                repo.bare(&["rev-parse", "refs/heads/main"]),
+                repo.base,
+                "frozen intent must not advance refs/heads/main (follow_resource_mappings={follow_resource_mappings})"
+            );
+            let still_prepared = f
+                .store
+                .inspect_integration(TENANT, PROJECT, WORKER, "a", &clean_id)
+                .await
+                .unwrap();
+            assert_eq!(still_prepared["state"], "prepared");
+
+            // Lift the freeze; the live worker must merge cleanly without restart.
+            unfreeze_with_receipt(&freeze_store, &freeze, "evidence://supervisor-signoff").await;
+            let confirmed = wait_intent_state(&f, &clean_id, "confirmed").await;
+            assert_eq!(
+                confirmed["confirmation"]["envelope"]["record"]["data"]["outcome"],
+                "applied"
+            );
+            assert_eq!(repo.bare(&["rev-parse", "refs/heads/main"]), clean_rev);
+
+            // Re-freezing after execution must still allow inspecting the completed integration.
+            freeze_store
+                .freeze(&WriteFreezeRequest {
+                    tenant_id: TENANT.into(),
+                    project_id: PROJECT.into(),
+                    scope_kind: FreezeScopeKind::Work,
+                    target_id: "a".into(),
+                    trigger_kind: FreezeTriggerKind::Manual,
+                    frozen_by_actor_id: "supervisor".into(),
+                    reason: "Post-merge audit freeze".into(),
+                    release_condition: "Audit finished".into(),
+                })
+                .await
+                .unwrap();
+            let inspected_post_freeze = f
+                .store
+                .inspect_integration(TENANT, PROJECT, WORKER, "a", &clean_id)
+                .await
+                .unwrap();
+            assert_eq!(inspected_post_freeze["state"], "confirmed");
+
+            runtime.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn freeze_after_lease_blocks_dispatch_and_freeze_after_dispatch_blocks_recheck_without_git_write()
+     {
+        let repo = git::GitFixture::integration(false);
+        let (f, set) = setup_export_work_fixture(&repo).await;
+        let freeze_store = WriteFreezeStore::from_config(f.config.clone());
+
+        let claim_id = f.selection.claim_id.clone();
+        let fence = f.selection.fence.clone();
+        let lease_version = f.selection.lease_version.clone();
+        let initial_digest = f.selection.candidate.binding.digest().unwrap();
+
+        let clean_rev = commit_tree_with_files_and_optional_symlink(
+            &repo,
+            &[("src/export/retry.rs", EXPORT_RETRY_CONTENT)],
+            None,
+            "refs/heads/cand-after-lease",
+        );
+        let (intent_id, _) = prepare_approved_intent_for_commit(
+            &f,
+            &repo,
+            &set,
+            &claim_id,
+            &fence,
+            &lease_version,
+            "after-lease",
+            "2",
+            "2",
+            Some(initial_digest),
+            &clean_rev,
+        )
+        .await;
+
+        // 1. Acquire a live lease BEFORE freezing.
+        let leased = f
+            .store
+            .lease_integration(
+                TENANT,
+                PROJECT,
+                WORKER,
+                LeaseDeliveryIntegration {
+                    request_id: "lease-before-freeze".into(),
+                    read_set: set.clone(),
+                    integration_id: intent_id.clone(),
+                    lease_seconds: 60,
+                },
+            )
+            .await
+            .unwrap();
+        let lease_id = leased["data"]["lease_id"].as_str().unwrap().to_owned();
+
+        // 2. Freeze AFTER lease, BEFORE dispatch.
+        let freeze_after_lease = freeze_store
+            .freeze(&WriteFreezeRequest {
+                tenant_id: TENANT.into(),
+                project_id: PROJECT.into(),
+                scope_kind: FreezeScopeKind::Work,
+                target_id: "a".into(),
+                trigger_kind: FreezeTriggerKind::Manual,
+                frozen_by_actor_id: "supervisor".into(),
+                reason: "Freeze after lease before dispatch".into(),
+                release_condition: "Verified safe to dispatch".into(),
+            })
+            .await
+            .unwrap();
+
+        let dispatch_blocked = f
+            .store
+            .dispatch_integration(
+                TENANT,
+                PROJECT,
+                WORKER,
+                DispatchDeliveryIntegration {
+                    request_id: "dispatch-while-frozen".into(),
+                    read_set: set.clone(),
+                    integration_id: intent_id.clone(),
+                    lease_id: lease_id.clone(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(dispatch_blocked, Err(PgError::ProjectNotAvailable)),
+            "dispatch_integration must reject frozen lease, got {:?}",
+            dispatch_blocked.err()
+        );
+        let view = f
+            .store
+            .inspect_integration(TENANT, PROJECT, WORKER, "a", &intent_id)
+            .await
+            .unwrap();
+        assert_eq!(view["state"], "leased");
+        assert_eq!(repo.bare(&["rev-parse", "refs/heads/main"]), repo.base);
+
+        // 3. Unfreeze so dispatch issues the unique permit, then freeze AGAIN right before recheck_integration!
+        unfreeze_with_receipt(&freeze_store, &freeze_after_lease, "evidence://dispatch-ok").await;
+        let dispatched = f
+            .store
+            .dispatch_integration(
+                TENANT,
+                PROJECT,
+                WORKER,
+                DispatchDeliveryIntegration {
+                    request_id: "dispatch-after-unfreeze".into(),
+                    read_set: set.clone(),
+                    integration_id: intent_id.clone(),
+                    lease_id: lease_id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let permit = dispatched
+            .permit
+            .expect("first dispatch after unfreeze must yield one permit");
+
+        let _freeze_after_dispatch = freeze_store
+            .freeze(&WriteFreezeRequest {
+                tenant_id: TENANT.into(),
+                project_id: PROJECT.into(),
+                scope_kind: FreezeScopeKind::Work,
+                target_id: "a".into(),
+                trigger_kind: FreezeTriggerKind::Manual,
+                frozen_by_actor_id: "supervisor".into(),
+                reason: "Freeze after dispatch before git update-ref".into(),
+                release_condition: "Operator re-audit complete".into(),
+            })
+            .await
+            .unwrap();
+
+        // Direct recheck_integration fails closed with ProjectNotAvailable.
+        let recheck = f
+            .store
+            .recheck_integration(TENANT, PROJECT, WORKER, &permit)
+            .await;
+        assert!(
+            matches!(recheck, Err(PgError::ProjectNotAvailable)),
+            "recheck_integration must reject frozen permit, got {recheck:?}"
+        );
+
+        // LocalGitIntegrator::execute_permit must abort BEFORE git update-ref and record NotStarted.
+        let integrator = LocalGitIntegrator::open(LocalGitIntegrationConfig {
+            enabled: true,
+            repository: repo.config.clone(),
+        })
+        .await
+        .unwrap()
+        .with_scope_paths(vec!["src/export".into()]);
+        let snapshot = integrator
+            .execute_permit(&f.store, WORKER, permit, "freeze-recheck-probe")
+            .await
+            .unwrap();
+        assert_eq!(snapshot.report.outcome, IntegrationOutcome::Rejected);
+        assert!(matches!(
+            snapshot.report.command_outcome,
+            Some(LocalGitAttemptOutcome::NotStarted {
+                diagnostic: LocalGitError::AuthorizationUnavailable
+            })
+        ));
+        assert_eq!(
+            repo.bare(&["rev-parse", "refs/heads/main"]),
+            repo.base,
+            "freeze at recheck boundary must NEVER advance refs/heads/main"
+        );
+
+        // Reconciliation and inspection of the already-dispatched attempt must still work while frozen
+        // and release the target guard cleanly.
+        let reconciled = integrator
+            .reconcile_original_current(&f.store, WORKER, &intent_id)
+            .await
+            .unwrap();
+        assert_eq!(reconciled["integration"]["data"]["state"], "rejected");
+        assert_eq!(f.guards().await, 0);
+        let inspected = f
+            .store
+            .inspect_integration(TENANT, PROJECT, WORKER, "a", &intent_id)
+            .await
+            .unwrap();
+        assert_eq!(inspected["state"], "rejected");
+    }
+
+    #[tokio::test]
+    async fn unfreeze_after_contract_or_candidate_change_blocks_stale_intent_and_merges_fresh_intent()
+     {
+        let repo = git::GitFixture::integration(false);
+        let (f, set_v1) = setup_export_work_fixture(&repo).await;
+        let freeze_store = WriteFreezeStore::from_config(f.config.clone());
+
+        let claim_id = f.selection.claim_id.clone();
+        let fence = f.selection.fence.clone();
+        let lease_version = f.selection.lease_version.clone();
+        let initial_digest = f.selection.candidate.binding.digest().unwrap();
+
+        let rev_v1 = commit_tree_with_files_and_optional_symlink(
+            &repo,
+            &[("src/export/retry.rs", EXPORT_RETRY_CONTENT)],
+            None,
+            "refs/heads/cand-v1",
+        );
+        let (stale_id, stale_digest) = prepare_approved_intent_for_commit(
+            &f,
+            &repo,
+            &set_v1,
+            &claim_id,
+            &fence,
+            &lease_version,
+            "v1",
+            "2",
+            "2",
+            Some(initial_digest),
+            &rev_v1,
+        )
+        .await;
+
+        let freeze = freeze_store
+            .freeze(&WriteFreezeRequest {
+                tenant_id: TENANT.into(),
+                project_id: PROJECT.into(),
+                scope_kind: FreezeScopeKind::Work,
+                target_id: "a".into(),
+                trigger_kind: FreezeTriggerKind::Manual,
+                frozen_by_actor_id: "supervisor".into(),
+                reason: "Freeze while revision is superseded".into(),
+                release_condition: "Replacement revision verified".into(),
+            })
+            .await
+            .unwrap();
+
+        // Unfreeze, then advance the selection to a newer candidate V2 before the worker runs.
+        unfreeze_with_receipt(&freeze_store, &freeze, "evidence://replacement-ready").await;
+
+        let rev_v2 = commit_tree_with_files_and_optional_symlink(
+            &repo,
+            &[(
+                "src/export/retry.rs",
+                b"pub fn retry_export() -> bool { /* v2 */ true }\n",
+            )],
+            None,
+            "refs/heads/cand-v2",
+        );
+        let candidate_v2 = {
+            let bytes_v2 = b"pub fn retry_export() -> bool { /* v2 */ true }\n";
+            let manifest = ArtifactManifest {
+                entries: vec![ArtifactEntry {
+                    artifact_id: "export-retry".into(),
+                    sha256: git::sha(bytes_v2),
+                    byte_length: bytes_v2.len().to_string(),
+                    locator: "git-blob:src/export/retry.rs".into(),
+                }],
+            };
+            serde_json::from_value::<DeliveryCandidate>(json!({
+                "binding": {
+                    "tenant_id": TENANT,
+                    "project_id": PROJECT,
+                    "scope_id": "main",
+                    "workstream_id": set_v1.workstream_id,
+                    "work_id": "a",
+                    "candidate_id": "export-candidate",
+                    "candidate_version": "3",
+                    "contract_hash": set_v1.contract_hash,
+                    "manifest_digest": manifest.digest().unwrap(),
+                    "source_revision": {
+                        "resource": repo.config.resource,
+                        "format": repo.format,
+                        "value": rev_v2
+                    },
+                    "required_checks": ["report"],
+                    "target": {
+                        "resource": repo.config.resource,
+                        "reference": repo.config.target_reference,
+                        "precondition": {
+                            "kind": "exact",
+                            "revision": {
+                                "resource": repo.config.resource,
+                                "format": repo.format,
+                                "value": repo.base
+                            }
+                        }
+                    }
+                },
+                "manifest": manifest
+            }))
+            .unwrap()
+        };
+        let digest_v2 = candidate_v2.binding.digest().unwrap();
+        f.store
+            .select_candidate(
+                TENANT,
+                PROJECT,
+                A,
+                SelectDeliveryCandidate {
+                    request_id: "select-v2-after-unfreeze".into(),
+                    read_set: set_v1.clone(),
+                    expected_selected_digest: Some(stale_digest),
+                    session_id: "session-a".into(),
+                    claim_id: claim_id.clone(),
+                    fence: fence.clone(),
+                    lease_version: lease_version.clone(),
+                    candidate: candidate_v2.clone(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Attempting to lease the stale pre-freeze intent must fail with PreconditionsChanged.
+        let stale_lease = f
+            .store
+            .lease_integration(
+                TENANT,
+                PROJECT,
+                WORKER,
+                LeaseDeliveryIntegration {
+                    request_id: "lease-stale-after-unfreeze".into(),
+                    read_set: set_v1.clone(),
+                    integration_id: stale_id.clone(),
+                    lease_seconds: 30,
+                },
+            )
+            .await;
+        assert!(
+            matches!(stale_lease, Err(PgError::PreconditionsChanged)),
+            "stale intent must be rejected with PreconditionsChanged after unfreeze + version change, got {stale_lease:?}"
+        );
+        assert_eq!(repo.bare(&["rev-parse", "refs/heads/main"]), repo.base);
+
+        // Withdraw stale intent, prepare fresh intent for V2, and verify the real worker merges V2.
+        f.store
+            .reject_prepared_integration(
+                TENANT,
+                PROJECT,
+                SUPERVISOR,
+                RejectPreparedDeliveryIntegration {
+                    request_id: "reject-stale-v1".into(),
+                    read_set: set_v1.clone(),
+                    integration_id: stale_id,
+                    reason: "Superseded by v2 after unfreeze".into(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Re-execute/review/verify V2 and prepare a fresh intent.
+        let bytes_v2 = b"pub fn retry_export() -> bool { /* v2 */ true }\n";
+        let exec = integration_fixture::run(
+            &f.reads,
+            A,
+            "exec-prep-v2",
+            "execution.prepare",
+            json!({
+                "session_id": "session-a",
+                "expected_session_version": "1",
+                "claim_id": claim_id,
+                "expected_fence": fence,
+                "expected_lease_version": lease_version,
+                "expected_work_version": prepare(&f.reads, A, "a").await["data"]["runtime"]["work_version"],
+                "input_digest": INPUT,
+                "declared_scope": ["src/export"]
+            }),
+        )
+        .await;
+        let started = integration_fixture::run(
+            &f.reads,
+            A,
+            "exec-start-v2",
+            "execution.start",
+            json!({
+                "session_id": "session-a",
+                "expected_session_version": "1",
+                "execution_id": exec["execution_id"],
+                "expected_execution_version": exec["execution_version"],
+                "claim_id": claim_id,
+                "expected_fence": fence,
+                "expected_lease_version": lease_version,
+                "expected_work_version": prepare(&f.reads, A, "a").await["data"]["runtime"]["work_version"],
+                "execution_mode": "caller_managed"
+            }),
+        )
+        .await;
+        let artifact_sha_v2 = git::sha(bytes_v2);
+        integration_fixture::run(
+            &f.reads,
+            A,
+            "exec-report-v2",
+            "execution.report",
+            json!({
+                "session_id": "session-a",
+                "expected_session_version": "1",
+                "execution_id": exec["execution_id"],
+                "expected_execution_version": started["execution_version"],
+                "outcome": "succeeded",
+                "output_digest": artifact_sha_v2,
+                "observed_paths": ["src/export/retry.rs"],
+                "note": "Reported v2 export fix.",
+                "workspace_settlement": {
+                    "workspace_id": "synthetic-workspace-a",
+                    "input_digest": INPUT,
+                    "environment_digest": "c".repeat(64),
+                    "claim_id": claim_id,
+                    "expected_fence": fence,
+                    "expected_lease_version": lease_version,
+                    "executor_stopped": true,
+                    "no_external_effects": true
+                }
+            }),
+        )
+        .await;
+        let evidence = integration_fixture::run(
+            &f.reads,
+            A,
+            "evidence-v2",
+            "evidence.submit",
+            json!({
+                "session_id": "session-a",
+                "expected_session_version": "1",
+                "artifact_text": std::str::from_utf8(bytes_v2).unwrap(),
+                "input_digest": INPUT,
+                "execution_id": exec["execution_id"],
+                "dirty_tree": false,
+                "payload": {
+                    "passed": true,
+                    "output_digest": artifact_sha_v2,
+                    "delivery_candidate_digest": digest_v2
+                }
+            }),
+        )
+        .await;
+        let round = integration_fixture::run(
+            &f.reads,
+            A,
+            "review-open-v2",
+            "review.open",
+            json!({
+                "session_id": "session-a",
+                "expected_session_version": "1",
+                "evidence_id": evidence["evidence_id"]
+            }),
+        )
+        .await;
+        let decision = integration_fixture::run(
+            &f.reads,
+            REVIEWER,
+            "review-approve-v2",
+            "review.decide",
+            json!({
+                "session_id": "session-reviewer",
+                "expected_session_version": "1",
+                "round_id": round["round_id"],
+                "decision": "approve",
+                "reason": "Approved fresh v2 candidate after unfreeze."
+            }),
+        )
+        .await;
+        let inspection = f
+            .store
+            .reserve_inspection(
+                TENANT,
+                PROJECT,
+                WORKER,
+                ReserveDeliveryInspection {
+                    request_id: "reserve-v2".into(),
+                    read_set: set_v1.clone(),
+                    connector_id: "git".into(),
+                    connector_version: "2".into(),
+                    candidate_digest: digest_v2.clone(),
+                    lease_seconds: 60,
+                },
+            )
+            .await
+            .unwrap();
+        f.store
+            .ingest_facts(
+                TENANT,
+                PROJECT,
+                WORKER,
+                IngestDeliveryFacts {
+                    request_id: "ingest-v2".into(),
+                    read_set: set_v1.clone(),
+                    connector_id: "git".into(),
+                    inspection_id: inspection["data"]["inspection_id"].as_str().unwrap().into(),
+                    event_id: "check-v2".into(),
+                    records: vec![DeliveryEnvelope {
+                        protocol: DELIVERY_PROTOCOL.into(),
+                        protocol_version: DELIVERY_PROTOCOL_VERSION,
+                        record: DeliveryRecord::Verification(VerificationRun {
+                            binding: candidate_v2.binding.clone(),
+                            run_id: "run-v2".into(),
+                            check: "report".into(),
+                            outcome: VerificationOutcome::Passed,
+                            result_artifact: Some(candidate_v2.manifest.entries[0].clone()),
+                            provenance: FactProvenance {
+                                source: FactSource::AdapterObservation,
+                                reference: "fixture://check/v2".into(),
+                                observed_at_unix_ms: None,
+                                recorded_at_unix_ms: 1,
+                            },
+                        }),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        let fresh_prepared = f
+            .store
+            .prepare_integration(
+                TENANT,
+                PROJECT,
+                SUPERVISOR,
+                PrepareDeliveryIntegration {
+                    request_id: "prepare-fresh-v2".into(),
+                    read_set: set_v1.clone(),
+                    connector_id: "git".into(),
+                    connector_version: "2".into(),
+                    candidate_digest: digest_v2,
+                    selection_version: "3".into(),
+                    evidence_id: evidence["evidence_id"].as_str().unwrap().into(),
+                    review_round_id: round["round_id"].as_str().unwrap().into(),
+                    review_decision_id: decision["decision_id"].as_str().unwrap().into(),
+                    operation: IntegrationOperation::FastForward,
+                },
+            )
+            .await
+            .unwrap();
+        let fresh_id = fresh_prepared["data"]["integration_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let runtime = LocalGitWorkerRuntime::start(
+            &service(),
+            Some(worker_config(&repo, "unfreeze-fresh-worker", false)),
+            DeliverySyncStore::from_config(f.config.clone()),
+            |_| Some(WORKER.into()),
+        )
+        .await
+        .unwrap();
+        let confirmed = wait_intent_state(&f, &fresh_id, "confirmed").await;
+        assert_eq!(
+            confirmed["confirmation"]["envelope"]["record"]["data"]["outcome"],
+            "applied"
+        );
+        assert_eq!(repo.bare(&["rev-parse", "refs/heads/main"]), rev_v2);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unrelated_unfrozen_sibling_task_advances_while_frozen_task_stays_paused() {
+        let repo_a = git::GitFixture::integration(false);
+        let mut repo_b = git::GitFixture::integration(false);
+        repo_b.config.resource = "local-git://fixture-sibling-b".into();
+        let (f, set_a) = setup_export_work_fixture(&repo_a).await;
+
+        // Provision work item "b-private" (workstream 2 = "private-beta") with its own scope_paths,
+        // write grants, claim, candidate, execution, review, and local_git connector to repo_b.
+        let ws_b = awr_core::Id::from(2);
+        let row_b = f
+            .admin
+            .query_one(
+                "SELECT snapshot_id, contract_json FROM awr_team.work_contracts
+                 WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id='b-private'",
+                &[&TENANT, &PROJECT],
+            )
+            .await
+            .unwrap();
+        let snapshot_id: String = row_b.get(0);
+        let contract_a: WorkContract = serde_json::from_value(
+            prepare(&f.reads, A, "a").await["data"]["published_contract"].clone(),
+        )
+        .unwrap();
+        let mut contract_b: WorkContract = serde_json::from_value(row_b.get(1)).unwrap();
+        contract_b.codec = contract_a.codec;
+        contract_b.completion_policy = contract_a.completion_policy;
+        contract_b.execution_settlement = Some(awr_team::ExecutionSettlementPolicy {
+            mode: awr_team::ExecutionSettlementMode::IndependentWorkspaceV1,
+            workspace_id: "synthetic-workspace-b".into(),
+        });
+        contract_b.scope_paths = vec!["src/billing".into()];
+        let hash_b = contract_b.hash().unwrap();
+        f.admin
+            .execute(
+                "UPDATE awr_team.work_contracts SET contract_json=$1, contract_hash=$2
+                 WHERE tenant_id=$3 AND project_id=$4 AND snapshot_id=$5 AND scope_id='main' AND work_id='b-private'",
+                &[&json!(contract_b), &hash_b, &TENANT, &PROJECT, &snapshot_id],
+            )
+            .await
+            .unwrap();
+        for (actor, client, can_manage) in [
+            ("agent", "cli-a", false),
+            ("reviewer", "cli-reviewer", false),
+            ("supervisor", "cli-supervisor", false),
+            ("integrator", "cli-worker", true),
+        ] {
+            f.admin
+                .execute(
+                    "INSERT INTO awr_team.workstream_grants
+                        (tenant_id,project_id,actor_id,client_id,workstream_id,authority_version,can_read,can_write,can_manage)
+                     VALUES($1,$2,$3,$4,$5,1,true,true,$6)
+                     ON CONFLICT (tenant_id,project_id,actor_id,client_id,workstream_id)
+                     DO UPDATE SET can_read=true,can_write=true,can_manage=$6,grant_version=workstream_grants.grant_version+1",
+                    &[&TENANT, &PROJECT, &actor, &client, &ws_b.to_string(), &can_manage],
+                )
+                .await
+                .unwrap();
+        }
+        // Start a separate executor session for "b-private" using a distinct actor/client?
+        // Actually reuse actor "agent" on a separate parallel channel or release/start session on "b-private"
+        // by provisioning a dedicated developer agent "agent-b" so "a"'s active claim stays untouched.
+        let token_b =
+            "awr1.worker-b.dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        f.admin
+            .execute(
+                "INSERT INTO awr_team.actors(tenant_id,id,kind,display_name,status)
+                 VALUES($1,'agent-b','agent','Worker B','active')",
+                &[&TENANT],
+            )
+            .await
+            .unwrap();
+        f.admin
+            .execute(
+                "INSERT INTO awr_team.project_memberships(tenant_id,project_id,actor_id,role)
+                 VALUES($1,$2,'agent-b','developer')",
+                &[&TENANT, &PROJECT],
+            )
+            .await
+            .unwrap();
+        f.admin
+            .execute(
+                "INSERT INTO awr_team.credentials(tenant_id,id,actor_id,client_id,secret_hash)
+                 VALUES($1,'worker-b','agent-b','cli-b-agent',$2)",
+                &[&TENANT, &workstream_credential_hash(token_b).unwrap()],
+            )
+            .await
+            .unwrap();
+        f.admin
+            .execute(
+                "INSERT INTO awr_team.workstream_grants
+                    (tenant_id,project_id,actor_id,client_id,workstream_id,authority_version,can_read,can_write,can_manage)
+                 VALUES($1,$2,'agent-b','cli-b-agent',$3,1,true,true,false)",
+                &[&TENANT, &PROJECT, &ws_b.to_string()],
+            )
+            .await
+            .unwrap();
+        f.admin
+            .execute(
+                "INSERT INTO awr_team.person_agent_bindings(tenant_id,project_id,id,person_id,agent_id,status)
+                 VALUES($1,$2,'bind-agent-b','member-a','agent-b','active')",
+                &[&TENANT, &PROJECT],
+            )
+            .await
+            .unwrap();
+        let auth_store = AuthorizationStore::from_config(f.config.clone());
+        for (actor, client, member, binding, actions) in [
+            (
+                "agent-b",
+                "cli-b-agent",
+                "member-a",
+                "bind-agent-b",
+                vec![
+                    awr_core::AuthorizedAction::Inspect,
+                    awr_core::AuthorizedAction::StartWork,
+                    awr_core::AuthorizedAction::ClaimCoordination,
+                ],
+            ),
+            (
+                "reviewer",
+                "cli-reviewer",
+                "member-b",
+                "bind-reviewer",
+                vec![
+                    awr_core::AuthorizedAction::Inspect,
+                    awr_core::AuthorizedAction::StartWork,
+                    awr_core::AuthorizedAction::Review,
+                ],
+            ),
+            (
+                "supervisor",
+                "cli-supervisor",
+                "member-supervisor",
+                "bind-supervisor",
+                vec![
+                    awr_core::AuthorizedAction::Inspect,
+                    awr_core::AuthorizedAction::FinalizeDelivery,
+                ],
+            ),
+        ] {
+            auth_store
+                .issue(
+                    TENANT,
+                    PROJECT,
+                    &awr_core::IssueAuthorizationRequest {
+                        request_key: format!("grant-ws2-{actor}"),
+                        authorization: awr_core::AgentAuthorization {
+                            id: format!("grant-ws2-{actor}"),
+                            authorizer_person_id: awr_core::PersonId::new(member).unwrap(),
+                            responsible_person_id: awr_core::PersonId::new(member).unwrap(),
+                            subject_kind: awr_core::ExecutionSubjectKind::Agent,
+                            subject_id: actor.into(),
+                            client_id: client.into(),
+                            session_id: None,
+                            model_id: None,
+                            scope: awr_core::AuthorizationScope::Workstream {
+                                project_id: PROJECT.into(),
+                                workstream_id: ws_b.to_string(),
+                            },
+                            actions: actions.into_iter().collect(),
+                            expires_at_ms: None,
+                            status: awr_core::AuthorizationStatus::Active,
+                            revoked_at_ms: None,
+                            revoked_by: None,
+                            verifiable_capabilities: vec![],
+                            self_reported_skill_hints: vec![],
+                            parent_authorization_id: None,
+                            maintainer_person_id: None,
+                            created_at_ms: 1000,
+                            binding_id: Some(binding.into()),
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        f.admin
+            .execute(
+                "INSERT INTO awr_team.sessions
+                    (tenant_id,project_id,id,scope_id,work_id,actor_id,client_id,conversation_id,state,workstream_id,ownership_version)
+                 VALUES($1,$2,'session-b-private','main','b-private','agent-b','cli-b-agent','conv-b','active',$3,1)",
+                &[&TENANT, &PROJECT, &ws_b.to_string()],
+            )
+            .await
+            .unwrap();
+
+        let p_b = prepare(&f.reads, token_b, "b-private").await;
+        let set_b: DeliveryReadSet = serde_json::from_value(json!({
+            "work_id": "b-private",
+            "workstream_id": p_b["workstream_id"],
+            "coordinator_epoch": p_b["coordinator_epoch"],
+            "source_snapshot_id": p_b["source_snapshot_id"],
+            "authority_version": p_b["authority_version"],
+            "ownership_version": p_b["data"]["ownership_version"],
+            "contract_hash": p_b["data"]["contract_hash"]
+        }))
+        .unwrap();
+        f.store
+            .configure_connector(
+                TENANT,
+                PROJECT,
+                WORKER,
+                ConfigureDeliveryConnector {
+                    request_id: "configure-local-git-b".into(),
+                    read_set: set_b.clone(),
+                    expected_connector_version: "0".into(),
+                    mapping: DeliveryConnectorMapping {
+                        connector_id: "git-b".into(),
+                        provider: "local_git".into(),
+                        resource: repo_b.config.resource.clone(),
+                        principal_actor_id: "integrator".into(),
+                        principal_client_id: "cli-worker".into(),
+                        fact_source: FactSource::AdapterObservation,
+                        enabled: true,
+                        source_locator: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+
+        // Prepare approved intent for frozen task "a" (repo_a).
+        let rev_a = commit_tree_with_files_and_optional_symlink(
+            &repo_a,
+            &[("src/export/retry.rs", EXPORT_RETRY_CONTENT)],
+            None,
+            "refs/heads/cand-a-frozen",
+        );
+        let (intent_a, _) = prepare_approved_intent_for_commit(
+            &f,
+            &repo_a,
+            &set_a,
+            &f.selection.claim_id,
+            &f.selection.fence,
+            &f.selection.lease_version,
+            "sibling-a",
+            "2",
+            "2",
+            Some(f.selection.candidate.binding.digest().unwrap()),
+            &rev_a,
+        )
+        .await;
+
+        // Claim, execute, review, verify, and prepare approved intent for unfrozen task "b-private" (repo_b).
+        let cmd_store = WorkstreamCommandStore::from_config(f.config.clone());
+        let claimed_b = cmd_store
+            .execute(
+                TENANT,
+                PROJECT,
+                token_b,
+                command(
+                    &prepare(&f.reads, token_b, "b-private").await,
+                    "claim-b",
+                    "task.claim_available",
+                    json!({
+                        "session_id": "session-b-private",
+                        "expected_session_version": "1",
+                        "expected_responsibility_version": "0",
+                        "expected_work_version": "0",
+                        "ttl_seconds": 3600
+                    }),
+                ),
+            )
+            .await
+            .unwrap()["receipt"]["data"]
+            .clone();
+        let claim_b = claimed_b["claim_id"].as_str().unwrap().to_owned();
+        let fence_b = claimed_b["fence"].as_str().unwrap().to_owned();
+        let lease_b = claimed_b["lease_version"].as_str().unwrap().to_owned();
+
+        let billing_bytes = b"pub fn invoice_total() -> u64 { 42 }\n";
+        let rev_b = commit_tree_with_files_and_optional_symlink(
+            &repo_b,
+            &[("src/billing/invoice.rs", billing_bytes)],
+            None,
+            "refs/heads/cand-b-clean",
+        );
+        let manifest_b = ArtifactManifest {
+            entries: vec![ArtifactEntry {
+                artifact_id: "billing-invoice".into(),
+                sha256: git::sha(billing_bytes),
+                byte_length: billing_bytes.len().to_string(),
+                locator: "git-blob:src/billing/invoice.rs".into(),
+            }],
+        };
+        let candidate_b: DeliveryCandidate = serde_json::from_value(json!({
+            "binding": {
+                "tenant_id": TENANT,
+                "project_id": PROJECT,
+                "scope_id": "main",
+                "workstream_id": set_b.workstream_id,
+                "work_id": "b-private",
+                "candidate_id": "billing-candidate",
+                "candidate_version": "1",
+                "contract_hash": set_b.contract_hash,
+                "manifest_digest": manifest_b.digest().unwrap(),
+                "source_revision": {
+                    "resource": repo_b.config.resource,
+                    "format": repo_b.format,
+                    "value": rev_b
+                },
+                "required_checks": ["report"],
+                "target": {
+                    "resource": repo_b.config.resource,
+                    "reference": repo_b.config.target_reference,
+                    "precondition": {
+                        "kind": "exact",
+                        "revision": {
+                            "resource": repo_b.config.resource,
+                            "format": repo_b.format,
+                            "value": repo_b.base
+                        }
+                    }
+                }
+            },
+            "manifest": manifest_b
+        }))
+        .unwrap();
+        let digest_b = candidate_b.binding.digest().unwrap();
+        f.store
+            .select_candidate(
+                TENANT,
+                PROJECT,
+                token_b,
+                SelectDeliveryCandidate {
+                    request_id: "select-b".into(),
+                    read_set: set_b.clone(),
+                    expected_selected_digest: None,
+                    session_id: "session-b-private".into(),
+                    claim_id: claim_b.clone(),
+                    fence: fence_b.clone(),
+                    lease_version: lease_b.clone(),
+                    candidate: candidate_b.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let exec_b = cmd_store
+            .execute(
+                TENANT,
+                PROJECT,
+                token_b,
+                command(
+                    &prepare(&f.reads, token_b, "b-private").await,
+                    "exec-prep-b",
+                    "execution.prepare",
+                    json!({
+                        "session_id": "session-b-private",
+                        "expected_session_version": "1",
+                        "claim_id": claim_b,
+                        "expected_fence": fence_b,
+                        "expected_lease_version": lease_b,
+                        "expected_work_version": prepare(&f.reads, token_b, "b-private").await["data"]["runtime"]["work_version"],
+                        "input_digest": INPUT,
+                        "declared_scope": ["src/billing"]
+                    }),
+                ),
+            )
+            .await
+            .unwrap()["receipt"]["data"]
+            .clone();
+        let started_b = cmd_store
+            .execute(
+                TENANT,
+                PROJECT,
+                token_b,
+                command(
+                    &prepare(&f.reads, token_b, "b-private").await,
+                    "exec-start-b",
+                    "execution.start",
+                    json!({
+                        "session_id": "session-b-private",
+                        "expected_session_version": "1",
+                        "execution_id": exec_b["execution_id"],
+                        "expected_execution_version": exec_b["execution_version"],
+                        "claim_id": claim_b,
+                        "expected_fence": fence_b,
+                        "expected_lease_version": lease_b,
+                        "expected_work_version": prepare(&f.reads, token_b, "b-private").await["data"]["runtime"]["work_version"],
+                        "execution_mode": "caller_managed"
+                    }),
+                ),
+            )
+            .await
+            .unwrap()["receipt"]["data"]
+            .clone();
+        let sha_b = git::sha(billing_bytes);
+        cmd_store
+            .execute(
+                TENANT,
+                PROJECT,
+                token_b,
+                command(
+                    &prepare(&f.reads, token_b, "b-private").await,
+                    "exec-report-b",
+                    "execution.report",
+                    json!({
+                        "session_id": "session-b-private",
+                        "expected_session_version": "1",
+                        "execution_id": exec_b["execution_id"],
+                        "expected_execution_version": started_b["execution_version"],
+                        "outcome": "succeeded",
+                        "output_digest": sha_b,
+                        "observed_paths": ["src/billing/invoice.rs"],
+                        "note": "Billing change verified.",
+                        "workspace_settlement": {
+                            "workspace_id": "synthetic-workspace-b",
+                            "input_digest": INPUT,
+                            "environment_digest": "c".repeat(64),
+                            "claim_id": claim_b,
+                            "expected_fence": fence_b,
+                            "expected_lease_version": lease_b,
+                            "executor_stopped": true,
+                            "no_external_effects": true
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        let ev_b = cmd_store
+            .execute(
+                TENANT,
+                PROJECT,
+                token_b,
+                command(
+                    &prepare(&f.reads, token_b, "b-private").await,
+                    "evidence-b",
+                    "evidence.submit",
+                    json!({
+                        "session_id": "session-b-private",
+                        "expected_session_version": "1",
+                        "artifact_text": std::str::from_utf8(billing_bytes).unwrap(),
+                        "input_digest": INPUT,
+                        "execution_id": exec_b["execution_id"],
+                        "dirty_tree": false,
+                        "payload": {
+                            "passed": true,
+                            "output_digest": sha_b,
+                            "delivery_candidate_digest": digest_b
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap()["receipt"]["data"]
+            .clone();
+        let round_b = cmd_store
+            .execute(
+                TENANT,
+                PROJECT,
+                token_b,
+                command(
+                    &prepare(&f.reads, token_b, "b-private").await,
+                    "review-open-b",
+                    "review.open",
+                    json!({
+                        "session_id": "session-b-private",
+                        "expected_session_version": "1",
+                        "evidence_id": ev_b["evidence_id"]
+                    }),
+                ),
+            )
+            .await
+            .unwrap()["receipt"]["data"]
+            .clone();
+        f.admin
+            .execute(
+                "INSERT INTO awr_team.sessions
+                    (tenant_id,project_id,id,scope_id,work_id,actor_id,client_id,conversation_id,state,workstream_id,ownership_version)
+                 VALUES($1,$2,'session-reviewer-b','main','b-private','reviewer','cli-reviewer','conv-reviewer-b','active',$3,1)",
+                &[&TENANT, &PROJECT, &ws_b.to_string()],
+            )
+            .await
+            .unwrap();
+        let decision_b = cmd_store
+            .execute(
+                TENANT,
+                PROJECT,
+                REVIEWER,
+                command(
+                    &prepare(&f.reads, REVIEWER, "b-private").await,
+                    "review-approve-b",
+                    "review.decide",
+                    json!({
+                        "session_id": "session-reviewer-b",
+                        "expected_session_version": "1",
+                        "round_id": round_b["round_id"],
+                        "decision": "approve",
+                        "reason": "Approved unrelated billing task."
+                    }),
+                ),
+            )
+            .await
+            .unwrap()["receipt"]["data"]
+            .clone();
+        let insp_b = f
+            .store
+            .reserve_inspection(
+                TENANT,
+                PROJECT,
+                WORKER,
+                ReserveDeliveryInspection {
+                    request_id: "reserve-b".into(),
+                    read_set: set_b.clone(),
+                    connector_id: "git-b".into(),
+                    connector_version: "1".into(),
+                    candidate_digest: digest_b.clone(),
+                    lease_seconds: 60,
+                },
+            )
+            .await
+            .unwrap();
+        f.store
+            .ingest_facts(
+                TENANT,
+                PROJECT,
+                WORKER,
+                IngestDeliveryFacts {
+                    request_id: "ingest-b".into(),
+                    read_set: set_b.clone(),
+                    connector_id: "git-b".into(),
+                    inspection_id: insp_b["data"]["inspection_id"].as_str().unwrap().into(),
+                    event_id: "check-b".into(),
+                    records: vec![DeliveryEnvelope {
+                        protocol: DELIVERY_PROTOCOL.into(),
+                        protocol_version: DELIVERY_PROTOCOL_VERSION,
+                        record: DeliveryRecord::Verification(VerificationRun {
+                            binding: candidate_b.binding.clone(),
+                            run_id: "run-b".into(),
+                            check: "report".into(),
+                            outcome: VerificationOutcome::Passed,
+                            result_artifact: Some(candidate_b.manifest.entries[0].clone()),
+                            provenance: FactProvenance {
+                                source: FactSource::AdapterObservation,
+                                reference: "fixture://check/b".into(),
+                                observed_at_unix_ms: None,
+                                recorded_at_unix_ms: 1,
+                            },
+                        }),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        let prepared_b = f
+            .store
+            .prepare_integration(
+                TENANT,
+                PROJECT,
+                SUPERVISOR,
+                PrepareDeliveryIntegration {
+                    request_id: "prepare-b".into(),
+                    read_set: set_b.clone(),
+                    connector_id: "git-b".into(),
+                    connector_version: "1".into(),
+                    candidate_digest: digest_b,
+                    selection_version: "1".into(),
+                    evidence_id: ev_b["evidence_id"].as_str().unwrap().into(),
+                    review_round_id: round_b["round_id"].as_str().unwrap().into(),
+                    review_decision_id: decision_b["decision_id"].as_str().unwrap().into(),
+                    operation: IntegrationOperation::FastForward,
+                },
+            )
+            .await
+            .unwrap();
+        let intent_b = prepared_b["data"]["integration_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Freeze ONLY work item "a" (leaving sibling "b-private" unfrozen).
+        WriteFreezeStore::from_config(f.config.clone())
+            .freeze(&WriteFreezeRequest {
+                tenant_id: TENANT.into(),
+                project_id: PROJECT.into(),
+                scope_kind: FreezeScopeKind::Work,
+                target_id: "a".into(),
+                trigger_kind: FreezeTriggerKind::Manual,
+                frozen_by_actor_id: "supervisor".into(),
+                reason: "Freeze only work a".into(),
+                release_condition: "Work a cleared".into(),
+            })
+            .await
+            .unwrap();
+
+        let mut repo_b_cfg = repo_b.config.clone();
+        repo_b_cfg.work_id = "b-private".into();
+        repo_b_cfg.workstream_id = ws_b.to_string();
+        repo_b_cfg.connector_id = "git-b".into();
+        repo_b_cfg.inspection_timeout_ms = 5000;
+
+        let mut cfg = worker_config(&repo_a, "sibling-worker-a", false);
+        cfg.workers.push(LocalGitWorkerSpec {
+            project: "team".into(),
+            worker_id: "sibling-worker-b".into(),
+            credential_env: "AWR_SYNTHETIC_GIT_WORKER".into(),
+            integration_enabled: true,
+            follow_resource_mappings: true,
+            repository: {
+                let mut mapped = repo_b_cfg;
+                mapped.work_id = "unmapped-b".into();
+                mapped.connector_id = "unmapped-b".into();
+                mapped
+            },
+            poll_interval_ms: 100,
+            lease_seconds: 10,
+            operation_timeout_ms: 5000,
+            max_backoff_ms: 1000,
+            page_size: 4,
+            max_pages_per_poll: 2,
+            max_jobs_per_poll: 4,
+        });
+
+        let runtime = LocalGitWorkerRuntime::start(
+            &service(),
+            Some(cfg),
+            DeliverySyncStore::from_config(f.config.clone()),
+            |_| Some(WORKER.into()),
+        )
+        .await
+        .unwrap();
+
+        // Unfrozen sibling "b-private" must advance cleanly while frozen "a" stays untouched.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let view_b = f
+                    .store
+                    .inspect_integration(TENANT, PROJECT, WORKER, "b-private", &intent_b)
+                    .await
+                    .unwrap();
+                if view_b["state"] == "confirmed" {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("unfrozen sibling task b-private must integrate while work a is frozen");
+
+        assert_eq!(repo_b.bare(&["rev-parse", "refs/heads/main"]), rev_b);
+        assert_eq!(
+            repo_a.bare(&["rev-parse", "refs/heads/main"]),
+            repo_a.base,
+            "frozen task a must stay paused while sibling b-private advances"
+        );
+        let view_a = f
+            .store
+            .inspect_integration(TENANT, PROJECT, WORKER, "a", &intent_a)
+            .await
+            .unwrap();
+        assert_eq!(view_a["state"], "prepared");
+        runtime.shutdown().await;
     }
 }

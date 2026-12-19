@@ -334,7 +334,23 @@ impl LocalGitIntegrator {
                 store
                     .recheck_integration(&config.tenant_id, &config.project_id, credential, &permit)
                     .await
-                    .map_err(|e| PreflightFailure::from(domain_error(e)))
+                    .map_err(|e| {
+                        if matches!(e, awr_team_pg::PgError::ProjectNotAvailable) {
+                            eprintln!(
+                                "{}",
+                                json!({
+                                    "service": "awr-local-git-integrator",
+                                    "tenant_id": config.tenant_id,
+                                    "project_id": config.project_id,
+                                    "work_id": config.work_id,
+                                    "integration_id": attempt.request.request_id.as_str(),
+                                    "event": "integration_blocked_by_freeze",
+                                    "stage": "recheck",
+                                })
+                            );
+                        }
+                        PreflightFailure::from(domain_error(e))
+                    })
             }
             .await;
             let (outcome, out_of_scope_paths) = match admission {

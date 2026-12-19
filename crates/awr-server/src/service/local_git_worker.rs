@@ -403,6 +403,8 @@ struct Page {
     selection_state: String,
     #[serde(default)]
     scope_paths: Vec<String>,
+    #[serde(default)]
+    write_frozen: bool,
     integrations: Vec<Intent>,
     next_cursor: Option<String>,
     truncated: bool,
@@ -415,6 +417,8 @@ struct Intent {
     query_original: bool,
     #[serde(default)]
     scope_paths: Vec<String>,
+    #[serde(default)]
+    write_frozen: bool,
 }
 fn page(spec: &LocalGitWorkerSpec, value: Value) -> Result<Page, LocalGitWorkerFailure> {
     let page: Page =
@@ -433,6 +437,60 @@ fn page(spec: &LocalGitWorkerSpec, value: Value) -> Result<Page, LocalGitWorkerF
         return Err(LocalGitWorkerFailure::PreconditionsChanged);
     }
     Ok(page)
+}
+
+fn emit_freeze_blocked(worker: &Worker, integration_id: &str, stage: &str) {
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "service": "awr-local-git-worker",
+            "project": worker.spec.project,
+            "worker_id": worker.spec.worker_id,
+            "work_id": worker.spec.repository.work_id,
+            "integration_id": integration_id,
+            "event": "integration_blocked_by_freeze",
+            "stage": stage,
+        })
+    );
+}
+
+async fn is_write_frozen(
+    worker: &Worker,
+    store: &DeliverySyncStore,
+    integration_id: &str,
+    stop: &mut watch::Receiver<bool>,
+) -> Option<bool> {
+    let limit = i32::from(worker.spec.page_size.clamp(1, 32));
+    let probe = bounded(stop, worker.spec.operation_timeout_ms, async {
+        store
+            .schedule(
+                &worker.binding.tenant_id,
+                &worker.binding.project_id,
+                &worker.credential,
+                DeliveryScheduleQuery {
+                    work_id: worker.spec.repository.work_id.clone(),
+                    connector_id: worker.spec.repository.connector_id.clone(),
+                    cursor: None,
+                    limit,
+                },
+            )
+            .await
+            .map_err(pg_failure)
+    })
+    .await?;
+    let Ok(value) = probe else {
+        return Some(false);
+    };
+    let Ok(probe_page) = page(&worker.spec, value) else {
+        return Some(false);
+    };
+    Some(
+        probe_page.write_frozen
+            || probe_page
+                .integrations
+                .iter()
+                .any(|item| item.integration_id == integration_id && item.write_frozen),
+    )
 }
 
 async fn original(
@@ -459,6 +517,10 @@ async fn original(
         return Some(Ok(()));
     }
     if !intent.query_original {
+        if intent.write_frozen {
+            emit_freeze_blocked(worker, &intent.integration_id, "schedule");
+            return Some(Ok(()));
+        }
         if intent.state == "leased" && intent.lease_live {
             observe(&worker.snapshot, |s| {
                 s.live_leases_observed = s.live_leases_observed.saturating_add(1)
@@ -469,7 +531,7 @@ async fn original(
             return Some(Err(LocalGitWorkerFailure::InvalidQueueResponse));
         }
         let lease = match bounded(stop, milliseconds, async {
-            store
+            match store
                 .lease_integration(
                     tenant,
                     project,
@@ -482,11 +544,22 @@ async fn original(
                     },
                 )
                 .await
-                .map_err(pg_failure)
+            {
+                Ok(lease) => Ok(Ok(lease)),
+                Err(PgError::ProjectNotAvailable) => Ok(Err(())),
+                Err(error) => Err(pg_failure(error)),
+            }
         })
         .await?
         {
-            Ok(lease) => lease,
+            Ok(Ok(lease)) => lease,
+            Ok(Err(())) => {
+                if is_write_frozen(worker, store, &intent.integration_id, stop).await? {
+                    emit_freeze_blocked(worker, &intent.integration_id, "lease");
+                    return Some(Ok(()));
+                }
+                return Some(Err(LocalGitWorkerFailure::AuthorizationUnavailable));
+            }
             Err(LocalGitWorkerFailure::Contention) => return Some(Ok(())),
             Err(error) => return Some(Err(error)),
         };
@@ -525,6 +598,12 @@ async fn original(
         })
         .await?
         {
+            if error == LocalGitWorkerFailure::AuthorizationUnavailable
+                && is_write_frozen(worker, store, &intent.integration_id, stop).await?
+            {
+                emit_freeze_blocked(worker, &intent.integration_id, "dispatch");
+                return Some(Ok(()));
+            }
             // Cancellation or missing replies keep the durable original guard. A new
             // loop must discover dispatch state, never infer permission to launch again.
             return Some(Err(error));
