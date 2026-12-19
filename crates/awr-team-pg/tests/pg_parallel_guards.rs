@@ -1519,3 +1519,1085 @@ async fn audit19_claimed_subtree_limits_execution() {
         Err(PgError::ScopeExceeded | PgError::ResourceConflict)
     ));
 }
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "Keep the process-owned database fixture exclusive until this test finishes."
+)]
+async fn r2_claimed_subtree_blocks_escape_and_allows_concurrent_sibling_execution() {
+    let (_guard, admin, _, store) = setup().await;
+    admin
+        .batch_execute(
+            "UPDATE awr_team.actors SET kind='system' WHERE id='agent';
+             UPDATE awr_team.workstream_grants
+                SET can_write=true, can_attest_execution=true, grant_version=grant_version+1",
+        )
+        .await
+        .unwrap();
+    let writer = store.commands();
+    for work in ["a", "b-private"] {
+        update_contract(&admin, work, vec!["src"], vec![], None).await;
+    }
+
+    let claim_a = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            claim_cmd(
+                &store,
+                A,
+                "a",
+                "session-a",
+                "r2-claim-a",
+                Some(json!({
+                    "channel_id": "chan-a",
+                    "declared_scope": ["src/a"],
+                    "budget_note": "subtree a"
+                })),
+            )
+            .await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let claim_b = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            claim_cmd(
+                &store,
+                B,
+                "b-private",
+                "session-b",
+                "r2-claim-b",
+                Some(json!({
+                    "channel_id": "chan-b",
+                    "declared_scope": ["src/b"],
+                    "budget_note": "subtree b"
+                })),
+            )
+            .await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+
+    // 1. Client A cannot prepare sibling subtree, parent directory, or sibling-prefix path.
+    for (req_id, bad_path) in [
+        ("r2-prep-sibling", "src/b"),
+        ("r2-prep-parent", "src"),
+        ("r2-prep-prefix-trick", "src/a_other/foo.rs"),
+    ] {
+        let p = prepare(&store, A, "a").await;
+        let err = writer
+            .execute(
+                TENANT,
+                PROJECT,
+                A,
+                command(
+                    &p,
+                    req_id,
+                    "execution.prepare",
+                    json!({
+                        "session_id": "session-a",
+                        "expected_session_version": "1",
+                        "claim_id": claim_a["claim_id"],
+                        "expected_fence": claim_a["fence"],
+                        "expected_lease_version": claim_a["lease_version"],
+                        "expected_work_version": p["data"]["runtime"]["work_version"],
+                        "input_digest": "a".repeat(64),
+                        "declared_scope": [bad_path]
+                    }),
+                ),
+            )
+            .await;
+        assert!(
+            matches!(err, Err(PgError::ScopeExceeded)),
+            "expected ScopeExceeded for {bad_path}, got {err:?}"
+        );
+    }
+
+    // Defense-in-depth at `execution.start`: even if a prepared execution row's
+    // `declared_scope_json` escaped the live claim's narrowed subtree, `execution.start`
+    // MUST reject with ScopeExceeded BEFORE inserting any `resource_reservations` row.
+    let p_dod = prepare(&store, A, "a").await;
+    let prep_dod = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_dod,
+                "r2-prep-dod",
+                "execution.prepare",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "claim_id": claim_a["claim_id"],
+                    "expected_fence": claim_a["fence"],
+                    "expected_lease_version": claim_a["lease_version"],
+                    "expected_work_version": p_dod["data"]["runtime"]["work_version"],
+                    "input_digest": "a".repeat(64),
+                    "declared_scope": ["src/a/tmp.rs"]
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    admin
+        .execute(
+            "UPDATE awr_team.executions SET declared_scope_json='[\"src/b/sneak.rs\"]'::jsonb
+             WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            &[
+                &TENANT,
+                &PROJECT,
+                &prep_dod["execution_id"].as_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    let p_dod = prepare(&store, A, "a").await;
+    let start_dod_err = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_dod,
+                "r2-start-dod-blocked",
+                "execution.start",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "claim_id": claim_a["claim_id"],
+                    "expected_fence": claim_a["fence"],
+                    "expected_lease_version": claim_a["lease_version"],
+                    "expected_work_version": p_dod["data"]["runtime"]["work_version"],
+                    "execution_id": prep_dod["execution_id"],
+                    "expected_execution_version": prep_dod["execution_version"],
+                    "execution_mode": "reference_write_v1",
+                    "expected_input_digest": "a".repeat(64)
+                }),
+            ),
+        )
+        .await;
+    assert!(
+        matches!(start_dod_err, Err(PgError::ScopeExceeded)),
+        "execution.start must reject out-of-subtree prepared execution, got {start_dod_err:?}"
+    );
+    // Cancel the unstarted defense-in-depth execution cleanly.
+    let p_dod = prepare(&store, A, "a").await;
+    writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_dod,
+                "r2-cancel-dod",
+                "execution.cancel",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "execution_id": prep_dod["execution_id"],
+                    "expected_execution_version": prep_dod["execution_version"]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Confirm zero stray reservations were created by rejected attempts.
+    let stray_res: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM awr_team.resource_reservations WHERE state='reserved'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(stray_res, 0);
+
+    // 2. Sibling Client B can still prepare AND start cleanly on `src/b/export.rs`.
+    let p_b = prepare(&store, B, "b-private").await;
+    let prep_b = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            command(
+                &p_b,
+                "r2-prep-b-ok",
+                "execution.prepare",
+                json!({
+                    "session_id": "session-b",
+                    "expected_session_version": "1",
+                    "claim_id": claim_b["claim_id"],
+                    "expected_fence": claim_b["fence"],
+                    "expected_lease_version": claim_b["lease_version"],
+                    "expected_work_version": p_b["data"]["runtime"]["work_version"],
+                    "input_digest": "b".repeat(64),
+                    "declared_scope": ["src/b/export.rs"]
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let p_b = prepare(&store, B, "b-private").await;
+    let start_b = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            command(
+                &p_b,
+                "r2-start-b-ok",
+                "execution.start",
+                json!({
+                    "session_id": "session-b",
+                    "expected_session_version": "1",
+                    "claim_id": claim_b["claim_id"],
+                    "expected_fence": claim_b["fence"],
+                    "expected_lease_version": claim_b["lease_version"],
+                    "expected_work_version": p_b["data"]["runtime"]["work_version"],
+                    "execution_id": prep_b["execution_id"],
+                    "expected_execution_version": prep_b["execution_version"],
+                    "execution_mode": "reference_write_v1",
+                    "expected_input_digest": "b".repeat(64)
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_b["execution_authorized"], true);
+
+    // 3. Client A can simultaneously prepare & start within its own claimed subtree `src/a/retry.rs`.
+    let p_a = prepare(&store, A, "a").await;
+    let prep_a = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_a,
+                "r2-prep-a-ok",
+                "execution.prepare",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "claim_id": claim_a["claim_id"],
+                    "expected_fence": claim_a["fence"],
+                    "expected_lease_version": claim_a["lease_version"],
+                    "expected_work_version": p_a["data"]["runtime"]["work_version"],
+                    "input_digest": "a".repeat(64),
+                    "declared_scope": ["src/a/retry.rs"]
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let p_a = prepare(&store, A, "a").await;
+    let start_a = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_a,
+                "r2-start-a-ok",
+                "execution.start",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "claim_id": claim_a["claim_id"],
+                    "expected_fence": claim_a["fence"],
+                    "expected_lease_version": claim_a["lease_version"],
+                    "expected_work_version": p_a["data"]["runtime"]["work_version"],
+                    "execution_id": prep_a["execution_id"],
+                    "expected_execution_version": prep_a["execution_version"],
+                    "execution_mode": "reference_write_v1",
+                    "expected_input_digest": "a".repeat(64)
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_a["execution_authorized"], true);
+
+    // Both independent subtree reservations coexist cleanly.
+    let active_keys: Vec<(String, String)> = admin
+        .query(
+            "SELECT work_id, canonical_key FROM awr_team.resource_reservations
+             WHERE state='reserved' ORDER BY work_id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(
+        active_keys,
+        vec![
+            ("a".to_owned(), "src/a/retry.rs".to_owned()),
+            ("b-private".to_owned(), "src/b/export.rs".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "Keep the process-owned database fixture exclusive until this test finishes."
+)]
+async fn r2_handoff_preserves_narrowed_subtree_preventing_successor_escape() {
+    let (_guard, admin, _, store) = setup().await;
+    const PEER_TOKEN: &str =
+        "awr1.peer-b.5555555555555555555555555555555555555555555555555555555555555555";
+    let peer_hash = awr_team_pg::workstream_credential_hash(PEER_TOKEN).unwrap();
+    admin
+        .batch_execute(
+            "UPDATE awr_team.project_memberships SET role='worker' WHERE actor_id='agent';
+             UPDATE awr_team.workstream_grants
+                SET can_write=true, can_attest_execution=true, grant_version=grant_version+1
+              WHERE client_id='cli-a';
+             INSERT INTO awr_team.actors(tenant_id,id,kind,display_name,status) VALUES
+               ('reader-tenant','receiver','human','Successor','active'),
+               ('reader-tenant','peer-b','system','Sibling Peer','active');
+             INSERT INTO awr_team.project_memberships(tenant_id,project_id,actor_id,role) VALUES
+               ('reader-tenant','reader-project','receiver','worker'),
+               ('reader-tenant','reader-project','peer-b','worker');
+             INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status) VALUES
+               ('reader-tenant','reader-project','agent','Predecessor','active'),
+               ('reader-tenant','reader-project','receiver','Successor','active'),
+               ('reader-tenant','reader-project','peer-b','Sibling Peer','active');
+             UPDATE awr_team.credentials SET actor_id='receiver' WHERE id='reader-b';
+             INSERT INTO awr_team.workstream_grants(tenant_id,project_id,actor_id,client_id,workstream_id,authority_version,can_read,can_write,can_attest_execution) VALUES
+               ('reader-tenant','reader-project','receiver','cli-b','00000000000000000000000001',1,true,true,true),
+               ('reader-tenant','reader-project','peer-b','cli-peer','00000000000000000000000002',1,true,true,true);",
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.credentials(tenant_id,id,actor_id,client_id,secret_hash)
+             VALUES('reader-tenant','peer-b','peer-b','cli-peer',$1)",
+            &[&peer_hash],
+        )
+        .await
+        .unwrap();
+
+    // Both sibling works share broad contract scope `["src"]`.
+    for work in ["a", "b-private"] {
+        update_contract(&admin, work, vec!["src"], vec![], None).await;
+    }
+    let writer = store.commands();
+
+    // Start sessions for Predecessor on `a`, Successor on `a`, and Sibling on `b-private`.
+    let p_a = prepare(&store, A, "a").await;
+    let sender_sess = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p_a,
+                "r2-ho-open-sender",
+                "session.start",
+                json!({"conversation_id": "r2-ho-sender"}),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p_a_recv = prepare(&store, B, "a").await;
+    let receiver_sess = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            command(
+                &p_a_recv,
+                "r2-ho-open-recv",
+                "session.start",
+                json!({"conversation_id": "r2-ho-recv"}),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p_b_peer = prepare(&store, PEER_TOKEN, "b-private").await;
+    let peer_sess = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            PEER_TOKEN,
+            command(
+                &p_b_peer,
+                "r2-ho-open-peer",
+                "session.start",
+                json!({"conversation_id": "r2-ho-peer"}),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Predecessor claims `a` narrowed to `src/a`, and Sibling claims `b-private` narrowed to `src/b`.
+    let p = prepare(&store, A, "a").await;
+    let claim_a = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "r2-ho-claim-a",
+                "task.claim_available",
+                json!({
+                    "session_id": sender_sess,
+                    "expected_session_version": "1",
+                    "expected_responsibility_version": p["data"]["responsibility"]["version"],
+                    "expected_work_version": p["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),
+                    "ttl_seconds": 600,
+                    "parallel_intent": {
+                        "channel_id": "chan-a",
+                        "declared_scope": ["src/a"],
+                        "budget_note": "narrowed subtree a"
+                    }
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let peer_claim = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            PEER_TOKEN,
+            claim_cmd(
+                &store,
+                PEER_TOKEN,
+                "b-private",
+                &peer_sess,
+                "r2-ho-claim-peer",
+                Some(json!({
+                    "channel_id": "chan-b",
+                    "declared_scope": ["src/b"],
+                    "budget_note": "narrowed subtree b"
+                })),
+            )
+            .await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+
+    // Predecessor checkpoints and proposes handoff to `receiver`.
+    let p = prepare(&store, A, "a").await;
+    writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "r2-ho-cp",
+                "session.checkpoint",
+                json!({
+                    "session_id": sender_sess,
+                    "expected_session_version": "1",
+                    "context_hash": p["data"]["context_hash"],
+                    "next_action": "Continue work inside src/a",
+                    "open_loops": ["Finish src/a tests"]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    let now_ms: i64 = admin
+        .query_one(
+            "SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let p = prepare(&store, A, "a").await;
+    let proposed = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "r2-ho-propose",
+                "handoff.propose",
+                json!({
+                    "session_id": sender_sess,
+                    "expected_session_version": "2",
+                    "handoff_id": "ho-narrow-subtree",
+                    "kind": "execution",
+                    "to_person_id": "receiver",
+                    "proposed_successor": {"kind": "person", "person_id": "receiver"},
+                    "proposer_fence": claim_a["fence"],
+                    "now_ms": now_ms
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let p = prepare(&store, B, "a").await;
+    let inspected = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            command(
+                &p,
+                "r2-ho-inspect",
+                "handoff.inspect",
+                json!({
+                    "session_id": receiver_sess,
+                    "expected_session_version": "1",
+                    "handoff_id": "ho-narrow-subtree",
+                    "expected_handoff_version": proposed["version"],
+                    "inspector_person_id": "receiver",
+                    "now_ms": now_ms
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+
+    // Accepting handoff succeeds even while Sibling holds `src/b`, and carries `["src/a"]`.
+    let p = prepare(&store, B, "a").await;
+    let accepted = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            command(
+                &p,
+                "r2-ho-accept",
+                "handoff.accept",
+                json!({
+                    "session_id": receiver_sess,
+                    "expected_session_version": "1",
+                    "handoff_id": "ho-narrow-subtree",
+                    "expected_handoff_version": inspected["version"],
+                    "acceptor_person_id": "receiver",
+                    "successor_execution": {"kind": "person", "person_id": "receiver"},
+                    "expected_current_fence": claim_a["fence"],
+                    "inspection_request_id": "r2-ho-inspect",
+                    "now_ms": now_ms
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert_eq!(accepted["status"], "accepted");
+    assert_eq!(
+        accepted["carried_parallel_intent"]["declared_scope"],
+        json!(["src/a"])
+    );
+
+    // Successor attempting to widen claim scope to `src/b` or `src` after handoff -> ScopeExceeded!
+    for (req_id, widen_path) in [("r2-ho-widen-b", "src/b"), ("r2-ho-widen-root", "src")] {
+        let err = writer
+            .execute(
+                TENANT,
+                PROJECT,
+                B,
+                claim_cmd(
+                    &store,
+                    B,
+                    "a",
+                    &receiver_sess,
+                    req_id,
+                    Some(json!({
+                        "channel_id": "chan-recv",
+                        "declared_scope": [widen_path],
+                        "budget_note": "attempting illegal widening"
+                    })),
+                )
+                .await,
+            )
+            .await;
+        assert!(
+            matches!(err, Err(PgError::ScopeExceeded)),
+            "successor widening to {widen_path} must fail with ScopeExceeded, got {err:?}"
+        );
+    }
+
+    // Successor claiming WITHOUT specifying `parallel_intent` automatically inherits `["src/a"]`!
+    let recv_claim = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            claim_cmd(&store, B, "a", &receiver_sess, "r2-ho-claim-inherit", None).await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert_eq!(
+        recv_claim["parallel_intent"]["declared_scope"],
+        json!(["src/a"])
+    );
+
+    // Successor CANNOT prepare execution outside the inherited `src/a` subtree.
+    let p_recv = prepare(&store, B, "a").await;
+    let escape_err = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            command(
+                &p_recv,
+                "r2-ho-prep-escape",
+                "execution.prepare",
+                json!({
+                    "session_id": receiver_sess,
+                    "expected_session_version": "1",
+                    "claim_id": recv_claim["claim_id"],
+                    "expected_fence": recv_claim["fence"],
+                    "expected_lease_version": recv_claim["lease_version"],
+                    "expected_work_version": p_recv["data"]["runtime"]["work_version"],
+                    "input_digest": "a".repeat(64),
+                    "declared_scope": ["src/b/steal.rs"]
+                }),
+            ),
+        )
+        .await;
+    assert!(
+        matches!(escape_err, Err(PgError::ScopeExceeded)),
+        "successor escaping handed-off subtree must fail with ScopeExceeded, got {escape_err:?}"
+    );
+
+    // Successor CAN prepare & start within `src/a`, while Sibling runs concurrently on `src/b`.
+    let p_recv = prepare(&store, B, "a").await;
+    let prep_recv = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            command(
+                &p_recv,
+                "r2-ho-prep-ok",
+                "execution.prepare",
+                json!({
+                    "session_id": receiver_sess,
+                    "expected_session_version": "1",
+                    "claim_id": recv_claim["claim_id"],
+                    "expected_fence": recv_claim["fence"],
+                    "expected_lease_version": recv_claim["lease_version"],
+                    "expected_work_version": p_recv["data"]["runtime"]["work_version"],
+                    "input_digest": "a".repeat(64),
+                    "declared_scope": ["src/a/handoff_work.rs"]
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let p_recv = prepare(&store, B, "a").await;
+    let start_recv = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            B,
+            command(
+                &p_recv,
+                "r2-ho-start-ok",
+                "execution.start",
+                json!({
+                    "session_id": receiver_sess,
+                    "expected_session_version": "1",
+                    "claim_id": recv_claim["claim_id"],
+                    "expected_fence": recv_claim["fence"],
+                    "expected_lease_version": recv_claim["lease_version"],
+                    "expected_work_version": p_recv["data"]["runtime"]["work_version"],
+                    "execution_id": prep_recv["execution_id"],
+                    "expected_execution_version": prep_recv["execution_version"],
+                    "execution_mode": "caller_managed",
+                    "expected_input_digest": "a".repeat(64)
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_recv["execution_authorized"], true);
+
+    let p_peer = prepare(&store, PEER_TOKEN, "b-private").await;
+    let prep_peer = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            PEER_TOKEN,
+            command(
+                &p_peer,
+                "r2-ho-peer-prep-ok",
+                "execution.prepare",
+                json!({
+                    "session_id": peer_sess,
+                    "expected_session_version": "1",
+                    "claim_id": peer_claim["claim_id"],
+                    "expected_fence": peer_claim["fence"],
+                    "expected_lease_version": peer_claim["lease_version"],
+                    "expected_work_version": p_peer["data"]["runtime"]["work_version"],
+                    "input_digest": "b".repeat(64),
+                    "declared_scope": ["src/b/peer_work.rs"]
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let p_peer = prepare(&store, PEER_TOKEN, "b-private").await;
+    let start_peer = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            PEER_TOKEN,
+            command(
+                &p_peer,
+                "r2-ho-peer-start-ok",
+                "execution.start",
+                json!({
+                    "session_id": peer_sess,
+                    "expected_session_version": "1",
+                    "claim_id": peer_claim["claim_id"],
+                    "expected_fence": peer_claim["fence"],
+                    "expected_lease_version": peer_claim["lease_version"],
+                    "expected_work_version": p_peer["data"]["runtime"]["work_version"],
+                    "execution_id": prep_peer["execution_id"],
+                    "expected_execution_version": prep_peer["execution_version"],
+                    "execution_mode": "reference_write_v1",
+                    "expected_input_digest": "b".repeat(64)
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_peer["execution_authorized"], true);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "Keep the process-owned database fixture exclusive until this test finishes."
+)]
+async fn r2_reporting_and_attestation_flag_observed_paths_outside_claimed_subtree() {
+    let (_guard, admin, _, store) = setup().await;
+    admin
+        .batch_execute(
+            "UPDATE awr_team.actors SET kind='system' WHERE id='agent';
+             UPDATE awr_team.workstream_grants
+                SET can_write=true, can_manage=true, can_attest_execution=true,
+                    can_reconcile_execution=true, grant_version=grant_version+1
+              WHERE client_id='cli-a';",
+        )
+        .await
+        .unwrap();
+    update_contract(&admin, "a", vec!["src"], vec![], None).await;
+    let writer = store.commands();
+
+    let claim_a = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            claim_cmd(
+                &store,
+                A,
+                "a",
+                "session-a",
+                "r2-obs-claim-a",
+                Some(json!({
+                    "channel_id": "chan-a",
+                    "declared_scope": ["src/a"],
+                    "budget_note": "narrowed subtree a"
+                })),
+            )
+            .await,
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+
+    // 1. Trusted `execution.attest` observing a path outside claimed subtree `src/a`
+    // (even though `src/b/leak.rs` is inside contract `src`) flags `scope_violation`,
+    // refuses settlement, and blocks `execution.reconcile(succeeded)` with ScopeExceeded!
+    let p = prepare(&store, A, "a").await;
+    let prep1 = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "r2-obs-prep-1",
+                "execution.prepare",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "claim_id": claim_a["claim_id"],
+                    "expected_fence": claim_a["fence"],
+                    "expected_lease_version": claim_a["lease_version"],
+                    "expected_work_version": p["data"]["runtime"]["work_version"],
+                    "input_digest": "a".repeat(64),
+                    "declared_scope": ["src/a"]
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let p = prepare(&store, A, "a").await;
+    let start1 = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "r2-obs-start-1",
+                "execution.start",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "claim_id": claim_a["claim_id"],
+                    "expected_fence": claim_a["fence"],
+                    "expected_lease_version": claim_a["lease_version"],
+                    "expected_work_version": p["data"]["runtime"]["work_version"],
+                    "execution_id": prep1["execution_id"],
+                    "expected_execution_version": prep1["execution_version"],
+                    "execution_mode": "reference_write_v1",
+                    "expected_input_digest": "a".repeat(64)
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+
+    let p = prepare(&store, A, "a").await;
+    let attested = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "r2-obs-attest-leak",
+                "execution.attest",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "execution_id": start1["execution_id"],
+                    "expected_execution_version": start1["execution_version"],
+                    "facts": {
+                        "outcome": "succeeded",
+                        "input_digest": "a".repeat(64),
+                        "output_digest": "b".repeat(64),
+                        "environment_digest": "c".repeat(64),
+                        "observed_paths": ["src/b/leak.rs"],
+                        "executor_stopped": true,
+                        "note": "Observed write leaked into sibling subtree"
+                    }
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert_eq!(attested["scope_violation"], true);
+    assert_eq!(attested["effects_settled"], false);
+    assert_eq!(attested["state"], "unknown");
+    assert_eq!(attested["recovery_blocked"], true);
+    assert_eq!(attested["resources_released"], 0);
+
+    // Reconcile cannot certify an out-of-subtree write as `succeeded`.
+    let p = prepare(&store, A, "a").await;
+    let reconcile_ok_err = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "r2-obs-reconcile-succ-denied",
+                "execution.reconcile",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "execution_id": start1["execution_id"],
+                    "expected_execution_version": attested["execution_version"],
+                    "expected_work_version": p["data"]["runtime"]["work_version"],
+                    "reviewed_receipt_id": attested["receipt_id"],
+                    "clear_recovery_block": true,
+                    "facts": {
+                        "outcome": "succeeded",
+                        "input_digest": "a".repeat(64),
+                        "output_digest": "b".repeat(64),
+                        "environment_digest": "c".repeat(64),
+                        "observed_paths": ["src/b/leak.rs"],
+                        "executor_stopped": true,
+                        "note": "Must not certify out-of-subtree write as succeeded"
+                    }
+                }),
+            ),
+        )
+        .await;
+    assert!(
+        matches!(reconcile_ok_err, Err(PgError::ScopeExceeded)),
+        "reconcile(succeeded) on out-of-subtree observed path must fail with ScopeExceeded, got {reconcile_ok_err:?}"
+    );
+
+    // Settle failed attempt cleanly so we can test `execution.report` with a fresh execution.
+    let p = prepare(&store, A, "a").await;
+    writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "r2-obs-reconcile-fail",
+                "execution.reconcile",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "execution_id": start1["execution_id"],
+                    "expected_execution_version": attested["execution_version"],
+                    "expected_work_version": p["data"]["runtime"]["work_version"],
+                    "reviewed_receipt_id": attested["receipt_id"],
+                    "clear_recovery_block": true,
+                    "facts": {
+                        "outcome": "failed",
+                        "input_digest": "a".repeat(64),
+                        "environment_digest": "c".repeat(64),
+                        "observed_paths": ["src/b/leak.rs"],
+                        "executor_stopped": true,
+                        "note": "Reconciled out-of-subtree write as failed"
+                    }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 2. Caller `execution.report` with a prefix-trick path outside `src/a` flags `scope_violation`,
+    // refuses settlement, and even if `declared_scope_json` were broadened out-of-band, the claim's
+    // narrowed `parallel_intent.declared_scope` STILL catches the escape!
+    let p = prepare(&store, A, "a").await;
+    let prep2 = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "r2-obs-prep-2",
+                "execution.prepare",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "claim_id": claim_a["claim_id"],
+                    "expected_fence": claim_a["fence"],
+                    "expected_lease_version": claim_a["lease_version"],
+                    "expected_work_version": p["data"]["runtime"]["work_version"],
+                    "input_digest": "a".repeat(64),
+                    "declared_scope": ["src/a"]
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let p = prepare(&store, A, "a").await;
+    let start2 = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "r2-obs-start-2",
+                "execution.start",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "claim_id": claim_a["claim_id"],
+                    "expected_fence": claim_a["fence"],
+                    "expected_lease_version": claim_a["lease_version"],
+                    "expected_work_version": p["data"]["runtime"]["work_version"],
+                    "execution_id": prep2["execution_id"],
+                    "expected_execution_version": prep2["execution_version"],
+                    "execution_mode": "caller_managed"
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+
+    // Simulate a legacy/widened `declared_scope_json` on the row to verify defense-in-depth
+    // against the live claim's narrowed `parallel_intent.declared_scope` (`["src/a"]`).
+    admin
+        .execute(
+            "UPDATE awr_team.executions SET declared_scope_json='[\"src\"]'::jsonb
+             WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            &[&TENANT, &PROJECT, &start2["execution_id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
+
+    let p = prepare(&store, A, "a").await;
+    let reported = writer
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "r2-obs-report-prefix-trick",
+                "execution.report",
+                json!({
+                    "session_id": "session-a",
+                    "expected_session_version": "1",
+                    "execution_id": start2["execution_id"],
+                    "expected_execution_version": start2["execution_version"],
+                    "outcome": "succeeded",
+                    "output_digest": "d".repeat(64),
+                    "observed_paths": ["src/a_other/sneak.rs"],
+                    "note": "Prefix trick path escaping claimed subtree"
+                }),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    assert_eq!(reported["scope_violation"], true);
+    assert_eq!(reported["effects_settled"], false);
+    assert_eq!(reported["state"], "unknown");
+    assert_eq!(reported["recovery_blocked"], true);
+    assert_eq!(reported["resources_released"], 0);
+}

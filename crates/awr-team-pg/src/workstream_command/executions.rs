@@ -228,6 +228,52 @@ mod input_guidance_tests {
         }
         assert!(Action::parse("execution.prepare", prepare_args()).is_ok());
     }
+
+    #[test]
+    fn require_paths_for_claim_enforces_narrowed_subtree_intersection() {
+        let contract = awr_team::WorkContract {
+            codec: awr_team::WorkContract::CODEC.into(),
+            work_id: awr_team::WorkId::new("w-1").unwrap(),
+            external_key: "w-1".into(),
+            goals: vec!["g".into()],
+            hard_rules: vec![],
+            scope_paths: vec!["src".into()],
+            acceptance: vec!["ok".into()],
+            required_dependencies: vec![],
+            completion_policy: "ordinary_confirm".into(),
+            verification_requirements: vec![],
+            dependency_acceptance: std::collections::BTreeMap::new(),
+            execution_settlement: None,
+            examples: None,
+            logical_resources: vec![],
+            required_completion_stages: vec![],
+            manual_attestation_policy: None,
+        };
+        let pi = claims::ParallelIntent {
+            channel_id: "chan-a".into(),
+            declared_scope: vec!["src/a".into()],
+            budget_note: None,
+        };
+        // Exact subtree and nested file (including case-folded path) pass.
+        assert!(require_paths_for_claim(&contract, Some(&pi), &["src/a".into()]).is_ok());
+        assert!(require_paths_for_claim(&contract, Some(&pi), &["src/a/retry.rs".into()]).is_ok());
+        assert!(require_paths_for_claim(&contract, Some(&pi), &["SRC/A/retry.rs".into()]).is_ok());
+        // Sibling subtree, parent escape, and sibling prefix trick are all rejected.
+        assert!(matches!(
+            require_paths_for_claim(&contract, Some(&pi), &["src/b".into()]),
+            Err(PgError::ScopeExceeded)
+        ));
+        assert!(matches!(
+            require_paths_for_claim(&contract, Some(&pi), &["src".into()]),
+            Err(PgError::ScopeExceeded)
+        ));
+        assert!(matches!(
+            require_paths_for_claim(&contract, Some(&pi), &["src/a_other/foo.rs".into()]),
+            Err(PgError::ScopeExceeded)
+        ));
+        // Without narrowed claim scope, full contract scope remains permitted.
+        assert!(require_paths_for_claim(&contract, None, &["src/b".into()]).is_ok());
+    }
 }
 
 pub(super) async fn apply(
@@ -254,7 +300,7 @@ pub(super) async fn apply(
             lifecycle::report(tx, tenant, project, auth, command, ownership, contract, a).await?
         }
         Action::Recovery(a) => {
-            recovery::apply(tx, tenant, project, auth, command, ownership, a).await?
+            recovery::apply(tx, tenant, project, auth, command, ownership, contract, a).await?
         }
     };
     Ok(Applied {
@@ -299,7 +345,10 @@ async fn prepare(
     )
     .await?;
     require_clear_of_selective_blocks(tx, tenant, project, &command.work_id).await?;
-    require_paths(contract, &a.declared_scope)?;
+    let claim_intent =
+        claims::load_claim_parallel_intent(tx, tenant, project, &command.work_id, &a.claim_id)
+            .await?;
+    require_paths_for_claim(contract, claim_intent.as_ref(), &a.declared_scope)?;
     if contract.execution_settlement.is_some() {
         settlement::normalized_scope(&a.declared_scope)?;
     }
@@ -445,6 +494,72 @@ fn require_paths(contract: &awr_team::WorkContract, paths: &[String]) -> PgResul
         return Err(PgError::ScopeExceeded);
     }
     Ok(())
+}
+
+/// Enforce effective scope = `contract.scope_paths ∩ active_claim.parallel_intent.declared_scope`.
+/// When the active claim narrowed its subtree via `parallel_intent.declared_scope`,
+/// every requested path MUST stay within BOTH the contract scope AND the claim subtree
+/// (case-folded segment-boundary containment).
+pub(super) fn require_paths_for_claim(
+    contract: &awr_team::WorkContract,
+    claim_intent: Option<&claims::ParallelIntent>,
+    paths: &[String],
+) -> PgResult<()> {
+    require_paths(contract, paths)?;
+    if let Some(pi) = claim_intent {
+        if !pi.declared_scope.is_empty()
+            && paths.iter().any(|p| {
+                !pi.declared_scope
+                    .iter()
+                    .any(|s| canonical_path(s) && crate::graph::path_within_scope(s, p))
+            })
+        {
+            return Err(PgError::ScopeExceeded);
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` if any observed path escapes the execution's admitted
+/// `declared_scope`, the contract's `scope_paths`, OR the bound claim's
+/// narrowed `parallel_intent.declared_scope` (when non-empty).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn observed_paths_exceed_effective_scope(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work_id: &str,
+    claim_id: Option<&str>,
+    contract: &awr_team::WorkContract,
+    declared_scope: &[String],
+    observed_paths: &[String],
+) -> PgResult<bool> {
+    if observed_paths.is_empty() {
+        return Ok(false);
+    }
+    let claim_intent = match claim_id {
+        Some(cid) => claims::load_claim_parallel_intent(tx, tenant, project, work_id, cid).await?,
+        None => None,
+    };
+    let within_list = |allowed: &[String], path: &str| {
+        allowed
+            .iter()
+            .any(|s| canonical_path(s) && crate::graph::path_within_scope(s, path))
+    };
+    for path in observed_paths {
+        if !within_list(declared_scope, path) {
+            return Ok(true);
+        }
+        if !contract.scope_paths.is_empty() && !within_list(&contract.scope_paths, path) {
+            return Ok(true);
+        }
+        if let Some(pi) = &claim_intent {
+            if !pi.declared_scope.is_empty() && !within_list(&pi.declared_scope, path) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 async fn cancel(

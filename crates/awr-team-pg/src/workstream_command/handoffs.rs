@@ -293,6 +293,7 @@ pub(super) async fn apply(
     let actor = super::task_intake::actor_instance(tx, tenant, project, auth).await?;
     let actor_person = actor.person_id().clone();
     let mut inspection = None;
+    let mut carried_parallel_intent: Option<super::claims::ParallelIntent> = None;
     let handoff = match action {
         Action::Propose(a) => {
             let kind = parse_kind(&a.kind)?;
@@ -545,15 +546,41 @@ pub(super) async fn apply(
             }
             // Verify receiver continuity and write-scope disjointness BEFORE
             // mutating task_responsibilities or invalidating the predecessor's
-            // claim so the task is never stranded unclaimed.
+            // claim so the task is never stranded unclaimed. When the active
+            // predecessor claim carried a narrowed `parallel_intent`, evaluate
+            // disjointness against that narrowed subtree and carry it across
+            // handoff so the successor cannot widen into a sibling's subtree.
             super::continuity::require_clear(tx, tenant, project, auth, &command.work_id).await?;
+            let predecessor_claim_id: Option<String> = tx
+                .query_opt(
+                    "SELECT id FROM awr_team.claims
+                     WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main'
+                       AND work_id=$3 AND state='active'
+                     ORDER BY fence DESC LIMIT 1",
+                    &[&tenant, &project, &command.work_id],
+                )
+                .await?
+                .map(|r| r.get(0));
+            carried_parallel_intent = match predecessor_claim_id.as_deref() {
+                Some(cid) => {
+                    super::claims::load_claim_parallel_intent(
+                        tx,
+                        tenant,
+                        project,
+                        &command.work_id,
+                        cid,
+                    )
+                    .await?
+                }
+                None => None,
+            };
             super::claims::require_scope_disjoint_for_work(
                 tx,
                 tenant,
                 project,
                 auth,
                 &command.work_id,
-                None,
+                carried_parallel_intent.as_ref(),
             )
             .await?;
             let req = AcceptHandoffRequest {
@@ -648,6 +675,9 @@ pub(super) async fn apply(
         "timeout_does_not_stop_execution": true,
         "clock_basis":"database",
     });
+    if let Some(pi) = &carried_parallel_intent {
+        data["carried_parallel_intent"] = json!(pi);
+    }
     if let Some(details) = inspection {
         data.as_object_mut()
             .ok_or_else(invalid)?
@@ -656,16 +686,17 @@ pub(super) async fn apply(
     if serde_json::to_vec(&data).map_err(|_| invalid())?.len() > 1_048_576 {
         return Err(PgError::ResponseTooLarge);
     }
+    let mut handoff_event = json!({
+        "handoff_id": handoff.id,
+        "status": status_str(handoff.status),
+        "kind": kind_str(handoff.kind),
+    });
+    if let Some(pi) = &carried_parallel_intent {
+        handoff_event["carried_parallel_intent"] = json!(pi);
+    }
     Ok(Applied {
         data,
-        preceding_events: vec![(
-            "team.handoff",
-            json!({
-                "handoff_id": handoff.id,
-                "status": status_str(handoff.status),
-                "kind": kind_str(handoff.kind),
-            }),
-        )],
+        preceding_events: vec![("team.handoff", handoff_event)],
     })
 }
 

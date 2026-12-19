@@ -134,6 +134,7 @@ pub(super) async fn latest_receipt(
             "receipt_kind":r.get::<_,String>(1),"digest":r.get::<_,String>(2),"payload":r.get::<_,Value>(3)})))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn apply(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -141,6 +142,7 @@ pub(super) async fn apply(
     auth: &ReaderAuthority,
     command: &WorkstreamCommand,
     ownership: i64,
+    contract: &awr_team::WorkContract,
     action: Action,
 ) -> PgResult<Value> {
     let access = auth
@@ -235,11 +237,18 @@ pub(super) async fn apply(
     }
     let paths: Vec<String> = serde_json::from_value(r.get("declared_scope_json"))
         .map_err(|_| PgError::SourceDivergence)?;
-    let exceeded = facts.observed_paths.iter().any(|p| {
-        !paths
-            .iter()
-            .any(|s| canonical_path(s) && crate::graph::path_within_scope(s, p))
-    });
+    let claim_id: Option<String> = r.get("claim_id");
+    let exceeded = observed_paths_exceed_effective_scope(
+        tx,
+        tenant,
+        project,
+        &command.work_id,
+        claim_id.as_deref(),
+        contract,
+        &paths,
+        &facts.observed_paths,
+    )
+    .await?;
     // A runner reporting effects outside its declared scope needs operator review.
     // A reconciler may settle a failed/cancelled attempt, never certify such a success.
     if reconcile && exceeded && facts.outcome == "succeeded" {

@@ -353,37 +353,21 @@ fn effective_bounds_for_contract(
     )
 }
 
-/// Verify that `work_id`'s effective write scope (declared paths + logical resources,
-/// or conservative serial fallback when both are empty) does not overlap with any
-/// active unexpired claim or active reservation (`reserved`/`unknown`) on another
-/// work item in this project.
-pub(super) async fn require_scope_disjoint_for_work(
+/// Verify that `target_bounds` do not overlap any active unexpired peer claim's
+/// effective write scope (`peer_claim.parallel_intent.declared_scope` when set,
+/// otherwise the peer's `contract.scope_paths`) in the same project/snapshot.
+pub(super) async fn require_bounds_disjoint_from_peer_claims(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,
     auth: &ReaderAuthority,
     work_id: &str,
-    parallel_intent: Option<&ParallelIntent>,
-) -> PgResult<Vec<crate::graph::ResourceBound>> {
-    let contract = load_work_contract(tx, tenant, project, &auth.snapshot, work_id)
-        .await?
-        .ok_or(PgError::SourceDivergence)?;
-    let target_bounds = effective_bounds_for_contract(
-        &contract,
-        parallel_intent.map(|pi| pi.declared_scope.as_slice()),
-    )?;
-    let lock_keys: Vec<crate::lock_order::ResourceLockKey> = target_bounds
-        .iter()
-        .map(|b| {
-            crate::lock_order::ResourceLockKey::new(
-                b.kind.clone(),
-                b.key.clone(),
-                b.worktree_id.clone(),
-            )
-        })
-        .collect();
-    crate::lock_order::lock_resources_sorted(tx, tenant, project, &lock_keys).await?;
-
+    target_bounds: &[crate::graph::ResourceBound],
+    has_parallel_intent: bool,
+) -> PgResult<()> {
+    if target_bounds.is_empty() {
+        return Ok(());
+    }
     let active_claims = tx
         .query(
             "SELECT c.id, c.work_id,
@@ -425,7 +409,7 @@ pub(super) async fn require_scope_disjoint_for_work(
         let other_claim_id: String = row.get(0);
         let other_work_id: String = row.get(1);
         let parked_by_same_client: bool = row.get(2);
-        if parallel_intent.is_none() && parked_by_same_client {
+        if !has_parallel_intent && parked_by_same_client {
             continue;
         }
         let Some(other_contract) =
@@ -440,10 +424,82 @@ pub(super) async fn require_scope_disjoint_for_work(
             &other_contract,
             other_intent.as_ref().map(|pi| pi.declared_scope.as_slice()),
         )?;
-        if crate::graph::resource_sets_conflict(&target_bounds, &other_bounds) {
+        if crate::graph::resource_sets_conflict(target_bounds, &other_bounds) {
             return Err(PgError::ResourceConflict);
         }
     }
+    Ok(())
+}
+
+/// Load the narrowed `parallel_intent` carried by the immediately preceding
+/// `'handed_off'` claim on `work`, if any. Only active handoffs preserve their
+/// narrowed subtree onto the successor's claim; released or expired claims do not.
+async fn load_handed_off_parallel_intent(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work: &str,
+) -> PgResult<Option<ParallelIntent>> {
+    let latest = tx
+        .query_opt(
+            "SELECT id, state FROM awr_team.claims
+             WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id=$3
+             ORDER BY fence DESC LIMIT 1",
+            &[&tenant, &project, &work],
+        )
+        .await?;
+    let Some(row) = latest else {
+        return Ok(None);
+    };
+    if row.get::<_, String>(1) != "handed_off" {
+        return Ok(None);
+    }
+    let claim_id: String = row.get(0);
+    let pi = load_claim_parallel_intent(tx, tenant, project, work, &claim_id).await?;
+    Ok(pi.filter(|p| !p.declared_scope.is_empty()))
+}
+
+/// Verify that `work_id`'s effective write scope (declared paths + logical resources,
+/// or conservative serial fallback when both are empty) does not overlap with any
+/// active unexpired claim or active reservation (`reserved`/`unknown`) on another
+/// work item in this project.
+pub(super) async fn require_scope_disjoint_for_work(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    work_id: &str,
+    parallel_intent: Option<&ParallelIntent>,
+) -> PgResult<Vec<crate::graph::ResourceBound>> {
+    let contract = load_work_contract(tx, tenant, project, &auth.snapshot, work_id)
+        .await?
+        .ok_or(PgError::SourceDivergence)?;
+    let target_bounds = effective_bounds_for_contract(
+        &contract,
+        parallel_intent.map(|pi| pi.declared_scope.as_slice()),
+    )?;
+    let lock_keys: Vec<crate::lock_order::ResourceLockKey> = target_bounds
+        .iter()
+        .map(|b| {
+            crate::lock_order::ResourceLockKey::new(
+                b.kind.clone(),
+                b.key.clone(),
+                b.worktree_id.clone(),
+            )
+        })
+        .collect();
+    crate::lock_order::lock_resources_sorted(tx, tenant, project, &lock_keys).await?;
+
+    require_bounds_disjoint_from_peer_claims(
+        tx,
+        tenant,
+        project,
+        auth,
+        work_id,
+        &target_bounds,
+        parallel_intent.is_some(),
+    )
+    .await?;
 
     let existing_reservations = tx
         .query(
@@ -526,6 +582,29 @@ async fn acquire(
     {
         return Err(PgError::PreconditionsChanged);
     }
+    // Preserve narrowed subtree scope across handoff: if the immediately preceding
+    // claim on this work item was handed off with a narrowed `parallel_intent`,
+    // carry that subtree onto the successor's claim and refuse widening past it.
+    let handed_off_intent =
+        load_handed_off_parallel_intent(tx, tenant, project, &command.work_id).await?;
+    let effective_parallel_intent = match (handed_off_intent, a.parallel_intent) {
+        (Some(prior_pi), Some(mut caller_pi)) => {
+            if caller_pi.declared_scope.is_empty() {
+                caller_pi.declared_scope = prior_pi.declared_scope;
+            } else if caller_pi.declared_scope.iter().any(|p| {
+                !prior_pi
+                    .declared_scope
+                    .iter()
+                    .any(|s| crate::graph::path_within_scope(s, p))
+            }) {
+                return Err(PgError::ScopeExceeded);
+            }
+            Some(caller_pi)
+        }
+        (Some(prior_pi), None) => Some(prior_pi),
+        (None, caller_pi) => caller_pi,
+    };
+
     // Lock order step 6 (sorted resources) runs after step 5 (`work_runtime FOR UPDATE`).
     require_scope_disjoint_for_work(
         tx,
@@ -533,7 +612,7 @@ async fn acquire(
         project,
         auth,
         &command.work_id,
-        a.parallel_intent.as_ref(),
+        effective_parallel_intent.as_ref(),
     )
     .await?;
     let active=tx.query_opt("SELECT id,workstream_id,ownership_version,coordinator_epoch,expires_at>clock_timestamp(),fence
@@ -589,7 +668,7 @@ async fn acquire(
     super::task_intake::bind_claim(tx, tenant, project, auth, command, &id).await?;
     let mut data = json!({"claim_id":id,"session_id":a.session_id,"fence":(fence+1).to_string(),
         "lease_version":"1","expires_at":r.get::<_,String>(0),"state":"active","work_version":(work_version+1).to_string()});
-    if let Some(pi) = &a.parallel_intent {
+    if let Some(pi) = &effective_parallel_intent {
         data["parallel_intent"] = json!(pi);
     }
     if uncheckpointed_release {

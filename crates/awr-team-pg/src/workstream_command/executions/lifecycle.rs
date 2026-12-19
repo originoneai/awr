@@ -250,7 +250,12 @@ pub(super) async fn start(
     if declared.len() > 128 {
         return Err(PgError::SourceDivergence);
     }
-    require_paths(contract, &declared)?;
+    // Re-verify the execution's declared scope against BOTH the contract AND
+    // the live claim's narrowed `parallel_intent.declared_scope` before admission.
+    let claim_intent =
+        claims::load_claim_parallel_intent(tx, tenant, project, &command.work_id, &a.claim_id)
+            .await?;
+    require_paths_for_claim(contract, claim_intent.as_ref(), &declared)?;
     // Build the effective resource bounds to reserve: declared scope paths plus
     // contract logical_resources (with their real resource kinds), or the
     // conservative serial fallback when the task itself has an undeclared scope.
@@ -295,6 +300,19 @@ pub(super) async fn start(
     // Lock resources in sorted order (lock order step 6, after work_runtime step 5)
     // before checking conflicts and inserting reservations.
     crate::lock_order::lock_resources_sorted(tx, tenant, project, &lock_keys).await?;
+    // Defense in depth: reject execution start BEFORE creating any reservation if
+    // the synthesized resource bounds overlap any active live peer claim's effective
+    // write scope (even before that peer has started an execution).
+    claims::require_bounds_disjoint_from_peer_claims(
+        tx,
+        tenant,
+        project,
+        auth,
+        &command.work_id,
+        &bounds,
+        claim_intent.is_some(),
+    )
+    .await?;
     // Existing project locking serializes check+reserve+start. Directory
     // bounds are conservative within a worktree's lexical namespace, not OS
     // locks; shared external/integration identities remain project-global
@@ -465,11 +483,18 @@ pub(super) async fn report(
     settlement::require_terminal_declarations(&r, &a.outcome, a.workspace_settlement.as_ref())?;
     let paths: Vec<String> = serde_json::from_value(r.get("declared_scope_json"))
         .map_err(|_| PgError::SourceDivergence)?;
-    let exceeded = a.observed_paths.iter().any(|p| {
-        !paths
-            .iter()
-            .any(|s| canonical_path(s) && crate::graph::path_within_scope(s, p))
-    });
+    let claim_id: Option<String> = r.get("claim_id");
+    let exceeded = observed_paths_exceed_effective_scope(
+        tx,
+        tenant,
+        project,
+        &command.work_id,
+        claim_id.as_deref(),
+        contract,
+        &paths,
+        &a.observed_paths,
+    )
+    .await?;
     let mut settled = settlement::evaluate(
         tx,
         tenant,
