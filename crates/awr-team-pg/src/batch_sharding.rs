@@ -881,6 +881,17 @@ impl BatchShardingStore {
             )
             .await?;
         } else {
+            if batch_state == BatchState::Verified {
+                tx.execute(
+                    "UPDATE awr_team.batch_manifests
+                     SET state = 'open',
+                         manifest_version = manifest_version + 1,
+                         updated_at = clock_timestamp()
+                     WHERE tenant_id=$1 AND project_id=$2 AND batch_id=$3",
+                    &[&req.tenant_id, &req.project_id, &req.batch_id],
+                )
+                .await?;
+            }
             emit_event(
                 &tx,
                 &req.tenant_id,
@@ -916,7 +927,9 @@ impl BatchShardingStore {
     }
 
     /// Completion gate: if `parent_work_id` owns one or more batches, every batch must
-    /// be in `'verified'` state with a passing, clean `batch_aggregations` receipt.
+    /// be in `'verified'` state with an up-to-date, passing `batch_aggregations` receipt
+    /// whose manifest digest, shard boundaries, and live shard states/digests still match
+    /// with zero missing shards, zero failed/stale shards, and zero input drift.
     pub async fn require_batch_verified(
         tx: &Transaction<'_>,
         tenant_id: &str,
@@ -925,7 +938,7 @@ impl BatchShardingStore {
     ) -> PgResult<Vec<BatchAggregationReceipt>> {
         let batches = tx
             .query(
-                "SELECT batch_id, state
+                "SELECT batch_id, state, input_keys_json, input_manifest_digest, shard_boundaries_json
                  FROM awr_team.batch_manifests
                  WHERE tenant_id=$1 AND project_id=$2 AND parent_work_id=$3
                  ORDER BY created_at ASC, batch_id ASC",
@@ -943,6 +956,18 @@ impl BatchShardingStore {
             if state != BatchState::Verified {
                 return Err(PgError::CompletionRejected);
             }
+            let manifest_input_keys: Vec<String> = serde_json::from_value(row.get::<_, Value>(2))
+                .map_err(|_| PgError::CompletionRejected)?;
+            let manifest_input_digest: String = row.get(3);
+            let shard_boundaries: Vec<ShardBoundarySpec> =
+                serde_json::from_value(row.get::<_, Value>(4))
+                    .map_err(|_| PgError::CompletionRejected)?;
+
+            // Verify manifest digest still matches the canonical digest of its declared keys.
+            if compute_input_manifest_digest(&manifest_input_keys) != manifest_input_digest {
+                return Err(PgError::CompletionRejected);
+            }
+
             let agg = tx
                 .query_opt(
                     "SELECT aggregation_id, batch_id, manifest_digest_verified, observed_input_digest,
@@ -959,15 +984,199 @@ impl BatchShardingStore {
             let receipt = aggregation_from_row(&agg)?;
             if !receipt.passed
                 || !receipt.manifest_digest_verified
+                || receipt.observed_input_digest != manifest_input_digest
                 || !receipt.omitted_keys.is_empty()
                 || !receipt.duplicate_keys.is_empty()
                 || !receipt.stale_generation_rejections.is_empty()
             {
                 return Err(PgError::CompletionRejected);
             }
+
+            // Re-verify live shard rows against boundaries and the recorded aggregation receipt
+            // so missing shards, post-verification retries, or shard input drift fail closed.
+            let shard_rows = tx
+                .query(
+                    "SELECT batch_id, shard_id, shard_index, input_keys_json, shard_input_digest,
+                            writer_generation, active_actor_id, active_client_id, active_session_id,
+                            state, output_digest, output_keys_json, result_generation, failure_reason
+                     FROM awr_team.batch_shards
+                     WHERE tenant_id=$1 AND project_id=$2 AND batch_id=$3
+                     ORDER BY shard_index ASC",
+                    &[&tenant_id, &project_id, &batch_id],
+                )
+                .await?;
+            if shard_rows.len() != shard_boundaries.len() {
+                return Err(PgError::CompletionRejected);
+            }
+            let shards = shard_rows
+                .iter()
+                .map(shard_from_row)
+                .collect::<PgResult<Vec<_>>>()?;
+            for (shard, boundary) in shards.iter().zip(shard_boundaries.iter()) {
+                if shard.shard_id != boundary.shard_id || shard.input_keys != boundary.input_keys {
+                    return Err(PgError::CompletionRejected);
+                }
+            }
+            let live = evaluate_aggregation(
+                &batch_id,
+                &manifest_input_keys,
+                &manifest_input_digest,
+                &receipt.observed_input_digest,
+                &shards,
+            );
+            if !live.passed || live.receipt_digest != receipt.receipt_digest {
+                return Err(PgError::CompletionRejected);
+            }
             receipts.push(receipt);
         }
         Ok(receipts)
+    }
+
+    /// Update a shard's input keys after input drift, recomputing the shard and
+    /// manifest digests atomically, reopening ONLY the affected shard for re-claim
+    /// (preserving monotonic `writer_generation`), and transitioning the manifest
+    /// back to `'open'` until the affected shard is re-executed and re-verified.
+    pub async fn update_shard_input(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        batch_id: &str,
+        shard_id: &str,
+        new_input_keys: Vec<String>,
+        actor_id: &str,
+    ) -> PgResult<(BatchShardRecord, String)> {
+        if actor_id.trim().is_empty() {
+            return Err(PgError::Protocol("actor_id must not be empty".into()));
+        }
+        let mut client = self.connect().await?;
+        let tx = client.transaction().await?;
+        bind_workstream_scope(&tx, tenant_id, project_id).await?;
+        lock_active_project(&tx, tenant_id, project_id).await?;
+
+        let manifest = tx
+            .query_opt(
+                "SELECT parent_work_id, shard_boundaries_json, state
+                 FROM awr_team.batch_manifests
+                 WHERE tenant_id=$1 AND project_id=$2 AND batch_id=$3
+                 FOR UPDATE",
+                &[&tenant_id, &project_id, &batch_id],
+            )
+            .await?
+            .ok_or_else(|| PgError::Protocol("batch manifest not found".into()))?;
+        let parent_work_id: String = manifest.get(0);
+        let mut boundaries: Vec<ShardBoundarySpec> =
+            serde_json::from_value(manifest.get::<_, Value>(1))
+                .map_err(|e| PgError::Protocol(format!("invalid shard_boundaries_json: {e}")))?;
+        let batch_state = BatchState::parse(manifest.get::<_, &str>(2))?;
+        if batch_state == BatchState::Frozen {
+            return Err(PgError::ProjectNotAvailable);
+        }
+        WriteFreezeStore::check_write_allowed(
+            &tx,
+            tenant_id,
+            project_id,
+            None,
+            Some(&parent_work_id),
+            &[],
+        )
+        .await?;
+
+        let mut found = false;
+        for boundary in &mut boundaries {
+            if boundary.shard_id == shard_id {
+                boundary.input_keys = new_input_keys.clone();
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(PgError::Protocol(format!(
+                "batch shard not found: {shard_id}"
+            )));
+        }
+
+        let updated_manifest_keys: Vec<String> = boundaries
+            .iter()
+            .flat_map(|b| b.input_keys.iter().cloned())
+            .collect();
+        let new_manifest_digest = validate_shard_partition(&updated_manifest_keys, &boundaries)?;
+        let new_shard_digest = compute_input_manifest_digest(&new_input_keys);
+
+        let manifest_keys_json = serde_json::to_value(&updated_manifest_keys)
+            .map_err(|e| PgError::Protocol(e.to_string()))?;
+        let boundaries_json =
+            serde_json::to_value(&boundaries).map_err(|e| PgError::Protocol(e.to_string()))?;
+        let shard_keys_json =
+            serde_json::to_value(&new_input_keys).map_err(|e| PgError::Protocol(e.to_string()))?;
+
+        tx.execute(
+            "UPDATE awr_team.batch_manifests
+             SET input_keys_json = $4,
+                 input_manifest_digest = $5,
+                 shard_boundaries_json = $6,
+                 state = 'open',
+                 manifest_version = manifest_version + 1,
+                 updated_at = clock_timestamp()
+             WHERE tenant_id=$1 AND project_id=$2 AND batch_id=$3",
+            &[
+                &tenant_id,
+                &project_id,
+                &batch_id,
+                &manifest_keys_json,
+                &new_manifest_digest,
+                &boundaries_json,
+            ],
+        )
+        .await?;
+
+        let shard_row = tx
+            .query_one(
+                "UPDATE awr_team.batch_shards
+                 SET input_keys_json = $5,
+                     shard_input_digest = $6,
+                     state = 'pending',
+                     active_actor_id = NULL,
+                     active_client_id = NULL,
+                     active_session_id = NULL,
+                     output_digest = NULL,
+                     output_keys_json = NULL,
+                     result_generation = NULL,
+                     failure_reason = NULL,
+                     updated_at = clock_timestamp()
+                 WHERE tenant_id=$1 AND project_id=$2 AND batch_id=$3 AND shard_id=$4
+                 RETURNING batch_id, shard_id, shard_index, input_keys_json, shard_input_digest,
+                           writer_generation, active_actor_id, active_client_id, active_session_id,
+                           state, output_digest, output_keys_json, result_generation, failure_reason",
+                &[
+                    &tenant_id,
+                    &project_id,
+                    &batch_id,
+                    &shard_id,
+                    &shard_keys_json,
+                    &new_shard_digest,
+                ],
+            )
+            .await?;
+
+        let record = shard_from_row(&shard_row)?;
+        emit_event(
+            &tx,
+            tenant_id,
+            project_id,
+            actor_id.trim(),
+            &parent_work_id,
+            "batch.shard_input_updated",
+            json!({
+                "batch_id": batch_id,
+                "shard_id": shard_id,
+                "new_manifest_digest": new_manifest_digest,
+                "new_shard_input_digest": new_shard_digest,
+            }),
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok((record, new_manifest_digest))
     }
 
     /// Pool-backed convenience wrapper around [`Self::require_batch_verified`].
@@ -1084,6 +1293,28 @@ impl BatchShardingStore {
     }
 }
 
+/// Transaction-scoped completion gate invoked by `work.complete`.
+///
+/// Normal non-batch work items (with zero `batch_manifests` rows) pass
+/// immediately. For batch parents, enforces that every batch has an up-to-date
+/// passing `batch_aggregations` receipt matching live shards and input digests,
+/// returning `Err(PgError::PreconditionsChanged)` if any shard is missing,
+/// incomplete, failed, stale, or drifted.
+pub async fn require_batch_verified_in_tx(
+    tx: &Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    parent_work_id: &str,
+) -> PgResult<()> {
+    BatchShardingStore::require_batch_verified(tx, tenant_id, project_id, parent_work_id)
+        .await
+        .map(|_| ())
+        .map_err(|err| match err {
+            PgError::CompletionRejected => PgError::PreconditionsChanged,
+            other => other,
+        })
+}
+
 struct AggregationEvaluation {
     manifest_digest_verified: bool,
     omitted_keys: Vec<String>,
@@ -1107,6 +1338,17 @@ fn evaluate_aggregation(
     let mut shard_outputs: Vec<Value> = Vec::new();
 
     for shard in shards {
+        let expected_shard_digest = compute_input_manifest_digest(&shard.input_keys);
+        if shard.shard_input_digest != expected_shard_digest {
+            stale_generation_rejections.push(json!({
+                "shard_id": shard.shard_id,
+                "reason": "shard_input_digest_drift",
+                "writer_generation": shard.writer_generation,
+                "expected_shard_input_digest": expected_shard_digest,
+                "actual_shard_input_digest": shard.shard_input_digest,
+            }));
+            continue;
+        }
         if shard.state != ShardState::Succeeded {
             stale_generation_rejections.push(json!({
                 "shard_id": shard.shard_id,
@@ -1147,6 +1389,7 @@ fn evaluate_aggregation(
         }
         shard_outputs.push(json!({
             "shard_id": shard.shard_id,
+            "shard_input_digest": shard.shard_input_digest,
             "writer_generation": shard.writer_generation,
             "output_digest": shard.output_digest,
         }));

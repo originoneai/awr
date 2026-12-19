@@ -2334,6 +2334,11 @@ async fn complete(
         approved_by["review_round_id"] = json!(round);
         approved_by["review_decision_id"] = json!(decision);
     }
+    // Enforce batch-sharding aggregation verification for batch parent work items
+    // inside the completion transaction before committing completion_receipts or
+    // marking work_runtime completed. Non-batch work items pass immediately.
+    crate::batch_sharding::require_batch_verified_in_tx(tx, tenant, project, &command.work_id)
+        .await?;
     let dependency_binding_hash = sha256_hex(json!(&dependency_links).to_string().as_bytes());
     let receipt_id = crate::tx::new_id();
     let independence_for_receipt = if policy == "ordinary_confirm" {

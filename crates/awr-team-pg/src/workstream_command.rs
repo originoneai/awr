@@ -90,6 +90,120 @@ pub(crate) const COMMANDS: &[&str] = &[
     "delivery.integration.prepare",
     "delivery.integration.reject_prepared",
 ];
+
+/// Progression and state-advancing command operations blocked whenever an active
+/// scoped write freeze covers the target project, workstream, work item, or
+/// declared resource path.
+pub(crate) const FREEZE_BLOCKED_OPS: &[&str] = &[
+    "admission.decide",
+    "task.assign",
+    "task.accept_assignment",
+    "task.claim_available",
+    "claim.acquire",
+    "claim.renew",
+    "execution.prepare",
+    "execution.start",
+    "handoff.propose",
+    "handoff.accept",
+    "review.open",
+    "review.accept",
+    "review.decide",
+    "work.rework",
+    "work.complete",
+    "delivery.submit_and_request_review",
+    "delivery.register_pr",
+    "delivery.finalize",
+    "delivery.export.publish",
+    "delivery.adopt",
+    "delivery.connector.configure",
+    "delivery.route.configure",
+    "delivery.route.reuse",
+    "delivery.candidate.select",
+    "delivery.inspection.reserve",
+    "delivery.facts.ingest",
+    "delivery.source.prepare",
+    "delivery.source.renew",
+    "delivery.source.write",
+    "delivery.source.confirm",
+    "delivery.integration.prepare",
+];
+
+/// Recovery, evidence preservation, cancellation, revocation, observation, and
+/// non-executable coordination operations explicitly exempt from write freezes
+/// so operators and agents can preserve state, reconcile unknown effects, or
+/// revoke/cancel without being trapped by the freeze itself.
+pub(crate) const FREEZE_EXEMPT_OPS: &[&str] = &[
+    "session.start",
+    "session.checkpoint",
+    "session.end",
+    "claim.release",
+    "execution.cancel",
+    "execution.report",
+    "execution.attest",
+    "execution.reconcile",
+    "handoff.inspect",
+    "handoff.reject",
+    "handoff.cancel",
+    "handoff.timeout",
+    "evidence.submit",
+    "delivery.evidence.submit",
+    "delivery.observe_pr",
+    "delivery.export.revoke",
+    "delivery.source.abandon",
+    "delivery.integration.reject_prepared",
+    "review.return",
+    "lesson.propose",
+    "lesson.confirm",
+    "lesson.revoke",
+    "lesson.mark_not_applicable",
+    "lesson.promote",
+    "decision.request",
+    "decision.respond",
+    "decision.cancel",
+];
+
+/// Returns `true` if `op` is a progression/mutation operation blocked by an
+/// active write freeze. Defaults fail-closed (`true`) for any unrecognized op
+/// not explicitly listed in [`FREEZE_EXEMPT_OPS`].
+pub(crate) fn command_blocked_by_write_freeze(op: &str) -> bool {
+    if FREEZE_EXEMPT_OPS.contains(&op) {
+        return false;
+    }
+    FREEZE_BLOCKED_OPS.contains(&op) || !FREEZE_EXEMPT_OPS.contains(&op)
+}
+
+fn collect_command_resources<'a>(
+    contract: Option<&'a awr_team::WorkContract>,
+    args: &'a Value,
+) -> Vec<&'a str> {
+    let mut resources = Vec::new();
+    if let Some(contract) = contract {
+        for path in &contract.scope_paths {
+            if !path.is_empty() {
+                resources.push(path.as_str());
+            }
+        }
+    }
+    if let Some(arr) = args.get("declared_scope").and_then(Value::as_array) {
+        for item in arr.iter().filter_map(Value::as_str) {
+            if !item.is_empty() {
+                resources.push(item);
+            }
+        }
+    }
+    if let Some(arr) = args
+        .get("parallel_intent")
+        .and_then(|pi| pi.get("declared_scope"))
+        .and_then(Value::as_array)
+    {
+        for item in arr.iter().filter_map(Value::as_str) {
+            if !item.is_empty() {
+                resources.push(item);
+            }
+        }
+    }
+    resources
+}
 pub(crate) const RECEIPT_PROTOCOL: &str = "awr-team-workstream-command-v1";
 const PROJECT_UPDATE_PROTOCOL: &str = "awr-team-project-update-v1";
 /// Default retention window (7 days) for stored operation and planning receipts.
@@ -575,6 +689,71 @@ impl WorkstreamCommandStore {
         Self { pool }
     }
 
+    /// Pre-check scoped write freezes for `Action::Delivery` progression commands
+    /// while preserving exact idempotent replay for already-committed requests.
+    async fn enforce_write_freeze_for_delivery_op(
+        &self,
+        tenant: &str,
+        project: &str,
+        bearer: &str,
+        command: &WorkstreamCommand,
+    ) -> PgResult<()> {
+        let mut client = self.pool.get().await?;
+        crate::check_schema(&client).await?;
+        let tx = client.transaction().await?;
+        let auth = authenticate_writer(&tx, tenant, project, bearer).await?;
+        // Preserve idempotent replay for already-committed delivery sync requests.
+        let already_committed: bool = tx
+            .query_one(
+                "SELECT EXISTS(
+                    SELECT 1 FROM awr_team.delivery_sync_requests
+                    WHERE tenant_id=$1 AND project_id=$2
+                      AND actor_id=$3 AND client_id=$4 AND request_id=$5
+                )",
+                &[
+                    &tenant,
+                    &project,
+                    &auth.actor_id,
+                    &auth.client_id,
+                    &command.request_id,
+                ],
+            )
+            .await?
+            .get(0);
+        if already_committed {
+            tx.rollback().await?;
+            return Ok(());
+        }
+        let contract: Option<awr_team::WorkContract> = tx
+            .query_opt(
+                "SELECT contract_json FROM awr_team.work_contracts
+                 WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
+                   AND scope_id='main' AND work_id=$4",
+                &[&tenant, &project, &auth.snapshot, &command.work_id],
+            )
+            .await?
+            .and_then(|row| serde_json::from_value(row.get(0)).ok());
+        let stream_id_str = command.workstream_id.to_string();
+        let mut ws_targets = vec![stream_id_str.as_str()];
+        if let Ok(ws_meta) = auth.catalog.get(command.workstream_id) {
+            if !ws_meta.external_key.is_empty() && ws_meta.external_key != stream_id_str {
+                ws_targets.push(ws_meta.external_key.as_str());
+            }
+        }
+        let resources = collect_command_resources(contract.as_ref(), &command.args);
+        crate::write_freeze::WriteFreezeStore::check_write_allowed_for_targets(
+            &tx,
+            tenant,
+            project,
+            &ws_targets,
+            Some(command.work_id.as_str()),
+            &resources,
+        )
+        .await?;
+        tx.rollback().await?;
+        Ok(())
+    }
+
     pub async fn execute(
         &self,
         tenant: &str,
@@ -586,19 +765,26 @@ impl WorkstreamCommandStore {
         if serde_json::to_vec(&command).map_err(|_| invalid())?.len() > 65536 {
             return Err(invalid());
         }
-        let action = match action {
-            Action::Delivery(action) => {
-                return action
-                    .execute(
-                        crate::DeliverySyncStore::from_pool(self.pool.clone()),
-                        tenant,
-                        project,
-                        bearer,
-                    )
-                    .await;
-            }
-            other => other,
-        };
+        let action =
+            match action {
+                Action::Delivery(action) => {
+                    if command_blocked_by_write_freeze(&command.op) {
+                        Box::pin(self.enforce_write_freeze_for_delivery_op(
+                            tenant, project, bearer, &command,
+                        ))
+                        .await?;
+                    }
+                    return action
+                        .execute(
+                            crate::DeliverySyncStore::from_pool(self.pool.clone()),
+                            tenant,
+                            project,
+                            bearer,
+                        )
+                        .await;
+                }
+                other => other,
+            };
         let mut client = self.pool.get().await?;
         crate::check_schema(&client).await?;
         let tx = client.transaction().await?;
@@ -720,6 +906,29 @@ impl WorkstreamCommandStore {
         }
         if contract_hash != command.expected_contract_hash {
             return Err(PgError::PreconditionsChanged);
+        }
+        // Enforce scoped write freezes inside the write transaction AFTER
+        // idempotent replay so retries of already-committed requests recover
+        // receipts while new progression mutations on frozen projects,
+        // workstreams, work items, or resource paths are denied fail-closed.
+        if command_blocked_by_write_freeze(&command.op) {
+            let stream_id_str = stream.to_string();
+            let mut ws_targets = vec![stream_id_str.as_str()];
+            if let Ok(ws_meta) = auth.catalog.get(stream) {
+                if !ws_meta.external_key.is_empty() && ws_meta.external_key != stream_id_str {
+                    ws_targets.push(ws_meta.external_key.as_str());
+                }
+            }
+            let resources = collect_command_resources(Some(&contract), &command.args);
+            crate::write_freeze::WriteFreezeStore::check_write_allowed_for_targets(
+                &tx,
+                tenant,
+                project,
+                &ws_targets,
+                Some(command.work_id.as_str()),
+                &resources,
+            )
+            .await?;
         }
         if ["task.", "claim.", "execution.", "handoff.", "decision."]
             .iter()
@@ -1484,4 +1693,45 @@ pub(crate) async fn inspect_project_command(
         }));
     }
     Ok(unknown_inspect_response(request))
+}
+
+#[cfg(test)]
+mod freeze_policy_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn write_freeze_classification_exhaustively_partitions_commands() {
+        let all: BTreeSet<&str> = COMMANDS.iter().copied().collect();
+        let blocked: BTreeSet<&str> = FREEZE_BLOCKED_OPS.iter().copied().collect();
+        let exempt: BTreeSet<&str> = FREEZE_EXEMPT_OPS.iter().copied().collect();
+        assert!(
+            blocked.is_disjoint(&exempt),
+            "ops must not be both blocked and exempt: {:?}",
+            blocked.intersection(&exempt).collect::<Vec<_>>()
+        );
+        let union: BTreeSet<&str> = blocked.union(&exempt).copied().collect();
+        assert_eq!(
+            all,
+            union,
+            "write-freeze policy must classify every command in COMMANDS (missing={:?}, extra={:?})",
+            all.difference(&union).collect::<Vec<_>>(),
+            union.difference(&all).collect::<Vec<_>>(),
+        );
+        assert!(command_blocked_by_write_freeze("claim.acquire"));
+        assert!(command_blocked_by_write_freeze("task.claim_available"));
+        assert!(command_blocked_by_write_freeze("execution.start"));
+        assert!(command_blocked_by_write_freeze("handoff.accept"));
+        assert!(command_blocked_by_write_freeze("work.complete"));
+        assert!(command_blocked_by_write_freeze("delivery.export.publish"));
+        assert!(!command_blocked_by_write_freeze("session.checkpoint"));
+        assert!(!command_blocked_by_write_freeze("session.end"));
+        assert!(!command_blocked_by_write_freeze("claim.release"));
+        assert!(!command_blocked_by_write_freeze("execution.cancel"));
+        assert!(!command_blocked_by_write_freeze("execution.reconcile"));
+        assert!(!command_blocked_by_write_freeze("delivery.export.revoke"));
+        assert!(!command_blocked_by_write_freeze("lesson.revoke"));
+        // Fail-closed default for unknown future operations.
+        assert!(command_blocked_by_write_freeze("unknown.future.mutation"));
+    }
 }

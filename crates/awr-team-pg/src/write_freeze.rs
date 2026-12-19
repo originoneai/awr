@@ -283,11 +283,34 @@ impl WriteFreezeStore {
         work_id: Option<&str>,
         resources: &[&str],
     ) -> PgResult<()> {
-        let blocking = Self::active_blocking_freezes(
+        let ws_targets: Vec<&str> = workstream_id.into_iter().collect();
+        Self::check_write_allowed_for_targets(
             tx,
             tenant_id,
             project_id,
-            workstream_id,
+            &ws_targets,
+            work_id,
+            resources,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::check_write_allowed`] accepting multiple workstream
+    /// identifiers (for example both the canonical UUID and the human external key)
+    /// so freezes targeting either form block progression writes consistently.
+    pub async fn check_write_allowed_for_targets(
+        tx: &Transaction<'_>,
+        tenant_id: &str,
+        project_id: &str,
+        workstream_targets: &[&str],
+        work_id: Option<&str>,
+        resources: &[&str],
+    ) -> PgResult<()> {
+        let blocking = Self::active_blocking_freezes_for_targets(
+            tx,
+            tenant_id,
+            project_id,
+            workstream_targets,
             work_id,
             resources,
         )
@@ -332,13 +355,35 @@ impl WriteFreezeStore {
         work_id: Option<&str>,
         resources: &[&str],
     ) -> PgResult<Vec<WriteFreezeRecord>> {
+        let ws_targets: Vec<&str> = workstream_id.into_iter().collect();
+        Self::active_blocking_freezes_for_targets(
+            tx,
+            tenant_id,
+            project_id,
+            &ws_targets,
+            work_id,
+            resources,
+        )
+        .await
+    }
+
+    /// Inspect which active freezes block a write against any of the supplied
+    /// workstream targets, work item, or resource paths.
+    pub async fn active_blocking_freezes_for_targets(
+        tx: &Transaction<'_>,
+        tenant_id: &str,
+        project_id: &str,
+        workstream_targets: &[&str],
+        work_id: Option<&str>,
+        resources: &[&str],
+    ) -> PgResult<Vec<WriteFreezeRecord>> {
         let active = Self::list_active_freezes_in_tx(tx, tenant_id, project_id).await?;
         let mut blocking = Vec::new();
         for freeze in active {
             let matches = match freeze.scope_kind {
                 FreezeScopeKind::Project => freeze.target_id == project_id,
                 FreezeScopeKind::Workstream => {
-                    workstream_id.is_some_and(|ws| ws == freeze.target_id)
+                    workstream_targets.iter().any(|ws| *ws == freeze.target_id)
                 }
                 FreezeScopeKind::Work => work_id.is_some_and(|w| w == freeze.target_id),
                 FreezeScopeKind::Resource => resources

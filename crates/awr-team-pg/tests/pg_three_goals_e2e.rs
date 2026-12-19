@@ -36,12 +36,12 @@ use awr_team_pg::{
     ApprovedFactStatus, AuthorizationStore, BatchShardingStore, BatchStopCondition,
     ClaimShardRequest, CreateBatchRequest, DeliveryReleaseStore, FreezeScopeKind, FreezeStatus,
     FreezeTriggerKind, HandoffStore, ImplementedFactStatus, IngestRequest,
-    LessonEngagementDisposition, MergedFactStatus, PgError, PlanningDraftRequest,
-    PlanningSuggestRequest, PostReleaseCheckStatus, RecordReleaseRequest, ReleaseTrustLevel,
-    ReleasedFactStatus, ReportShardRequest, ShardBoundarySpec, ShardOutcome, ShardState,
-    SourceFile, SourceStore, UnfreezeRequest, VerificationReceipt, VerifiedFactStatus,
+    LessonEngagementDisposition, LessonOfferTokenClaims, MergedFactStatus, PgError,
+    PlanningDraftRequest, PlanningSuggestRequest, PostReleaseCheckStatus, RecordReleaseRequest,
+    ReleaseTrustLevel, ReleasedFactStatus, ReportShardRequest, ShardBoundarySpec, ShardOutcome,
+    ShardState, SourceFile, SourceStore, UnfreezeRequest, VerificationReceipt, VerifiedFactStatus,
     VerifyAggregationRequest, WorkstreamCommand, WorkstreamQuery, WorkstreamReadStore,
-    WriteFreezeRequest, WriteFreezeStore, compute_input_manifest_digest,
+    WriteFreezeRequest, WriteFreezeStore, compute_input_manifest_digest, mint_lesson_offer_token,
     workstream_credential_hash,
 };
 use serde_json::{Value, json};
@@ -344,6 +344,8 @@ mod order_export_env {
     pub struct OrderExportFixture {
         pub _guard: MutexGuard<'static, ()>,
         pub admin: Client,
+        pub db: String,
+        pub app_cfg: tokio_postgres::Config,
         pub reads: WorkstreamReadStore,
         pub sources: SourceStore,
         pub releases: DeliveryReleaseStore,
@@ -711,6 +713,8 @@ mod order_export_env {
         OrderExportFixture {
             _guard: guard,
             admin,
+            db,
+            app_cfg: app_cfg.clone(),
             reads: WorkstreamReadStore::from_config(app_cfg.clone()),
             sources,
             releases: DeliveryReleaseStore::from_config(app_cfg),
@@ -2533,36 +2537,30 @@ async fn order_export_phase_6(f: &order_export_env::OrderExportFixture) {
         .unwrap();
     assert_eq!(adopted.disposition, LessonEngagementDisposition::Adopted);
 
-    f.reads
-        .commands()
-        .record_lesson_delivery(
-            TENANT,
-            PROJECT,
-            "dev-a",
-            "dev-a-codex",
-            &na_offer_token,
+    // Mark secondary lesson `not_applicable` through the real command layer
+    // (`WorkstreamCommandStore::execute` -> `lesson.mark_not_applicable`) from the
+    // consuming task `async-export-v2` with its verifiable `offer_token`.
+    let na_async_sess = f
+        .start_sess(DEV_A_CODEX_TOKEN, "async-export-v2", "oer-na-async-sess")
+        .await;
+    let na_receipt = f
+        .exec_ok(
+            DEV_A_CODEX_TOKEN,
             "async-export-v2",
-            &na_lesson_id,
-            2,
+            "oer-na-mark-async",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": na_async_sess,
+                "expected_session_version": "1",
+                "lesson_id": na_lesson_id,
+                "expected_lesson_version": "2",
+                "reason": "Async export v2 uses distributed lease instead of legacy sync lock file",
+                "offer_token": na_offer_token,
+            }),
         )
-        .await
-        .unwrap();
-    let na_eng = f
-        .reads
-        .commands()
-        .record_lesson_engagement(
-            TENANT,
-            PROJECT,
-            "async-export-v2",
-            &na_lesson_id,
-            2,
-            LessonEngagementDisposition::NotApplicable,
-            None,
-            Some("Async export v2 uses distributed lease instead of legacy sync lock file"),
-        )
-        .await
-        .unwrap();
-    assert_eq!(na_eng.outcome_status, "not_adopted");
+        .await;
+    assert_eq!(na_receipt["lesson_version"], "2");
+    assert_eq!(na_receipt["duplicate_feedback"], false);
 
     // Complete `async-export-v2` via real execution + independent review + `work.complete`.
     f.complete_work_independently(
@@ -5838,4 +5836,1567 @@ async fn review_check_feedback_from_recipient() {
         res.is_ok(),
         "cannot provide feedback from the task consuming the lesson"
     );
+}
+
+async fn b1_unfreeze_with_receipt(
+    freezes: &WriteFreezeStore,
+    freeze_id: String,
+    condition: String,
+) {
+    use order_export_env::*;
+    freezes
+        .unfreeze(&UnfreezeRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            freeze_id,
+            unfrozen_by_actor_id: "supervisor".into(),
+            verification_receipt: VerificationReceipt {
+                verified_condition: condition,
+                evidence_ref: "audit:verified-safe-to-resume".into(),
+                verified_by_actor_id: "supervisor".into(),
+                summary: Some("Verified side effect settled cleanly".into()),
+                evidence_digest: None,
+            },
+        })
+        .await
+        .unwrap();
+}
+
+async fn b1_phase_work_freeze_and_exemptions(
+    f: &order_export_env::OrderExportFixture,
+    freezes: &WriteFreezeStore,
+) {
+    use order_export_env::*;
+
+    // Prepare `backend-retry` with an active claim and prepared execution BEFORE freezing.
+    let runner_sess = f
+        .start_sess(RUNNER_BACKEND_TOKEN, "backend-retry", "b1-runner-sess")
+        .await;
+    let p_pre = f.prepare(RUNNER_BACKEND_TOKEN, "backend-retry").await;
+    let claim = f
+        .exec_ok(
+            RUNNER_BACKEND_TOKEN,
+            "backend-retry",
+            "b1-claim-pre",
+            "claim.acquire",
+            json!({
+                "session_id": runner_sess,
+                "expected_session_version": "1",
+                "expected_work_version": p_pre["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),
+                "ttl_seconds": 600,
+            }),
+        )
+        .await;
+    let p_prep = f.prepare(RUNNER_BACKEND_TOKEN, "backend-retry").await;
+    let intent = f
+        .exec_ok(
+            RUNNER_BACKEND_TOKEN,
+            "backend-retry",
+            "b1-exec-prep",
+            "execution.prepare",
+            json!({
+                "session_id": runner_sess,
+                "expected_session_version": "1",
+                "claim_id": claim["claim_id"],
+                "expected_fence": claim["fence"],
+                "expected_lease_version": claim["lease_version"],
+                "expected_work_version": p_prep["data"]["runtime"]["work_version"],
+                "input_digest": INPUT_DIGEST,
+                "declared_scope": ["src/export/retry"],
+            }),
+        )
+        .await;
+
+    // Activate a work-scoped write freeze on `backend-retry`.
+    let cond_work = "Confirm external callback state before resuming".to_owned();
+    let work_freeze = freezes
+        .freeze(&WriteFreezeRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            scope_kind: FreezeScopeKind::Work,
+            target_id: "backend-retry".into(),
+            trigger_kind: FreezeTriggerKind::UnknownExternalEffect,
+            reason: "Late callback state unconfirmed".into(),
+            release_condition: cond_work.clone(),
+            frozen_by_actor_id: "supervisor".into(),
+        })
+        .await
+        .unwrap();
+
+    // 1. Blocked progression: `execution.start` on frozen work MUST be rejected.
+    let p_start = f.prepare(RUNNER_BACKEND_TOKEN, "backend-retry").await;
+    let start_err = f
+        .exec(
+            RUNNER_BACKEND_TOKEN,
+            "backend-retry",
+            "b1-exec-start-blocked",
+            "execution.start",
+            json!({
+                "session_id": runner_sess,
+                "expected_session_version": "1",
+                "claim_id": claim["claim_id"],
+                "expected_fence": claim["fence"],
+                "expected_lease_version": claim["lease_version"],
+                "expected_work_version": p_start["data"]["runtime"]["work_version"],
+                "execution_id": intent["execution_id"],
+                "expected_execution_version": intent["execution_version"],
+                "execution_mode": "caller_managed",
+            }),
+        )
+        .await;
+    assert!(
+        matches!(start_err, Err(PgError::ProjectNotAvailable)),
+        "execution.start must be blocked under active work freeze, got {start_err:?}"
+    );
+
+    // 2. Exempt recovery ops (`session.checkpoint`, `execution.cancel`, `claim.release`, `session.end`)
+    // MUST still succeed on the frozen work item!
+    let ckpt_ok = f
+        .exec_ok(
+            RUNNER_BACKEND_TOKEN,
+            "backend-retry",
+            "b1-frozen-ckpt",
+            "session.checkpoint",
+            json!({
+                "session_id": runner_sess,
+                "expected_session_version": "1",
+                "context_hash": p_start["data"]["context_hash"],
+                "next_action": "Await freeze verification receipt",
+                "open_loops": ["Confirm external callback"],
+                "claim_id": claim["claim_id"],
+                "expected_fence": claim["fence"],
+                "expected_lease_version": claim["lease_version"],
+            }),
+        )
+        .await;
+    assert_eq!(ckpt_ok["session_version"], "2");
+
+    f.exec_ok(
+        RUNNER_BACKEND_TOKEN,
+        "backend-retry",
+        "b1-frozen-cancel-exec",
+        "execution.cancel",
+        json!({
+            "session_id": runner_sess,
+            "expected_session_version": "2",
+            "execution_id": intent["execution_id"],
+            "expected_execution_version": intent["execution_version"],
+        }),
+    )
+    .await;
+
+    f.exec_ok(
+        RUNNER_BACKEND_TOKEN,
+        "backend-retry",
+        "b1-frozen-release",
+        "claim.release",
+        json!({
+            "session_id": runner_sess,
+            "expected_session_version": "2",
+            "claim_id": claim["claim_id"],
+            "expected_fence": claim["fence"],
+            "expected_lease_version": claim["lease_version"],
+        }),
+    )
+    .await;
+
+    f.exec_ok(
+        RUNNER_BACKEND_TOKEN,
+        "backend-retry",
+        "b1-frozen-end-sess",
+        "session.end",
+        json!({
+            "session_id": runner_sess,
+            "expected_session_version": "2",
+        }),
+    )
+    .await;
+
+    // 3. Reads (`work.prepare`, `work.observe`, `command.inspect`) remain available under freeze.
+    let _prep_ok = f.prepare(RUNNER_BACKEND_TOKEN, "backend-retry").await;
+    let mut obs_q = make_query("work.observe");
+    obs_q.work_id = Some("backend-retry".into());
+    let obs_res = f
+        .reads
+        .query(TENANT, PROJECT, RUNNER_BACKEND_TOKEN, obs_q)
+        .await;
+    assert!(obs_res.is_ok(), "work.observe must succeed under freeze");
+    let mut inspect_q = make_query("command.inspect");
+    inspect_q.work_id = Some("backend-retry".into());
+    inspect_q.request_id = Some("b1-frozen-ckpt".into());
+    let inspect_res = f
+        .reads
+        .query(TENANT, PROJECT, RUNNER_BACKEND_TOKEN, inspect_q)
+        .await
+        .unwrap();
+    assert_eq!(inspect_res["data"]["state"], "committed");
+
+    // 4. Both direct `claim.acquire` and free-pool `task.claim_available` are blocked on frozen work.
+    let grok_frozen_sess = f
+        .start_sess(DEV_A_GROK_TOKEN, "backend-retry", "b1-grok-sess")
+        .await;
+    let p_frozen = f.prepare(DEV_A_GROK_TOKEN, "backend-retry").await;
+    let direct_claim_err = f
+        .exec(
+            DEV_A_GROK_TOKEN,
+            "backend-retry",
+            "b1-direct-claim-blocked",
+            "claim.acquire",
+            json!({
+                "session_id": grok_frozen_sess,
+                "expected_session_version": "1",
+                "expected_work_version": p_frozen["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),
+                "ttl_seconds": 600,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(direct_claim_err, Err(PgError::ProjectNotAvailable)),
+        "claim.acquire must be blocked under work freeze, got {direct_claim_err:?}"
+    );
+    let free_claim_err = f
+        .exec(
+            DEV_A_GROK_TOKEN,
+            "backend-retry",
+            "b1-pool-claim-blocked",
+            "task.claim_available",
+            json!({
+                "session_id": grok_frozen_sess,
+                "expected_session_version": "1",
+                "expected_responsibility_version": p_frozen["data"]["responsibility"]["version"],
+                "expected_work_version": p_frozen["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),
+                "ttl_seconds": 600,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(free_claim_err, Err(PgError::ProjectNotAvailable)),
+        "task.claim_available must be blocked under work freeze, got {free_claim_err:?}"
+    );
+
+    // 5. Unrelated unfrozen work (`frontend-ui`) in the SAME project continues claiming normally!
+    let dev_b_sess = f
+        .start_sess(DEV_B_TOKEN, "frontend-ui", "b1-front-sess")
+        .await;
+    let p_front = f.prepare(DEV_B_TOKEN, "frontend-ui").await;
+    let front_claim = f
+        .exec_ok(
+            DEV_B_TOKEN,
+            "frontend-ui",
+            "b1-front-claim-ok",
+            "task.claim_available",
+            json!({
+                "session_id": dev_b_sess,
+                "expected_session_version": "1",
+                "expected_responsibility_version": p_front["data"]["responsibility"]["version"],
+                "expected_work_version": p_front["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),
+                "ttl_seconds": 600,
+            }),
+        )
+        .await;
+    assert_eq!(front_claim["state"], "active");
+
+    b1_unfreeze_with_receipt(freezes, work_freeze.freeze_id, cond_work).await;
+}
+
+async fn b1_phase_complete_and_delivery_freeze(
+    f: &order_export_env::OrderExportFixture,
+    freezes: &WriteFreezeStore,
+) {
+    use order_export_env::*;
+
+    let (runner_ev_sess, ev_id, ev_sha, _) = Box::pin(f.run_trusted_execution_and_submit_evidence(
+        RUNNER_BACKEND_TOKEN,
+        "backend-retry",
+        &["src/export/retry"],
+        &["src/export/retry/cancel.rs"],
+        &["cargo.test.export_retry"],
+        "backend-retry-b1-artifact",
+        "b1-backend",
+    ))
+    .await;
+    let rev_sess = f
+        .start_sess(REVIEWER_TOKEN, "backend-retry", "b1-rev-sess")
+        .await;
+    let sup_sess = f
+        .start_sess(SUPERVISOR_TOKEN, "backend-retry", "b1-sup-sess")
+        .await;
+    let round = f
+        .exec_ok(
+            RUNNER_BACKEND_TOKEN,
+            "backend-retry",
+            "b1-rev-open",
+            "review.open",
+            json!({
+                "session_id": runner_ev_sess,
+                "expected_session_version": "1",
+                "evidence_id": ev_id,
+            }),
+        )
+        .await;
+    f.exec_ok(
+        REVIEWER_TOKEN,
+        "backend-retry",
+        "b1-rev-accept",
+        "review.accept",
+        json!({
+            "session_id": rev_sess,
+            "expected_session_version": "1",
+            "round_id": round["round_id"],
+            "reason": "Independent approval ready for completion gate test",
+        }),
+    )
+    .await;
+
+    let cond_complete = "Verify release signoff before completing".to_owned();
+    let complete_freeze = freezes
+        .freeze(&WriteFreezeRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            scope_kind: FreezeScopeKind::Work,
+            target_id: "backend-retry".into(),
+            trigger_kind: FreezeTriggerKind::Manual,
+            reason: "Hold completion during verification".into(),
+            release_condition: cond_complete.clone(),
+            frozen_by_actor_id: "supervisor".into(),
+        })
+        .await
+        .unwrap();
+    let complete_err = f
+        .exec(
+            SUPERVISOR_TOKEN,
+            "backend-retry",
+            "b1-complete-blocked",
+            "work.complete",
+            json!({
+                "session_id": sup_sess,
+                "expected_session_version": "1",
+                "evidence_id": ev_id,
+                "context_complete": true,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(complete_err, Err(PgError::ProjectNotAvailable)),
+        "work.complete must be blocked under work freeze, got {complete_err:?}"
+    );
+    assert_ne!(f.work_runtime("backend-retry").await.0, "completed");
+
+    b1_unfreeze_with_receipt(freezes, complete_freeze.freeze_id, cond_complete).await;
+    let completed = f
+        .exec_ok(
+            SUPERVISOR_TOKEN,
+            "backend-retry",
+            "b1-complete-ok",
+            "work.complete",
+            json!({
+                "session_id": sup_sess,
+                "expected_session_version": "1",
+                "evidence_id": ev_id,
+                "context_complete": true,
+            }),
+        )
+        .await;
+    let receipt_id = completed["receipt_id"].as_str().unwrap().to_owned();
+
+    // Freeze before delivery export publish -> blocked; unfreeze -> publish succeeds;
+    // freeze again -> delivery.export.revoke (revocation exempt) succeeds!
+    let cond_delivery = "Confirm consumer contract stability".to_owned();
+    let delivery_freeze = freezes
+        .freeze(&WriteFreezeRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            scope_kind: FreezeScopeKind::Work,
+            target_id: "backend-retry".into(),
+            trigger_kind: FreezeTriggerKind::AuthorityChange,
+            reason: "Pause delivery export publication".into(),
+            release_condition: cond_delivery.clone(),
+            frozen_by_actor_id: "supervisor".into(),
+        })
+        .await
+        .unwrap();
+    let consumer_prep = f.prepare(SUPERVISOR_TOKEN, "integration-verify").await;
+    let pub_err = f
+        .exec(
+            SUPERVISOR_TOKEN,
+            "backend-retry",
+            "b1-export-publish-blocked",
+            "delivery.export.publish",
+            json!({
+                "session_id": sup_sess,
+                "expected_session_version": "1",
+                "consumer_work_id": "integration-verify",
+                "expected_consumer_contract_hash": consumer_prep["data"]["contract_hash"],
+                "expected_consumer_ownership_version": consumer_prep["data"]["ownership_version"],
+                "receipt_id": receipt_id,
+                "expected_artifact_sha256": ev_sha,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(pub_err, Err(PgError::ProjectNotAvailable)),
+        "delivery.export.publish must be blocked under freeze, got {pub_err:?}"
+    );
+    b1_unfreeze_with_receipt(freezes, delivery_freeze.freeze_id, cond_delivery).await;
+    let export_pub = f
+        .publish_export(
+            &sup_sess,
+            "integration-verify",
+            &receipt_id,
+            &ev_sha,
+            "b1-export-publish-ok",
+        )
+        .await;
+    let cond_revoke = "Re-enable exports after revocation audit".to_owned();
+    let revoke_freeze = freezes
+        .freeze(&WriteFreezeRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            scope_kind: FreezeScopeKind::Work,
+            target_id: "backend-retry".into(),
+            trigger_kind: FreezeTriggerKind::ContractViolation,
+            reason: "Revoke published export under active freeze".into(),
+            release_condition: cond_revoke.clone(),
+            frozen_by_actor_id: "supervisor".into(),
+        })
+        .await
+        .unwrap();
+    f.exec_ok(
+        SUPERVISOR_TOKEN,
+        "backend-retry",
+        "b1-export-revoke-exempt",
+        "delivery.export.revoke",
+        json!({
+            "session_id": sup_sess,
+            "expected_session_version": "1",
+            "export_id": export_pub["export_id"],
+            "expected_export_version": export_pub["export_version"],
+        }),
+    )
+    .await;
+    b1_unfreeze_with_receipt(freezes, revoke_freeze.freeze_id, cond_revoke).await;
+}
+
+async fn b1_phase_resource_freeze_handoff_and_replay(
+    f: &order_export_env::OrderExportFixture,
+    freezes: &WriteFreezeStore,
+) {
+    use order_export_env::*;
+
+    // 6. Resource-path freeze (`src/export/retry`) blocks `handoff.accept` on `async-export-v2`
+    // while `handoff.inspect` remains exempt, and exact replay of a committed `handoff.accept`
+    // still recovers its receipt even after re-freezing!
+    let ho_s1 = f
+        .start_sess(DEV_A_GROK_TOKEN, "async-export-v2", "b1-ho-s1")
+        .await;
+    let ho_s2 = f
+        .start_sess(DEV_A_CODEX_TOKEN, "async-export-v2", "b1-ho-s2")
+        .await;
+    let p_a2 = f.prepare(DEV_A_GROK_TOKEN, "async-export-v2").await;
+    let a2_claim = f
+        .exec_ok(
+            DEV_A_GROK_TOKEN,
+            "async-export-v2",
+            "b1-a2-claim",
+            "task.claim_available",
+            json!({
+                "session_id": ho_s1,
+                "expected_session_version": "1",
+                "expected_responsibility_version": p_a2["data"]["responsibility"]["version"],
+                "expected_work_version": p_a2["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),
+                "ttl_seconds": 600,
+            }),
+        )
+        .await;
+    let p_a2_ckpt = f.prepare(DEV_A_GROK_TOKEN, "async-export-v2").await;
+    f.exec_ok(
+        DEV_A_GROK_TOKEN,
+        "async-export-v2",
+        "b1-a2-ckpt",
+        "session.checkpoint",
+        json!({
+            "session_id": ho_s1,
+            "expected_session_version": "1",
+            "context_hash": p_a2_ckpt["data"]["context_hash"],
+            "next_action": "Hand off async export pipeline to codex",
+            "open_loops": ["Verify distributed lease"],
+            "claim_id": a2_claim["claim_id"],
+            "expected_fence": a2_claim["fence"],
+            "expected_lease_version": a2_claim["lease_version"],
+        }),
+    )
+    .await;
+    let now_ms = server_now_ms(&f.admin).await;
+    let ho_prop = f
+        .exec_ok(
+            DEV_A_GROK_TOKEN,
+            "async-export-v2",
+            "b1-ho-propose",
+            "handoff.propose",
+            json!({
+                "session_id": ho_s1,
+                "expected_session_version": "2",
+                "handoff_id": "b1-ho-1",
+                "kind": "execution",
+                "to_person_id": "dev-a",
+                "proposed_successor": {
+                    "kind": "agent_run",
+                    "person_id": "dev-a",
+                    "agent_id": "dev-a-codex",
+                    "binding_id": "bind-dev-a-codex"
+                },
+                "proposer_fence": a2_claim["fence"],
+                "now_ms": now_ms,
+            }),
+        )
+        .await;
+
+    let cond_res = "Clear src/export/retry path freeze".to_owned();
+    let res_freeze = freezes
+        .freeze(&WriteFreezeRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            scope_kind: FreezeScopeKind::Resource,
+            target_id: "src/export/retry".into(),
+            trigger_kind: FreezeTriggerKind::ContractViolation,
+            reason: "Protect shared retry path during hotfix".into(),
+            release_condition: cond_res.clone(),
+            frozen_by_actor_id: "supervisor".into(),
+        })
+        .await
+        .unwrap();
+
+    // `handoff.inspect` is exempt even while resource path is frozen.
+    let ho_insp = f
+        .exec_ok(
+            DEV_A_CODEX_TOKEN,
+            "async-export-v2",
+            "b1-ho-inspect-exempt",
+            "handoff.inspect",
+            json!({
+                "session_id": ho_s2,
+                "expected_session_version": "1",
+                "handoff_id": "b1-ho-1",
+                "expected_handoff_version": ho_prop["version"],
+                "inspector_person_id": "dev-a",
+                "now_ms": now_ms,
+            }),
+        )
+        .await;
+    // `handoff.accept` is blocked by the matching `src/export/retry` resource freeze!
+    let ho_accept_args = json!({
+        "session_id": ho_s2,
+        "expected_session_version": "1",
+        "handoff_id": "b1-ho-1",
+        "expected_handoff_version": ho_insp["version"],
+        "acceptor_person_id": "dev-a",
+        "successor_execution": {
+            "kind": "agent_run",
+            "person_id": "dev-a",
+            "agent_id": "dev-a-codex",
+            "binding_id": "bind-dev-a-codex"
+        },
+        "expected_current_fence": a2_claim["fence"],
+        "inspection_request_id": "b1-ho-inspect-exempt",
+        "now_ms": now_ms,
+    });
+    let ho_accept_err = f
+        .exec(
+            DEV_A_CODEX_TOKEN,
+            "async-export-v2",
+            "b1-ho-accept-blocked",
+            "handoff.accept",
+            ho_accept_args.clone(),
+        )
+        .await;
+    assert!(
+        matches!(ho_accept_err, Err(PgError::ProjectNotAvailable)),
+        "handoff.accept must be blocked by resource-path freeze, got {ho_accept_err:?}"
+    );
+
+    // Unfreeze -> `handoff.accept` succeeds, then re-freezing still permits exact idempotent replay!
+    b1_unfreeze_with_receipt(freezes, res_freeze.freeze_id, cond_res).await;
+    let p_a2_accept = f.prepare(DEV_A_CODEX_TOKEN, "async-export-v2").await;
+    let accept_cmd = make_command(
+        &p_a2_accept,
+        "b1-ho-accept-ok",
+        "handoff.accept",
+        ho_accept_args,
+    );
+    let committed_accept = f
+        .reads
+        .commands()
+        .execute(TENANT, PROJECT, DEV_A_CODEX_TOKEN, accept_cmd.clone())
+        .await
+        .unwrap();
+    assert_eq!(committed_accept["receipt"]["data"]["status"], "accepted");
+
+    let _post_commit_freeze = freezes
+        .freeze(&WriteFreezeRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            scope_kind: FreezeScopeKind::Work,
+            target_id: "async-export-v2".into(),
+            trigger_kind: FreezeTriggerKind::Manual,
+            reason: "Post-commit freeze verifying replay recovery".into(),
+            release_condition: "Done testing replay".into(),
+            frozen_by_actor_id: "supervisor".into(),
+        })
+        .await
+        .unwrap();
+    let replayed_accept = f
+        .reads
+        .commands()
+        .execute(TENANT, PROJECT, DEV_A_CODEX_TOKEN, accept_cmd)
+        .await
+        .unwrap();
+    assert_eq!(replayed_accept["replayed"], true);
+    assert_eq!(replayed_accept["receipt"], committed_accept["receipt"]);
+}
+
+#[tokio::test]
+async fn fix_b1_write_freeze_enforced_in_command_execution_with_exemptions() {
+    use order_export_env::*;
+    let f = Box::pin(setup()).await;
+    let freezes = WriteFreezeStore::from_config(f.app_cfg.clone());
+    Box::pin(b1_phase_work_freeze_and_exemptions(&f, &freezes)).await;
+    Box::pin(b1_phase_complete_and_delivery_freeze(&f, &freezes)).await;
+    Box::pin(b1_phase_resource_freeze_handoff_and_replay(&f, &freezes)).await;
+}
+
+async fn b2_run_batch_complete_gate(f: &order_export_env::OrderExportFixture) {
+    use order_export_env::*;
+    let batches = BatchShardingStore::from_config(f.app_cfg.clone());
+    let work_id = "async-export-v2";
+
+    // Satisfy ALL non-batch prerequisites of `work.complete` (execution + evidence + independent review).
+    let (runner_sess, ev_id, _, _) = Box::pin(f.run_trusted_execution_and_submit_evidence(
+        RUNNER_ASYNC2_TOKEN,
+        work_id,
+        &["src/export/retry"],
+        &["src/export/retry/batch_parent.rs"],
+        &["cargo.test.async_export_v2"],
+        "batch-parent-verified-artifact",
+        "b2-parent",
+    ))
+    .await;
+    let rev_sess = f.start_sess(REVIEWER_TOKEN, work_id, "b2-rev-sess").await;
+    let sup_sess = f.start_sess(SUPERVISOR_TOKEN, work_id, "b2-sup-sess").await;
+    let round = f
+        .exec_ok(
+            RUNNER_ASYNC2_TOKEN,
+            work_id,
+            "b2-rev-open",
+            "review.open",
+            json!({
+                "session_id": runner_sess,
+                "expected_session_version": "1",
+                "evidence_id": ev_id,
+            }),
+        )
+        .await;
+    f.exec_ok(
+        REVIEWER_TOKEN,
+        work_id,
+        "b2-rev-accept",
+        "review.accept",
+        json!({
+            "session_id": rev_sess,
+            "expected_session_version": "1",
+            "round_id": round["round_id"],
+            "reason": "Independent approval before batch completion verification",
+        }),
+    )
+    .await;
+
+    // Create a 2-shard batch owned by `async-export-v2`.
+    let batch = batches
+        .create_batch(&CreateBatchRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            parent_work_id: work_id.into(),
+            input_keys: vec!["k-1".into(), "k-2".into(), "k-3".into(), "k-4".into()],
+            shard_boundaries: vec![
+                ShardBoundarySpec {
+                    shard_id: "shard-1".into(),
+                    input_keys: vec!["k-1".into(), "k-2".into()],
+                },
+                ShardBoundarySpec {
+                    shard_id: "shard-2".into(),
+                    input_keys: vec!["k-3".into(), "k-4".into()],
+                },
+            ],
+            concurrency_cap: 2,
+            stop_condition: BatchStopCondition::default(),
+            created_by_actor_id: "supervisor".into(),
+        })
+        .await
+        .unwrap();
+
+    // Case A: Only shard-1 succeeded (shard-2 missing) -> real `work.complete` MUST reject!
+    let s1 = batches
+        .claim_shard(&ClaimShardRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            batch_id: batch.batch_id.clone(),
+            shard_id: "shard-1".into(),
+            actor_id: "dev-a-grok".into(),
+            client_id: "grok-cli".into(),
+            session_id: "b2-s1".into(),
+        })
+        .await
+        .unwrap();
+    batches
+        .report_shard(&ReportShardRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            batch_id: batch.batch_id.clone(),
+            shard_id: "shard-1".into(),
+            expected_writer_generation: s1.writer_generation,
+            outcome: ShardOutcome::Succeeded,
+            output_keys: Some(vec!["k-1".into(), "k-2".into()]),
+            output_digest: Some(sha256_hex(b"shard-1-out")),
+            failure_reason: None,
+        })
+        .await
+        .unwrap();
+
+    let missing_err = f
+        .exec(
+            SUPERVISOR_TOKEN,
+            work_id,
+            "b2-complete-missing-shard",
+            "work.complete",
+            json!({
+                "session_id": sup_sess,
+                "expected_session_version": "1",
+                "evidence_id": ev_id,
+                "context_complete": true,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(missing_err, Err(PgError::PreconditionsChanged)),
+        "work.complete must fail with PreconditionsChanged when a shard is missing, got {missing_err:?}"
+    );
+    assert_ne!(f.work_runtime(work_id).await.0, "completed");
+
+    // Failed aggregation attempt while shard-2 is missing keeps `work.complete` rejected.
+    let failed_agg = batches
+        .verify_aggregation(&VerifyAggregationRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            batch_id: batch.batch_id.clone(),
+            observed_input_digest: batch.input_manifest_digest.clone(),
+            verified_by_actor_id: "supervisor".into(),
+        })
+        .await
+        .unwrap();
+    assert!(!failed_agg.passed);
+    assert_eq!(failed_agg.omitted_keys, vec!["k-3", "k-4"]);
+
+    // Complete shard-2 and pass initial aggregation verification.
+    let s2 = batches
+        .claim_shard(&ClaimShardRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            batch_id: batch.batch_id.clone(),
+            shard_id: "shard-2".into(),
+            actor_id: "dev-a-codex".into(),
+            client_id: "codex-cli".into(),
+            session_id: "b2-s2".into(),
+        })
+        .await
+        .unwrap();
+    batches
+        .report_shard(&ReportShardRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            batch_id: batch.batch_id.clone(),
+            shard_id: "shard-2".into(),
+            expected_writer_generation: s2.writer_generation,
+            outcome: ShardOutcome::Succeeded,
+            output_keys: Some(vec!["k-3".into(), "k-4".into()]),
+            output_digest: Some(sha256_hex(b"shard-2-out-v1")),
+            failure_reason: None,
+        })
+        .await
+        .unwrap();
+    let initial_agg = batches
+        .verify_aggregation(&VerifyAggregationRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            batch_id: batch.batch_id.clone(),
+            observed_input_digest: batch.input_manifest_digest.clone(),
+            verified_by_actor_id: "supervisor".into(),
+        })
+        .await
+        .unwrap();
+    assert!(initial_agg.passed);
+
+    // Case B: Input drift occurs on shard-2 AFTER verification -> real `work.complete` MUST reject!
+    let (reopened_s2, new_manifest_digest) = batches
+        .update_shard_input(
+            TENANT,
+            PROJECT,
+            &batch.batch_id,
+            "shard-2",
+            vec!["k-3".into(), "k-4".into(), "k-5".into()],
+            "supervisor",
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened_s2.state, ShardState::Pending);
+    assert_eq!(reopened_s2.writer_generation, s2.writer_generation);
+    assert_ne!(new_manifest_digest, batch.input_manifest_digest);
+
+    let drift_err = f
+        .exec(
+            SUPERVISOR_TOKEN,
+            work_id,
+            "b2-complete-after-input-drift",
+            "work.complete",
+            json!({
+                "session_id": sup_sess,
+                "expected_session_version": "1",
+                "evidence_id": ev_id,
+                "context_complete": true,
+            }),
+        )
+        .await;
+    assert!(
+        matches!(drift_err, Err(PgError::PreconditionsChanged)),
+        "work.complete must fail with PreconditionsChanged after shard input drift, got {drift_err:?}"
+    );
+    assert_ne!(f.work_runtime(work_id).await.0, "completed");
+
+    // Case C: Repair ONLY the drifted shard-2 (shard-1 stays Succeeded untouched at gen=1),
+    // re-verify aggregation against the new manifest digest -> real `work.complete` SUCCEEDS!
+    let s2_retry = batches
+        .claim_shard(&ClaimShardRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            batch_id: batch.batch_id.clone(),
+            shard_id: "shard-2".into(),
+            actor_id: "dev-a-codex".into(),
+            client_id: "codex-cli".into(),
+            session_id: "b2-s2-retry".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(s2_retry.writer_generation, s2.writer_generation + 1);
+    batches
+        .report_shard(&ReportShardRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            batch_id: batch.batch_id.clone(),
+            shard_id: "shard-2".into(),
+            expected_writer_generation: s2_retry.writer_generation,
+            outcome: ShardOutcome::Succeeded,
+            output_keys: Some(vec!["k-3".into(), "k-4".into(), "k-5".into()]),
+            output_digest: Some(sha256_hex(b"shard-2-out-v2")),
+            failure_reason: None,
+        })
+        .await
+        .unwrap();
+
+    // Passing stale old manifest digest must fail closed.
+    let stale_agg = batches
+        .verify_aggregation(&VerifyAggregationRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            batch_id: batch.batch_id.clone(),
+            observed_input_digest: batch.input_manifest_digest.clone(),
+            verified_by_actor_id: "supervisor".into(),
+        })
+        .await
+        .unwrap();
+    assert!(!stale_agg.passed);
+    assert!(!stale_agg.manifest_digest_verified);
+
+    // Re-verify against the updated manifest digest -> passes cleanly!
+    let final_agg = batches
+        .verify_aggregation(&VerifyAggregationRequest {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            batch_id: batch.batch_id.clone(),
+            observed_input_digest: new_manifest_digest.clone(),
+            verified_by_actor_id: "supervisor".into(),
+        })
+        .await
+        .unwrap();
+    assert!(final_agg.passed);
+    let updated_batch = batches
+        .get_batch(TENANT, PROJECT, &batch.batch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_batch.shards[0].writer_generation, 1);
+    assert_eq!(updated_batch.shards[0].state, ShardState::Succeeded);
+    assert_eq!(updated_batch.shards[1].writer_generation, 2);
+    assert_eq!(updated_batch.shards[1].state, ShardState::Succeeded);
+
+    // Now real `work.complete` MUST succeed!
+    let completed = f
+        .exec_ok(
+            SUPERVISOR_TOKEN,
+            work_id,
+            "b2-complete-after-reverify",
+            "work.complete",
+            json!({
+                "session_id": sup_sess,
+                "expected_session_version": "1",
+                "evidence_id": ev_id,
+                "context_complete": true,
+            }),
+        )
+        .await;
+    assert!(completed["receipt_id"].as_str().is_some());
+    let (rt_state, rt_sel, _) = f.work_runtime(work_id).await;
+    assert_eq!(rt_state, "completed");
+    assert!(rt_sel.is_some());
+}
+
+#[tokio::test]
+async fn fix_b2_batch_sharding_gate_enforced_in_real_work_complete() {
+    use order_export_env::*;
+    let f = Box::pin(setup()).await;
+    Box::pin(b2_run_batch_complete_gate(&f)).await;
+}
+
+async fn b3_run_cross_task_feedback_checks(f: &order_export_env::OrderExportFixture) {
+    use order_export_env::*;
+
+    // Provision two additional agents:
+    // - `dev-c-agent` (person `dev-c`): authorized ONLY on stream 5 (`async-export-v2`),
+    //   NO read permission on stream 1 (`backend-retry`).
+    // - `dev-d-agent` (person `dev-d`): authorized on streams 1 and 5 (project-scoped grant),
+    //   used to test wrong-actor offer_token rejection and distinct-person counterexample counting.
+    const DEV_C_TOKEN: &str =
+        "awr1.oer-c1.a00000000000000000000000000000000000000000000000000000000000000a";
+    const DEV_D_TOKEN: &str =
+        "awr1.oer-d1.b00000000000000000000000000000000000000000000000000000000000000b";
+
+    f.admin
+        .batch_execute(
+            "INSERT INTO awr_team.actors(tenant_id, id, kind, display_name, status) VALUES
+                ('order-export-tenant', 'dev-c-agent', 'agent', 'Dev C Scoped Agent', 'active'),
+                ('order-export-tenant', 'dev-d-agent', 'agent', 'Dev D Full Agent', 'active');
+             INSERT INTO awr_team.project_memberships(
+                tenant_id, project_id, actor_id, role, independent_review, assignment_grant, business_roles
+             ) VALUES
+                ('order-export-tenant', 'order-export-project', 'dev-c-agent', 'developer', false, false, '[\"developer\"]'),
+                ('order-export-tenant', 'order-export-project', 'dev-d-agent', 'developer', false, false, '[\"developer\"]');
+             INSERT INTO awr_team.persons(tenant_id, project_id, id, display_name, status) VALUES
+                ('order-export-tenant', 'order-export-project', 'dev-c', 'Developer C', 'active'),
+                ('order-export-tenant', 'order-export-project', 'dev-d', 'Developer D', 'active');
+             INSERT INTO awr_team.person_agent_bindings(tenant_id, project_id, id, person_id, agent_id, status) VALUES
+                ('order-export-tenant', 'order-export-project', 'bind-dev-c-agent', 'dev-c', 'dev-c-agent', 'active'),
+                ('order-export-tenant', 'order-export-project', 'bind-dev-d-agent', 'dev-d', 'dev-d-agent', 'active');",
+        )
+        .await
+        .unwrap();
+    insert_credential(
+        &f.admin,
+        TENANT,
+        "oer-c1",
+        "dev-c-agent",
+        "cli-dev-c",
+        DEV_C_TOKEN,
+    )
+    .await;
+    insert_credential(
+        &f.admin,
+        TENANT,
+        "oer-d1",
+        "dev-d-agent",
+        "cli-dev-d",
+        DEV_D_TOKEN,
+    )
+    .await;
+    // dev-c-agent ONLY gets stream 5 (`ws-async2`), NOT stream 1 (`ws-backend`).
+    insert_stream_grant(
+        &f.admin,
+        TENANT,
+        PROJECT,
+        "dev-c-agent",
+        "cli-dev-c",
+        5,
+        true,
+        true,
+        false,
+        false,
+    )
+    .await;
+    // dev-d-agent gets streams 1 and 5.
+    for stream in [1u128, 5] {
+        insert_stream_grant(
+            &f.admin,
+            TENANT,
+            PROJECT,
+            "dev-d-agent",
+            "cli-dev-d",
+            stream,
+            true,
+            true,
+            false,
+            false,
+        )
+        .await;
+    }
+    let dev_actions = &[
+        AuthorizedAction::Inspect,
+        AuthorizedAction::ClaimCoordination,
+        AuthorizedAction::StartWork,
+    ];
+    issue_agent_grant(
+        &f.db,
+        TENANT,
+        PROJECT,
+        "grant-dev-c-ws5",
+        "supervisor",
+        "dev-c",
+        "dev-c-agent",
+        "cli-dev-c",
+        "bind-dev-c-agent",
+        AuthorizationScope::Workstream {
+            project_id: PROJECT.into(),
+            workstream_id: Id::from(5).to_string(),
+        },
+        dev_actions,
+    )
+    .await;
+    issue_agent_grant(
+        &f.db,
+        TENANT,
+        PROJECT,
+        "grant-dev-d-proj",
+        "supervisor",
+        "dev-d",
+        "dev-d-agent",
+        "cli-dev-d",
+        "bind-dev-d-agent",
+        AuthorizationScope::Project {
+            project_id: PROJECT.into(),
+        },
+        dev_actions,
+    )
+    .await;
+
+    let src_work = "backend-retry";
+    let dst_work = "async-export-v2";
+    let unrelated_work = "frontend-ui";
+
+    let sa = f
+        .start_sess(DEV_A_CODEX_TOKEN, src_work, "b3-src-sess")
+        .await;
+    let sb_a = f
+        .start_sess(DEV_A_CODEX_TOKEN, dst_work, "b3-dst-a-sess")
+        .await;
+    let sb_c = f.start_sess(DEV_C_TOKEN, dst_work, "b3-dst-c-sess").await;
+    let sb_d = f.start_sess(DEV_D_TOKEN, dst_work, "b3-dst-d-sess").await;
+    let sf_a = f
+        .start_sess(DEV_A_CODEX_TOKEN, unrelated_work, "b3-front-a-sess")
+        .await;
+
+    let make_lesson = |title: &str| {
+        json!({
+            "title": title,
+            "original_words": format!("{title}: guard retries on sync lock"),
+            "when_to_use": "Synchronous retry loops under src/export/retry",
+            "not_applicable": "Asynchronous distributed queue workers",
+            "observed_result": "Avoided duplicate export writes",
+            "scope": {"path_prefixes": ["src/export/retry"], "task_tags": []},
+            "dependencies": {"documents": [], "decision_ids": []}
+        })
+    };
+
+    // Propose & confirm L1, L2, and L_rev; also leave L_cand unconfirmed (private candidate).
+    let l1 = f
+        .exec_ok(
+            DEV_A_CODEX_TOKEN,
+            src_work,
+            "b3-prop-l1",
+            "lesson.propose",
+            json!({"session_id": sa, "expected_session_version": "1", "content": make_lesson("L1 sync lock")}),
+        )
+        .await["lesson_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.exec_ok(
+        DEV_A_CODEX_TOKEN,
+        src_work,
+        "b3-conf-l1",
+        "lesson.confirm",
+        json!({"session_id": sa, "expected_session_version": "1", "lesson_id": l1, "expected_lesson_version": "1"}),
+    )
+    .await;
+
+    let l2 = f
+        .exec_ok(
+            DEV_A_CODEX_TOKEN,
+            src_work,
+            "b3-prop-l2",
+            "lesson.propose",
+            json!({"session_id": sa, "expected_session_version": "1", "content": make_lesson("L2 legacy lock")}),
+        )
+        .await["lesson_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.exec_ok(
+        DEV_A_CODEX_TOKEN,
+        src_work,
+        "b3-conf-l2",
+        "lesson.confirm",
+        json!({"session_id": sa, "expected_session_version": "1", "lesson_id": l2, "expected_lesson_version": "1"}),
+    )
+    .await;
+
+    let l_rev = f
+        .exec_ok(
+            DEV_A_CODEX_TOKEN,
+            src_work,
+            "b3-prop-lrev",
+            "lesson.propose",
+            json!({"session_id": sa, "expected_session_version": "1", "content": make_lesson("L_rev to revoke")}),
+        )
+        .await["lesson_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.exec_ok(
+        DEV_A_CODEX_TOKEN,
+        src_work,
+        "b3-conf-lrev",
+        "lesson.confirm",
+        json!({"session_id": sa, "expected_session_version": "1", "lesson_id": l_rev, "expected_lesson_version": "1"}),
+    )
+    .await;
+
+    let l_cand = f
+        .exec_ok(
+            DEV_A_CODEX_TOKEN,
+            src_work,
+            "b3-prop-lcand",
+            "lesson.propose",
+            json!({"session_id": sa, "expected_session_version": "1", "content": make_lesson("L_cand private")}),
+        )
+        .await["lesson_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // `work.prepare` on `async-export-v2` for authorized `dev-a-codex` delivers L1, L2, L_rev.
+    let prep_dst = f.prepare(DEV_A_CODEX_TOKEN, dst_work).await;
+    let find_token = |prep: &Value, lid: &str| -> String {
+        prep["data"]["lessons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["lesson_id"] == lid)
+            .unwrap()["offer_token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let tok_l1_dst = find_token(&prep_dst, &l1);
+    let tok_lrev_dst = find_token(&prep_dst, &l_rev);
+    let prep_src = f.prepare(DEV_A_CODEX_TOKEN, src_work).await;
+    let tok_l1_src = find_token(&prep_src, &l1);
+
+    // 1. Authorized recipient succeeds WITH `offer_token` (L1) and WITHOUT `offer_token` (L2).
+    let ok_with_tok = f
+        .exec_ok(
+            DEV_A_CODEX_TOKEN,
+            dst_work,
+            "b3-fb-l1-with-tok",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": sb_a,
+                "expected_session_version": "1",
+                "lesson_id": l1,
+                "expected_lesson_version": "2",
+                "reason": "Async export uses distributed lease",
+                "offer_token": tok_l1_dst,
+            }),
+        )
+        .await;
+    assert_eq!(ok_with_tok["duplicate_feedback"], false);
+    let l1_stats = f
+        .reads
+        .lesson_stats(TENANT, PROJECT, DEV_A_CODEX_TOKEN, Some(&l1))
+        .await
+        .unwrap();
+    assert_eq!(l1_stats.delivered_count, 1);
+    assert_eq!(l1_stats.not_applicable_count, 1);
+    assert_eq!(l1_stats.outcomes.not_adopted, 1);
+
+    let ok_no_tok = f
+        .exec_ok(
+            DEV_A_CODEX_TOKEN,
+            dst_work,
+            "b3-fb-l2-no-tok",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": sb_a,
+                "expected_session_version": "1",
+                "lesson_id": l2,
+                "expected_lesson_version": "2",
+                "reason": "Legacy lock does not apply to async pipeline",
+            }),
+        )
+        .await;
+    assert_eq!(ok_no_tok["duplicate_feedback"], false);
+
+    // 2. Unauthorized / invalid / tampered / wrong-work / wrong-actor / expired / unrelated scope -> DENIED!
+    // 2a. Unauthorized actor (no read grant on source stream 1) -> Forbidden (both without & with stolen token).
+    assert!(matches!(
+        f.exec(
+            DEV_C_TOKEN,
+            dst_work,
+            "b3-unauth-c-notok",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": sb_c,
+                "expected_session_version": "1",
+                "lesson_id": l1,
+                "expected_lesson_version": "2",
+                "reason": "Unauthorized stream probe",
+            }),
+        )
+        .await,
+        Err(PgError::Forbidden)
+    ));
+    assert!(matches!(
+        f.exec(
+            DEV_C_TOKEN,
+            dst_work,
+            "b3-unauth-c-stolen-tok",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": sb_c,
+                "expected_session_version": "1",
+                "lesson_id": l1,
+                "expected_lesson_version": "2",
+                "reason": "Stolen token without source read authority",
+                "offer_token": tok_l1_dst,
+            }),
+        )
+        .await,
+        Err(PgError::Forbidden)
+    ));
+
+    // 2b. Private candidate cannot be referenced cross-task even by its own author -> Forbidden.
+    assert!(matches!(
+        f.exec(
+            DEV_A_CODEX_TOKEN,
+            dst_work,
+            "b3-cand-cross-task",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": sb_a,
+                "expected_session_version": "1",
+                "lesson_id": l_cand,
+                "expected_lesson_version": "1",
+                "reason": "Cannot mark unconfirmed candidate cross-task",
+            }),
+        )
+        .await,
+        Err(PgError::Forbidden)
+    ));
+
+    // 2c. Tampered offer_token -> Forbidden.
+    let mut tampered_tok = tok_l1_dst.clone();
+    let replacement_ch = if tampered_tok.ends_with('a') {
+        'b'
+    } else {
+        'a'
+    };
+    tampered_tok.pop();
+    tampered_tok.push(replacement_ch);
+    assert!(matches!(
+        f.exec(
+            DEV_A_CODEX_TOKEN,
+            dst_work,
+            "b3-tampered-tok",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": sb_a,
+                "expected_session_version": "1",
+                "lesson_id": l1,
+                "expected_lesson_version": "2",
+                "reason": "Tampered HMAC must be rejected",
+                "offer_token": tampered_tok,
+            }),
+        )
+        .await,
+        Err(PgError::Forbidden)
+    ));
+
+    // 2d. Wrong-actor offer_token (dev-d submits dev-a's token) -> Forbidden.
+    assert!(matches!(
+        f.exec(
+            DEV_D_TOKEN,
+            dst_work,
+            "b3-wrong-actor-tok",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": sb_d,
+                "expected_session_version": "1",
+                "lesson_id": l1,
+                "expected_lesson_version": "2",
+                "reason": "Token bound to dev-a must not work for dev-d",
+                "offer_token": tok_l1_dst,
+            }),
+        )
+        .await,
+        Err(PgError::Forbidden)
+    ));
+
+    // 2e. Wrong-work offer_token (token minted for `backend-retry` submitted on `async-export-v2`) -> Forbidden.
+    assert!(matches!(
+        f.exec(
+            DEV_A_CODEX_TOKEN,
+            dst_work,
+            "b3-wrong-work-tok",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": sb_a,
+                "expected_session_version": "1",
+                "lesson_id": l1,
+                "expected_lesson_version": "2",
+                "reason": "Token bound to backend-retry must not work on async-export-v2",
+                "offer_token": tok_l1_src,
+            }),
+        )
+        .await,
+        Err(PgError::Forbidden)
+    ));
+
+    // 2f. Expired offer_token -> PreconditionsChanged.
+    let expired_tok = mint_lesson_offer_token(
+        &LessonOfferTokenClaims {
+            tenant_id: TENANT.into(),
+            project_id: PROJECT.into(),
+            reader_person_id: "dev-a".into(),
+            work_id: dst_work.into(),
+            lesson_id: l1.clone(),
+            lesson_version: 2,
+            context_hash: prep_dst["data"]["context_hash"].as_str().unwrap().into(),
+            expires_at_unix_ms: 1_000,
+        },
+        prep_dst["coordinator_epoch"].as_str().unwrap(),
+    );
+    assert!(matches!(
+        f.exec(
+            DEV_A_CODEX_TOKEN,
+            dst_work,
+            "b3-expired-tok",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": sb_a,
+                "expected_session_version": "1",
+                "lesson_id": l1,
+                "expected_lesson_version": "2",
+                "reason": "Expired token must fail closed",
+                "offer_token": expired_tok,
+            }),
+        )
+        .await,
+        Err(PgError::PreconditionsChanged)
+    ));
+
+    // 2g. Unrelated-scope work item (`frontend-ui`, scope `src/ui/export`) -> Forbidden!
+    assert!(matches!(
+        f.exec(
+            DEV_A_CODEX_TOKEN,
+            unrelated_work,
+            "b3-unrelated-scope",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": sf_a,
+                "expected_session_version": "1",
+                "lesson_id": l1,
+                "expected_lesson_version": "2",
+                "reason": "Unrelated frontend work must not feedback on backend retry lesson",
+            }),
+        )
+        .await,
+        Err(PgError::Forbidden)
+    ));
+
+    // 3. Revoked lesson -> omitted from `work.prepare` and rejected on feedback (`PreconditionsChanged`).
+    f.exec_ok(
+        DEV_A_CODEX_TOKEN,
+        src_work,
+        "b3-revoke-lrev",
+        "lesson.revoke",
+        json!({
+            "session_id": sa,
+            "expected_session_version": "1",
+            "lesson_id": l_rev,
+            "expected_lesson_version": "2",
+            "revocation_reason": "Withdrawn after retry architecture changed",
+        }),
+    )
+    .await;
+    let prep_after_rev = f.prepare(DEV_A_CODEX_TOKEN, dst_work).await;
+    assert!(
+        !prep_after_rev["data"]["lessons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["lesson_id"] == l_rev),
+        "revoked lesson must no longer appear in work.prepare"
+    );
+    assert!(matches!(
+        f.exec(
+            DEV_A_CODEX_TOKEN,
+            dst_work,
+            "b3-fb-revoked-with-old-tok",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": sb_a,
+                "expected_session_version": "1",
+                "lesson_id": l_rev,
+                "expected_lesson_version": "2",
+                "reason": "Old offer token against revoked lesson must fail",
+                "offer_token": tok_lrev_dst,
+            }),
+        )
+        .await,
+        Err(PgError::PreconditionsChanged)
+    ));
+    assert!(matches!(
+        f.exec(
+            DEV_A_CODEX_TOKEN,
+            dst_work,
+            "b3-fb-revoked-v3",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": sb_a,
+                "expected_session_version": "1",
+                "lesson_id": l_rev,
+                "expected_lesson_version": "3",
+                "reason": "Revoked lesson must never accept feedback",
+            }),
+        )
+        .await,
+        Err(PgError::PreconditionsChanged)
+    ));
+
+    // 4. Duplicate feedback from the SAME actor on the SAME consuming task (new request_id & new session)
+    // must NOT double-count in `lesson_feedback`, `lesson_stats`, or counterexample staleness threshold!
+    let sb_a_second = f
+        .start_sess(DEV_A_CODEX_TOKEN, dst_work, "b3-dst-a-sess-2")
+        .await;
+    let dup_res = f
+        .exec_ok(
+            DEV_A_CODEX_TOKEN,
+            dst_work,
+            "b3-fb-l1-dup-new-req",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": sb_a_second,
+                "expected_session_version": "1",
+                "lesson_id": l1,
+                "expected_lesson_version": "2",
+                "reason": "Duplicate submission from same person on same task",
+                "offer_token": tok_l1_dst,
+            }),
+        )
+        .await;
+    assert_eq!(dup_res["duplicate_feedback"], true);
+
+    let fb_rows_after_dup: i64 = f
+        .admin
+        .query_one(
+            "SELECT count(*) FROM awr_team.lesson_feedback
+             WHERE tenant_id=$1 AND project_id=$2 AND lesson_id=$3",
+            &[&TENANT, &PROJECT, &l1],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        fb_rows_after_dup, 1,
+        "duplicate feedback must not insert a second lesson_feedback row"
+    );
+    let l1_recheck_after_dup: bool = f
+        .admin
+        .query_one(
+            "SELECT recheck_required FROM awr_team.lessons
+             WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            &[&TENANT, &PROJECT, &l1],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        !l1_recheck_after_dup,
+        "duplicate feedback from same person/task must not trip the >=2 staleness threshold"
+    );
+    let l1_stats_after_dup = f
+        .reads
+        .lesson_stats(TENANT, PROJECT, DEV_A_CODEX_TOKEN, Some(&l1))
+        .await
+        .unwrap();
+    assert_eq!(l1_stats_after_dup.not_applicable_count, 1);
+
+    // A genuinely DISTINCT second actor (`dev-d-agent` with their own offer_token) DOES count
+    // as the 2nd counterexample and pauses L1 for recheck!
+    let prep_dst_d = f.prepare(DEV_D_TOKEN, dst_work).await;
+    let tok_l1_dst_d = find_token(&prep_dst_d, &l1);
+    let second_actor_res = f
+        .exec_ok(
+            DEV_D_TOKEN,
+            dst_work,
+            "b3-fb-l1-second-person",
+            "lesson.mark_not_applicable",
+            json!({
+                "session_id": sb_d,
+                "expected_session_version": "1",
+                "lesson_id": l1,
+                "expected_lesson_version": "2",
+                "reason": "Independent second developer confirms not applicable to async export",
+                "offer_token": tok_l1_dst_d,
+            }),
+        )
+        .await;
+    assert_eq!(second_actor_res["duplicate_feedback"], false);
+
+    let fb_rows_after_second: i64 = f
+        .admin
+        .query_one(
+            "SELECT count(*) FROM awr_team.lesson_feedback
+             WHERE tenant_id=$1 AND project_id=$2 AND lesson_id=$3",
+            &[&TENANT, &PROJECT, &l1],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(fb_rows_after_second, 2);
+    let l1_recheck_after_second: bool = f
+        .admin
+        .query_one(
+            "SELECT recheck_required FROM awr_team.lessons
+             WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            &[&TENANT, &PROJECT, &l1],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        l1_recheck_after_second,
+        "two distinct actors reporting not_applicable must pause L1 for recheck"
+    );
+}
+
+#[tokio::test]
+async fn fix_b3_cross_task_lesson_feedback_auth_revocation_and_dedup() {
+    use order_export_env::*;
+    let f = Box::pin(setup()).await;
+    Box::pin(b3_run_cross_task_feedback_checks(&f)).await;
 }
