@@ -1163,33 +1163,39 @@ impl DeliverySyncStore {
             Some(work),
         )?;
         let row = tx.query_opt("SELECT state,request_json,eligibility_digest,lease_id,lease_expires_at::text,dispatched_at::text,
-            dispatch_receipt_json,confirmation_fact_id,confirmation_current FROM awr_team.delivery_integration_intents
+            dispatch_receipt_json,confirmation_fact_id,confirmation_current,eligibility_json FROM awr_team.delivery_integration_intents
             WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND work_id=$4",
             &[&tenant,&project,&id,&work]).await?.ok_or(PgError::Forbidden)?;
         let stored: Value = row.get(1);
+        let eligibility_json: Value = row.get(9);
         let prepare: PrepareDeliveryIntegration = serde_json::from_value(stored["prepare"].clone())
             .map_err(|_| PgError::SourceDivergence)?;
-        let scope_paths: Vec<String> = tx
-            .query_opt(
-                "SELECT contract_json FROM awr_team.work_contracts
-                 WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
-                   AND scope_id='main' AND work_id=$4 AND contract_hash=$5",
-                &[
-                    &tenant,
-                    &project,
-                    &prepare.read_set.source_snapshot_id,
-                    &work,
-                    &prepare.read_set.contract_hash,
-                ],
-            )
-            .await?
-            .map(|r| {
-                serde_json::from_value::<awr_team::WorkContract>(r.get(0))
-                    .map(|c| c.scope_paths)
-                    .map_err(|_| PgError::SourceDivergence)
-            })
-            .transpose()?
-            .unwrap_or_default();
+        let scope_paths: Vec<String> = match eligibility_json.get("scope_paths") {
+            Some(val) if !val.is_null() => {
+                serde_json::from_value(val.clone()).map_err(|_| PgError::SourceDivergence)?
+            }
+            _ => tx
+                .query_opt(
+                    "SELECT contract_json FROM awr_team.work_contracts
+                     WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
+                       AND scope_id='main' AND work_id=$4 AND contract_hash=$5",
+                    &[
+                        &tenant,
+                        &project,
+                        &prepare.read_set.source_snapshot_id,
+                        &work,
+                        &prepare.read_set.contract_hash,
+                    ],
+                )
+                .await?
+                .map(|r| {
+                    serde_json::from_value::<awr_team::WorkContract>(r.get(0))
+                        .map(|c| c.scope_paths)
+                        .map_err(|_| PgError::SourceDivergence)
+                })
+                .transpose()?
+                .unwrap_or_default(),
+        };
         let candidate: Value = tx
             .query_one(
                 "SELECT body_json FROM awr_team.delivery_candidates

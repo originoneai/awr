@@ -1687,34 +1687,40 @@ fn extract_remote_commit_sha(
     }
 
     // 3. Delivery / delivery_candidate / pr_deliveries commit refs when bound to current contract.
-    if !checkpoint_stale {
-        for (key, src) in [
-            ("delivery", "delivery"),
-            ("delivery_candidate", "delivery_candidate"),
-        ] {
-            if let Some(obj) = obs.get(key).filter(|v| v.is_object()) {
-                let state = obj.get("state").and_then(Value::as_str);
-                let active = state.is_none() || state == Some("active");
-                if active
-                    && obj.get("contract_matches_current").and_then(Value::as_bool) != Some(false)
-                {
-                    collect_commits_from_delivery_obj(obj, src, &mut candidates);
-                }
+    // Evaluate each record's own `contract_matches_current` flag independently of an unrelated
+    // stale checkpoint (falling back to `!checkpoint_stale` only when the flag is absent).
+    for (key, src) in [
+        ("delivery", "delivery"),
+        ("delivery_candidate", "delivery_candidate"),
+    ] {
+        if let Some(obj) = obs.get(key).filter(|v| v.is_object()) {
+            let state = obj.get("state").and_then(Value::as_str);
+            let active = state.is_none() || state == Some("active");
+            let matches_contract =
+                match obj.get("contract_matches_current").and_then(Value::as_bool) {
+                    Some(false) => false,
+                    Some(true) => true,
+                    None => !checkpoint_stale,
+                };
+            if active && matches_contract {
+                collect_commits_from_delivery_obj(obj, src, &mut candidates);
             }
         }
-        if let Some(arr) = obs.get("pr_deliveries").and_then(Value::as_array) {
-            for item in arr {
-                let state = item.get("state").and_then(Value::as_str);
-                let pr_active = state.is_none() || state == Some("active");
-                if item.is_object()
-                    && pr_active
-                    && item
-                        .get("contract_matches_current")
-                        .and_then(Value::as_bool)
-                        != Some(false)
-                {
-                    collect_commits_from_delivery_obj(item, "pr_deliveries", &mut candidates);
-                }
+    }
+    if let Some(arr) = obs.get("pr_deliveries").and_then(Value::as_array) {
+        for item in arr {
+            let state = item.get("state").and_then(Value::as_str);
+            let pr_active = state.is_none() || state == Some("active");
+            let matches_contract = match item
+                .get("contract_matches_current")
+                .and_then(Value::as_bool)
+            {
+                Some(false) => false,
+                Some(true) => true,
+                None => !checkpoint_stale,
+            };
+            if item.is_object() && pr_active && matches_contract {
+                collect_commits_from_delivery_obj(item, "pr_deliveries", &mut candidates);
             }
         }
     }
@@ -1897,9 +1903,16 @@ fn collect_commits_from_text(
 ) {
     while let Some(pos) = text.find("(commit: ") {
         let rest = &text[pos + 9..];
+        let next_open = rest.find("(commit: ");
         let Some(end) = rest.find(')') else {
             break;
         };
+        if let Some(open_pos) = next_open
+            && open_pos < end
+        {
+            text = &rest[open_pos..];
+            continue;
+        }
         let cand = rest[..end].trim();
         if let Some(sha) = normalize_git_commit_sha(cand) {
             out.push((sha, source));

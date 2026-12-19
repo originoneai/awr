@@ -522,11 +522,27 @@ impl DeliveryReleaseStore {
             .ok_or(PgError::PreconditionsChanged)?;
         let target_environment: String = target_row.get(0);
         let recipient: Option<String> = target_row.get(1);
-        let completion_receipt_id: Option<String> = target_row.get(2);
+        let raw_completion_receipt_id: Option<String> = target_row.get(2);
         let is_current_effective: bool = target_row.get(3);
         if !is_current_effective {
             return Err(PgError::PreconditionsChanged);
         }
+        // Never propagate a historical cross-work or missing completion receipt
+        // onto a newly created effective rollback row.
+        let completion_receipt_id = match raw_completion_receipt_id {
+            Some(rid) => {
+                let belongs = tx
+                    .query_opt(
+                        "SELECT work_id FROM awr_team.completion_receipts
+                         WHERE tenant_id = $1 AND project_id = $2 AND id = $3",
+                        &[&req.tenant_id, &req.project_id, &rid],
+                    )
+                    .await?
+                    .is_some_and(|r| r.get::<_, String>(0) == req.work_id);
+                if belongs { Some(rid) } else { None }
+            }
+            None => None,
+        };
 
         tx.execute(
             "UPDATE awr_team.delivery_releases
@@ -732,6 +748,15 @@ impl DeliveryReleaseStore {
             .get(0);
         let required_stages = effective_required_stages(&contract, has_delivery_target);
 
+        let current_epoch: String = tx
+            .query_opt(
+                "SELECT coordinator_epoch FROM awr_team.projects
+                 WHERE tenant_id = $1 AND id = $2",
+                &[&tenant_id, &project_id],
+            )
+            .await?
+            .map(|r| r.get(0))
+            .unwrap_or_default();
         let selected =
             load_active_selection(tx, tenant_id, project_id, work_id, &contract_hash).await?;
         let implemented =
@@ -743,6 +768,7 @@ impl DeliveryReleaseStore {
             work_id,
             &contract,
             &contract_hash,
+            &current_epoch,
             selected.as_ref(),
             implemented.artifact_digest.as_deref(),
             implemented.execution_id.as_deref(),
@@ -764,6 +790,7 @@ impl DeliveryReleaseStore {
             work_id,
             &contract,
             &contract_hash,
+            &current_epoch,
             selected.as_ref(),
             &required_stages,
             has_delivery_target,
@@ -1569,6 +1596,16 @@ fn evidence_matches_selected(payload: &Value, sel: &ActiveCandidateSelection) ->
         {
             return false;
         }
+        if let Some(precond_val) = target_obj.get("precondition") {
+            let Ok(expected_precond) =
+                serde_json::to_value(&sel.candidate.binding.target.precondition)
+            else {
+                return false;
+            };
+            if precond_val != &expected_precond {
+                return false;
+            }
+        }
     }
     let has_source_rev = payload.get("source_revision").is_some();
     let sel_source_rev = sel.candidate.binding.source_revision.as_ref();
@@ -1598,8 +1635,8 @@ async fn load_active_selection(
             "SELECT s.binding_digest, s.selection_version, s.source_snapshot_id,
                     s.ownership_version, c.body_json,
                     COALESCE(w.last_fence = s.fence, FALSE) AS fence_current,
-                    COALESCE(p.active_snapshot_id = s.source_snapshot_id, FALSE) AS snapshot_current,
-                    COALESCE(o.ownership_version = s.ownership_version, TRUE) AS ownership_current
+                    p.active_snapshot_id,
+                    COALESCE(o.ownership_version = s.ownership_version, FALSE) AS ownership_current
              FROM awr_team.delivery_selections s
              JOIN awr_team.delivery_candidates c
                ON c.tenant_id = s.tenant_id AND c.project_id = s.project_id
@@ -1627,8 +1664,22 @@ async fn load_active_selection(
     let ownership_version: i64 = row.get(3);
     let body_json: Value = row.get(4);
     let fence_current: bool = row.get(5);
-    let snapshot_current: bool = row.get(6);
+    let active_snapshot_id: Option<String> = row.get(6);
     let ownership_current: bool = row.get(7);
+    let snapshot_current = match active_snapshot_id.as_deref() {
+        Some(current_snap) => {
+            crate::delivery_sync::completion::carried_across_snapshots(
+                tx,
+                tenant_id,
+                project_id,
+                work_id,
+                &source_snapshot_id,
+                current_snap,
+            )
+            .await?
+        }
+        None => false,
+    };
     let candidate: DeliveryCandidate =
         serde_json::from_value(body_json).map_err(|_| PgError::SourceDivergence)?;
     let is_current = fence_current
@@ -1653,6 +1704,7 @@ async fn project_verified(
     work_id: &str,
     contract: &WorkContract,
     contract_hash: &str,
+    current_epoch: &str,
     selected: Option<&ActiveCandidateSelection>,
     current_artifact_digest: Option<&str>,
     current_execution_id: Option<&str>,
@@ -1681,7 +1733,8 @@ async fn project_verified(
                     h.generation, f.id,
                     x.binding_digest, x.selection_version, x.connector_version,
                     dc.enabled, dc.version, dc.fact_source,
-                    x.source_snapshot_id, x.ownership_version
+                    x.source_snapshot_id, x.ownership_version,
+                    x.coordinator_epoch, dc.coordinator_epoch
              FROM awr_team.delivery_fact_heads h
              JOIN awr_team.delivery_facts f
                ON f.tenant_id = h.tenant_id AND f.project_id = h.project_id AND f.id = h.fact_id
@@ -1710,6 +1763,8 @@ async fn project_verified(
         let connector_fact_source: String = row.get(9);
         let inspection_snapshot_id: String = row.get(10);
         let inspection_ownership_version: i64 = row.get(11);
+        let inspection_epoch: String = row.get(12);
+        let connector_epoch: String = row.get(13);
         if let Ok(envelope) = serde_json::from_value::<DeliveryEnvelope>(envelope_val)
             && let DeliveryRecord::Verification(run) = &envelope.record
         {
@@ -1722,10 +1777,13 @@ async fn project_verified(
             let source_allowed = run.provenance.source == FactSource::AdapterObservation
                 || (allow_operator_integration
                     && run.provenance.source == FactSource::OperatorRecorded);
+            let epoch_current = current_epoch.is_empty()
+                || (inspection_epoch == current_epoch && connector_epoch == current_epoch);
             let connector_current = connector_enabled
                 && inspection_connector_version == connector_version
                 && run.provenance.source.as_str() == connector_fact_source
-                && source_allowed;
+                && source_allowed
+                && epoch_current;
             let selection_current = match selected {
                 Some(sel) => {
                     sel.is_current
@@ -1770,18 +1828,24 @@ async fn project_verified(
         }
     }
 
-    // Strictly evaluate ACTIVE, non-revoked evidence rows only.
+    // Strictly evaluate ALL active, non-revoked evidence rows for this work item
+    // (never truncating at LIMIT 64 so unrelated passing reports cannot push a
+    // failed required check out of the window and resurrect an older pass).
     let ev_rows = tx
         .query(
-            "SELECT id, contract_hash, execution_id, artifact_id, input_digest, output_digest,
-                    execution_result_digest, trust_basis, payload_json,
-                    (extract(epoch FROM created_at) * 1000000)::bigint
-             FROM awr_team.evidence
-             WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
-               AND evidence_kind IN ('report', 'artifact')
-               AND status = 'active'
-               AND revoked_at IS NULL
-             ORDER BY created_at DESC, id DESC LIMIT 64",
+            "SELECT e.id, e.contract_hash, e.execution_id, e.artifact_id, e.input_digest,
+                    e.output_digest, e.execution_result_digest, e.trust_basis, e.payload_json,
+                    (extract(epoch FROM e.created_at) * 1000000)::bigint,
+                    ex.coordinator_epoch
+             FROM awr_team.evidence e
+             LEFT JOIN awr_team.executions ex
+               ON ex.tenant_id = e.tenant_id AND ex.project_id = e.project_id
+              AND ex.id = e.execution_id
+             WHERE e.tenant_id = $1 AND e.project_id = $2 AND e.work_id = $3
+               AND e.evidence_kind IN ('report', 'artifact')
+               AND e.status = 'active'
+               AND e.revoked_at IS NULL
+             ORDER BY e.created_at DESC, e.id DESC",
             &[&tenant_id, &project_id, &work_id],
         )
         .await?;
@@ -1796,7 +1860,15 @@ async fn project_verified(
         let trust_basis: String = row.get(7);
         let payload: Value = row.get(8);
         let recorded_at_us: i64 = row.get(9);
+        let exec_epoch: Option<String> = row.get(10);
         if ev_hash != contract_hash {
+            any_stale = true;
+            continue;
+        }
+        if !current_epoch.is_empty()
+            && let Some(ep) = exec_epoch.as_deref()
+            && ep != current_epoch
+        {
             any_stale = true;
             continue;
         }
@@ -1943,6 +2015,36 @@ async fn project_verified(
                 input_digest,
                 source: trust_basis,
             });
+        } else if !explicit_failed_checks.is_empty() {
+            let fail_candidate = ObservedCheckOutcome {
+                recorded_at_us,
+                generation: 0,
+                record_id: ev_id.clone(),
+                outcome: "failed",
+            };
+            if latest_unscoped_evidence
+                .as_ref()
+                .is_none_or(|existing| existing.recency_key() < fail_candidate.recency_key())
+            {
+                latest_unscoped_evidence = Some(fail_candidate.clone());
+            }
+            for failed_check in &explicit_failed_checks {
+                record_latest_outcome(
+                    &mut latest_check_outcomes,
+                    failed_check,
+                    fail_candidate.clone(),
+                );
+            }
+            runs.push(VerificationRunSummary {
+                check: single_check
+                    .or_else(|| explicit_failed_checks.first().map(String::as_str))
+                    .unwrap_or("evidence.report")
+                    .to_owned(),
+                run_id: ev_id,
+                outcome: "failed".into(),
+                input_digest,
+                source: trust_basis,
+            });
         }
     }
 
@@ -2079,7 +2181,7 @@ async fn project_approved(
 ) -> PgResult<ApprovedFact> {
     let round = tx
         .query_opt(
-            "SELECT id, round_index, state, contract_hash, evidence_id
+            "SELECT id, round_index, state, contract_hash, evidence_id, bundle_hash
              FROM awr_team.review_rounds
              WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
              ORDER BY round_index DESC LIMIT 1",
@@ -2101,6 +2203,7 @@ async fn project_approved(
     let round_state: String = round.get(2);
     let round_contract_hash: String = round.get(3);
     let round_evidence_id: Option<String> = round.get(4);
+    let round_bundle_hash: String = round.get(5);
 
     let mut evidence_invalidated = selected.is_some_and(|sel| !sel.is_current);
     if let Some(eid) = round_evidence_id.as_deref() {
@@ -2126,6 +2229,39 @@ async fn project_approved(
                     evidence_invalidated = true;
                 }
             }
+        }
+    } else if !round_bundle_hash.is_empty() {
+        // Legacy ReviewStore rounds bind by `bundle_hash` with `evidence_id = NULL`.
+        // Verify that no matching evidence row has been revoked and that, when
+        // matching rows exist or an active candidate selection is present, an active
+        // row still satisfies the current candidate binding.
+        let bundle_rows = tx
+            .query(
+                "SELECT status, revoked_at IS NOT NULL, payload_json
+                 FROM awr_team.evidence
+                 WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
+                   AND digest = $4",
+                &[&tenant_id, &project_id, &work_id, &round_bundle_hash],
+            )
+            .await?;
+        let any_revoked = bundle_rows
+            .iter()
+            .any(|r| r.get::<_, String>(0) != "active" || r.get::<_, bool>(1));
+        let any_active_valid = bundle_rows.iter().any(|r| {
+            let active = r.get::<_, String>(0) == "active" && !r.get::<_, bool>(1);
+            if !active {
+                return false;
+            }
+            match selected {
+                Some(sel) => evidence_matches_selected(&r.get::<_, Value>(2), sel),
+                None => true,
+            }
+        });
+        if any_revoked
+            || (!bundle_rows.is_empty() && !any_active_valid)
+            || (selected.is_some() && !any_active_valid)
+        {
+            evidence_invalidated = true;
         }
     }
 
@@ -2181,6 +2317,7 @@ async fn project_merged(
     work_id: &str,
     contract: &WorkContract,
     contract_hash: &str,
+    current_epoch: &str,
     selected: Option<&ActiveCandidateSelection>,
     required_stages: &[CompletionStage],
     has_delivery_target: bool,
@@ -2202,7 +2339,8 @@ async fn project_merged(
                         d.request_json#>>'{prepare,selection_version}',
                         d.request_json#>>'{prepare,read_set,source_snapshot_id}',
                         d.request_json#>>'{prepare,read_set,ownership_version}',
-                        d.request_json#>>'{prepare,read_set,contract_hash}'
+                        d.request_json#>>'{prepare,read_set,contract_hash}',
+                        d.request_json#>>'{prepare,read_set,coordinator_epoch}'
                  FROM awr_team.delivery_integration_intents d
                  JOIN awr_team.delivery_facts f
                    ON f.tenant_id = d.tenant_id AND f.project_id = d.project_id
@@ -2220,6 +2358,10 @@ async fn project_merged(
             let intent_snapshot: Option<String> = row.get(5);
             let intent_ownership: Option<String> = row.get(6);
             let intent_contract: Option<String> = row.get(7);
+            let intent_epoch: Option<String> = row.get(8);
+            if !current_epoch.is_empty() && intent_epoch.as_deref() != Some(current_epoch) {
+                continue;
+            }
             if let Some(sel) = selected {
                 if confirmation_current != Some(true)
                     || intent_candidate.as_deref() != Some(sel.binding_digest.as_str())
@@ -2255,7 +2397,8 @@ async fn project_merged(
                 "SELECT f.envelope_json, f.inbox_id,
                         x.binding_digest, x.selection_version, x.source_snapshot_id,
                         x.ownership_version, x.connector_version,
-                        dc.enabled, dc.version
+                        dc.enabled, dc.version,
+                        x.coordinator_epoch, dc.coordinator_epoch
                  FROM awr_team.delivery_fact_heads h
                  JOIN awr_team.delivery_facts f
                    ON f.tenant_id = h.tenant_id AND f.project_id = h.project_id AND f.id = h.fact_id
@@ -2272,6 +2415,14 @@ async fn project_merged(
             )
             .await?;
         for row in heads {
+            let insp_epoch: Option<String> = row.get(9);
+            let conn_epoch: Option<String> = row.get(10);
+            if !current_epoch.is_empty()
+                && ((insp_epoch.is_some() && insp_epoch.as_deref() != Some(current_epoch))
+                    || (conn_epoch.is_some() && conn_epoch.as_deref() != Some(current_epoch)))
+            {
+                continue;
+            }
             if let Some(sel) = selected {
                 let insp_binding: Option<String> = row.get(2);
                 let insp_selection_version: Option<i64> = row.get(3);

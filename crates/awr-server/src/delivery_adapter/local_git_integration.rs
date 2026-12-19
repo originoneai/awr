@@ -1368,98 +1368,153 @@ async fn verify_actual_diff_with_git_detailed(
         .iter()
         .map(|s| normalize_path_segments(s).ok_or(LocalGitError::InvalidConfiguration))
         .collect::<Result<Vec<_>, _>>()?;
-    let output = match base_rev {
+    let mut offending_paths = Vec::new();
+    match base_rev {
         Some(base) => {
-            git.run(
-                &[
-                    "diff-tree",
-                    "-r",
-                    "--raw",
-                    "--no-renames",
-                    "--no-commit-id",
-                    "-z",
-                    base,
-                    source_rev,
-                ],
-                DIFF_TREE_OUTPUT_LIMIT,
-            )
-            .await?
+            let output = git
+                .run(
+                    &[
+                        "diff-tree",
+                        "-r",
+                        "--raw",
+                        "--no-renames",
+                        "--no-commit-id",
+                        "-z",
+                        base,
+                        source_rev,
+                    ],
+                    DIFF_TREE_OUTPUT_LIMIT,
+                )
+                .await?;
+            if output.code != 0 {
+                return Err(LocalGitError::RepositoryUnavailable.into());
+            }
+            let mut parts = output.bytes.split(|&b| b == 0);
+            while let Some(meta_bytes) = parts.next() {
+                if meta_bytes.is_empty() {
+                    continue;
+                }
+                let Some(path_bytes) = parts.next() else {
+                    return Err(LocalGitError::RepositoryUnavailable.into());
+                };
+                let meta =
+                    std::str::from_utf8(meta_bytes).map_err(|_| LocalGitError::DomainRejected)?;
+                let path = match std::str::from_utf8(path_bytes) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        if offending_paths.len() < MAX_DIAGNOSTIC_OFFENDING_PATHS {
+                            offending_paths.push("<non-utf8-path>".into());
+                        }
+                        continue;
+                    }
+                };
+                let Some(meta) = meta.strip_prefix(':') else {
+                    return Err(LocalGitError::RepositoryUnavailable.into());
+                };
+                let fields: Vec<&str> = meta.split_ascii_whitespace().collect();
+                if fields.len() != 5 {
+                    return Err(LocalGitError::RepositoryUnavailable.into());
+                }
+                let (_old_mode, new_mode, _old_oid, new_oid, _status) =
+                    (fields[0], fields[1], fields[2], fields[3], fields[4]);
+                let in_scope = normalize_path_segments(path).is_some_and(|segments| {
+                    segments_within_any_scope(&segments, &normalized_scopes)
+                });
+                if !in_scope {
+                    if offending_paths.len() < MAX_DIAGNOSTIC_OFFENDING_PATHS {
+                        offending_paths.push(sanitize_diagnostic_entry(path));
+                    }
+                    continue;
+                }
+                if new_mode == "120000" {
+                    if let Err((err, target)) = verify_symlink_target_within_scope(
+                        git,
+                        source_rev,
+                        path,
+                        new_oid,
+                        &normalized_scopes,
+                    )
+                    .await
+                    {
+                        if err != LocalGitError::DomainRejected {
+                            return Err(err.into());
+                        }
+                        if offending_paths.len() < MAX_DIAGNOSTIC_OFFENDING_PATHS {
+                            let detail = match target {
+                                Some(t) => format!("{path} -> {t}"),
+                                None => path.to_owned(),
+                            };
+                            offending_paths.push(sanitize_diagnostic_entry(&detail));
+                        }
+                    }
+                }
+            }
         }
         None => {
-            git.run(
-                &[
-                    "diff-tree",
-                    "--root",
-                    "-r",
-                    "--raw",
-                    "--no-renames",
-                    "--no-commit-id",
-                    "-z",
-                    source_rev,
-                ],
-                DIFF_TREE_OUTPUT_LIMIT,
-            )
-            .await?
-        }
-    };
-    if output.code != 0 {
-        return Err(LocalGitError::RepositoryUnavailable.into());
-    }
-    let mut offending_paths = Vec::new();
-    let mut parts = output.bytes.split(|&b| b == 0);
-    while let Some(meta_bytes) = parts.next() {
-        if meta_bytes.is_empty() {
-            continue;
-        }
-        let Some(path_bytes) = parts.next() else {
-            return Err(LocalGitError::RepositoryUnavailable.into());
-        };
-        let meta = std::str::from_utf8(meta_bytes).map_err(|_| LocalGitError::DomainRejected)?;
-        let path = match std::str::from_utf8(path_bytes) {
-            Ok(p) => p,
-            Err(_) => {
-                if offending_paths.len() < MAX_DIAGNOSTIC_OFFENDING_PATHS {
-                    offending_paths.push("<non-utf8-path>".into());
-                }
-                continue;
+            // When the target ref does not exist yet (`TargetPrecondition::Missing`),
+            // creating the branch introduces the ENTIRE tree of `source_rev`, including
+            // files inherited from single-parent or multi-parent history. `ls-tree -r -z`
+            // enumerates every blob and symlink in the tree regardless of parent count.
+            let output = git
+                .run(&["ls-tree", "-r", "-z", source_rev], DIFF_TREE_OUTPUT_LIMIT)
+                .await?;
+            if output.code != 0 {
+                return Err(LocalGitError::RepositoryUnavailable.into());
             }
-        };
-        let Some(meta) = meta.strip_prefix(':') else {
-            return Err(LocalGitError::RepositoryUnavailable.into());
-        };
-        let fields: Vec<&str> = meta.split_ascii_whitespace().collect();
-        if fields.len() != 5 {
-            return Err(LocalGitError::RepositoryUnavailable.into());
-        }
-        let (_old_mode, new_mode, _old_oid, new_oid, _status) =
-            (fields[0], fields[1], fields[2], fields[3], fields[4]);
-        let in_scope = normalize_path_segments(path)
-            .is_some_and(|segments| segments_within_any_scope(&segments, &normalized_scopes));
-        if !in_scope {
-            if offending_paths.len() < MAX_DIAGNOSTIC_OFFENDING_PATHS {
-                offending_paths.push(sanitize_diagnostic_entry(path));
-            }
-            continue;
-        }
-        if new_mode == "120000" {
-            if let Err((err, target)) = verify_symlink_target_within_scope(
-                git,
-                source_rev,
-                path,
-                new_oid,
-                &normalized_scopes,
-            )
-            .await
-            {
-                if err != LocalGitError::DomainRejected {
-                    return Err(err.into());
+            for entry in output.bytes.split(|&b| b == 0) {
+                if entry.is_empty() {
+                    continue;
                 }
-                if offending_paths.len() < MAX_DIAGNOSTIC_OFFENDING_PATHS {
-                    let detail = match target {
-                        Some(t) => format!("{path} -> {t}"),
-                        None => path.to_owned(),
-                    };
-                    offending_paths.push(sanitize_diagnostic_entry(&detail));
+                let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+                    return Err(LocalGitError::RepositoryUnavailable.into());
+                };
+                let (header_bytes, path_bytes) = (&entry[..tab_pos], &entry[tab_pos + 1..]);
+                let header =
+                    std::str::from_utf8(header_bytes).map_err(|_| LocalGitError::DomainRejected)?;
+                let path = match std::str::from_utf8(path_bytes) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        if offending_paths.len() < MAX_DIAGNOSTIC_OFFENDING_PATHS {
+                            offending_paths.push("<non-utf8-path>".into());
+                        }
+                        continue;
+                    }
+                };
+                let fields: Vec<&str> = header.split_ascii_whitespace().collect();
+                if fields.len() != 3 {
+                    return Err(LocalGitError::RepositoryUnavailable.into());
+                }
+                let (mode, _obj_type, oid) = (fields[0], fields[1], fields[2]);
+                let in_scope = normalize_path_segments(path).is_some_and(|segments| {
+                    segments_within_any_scope(&segments, &normalized_scopes)
+                });
+                if !in_scope {
+                    if offending_paths.len() < MAX_DIAGNOSTIC_OFFENDING_PATHS {
+                        offending_paths.push(sanitize_diagnostic_entry(path));
+                    }
+                    continue;
+                }
+                if mode == "120000" {
+                    if let Err((err, target)) = verify_symlink_target_within_scope(
+                        git,
+                        source_rev,
+                        path,
+                        oid,
+                        &normalized_scopes,
+                    )
+                    .await
+                    {
+                        if err != LocalGitError::DomainRejected {
+                            return Err(err.into());
+                        }
+                        if offending_paths.len() < MAX_DIAGNOSTIC_OFFENDING_PATHS {
+                            let detail = match target {
+                                Some(t) => format!("{path} -> {t}"),
+                                None => path.to_owned(),
+                            };
+                            offending_paths.push(sanitize_diagnostic_entry(&detail));
+                        }
+                    }
                 }
             }
         }

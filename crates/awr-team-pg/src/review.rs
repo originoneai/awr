@@ -286,8 +286,8 @@ impl ReviewStore {
         tx.execute(
             "INSERT INTO awr_team.review_rounds(
                 tenant_id, project_id, id, work_id, round_index, bundle_hash,
-                contract_hash, author_actor_id, state)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open')",
+                contract_hash, author_actor_id, state, evidence_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open',$9)",
             &[
                 &tenant_id,
                 &project_id,
@@ -297,6 +297,7 @@ impl ReviewStore {
                 &evidence.digest,
                 &evidence.contract_hash,
                 &author_actor_id,
+                &evidence_id,
             ],
         )
         .await?;

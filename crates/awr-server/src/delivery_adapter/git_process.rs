@@ -47,13 +47,16 @@ impl GitCancelHandle {
         {
             let guard = self.live_pid.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pid) = *guard {
-                // SAFETY: `live_pid` is only populated with our newly spawned
-                // child PID and is always cleared before `child.wait()` reaps
-                // the zombie (either via `waitid(..., WEXITED | WNOWAIT)` or
-                // under this same lock before reaping), so the kernel cannot
-                // have recycled `pid`.
+                // SAFETY: `live_pid` holds the PID/PGID of our newly spawned
+                // child (started in its own process group via `process_group(0)`)
+                // and is always cleared before `child` is dropped or reaped, so
+                // neither the PID nor its PGID can have been recycled. Killing
+                // the entire process group also terminates any forwarded
+                // descendant executables launched by a wrapper script.
                 unsafe {
-                    let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    let pgid = pid as libc::pid_t;
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                    let _ = libc::kill(pgid, libc::SIGKILL);
                 }
             }
         }
@@ -80,12 +83,37 @@ impl GitCancelHandle {
     fn kill_and_clear_pid(&self) {
         let mut guard = self.live_pid.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pid) = guard.take() {
-            // SAFETY: `pid` is still our un-reaped direct child; clearing it
-            // under the lock before `child.wait()` guarantees no PID reuse.
+            // SAFETY: `pid` is still our un-reaped direct child and process
+            // group leader; clearing it under the lock before `child` is
+            // dropped or waited guarantees no PID/PGID reuse.
             unsafe {
-                let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                let pgid = pid as libc::pid_t;
+                let _ = libc::kill(-pgid, libc::SIGKILL);
+                let _ = libc::kill(pgid, libc::SIGKILL);
             }
         }
+    }
+}
+
+/// Struct field drop order in Rust is declaration order: `_pid_guard` ALWAYS
+/// kills the child's process group and clears `live_pid` strictly BEFORE
+/// `child` drops or can be reaped, even when the owning future is aborted
+/// while `spawn_blocking` is queued.
+#[cfg(unix)]
+struct GuardedChild<'a> {
+    _pid_guard: ArmedPidGuard<'a>,
+    child: tokio::process::Child,
+}
+
+#[cfg(unix)]
+struct ArmedPidGuard<'a> {
+    cancel: &'a GitCancelHandle,
+}
+
+#[cfg(unix)]
+impl Drop for ArmedPidGuard<'_> {
+    fn drop(&mut self) {
+        self.cancel.kill_and_clear_pid();
     }
 }
 
@@ -238,6 +266,11 @@ impl GitProcess {
         if let Some(path) = std::env::var_os("PATH") {
             command.env("PATH", path);
         }
+        // Isolate the subprocess into its own process group on Unix so
+        // cancellation can atomically stop any forwarding launcher and its
+        // descendant Git process together.
+        #[cfg(unix)]
+        command.process_group(0);
         command
     }
 
@@ -308,10 +341,22 @@ impl GitProcess {
         let child_pid = child.id();
         #[cfg(unix)]
         if !cancel.arm_pid(child_pid) {
+            if let Some(pid) = child_pid {
+                unsafe {
+                    let pgid = pid as libc::pid_t;
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                    let _ = libc::kill(pgid, libc::SIGKILL);
+                }
+            }
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
             return Err(LocalGitError::AuthorizationUnavailable);
         }
+        #[cfg(unix)]
+        let mut guarded = GuardedChild {
+            _pid_guard: ArmedPidGuard { cancel },
+            child,
+        };
 
         let operation = async {
             let notified = cancel.notify.notified();
@@ -319,9 +364,17 @@ impl GitProcess {
             notified.as_mut().enable();
             if cancel.is_cancelled() {
                 #[cfg(unix)]
-                cancel.kill_and_clear_pid();
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+                {
+                    cancel.kill_and_clear_pid();
+                    let _ = guarded.child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(500), guarded.child.wait())
+                        .await;
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+                }
                 return Err(LocalGitError::AuthorizationUnavailable);
             }
 
@@ -357,7 +410,8 @@ impl GitProcess {
                 } else {
                     cancel.clear_pid();
                 }
-                child
+                guarded
+                    .child
                     .wait()
                     .await
                     .map_err(|_| LocalGitError::RepositoryUnavailable)
@@ -406,18 +460,14 @@ impl GitProcess {
             }
         };
 
-        let result =
-            match tokio::time::timeout(Duration::from_millis(self.timeout_ms), operation).await {
-                Ok(res) => res,
-                Err(_) => {
-                    #[cfg(unix)]
-                    cancel.kill_and_clear_pid();
-                    Err(LocalGitError::TimedOut)
-                }
-            };
-        #[cfg(unix)]
-        cancel.clear_pid();
-        result
+        match tokio::time::timeout(Duration::from_millis(self.timeout_ms), operation).await {
+            Ok(res) => res,
+            Err(_) => {
+                #[cfg(unix)]
+                cancel.kill_and_clear_pid();
+                Err(LocalGitError::TimedOut)
+            }
+        }
     }
 
     pub async fn text(&self, args: &[&str]) -> Result<Option<String>, LocalGitError> {

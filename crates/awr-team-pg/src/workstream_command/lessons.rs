@@ -2024,10 +2024,13 @@ pub async fn record_lesson_engagement(
         }
     }
 
-    // Immediately reject adoption/adjustment/reporting against a revoked or mismatched lesson.
+    // Immediately reject adoption/adjustment/reporting against a revoked, mismatched,
+    // or live-stale lesson (matching `lesson.adopt` / `lesson.adjust` commands).
     let lesson = tx
         .query_opt(
-            "SELECT stage, status, version, recheck_required
+            "SELECT stage, status, version, recheck_required, recheck_reason, content_json,
+                    (extract(epoch FROM confirmed_at)*1000)::bigint,
+                    (extract(epoch FROM updated_at)*1000)::bigint
              FROM awr_team.lessons
              WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             &[&tenant, &project, &lesson_id],
@@ -2038,6 +2041,10 @@ pub async fn record_lesson_engagement(
     let status: String = lesson.get(1);
     let current_version: i64 = lesson.get(2);
     let recheck_required: bool = lesson.get(3);
+    let recheck_reason: Option<String> = lesson.get(4);
+    let content_json: Value = lesson.get(5);
+    let confirmed_at_ms: Option<i64> = lesson.get(6);
+    let updated_at_ms: i64 = lesson.get(7);
 
     if status != "active"
         || !matches!(stage.as_str(), "project" | "team_rule")
@@ -2045,8 +2052,25 @@ pub async fn record_lesson_engagement(
     {
         return Err(PgError::PreconditionsChanged);
     }
-    if recheck_required && disposition != LessonEngagementDisposition::NotApplicable {
-        return Err(PgError::PreconditionsChanged);
+    if disposition != LessonEngagementDisposition::NotApplicable {
+        let active_docs = active_source_digests(tx, tenant, project).await?;
+        let live = evaluate_lesson_content_staleness(
+            tx,
+            tenant,
+            project,
+            lesson_id,
+            current_version,
+            &content_json,
+            recheck_required,
+            recheck_reason.as_deref(),
+            confirmed_at_ms,
+            updated_at_ms,
+            &active_docs,
+        )
+        .await?;
+        if recheck_required || live.stale {
+            return Err(PgError::PreconditionsChanged);
+        }
     }
 
     let existing = tx
