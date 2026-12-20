@@ -1603,14 +1603,16 @@ async fn decide(
     let next = if decision == "approve" {
         // After the authority and independence checks, so a caller who may not review learns nothing about the digests.
         // A round opened before the check existed, or whose execution record has drifted, can still be returned.
+        let mut bound_payload: Option<Value> = None;
         if let Some(bound) = tx
             .query_opt(
-                "SELECT execution_id, output_digest, execution_result_digest, created_by, input_digest FROM awr_team.evidence
+                "SELECT execution_id, output_digest, execution_result_digest, created_by, input_digest, payload_json FROM awr_team.evidence
                  WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
                 &[&tenant, &project, &evidence_id],
             )
             .await?
         {
+            bound_payload = Some(bound.get::<_, Value>(5));
             result_binding::require(
                 tx,
                 tenant,
@@ -1637,6 +1639,31 @@ async fn decide(
             &bundle_hash,
         )
         .await?;
+        if live_policy != "ordinary_confirm" {
+            let declares_failure = if let Some(payload) = bound_payload.as_ref() {
+                crate::delivery_releases::evidence_payload_declares_failure(payload)
+            } else if !bundle_hash.is_empty() {
+                let rows = tx
+                    .query(
+                        "SELECT payload_json FROM awr_team.evidence
+                         WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                           AND digest=$4 AND status='active' AND revoked_at IS NULL",
+                        &[&tenant, &project, &work_id, &bundle_hash],
+                    )
+                    .await?;
+                !rows.is_empty()
+                    && rows.iter().all(|r| {
+                        crate::delivery_releases::evidence_payload_declares_failure(
+                            &r.get::<_, Value>(0),
+                        )
+                    })
+            } else {
+                false
+            };
+            if declares_failure {
+                return Err(PgError::EvidenceInvalid);
+            }
+        }
         "approved"
     } else {
         "rejected"

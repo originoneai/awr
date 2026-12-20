@@ -965,17 +965,18 @@ impl DeliveryReleaseStore {
             load_active_selection(tx, tenant_id, project_id, work_id, &contract_hash).await?;
         let implemented =
             project_implemented(tx, tenant_id, project_id, work_id, &contract_hash).await?;
-        let (approved, reviewed_target) = project_approved_detailed(
-            tx,
-            tenant_id,
-            project_id,
-            work_id,
-            &contract,
-            &contract_hash,
-            &current_epoch,
-            selected.as_ref(),
-        )
-        .await?;
+        let (approved, reviewed_target, approved_evidence_declares_failure) =
+            project_approved_detailed(
+                tx,
+                tenant_id,
+                project_id,
+                work_id,
+                &contract,
+                &contract_hash,
+                &current_epoch,
+                selected.as_ref(),
+            )
+            .await?;
         let (verify_artifact_digest, verify_execution_id) = match reviewed_target {
             Some((digest, exec_id)) => (digest, exec_id),
             None => (
@@ -1028,7 +1029,10 @@ impl DeliveryReleaseStore {
                     implemented.status == ImplementedFactStatus::Satisfied
                 }
                 CompletionStage::Verified => verified.status == VerifiedFactStatus::Satisfied,
-                CompletionStage::Approved => approved.status == ApprovedFactStatus::Satisfied,
+                CompletionStage::Approved => {
+                    approved.status == ApprovedFactStatus::Satisfied
+                        && !approved_evidence_declares_failure
+                }
                 CompletionStage::Merged => merged.status == MergedFactStatus::Satisfied,
                 CompletionStage::ReleasedOrDelivered => {
                     released_or_delivered.status == ReleasedFactStatus::Satisfied
@@ -1718,6 +1722,20 @@ impl CheckOutcomeTracker {
         }
     }
 
+    /// Record a superseded passing outcome from a connector whose latest
+    /// generation is now a pending rerun (`running` / `unknown`). Updating only
+    /// `latest_passed` preserves cross-source failure recovery history without
+    /// altering `latest` (even across backward clock steps).
+    fn record_superseded_pass(&mut self, candidate: ObservedCheckOutcome) {
+        if self
+            .latest_passed
+            .as_ref()
+            .is_none_or(|e| candidate.recency_key() > e.recency_key())
+        {
+            self.latest_passed = Some(candidate);
+        }
+    }
+
     /// An earlier failure remains unresolved until a strictly newer `"passed"`
     /// outcome arrives for the same check; `"running"` and `"unknown"` reruns
     /// never clear a failure.
@@ -1808,6 +1826,11 @@ impl ConnectorCheckTracker {
                 target.record(latest);
             }
         } else if let Some(latest) = self.latest {
+            if matches!(latest.outcome, "running" | "unknown")
+                && let Some(pass) = self.latest_passed
+            {
+                target.record_superseded_pass(pass);
+            }
             target.record(latest);
         }
     }
@@ -2345,7 +2368,7 @@ async fn project_verified_detailed(
             "SELECT e.id, e.contract_hash, e.execution_id, e.artifact_id, e.input_digest,
                     e.output_digest, e.execution_result_digest, e.trust_basis, e.payload_json,
                     (extract(epoch FROM e.created_at) * 1000000)::bigint,
-                    ex.coordinator_epoch
+                    ex.coordinator_epoch, ex.result_digest, ex.state
              FROM awr_team.evidence e
              LEFT JOIN awr_team.executions ex
                ON ex.tenant_id = e.tenant_id AND ex.project_id = e.project_id
@@ -2358,6 +2381,15 @@ async fn project_verified_detailed(
             &[&tenant_id, &project_id, &work_id],
         )
         .await?;
+    let manifest_matches = |digest: &str| {
+        selected.is_some_and(|sel| {
+            sel.candidate
+                .manifest
+                .entries
+                .iter()
+                .any(|entry| entry.sha256 == digest)
+        })
+    };
     for row in ev_rows {
         let ev_id: String = row.get(0);
         let ev_hash: String = row.get(1);
@@ -2370,6 +2402,8 @@ async fn project_verified_detailed(
         let payload: Value = row.get(8);
         let recorded_at_us: i64 = row.get(9);
         let exec_epoch: Option<String> = row.get(10);
+        let exec_result_digest: Option<String> = row.get(11);
+        let exec_state: Option<String> = row.get(12);
         if ev_hash != contract_hash {
             any_stale = true;
             continue;
@@ -2403,29 +2437,54 @@ async fn project_verified_detailed(
         }
         // Distinguish the declared deliverable digest (`execution_result_digest` /
         // `payload_json->>'output_digest'`) from an auxiliary attachment hash (`output_digest`).
-        // A failure report that positively identifies the active selected candidate
-        // without declaring a conflicting deliverable digest is retained even when
-        // optional output/execution identifiers are omitted or a diagnostic log is attached.
+        // Rows admitted solely via a failure-retention fallback (a failure on a selected
+        // manifest member when the primary target is an off-repo report, a diagnostic-only
+        // failure without execution/result binding, or a failure whose execution result
+        // differs) can only record failures and never grant passing credit.
         let declares_failure = evidence_payload_declares_failure(&payload);
         let declared_deliverable_digest = execution_result_digest
             .as_deref()
             .or_else(|| payload.get("output_digest").and_then(Value::as_str));
+        let mut failure_only_exception = false;
+        let exec_contradicts_passing = ev_execution_id.is_some()
+            && (exec_state.as_deref() != Some("succeeded")
+                || match (exec_result_digest.as_deref(), declared_deliverable_digest) {
+                    (Some(recorded), Some(declared)) => recorded != declared,
+                    _ => false,
+                }
+                || match (exec_result_digest.as_deref(), current_artifact_digest) {
+                    (Some(recorded), Some(expected)) => recorded != expected,
+                    _ => false,
+                });
+        if exec_contradicts_passing {
+            if !declares_failure {
+                any_stale = true;
+                continue;
+            }
+            failure_only_exception = true;
+        }
         if let Some(expected_digest) = current_artifact_digest {
+            let expected_in_manifest = manifest_matches(expected_digest);
             if let Some(declared) = declared_deliverable_digest {
                 if declared != expected_digest {
-                    any_stale = true;
-                    continue;
+                    if !expected_in_manifest && declares_failure && manifest_matches(declared) {
+                        failure_only_exception = true;
+                    } else {
+                        any_stale = true;
+                        continue;
+                    }
                 }
             } else {
                 let bound_to_current_exec = current_execution_id.is_some()
                     && ev_execution_id.as_deref() == current_execution_id;
                 let att_matches_expected = output_digest.as_deref() == Some(expected_digest);
-                if !bound_to_current_exec
-                    && !att_matches_expected
-                    && !(selected.is_some() && declares_failure)
-                {
-                    any_stale = true;
-                    continue;
+                if !bound_to_current_exec && !att_matches_expected {
+                    if selected.is_some() && declares_failure {
+                        failure_only_exception = true;
+                    } else {
+                        any_stale = true;
+                        continue;
+                    }
                 }
             }
         }
@@ -2480,32 +2539,40 @@ async fn project_verified_detailed(
                 source: trust_basis,
             });
         } else if passed == Some(true) {
-            let pass_candidate = ObservedCheckOutcome {
-                recorded_at_us,
-                generation: 0,
-                record_id: ev_id.clone(),
-                outcome: "passed",
-            };
-            if !declares_any_failure
-                && latest_unscoped_evidence
-                    .as_ref()
-                    .is_none_or(|existing| existing.recency_key() < pass_candidate.recency_key())
-            {
-                latest_unscoped_evidence = Some(pass_candidate.clone());
-            }
-            if let Some(check) = single_check
-                && !has_unstructured_failure
-                && !explicit_failed_checks.iter().any(|f| f == check)
-            {
-                record_latest_outcome(&mut latest_check_outcomes, check, pass_candidate.clone());
-            }
-            for check in &verified_checks {
-                if !has_unstructured_failure && !explicit_failed_checks.iter().any(|f| f == check) {
+            if !failure_only_exception {
+                let pass_candidate = ObservedCheckOutcome {
+                    recorded_at_us,
+                    generation: 0,
+                    record_id: ev_id.clone(),
+                    outcome: "passed",
+                };
+                if !declares_any_failure
+                    && latest_unscoped_evidence.as_ref().is_none_or(|existing| {
+                        existing.recency_key() < pass_candidate.recency_key()
+                    })
+                {
+                    latest_unscoped_evidence = Some(pass_candidate.clone());
+                }
+                if let Some(check) = single_check
+                    && !has_unstructured_failure
+                    && !explicit_failed_checks.iter().any(|f| f == check)
+                {
                     record_latest_outcome(
                         &mut latest_check_outcomes,
                         check,
                         pass_candidate.clone(),
                     );
+                }
+                for check in &verified_checks {
+                    if !has_unstructured_failure
+                        && !explicit_failed_checks.iter().any(|f| f == check)
+                    {
+                        record_latest_outcome(
+                            &mut latest_check_outcomes,
+                            check,
+                            pass_candidate.clone(),
+                        );
+                    }
                 }
             }
             if !explicit_failed_checks.is_empty() || has_unstructured_failure {
@@ -2545,7 +2612,7 @@ async fn project_verified_detailed(
             runs.push(VerificationRunSummary {
                 check: single_check.unwrap_or("evidence.report").to_owned(),
                 run_id: ev_id,
-                outcome: if declares_any_failure {
+                outcome: if declares_any_failure || failure_only_exception {
                     "failed".into()
                 } else {
                     "passed".into()
@@ -2894,7 +2961,7 @@ async fn project_approved_detailed(
     contract_hash: &str,
     current_epoch: &str,
     selected: Option<&ActiveCandidateSelection>,
-) -> PgResult<(ApprovedFact, Option<(Option<String>, Option<String>)>)> {
+) -> PgResult<(ApprovedFact, Option<(Option<String>, Option<String>)>, bool)> {
     let round = tx
         .query_opt(
             "SELECT id, round_index, state, contract_hash, evidence_id, bundle_hash
@@ -2915,6 +2982,7 @@ async fn project_approved_detailed(
                 round_index: None,
             },
             None,
+            false,
         ));
     };
     let round_id: String = round.get(0);
@@ -2923,14 +2991,61 @@ async fn project_approved_detailed(
     let round_contract_hash: String = round.get(3);
     let round_evidence_id: Option<String> = round.get(4);
     let round_bundle_hash: String = round.get(5);
-    let requires_execution = matches!(
+    let requires_execution = !matches!(
         contract.completion_policy.as_str(),
-        "trusted_execution_and_review"
-            | "trusted_execution_and_author_self_review"
-            | "trusted_execution"
-            | crate::review::AGENT_REVIEW_POLICY
-            | crate::review::simulated_member::POLICY
+        "ordinary_confirm" | "review"
     );
+    let simulated_policy = contract.completion_policy == crate::review::simulated_member::POLICY;
+    let agent_policy =
+        contract.completion_policy == crate::review::AGENT_REVIEW_POLICY || simulated_policy;
+    let approved_evidence_execution_valid = |ev_contract: &str,
+                                             ev_trust_basis: &str,
+                                             ev_created_by: &str,
+                                             ev_input: Option<&str>,
+                                             ev_artifact_id: Option<&str>,
+                                             ev_exec_id: Option<&str>,
+                                             ev_exec_result_digest: Option<&str>,
+                                             exec_state: Option<&str>,
+                                             exec_contract: Option<&str>,
+                                             exec_scope: Option<&str>,
+                                             exec_work: Option<&str>,
+                                             exec_executor: Option<&str>,
+                                             exec_input: Option<&str>,
+                                             exec_result_digest: Option<&str>|
+     -> bool {
+        if !requires_execution {
+            return true;
+        }
+        if ev_contract != contract_hash {
+            return false;
+        }
+        let trust_ok = if agent_policy {
+            ev_trust_basis == "caller_asserted" && ev_artifact_id.is_some() && ev_input.is_some()
+        } else {
+            ev_trust_basis == "trusted_executor"
+        };
+        if !trust_ok {
+            return false;
+        }
+        if ev_exec_id.is_none()
+            || exec_state != Some("succeeded")
+            || exec_contract != Some(contract_hash)
+            || exec_scope != Some("main")
+            || exec_work != Some(work_id)
+        {
+            return false;
+        }
+        if !simulated_policy && exec_executor != Some(ev_created_by) {
+            return false;
+        }
+        if exec_input != ev_input {
+            return false;
+        }
+        match (ev_exec_result_digest, exec_result_digest) {
+            (Some(declared), Some(recorded)) => declared == recorded,
+            _ => false,
+        }
+    };
 
     let evidence_event_epochs: std::collections::HashMap<String, String> =
         if current_epoch.is_empty() {
@@ -2980,13 +3095,17 @@ async fn project_approved_detailed(
         };
 
     let mut evidence_invalidated = selected.is_some_and(|sel| !sel.is_current);
+    let mut approved_evidence_declares_failure = false;
     let mut reviewed_target: Option<(Option<String>, Option<String>)> = None;
     if let Some(eid) = round_evidence_id.as_deref() {
         let ev_row = tx
             .query_opt(
                 "SELECT e.status, e.revoked_at IS NOT NULL, e.payload_json,
                         e.execution_id, ex.coordinator_epoch, ex.state,
-                        e.execution_result_digest, e.output_digest
+                        e.execution_result_digest, e.output_digest,
+                        e.trust_basis, e.created_by, e.input_digest, e.artifact_id, e.contract_hash,
+                        ex.contract_hash, ex.scope_id, ex.work_id, ex.executor_actor_id,
+                        ex.input_digest, ex.result_digest
                  FROM awr_team.evidence e
                  LEFT JOIN awr_team.executions ex
                    ON ex.tenant_id = e.tenant_id AND ex.project_id = e.project_id
@@ -3006,11 +3125,35 @@ async fn project_approved_detailed(
                 let exec_state: Option<String> = row.get(5);
                 let ev_exec_result_digest: Option<String> = row.get(6);
                 let ev_output_digest: Option<String> = row.get(7);
+                let ev_trust_basis: String = row.get(8);
+                let ev_created_by: String = row.get(9);
+                let ev_input_digest: Option<String> = row.get(10);
+                let ev_artifact_id: Option<String> = row.get(11);
+                let ev_contract_hash: String = row.get(12);
+                let exec_contract_hash: Option<String> = row.get(13);
+                let exec_scope_id: Option<String> = row.get(14);
+                let exec_work_id: Option<String> = row.get(15);
+                let exec_executor_actor_id: Option<String> = row.get(16);
+                let exec_input_digest: Option<String> = row.get(17);
+                let exec_result_digest: Option<String> = row.get(18);
                 if ev_status != "active" || ev_revoked {
                     evidence_invalidated = true;
-                } else if requires_execution
-                    && (ev_exec_id.is_none() || exec_state.as_deref() != Some("succeeded"))
-                {
+                } else if !approved_evidence_execution_valid(
+                    &ev_contract_hash,
+                    &ev_trust_basis,
+                    &ev_created_by,
+                    ev_input_digest.as_deref(),
+                    ev_artifact_id.as_deref(),
+                    ev_exec_id.as_deref(),
+                    ev_exec_result_digest.as_deref(),
+                    exec_state.as_deref(),
+                    exec_contract_hash.as_deref(),
+                    exec_scope_id.as_deref(),
+                    exec_work_id.as_deref(),
+                    exec_executor_actor_id.as_deref(),
+                    exec_input_digest.as_deref(),
+                    exec_result_digest.as_deref(),
+                ) {
                     evidence_invalidated = true;
                 } else if let Some(sel) = selected
                     && !evidence_matches_selected(&ev_payload, sel)
@@ -3023,14 +3166,23 @@ async fn project_approved_detailed(
                 ) {
                     evidence_invalidated = true;
                 } else {
-                    let target_digest = ev_exec_result_digest
-                        .or_else(|| {
-                            ev_payload
-                                .get("output_digest")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        })
-                        .or(ev_output_digest);
+                    if contract.completion_policy != "ordinary_confirm"
+                        && evidence_payload_declares_failure(&ev_payload)
+                    {
+                        approved_evidence_declares_failure = true;
+                    }
+                    let target_digest = if requires_execution {
+                        ev_exec_result_digest
+                    } else {
+                        ev_exec_result_digest
+                            .or_else(|| {
+                                ev_payload
+                                    .get("output_digest")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .or(ev_output_digest)
+                    };
                     if target_digest.is_some() || ev_exec_id.is_some() {
                         reviewed_target = Some((target_digest, ev_exec_id));
                     }
@@ -3047,7 +3199,10 @@ async fn project_approved_detailed(
             .query(
                 "SELECT e.id, e.status, e.revoked_at IS NOT NULL, e.payload_json,
                         e.execution_id, ex.coordinator_epoch, ex.state,
-                        e.execution_result_digest, e.output_digest
+                        e.execution_result_digest, e.output_digest,
+                        e.trust_basis, e.created_by, e.input_digest, e.artifact_id, e.contract_hash,
+                        ex.contract_hash, ex.scope_id, ex.work_id, ex.executor_actor_id,
+                        ex.input_digest, ex.result_digest
                  FROM awr_team.evidence e
                  LEFT JOIN awr_team.executions ex
                    ON ex.tenant_id = e.tenant_id AND ex.project_id = e.project_id
@@ -3063,6 +3218,7 @@ async fn project_approved_detailed(
             .any(|r| r.get::<_, String>(1) != "active" || r.get::<_, bool>(2));
         let mut first_valid_target: Option<(Option<String>, Option<String>)> = None;
         let mut any_active_valid = false;
+        let mut any_active_valid_passing = false;
         for r in &bundle_rows {
             let ev_id: String = r.get(0);
             let active = r.get::<_, String>(1) == "active" && !r.get::<_, bool>(2);
@@ -3073,9 +3229,35 @@ async fn project_approved_detailed(
             let ev_exec_id: Option<String> = r.get(4);
             let exec_epoch: Option<String> = r.get(5);
             let exec_state: Option<String> = r.get(6);
-            if requires_execution
-                && (ev_exec_id.is_none() || exec_state.as_deref() != Some("succeeded"))
-            {
+            let ev_exec_result_digest: Option<String> = r.get(7);
+            let ev_output_digest: Option<String> = r.get(8);
+            let ev_trust_basis: String = r.get(9);
+            let ev_created_by: String = r.get(10);
+            let ev_input_digest: Option<String> = r.get(11);
+            let ev_artifact_id: Option<String> = r.get(12);
+            let ev_contract_hash: String = r.get(13);
+            let exec_contract_hash: Option<String> = r.get(14);
+            let exec_scope_id: Option<String> = r.get(15);
+            let exec_work_id: Option<String> = r.get(16);
+            let exec_executor_actor_id: Option<String> = r.get(17);
+            let exec_input_digest: Option<String> = r.get(18);
+            let exec_result_digest: Option<String> = r.get(19);
+            if !approved_evidence_execution_valid(
+                &ev_contract_hash,
+                &ev_trust_basis,
+                &ev_created_by,
+                ev_input_digest.as_deref(),
+                ev_artifact_id.as_deref(),
+                ev_exec_id.as_deref(),
+                ev_exec_result_digest.as_deref(),
+                exec_state.as_deref(),
+                exec_contract_hash.as_deref(),
+                exec_scope_id.as_deref(),
+                exec_work_id.as_deref(),
+                exec_executor_actor_id.as_deref(),
+                exec_input_digest.as_deref(),
+                exec_result_digest.as_deref(),
+            ) {
                 continue;
             }
             if !approved_evidence_epoch_valid(&ev_id, ev_exec_id.as_deref(), exec_epoch.as_deref())
@@ -3088,17 +3270,22 @@ async fn project_approved_detailed(
                 continue;
             }
             any_active_valid = true;
+            if !evidence_payload_declares_failure(&payload) {
+                any_active_valid_passing = true;
+            }
             if first_valid_target.is_none() {
-                let ev_exec_result_digest: Option<String> = r.get(7);
-                let ev_output_digest: Option<String> = r.get(8);
-                let target_digest = ev_exec_result_digest
-                    .or_else(|| {
-                        payload
-                            .get("output_digest")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
-                    .or(ev_output_digest);
+                let target_digest = if requires_execution {
+                    ev_exec_result_digest
+                } else {
+                    ev_exec_result_digest
+                        .or_else(|| {
+                            payload
+                                .get("output_digest")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .or(ev_output_digest)
+                };
                 if target_digest.is_some() || ev_exec_id.is_some() {
                     first_valid_target = Some((target_digest, ev_exec_id));
                 }
@@ -3110,6 +3297,12 @@ async fn project_approved_detailed(
         {
             evidence_invalidated = true;
         } else {
+            if contract.completion_policy != "ordinary_confirm"
+                && any_active_valid
+                && !any_active_valid_passing
+            {
+                approved_evidence_declares_failure = true;
+            }
             reviewed_target = first_valid_target;
         }
     }
@@ -3155,6 +3348,9 @@ async fn project_approved_detailed(
     .then_some(reviewed_target)
     .flatten();
 
+    let effective_declares_failure =
+        approved_evidence_declares_failure && status == ApprovedFactStatus::Satisfied;
+
     Ok((
         ApprovedFact {
             status,
@@ -3165,6 +3361,7 @@ async fn project_approved_detailed(
             round_index: Some(round_index),
         },
         effective_target,
+        effective_declares_failure,
     ))
 }
 
