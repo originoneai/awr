@@ -273,18 +273,19 @@ impl ReviewStore {
         if evidence.work_id != work_id {
             return Err(PgError::EvidenceInvalid);
         }
-        if let Ok(live_contract) =
-            current_contract(&tx, tenant_id, project_id, "main", work_id).await
+        let live_contract = current_contract(&tx, tenant_id, project_id, "main", work_id).await?;
+        let live_contract_hash = current_contract_hash(&live_contract);
+        if evidence.contract_hash != live_contract_hash {
+            return Err(PgError::EvidenceInvalid);
+        }
+        let policy = live_contract
+            .get("completion_policy")
+            .and_then(Value::as_str)
+            .unwrap_or("trusted_execution_and_review");
+        if policy != "ordinary_confirm"
+            && crate::delivery_releases::evidence_payload_declares_failure(&evidence.payload)
         {
-            let policy = live_contract
-                .get("completion_policy")
-                .and_then(Value::as_str)
-                .unwrap_or("trusted_execution_and_review");
-            if policy != "ordinary_confirm"
-                && crate::delivery_releases::evidence_payload_declares_failure(&evidence.payload)
-            {
-                return Err(PgError::EvidenceInvalid);
-            }
+            return Err(PgError::EvidenceInvalid);
         }
         let has_active_selection: bool = tx
             .query_one(
@@ -719,14 +720,24 @@ impl ReviewStore {
         crate::tx::require_independent_review_grant(&tx, tenant_id, project_id, reviewer_actor_id)
             .await?;
         // Unbound legacy agents compare by actor id; humans/agents with
-        // bindings compare by responsible person (WS-018).
+        // bindings compare by responsible person (WS-018). Conflicting active
+        // bindings never collapse to an unbound fallback to manufacture independence.
         let author_person = match resolve_person_id(&tx, tenant_id, project_id, &author).await {
             Ok(person) => person,
             Err(_) => author.clone(),
         };
         let reviewer_person =
             resolve_person_id(&tx, tenant_id, project_id, reviewer_actor_id).await?;
-        let same_person = author_person == reviewer_person || reviewer_actor_id == author;
+        let same_person = author_matches_or_ambiguous_readonly(
+            &tx,
+            tenant_id,
+            project_id,
+            &author,
+            None,
+            reviewer_actor_id,
+            Some(&reviewer_person),
+        )
+        .await?;
         let policy = contract
             .get("completion_policy")
             .and_then(Value::as_str)
@@ -2711,12 +2722,6 @@ async fn current_review(
                     &[&tenant_id, &project_id, &round_id],
                 )
                 .await?;
-            let resolved_author_person = match &author_person {
-                Some(p) => p.clone(),
-                None => resolve_person_id_readonly(tx, tenant_id, project_id, &author)
-                    .await
-                    .unwrap_or_else(|_| author.clone()),
-            };
             let (decision_ok, reviewer_is_author) = match decision_row {
                 None => (false, false),
                 Some(d) => {
@@ -2727,8 +2732,16 @@ async fn current_review(
                     let dec_bundle: String = d.get(4);
                     let independence: String = d.get(5);
                     let basis: String = d.get(6);
-                    let matches_author = reviewer == author
-                        || reviewer_person.as_deref() == Some(resolved_author_person.as_str());
+                    let matches_author = author_matches_or_ambiguous_readonly(
+                        tx,
+                        tenant_id,
+                        project_id,
+                        &author,
+                        author_person.as_deref(),
+                        &reviewer,
+                        reviewer_person.as_deref(),
+                    )
+                    .await?;
                     let team_independent_invalid = independence == "team_independent"
                         && (matches_author || reviewer_person.is_none());
                     let ok = dec == "approve"
@@ -2849,19 +2862,37 @@ pub(crate) async fn resolve_person_ids(
     Ok(resolved)
 }
 
-/// Read-only counterpart of `resolve_person_id` for projections and read-side
-/// verification. Resolves the responsible person without inserting missing
-/// `awr_team.persons` rows so read-only transactions never abort.
-pub(crate) async fn resolve_person_id_readonly(
+/// Read-only author-vs-reviewer independence check.
+/// Returns `true` when the reviewer matches the author actor/person OR when the
+/// author has conflicting active person bindings (fail-closed; never falls back
+/// to the raw actor ID when multiple active bindings exist).
+pub(crate) async fn author_matches_or_ambiguous_readonly(
     tx: &tokio_postgres::Transaction<'_>,
     tenant_id: &str,
     project_id: &str,
-    actor_id: &str,
-) -> PgResult<String> {
-    let actor_ids = [actor_id.to_owned()];
+    author_actor: &str,
+    author_person_pin: Option<&str>,
+    reviewer_actor: &str,
+    reviewer_person: Option<&str>,
+) -> PgResult<bool> {
+    if reviewer_actor == author_actor {
+        return Ok(true);
+    }
+    if let Some(pinned) = author_person_pin {
+        return Ok(reviewer_person == Some(pinned));
+    }
+    let actor_ids = [author_actor.to_owned()];
     let resolved = resolve_person_ids(tx, tenant_id, project_id, &actor_ids).await?;
-    let resolved = resolved.get(actor_id).ok_or(PgError::Forbidden)?;
-    Ok(resolved.person_id().ok_or(PgError::Forbidden)?.to_owned())
+    let Some(entry) = resolved.get(author_actor) else {
+        return Ok(reviewer_person == Some(author_actor));
+    };
+    if entry.bindings.len() > 1 {
+        return Ok(true);
+    }
+    if let Some(bound_person) = entry.bindings.first() {
+        return Ok(reviewer_person == Some(bound_person.as_str()));
+    }
+    Ok(reviewer_person == Some(author_actor))
 }
 
 /// Resolve the responsible person for an actor.

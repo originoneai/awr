@@ -1208,6 +1208,12 @@ async fn open(
     if work_id != command.work_id || ev_status != "active" || ev_revoked {
         return Err(PgError::EvidenceInvalid);
     }
+    let live_contract_hash = contract
+        .hash()
+        .map_err(|e| PgError::Protocol(e.to_string()))?;
+    if contract_hash != live_contract_hash {
+        return Err(PgError::EvidenceInvalid);
+    }
     // Completion and integration refuse evidence whose digests differ from the settled execution's result; say so
     // before a round is bound to it and before any other round is invalidated.
     let submitter: String = row.get(7);
@@ -1522,6 +1528,7 @@ async fn decide(
         .await?
         .map(|r| r.get(0))
         .ok_or(PgError::Forbidden)?;
+    let author_person_pin = author_person.clone();
     let author_person = match author_person {
         Some(p) => p,
         None => resolve_person_id(tx, tenant, project, &author)
@@ -1561,7 +1568,20 @@ async fn decide(
     } else {
         resolve_person_id(tx, tenant, project, &auth.actor_id).await?
     };
-    let same_person = author_person == reviewer_person || auth.actor_id == author;
+    let same_person = if simulated_policy {
+        author_person == reviewer_person || auth.actor_id == author
+    } else {
+        crate::review::author_matches_or_ambiguous_readonly(
+            tx,
+            tenant,
+            project,
+            &author,
+            author_person_pin.as_deref(),
+            &auth.actor_id,
+            Some(&reviewer_person),
+        )
+        .await?
+    };
     let independence_kind = if simulated_policy {
         simulated_member::INDEPENDENCE
     } else if agent_policy {
@@ -1621,10 +1641,13 @@ async fn decide(
             .await?
             .get(0);
         let strict_pins = agent_policy || has_active_selection;
+        let require_execution =
+            has_active_selection && (agent_policy || live_policy == "trusted_execution_and_review");
         let round_pins_ok =
             |ev_exec_id: Option<&str>, ev_output: Option<&str>, ev_result: Option<&str>| {
                 if strict_pins {
-                    round_exec_id.as_deref() == ev_exec_id
+                    (!require_execution || (round_exec_id.is_some() && ev_exec_id.is_some()))
+                        && round_exec_id.as_deref() == ev_exec_id
                         && round_artifact_digest.as_deref() == ev_output
                         && round_exec_result_digest.as_deref() == ev_result
                 } else {
@@ -2168,17 +2191,20 @@ async fn complete(
             return Err(PgError::Forbidden);
         }
         if !auth.epoch.is_empty() {
-            if let Some(eid) = execution_id.as_deref() {
-                let exec_epoch: Option<String> = tx
-                    .query_opt(
-                        "SELECT coordinator_epoch FROM awr_team.executions
-                         WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
-                        &[&tenant, &project, &eid],
-                    )
-                    .await?
-                    .and_then(|r| r.get::<_, Option<String>>(0))
-                    .filter(|s| !s.is_empty());
-                if exec_epoch.as_deref().is_some_and(|ep| ep != auth.epoch) {
+            let exec_epoch: Option<String> = if let Some(eid) = execution_id.as_deref() {
+                tx.query_opt(
+                    "SELECT coordinator_epoch FROM awr_team.executions
+                     WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                    &[&tenant, &project, &eid],
+                )
+                .await?
+                .and_then(|r| r.get::<_, Option<String>>(0))
+                .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            if let Some(ep) = exec_epoch.as_deref() {
+                if ep != auth.epoch {
                     return Err(PgError::EvidenceInvalid);
                 }
             } else {
@@ -2212,17 +2238,19 @@ async fn complete(
         if crate::delivery_releases::evidence_payload_declares_failure(&payload) {
             return Err(PgError::EvidenceInvalid);
         }
-        if crate::delivery_releases::DeliveryReleaseStore::has_unrecovered_verification_failure_with_contract_in_tx(
-            tx,
-            tenant,
-            project,
-            &command.work_id,
-            contract,
-            contract_hash,
-            execution_result_digest
-                .as_deref()
-                .or(output_digest.as_deref()),
-            execution_id.as_deref(),
+        if Box::pin(
+            crate::delivery_releases::DeliveryReleaseStore::has_unrecovered_verification_failure_with_contract_in_tx(
+                tx,
+                tenant,
+                project,
+                &command.work_id,
+                contract,
+                contract_hash,
+                execution_result_digest
+                    .as_deref()
+                    .or(output_digest.as_deref()),
+                execution_id.as_deref(),
+            ),
         )
         .await?
         {
@@ -2447,12 +2475,16 @@ async fn complete(
         independence_kind = d.get(3);
         approver_client = d.get(4);
         original_review_ids = Some((round_id.clone(), d.get::<_, String>(6)));
-        let resolved_author_person = match &round_author_person {
-            Some(p) => p.clone(),
-            None => crate::review::resolve_person_id_readonly(tx, tenant, project, &round_author)
-                .await
-                .unwrap_or_else(|_| round_author.clone()),
-        };
+        let author_conflict_or_match = crate::review::author_matches_or_ambiguous_readonly(
+            tx,
+            tenant,
+            project,
+            &round_author,
+            round_author_person.as_deref(),
+            approver_actor.as_deref().unwrap_or(""),
+            approver_person.as_deref(),
+        )
+        .await?;
         if simulated_policy {
             let decision_id: String = d.get(6);
             member_review_basis = Some(
@@ -2495,16 +2527,12 @@ async fn complete(
         ) || dec_basis != crate::review::approval_basis(&independence_kind)
             || (independence_kind == "personal_self_review" && !self_review_permitted(policy))
             || (independence_kind == "team_independent"
-                && (approver_actor.as_deref() == Some(round_author.as_str())
-                    || approver_person.is_none()
-                    || approver_person.as_deref() == Some(resolved_author_person.as_str())))
+                && (approver_person.is_none() || author_conflict_or_match))
         {
             return Err(PgError::ReviewRequired);
         }
         review.approved = dec == "approve";
-        if let Some(rp) = &approver_person {
-            review.reviewer_is_author = rp == &resolved_author_person;
-        }
+        review.reviewer_is_author = author_conflict_or_match;
         if !review.approved {
             return Err(PgError::ReviewRequired);
         }

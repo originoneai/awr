@@ -102,7 +102,7 @@ pub(crate) async fn require_confirmed_integration_of_selection(
 }
 
 /// Recompute both exact definitions; an old source identifier alone is no proof.
-pub(super) async fn require_contracts(
+pub(crate) async fn require_contracts(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,

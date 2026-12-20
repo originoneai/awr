@@ -54,7 +54,11 @@ pub(crate) async fn verify_execution_with_context(
     }
     let row = tx.query_opt(
         "SELECT id,receipt_kind,digest,payload_json,reporter_actor_id FROM awr_team.execution_receipts
-         WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3 ORDER BY created_at DESC,id DESC LIMIT 1",
+         WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
+         ORDER BY (CASE WHEN payload_json->>'execution_version' ~ '^[0-9]{1,18}$'
+                        THEN (payload_json->>'execution_version')::bigint
+                        ELSE NULL END) DESC NULLS LAST,
+                  created_at DESC, id DESC LIMIT 1",
         &[&tenant,&project,&id]).await?.ok_or(PgError::EvidenceInvalid)?;
     let receipt_id: String = row.get(0);
     let payload: Value = row.get(3);
@@ -102,16 +106,27 @@ pub(crate) async fn verify_execution_with_context(
     let top_payload = cur_payload.clone();
     let mut seen_ids = std::collections::BTreeSet::from([receipt_id.clone()]);
     let (caller_id, caller) = {
-        const MAX_RECONCILE_CHAIN: usize = 32;
-        let mut steps = 0usize;
+        let mut is_top = true;
         loop {
-            steps += 1;
-            if steps > MAX_RECONCILE_CHAIN
-                || cur_kind != "reconcile"
+            let link_settled = cur_payload.get("effects_settled").and_then(Value::as_bool);
+            let link_stopped = cur_payload.get("executor_stopped").and_then(Value::as_bool);
+            let link_settlement_valid = if is_top {
+                link_settled == Some(true) && link_stopped != Some(false)
+            } else {
+                // Intermediate reconciliation links may represent an earlier uncertain
+                // observation (`effects_settled=false`), but can never contradict themselves
+                // by declaring both `effects_settled=true` and `executor_stopped=false`.
+                match link_settled {
+                    Some(true) => link_stopped != Some(false),
+                    Some(false) => true,
+                    None => false,
+                }
+            };
+            if cur_kind != "reconcile"
                 || awr_team::request_hash(&cur_payload).map_err(|_| PgError::EvidenceInvalid)?
                     != cur_digest
                 || cur_payload["outcome"] != "succeeded"
-                || cur_payload["effects_settled"] != true
+                || !link_settlement_valid
                 || cur_payload["scope_violation"] != false
                 || cur_payload["input_digest"].as_str() != expected_input.as_deref()
                 || cur_payload["output_digest"].as_str() != expected_result.as_deref()
@@ -130,6 +145,7 @@ pub(crate) async fn verify_execution_with_context(
             {
                 return Err(PgError::EvidenceInvalid);
             }
+            is_top = false;
             let parent_id = cur_payload["reviewed_receipt_id"]
                 .as_str()
                 .ok_or(PgError::EvidenceInvalid)?
@@ -161,6 +177,34 @@ pub(crate) async fn verify_execution_with_context(
     let report: Value = caller.get(2);
     let baseline_transition_provenance =
         executions::baseline_transition::validate_stored_receipt(&report)?;
+    let expected_root_version = expected_prev_version
+        .checked_sub(1)
+        .ok_or(PgError::EvidenceInvalid)?;
+    let root_version_ok = report["execution_version"]
+        .as_str()
+        .and_then(|v| v.parse::<i64>().ok())
+        == Some(expected_root_version);
+    let root_input_ok = if workspace_settled {
+        report.get("input_digest").and_then(Value::as_str) == expected_input.as_deref()
+    } else {
+        report
+            .get("input_digest")
+            .is_none_or(|v| v.as_str() == expected_input.as_deref())
+    };
+    let expected_fence = exec.get::<_, i64>("fence");
+    let root_fence_ok = if workspace_settled {
+        report
+            .get("fence")
+            .and_then(Value::as_str)
+            .and_then(|v| v.parse::<i64>().ok())
+            == Some(expected_fence)
+    } else {
+        report
+            .get("fence")
+            .is_none_or(|v| v.as_str().and_then(|s| s.parse::<i64>().ok()) == Some(expected_fence))
+    };
+    let root_settlement_ok = !workspace_settled
+        || (report["effects_settled"] == true && report["terminal_reported"] == true);
     let caller_work_ok = if workspace_settled {
         report.get("work_id").and_then(Value::as_str) == Some(ctx.work_id)
             && report.get("execution_id").and_then(Value::as_str) == Some(id.as_str())
@@ -177,6 +221,10 @@ pub(crate) async fn verify_execution_with_context(
         || awr_team::request_hash(&report).map_err(|_| PgError::EvidenceInvalid)?
             != caller.get::<_, String>(1)
         || !caller_work_ok
+        || !root_version_ok
+        || !root_input_ok
+        || !root_fence_ok
+        || !root_settlement_ok
         || report["outcome"] != "succeeded"
         || report["scope_violation"] != false
         || report["output_digest"] != top_payload["output_digest"]
@@ -192,6 +240,21 @@ pub(crate) async fn verify_execution_with_context(
         || report["session_id"] != session
     {
         return Err(PgError::EvidenceInvalid);
+    }
+    if workspace_settled {
+        Box::pin(
+            executions::settlement::verify_receipt_at_version_with_context(
+                tx,
+                tenant,
+                project,
+                ctx,
+                exec,
+                &report,
+                artifact_digest,
+                expected_prev_version,
+            ),
+        )
+        .await?;
     }
     let mut binding = json!({"caller_receipt_id":caller_id,"reconcile_receipt_id":receipt_id,
         "executor_client_id":client,"execution_basis":"caller_asserted_reconciled"});

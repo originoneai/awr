@@ -1510,15 +1510,63 @@ async fn r9_agent_event_only_and_simulated_execution() {
             .await
             .unwrap();
         let id = &opened["receipt"]["data"]["round_id"];
-        let d=run(&f.reads,REVIEWER,"approve-event","review.decide",json!({"session_id":"session-reviewer","expected_session_version":"1","round_id":id,"decision":"approve","reason":"Inspected event-bound copy."})).await;
-        assert_eq!(d["state"], "approved");
+        let prep_rev = prepare(&f.reads, REVIEWER, "a").await;
+        let denied = f
+            .reads
+            .commands()
+            .execute(
+                TENANT,
+                PROJECT,
+                REVIEWER,
+                command(
+                    &prep_rev,
+                    "approve-event",
+                    "review.decide",
+                    json!({"session_id":"session-reviewer","expected_session_version":"1","round_id":id,"decision":"approve","reason":"Inspected event-bound copy."}),
+                ),
+            )
+            .await;
+        assert!(matches!(denied, Err(PgError::EvidenceInvalid)));
+        let hist_dec_id = format!("hist-dec-{}", id.as_str().unwrap());
+        assert_eq!(
+            f.admin
+                .execute(
+                    "INSERT INTO awr_team.review_decisions(
+                         tenant_id, project_id, id, review_round_id, work_id, bundle_hash,
+                         reviewer_actor_id, decision, reason, reviewer_person_id,
+                         independence_kind, approval_basis, reviewer_client_id)
+                     SELECT r.tenant_id, r.project_id, $4, r.id, r.work_id, r.bundle_hash,
+                            'reviewer', 'approve', 'Inspected event-bound copy.',
+                            (SELECT person_id FROM awr_team.person_agent_bindings
+                             WHERE tenant_id=r.tenant_id AND project_id=r.project_id
+                               AND agent_id='reviewer' AND status='active' LIMIT 1),
+                            'agent_review', 'agent_review', 'cli-reviewer'
+                     FROM awr_team.review_rounds r
+                     WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.id=$3",
+                    &[&TENANT, &PROJECT, &id.as_str().unwrap(), &hist_dec_id],
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            f.admin
+                .execute(
+                    "UPDATE awr_team.review_rounds SET state='approved'
+                     WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                    &[&TENANT, &PROJECT, &id.as_str().unwrap()],
+                )
+                .await
+                .unwrap(),
+            1
+        );
         let p = projection(&f).await;
         assert_eq!(p["verified"]["status"], "satisfied");
         assert_eq!(p["approved"]["status"], "invalidated");
         assert_eq!(p["goal_closable"], false);
         let mut req = f.request.clone();
         req.review_round_id = id.as_str().unwrap().to_owned();
-        req.review_decision_id = d["decision_id"].as_str().unwrap().to_owned();
+        req.review_decision_id = hist_dec_id;
         req.evidence_id = event["evidence_id"].as_str().unwrap().to_owned();
         assert!(matches!(
             f.store

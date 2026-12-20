@@ -300,12 +300,18 @@ pub(super) async fn resolve(
     let independence: String = decision.get("independence_kind");
     let basis: String = decision.get("approval_basis");
     let round_author: String = round.get("author_actor_id");
-    let resolved_author_person = match round.get::<_, Option<String>>("author_person_id") {
-        Some(p) => p,
-        None => crate::review::resolve_person_id_readonly(tx, tenant, project, &round_author)
-            .await
-            .unwrap_or_else(|_| round_author.clone()),
-    };
+    let round_author_person: Option<String> = round.get("author_person_id");
+    let reviewer_person: Option<String> = decision.get("reviewer_person_id");
+    let author_conflict_or_match = crate::review::author_matches_or_ambiguous_readonly(
+        tx,
+        tenant,
+        project,
+        &round_author,
+        round_author_person.as_deref(),
+        &reviewer,
+        reviewer_person.as_deref(),
+    )
+    .await?;
     if decision.get::<_, String>("id") != request.review_decision_id
         || decision.get::<_, String>("decision") != "approve"
         || decision.get::<_, String>("work_id") != set.work_id
@@ -334,14 +340,7 @@ pub(super) async fn resolve(
                 || independence == "personal_self_review"
                     && !crate::review::self_review_permitted(policy)
                 || independence == "team_independent"
-                    && (reviewer == round_author
-                        || decision
-                            .get::<_, Option<String>>("reviewer_person_id")
-                            .is_none()
-                        || decision
-                            .get::<_, Option<String>>("reviewer_person_id")
-                            .as_deref()
-                            == Some(resolved_author_person.as_str()))
+                    && (reviewer_person.is_none() || author_conflict_or_match)
         }
     {
         return Err(PgError::ReviewRequired);
@@ -370,15 +369,16 @@ pub(super) async fn resolve(
     let mut facts = Vec::new();
     for check in &candidate.binding.required_checks {
         let row = tx.query_opt(
-            "SELECT f.id,f.envelope_json,h.generation,x.binding_digest,x.source_snapshot_id,x.ownership_version,x.coordinator_epoch,x.connector_version,x.selection_version
+            "SELECT f.id,f.envelope_json::text,h.generation,x.binding_digest,x.source_snapshot_id,x.ownership_version,x.coordinator_epoch,x.connector_version,x.selection_version
              FROM awr_team.delivery_fact_heads h JOIN awr_team.delivery_facts f ON f.tenant_id=h.tenant_id AND f.project_id=h.project_id AND f.id=h.fact_id
              JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
              JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
              WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.connector_id=$3 AND h.work_id=$4 AND h.slot=$5",
             &[&tenant,&project,&request.connector_id,&set.work_id,&hash(&json!(["verification",check]))?],
         ).await?.ok_or(PgError::EvidenceInvalid)?;
+        let envelope_text: String = row.get(1);
         let envelope: DeliveryEnvelope =
-            serde_json::from_value(row.get(1)).map_err(|_| PgError::SourceDivergence)?;
+            serde_json::from_str(&envelope_text).map_err(|_| PgError::SourceDivergence)?;
         envelope.validate().map_err(|_| PgError::EvidenceInvalid)?;
         envelope
             .record
@@ -408,15 +408,17 @@ pub(super) async fn resolve(
         });
         facts.push(json!({"fact_id":row.get::<_,String>(0),"generation":row.get::<_,i64>(2).to_string(),"envelope_digest":hash(&json!(envelope))?}));
     }
-    if crate::delivery_releases::DeliveryReleaseStore::has_unrecovered_verification_failure_with_contract_in_tx(
-        tx,
-        tenant,
-        project,
-        &set.work_id,
-        &contract,
-        &set.contract_hash,
-        result.as_deref().or(output.as_deref()),
-        Some(execution_id.as_str()),
+    if Box::pin(
+        crate::delivery_releases::DeliveryReleaseStore::has_unrecovered_verification_failure_with_contract_in_tx(
+            tx,
+            tenant,
+            project,
+            &set.work_id,
+            &contract,
+            &set.contract_hash,
+            result.as_deref().or(output.as_deref()),
+            Some(execution_id.as_str()),
+        ),
     )
     .await?
     {

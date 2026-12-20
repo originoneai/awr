@@ -129,7 +129,11 @@ pub(super) async fn latest_receipt(
     execution: &str,
 ) -> PgResult<Option<Value>> {
     Ok(tx.query_opt("SELECT id,receipt_kind,digest,payload_json FROM awr_team.execution_receipts
-        WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3 ORDER BY created_at DESC,id DESC LIMIT 1",
+        WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
+        ORDER BY (CASE WHEN payload_json->>'execution_version' ~ '^[0-9]{1,18}$'
+                       THEN (payload_json->>'execution_version')::bigint
+                       ELSE NULL END) DESC NULLS LAST,
+                 created_at DESC, id DESC LIMIT 1",
         &[&tenant,&project,&execution]).await?.map(|r| json!({"receipt_id":r.get::<_,String>(0),
             "receipt_kind":r.get::<_,String>(1),"digest":r.get::<_,String>(2),"payload":r.get::<_,Value>(3)})))
 }
@@ -326,9 +330,10 @@ pub(super) async fn apply(
         Some("executor_effects_unknown")
     };
     tx.execute("UPDATE awr_team.executions SET state=$4,result_digest=$5,environment_digest=$6,observed_paths_json=$7,
-        unknown_reason=$8,execution_version=execution_version+1,terminal_reported=terminal_reported OR $9
+        unknown_reason=$8,execution_version=execution_version+1,terminal_reported=terminal_reported OR $9,
+        workspace_effects_settled=CASE WHEN $10 THEN workspace_effects_settled ELSE FALSE END
         WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
-        &[&tenant,&project,&id,&next,&facts.output_digest,&facts.environment_digest,&json!(facts.observed_paths),&reason,&(facts.outcome!="unknown")]).await?;
+        &[&tenant,&project,&id,&next,&facts.output_digest,&facts.environment_digest,&json!(facts.observed_paths),&reason,&(facts.outcome!="unknown"),&settled]).await?;
     let resource_state = if settled { "released" } else { "unknown" };
     let affected = tx.execute("UPDATE awr_team.resource_reservations SET state=$5
         WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND execution_id=$4 AND state IN ('reserved','unknown')",

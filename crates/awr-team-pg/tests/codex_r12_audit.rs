@@ -491,7 +491,46 @@ impl Desk {
                 Some(DOCUMENT),
             )
             .await;
-        desk.round = desk.open("open-review").await;
+        desk.round = if old_hash && legacy {
+            assert!(matches!(
+                desk.store()
+                    .open_review(TENANT, PROJECT, "agent", "a", &desk.proof)
+                    .await,
+                Err(PgError::EvidenceInvalid)
+            ));
+            let hist_id = format!("hist-{}", desk.proof);
+            assert_eq!(
+                desk.db
+                    .execute(
+                        "INSERT INTO awr_team.review_rounds(
+                             tenant_id, project_id, id, work_id, round_index, bundle_hash,
+                             contract_hash, author_actor_id, state, evidence_id)
+                         SELECT e.tenant_id, e.project_id, $4, e.work_id,
+                                (SELECT COALESCE(max(round_index),0)+1 FROM awr_team.review_rounds
+                                 WHERE tenant_id=e.tenant_id AND project_id=e.project_id AND work_id=e.work_id),
+                                e.digest, e.contract_hash, 'agent', 'open', e.id
+                         FROM awr_team.evidence e
+                         WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
+                        &[&TENANT, &PROJECT, &desk.proof, &hist_id],
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
+            let pinned: String = desk
+                .db
+                .query_one(
+                    "SELECT evidence_id FROM awr_team.review_rounds WHERE id=$1",
+                    &[&hist_id],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(pinned, desk.proof);
+            hist_id
+        } else {
+            desk.open("open-review").await
+        };
         desk
     }
     fn store(&self) -> ReviewStore {

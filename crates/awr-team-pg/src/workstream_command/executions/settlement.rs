@@ -492,6 +492,33 @@ pub(crate) async fn verify_receipt_with_context(
     payload: &Value,
     artifact_digest: Option<&str>,
 ) -> PgResult<Value> {
+    verify_receipt_at_version_with_context(
+        tx,
+        tenant,
+        project,
+        ctx,
+        run,
+        payload,
+        artifact_digest,
+        run.get::<_, i64>("execution_version"),
+    )
+    .await
+}
+
+/// Shared verifier for workspace-settled `caller_asserted` receipts, parameterized
+/// by the execution version that immediately followed that receipt so both direct
+/// completion and reconciled chains run the exact same settlement checks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verify_receipt_at_version_with_context(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    ctx: &ReceiptVerifyContext<'_>,
+    run: &Row,
+    payload: &Value,
+    artifact_digest: Option<&str>,
+    expected_terminal_version: i64,
+) -> PgResult<Value> {
     let receipt: WorkspaceReceipt =
         serde_json::from_value(payload.clone()).map_err(|_| PgError::EvidenceInvalid)?;
     let baseline_transition_provenance = baseline_transition::validate_stored_receipt(payload)?;
@@ -560,7 +587,7 @@ pub(crate) async fn verify_receipt_with_context(
         || version(&receipt.session_version).map_err(|_| PgError::EvidenceInvalid)? == 0
         || receipt.workstream_id != ctx.workstream_id
         || receipt.ownership_version != ctx.ownership_version
-        || terminal_version != Some(run.get::<_, i64>("execution_version"))
+        || terminal_version != Some(expected_terminal_version)
         || receipt.coordinator_epoch != ctx.coordinator_epoch
         || run.get::<_, Option<String>>("coordinator_epoch").as_deref()
             != Some(&receipt.coordinator_epoch)
