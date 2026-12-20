@@ -1603,16 +1603,44 @@ async fn decide(
     let next = if decision == "approve" {
         // After the authority and independence checks, so a caller who may not review learns nothing about the digests.
         // A round opened before the check existed, or whose execution record has drifted, can still be returned.
+        let mut bound_row_valid = false;
         let mut bound_payload: Option<Value> = None;
         if let Some(bound) = tx
             .query_opt(
-                "SELECT execution_id, output_digest, execution_result_digest, created_by, input_digest, payload_json FROM awr_team.evidence
+                "SELECT execution_id, output_digest, execution_result_digest, created_by,
+                        input_digest, payload_json, work_id, contract_hash, digest,
+                        status, revoked_at IS NOT NULL
+                 FROM awr_team.evidence
                  WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
                 &[&tenant, &project, &evidence_id],
             )
             .await?
         {
-            bound_payload = Some(bound.get::<_, Value>(5));
+            let b_output: Option<String> = bound.get(1);
+            let b_result: Option<String> = bound.get(2);
+            let b_input: Option<String> = bound.get(4);
+            let b_payload: Value = bound.get(5);
+            let b_work: String = bound.get(6);
+            let b_contract: String = bound.get(7);
+            let b_digest: String = bound.get(8);
+            let b_status: String = bound.get(9);
+            let b_revoked: bool = bound.get(10);
+            let expected_digest = evidence_digest(
+                &b_work,
+                &b_contract,
+                b_input.as_deref(),
+                b_output.as_deref(),
+                b_result.as_deref(),
+                &b_payload,
+            )?;
+            bound_row_valid = b_status == "active"
+                && !b_revoked
+                && b_work == work_id
+                && b_contract == round_contract
+                && !bundle_hash.is_empty()
+                && b_digest == bundle_hash
+                && b_digest == expected_digest;
+            bound_payload = Some(b_payload);
             result_binding::require(
                 tx,
                 tenant,
@@ -1621,9 +1649,9 @@ async fn decide(
                     policy: &live_policy,
                     execution_id: bound.get::<_, Option<String>>(0).as_deref(),
                     submitter: &bound.get::<_, String>(3),
-                    input: bound.get::<_, Option<String>>(4).as_deref(),
-                    declared: bound.get::<_, Option<String>>(2).as_deref(),
-                    artifact: bound.get::<_, Option<String>>(1).as_deref(),
+                    input: b_input.as_deref(),
+                    declared: b_result.as_deref(),
+                    artifact: b_output.as_deref(),
                 },
                 BindingStage::Decide,
             )
@@ -1639,42 +1667,60 @@ async fn decide(
             &bundle_hash,
         )
         .await?;
-        if live_policy != "ordinary_confirm" {
-            let invalid_or_failure = if evidence_id.is_some() {
-                match bound_payload.as_ref() {
-                    None => true,
-                    Some(payload) => {
-                        crate::delivery_releases::evidence_payload_declares_failure(payload)
-                    }
+        let invalid_or_failure = if evidence_id.is_some() {
+            !bound_row_valid
+                || (live_policy != "ordinary_confirm"
+                    && bound_payload
+                        .as_ref()
+                        .is_none_or(crate::delivery_releases::evidence_payload_declares_failure))
+        } else if !bundle_hash.is_empty() {
+            let rows = tx
+                .query(
+                    "SELECT status, revoked_at IS NOT NULL, contract_hash, input_digest,
+                            output_digest, execution_result_digest, digest, payload_json
+                     FROM awr_team.evidence
+                     WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                       AND digest=$4",
+                    &[&tenant, &project, &work_id, &bundle_hash],
+                )
+                .await?;
+            let any_revoked = rows
+                .iter()
+                .any(|r| r.get::<_, String>(0) != "active" || r.get::<_, bool>(1));
+            let mut valid_payloads: Vec<Value> = Vec::new();
+            for r in rows {
+                if r.get::<_, String>(0) != "active" || r.get::<_, bool>(1) {
+                    continue;
                 }
-            } else if !bundle_hash.is_empty() {
-                let rows = tx
-                    .query(
-                        "SELECT status, revoked_at IS NOT NULL, payload_json FROM awr_team.evidence
-                         WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
-                           AND digest=$4",
-                        &[&tenant, &project, &work_id, &bundle_hash],
-                    )
-                    .await?;
-                let any_revoked = rows
-                    .iter()
-                    .any(|r| r.get::<_, String>(0) != "active" || r.get::<_, bool>(1));
-                let active_rows: Vec<Value> = rows
-                    .into_iter()
-                    .filter(|r| r.get::<_, String>(0) == "active" && !r.get::<_, bool>(1))
-                    .map(|r| r.get::<_, Value>(2))
-                    .collect();
-                any_revoked
-                    || active_rows.is_empty()
-                    || active_rows
-                        .iter()
-                        .all(crate::delivery_releases::evidence_payload_declares_failure)
-            } else {
-                true
-            };
-            if invalid_or_failure {
-                return Err(PgError::EvidenceInvalid);
+                let r_contract: String = r.get(2);
+                let r_input: Option<String> = r.get(3);
+                let r_output: Option<String> = r.get(4);
+                let r_result: Option<String> = r.get(5);
+                let r_digest: String = r.get(6);
+                let r_payload: Value = r.get(7);
+                let recomputed = evidence_digest(
+                    &work_id,
+                    &r_contract,
+                    r_input.as_deref(),
+                    r_output.as_deref(),
+                    r_result.as_deref(),
+                    &r_payload,
+                )?;
+                if r_contract == round_contract && r_digest == recomputed {
+                    valid_payloads.push(r_payload);
+                }
             }
+            any_revoked
+                || valid_payloads.is_empty()
+                || (live_policy != "ordinary_confirm"
+                    && valid_payloads
+                        .iter()
+                        .all(crate::delivery_releases::evidence_payload_declares_failure))
+        } else {
+            true
+        };
+        if invalid_or_failure {
+            return Err(PgError::EvidenceInvalid);
         }
         "approved"
     } else {
@@ -2009,6 +2055,8 @@ async fn complete(
         {
             return Err(PgError::EvidenceInvalid);
         }
+    } else if output_digest.is_some() {
+        return Err(PgError::EvidenceInvalid);
     }
     let grade = match trust_basis.as_str() {
         "trusted_executor" => EvidenceGrade::TrustedExecutionReceipt,
@@ -2178,7 +2226,8 @@ async fn complete(
         let pinned = tx
             .query_opt(
                 "SELECT id, contract_hash, state, evidence_id, execution_id, artifact_digest,
-                        execution_result_digest, author_actor_id, author_client_id, governance_binding
+                        execution_result_digest, author_actor_id, author_client_id,
+                        governance_binding, author_person_id
                  FROM awr_team.review_rounds
                  WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND bundle_hash=$4
                  ORDER BY round_index DESC LIMIT 1",
@@ -2190,7 +2239,39 @@ async fn complete(
         let round_contract: String = pinned.get(1);
         let round_state: String = pinned.get(2);
         let pinned_evidence_id: Option<String> = pinned.get(3);
+        let pinned_execution_id: Option<String> = pinned.get(4);
+        let pinned_artifact_digest: Option<String> = pinned.get(5);
+        let pinned_execution_result_digest: Option<String> = pinned.get(6);
+        let round_author: String = pinned.get(7);
+        let round_author_person: Option<String> = pinned.get(10);
         if round_contract != ev_contract || round_state != "approved" {
+            return Err(PgError::ReviewRequired);
+        }
+        let has_active_selection: bool = tx
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM awr_team.delivery_selections
+                 WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3)",
+                &[&tenant, &project, &command.work_id],
+            )
+            .await?
+            .get(0);
+        let round_pins_ok = if agent_policy || has_active_selection {
+            pinned_evidence_id.as_deref() == Some(a.evidence_id.as_str())
+                && pinned_execution_id == execution_id
+                && pinned_artifact_digest == output_digest
+                && pinned_execution_result_digest == execution_result_digest
+        } else {
+            pinned_execution_id
+                .as_deref()
+                .is_none_or(|x| Some(x) == execution_id.as_deref())
+                && pinned_artifact_digest
+                    .as_deref()
+                    .is_none_or(|x| Some(x) == output_digest.as_deref())
+                && pinned_execution_result_digest
+                    .as_deref()
+                    .is_none_or(|x| Some(x) == execution_result_digest.as_deref())
+        };
+        if !round_pins_ok {
             return Err(PgError::ReviewRequired);
         }
         let round_evidence_valid = if let Some(pinned_eid) = pinned_evidence_id.as_deref() {
@@ -2220,15 +2301,22 @@ async fn complete(
 
         let d = tx
             .query_opt(
-                "SELECT decision, reviewer_actor_id, reviewer_person_id, independence_kind, reviewer_client_id, approval_basis, id
+                "SELECT decision, reviewer_actor_id, reviewer_person_id, independence_kind,
+                        reviewer_client_id, approval_basis, id, work_id, bundle_hash
                  FROM awr_team.review_decisions
                  WHERE tenant_id=$1 AND project_id=$2 AND review_round_id=$3
-                 ORDER BY created_at DESC LIMIT 1",
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
                 &[&tenant, &project, &round_id],
             )
             .await?
             .ok_or(PgError::ReviewRequired)?;
         let dec: String = d.get(0);
+        let dec_basis: String = d.get(5);
+        let dec_work: String = d.get(7);
+        let dec_bundle: String = d.get(8);
+        if dec != "approve" || dec_work != command.work_id || dec_bundle != ev_digest {
+            return Err(PgError::ReviewRequired);
+        }
         approver_actor = Some(d.get(1));
         approver_person = d.get(2);
         independence_kind = d.get(3);
@@ -2253,16 +2341,15 @@ async fn complete(
                 .await?,
             );
         } else if agent_policy {
-            let author: String = pinned.get(7);
             let author_client: Option<String> = pinned.get(8);
             if independence_kind != "agent_review"
-                || d.get::<_, String>(5) != "agent_review"
-                || pinned.get::<_, Option<String>>(3).as_deref() != Some(a.evidence_id.as_str())
-                || pinned.get::<_, Option<String>>(4) != execution_id
-                || pinned.get::<_, Option<String>>(5) != output_digest
-                || pinned.get::<_, Option<String>>(6) != execution_result_digest
+                || dec_basis != "agent_review"
+                || pinned_evidence_id.as_deref() != Some(a.evidence_id.as_str())
+                || pinned_execution_id != execution_id
+                || pinned_artifact_digest != output_digest
+                || pinned_execution_result_digest != execution_result_digest
                 || approver_actor.as_deref() == Some(created_by.as_str())
-                || approver_actor.as_deref() == Some(author.as_str())
+                || approver_actor.as_deref() == Some(round_author.as_str())
                 || approver_client.as_deref().is_none_or(|c| {
                     Some(c) == author_client.as_deref()
                         || Some(c) == caller_execution_binding["executor_client_id"].as_str()
@@ -2271,20 +2358,23 @@ async fn complete(
             {
                 return Err(PgError::ReviewRequired);
             }
+        } else if !matches!(
+            independence_kind.as_str(),
+            "team_independent" | "personal_self_review"
+        ) || dec_basis != crate::review::approval_basis(&independence_kind)
+            || (independence_kind == "personal_self_review" && !self_review_permitted(policy))
+            || (independence_kind == "team_independent"
+                && (approver_actor.as_deref() == Some(round_author.as_str())
+                    || (round_author_person.is_some()
+                        && (approver_person.is_none() || approver_person == round_author_person))))
+        {
+            return Err(PgError::ReviewRequired);
         }
         review.approved = dec == "approve";
-        if let Some(ap) = tx
-            .query_opt(
-                "SELECT author_person_id FROM awr_team.review_rounds
-                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
-                &[&tenant, &project, &round_id],
-            )
-            .await?
-            .and_then(|r| r.get::<_, Option<String>>(0))
+        if let Some(ap) = round_author_person
+            && let Some(rp) = &approver_person
         {
-            if let Some(rp) = &approver_person {
-                review.reviewer_is_author = &ap == rp;
-            }
+            review.reviewer_is_author = &ap == rp;
         }
         if !review.approved {
             return Err(PgError::ReviewRequired);
