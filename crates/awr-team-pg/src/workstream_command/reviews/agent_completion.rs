@@ -11,6 +11,26 @@ pub(crate) async fn verify_execution(
     exec: &tokio_postgres::Row,
     artifact_digest: Option<&str>,
 ) -> PgResult<Value> {
+    let workstream_id = command.workstream_id.to_string();
+    let ctx = executions::settlement::ReceiptVerifyContext {
+        work_id: &command.work_id,
+        workstream_id: &workstream_id,
+        ownership_version: &command.expected_ownership_version,
+        contract_hash: &command.expected_contract_hash,
+        coordinator_epoch: &auth.epoch,
+        snapshot_id: &auth.snapshot,
+    };
+    verify_execution_with_context(tx, tenant, project, &ctx, exec, artifact_digest).await
+}
+
+pub(crate) async fn verify_execution_with_context(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    ctx: &executions::settlement::ReceiptVerifyContext<'_>,
+    exec: &tokio_postgres::Row,
+    artifact_digest: Option<&str>,
+) -> PgResult<Value> {
     let id: String = exec.get("id");
     let client: String = exec
         .get::<_, Option<String>>("executor_client_id")
@@ -18,11 +38,9 @@ pub(crate) async fn verify_execution(
     let session: String = exec
         .get::<_, Option<String>>("session_id")
         .ok_or(PgError::EvidenceInvalid)?;
-    if exec.get::<_, String>("work_id") != command.work_id
-        || exec.get::<_, Option<String>>("workstream_id").as_deref()
-            != Some(command.workstream_id.to_string().as_str())
-        || exec.get::<_, Option<i64>>("ownership_version")
-            != Some(version(&command.expected_ownership_version)?)
+    if exec.get::<_, String>("work_id") != ctx.work_id
+        || exec.get::<_, Option<String>>("workstream_id").as_deref() != Some(ctx.workstream_id)
+        || exec.get::<_, Option<i64>>("ownership_version") != Some(version(ctx.ownership_version)?)
     {
         return Err(PgError::EvidenceInvalid);
     }
@@ -30,7 +48,7 @@ pub(crate) async fn verify_execution(
         "SELECT EXISTS(SELECT 1 FROM awr_team.executions WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND state NOT IN ('succeeded','failed','cancelled'))
          OR EXISTS(SELECT 1 FROM awr_team.resource_reservations WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND state IN ('reserved','unknown'))
          OR EXISTS(SELECT 1 FROM awr_team.wait_items WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND state='open')",
-        &[&tenant,&project,&command.work_id]).await?.get(0);
+        &[&tenant,&project,&ctx.work_id]).await?.get(0);
     if unresolved {
         return Err(PgError::RecoveryBlocked);
     }
@@ -49,12 +67,11 @@ pub(crate) async fn verify_execution(
         {
             return Err(PgError::EvidenceInvalid);
         }
-        let mut binding = executions::settlement::verify_receipt(
+        let mut binding = executions::settlement::verify_receipt_with_context(
             tx,
             tenant,
             project,
-            auth,
-            command,
+            ctx,
             exec,
             &payload,
             artifact_digest,
@@ -82,10 +99,10 @@ pub(crate) async fn verify_execution(
             != exec
                 .get::<_, Option<Value>>("observed_paths_json")
                 .unwrap_or(Value::Null)
-        || payload["contract_hash"] != command.expected_contract_hash
-        || payload["workstream_id"] != command.workstream_id.to_string()
-        || payload["ownership_version"] != command.expected_ownership_version
-        || payload["coordinator_epoch"] != auth.epoch
+        || payload["contract_hash"] != ctx.contract_hash
+        || payload["workstream_id"] != ctx.workstream_id
+        || payload["ownership_version"] != ctx.ownership_version
+        || payload["coordinator_epoch"] != ctx.coordinator_epoch
         || payload["execution_session_id"] != session
         || payload["execution_version"]
             .as_str()

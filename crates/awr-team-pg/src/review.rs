@@ -353,7 +353,7 @@ impl ReviewStore {
         let row = tx
             .query_opt(
                 "SELECT work_id, author_actor_id, bundle_hash, state, round_index, contract_hash,
-                        evidence_id
+                        evidence_id, execution_id, artifact_digest, execution_result_digest
                  FROM awr_team.review_rounds
                  WHERE tenant_id=$1 AND project_id=$2 AND id=$3
                  FOR UPDATE",
@@ -369,18 +369,60 @@ impl ReviewStore {
         let round_index: i32 = row.get(4);
         let round_contract_hash: String = row.get(5);
         let evidence_id: Option<String> = row.get(6);
+        let round_exec_id: Option<String> = row.get(7);
+        let round_artifact_digest: Option<String> = row.get(8);
+        let round_exec_result_digest: Option<String> = row.get(9);
         if state != "open" {
             return Err(PgError::ReviewRequired);
         }
+        let contract = current_contract(&tx, tenant_id, project_id, "main", &work_id).await?;
+        let live_contract_hash = current_contract_hash(&contract);
         if decision == "approve" {
+            if round_contract_hash != live_contract_hash {
+                return Err(PgError::ReviewRequired);
+            }
+            let round_pins_ok =
+                |ev_exec_id: Option<&str>, ev_output: Option<&str>, ev_result: Option<&str>| {
+                    round_exec_id
+                        .as_deref()
+                        .is_none_or(|x| Some(x) == ev_exec_id)
+                        && round_artifact_digest
+                            .as_deref()
+                            .is_none_or(|x| Some(x) == ev_output)
+                        && round_exec_result_digest
+                            .as_deref()
+                            .is_none_or(|x| Some(x) == ev_result)
+                };
+            let artifact_intact = |ev_artifact_id: Option<&str>,
+                                   ev_output: Option<&str>,
+                                   art_state: Option<&str>,
+                                   art_sha: Option<&str>,
+                                   art_content: Option<&[u8]>,
+                                   art_len: Option<i64>| {
+                if ev_artifact_id.is_some() {
+                    art_state == Some("finalized")
+                        && art_content.is_some_and(|bytes| {
+                            let actual = sha256_hex(bytes);
+                            art_len == Some(bytes.len() as i64)
+                                && art_sha == Some(actual.as_str())
+                                && ev_output == Some(actual.as_str())
+                        })
+                } else {
+                    ev_output.is_none()
+                }
+            };
             if let Some(eid) = evidence_id.as_deref() {
                 let ev_row = tx
                     .query_opt(
-                        "SELECT status, revoked_at IS NOT NULL, work_id, contract_hash,
-                                input_digest, output_digest, execution_result_digest,
-                                digest, payload_json
-                         FROM awr_team.evidence
-                         WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                        "SELECT e.status, e.revoked_at IS NOT NULL, e.work_id, e.contract_hash,
+                                e.input_digest, e.output_digest, e.execution_result_digest,
+                                e.digest, e.payload_json, e.execution_id, e.artifact_id,
+                                a.state, a.sha256, a.content, a.byte_length
+                         FROM awr_team.evidence e
+                         LEFT JOIN awr_team.artifacts a
+                           ON a.tenant_id=e.tenant_id AND a.project_id=e.project_id
+                          AND a.id=e.artifact_id
+                         WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
                         &[&tenant_id, &project_id, &eid],
                     )
                     .await?
@@ -394,6 +436,12 @@ impl ReviewStore {
                 let ev_result: Option<String> = ev_row.get(6);
                 let ev_digest: String = ev_row.get(7);
                 let ev_payload: Value = ev_row.get(8);
+                let ev_exec: Option<String> = ev_row.get(9);
+                let ev_artifact_id: Option<String> = ev_row.get(10);
+                let a_state: Option<String> = ev_row.get(11);
+                let a_sha: Option<String> = ev_row.get(12);
+                let a_content: Option<Vec<u8>> = ev_row.get(13);
+                let a_len: Option<i64> = ev_row.get(14);
                 let expected = evidence_digest(
                     &ev_work,
                     &ev_contract,
@@ -405,10 +453,23 @@ impl ReviewStore {
                 if ev_status != "active"
                     || ev_revoked
                     || ev_work != work_id
-                    || ev_contract != round_contract_hash
+                    || ev_contract != live_contract_hash
                     || bundle_hash.is_empty()
                     || ev_digest != bundle_hash
                     || ev_digest != expected
+                    || !round_pins_ok(
+                        ev_exec.as_deref(),
+                        ev_output.as_deref(),
+                        ev_result.as_deref(),
+                    )
+                    || !artifact_intact(
+                        ev_artifact_id.as_deref(),
+                        ev_output.as_deref(),
+                        a_state.as_deref(),
+                        a_sha.as_deref(),
+                        a_content.as_deref(),
+                        a_len,
+                    )
                 {
                     return Err(PgError::EvidenceInvalid);
                 }
@@ -418,11 +479,16 @@ impl ReviewStore {
                 }
                 let rows = tx
                     .query(
-                        "SELECT status, revoked_at IS NOT NULL, contract_hash, input_digest,
-                                output_digest, execution_result_digest, digest, payload_json
-                         FROM awr_team.evidence
-                         WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
-                           AND digest=$4",
+                        "SELECT e.status, e.revoked_at IS NOT NULL, e.contract_hash, e.input_digest,
+                                e.output_digest, e.execution_result_digest, e.digest, e.payload_json,
+                                e.execution_id, e.artifact_id,
+                                a.state, a.sha256, a.content, a.byte_length
+                         FROM awr_team.evidence e
+                         LEFT JOIN awr_team.artifacts a
+                           ON a.tenant_id=e.tenant_id AND a.project_id=e.project_id
+                          AND a.id=e.artifact_id
+                         WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.work_id=$3
+                           AND e.digest=$4",
                         &[&tenant_id, &project_id, &work_id, &bundle_hash],
                     )
                     .await?;
@@ -440,6 +506,12 @@ impl ReviewStore {
                     let r_result: Option<String> = r.get(5);
                     let r_digest: String = r.get(6);
                     let r_payload: Value = r.get(7);
+                    let r_exec: Option<String> = r.get(8);
+                    let r_artifact_id: Option<String> = r.get(9);
+                    let a_state: Option<String> = r.get(10);
+                    let a_sha: Option<String> = r.get(11);
+                    let a_content: Option<Vec<u8>> = r.get(12);
+                    let a_len: Option<i64> = r.get(13);
                     let expected = evidence_digest(
                         &work_id,
                         &r_contract,
@@ -448,7 +520,22 @@ impl ReviewStore {
                         r_result.as_deref(),
                         &r_payload,
                     )?;
-                    if r_contract == round_contract_hash && r_digest == expected {
+                    if r_contract == live_contract_hash
+                        && r_digest == expected
+                        && round_pins_ok(
+                            r_exec.as_deref(),
+                            r_output.as_deref(),
+                            r_result.as_deref(),
+                        )
+                        && artifact_intact(
+                            r_artifact_id.as_deref(),
+                            r_output.as_deref(),
+                            a_state.as_deref(),
+                            a_sha.as_deref(),
+                            a_content.as_deref(),
+                            a_len,
+                        )
+                    {
                         any_valid_active = true;
                         break;
                     }
@@ -512,7 +599,6 @@ impl ReviewStore {
         let reviewer_person =
             resolve_person_id(&tx, tenant_id, project_id, reviewer_actor_id).await?;
         let same_person = author_person == reviewer_person || reviewer_actor_id == author;
-        let contract = current_contract(&tx, tenant_id, project_id, "main", &work_id).await?;
         let policy = contract
             .get("completion_policy")
             .and_then(Value::as_str)
@@ -782,6 +868,28 @@ impl ReviewStore {
             if kind != "human" {
                 return Err(PgError::Forbidden);
             }
+            let exec_epoch: Option<String> = if let Some(eid) = evidence.execution_id.as_deref() {
+                tx.query_opt(
+                    "SELECT coordinator_epoch FROM awr_team.executions
+                     WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                    &[&tenant_id, &project_id, &eid],
+                )
+                .await?
+                .and_then(|r| r.get::<_, Option<String>>(0))
+            } else {
+                None
+            };
+            crate::delivery_releases::DeliveryReleaseStore::validate_evidence_against_active_selection_in_tx(
+                &tx,
+                tenant_id,
+                project_id,
+                work_id,
+                &evidence.contract_hash,
+                evidence_id,
+                &evidence.payload,
+                exec_epoch.as_deref(),
+            )
+            .await?;
         } else if grade != EvidenceGrade::TrustedExecutionReceipt {
             // trusted_execution_and_review requires a bound trusted
             // receipt — an AuthorizedReview grade (human material) must NOT
@@ -967,19 +1075,31 @@ impl ReviewStore {
         // The receipt records the ACTUAL approver (from the pinned round's
         // decision) separately from the submitter (CR #42 audit note).
         // The approver comes from the SAME pinned round the gate consumed;
-        // never re-pick from other rounds at receipt time (CR #59 P2-3).
-        let approver: Option<String> = match &pinned_round {
-            Some(round) => tx
-                .query_opt(
-                    "SELECT reviewer_actor_id FROM awr_team.review_decisions
-                     WHERE tenant_id=$1 AND project_id=$2 AND review_round_id=$3
-                       AND work_id=$4 AND bundle_hash=$5 AND decision='approve'
-                     ORDER BY created_at DESC, id DESC LIMIT 1",
-                    &[&tenant_id, &project_id, round, &work_id, &evidence.digest],
-                )
-                .await?
-                .map(|row| row.get(0)),
-            None => None,
+        // never re-pick from other rounds or superseded approvals at receipt time
+        // (CR #59 P2-3).
+        let approver: Option<String> = if review.approved {
+            match &pinned_round {
+                Some(round) => tx
+                    .query_opt(
+                        "SELECT decision, reviewer_actor_id, work_id, bundle_hash
+                         FROM awr_team.review_decisions
+                         WHERE tenant_id=$1 AND project_id=$2 AND review_round_id=$3
+                         ORDER BY created_at DESC, id DESC LIMIT 1",
+                        &[&tenant_id, &project_id, round],
+                    )
+                    .await?
+                    .and_then(|row| {
+                        let dec: String = row.get(0);
+                        let rev: String = row.get(1);
+                        let dec_work: String = row.get(2);
+                        let dec_bundle: String = row.get(3);
+                        (dec == "approve" && dec_work == work_id && dec_bundle == evidence.digest)
+                            .then_some(rev)
+                    }),
+                None => None,
+            }
+        } else {
+            None
         };
 
         // Active PR delivery (if any) must still match live contract/head binding.
@@ -2437,6 +2557,12 @@ async fn current_review(
                     &[&tenant_id, &project_id, &round_id],
                 )
                 .await?;
+            let resolved_author_person = match &author_person {
+                Some(p) => p.clone(),
+                None => resolve_person_id(tx, tenant_id, project_id, &author)
+                    .await
+                    .unwrap_or_else(|_| author.clone()),
+            };
             let (decision_ok, reviewer_is_author) = match decision_row {
                 None => (false, false),
                 Some(d) => {
@@ -2447,9 +2573,10 @@ async fn current_review(
                     let dec_bundle: String = d.get(4);
                     let independence: String = d.get(5);
                     let basis: String = d.get(6);
-                    let same_author = reviewer == author
-                        || (author_person.is_some()
-                            && (reviewer_person.is_none() || reviewer_person == author_person));
+                    let matches_author = reviewer == author
+                        || reviewer_person.as_deref() == Some(resolved_author_person.as_str());
+                    let team_independent_invalid = independence == "team_independent"
+                        && (matches_author || reviewer_person.is_none());
                     let ok = dec == "approve"
                         && dec_work == work_id
                         && dec_bundle == bundle_hash
@@ -2460,8 +2587,8 @@ async fn current_review(
                         && basis == approval_basis(&independence)
                         && !(independence == "personal_self_review"
                             && !self_review_permitted(policy))
-                        && !(independence == "team_independent" && same_author);
-                    (ok, same_author)
+                        && !team_independent_invalid;
+                    (ok, matches_author)
                 }
             };
             Ok(ReviewPolicy {

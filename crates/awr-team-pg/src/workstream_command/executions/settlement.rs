@@ -473,13 +473,21 @@ struct WorkspaceReceipt {
     _baseline_transition_provenance: Option<Value>,
 }
 
+pub(crate) struct ReceiptVerifyContext<'a> {
+    pub work_id: &'a str,
+    pub workstream_id: &'a str,
+    pub ownership_version: &'a str,
+    pub contract_hash: &'a str,
+    pub coordinator_epoch: &'a str,
+    pub snapshot_id: &'a str,
+}
+
 /// The caller supplies a digest only after re-reading and verifying artifact bytes.
-pub(crate) async fn verify_receipt(
+pub(crate) async fn verify_receipt_with_context(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,
-    auth: &ReaderAuthority,
-    command: &WorkstreamCommand,
+    ctx: &ReceiptVerifyContext<'_>,
     run: &Row,
     payload: &Value,
     artifact_digest: Option<&str>,
@@ -540,7 +548,7 @@ pub(crate) async fn verify_receipt(
         || receipt.admission_mode != "caller_managed"
         || run.get::<_, Option<String>>("admission_mode").as_deref() != Some("caller_managed")
         || receipt.execution_id != run.get::<_, String>("id")
-        || receipt.work_id != command.work_id
+        || receipt.work_id != ctx.work_id
         || receipt.client_id
             != run
                 .get::<_, Option<String>>("executor_client_id")
@@ -550,13 +558,13 @@ pub(crate) async fn verify_receipt(
                 .get::<_, Option<String>>("session_id")
                 .unwrap_or_default()
         || version(&receipt.session_version).map_err(|_| PgError::EvidenceInvalid)? == 0
-        || receipt.workstream_id != command.workstream_id.to_string()
-        || receipt.ownership_version != command.expected_ownership_version
+        || receipt.workstream_id != ctx.workstream_id
+        || receipt.ownership_version != ctx.ownership_version
         || terminal_version != Some(run.get::<_, i64>("execution_version"))
-        || receipt.coordinator_epoch != auth.epoch
+        || receipt.coordinator_epoch != ctx.coordinator_epoch
         || run.get::<_, Option<String>>("coordinator_epoch").as_deref()
             != Some(&receipt.coordinator_epoch)
-        || receipt.contract_hash != command.expected_contract_hash
+        || receipt.contract_hash != ctx.contract_hash
         || receipt.contract_hash != run.get::<_, String>("contract_hash")
         || receipt.claim_id != run.get::<_, Option<String>>("claim_id").unwrap_or_default()
         || receipt.claim_id != declaration.claim_id
@@ -592,7 +600,7 @@ pub(crate) async fn verify_receipt(
         .query_one(
             "SELECT contract_json FROM awr_team.work_contracts WHERE tenant_id=$1 AND project_id=$2
          AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
-            &[&tenant, &project, &auth.snapshot, &command.work_id],
+            &[&tenant, &project, &ctx.snapshot_id, &ctx.work_id],
         )
         .await?
         .get(0);

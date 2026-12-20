@@ -768,21 +768,47 @@ impl DeliveryReleaseStore {
             if !evidence_payload_matches_candidate(payload, &sel.candidate, &sel.binding_digest) {
                 return Err(PgError::EvidenceInvalid);
             }
-            if !current_epoch.is_empty() && exec_epoch != Some(current_epoch.as_str()) {
-                return Err(PgError::EvidenceInvalid);
-            }
             let ev_art = tx
                 .query_opt(
-                    "SELECT artifact_id, output_digest FROM awr_team.evidence
+                    "SELECT execution_id, artifact_id, output_digest FROM awr_team.evidence
                      WHERE tenant_id = $1 AND project_id = $2 AND id = $3",
                     &[&tenant_id, &project_id, &evidence_id],
                 )
                 .await?;
-            let (ev_artifact_id, ev_output_digest): (Option<String>, Option<String>) = match ev_art
-            {
-                Some(r) => (r.get(0), r.get(1)),
+            let (ev_execution_id, ev_artifact_id, ev_output_digest): (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ) = match ev_art {
+                Some(r) => (r.get(0), r.get(1), r.get(2)),
                 None => return Err(PgError::EvidenceInvalid),
             };
+            if !current_epoch.is_empty() {
+                if ev_execution_id.is_some() {
+                    if exec_epoch != Some(current_epoch.as_str()) {
+                        return Err(PgError::EvidenceInvalid);
+                    }
+                } else {
+                    let event_epoch: Option<String> = tx
+                        .query_opt(
+                            "SELECT payload_json->>'coordinator_epoch'
+                             FROM awr_team.events
+                             WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
+                               AND event_type = 'evidence.recorded'
+                               AND payload_json->>'evidence_id' = $4
+                               AND payload_json ? 'coordinator_epoch'
+                             ORDER BY project_revision DESC, event_index DESC
+                             LIMIT 1",
+                            &[&tenant_id, &project_id, &work_id, &evidence_id],
+                        )
+                        .await?
+                        .and_then(|r| r.get::<_, Option<String>>(0))
+                        .filter(|s| !s.is_empty());
+                    if event_epoch.as_deref() != Some(current_epoch.as_str()) {
+                        return Err(PgError::EvidenceInvalid);
+                    }
+                }
+            }
             Box::pin(crate::delivery_sync::completion::artifact_refs(
                 tx,
                 tenant_id,
@@ -1646,7 +1672,9 @@ async fn project_implemented(
 
     if let Some(ev) = tx
         .query_opt(
-            "SELECT e.output_digest, e.execution_id, e.created_by, a.state
+            "SELECT e.output_digest, e.execution_id, e.created_by, e.input_digest,
+                    e.execution_result_digest, e.payload_json, e.digest, e.artifact_id,
+                    a.state, a.sha256, a.content, a.byte_length
              FROM awr_team.evidence e
              LEFT JOIN awr_team.artifacts a
                ON a.tenant_id = e.tenant_id AND a.project_id = e.project_id AND a.id = e.artifact_id
@@ -1662,17 +1690,41 @@ async fn project_implemented(
         let output_digest: Option<String> = ev.get(0);
         let execution_id: Option<String> = ev.get(1);
         let created_by: String = ev.get(2);
-        let artifact_state: Option<String> = ev.get(3);
-        let status = if output_digest.is_some()
+        let input_digest: Option<String> = ev.get(3);
+        let execution_result_digest: Option<String> = ev.get(4);
+        let payload: Value = ev.get(5);
+        let ev_digest: String = ev.get(6);
+        let ev_artifact_id: Option<String> = ev.get(7);
+        let artifact_state: Option<String> = ev.get(8);
+        let artifact_sha256: Option<String> = ev.get(9);
+        let artifact_content: Option<Vec<u8>> = ev.get(10);
+        let artifact_byte_length: Option<i64> = ev.get(11);
+        let expected_ev_digest = crate::review::evidence_digest(
+            work_id,
+            contract_hash,
+            input_digest.as_deref(),
+            output_digest.as_deref(),
+            execution_result_digest.as_deref(),
+            &payload,
+        )?;
+        let artifact_intact = ev_digest == expected_ev_digest
+            && ev_artifact_id.is_some()
+            && output_digest.is_some()
             && matches!(artifact_state.as_deref(), Some("finalized" | "retained"))
-        {
+            && artifact_content.as_deref().is_some_and(|bytes| {
+                let actual_sha = crate::source::sha256_hex(bytes);
+                artifact_byte_length == Some(bytes.len() as i64)
+                    && artifact_sha256.as_deref() == Some(actual_sha.as_str())
+                    && output_digest.as_deref() == Some(actual_sha.as_str())
+            });
+        let status = if artifact_intact {
             ImplementedFactStatus::Satisfied
         } else {
             ImplementedFactStatus::ReportedOnly
         };
         return Ok(ImplementedFact {
             status,
-            artifact_digest: output_digest,
+            artifact_digest: if artifact_intact { output_digest } else { None },
             execution_id,
             implementer_actor_id: Some(created_by),
         });
@@ -1794,7 +1846,7 @@ impl CheckOutcomeTracker {
 
 #[derive(Clone, Debug, Default)]
 struct ConnectorCheckTracker {
-    observations: Vec<ObservedCheckOutcome>,
+    observations: Vec<(ObservedCheckOutcome, i64)>,
 }
 
 impl ConnectorCheckTracker {
@@ -1802,32 +1854,32 @@ impl ConnectorCheckTracker {
         (obs.generation, obs.record_id.as_str())
     }
 
-    fn record(&mut self, candidate: ObservedCheckOutcome) {
-        self.observations.push(candidate);
+    fn record(&mut self, candidate: ObservedCheckOutcome, causal_hint_us: i64) {
+        self.observations.push((candidate, causal_hint_us));
     }
 
     /// Emit only the non-superseded effective outcome(s) of this `(connector, check)`
     /// monotonic generation stream into the cross-source tracker.
-    /// Passing observations always retain their true unmodified `recorded_at_us`
-    /// (so a backdated pass never clears a newer failure), whereas non-passing
-    /// outcomes (`failed` / `running` / `unknown`) carry a causal lower bound of
-    /// `max(own_recorded_at_us, prior_stream_max_recorded_at_us)` so a backward
-    /// receipt-clock step on a later generation never lets an older pass from
-    /// another connector override the newer head.
+    /// Passing observations always retain their true unmodified SQL `recorded_at_us`
+    /// (so a backdated pass or inflated receipt clock never clears a newer failure),
+    /// while contributing their known receipt/inbox watermark to `running_max_us` so
+    /// subsequent non-passing generations (`failed` / `running` / `unknown`) inherit
+    /// the full upstream causal lower bound across backward wall-clock steps.
     fn emit_into(mut self, target: &mut CheckOutcomeTracker) {
         self.observations.sort_by(|a, b| {
-            Self::gen_key(a)
-                .cmp(&Self::gen_key(b))
-                .then_with(|| (a.outcome == "failed").cmp(&(b.outcome == "failed")))
+            Self::gen_key(&a.0)
+                .cmp(&Self::gen_key(&b.0))
+                .then_with(|| (a.0.outcome == "failed").cmp(&(b.0.outcome == "failed")))
         });
         let mut running_max_us: Option<i64> = None;
         let mut latest: Option<ObservedCheckOutcome> = None;
         let mut latest_failed: Option<ObservedCheckOutcome> = None;
         let mut latest_passed: Option<ObservedCheckOutcome> = None;
-        for mut obs in self.observations {
+        for (mut obs, causal_hint_us) in self.observations {
+            let sample_watermark = causal_hint_us.max(obs.recorded_at_us);
             let causal_floor = match running_max_us {
-                Some(prev) => prev.max(obs.recorded_at_us),
-                None => obs.recorded_at_us,
+                Some(prev) => prev.max(sample_watermark),
+                None => sample_watermark,
             };
             running_max_us = Some(causal_floor);
             if obs.outcome != "passed" {
@@ -2285,9 +2337,7 @@ async fn project_verified_detailed(
                     x.source_snapshot_id, x.ownership_version,
                     x.coordinator_epoch, dc.coordinator_epoch,
                     dc.id,
-                    CASE WHEN i.receipt_json ? 'recorded_at_unix_ms'
-                         THEN (i.receipt_json->>'recorded_at_unix_ms')::bigint * 1000
-                         ELSE NULL END
+                    i.receipt_json->'recorded_at_unix_ms'
              FROM awr_team.delivery_facts f
              JOIN awr_team.delivery_inbox i
                ON i.tenant_id = f.tenant_id AND i.project_id = f.project_id AND i.id = f.inbox_id
@@ -2320,7 +2370,13 @@ async fn project_verified_detailed(
         let inspection_epoch: String = row.get(12);
         let connector_epoch: String = row.get(13);
         let connector_id: String = row.get(14);
-        let receipt_recorded_at_us: Option<i64> = row.get(15);
+        let receipt_recorded_at_us: Option<i64> = row
+            .get::<_, Option<Value>>(15)
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+            })
+            .and_then(|ms| ms.checked_mul(1000));
         if let Ok(envelope) = serde_json::from_value::<DeliveryEnvelope>(envelope_val)
             && let DeliveryRecord::Verification(run) = &envelope.record
         {
@@ -2358,20 +2414,20 @@ async fn project_verified_detailed(
             if connector_current && run.binding.contract_hash == contract_hash && selection_current
             {
                 if !run.check.trim().is_empty() {
-                    let effective_recorded_at_us = if outcome == "passed" {
-                        recorded_at_us
-                    } else {
-                        receipt_recorded_at_us.map_or(recorded_at_us, |r| recorded_at_us.max(r))
-                    };
+                    let causal_hint_us =
+                        receipt_recorded_at_us.map_or(recorded_at_us, |r| recorded_at_us.max(r));
                     per_connector_check
                         .entry((connector_id, run.check.clone()))
                         .or_default()
-                        .record(ObservedCheckOutcome {
-                            recorded_at_us: effective_recorded_at_us,
-                            generation,
-                            record_id: fact_id,
-                            outcome,
-                        });
+                        .record(
+                            ObservedCheckOutcome {
+                                recorded_at_us,
+                                generation,
+                                record_id: fact_id,
+                                outcome,
+                            },
+                            causal_hint_us,
+                        );
                 }
                 runs.push(VerificationRunSummary {
                     check: run.check.clone(),
@@ -2560,7 +2616,7 @@ async fn project_verified_detailed(
             failure_only_exception = true;
         }
         if !secondary_artifact_valid || exec_contradicts_passing {
-            if !declares_failure {
+            if !declares_failure && !digest_tampered {
                 any_stale = true;
                 continue;
             }
@@ -2570,7 +2626,10 @@ async fn project_verified_detailed(
             let expected_in_manifest = manifest_matches(expected_digest);
             if let Some(declared) = declared_deliverable_digest {
                 if declared != expected_digest {
-                    if !expected_in_manifest && declares_failure && manifest_matches(declared) {
+                    if !expected_in_manifest
+                        && (declares_failure || digest_tampered)
+                        && manifest_matches(declared)
+                    {
                         failure_only_exception = true;
                     } else {
                         any_stale = true;
@@ -2583,7 +2642,7 @@ async fn project_verified_detailed(
                 let att_matches_expected =
                     secondary_artifact_valid && output_digest.as_deref() == Some(expected_digest);
                 if !bound_to_current_exec && !att_matches_expected {
-                    if selected.is_some() && declares_failure {
+                    if selected.is_some() && (declares_failure || digest_tampered) {
                         failure_only_exception = true;
                     } else {
                         any_stale = true;
@@ -2715,7 +2774,7 @@ async fn project_verified_detailed(
                             fail_candidate.clone(),
                         );
                     }
-                } else if single_check.is_none() && verified_checks.is_empty() {
+                } else {
                     let fail_key = (recorded_at_us, 0_i64, ev_id.clone());
                     if latest_unnamed_failure
                         .as_ref()
@@ -2808,6 +2867,59 @@ async fn project_verified_detailed(
                     .or_else(|| explicit_failed_checks.first().map(String::as_str))
                     .unwrap_or("evidence.report")
                     .to_owned(),
+                run_id: ev_id,
+                outcome: "failed".into(),
+                input_digest,
+                source: trust_basis,
+            });
+        } else if digest_tampered {
+            // Rewriting a negative evidence row to a non-boolean `passed` value or
+            // stripping `passed` entirely still breaks canonical digest integrity and
+            // must continue blocking affected checks until a fresh valid rerun arrives.
+            let fail_candidate = ObservedCheckOutcome {
+                recorded_at_us,
+                generation: 0,
+                record_id: ev_id.clone(),
+                outcome: "failed",
+            };
+            let mut tampered_checks: Vec<&str> = Vec::new();
+            if let Some(check) = single_check
+                && (required_checks.is_empty() || required_checks.iter().any(|r| r == check))
+            {
+                tampered_checks.push(check);
+            }
+            for check in &verified_checks {
+                if (required_checks.is_empty() || required_checks.iter().any(|r| r == check))
+                    && !tampered_checks.contains(&check.as_str())
+                {
+                    tampered_checks.push(check.as_str());
+                }
+            }
+            if !tampered_checks.is_empty() {
+                if latest_unscoped_evidence
+                    .as_ref()
+                    .is_none_or(|existing| existing.recency_key() < fail_candidate.recency_key())
+                {
+                    latest_unscoped_evidence = Some(fail_candidate.clone());
+                }
+                for check in tampered_checks {
+                    record_latest_outcome(
+                        &mut latest_check_outcomes,
+                        check,
+                        fail_candidate.clone(),
+                    );
+                }
+            } else {
+                let fail_key = (recorded_at_us, 0_i64, ev_id.clone());
+                if latest_unnamed_failure
+                    .as_ref()
+                    .is_none_or(|existing| existing < &fail_key)
+                {
+                    latest_unnamed_failure = Some(fail_key);
+                }
+            }
+            runs.push(VerificationRunSummary {
+                check: single_check.unwrap_or("evidence.report").to_owned(),
                 run_id: ev_id,
                 outcome: "failed".into(),
                 input_digest,
@@ -3314,14 +3426,11 @@ async fn project_approved_detailed(
     let mut approved_not_closable = false;
     let mut reviewed_target: Option<(Option<String>, Option<String>)> = None;
     let mut approved_ev_created_by: Option<String> = None;
+    let mut approved_ev_output_digest: Option<String> = None;
     let mut approved_exec_id: Option<String> = None;
-    let mut approved_exec_actor: Option<String> = None;
     let mut approved_exec_client: Option<String> = None;
-    let mut approved_exec_workstream: Option<String> = None;
-    let mut approved_exec_ownership_version: Option<i64> = None;
-    let mut approved_exec_effects_settled: Option<bool> = None;
     let required_manifest_epoch = (!current_epoch.is_empty()).then_some(current_epoch);
-    if !is_ordinary_confirm && !active_snapshot_id.is_empty() {
+    if !active_snapshot_id.is_empty() {
         match Box::pin(crate::governance::current_binding(
             tx,
             tenant_id,
@@ -3363,8 +3472,7 @@ async fn project_approved_detailed(
                         ex.contract_hash, ex.scope_id, ex.work_id, ex.executor_actor_id,
                         ex.input_digest, ex.result_digest,
                         e.work_id, e.digest, a.state, a.sha256, a.content, a.byte_length,
-                        ex.executor_client_id, ex.workstream_id, ex.ownership_version,
-                        ex.workspace_effects_settled
+                        ex.executor_client_id
                  FROM awr_team.evidence e
                  LEFT JOIN awr_team.executions ex
                    ON ex.tenant_id = e.tenant_id AND ex.project_id = e.project_id
@@ -3405,9 +3513,6 @@ async fn project_approved_detailed(
                 let art_content: Option<Vec<u8>> = row.get(23);
                 let art_byte_length: Option<i64> = row.get(24);
                 let exec_executor_client_id: Option<String> = row.get(25);
-                let exec_workstream_id: Option<String> = row.get(26);
-                let exec_ownership_version: Option<i64> = row.get(27);
-                let exec_workspace_effects_settled: Option<bool> = row.get(28);
                 let expected_ev_digest = crate::review::evidence_digest(
                     &ev_work_id,
                     &ev_contract_hash,
@@ -3483,12 +3588,9 @@ async fn project_approved_detailed(
                     evidence_invalidated = true;
                 } else {
                     approved_ev_created_by = Some(ev_created_by);
+                    approved_ev_output_digest = ev_output_digest.clone();
                     approved_exec_id = ev_exec_id.clone();
-                    approved_exec_actor = exec_executor_actor_id;
                     approved_exec_client = exec_executor_client_id;
-                    approved_exec_workstream = exec_workstream_id;
-                    approved_exec_ownership_version = exec_ownership_version;
-                    approved_exec_effects_settled = exec_workspace_effects_settled;
                     let declares_failure = execution_required_for_closure
                         && evidence_payload_declares_failure(&ev_payload);
                     if declares_failure || (execution_required_for_closure && !exec_valid) {
@@ -3528,8 +3630,7 @@ async fn project_approved_detailed(
                         ex.contract_hash, ex.scope_id, ex.work_id, ex.executor_actor_id,
                         ex.input_digest, ex.result_digest,
                         e.digest, a.state, a.sha256, a.content, a.byte_length,
-                        ex.executor_client_id, ex.workstream_id, ex.ownership_version,
-                        ex.workspace_effects_settled
+                        ex.executor_client_id
                  FROM awr_team.evidence e
                  LEFT JOIN awr_team.executions ex
                    ON ex.tenant_id = e.tenant_id AND ex.project_id = e.project_id
@@ -3578,9 +3679,6 @@ async fn project_approved_detailed(
             let art_content: Option<Vec<u8>> = r.get(23);
             let art_byte_length: Option<i64> = r.get(24);
             let exec_executor_client_id: Option<String> = r.get(25);
-            let exec_workstream_id: Option<String> = r.get(26);
-            let exec_ownership_version: Option<i64> = r.get(27);
-            let exec_workspace_effects_settled: Option<bool> = r.get(28);
             let expected_ev_digest = crate::review::evidence_digest(
                 work_id,
                 &ev_contract_hash,
@@ -3656,12 +3754,9 @@ async fn project_approved_detailed(
             }
             if !any_active_valid {
                 approved_ev_created_by = Some(ev_created_by);
+                approved_ev_output_digest = ev_output_digest.clone();
                 approved_exec_id = ev_exec_id.clone();
-                approved_exec_actor = exec_executor_actor_id;
                 approved_exec_client = exec_executor_client_id;
-                approved_exec_workstream = exec_workstream_id;
-                approved_exec_ownership_version = exec_ownership_version;
-                approved_exec_effects_settled = exec_workspace_effects_settled;
             }
             any_active_valid = true;
             let row_closable = (!execution_required_for_closure || exec_valid)
@@ -3704,11 +3799,12 @@ async fn project_approved_detailed(
         evidence_invalidated = true;
     }
 
-    // For agent/simulated policies, mirror agent_completion::verify_execution ownership
-    // and settlement receipt integrity checks on the approved execution.
+    // For agent/simulated policies, run the exact same execution ownership,
+    // settlement, and reconciliation verifier used at completion and integration.
     if agent_policy && !evidence_invalidated {
-        let mut agent_exec_ok = true;
+        let mut agent_exec_ok = false;
         if !active_snapshot_id.is_empty()
+            && let Some(exec_id) = approved_exec_id.as_deref()
             && let Some(own) = tx
                 .query_opt(
                     "SELECT workstream_id, ownership_version
@@ -3718,51 +3814,44 @@ async fn project_approved_detailed(
                     &[&tenant_id, &project_id, &active_snapshot_id, &work_id],
                 )
                 .await?
+            && let Some(exec_row) = tx
+                .query_opt(
+                    "SELECT state, contract_hash, input_digest, executor_actor_id, scope_id,
+                            result_digest, id, work_id, executor_client_id, session_id,
+                            workstream_id, ownership_version, environment_digest,
+                            observed_paths_json, coordinator_epoch, execution_version,
+                            claim_id, fence, declared_scope_json, settlement_policy_json,
+                            admission_mode, admission_lease_version, terminal_reported,
+                            workspace_effects_settled
+                     FROM awr_team.executions
+                     WHERE tenant_id = $1 AND project_id = $2 AND id = $3",
+                    &[&tenant_id, &project_id, &exec_id],
+                )
+                .await?
         {
             let cur_ws: String = own.get(0);
             let cur_ov: i64 = own.get(1);
-            if approved_exec_workstream.as_deref() != Some(cur_ws.as_str())
-                || approved_exec_ownership_version != Some(cur_ov)
-            {
-                agent_exec_ok = false;
-            }
-        }
-        if agent_exec_ok {
-            if let Some(exec_id) = approved_exec_id.as_deref() {
-                let rcpt = tx
-                    .query_opt(
-                        "SELECT receipt_kind, digest, payload_json, reporter_actor_id
-                         FROM awr_team.execution_receipts
-                         WHERE tenant_id = $1 AND project_id = $2 AND execution_id = $3
-                         ORDER BY created_at DESC, id DESC LIMIT 1",
-                        &[&tenant_id, &project_id, &exec_id],
-                    )
-                    .await?;
-                agent_exec_ok = match rcpt {
-                    None => false,
-                    Some(row) => {
-                        let kind: String = row.get(0);
-                        let digest: String = row.get(1);
-                        let payload: Value = row.get(2);
-                        let reporter: String = row.get(3);
-                        let digest_ok = awr_team::request_hash(&payload)
-                            .is_ok_and(|computed| computed == digest);
-                        if !digest_ok {
-                            false
-                        } else if kind == "caller_asserted" {
-                            approved_exec_effects_settled == Some(true)
-                                && approved_exec_actor.as_deref() == Some(reporter.as_str())
-                        } else {
-                            kind == "reconcile"
-                                && payload["outcome"] == "succeeded"
-                                && payload["effects_settled"] == true
-                                && payload["scope_violation"] == false
-                        }
-                    }
-                };
-            } else {
-                agent_exec_ok = false;
-            }
+            let cur_ov_str = cur_ov.to_string();
+            let ctx = crate::workstream_command::reviews::ProjectionExecutionContext {
+                work_id,
+                workstream_id: &cur_ws,
+                ownership_version: &cur_ov_str,
+                contract_hash,
+                coordinator_epoch: current_epoch,
+                snapshot_id: &active_snapshot_id,
+            };
+            agent_exec_ok = Box::pin(
+                crate::workstream_command::reviews::verify_projection_execution(
+                    tx,
+                    tenant_id,
+                    project_id,
+                    &ctx,
+                    &exec_row,
+                    approved_ev_output_digest.as_deref(),
+                ),
+            )
+            .await
+            .is_ok();
         }
         if !agent_exec_ok {
             evidence_invalidated = true;
@@ -3855,9 +3944,20 @@ async fn project_approved_detailed(
             if !agent_ok {
                 policy_decision_invalid = true;
             }
-        } else if !is_ordinary_confirm
-            && independence_kind.as_deref() != Some(crate::review::simulated_member::INDEPENDENCE)
+        } else if independence_kind.as_deref()
+            != Some(crate::review::simulated_member::INDEPENDENCE)
         {
+            let resolved_author_person = match &round_author_person {
+                Some(p) => p.clone(),
+                None => Box::pin(crate::review::resolve_person_id(
+                    tx,
+                    tenant_id,
+                    project_id,
+                    &round_author_actor,
+                ))
+                .await
+                .unwrap_or_else(|_| round_author_actor.clone()),
+            };
             let human_ok = matches!(
                 independence_kind.as_deref(),
                 Some("team_independent" | "personal_self_review")
@@ -3869,9 +3969,8 @@ async fn project_approved_detailed(
                     && !crate::review::self_review_permitted(&contract.completion_policy))
                 && !(independence_kind.as_deref() == Some("team_independent")
                     && (reviewer_actor_id.as_deref() == Some(round_author_actor.as_str())
-                        || (round_author_person.is_some()
-                            && (reviewer_person_id.is_none()
-                                || reviewer_person_id == round_author_person))));
+                        || reviewer_person_id.is_none()
+                        || reviewer_person_id.as_deref() == Some(resolved_author_person.as_str())));
             if !human_ok {
                 policy_decision_invalid = true;
             }

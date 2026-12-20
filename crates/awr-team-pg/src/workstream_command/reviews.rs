@@ -1,6 +1,10 @@
 //! Mainline evidence / review / rework / complete commands (WS-018).
 mod agent_completion;
-pub(crate) use agent_completion::verify_execution as verify_integration_execution;
+pub(crate) use agent_completion::{
+    verify_execution as verify_integration_execution,
+    verify_execution_with_context as verify_projection_execution,
+};
+pub(crate) use executions::settlement::ReceiptVerifyContext as ProjectionExecutionContext;
 mod artifact_input;
 mod result_binding;
 pub(crate) use result_binding::{
@@ -1443,7 +1447,7 @@ async fn decide(
         .query_opt(
             "SELECT work_id, author_actor_id, bundle_hash, state, round_index, contract_hash,
                     author_person_id, evidence_id, author_client_id, member_origins_json,
-                    governance_binding
+                    governance_binding, execution_id, artifact_digest, execution_result_digest
              FROM awr_team.review_rounds
              WHERE tenant_id=$1 AND project_id=$2 AND id=$3 FOR UPDATE",
             &[&tenant, &project, &a.round_id],
@@ -1459,6 +1463,9 @@ async fn decide(
     let author_person: Option<String> = row.get(6);
     let evidence_id: Option<String> = row.get(7);
     let author_client: Option<String> = row.get(8);
+    let round_exec_id: Option<String> = row.get(11);
+    let round_artifact_digest: Option<String> = row.get(12);
+    let round_exec_result_digest: Option<String> = row.get(13);
     if work_id != command.work_id {
         return Err(PgError::Forbidden);
     }
@@ -1605,17 +1612,51 @@ async fn decide(
         // A round opened before the check existed, or whose execution record has drifted, can still be returned.
         let mut bound_row_valid = false;
         let mut bound_payload: Option<Value> = None;
+        let round_pins_ok =
+            |ev_exec_id: Option<&str>, ev_output: Option<&str>, ev_result: Option<&str>| {
+                round_exec_id
+                    .as_deref()
+                    .is_none_or(|x| Some(x) == ev_exec_id)
+                    && round_artifact_digest
+                        .as_deref()
+                        .is_none_or(|x| Some(x) == ev_output)
+                    && round_exec_result_digest
+                        .as_deref()
+                        .is_none_or(|x| Some(x) == ev_result)
+            };
+        let artifact_intact = |ev_artifact_id: Option<&str>,
+                               ev_output: Option<&str>,
+                               art_state: Option<&str>,
+                               art_sha: Option<&str>,
+                               art_content: Option<&[u8]>,
+                               art_len: Option<i64>| {
+            if ev_artifact_id.is_some() {
+                art_state == Some("finalized")
+                    && art_content.is_some_and(|bytes| {
+                        let actual = crate::source::sha256_hex(bytes);
+                        art_len == Some(bytes.len() as i64)
+                            && art_sha == Some(actual.as_str())
+                            && ev_output == Some(actual.as_str())
+                    })
+            } else {
+                ev_output.is_none()
+            }
+        };
         if let Some(bound) = tx
             .query_opt(
-                "SELECT execution_id, output_digest, execution_result_digest, created_by,
-                        input_digest, payload_json, work_id, contract_hash, digest,
-                        status, revoked_at IS NOT NULL
-                 FROM awr_team.evidence
-                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                "SELECT e.execution_id, e.output_digest, e.execution_result_digest, e.created_by,
+                        e.input_digest, e.payload_json, e.work_id, e.contract_hash, e.digest,
+                        e.status, e.revoked_at IS NOT NULL, e.artifact_id,
+                        a.state, a.sha256, a.content, a.byte_length
+                 FROM awr_team.evidence e
+                 LEFT JOIN awr_team.artifacts a
+                   ON a.tenant_id=e.tenant_id AND a.project_id=e.project_id AND a.id=e.artifact_id
+                 WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
                 &[&tenant, &project, &evidence_id],
             )
             .await?
         {
+            let b_exec: Option<String> = bound.get(0);
             let b_output: Option<String> = bound.get(1);
             let b_result: Option<String> = bound.get(2);
             let b_input: Option<String> = bound.get(4);
@@ -1625,6 +1666,11 @@ async fn decide(
             let b_digest: String = bound.get(8);
             let b_status: String = bound.get(9);
             let b_revoked: bool = bound.get(10);
+            let b_artifact_id: Option<String> = bound.get(11);
+            let a_state: Option<String> = bound.get(12);
+            let a_sha: Option<String> = bound.get(13);
+            let a_content: Option<Vec<u8>> = bound.get(14);
+            let a_len: Option<i64> = bound.get(15);
             let expected_digest = evidence_digest(
                 &b_work,
                 &b_contract,
@@ -1639,7 +1685,16 @@ async fn decide(
                 && b_contract == round_contract
                 && !bundle_hash.is_empty()
                 && b_digest == bundle_hash
-                && b_digest == expected_digest;
+                && b_digest == expected_digest
+                && round_pins_ok(b_exec.as_deref(), b_output.as_deref(), b_result.as_deref())
+                && artifact_intact(
+                    b_artifact_id.as_deref(),
+                    b_output.as_deref(),
+                    a_state.as_deref(),
+                    a_sha.as_deref(),
+                    a_content.as_deref(),
+                    a_len,
+                );
             bound_payload = Some(b_payload);
             result_binding::require(
                 tx,
@@ -1647,7 +1702,7 @@ async fn decide(
                 project,
                 &result_binding::Subject {
                     policy: &live_policy,
-                    execution_id: bound.get::<_, Option<String>>(0).as_deref(),
+                    execution_id: b_exec.as_deref(),
                     submitter: &bound.get::<_, String>(3),
                     input: b_input.as_deref(),
                     declared: b_result.as_deref(),
@@ -1676,11 +1731,14 @@ async fn decide(
         } else if !bundle_hash.is_empty() {
             let rows = tx
                 .query(
-                    "SELECT status, revoked_at IS NOT NULL, contract_hash, input_digest,
-                            output_digest, execution_result_digest, digest, payload_json
-                     FROM awr_team.evidence
-                     WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
-                       AND digest=$4",
+                    "SELECT e.status, e.revoked_at IS NOT NULL, e.contract_hash, e.input_digest,
+                            e.output_digest, e.execution_result_digest, e.digest, e.payload_json,
+                            e.execution_id, e.artifact_id, a.state, a.sha256, a.content, a.byte_length
+                     FROM awr_team.evidence e
+                     LEFT JOIN awr_team.artifacts a
+                       ON a.tenant_id=e.tenant_id AND a.project_id=e.project_id AND a.id=e.artifact_id
+                     WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.work_id=$3
+                       AND e.digest=$4",
                     &[&tenant, &project, &work_id, &bundle_hash],
                 )
                 .await?;
@@ -1698,6 +1756,12 @@ async fn decide(
                 let r_result: Option<String> = r.get(5);
                 let r_digest: String = r.get(6);
                 let r_payload: Value = r.get(7);
+                let r_exec: Option<String> = r.get(8);
+                let r_artifact_id: Option<String> = r.get(9);
+                let a_state: Option<String> = r.get(10);
+                let a_sha: Option<String> = r.get(11);
+                let a_content: Option<Vec<u8>> = r.get(12);
+                let a_len: Option<i64> = r.get(13);
                 let recomputed = evidence_digest(
                     &work_id,
                     &r_contract,
@@ -1706,7 +1770,18 @@ async fn decide(
                     r_result.as_deref(),
                     &r_payload,
                 )?;
-                if r_contract == round_contract && r_digest == recomputed {
+                if r_contract == round_contract
+                    && r_digest == recomputed
+                    && round_pins_ok(r_exec.as_deref(), r_output.as_deref(), r_result.as_deref())
+                    && artifact_intact(
+                        r_artifact_id.as_deref(),
+                        r_output.as_deref(),
+                        a_state.as_deref(),
+                        a_sha.as_deref(),
+                        a_content.as_deref(),
+                        a_len,
+                    )
+                {
                     valid_payloads.push(r_payload);
                 }
             }
@@ -2322,6 +2397,12 @@ async fn complete(
         independence_kind = d.get(3);
         approver_client = d.get(4);
         original_review_ids = Some((round_id.clone(), d.get::<_, String>(6)));
+        let resolved_author_person = match &round_author_person {
+            Some(p) => p.clone(),
+            None => resolve_person_id(tx, tenant, project, &round_author)
+                .await
+                .unwrap_or_else(|_| round_author.clone()),
+        };
         if simulated_policy {
             let decision_id: String = d.get(6);
             member_review_basis = Some(
@@ -2365,16 +2446,14 @@ async fn complete(
             || (independence_kind == "personal_self_review" && !self_review_permitted(policy))
             || (independence_kind == "team_independent"
                 && (approver_actor.as_deref() == Some(round_author.as_str())
-                    || (round_author_person.is_some()
-                        && (approver_person.is_none() || approver_person == round_author_person))))
+                    || approver_person.is_none()
+                    || approver_person.as_deref() == Some(resolved_author_person.as_str())))
         {
             return Err(PgError::ReviewRequired);
         }
         review.approved = dec == "approve";
-        if let Some(ap) = round_author_person
-            && let Some(rp) = &approver_person
-        {
-            review.reviewer_is_author = &ap == rp;
+        if let Some(rp) = &approver_person {
+            review.reviewer_is_author = rp == &resolved_author_person;
         }
         if !review.approved {
             return Err(PgError::ReviewRequired);
