@@ -965,6 +965,24 @@ impl DeliveryReleaseStore {
             load_active_selection(tx, tenant_id, project_id, work_id, &contract_hash).await?;
         let implemented =
             project_implemented(tx, tenant_id, project_id, work_id, &contract_hash).await?;
+        let (approved, reviewed_target) = project_approved_detailed(
+            tx,
+            tenant_id,
+            project_id,
+            work_id,
+            &contract,
+            &contract_hash,
+            &current_epoch,
+            selected.as_ref(),
+        )
+        .await?;
+        let (verify_artifact_digest, verify_execution_id) = match reviewed_target {
+            Some((digest, exec_id)) => (digest, exec_id),
+            None => (
+                implemented.artifact_digest.clone(),
+                implemented.execution_id.clone(),
+            ),
+        };
         let verified = project_verified(
             tx,
             tenant_id,
@@ -974,18 +992,8 @@ impl DeliveryReleaseStore {
             &contract_hash,
             &current_epoch,
             selected.as_ref(),
-            implemented.artifact_digest.as_deref(),
-            implemented.execution_id.as_deref(),
-        )
-        .await?;
-        let approved = project_approved(
-            tx,
-            tenant_id,
-            project_id,
-            work_id,
-            &contract_hash,
-            &current_epoch,
-            selected.as_ref(),
+            verify_artifact_digest.as_deref(),
+            verify_execution_id.as_deref(),
         )
         .await?;
         let merged = project_merged(
@@ -1735,6 +1743,76 @@ impl CheckOutcomeTracker {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ConnectorCheckTracker {
+    latest: Option<ObservedCheckOutcome>,
+    latest_failed: Option<ObservedCheckOutcome>,
+    latest_passed: Option<ObservedCheckOutcome>,
+}
+
+impl ConnectorCheckTracker {
+    fn gen_key(obs: &ObservedCheckOutcome) -> (i64, &str) {
+        (obs.generation, obs.record_id.as_str())
+    }
+
+    fn record(&mut self, candidate: ObservedCheckOutcome) {
+        let replace_latest = match &self.latest {
+            None => true,
+            Some(existing) if Self::gen_key(&candidate) > Self::gen_key(existing) => true,
+            Some(existing)
+                if Self::gen_key(&candidate) == Self::gen_key(existing)
+                    && candidate.outcome == "failed"
+                    && existing.outcome != "failed" =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if replace_latest {
+            self.latest = Some(candidate.clone());
+        }
+        if candidate.outcome == "failed" {
+            if self
+                .latest_failed
+                .as_ref()
+                .is_none_or(|e| Self::gen_key(&candidate) > Self::gen_key(e))
+            {
+                self.latest_failed = Some(candidate);
+            }
+        } else if candidate.outcome == "passed"
+            && self
+                .latest_passed
+                .as_ref()
+                .is_none_or(|e| Self::gen_key(&candidate) > Self::gen_key(e))
+        {
+            self.latest_passed = Some(candidate);
+        }
+    }
+
+    /// Emit only the non-superseded effective outcome(s) of this `(connector, check)`
+    /// monotonic generation stream into the cross-source tracker, keeping each
+    /// observation's true unmodified `recorded_at_us`.
+    fn emit_into(self, target: &mut CheckOutcomeTracker) {
+        let has_unresolved = self.latest_failed.as_ref().is_some_and(|fail| {
+            self.latest_passed
+                .as_ref()
+                .is_none_or(|pass| Self::gen_key(pass) <= Self::gen_key(fail))
+        });
+        if has_unresolved {
+            if let Some(fail) = self.latest_failed {
+                target.record(fail);
+            }
+            if let Some(latest) = self.latest
+                && matches!(latest.outcome, "running" | "unknown")
+            {
+                target.record(latest);
+            }
+        } else if let Some(latest) = self.latest {
+            target.record(latest);
+        }
+    }
+}
+
 fn record_latest_outcome(
     outcomes: &mut BTreeMap<String, CheckOutcomeTracker>,
     check: &str,
@@ -2116,11 +2194,13 @@ async fn project_verified_detailed(
     let mut any_stale = false;
 
     // Query ALL applied verification observations in `delivery_facts` (not just
-    // the overwritten single head row in `delivery_fact_heads`) in ascending
-    // monotonic generation order per connector so:
-    // 1. an earlier adapter failure is never erased by a newer `running`/`unknown` rerun, and
-    // 2. a receipt-clock backward step within a connector can never let an older
-    //    generation override a higher generation head.
+    // the overwritten single head row in `delivery_fact_heads`) and first reduce
+    // each `(connector_id, check)` stream strictly by monotonic generation before
+    // combining with other connectors and JSON evidence using true receipt times:
+    // 1. an earlier adapter failure is never erased by a newer `running`/`unknown` rerun,
+    // 2. a backward receipt-clock step within a `(connector, check)` stream never lets
+    //    an older generation override a higher generation head, and
+    // 3. timestamps on unrelated checks never contaminate cross-source ordering.
     let fact_rows = tx
         .query(
             "SELECT f.envelope_json, (extract(epoch FROM i.recorded_at) * 1000000)::bigint,
@@ -2140,13 +2220,12 @@ async fn project_verified_detailed(
              WHERE f.tenant_id = $1 AND f.project_id = $2 AND dc.work_id = $3
                AND i.state = 'applied'
                AND f.envelope_json->'record'->>'kind' = 'verification'
-             ORDER BY dc.id ASC, x.generation ASC, i.recorded_at ASC, f.slot ASC, f.id ASC",
+             ORDER BY x.generation DESC, i.recorded_at DESC, f.slot ASC, f.id DESC",
             &[&tenant_id, &project_id, &work_id],
         )
         .await?;
-    let mut connector_monotonic_us: std::collections::HashMap<String, i64> =
-        std::collections::HashMap::new();
-    let mut adapter_runs: Vec<(i64, i64, String, VerificationRunSummary)> = Vec::new();
+    let mut per_connector_check: BTreeMap<(String, String), ConnectorCheckTracker> =
+        BTreeMap::new();
     for row in fact_rows {
         let envelope_val: Value = row.get(0);
         let recorded_at_us: i64 = row.get(1);
@@ -2199,53 +2278,35 @@ async fn project_verified_detailed(
             };
             if connector_current && run.binding.contract_hash == contract_hash && selection_current
             {
-                let effective_us = {
-                    let entry = connector_monotonic_us
-                        .entry(connector_id)
-                        .or_insert(recorded_at_us);
-                    if recorded_at_us > *entry {
-                        *entry = recorded_at_us;
-                    }
-                    *entry
-                };
-                record_latest_outcome(
-                    &mut latest_check_outcomes,
-                    &run.check,
-                    ObservedCheckOutcome {
-                        recorded_at_us: effective_us,
-                        generation,
-                        record_id: fact_id.clone(),
-                        outcome,
-                    },
-                );
-                adapter_runs.push((
-                    generation,
-                    effective_us,
-                    fact_id,
-                    VerificationRunSummary {
-                        check: run.check.clone(),
-                        run_id: run.run_id.clone(),
-                        outcome: outcome.to_owned(),
-                        input_digest: run
-                            .binding
-                            .source_revision
-                            .as_ref()
-                            .map(|r| r.value.clone()),
-                        source: run.provenance.source.as_str().to_owned(),
-                    },
-                ));
+                if !run.check.trim().is_empty() {
+                    per_connector_check
+                        .entry((connector_id, run.check.clone()))
+                        .or_default()
+                        .record(ObservedCheckOutcome {
+                            recorded_at_us,
+                            generation,
+                            record_id: fact_id,
+                            outcome,
+                        });
+                }
+                runs.push(VerificationRunSummary {
+                    check: run.check.clone(),
+                    run_id: run.run_id.clone(),
+                    outcome: outcome.to_owned(),
+                    input_digest: run
+                        .binding
+                        .source_revision
+                        .as_ref()
+                        .map(|r| r.value.clone()),
+                    source: run.provenance.source.as_str().to_owned(),
+                });
             } else {
                 any_stale = true;
             }
         }
     }
-    adapter_runs.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| b.2.cmp(&a.2))
-    });
-    for (_, _, _, summary) in adapter_runs {
-        runs.push(summary);
+    for ((_, check), tracker) in per_connector_check {
+        tracker.emit_into(latest_check_outcomes.entry(check).or_default());
     }
 
     // Resolve originating coordinator epochs recorded on `evidence.recorded`
@@ -2315,6 +2376,7 @@ async fn project_verified_detailed(
         }
         let origin_epoch = exec_epoch
             .as_deref()
+            .filter(|s| !s.is_empty())
             .or_else(|| evidence_event_epochs.get(&ev_id).map(String::as_str));
         if !current_epoch.is_empty() {
             let epoch_mismatch = match origin_epoch {
@@ -2342,44 +2404,26 @@ async fn project_verified_detailed(
         // Distinguish the declared deliverable digest (`execution_result_digest` /
         // `payload_json->>'output_digest'`) from an auxiliary attachment hash (`output_digest`).
         // A failure report that positively identifies the active selected candidate
-        // (either targeting a digest in the selected manifest, or omitting optional
-        // output/execution identifiers) is never dropped by a different unreviewed execution.
+        // without declaring a conflicting deliverable digest is retained even when
+        // optional output/execution identifiers are omitted or a diagnostic log is attached.
         let declares_failure = evidence_payload_declares_failure(&payload);
-        let manifest_matches = |digest: &str| {
-            selected.is_some_and(|sel| {
-                sel.candidate
-                    .manifest
-                    .entries
-                    .iter()
-                    .any(|entry| entry.sha256 == digest)
-            })
-        };
         let declared_deliverable_digest = execution_result_digest
             .as_deref()
             .or_else(|| payload.get("output_digest").and_then(Value::as_str));
         if let Some(expected_digest) = current_artifact_digest {
-            let expected_in_manifest = manifest_matches(expected_digest);
             if let Some(declared) = declared_deliverable_digest {
-                if declared != expected_digest
-                    && !(!expected_in_manifest && declares_failure && manifest_matches(declared))
-                {
-                    any_stale = true;
-                    continue;
-                }
-            } else if let Some(att_digest) = output_digest.as_deref() {
-                let bound_to_current_exec = current_execution_id.is_some()
-                    && ev_execution_id.as_deref() == current_execution_id;
-                if att_digest != expected_digest
-                    && !bound_to_current_exec
-                    && !(!expected_in_manifest && declares_failure && manifest_matches(att_digest))
-                {
+                if declared != expected_digest {
                     any_stale = true;
                     continue;
                 }
             } else {
                 let bound_to_current_exec = current_execution_id.is_some()
                     && ev_execution_id.as_deref() == current_execution_id;
-                if !bound_to_current_exec && !(selected.is_some() && declares_failure) {
+                let att_matches_expected = output_digest.as_deref() == Some(expected_digest);
+                if !bound_to_current_exec
+                    && !att_matches_expected
+                    && !(selected.is_some() && declares_failure)
+                {
                     any_stale = true;
                     continue;
                 }
@@ -2840,15 +2884,17 @@ fn bound_diagnostic_runs(
     (bounded, truncated, truncated.then_some(total))
 }
 
-async fn project_approved(
+#[allow(clippy::too_many_arguments)]
+async fn project_approved_detailed(
     tx: &Transaction<'_>,
     tenant_id: &str,
     project_id: &str,
     work_id: &str,
+    contract: &WorkContract,
     contract_hash: &str,
     current_epoch: &str,
     selected: Option<&ActiveCandidateSelection>,
-) -> PgResult<ApprovedFact> {
+) -> PgResult<(ApprovedFact, Option<(Option<String>, Option<String>)>)> {
     let round = tx
         .query_opt(
             "SELECT id, round_index, state, contract_hash, evidence_id, bundle_hash
@@ -2859,14 +2905,17 @@ async fn project_approved(
         )
         .await?;
     let Some(round) = round else {
-        return Ok(ApprovedFact {
-            status: ApprovedFactStatus::Missing,
-            reviewer_actor_id: None,
-            independence_kind: None,
-            approval_basis: None,
-            round_id: None,
-            round_index: None,
-        });
+        return Ok((
+            ApprovedFact {
+                status: ApprovedFactStatus::Missing,
+                reviewer_actor_id: None,
+                independence_kind: None,
+                approval_basis: None,
+                round_id: None,
+                round_index: None,
+            },
+            None,
+        ));
     };
     let round_id: String = round.get(0);
     let round_index: i32 = round.get(1);
@@ -2874,6 +2923,14 @@ async fn project_approved(
     let round_contract_hash: String = round.get(3);
     let round_evidence_id: Option<String> = round.get(4);
     let round_bundle_hash: String = round.get(5);
+    let requires_execution = matches!(
+        contract.completion_policy.as_str(),
+        "trusted_execution_and_review"
+            | "trusted_execution_and_author_self_review"
+            | "trusted_execution"
+            | crate::review::AGENT_REVIEW_POLICY
+            | crate::review::simulated_member::POLICY
+    );
 
     let evidence_event_epochs: std::collections::HashMap<String, String> =
         if current_epoch.is_empty() {
@@ -2923,11 +2980,13 @@ async fn project_approved(
         };
 
     let mut evidence_invalidated = selected.is_some_and(|sel| !sel.is_current);
+    let mut reviewed_target: Option<(Option<String>, Option<String>)> = None;
     if let Some(eid) = round_evidence_id.as_deref() {
         let ev_row = tx
             .query_opt(
                 "SELECT e.status, e.revoked_at IS NOT NULL, e.payload_json,
-                        e.execution_id, ex.coordinator_epoch
+                        e.execution_id, ex.coordinator_epoch, ex.state,
+                        e.execution_result_digest, e.output_digest
                  FROM awr_team.evidence e
                  LEFT JOIN awr_team.executions ex
                    ON ex.tenant_id = e.tenant_id AND ex.project_id = e.project_id
@@ -2944,7 +3003,14 @@ async fn project_approved(
                 let ev_payload: Value = row.get(2);
                 let ev_exec_id: Option<String> = row.get(3);
                 let exec_epoch: Option<String> = row.get(4);
+                let exec_state: Option<String> = row.get(5);
+                let ev_exec_result_digest: Option<String> = row.get(6);
+                let ev_output_digest: Option<String> = row.get(7);
                 if ev_status != "active" || ev_revoked {
+                    evidence_invalidated = true;
+                } else if requires_execution
+                    && (ev_exec_id.is_none() || exec_state.as_deref() != Some("succeeded"))
+                {
                     evidence_invalidated = true;
                 } else if let Some(sel) = selected
                     && !evidence_matches_selected(&ev_payload, sel)
@@ -2956,6 +3022,18 @@ async fn project_approved(
                     exec_epoch.as_deref(),
                 ) {
                     evidence_invalidated = true;
+                } else {
+                    let target_digest = ev_exec_result_digest
+                        .or_else(|| {
+                            ev_payload
+                                .get("output_digest")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .or(ev_output_digest);
+                    if target_digest.is_some() || ev_exec_id.is_some() {
+                        reviewed_target = Some((target_digest, ev_exec_id));
+                    }
                 }
             }
         }
@@ -2963,46 +3041,76 @@ async fn project_approved(
         // Legacy ReviewStore rounds bind by `bundle_hash` with `evidence_id = NULL`.
         // Verify that no matching evidence row has been revoked and that, when
         // matching rows exist or an active candidate selection is present, an active
-        // row still satisfies the current candidate binding and epoch origin.
+        // row still satisfies the current candidate binding, execution, failure,
+        // and epoch requirements.
         let bundle_rows = tx
             .query(
                 "SELECT e.id, e.status, e.revoked_at IS NOT NULL, e.payload_json,
-                        e.execution_id, ex.coordinator_epoch
+                        e.execution_id, ex.coordinator_epoch, ex.state,
+                        e.execution_result_digest, e.output_digest
                  FROM awr_team.evidence e
                  LEFT JOIN awr_team.executions ex
                    ON ex.tenant_id = e.tenant_id AND ex.project_id = e.project_id
                   AND ex.id = e.execution_id
                  WHERE e.tenant_id = $1 AND e.project_id = $2 AND e.work_id = $3
-                   AND e.digest = $4",
+                   AND e.digest = $4
+                 ORDER BY e.created_at DESC, e.id DESC",
                 &[&tenant_id, &project_id, &work_id, &round_bundle_hash],
             )
             .await?;
         let any_revoked = bundle_rows
             .iter()
             .any(|r| r.get::<_, String>(1) != "active" || r.get::<_, bool>(2));
-        let any_active_valid = bundle_rows.iter().any(|r| {
+        let mut first_valid_target: Option<(Option<String>, Option<String>)> = None;
+        let mut any_active_valid = false;
+        for r in &bundle_rows {
             let ev_id: String = r.get(0);
             let active = r.get::<_, String>(1) == "active" && !r.get::<_, bool>(2);
             if !active {
-                return false;
+                continue;
             }
             let payload: Value = r.get(3);
             let ev_exec_id: Option<String> = r.get(4);
             let exec_epoch: Option<String> = r.get(5);
+            let exec_state: Option<String> = r.get(6);
+            if requires_execution
+                && (ev_exec_id.is_none() || exec_state.as_deref() != Some("succeeded"))
+            {
+                continue;
+            }
             if !approved_evidence_epoch_valid(&ev_id, ev_exec_id.as_deref(), exec_epoch.as_deref())
             {
-                return false;
+                continue;
             }
-            match selected {
-                Some(sel) => evidence_matches_selected(&payload, sel),
-                None => true,
+            if let Some(sel) = selected
+                && !evidence_matches_selected(&payload, sel)
+            {
+                continue;
             }
-        });
+            any_active_valid = true;
+            if first_valid_target.is_none() {
+                let ev_exec_result_digest: Option<String> = r.get(7);
+                let ev_output_digest: Option<String> = r.get(8);
+                let target_digest = ev_exec_result_digest
+                    .or_else(|| {
+                        payload
+                            .get("output_digest")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .or(ev_output_digest);
+                if target_digest.is_some() || ev_exec_id.is_some() {
+                    first_valid_target = Some((target_digest, ev_exec_id));
+                }
+            }
+        }
         if any_revoked
             || (!bundle_rows.is_empty() && !any_active_valid)
             || (selected.is_some() && !any_active_valid)
         {
             evidence_invalidated = true;
+        } else {
+            reviewed_target = first_valid_target;
         }
     }
 
@@ -3040,14 +3148,24 @@ async fn project_approved(
         ApprovedFactStatus::Missing
     };
 
-    Ok(ApprovedFact {
+    let effective_target = matches!(
         status,
-        reviewer_actor_id,
-        independence_kind,
-        approval_basis,
-        round_id: Some(round_id),
-        round_index: Some(round_index),
-    })
+        ApprovedFactStatus::Satisfied | ApprovedFactStatus::SimulatedOnly
+    )
+    .then_some(reviewed_target)
+    .flatten();
+
+    Ok((
+        ApprovedFact {
+            status,
+            reviewer_actor_id,
+            independence_kind,
+            approval_basis,
+            round_id: Some(round_id),
+            round_index: Some(round_index),
+        },
+        effective_target,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -190,10 +190,13 @@ pub(crate) async fn inspect(
     let required = configured(tx, tenant, project, work).await? || selected.is_some();
     let row = if let Some(id) = evidence_id {
         tx.query_opt(
-            "SELECT payload_json,artifact_id,output_digest,contract_hash,digest,
-                    input_digest,execution_result_digest
-             FROM awr_team.evidence WHERE tenant_id=$1 AND project_id=$2
-               AND work_id=$3 AND id=$4 AND status='active' AND revoked_at IS NULL",
+            "SELECT e.payload_json,e.artifact_id,e.output_digest,e.contract_hash,e.digest,
+                    e.input_digest,e.execution_result_digest,e.id,e.execution_id,ex.coordinator_epoch
+             FROM awr_team.evidence e
+             LEFT JOIN awr_team.executions ex
+               ON ex.tenant_id=e.tenant_id AND ex.project_id=e.project_id AND ex.id=e.execution_id
+             WHERE e.tenant_id=$1 AND e.project_id=$2
+               AND e.work_id=$3 AND e.id=$4 AND e.status='active' AND e.revoked_at IS NULL",
             &[&tenant, &project, &work, &id],
         )
         .await?
@@ -327,6 +330,31 @@ pub(crate) async fn inspect(
     }
     result["candidate_digest"] = json!(original);
     result["source_revision"] = json!(candidate.binding.source_revision);
+    let ev_id: String = row.get(7);
+    let ev_exec_id: Option<String> = row.get(8);
+    let ev_exec_epoch: Option<String> = row.get(9);
+    let ev_epoch_current = if auth.epoch.is_empty() {
+        true
+    } else if ev_exec_id.is_some() {
+        ev_exec_epoch.as_deref().filter(|s| !s.is_empty()) == Some(auth.epoch.as_str())
+    } else {
+        let event_epoch: Option<String> = tx
+            .query_opt(
+                "SELECT payload_json->>'coordinator_epoch'
+                 FROM awr_team.events
+                 WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                   AND event_type='evidence.recorded'
+                   AND payload_json->>'evidence_id'=$4
+                   AND payload_json ? 'coordinator_epoch'
+                 ORDER BY project_revision DESC, event_index DESC
+                 LIMIT 1",
+                &[&tenant, &project, &work, &ev_id],
+            )
+            .await?
+            .and_then(|r| r.get::<_, Option<String>>(0))
+            .filter(|s| !s.is_empty());
+        event_epoch.as_deref() == Some(auth.epoch.as_str())
+    };
     let current = if let Some((_, digest, source, owner, fence, _)) = &selected {
         let epoch_current: bool = tx.query_one(
             "SELECT EXISTS(SELECT 1 FROM awr_team.delivery_selections s
@@ -335,7 +363,8 @@ pub(crate) async fn inspect(
                AND c.coordinator_epoch=$4)",
             &[&tenant,&project,&work,&auth.epoch],
         ).await?.get(0);
-        if digest == original && *owner == ownership && *fence && epoch_current {
+        if digest == original && *owner == ownership && *fence && epoch_current && ev_epoch_current
+        {
             match completion::require_contracts(
                 tx,
                 tenant,

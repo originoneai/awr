@@ -1232,6 +1232,11 @@ async fn open(
         &digest_v,
     )
     .await?;
+    if contract.completion_policy != "ordinary_confirm"
+        && crate::delivery_releases::evidence_payload_declares_failure(&ev_payload)
+    {
+        return Err(PgError::EvidenceInvalid);
+    }
     // Resolve to a person for independence checks. Unbound agents get a
     // person row keyed by actor id so the FK holds; that person is not a
     // substitute for a real human owner when judging team independence.
