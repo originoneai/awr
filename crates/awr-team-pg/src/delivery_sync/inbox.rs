@@ -117,7 +117,7 @@ impl DeliverySyncStore {
             .query_opt(
                 "SELECT x.connector_version,x.generation,x.binding_digest,x.source_snapshot_id,
             x.ownership_version,x.coordinator_epoch,x.actor_id,x.client_id,x.authority_binding,
-            x.expires_at>clock_timestamp(),c.body_json,x.selection_version FROM awr_team.delivery_inspections x
+            x.expires_at>clock_timestamp(),c.body_json::text,x.selection_version FROM awr_team.delivery_inspections x
             JOIN awr_team.delivery_candidates c USING(tenant_id,project_id,binding_digest)
             WHERE x.tenant_id=$1 AND x.project_id=$2 AND x.id=$3 AND x.connector_id=$4",
                 &[
@@ -141,8 +141,9 @@ impl DeliverySyncStore {
         if reserved.get::<_, i64>(0) != connector.version {
             return Err(PgError::PreconditionsChanged);
         }
+        let candidate_text: String = reserved.get(10);
         let candidate: DeliveryCandidate =
-            serde_json::from_value(reserved.get(10)).map_err(|_| PgError::SourceDivergence)?;
+            serde_json::from_str(&candidate_text).map_err(|_| PgError::SourceDivergence)?;
         for envelope in &request.records {
             envelope
                 .record
@@ -168,7 +169,7 @@ impl DeliverySyncStore {
             hash(&json!({"inspection_id":request.inspection_id,"records":request.records}))?;
         if let Some(row) = tx
             .query_opt(
-                "SELECT input_digest,receipt_json FROM awr_team.delivery_inbox
+                "SELECT input_digest,receipt_json::text FROM awr_team.delivery_inbox
             WHERE tenant_id=$1 AND project_id=$2 AND connector_id=$3 AND event_id=$4",
                 &[&tenant, &project, &request.connector_id, &request.event_id],
             )
@@ -177,6 +178,9 @@ impl DeliverySyncStore {
             if row.get::<_, String>(0) != input_digest {
                 return Err(PgError::IdempotencyConflict);
             }
+            let receipt_text: String = row.get(1);
+            let receipt: Value =
+                serde_json::from_str(&receipt_text).map_err(|_| PgError::SourceDivergence)?;
             let result = auth::finish(
                 &tx,
                 tenant,
@@ -186,7 +190,7 @@ impl DeliverySyncStore {
                 op,
                 &request.request_id,
                 &request_hash,
-                json!({"event_replayed":true,"observation_receipt":row.get::<_,Value>(1)}),
+                json!({"event_replayed":true,"observation_receipt":receipt}),
             )
             .await?;
             tx.commit().await?;

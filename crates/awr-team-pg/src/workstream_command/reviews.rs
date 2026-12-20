@@ -2274,6 +2274,7 @@ async fn complete(
                            AND event_type='evidence.recorded'
                            AND payload_json->>'evidence_id'=$4
                            AND payload_json ? 'coordinator_epoch'
+                           AND jsonb_typeof(payload_json->'coordinator_epoch') = 'string'
                            AND COALESCE(payload_json->>'coordinator_epoch', '') <> ''
                          ORDER BY project_revision DESC, event_index DESC
                          LIMIT 1",

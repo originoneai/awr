@@ -194,7 +194,7 @@ pub(super) async fn facts(
                 "mapping_present":configured_delivery,
                 "matching_template_available":matching_template_available,
                 "basis":"current_enabled_connector_registration"});
-            let rows = tx.query("SELECT f.envelope_json::text FROM awr_team.delivery_fact_heads h
+            let rows = tx.query("SELECT f.envelope_json::text, c.fact_source, f.slot FROM awr_team.delivery_fact_heads h
                 JOIN awr_team.delivery_facts f ON (f.tenant_id,f.project_id,f.id)=(h.tenant_id,h.project_id,h.fact_id)
                 JOIN awr_team.delivery_inbox i ON (i.tenant_id,i.project_id,i.id)=(f.tenant_id,f.project_id,f.inbox_id)
                 JOIN awr_team.delivery_inspections x ON (x.tenant_id,x.project_id,x.id)=(i.tenant_id,i.project_id,i.inspection_id)
@@ -210,6 +210,8 @@ pub(super) async fn facts(
             let mut checks = Vec::new();
             for row in rows.iter().take(32) {
                 let env_text: String = row.get(0);
+                let connector_fact_source: String = row.get(1);
+                let fact_slot: String = row.get(2);
                 let envelope: DeliveryEnvelope =
                     serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
                 if envelope
@@ -221,6 +223,11 @@ pub(super) async fn facts(
                 }
                 if envelope.validate().is_ok()
                     && let DeliveryRecord::Verification(r) = envelope.record
+                    && r.provenance.source.as_str() == connector_fact_source
+                    && awr_team::request_hash(&json!(["verification", &r.check]))
+                        .ok()
+                        .as_deref()
+                        == Some(fact_slot.as_str())
                 {
                     checks.push(json!({"check":r.check,"run_id":r.run_id,"outcome":r.outcome}));
                 }

@@ -231,7 +231,7 @@ impl DeliverySyncStore {
                 .map(|r| r.get::<_, String>(0));
             (None, upper)
         };
-        let rows = tx.query("SELECT d.id,d.state,d.request_json->'prepare',d.request_json->'request',c.body_json,
+        let rows = tx.query("SELECT d.id,d.state,(d.request_json->'prepare')::text,(d.request_json->'request')::text,c.body_json::text,
             d.lease_id,d.lease_expires_at::text,d.lease_expires_at>clock_timestamp(),
             d.dispatched_at::text,d.confirmation_fact_id,d.confirmation_current
             FROM awr_team.delivery_integration_intents d LEFT JOIN awr_team.delivery_candidates c
@@ -271,15 +271,21 @@ impl DeliverySyncStore {
         let mut has_more = row_count > query.limit as usize;
         for row in rows.into_iter().take(query.limit as usize) {
             let id: String = row.get(0);
+            let prepare_text: String = row
+                .try_get::<_, Option<String>>(2)?
+                .ok_or(PgError::SourceDivergence)?;
             let prepare: PrepareDeliveryIntegration =
-                serde_json::from_value(row.get(2)).map_err(|_| PgError::SourceDivergence)?;
+                serde_json::from_str(&prepare_text).map_err(|_| PgError::SourceDivergence)?;
+            let request_text: String = row
+                .try_get::<_, Option<String>>(3)?
+                .ok_or(PgError::SourceDivergence)?;
             let request: awr_team::delivery::IntegrationRequest =
-                serde_json::from_value(row.get(3)).map_err(|_| PgError::SourceDivergence)?;
-            let candidate: DeliveryCandidate = serde_json::from_value(
-                row.try_get::<_, Option<Value>>(4)?
-                    .ok_or(PgError::SourceDivergence)?,
-            )
-            .map_err(|_| PgError::SourceDivergence)?;
+                serde_json::from_str(&request_text).map_err(|_| PgError::SourceDivergence)?;
+            let candidate_text: String = row
+                .try_get::<_, Option<String>>(4)?
+                .ok_or(PgError::SourceDivergence)?;
+            let candidate: DeliveryCandidate =
+                serde_json::from_str(&candidate_text).map_err(|_| PgError::SourceDivergence)?;
             DeliveryRecord::Candidate(candidate.clone())
                 .validate()
                 .map_err(|_| PgError::SourceDivergence)?;

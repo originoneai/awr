@@ -321,6 +321,10 @@ impl ReviewStore {
             )
             .await?
             .get(0);
+        let agent_policy = policy == AGENT_REVIEW_POLICY || policy == simulated_member::POLICY;
+        if has_active_selection && agent_policy && evidence.execution_id.is_none() {
+            return Err(PgError::EvidenceInvalid);
+        }
         if has_active_selection || evidence.payload.get("delivery_candidate_digest").is_some() {
             let exec_epoch: Option<String> = if let Some(eid) = evidence.execution_id.as_deref() {
                 tx.query_opt(
@@ -358,6 +362,16 @@ impl ReviewStore {
         if !author_exists {
             return Err(PgError::Forbidden);
         }
+        let author_ids = [author_actor_id.to_owned()];
+        let resolved_author = resolve_person_ids(&tx, tenant_id, project_id, &author_ids).await?;
+        let author_person_pin = match resolved_author.get(author_actor_id) {
+            Some(entry) if !entry.has_conflicting_bindings() && !entry.bindings.is_empty() => {
+                resolve_person_id(&tx, tenant_id, project_id, author_actor_id)
+                    .await
+                    .ok()
+            }
+            _ => None,
+        };
         invalidate_open_rounds(&tx, tenant_id, project_id, work_id, &evidence.digest).await?;
         let round_index: i32 = tx
             .query_one(
@@ -371,8 +385,8 @@ impl ReviewStore {
         tx.execute(
             "INSERT INTO awr_team.review_rounds(
                 tenant_id, project_id, id, work_id, round_index, bundle_hash,
-                contract_hash, author_actor_id, state, evidence_id)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open',$9)",
+                contract_hash, author_actor_id, state, author_person_id, evidence_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open',$9,$10)",
             &[
                 &tenant_id,
                 &project_id,
@@ -382,6 +396,7 @@ impl ReviewStore {
                 &evidence.digest,
                 &evidence.contract_hash,
                 &author_actor_id,
+                &author_person_pin,
                 &evidence_id,
             ],
         )
@@ -426,7 +441,7 @@ impl ReviewStore {
             .query_opt(
                 "SELECT work_id, author_actor_id, bundle_hash, state, round_index, contract_hash,
                         evidence_id, execution_id, artifact_digest, execution_result_digest,
-                        governance_binding
+                        governance_binding, author_person_id
                  FROM awr_team.review_rounds
                  WHERE tenant_id=$1 AND project_id=$2 AND id=$3
                  FOR UPDATE",
@@ -446,6 +461,7 @@ impl ReviewStore {
         let round_artifact_digest: Option<String> = row.get(8);
         let round_exec_result_digest: Option<String> = row.get(9);
         let round_governance_binding: Option<String> = row.get(10);
+        let author_person_pin: Option<String> = row.get(11);
         if state != "open" {
             return Err(PgError::ReviewRequired);
         }
@@ -748,9 +764,12 @@ impl ReviewStore {
         // Unbound legacy agents compare by actor id; humans/agents with
         // bindings compare by responsible person (WS-018). Conflicting active
         // bindings never collapse to an unbound fallback to manufacture independence.
-        let author_person = match resolve_person_id(&tx, tenant_id, project_id, &author).await {
-            Ok(person) => person,
-            Err(_) => author.clone(),
+        let author_person = match author_person_pin.clone() {
+            Some(pin) => pin,
+            None => match resolve_person_id(&tx, tenant_id, project_id, &author).await {
+                Ok(person) => person,
+                Err(_) => author.clone(),
+            },
         };
         let reviewer_person =
             resolve_person_id(&tx, tenant_id, project_id, reviewer_actor_id).await?;
@@ -759,7 +778,7 @@ impl ReviewStore {
             tenant_id,
             project_id,
             &author,
-            None,
+            author_person_pin.as_deref(),
             reviewer_actor_id,
             Some(&reviewer_person),
         )
@@ -2916,8 +2935,10 @@ pub(crate) async fn author_matches_or_ambiguous_readonly(
     if reviewer_actor == author_actor {
         return Ok(true);
     }
-    if let Some(pinned) = author_person_pin {
-        return Ok(reviewer_person == Some(pinned));
+    if let Some(pinned) = author_person_pin
+        && reviewer_person == Some(pinned)
+    {
+        return Ok(true);
     }
     let actor_ids = [author_actor.to_owned()];
     let resolved = resolve_person_ids(tx, tenant_id, project_id, &actor_ids).await?;

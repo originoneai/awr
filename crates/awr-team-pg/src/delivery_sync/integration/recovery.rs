@@ -38,6 +38,7 @@ impl DeliverySyncStore {
                        =(s.tenant_id,s.project_id,s.scope_id,s.work_id,s.source_snapshot_id)
                        AND oc.contract_hash=wc.contract_hash)))
               AND s.ownership_version=o.ownership_version
+              AND ($5 = '' OR cl.coordinator_epoch = $5)
               AND c.body_json->'binding'->>'contract_hash'=wc.contract_hash
               AND i.request_json#>>'{prepare,candidate_digest}'=s.binding_digest
               AND i.request_json#>>'{prepare,selection_version}'=s.selection_version::text
@@ -53,6 +54,7 @@ impl DeliverySyncStore {
                 OR f.envelope_json#>'{record,data,result_revision}'<>f.envelope_json#>'{record,data,binding,target,precondition,revision}'),false),i.work_id
         FROM awr_team.delivery_integration_intents i
         LEFT JOIN awr_team.delivery_selections s ON (s.tenant_id,s.project_id,s.work_id)=(i.tenant_id,i.project_id,i.work_id) AND s.scope_id='main'
+        LEFT JOIN awr_team.claims cl ON (cl.tenant_id,cl.project_id,cl.id)=(s.tenant_id,s.project_id,s.claim_id)
         LEFT JOIN awr_team.delivery_candidates c ON (c.tenant_id,c.project_id,c.binding_digest)=(s.tenant_id,s.project_id,s.binding_digest)
         LEFT JOIN awr_team.workstream_snapshot_ownership o ON (o.tenant_id,o.project_id,o.work_id,o.scope_id)=(s.tenant_id,s.project_id,s.work_id,s.scope_id) AND o.snapshot_id=$4
         LEFT JOIN awr_team.work_contracts wc ON (wc.tenant_id,wc.project_id,wc.work_id,wc.scope_id,wc.snapshot_id)=(o.tenant_id,o.project_id,o.work_id,o.scope_id,o.snapshot_id)
@@ -124,12 +126,35 @@ impl DeliverySyncStore {
                       AND jsonb_typeof(f.envelope_json#>'{record,data,result_revision}')='object'
                       AND (f.envelope_json#>>'{record,data,binding,target,precondition,kind}'='missing'
                         OR f.envelope_json#>'{record,data,result_revision}'<>f.envelope_json#>'{record,data,binding,target,precondition,revision}'),false),
-                    f.envelope_json::text,f.inbox_id,s.binding_digest,c.body_json,
+                    f.envelope_json::text,f.inbox_id,s.binding_digest,c.body_json::text,
                     i.id,
                     i.request_json#>>'{prepare,read_set,coordinator_epoch}',
                     COALESCE(p.coordinator_epoch, ''),
                     COALESCE(x.created_at >= i.dispatched_at AND di.recorded_at >= i.dispatched_at, FALSE),
-                    COALESCE(x.connector_version::text = i.request_json#>>'{prepare,connector_version}', FALSE)
+                    COALESCE(
+                        di.state = 'applied'
+                        AND di.connector_id = i.connector_id
+                        AND i.request_json#>>'{prepare,connector_id}' = i.connector_id
+                        AND i.request_json#>>'{prepare,connector_id}' = i.eligibility_json->>'connector_id'
+                        AND i.request_json#>>'{prepare,connector_version}' = i.eligibility_json->>'connector_version'
+                        AND i.request_json#>>'{prepare,candidate_digest}' = i.eligibility_json->>'candidate_digest'
+                        AND i.request_json#>>'{prepare,selection_version}' = i.eligibility_json->>'selection_version'
+                        AND i.request_json#>>'{prepare,read_set,authority_version}' = i.eligibility_json#>>'{read_set,authority_version}'
+                        AND COALESCE(i.request_json#>>'{prepare,read_set,authority_version}', '') <> ''
+                        AND i.request_json#>>'{prepare,read_set,source_snapshot_id}' = i.eligibility_json#>>'{read_set,source_snapshot_id}'
+                        AND i.request_json#>>'{prepare,read_set,ownership_version}' = i.eligibility_json#>>'{read_set,ownership_version}'
+                        AND i.request_json#>>'{prepare,read_set,contract_hash}' = i.eligibility_json#>>'{read_set,contract_hash}'
+                        AND i.request_json#>>'{prepare,read_set,coordinator_epoch}' = i.eligibility_json#>>'{read_set,coordinator_epoch}'
+                        AND i.request_json#>>'{prepare,read_set,work_id}' = i.eligibility_json#>>'{read_set,work_id}'
+                        AND i.request_json#>>'{prepare,read_set,workstream_id}' = i.eligibility_json#>>'{read_set,workstream_id}'
+                        AND x.connector_version::text = i.request_json#>>'{prepare,connector_version}'
+                        AND x.binding_digest = s.binding_digest
+                        AND x.selection_version = s.selection_version
+                        AND x.source_snapshot_id = s.source_snapshot_id
+                        AND x.ownership_version = s.ownership_version
+                        AND x.coordinator_epoch = i.request_json#>>'{prepare,read_set,coordinator_epoch}',
+                        FALSE
+                    )
                  FROM awr_team.delivery_integration_intents i
                  JOIN awr_team.projects p ON (p.tenant_id,p.id)=(i.tenant_id,i.project_id)
                  JOIN awr_team.delivery_selections s ON (s.tenant_id,s.project_id,s.work_id)=(i.tenant_id,i.project_id,i.work_id) AND s.scope_id='main'
@@ -157,7 +182,9 @@ impl DeliverySyncStore {
                 let fact_env_text: Option<String> = row.get(3);
                 let fact_inbox: Option<String> = row.get(4);
                 let binding_digest: String = row.get(5);
-                let candidate_json: Value = row.get(6);
+                let candidate_text: String = row.get(6);
+                let candidate_json: Value =
+                    serde_json::from_str(&candidate_text).map_err(|_| PgError::SourceDivergence)?;
                 let intent_id: String = row.get(7);
                 let intent_epoch: Option<String> = row.get(8);
                 let project_epoch: String = row.get(9);

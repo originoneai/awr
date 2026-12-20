@@ -128,14 +128,29 @@ pub(super) async fn latest_receipt(
     project: &str,
     execution: &str,
 ) -> PgResult<Option<Value>> {
-    Ok(tx.query_opt("SELECT id,receipt_kind,digest,payload_json FROM awr_team.execution_receipts
+    let Some(r) = tx
+        .query_opt(
+            "SELECT id,receipt_kind,digest,payload_json::text FROM awr_team.execution_receipts
         WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
-        ORDER BY (CASE WHEN payload_json->>'execution_version' ~ '^[0-9]{1,18}$'
+        ORDER BY (CASE WHEN payload_json->>'execution_version' ~ '^[1-9][0-9]{0,17}$'
                        THEN (payload_json->>'execution_version')::bigint
                        ELSE NULL END) DESC NULLS LAST,
                  created_at DESC, id DESC LIMIT 1",
-        &[&tenant,&project,&execution]).await?.map(|r| json!({"receipt_id":r.get::<_,String>(0),
-            "receipt_kind":r.get::<_,String>(1),"digest":r.get::<_,String>(2),"payload":r.get::<_,Value>(3)})))
+            &[&tenant, &project, &execution],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let payload_text: String = r.get(3);
+    let payload: Value =
+        serde_json::from_str(&payload_text).map_err(|_| PgError::SourceDivergence)?;
+    Ok(Some(json!({
+        "receipt_id": r.get::<_, String>(0),
+        "receipt_kind": r.get::<_, String>(1),
+        "digest": r.get::<_, String>(2),
+        "payload": payload,
+    })))
 }
 
 #[allow(clippy::too_many_arguments)]

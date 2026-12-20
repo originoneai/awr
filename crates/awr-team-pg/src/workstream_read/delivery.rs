@@ -29,10 +29,19 @@ pub(super) async fn read(
         "delivery.neutral.outcome" => {
             let _ = work_binding(tx, tenant, project, auth, work).await?;
             let request_id = q.request_id.as_deref().ok_or(PgError::Forbidden)?;
-            let row = tx.query_opt("SELECT result_json FROM awr_team.delivery_sync_requests
+            let row = tx.query_opt("SELECT result_json::text FROM awr_team.delivery_sync_requests
                 WHERE tenant_id=$1 AND project_id=$2 AND actor_id=$3 AND client_id=$4 AND request_id=$5",
                 &[&tenant,&project,&auth.actor_id,&auth.client_id,&request_id]).await?;
-            let receipt = row.map(|row| row.get::<_, Value>(0));
+            let receipt = match row {
+                Some(row) => {
+                    let text: String = row.get(0);
+                    Some(
+                        serde_json::from_str::<Value>(&text)
+                            .map_err(|_| PgError::SourceDivergence)?,
+                    )
+                }
+                None => None,
+            };
             if receipt.as_ref().is_some_and(|r| r["work_id"] != work) {
                 return Err(PgError::Forbidden);
             }

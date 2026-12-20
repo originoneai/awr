@@ -71,13 +71,20 @@ async fn load(
 ) -> PgResult<Intent> {
     identity(id)?;
     let row = tx.query_opt(
-        "SELECT request_json,eligibility_digest,issuer_credential_id,issuer_secret_hash,issuer_authority_binding,
+        "SELECT request_json::text,eligibility_digest,issuer_credential_id,issuer_secret_hash,issuer_authority_binding,
                 state,lease_id,lease_actor_id,lease_client_id,lease_authority_binding,
-                COALESCE(lease_expires_at>clock_timestamp(),false),dispatch_receipt_json
+                COALESCE(lease_expires_at>clock_timestamp(),false),dispatch_receipt_json::text
          FROM awr_team.delivery_integration_intents WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND work_id=$4 FOR UPDATE",
         &[&tenant,&project,&id,&work],
     ).await?.ok_or(PgError::Forbidden)?;
-    let value: Value = row.get(0);
+    let req_text: String = row.get(0);
+    let value: Value = serde_json::from_str(&req_text).map_err(|_| PgError::SourceDivergence)?;
+    let dispatch_receipt = match row.get::<_, Option<String>>(11) {
+        Some(text) => {
+            Some(serde_json::from_str::<Value>(&text).map_err(|_| PgError::SourceDivergence)?)
+        }
+        None => None,
+    };
     Ok(Intent {
         prepare: serde_json::from_value(value["prepare"].clone())
             .map_err(|_| PgError::SourceDivergence)?,
@@ -95,7 +102,7 @@ async fn load(
         lease_client: row.get(8),
         lease_binding: row.get(9),
         lease_live: row.get(10),
-        dispatch_receipt: row.get(11),
+        dispatch_receipt,
     })
 }
 
@@ -736,7 +743,7 @@ impl DeliverySyncStore {
         let mut extra_ws_ids = vec![set.workstream_id];
         if let Some(intent_row) = tx
             .query_opt(
-                "SELECT request_json FROM awr_team.delivery_integration_intents
+                "SELECT request_json::text FROM awr_team.delivery_integration_intents
                  WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND work_id=$4",
                 &[
                     &tenant,
@@ -746,16 +753,22 @@ impl DeliverySyncStore {
                 ],
             )
             .await?
-            && let Some(prepare_val) = intent_row.get::<_, Value>(0).get("prepare").cloned()
-            && let Ok(prepare) = serde_json::from_value::<PrepareDeliveryIntegration>(prepare_val)
         {
-            let prep_ws = prepare.read_set.workstream_id;
-            if !extra_ws_ids.contains(&prep_ws) {
-                extra_ws_ids.push(prep_ws);
-            }
-            let prep_ws_str = prep_ws.to_string();
-            if !ws_targets.contains(&prep_ws_str) {
-                ws_targets.push(prep_ws_str);
+            let req_text: String = intent_row.get(0);
+            let req_val: Value =
+                serde_json::from_str(&req_text).map_err(|_| PgError::SourceDivergence)?;
+            if let Some(prepare_val) = req_val.get("prepare").cloned()
+                && let Ok(prepare) =
+                    serde_json::from_value::<PrepareDeliveryIntegration>(prepare_val)
+            {
+                let prep_ws = prepare.read_set.workstream_id;
+                if !extra_ws_ids.contains(&prep_ws) {
+                    extra_ws_ids.push(prep_ws);
+                }
+                let prep_ws_str = prep_ws.to_string();
+                if !ws_targets.contains(&prep_ws_str) {
+                    ws_targets.push(prep_ws_str);
+                }
             }
         }
         if let Some(cat_row) = tx
@@ -971,13 +984,19 @@ impl DeliverySyncStore {
         if !matches!(intent.state.as_str(), "dispatched" | "unknown") {
             return Err(PgError::RecoveryBlocked);
         }
-        let row = tx.query_opt("SELECT f.envelope_json::text,i.connector_id,x.binding_digest,x.connector_version,i.id
+        let row = tx.query_opt("SELECT f.envelope_json::text,i.connector_id,x.binding_digest,x.connector_version,i.id,
+                i.state,x.selection_version,x.source_snapshot_id,x.ownership_version,x.coordinator_epoch
             FROM awr_team.delivery_facts f JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
             JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
             JOIN awr_team.delivery_integration_intents d ON d.tenant_id=f.tenant_id AND d.project_id=f.project_id AND d.id=$4
             WHERE f.tenant_id=$1 AND f.project_id=$2 AND f.id=$3 AND x.created_at>=d.dispatched_at AND i.recorded_at>=d.dispatched_at",
             &[&tenant,&project,&request.fact_id,&request.integration_id]).await?.ok_or(PgError::EvidenceInvalid)?;
         let env_text: String = row.get(0);
+        let inbox_state: String = row.get(5);
+        let insp_selection_version: i64 = row.get(6);
+        let insp_snapshot: String = row.get(7);
+        let insp_ownership: i64 = row.get(8);
+        let insp_epoch: String = row.get(9);
         let envelope: DeliveryEnvelope =
             serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
         envelope.validate().map_err(|_| PgError::EvidenceInvalid)?;
@@ -1008,14 +1027,23 @@ impl DeliverySyncStore {
             },
         )
         .await?;
-        let current = match revalidate(&tx, tenant, project, &intent).await {
-            Ok(_) => {
-                connector.version == version(&intent.prepare.connector_version)?
-                    && row.get::<_, i64>(3) == connector.version
+        let inspection_matches_intent = inbox_state == "applied"
+            && version(&intent.prepare.selection_version).ok() == Some(insp_selection_version)
+            && insp_snapshot == intent.prepare.read_set.source_snapshot_id
+            && version(&intent.prepare.read_set.ownership_version).ok() == Some(insp_ownership)
+            && insp_epoch == intent.prepare.read_set.coordinator_epoch;
+        let current = if inspection_matches_intent {
+            match revalidate(&tx, tenant, project, &intent).await {
+                Ok(_) => {
+                    connector.version == version(&intent.prepare.connector_version)?
+                        && row.get::<_, i64>(3) == connector.version
+                }
+                Err(PgError::Db(e)) => return Err(PgError::Db(e)),
+                Err(PgError::Pool(e)) => return Err(PgError::Pool(e)),
+                Err(_) => false,
             }
-            Err(PgError::Db(e)) => return Err(PgError::Db(e)),
-            Err(PgError::Pool(e)) => return Err(PgError::Pool(e)),
-            Err(_) => false,
+        } else {
+            false
         };
         let (state, terminal) = match observation.outcome {
             IntegrationOutcome::Applied => ("confirmed", true),
@@ -1163,12 +1191,22 @@ impl DeliverySyncStore {
             Some(binding.workstream_id),
             Some(work),
         )?;
-        let row = tx.query_opt("SELECT state,request_json,eligibility_digest,lease_id,lease_expires_at::text,dispatched_at::text,
-            dispatch_receipt_json,confirmation_fact_id,confirmation_current,eligibility_json FROM awr_team.delivery_integration_intents
+        let row = tx.query_opt("SELECT state,request_json::text,eligibility_digest,lease_id,lease_expires_at::text,dispatched_at::text,
+            dispatch_receipt_json::text,confirmation_fact_id,confirmation_current,eligibility_json::text FROM awr_team.delivery_integration_intents
             WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND work_id=$4",
             &[&tenant,&project,&id,&work]).await?.ok_or(PgError::Forbidden)?;
-        let stored: Value = row.get(1);
-        let eligibility_json: Value = row.get(9);
+        let stored_text: String = row.get(1);
+        let stored: Value =
+            serde_json::from_str(&stored_text).map_err(|_| PgError::SourceDivergence)?;
+        let dispatch_receipt = match row.get::<_, Option<String>>(6) {
+            Some(text) => {
+                Some(serde_json::from_str::<Value>(&text).map_err(|_| PgError::SourceDivergence)?)
+            }
+            None => None,
+        };
+        let eligibility_text: String = row.get(9);
+        let eligibility_json: Value =
+            serde_json::from_str(&eligibility_text).map_err(|_| PgError::SourceDivergence)?;
         let prepare: PrepareDeliveryIntegration = serde_json::from_value(stored["prepare"].clone())
             .map_err(|_| PgError::SourceDivergence)?;
         let scope_paths: Vec<String> = match eligibility_json.get("scope_paths") {
@@ -1197,17 +1235,19 @@ impl DeliverySyncStore {
                 .transpose()?
                 .unwrap_or_default(),
         };
-        let candidate: Value = tx
+        let candidate_text: String = tx
             .query_one(
-                "SELECT body_json FROM awr_team.delivery_candidates
+                "SELECT body_json::text FROM awr_team.delivery_candidates
             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND binding_digest=$4",
                 &[&tenant, &project, &work, &prepare.candidate_digest],
             )
             .await?
             .get(0);
+        let candidate: Value =
+            serde_json::from_str(&candidate_text).map_err(|_| PgError::SourceDivergence)?;
         let state: String = row.get(0);
         let confirmation = if let Some(fact) = row.get::<_, Option<String>>(7) {
-            let proof = tx.query_opt("SELECT f.envelope_json::text,i.receipt_json,x.connector_version,
+            let proof = tx.query_opt("SELECT f.envelope_json::text,i.receipt_json::text,x.connector_version,
                 x.binding_digest,x.id,i.id FROM awr_team.delivery_facts f
                 JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
                 JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
@@ -1218,6 +1258,9 @@ impl DeliverySyncStore {
             let env_text: String = proof.get(0);
             let envelope: Value =
                 serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
+            let inbox_receipt_text: String = proof.get(1);
+            let inbox_receipt: Value =
+                serde_json::from_str(&inbox_receipt_text).map_err(|_| PgError::SourceDivergence)?;
             let reference = envelope["record"]["data"]["external_reference"]
                 .as_str()
                 .ok_or(PgError::SourceDivergence)?;
@@ -1225,7 +1268,7 @@ impl DeliverySyncStore {
                 content::details(tx, tenant, project, &proof.get::<_, String>(5), reference)
                     .await?;
             json!({"fact_id":fact,"envelope":envelope,
-                "receipt":proof.get::<_,Value>(1),"connector_version":proof.get::<_,i64>(2).to_string(),
+                "receipt":inbox_receipt,"connector_version":proof.get::<_,i64>(2).to_string(),
                 "candidate_digest":proof.get::<_,String>(3),"inspection_id":proof.get::<_,String>(4),
                 "content_proof_facts":content_facts})
         } else {
@@ -1255,7 +1298,7 @@ impl DeliverySyncStore {
         };
         let receipt = json!({"integration_id":id,"state":state,"integration_request":stored["request"],
             "eligibility_digest":row.get::<_,String>(2),"lease_id":row.get::<_,Option<String>>(3),"lease_expires_at":row.get::<_,Option<String>>(4),
-            "dispatched_at":row.get::<_,Option<String>>(5),"dispatch_receipt":row.get::<_,Option<Value>>(6),
+            "dispatched_at":row.get::<_,Option<String>>(5),"dispatch_receipt":dispatch_receipt,
             "confirmation_fact_id":row.get::<_,Option<String>>(7),"confirmation_current":row.get::<_,Option<bool>>(8),
             "confirmation":confirmation,
             "current_binding":current["current_binding"],

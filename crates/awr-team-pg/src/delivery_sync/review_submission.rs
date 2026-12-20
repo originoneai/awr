@@ -338,9 +338,10 @@ pub(crate) async fn inspect(
     } else if ev_exec_id.is_some() {
         ev_exec_epoch.as_deref().filter(|s| !s.is_empty()) == Some(auth.epoch.as_str())
     } else {
-        let event_epoch: Option<String> = tx
+        let event_epoch: Option<(Option<String>, bool)> = tx
             .query_opt(
-                "SELECT payload_json->>'coordinator_epoch'
+                "SELECT payload_json->>'coordinator_epoch',
+                        jsonb_typeof(payload_json->'coordinator_epoch') = 'string'
                  FROM awr_team.events
                  WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
                    AND event_type='evidence.recorded'
@@ -352,9 +353,11 @@ pub(crate) async fn inspect(
                 &[&tenant, &project, &work, &ev_id],
             )
             .await?
-            .and_then(|r| r.get::<_, Option<String>>(0))
-            .filter(|s| !s.is_empty());
-        event_epoch.as_deref() == Some(auth.epoch.as_str())
+            .map(|r| (r.get::<_, Option<String>>(0), r.get::<_, bool>(1)));
+        match event_epoch {
+            Some((Some(ep), true)) if !ep.is_empty() => ep == auth.epoch,
+            _ => false,
+        }
     };
     let current = if let Some((_, digest, source, owner, fence, _)) = &selected {
         let epoch_current: bool = tx.query_one(

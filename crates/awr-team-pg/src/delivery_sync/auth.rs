@@ -252,7 +252,7 @@ pub(super) async fn replay<T: Serialize>(
     )?;
     let row = tx
         .query_opt(
-            "SELECT request_hash,result_json FROM awr_team.delivery_sync_requests
+            "SELECT request_hash,result_json::text FROM awr_team.delivery_sync_requests
         WHERE tenant_id=$1 AND project_id=$2 AND actor_id=$3 AND client_id=$4 AND request_id=$5",
             &[
                 &tenant,
@@ -267,7 +267,9 @@ pub(super) async fn replay<T: Serialize>(
         if row.get::<_, String>(0) != request_hash {
             return Err(PgError::IdempotencyConflict);
         }
-        let mut result: Value = row.get(1);
+        let result_text: String = row.get(1);
+        let mut result: Value =
+            serde_json::from_str(&result_text).map_err(|_| PgError::SourceDivergence)?;
         result["replayed"] = json!(true);
         return Ok((request_hash, Some(result)));
     }

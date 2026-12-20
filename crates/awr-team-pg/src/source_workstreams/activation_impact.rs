@@ -295,9 +295,9 @@ pub(super) async fn require_settled(
             return Err(PgError::RecoveryBlocked);
         }
         let receipt = tx.query_opt(
-            "SELECT receipt_kind,digest,payload_json,reporter_actor_id FROM awr_team.execution_receipts
+            "SELECT receipt_kind,digest,payload_json::text,reporter_actor_id FROM awr_team.execution_receipts
              WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
-             ORDER BY (CASE WHEN payload_json->>'execution_version' ~ '^[0-9]{1,18}$'
+             ORDER BY (CASE WHEN payload_json->>'execution_version' ~ '^[1-9][0-9]{0,17}$'
                             THEN (payload_json->>'execution_version')::bigint
                             ELSE NULL END) DESC NULLS LAST,
                       created_at DESC, id DESC LIMIT 1",
@@ -305,7 +305,9 @@ pub(super) async fn require_settled(
         ).await?.ok_or(PgError::RecoveryBlocked)?;
         let kind: String = receipt.get(0);
         let hash: String = receipt.get(1);
-        let payload: Value = receipt.get(2);
+        let payload_text: String = receipt.get(2);
+        let payload: Value =
+            serde_json::from_str(&payload_text).map_err(|_| PgError::RecoveryBlocked)?;
         if awr_team::request_hash(&payload).map_err(|_| PgError::EvidenceInvalid)? != hash
             || !bound_terminal_receipt(&run, &payload, &kind)
         {

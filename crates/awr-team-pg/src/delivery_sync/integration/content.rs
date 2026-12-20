@@ -16,7 +16,7 @@ async fn contract_allows_operator_integration(
 ) -> PgResult<bool> {
     let row = tx
         .query_opt(
-            "SELECT c.contract_json
+            "SELECT c.contract_json::text, c.contract_hash
              FROM awr_team.work_contracts c
              JOIN awr_team.projects p
                ON p.tenant_id = c.tenant_id AND p.id = c.project_id
@@ -29,8 +29,15 @@ async fn contract_allows_operator_integration(
     let Some(row) = row else {
         return Ok(false);
     };
+    let contract_text: String = row.get(0);
+    let contract_hash: String = row.get(1);
     let contract: awr_team::WorkContract =
-        serde_json::from_value(row.get(0)).map_err(|_| PgError::SourceDivergence)?;
+        serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
+    if contract.work_id.as_str() != work_id
+        || contract.hash().map_err(|_| PgError::SourceDivergence)? != contract_hash
+    {
+        return Err(PgError::SourceDivergence);
+    }
     Ok(eligibility::contract_allows_operator_recorded_integration(
         &contract,
     ))

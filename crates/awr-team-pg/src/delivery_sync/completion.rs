@@ -280,6 +280,8 @@ pub(crate) async fn artifact_refs(
                  WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
                    AND event_type = 'evidence.recorded'
                    AND payload_json ? 'coordinator_epoch'
+                   AND jsonb_typeof(payload_json->'coordinator_epoch') = 'string'
+                   AND COALESCE(payload_json->>'coordinator_epoch', '') <> ''
                  ORDER BY project_revision ASC, event_index ASC",
                 &[&tenant, &project, &binding.work_id.as_str()],
             )

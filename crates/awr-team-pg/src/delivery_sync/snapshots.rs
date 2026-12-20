@@ -67,7 +67,7 @@ pub(super) async fn selection(
     project: &str,
     work: &str,
 ) -> PgResult<Option<(DeliveryCandidate, String, String, i64, bool, i64)>> {
-    let row = tx.query_opt("SELECT c.body_json,s.binding_digest,s.source_snapshot_id,s.ownership_version,
+    let row = tx.query_opt("SELECT c.body_json::text,s.binding_digest,s.source_snapshot_id,s.ownership_version,
         COALESCE(w.last_fence=s.fence, FALSE)
           AND COALESCE(p.coordinator_epoch='' OR cl.coordinator_epoch=p.coordinator_epoch, FALSE),
         s.selection_version FROM awr_team.delivery_selections s
@@ -78,8 +78,9 @@ pub(super) async fn selection(
         WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.scope_id='main' AND s.work_id=$3",
         &[&tenant,&project,&work]).await?;
     row.map(|r| {
+        let body_text: String = r.get(0);
         Ok((
-            serde_json::from_value(r.get(0)).map_err(|_| PgError::SourceDivergence)?,
+            serde_json::from_str(&body_text).map_err(|_| PgError::SourceDivergence)?,
             r.get(1),
             r.get(2),
             r.get(3),
@@ -368,23 +369,30 @@ impl DeliverySyncStore {
         )?;
         let row = tx
             .query_one(
-                "SELECT contract_hash,contract_json->'verification_requirements'
+                "SELECT contract_hash, contract_json::text, contract_json->'verification_requirements'
             FROM awr_team.work_contracts WHERE tenant_id=$1 AND project_id=$2
             AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
                 &[&tenant, &project, &auth.snapshot, &work],
             )
             .await?;
         let contract: String = row.get(0);
-        let checks: Value = row.get(1);
-        let selected = selection(tx, tenant, project, work).await?;
-        let current = selected
-            .as_ref()
-            .is_some_and(|(candidate, _, snapshot, owner, fence, _)| {
-                *snapshot == auth.snapshot
-                    && *owner == ownership
-                    && *fence
-                    && candidate.binding.contract_hash == contract
+        let contract_text: String = row.get(1);
+        let contract_body_valid = serde_json::from_str::<awr_team::WorkContract>(&contract_text)
+            .ok()
+            .is_some_and(|c| {
+                c.work_id.as_str() == work && c.hash().ok().as_deref() == Some(contract.as_str())
             });
+        let checks: Value = row.get(2);
+        let selected = selection(tx, tenant, project, work).await?;
+        let current = contract_body_valid
+            && selected
+                .as_ref()
+                .is_some_and(|(candidate, _, snapshot, owner, fence, _)| {
+                    *snapshot == auth.snapshot
+                        && *owner == ownership
+                        && *fence
+                        && candidate.binding.contract_hash == contract
+                });
         let (connectors, truncated) = submission_connectors(
             tx,
             tenant,
@@ -421,9 +429,18 @@ impl DeliverySyncStore {
             Some(work),
         )?;
         let selected = selection(tx, tenant, project, work).await?;
-        let current_contract: String = tx.query_one("SELECT contract_hash FROM awr_team.work_contracts
+        let contract_row = tx.query_one("SELECT contract_hash, contract_json::text FROM awr_team.work_contracts
             WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
-            &[&tenant,&project,&auth.snapshot,&work]).await?.get(0);
+            &[&tenant,&project,&auth.snapshot,&work]).await?;
+        let current_contract: String = contract_row.get(0);
+        let current_contract_text: String = contract_row.get(1);
+        let contract_body_valid =
+            serde_json::from_str::<awr_team::WorkContract>(&current_contract_text)
+                .ok()
+                .is_some_and(|c| {
+                    c.work_id.as_str() == work
+                        && c.hash().ok().as_deref() == Some(current_contract.as_str())
+                });
         // A delivered work keeps the delivery it recorded under an earlier snapshot while its
         // contract is unchanged; a work in flight needs the current snapshot.
         let selected_snapshot = selected.as_ref().map(|s| s.2.clone());
@@ -441,14 +458,15 @@ impl DeliverySyncStore {
             }
             None => false,
         };
-        let selected_current = snapshot_current
+        let selected_current = contract_body_valid
+            && snapshot_current
             && selected.as_ref().is_some_and(|(c, _, _, o, f, _)| {
                 *o == ownership && *f && c.binding.contract_hash == current_contract
             });
         let mut facts = Vec::new();
-        let rows = tx.query("SELECT f.envelope_json::text,f.id,i.receipt_json,x.binding_digest,x.source_snapshot_id,
+        let rows = tx.query("SELECT f.envelope_json::text,f.id,i.receipt_json::text,x.binding_digest,x.source_snapshot_id,
             x.ownership_version,x.coordinator_epoch,c.version=x.connector_version AND c.enabled AND c.coordinator_epoch=x.coordinator_epoch,x.selection_version,
-            i.state='applied'
+            i.state='applied',c.fact_source,f.slot
             FROM awr_team.delivery_fact_heads h JOIN awr_team.delivery_facts f ON f.tenant_id=h.tenant_id AND f.project_id=h.project_id AND f.id=h.fact_id
             JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
             JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
@@ -458,10 +476,32 @@ impl DeliverySyncStore {
         let facts_truncated = rows.len() > 32;
         for row in rows.into_iter().take(32) {
             let env_text: String = row.get(0);
+            let receipt_text: String = row.get(2);
+            let receipt = serde_json::from_str::<Value>(&receipt_text)
+                .unwrap_or_else(|_| json!({"invalid_receipt":true}));
             let inbox_applied: bool = row.get(9);
+            let connector_fact_source: String = row.get(10);
+            let fact_slot: String = row.get(11);
             match serde_json::from_str::<DeliveryEnvelope>(&env_text) {
                 Ok(envelope) => {
+                    let record_matches_connector_and_slot = match &envelope.record {
+                        awr_team::delivery::DeliveryRecord::Verification(v) => {
+                            v.provenance.source.as_str() == connector_fact_source
+                                && awr_team::request_hash(&json!(["verification", &v.check]))
+                                    .ok()
+                                    .as_deref()
+                                    == Some(fact_slot.as_str())
+                        }
+                        awr_team::delivery::DeliveryRecord::IntegrationObservation(o) => {
+                            o.provenance.source.as_str() == connector_fact_source
+                        }
+                        awr_team::delivery::DeliveryRecord::IntegrationContentProof(p) => {
+                            p.provenance.source.as_str() == connector_fact_source
+                        }
+                        _ => true,
+                    };
                     let envelope_valid = envelope.validate().is_ok()
+                        && record_matches_connector_and_slot
                         && selected
                             .as_ref()
                             .is_none_or(|s| envelope.record.validate_against(&s.0.binding).is_ok());
@@ -480,21 +520,29 @@ impl DeliverySyncStore {
                             .is_some_and(|s| s.5 == row.get::<_, i64>(8));
                     facts.push(
                         json!({"fact_id":row.get::<_,String>(1),"current":is_current,
-                        "observation":inbox::summary(&envelope),"receipt":row.get::<_,Value>(2)}),
+                        "observation":inbox::summary(&envelope),"receipt":receipt}),
                     );
                 }
                 Err(_) => {
                     facts.push(json!({"fact_id":row.get::<_,String>(1),"current":false,
-                        "observation":{"invalid_envelope":true},"receipt":row.get::<_,Value>(2)}));
+                        "observation":{"invalid_envelope":true},"receipt":receipt}));
                 }
             }
         }
-        let rows = tx.query("SELECT i.receipt_json FROM awr_team.delivery_inbox i JOIN awr_team.delivery_connectors c
+        let rows = tx.query("SELECT i.receipt_json::text FROM awr_team.delivery_inbox i JOIN awr_team.delivery_connectors c
             ON c.tenant_id=i.tenant_id AND c.project_id=i.project_id AND c.id=i.connector_id
             WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.work_id=$3 ORDER BY i.recorded_at DESC,i.id DESC LIMIT 33",
             &[&tenant,&project,&work]).await?;
         let history_truncated = rows.len() > 32;
-        let history: Vec<Value> = rows.into_iter().take(32).map(|r| r.get(0)).collect();
+        let history: Vec<Value> = rows
+            .into_iter()
+            .take(32)
+            .map(|r| {
+                let text: String = r.get(0);
+                serde_json::from_str::<Value>(&text)
+                    .unwrap_or_else(|_| json!({"invalid_receipt":true}))
+            })
+            .collect();
         // Work-scoped descriptions let supervisors obtain integration preconditions.
         // They reveal no credential or principal and grant no worker capability.
         let (connectors, connectors_truncated) = submission_connectors(
