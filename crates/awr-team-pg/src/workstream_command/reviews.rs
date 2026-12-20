@@ -2002,6 +2002,10 @@ async fn complete(
             &command.work_id,
             contract,
             contract_hash,
+            execution_result_digest
+                .as_deref()
+                .or(output_digest.as_deref()),
+            execution_id.as_deref(),
         )
         .await?
         {
@@ -2052,6 +2056,19 @@ async fn complete(
                 command,
                 &exec,
                 output_digest.as_deref(),
+            )
+            .await?;
+        } else {
+            let exec_epoch: Option<String> = exec.get(14);
+            crate::delivery_releases::DeliveryReleaseStore::validate_evidence_against_active_selection_in_tx(
+                tx,
+                tenant,
+                project,
+                &command.work_id,
+                contract_hash,
+                &a.evidence_id,
+                &payload,
+                exec_epoch.as_deref(),
             )
             .await?;
         }

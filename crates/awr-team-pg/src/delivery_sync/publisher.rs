@@ -351,6 +351,7 @@ async fn completion_reference(
             artifact_id: Some(&artifact_id),
             output_digest: output.as_deref(),
         },
+        None,
     )
     .await?;
     Ok(DeliveryCompletionReference {

@@ -732,30 +732,23 @@ impl DeliveryReleaseStore {
     }
 
     /// Validate an evidence payload and execution epoch against any active
-    /// `delivery_selections` + `delivery_candidates` binding for `work_id`.
-    /// Used by legacy `ReviewStore::complete` so stale/rotated selections,
-    /// cross-epoch executions on re-selected candidates, and contradictory
-    /// declared candidate fields fail closed consistently with the projection.
+    /// Validate an evidence row against the active `delivery_selections` +
+    /// `delivery_candidates` binding (when present) and the current project
+    /// `coordinator_epoch` (both selected and unselected).
+    /// Used by legacy `ReviewStore::complete` and non-agent completion/admission
+    /// gates so stale/rotated selections, prior-epoch executions/events, and
+    /// contradictory declared candidate fields fail closed consistently.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn validate_evidence_against_active_selection_in_tx(
         tx: &Transaction<'_>,
         tenant_id: &str,
         project_id: &str,
         work_id: &str,
         contract_hash: &str,
+        evidence_id: &str,
         payload: &Value,
         exec_epoch: Option<&str>,
     ) -> PgResult<()> {
-        let Some(sel) =
-            load_active_selection(tx, tenant_id, project_id, work_id, contract_hash).await?
-        else {
-            return Ok(());
-        };
-        if !sel.is_current {
-            return Err(PgError::PreconditionsChanged);
-        }
-        if !evidence_payload_matches_candidate(payload, &sel.candidate, &sel.binding_digest) {
-            return Err(PgError::EvidenceInvalid);
-        }
         let current_epoch: String = tx
             .query_opt(
                 "SELECT coordinator_epoch FROM awr_team.projects
@@ -765,12 +758,56 @@ impl DeliveryReleaseStore {
             .await?
             .map(|r| r.get(0))
             .unwrap_or_default();
-        if !current_epoch.is_empty() && exec_epoch != Some(current_epoch.as_str()) {
-            return Err(PgError::EvidenceInvalid);
+        let exec_epoch = exec_epoch.filter(|s| !s.is_empty());
+        if let Some(sel) =
+            load_active_selection(tx, tenant_id, project_id, work_id, contract_hash).await?
+        {
+            if !sel.is_current {
+                return Err(PgError::PreconditionsChanged);
+            }
+            if !evidence_payload_matches_candidate(payload, &sel.candidate, &sel.binding_digest) {
+                return Err(PgError::EvidenceInvalid);
+            }
+            if !current_epoch.is_empty() && exec_epoch != Some(current_epoch.as_str()) {
+                return Err(PgError::EvidenceInvalid);
+            }
+            return Ok(());
+        }
+        // Unselected work: known execution epoch takes precedence over the
+        // `evidence.recorded` event epoch; reject any known stale origin while
+        // preserving genuinely untagged legacy records.
+        if !current_epoch.is_empty() {
+            if let Some(ep) = exec_epoch {
+                if ep != current_epoch.as_str() {
+                    return Err(PgError::EvidenceInvalid);
+                }
+            } else {
+                let event_epoch: Option<String> = tx
+                    .query_opt(
+                        "SELECT payload_json->>'coordinator_epoch'
+                         FROM awr_team.events
+                         WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
+                           AND event_type = 'evidence.recorded'
+                           AND payload_json->>'evidence_id' = $4
+                           AND payload_json ? 'coordinator_epoch'
+                         ORDER BY project_revision DESC, event_index DESC
+                         LIMIT 1",
+                        &[&tenant_id, &project_id, &work_id, &evidence_id],
+                    )
+                    .await?
+                    .and_then(|r| r.get::<_, Option<String>>(0))
+                    .filter(|s| !s.is_empty());
+                if let Some(ep) = event_epoch.as_deref()
+                    && ep != current_epoch.as_str()
+                {
+                    return Err(PgError::EvidenceInvalid);
+                }
+            }
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn has_unrecovered_verification_failure_with_contract_in_tx(
         tx: &Transaction<'_>,
         tenant_id: &str,
@@ -778,6 +815,8 @@ impl DeliveryReleaseStore {
         work_id: &str,
         contract: &WorkContract,
         contract_hash: &str,
+        target_artifact_digest: Option<&str>,
+        target_execution_id: Option<&str>,
     ) -> PgResult<bool> {
         let current_epoch: String = tx
             .query_opt(
@@ -790,8 +829,17 @@ impl DeliveryReleaseStore {
             .unwrap_or_default();
         let selected =
             load_active_selection(tx, tenant_id, project_id, work_id, contract_hash).await?;
-        let implemented =
-            project_implemented(tx, tenant_id, project_id, work_id, contract_hash).await?;
+        let (eval_artifact_digest, eval_execution_id) =
+            if target_artifact_digest.is_some() || target_execution_id.is_some() {
+                (
+                    target_artifact_digest.map(str::to_owned),
+                    target_execution_id.map(str::to_owned),
+                )
+            } else {
+                let implemented =
+                    project_implemented(tx, tenant_id, project_id, work_id, contract_hash).await?;
+                (implemented.artifact_digest, implemented.execution_id)
+            };
         let (verified, has_non_passing_required_rerun) = project_verified_detailed(
             tx,
             tenant_id,
@@ -801,8 +849,8 @@ impl DeliveryReleaseStore {
             contract_hash,
             &current_epoch,
             selected.as_ref(),
-            implemented.artifact_digest.as_deref(),
-            implemented.execution_id.as_deref(),
+            eval_artifact_digest.as_deref(),
+            eval_execution_id.as_deref(),
         )
         .await?;
         Ok(verified.status == VerifiedFactStatus::Failed || has_non_passing_required_rerun)
@@ -811,6 +859,7 @@ impl DeliveryReleaseStore {
     /// Legacy-compatible entry point for `ReviewStore::complete`, where the
     /// loaded contract JSON may include an injected `contract_hash` field or
     /// minimal legacy schema fields.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn has_unrecovered_verification_failure_for_raw_contract_in_tx(
         tx: &Transaction<'_>,
         tenant_id: &str,
@@ -818,6 +867,8 @@ impl DeliveryReleaseStore {
         work_id: &str,
         raw_contract_json: &Value,
         contract_hash: &str,
+        target_artifact_digest: Option<&str>,
+        target_execution_id: Option<&str>,
     ) -> PgResult<bool> {
         let mut cleaned = raw_contract_json.clone();
         if let Some(obj) = cleaned.as_object_mut() {
@@ -872,6 +923,8 @@ impl DeliveryReleaseStore {
             work_id,
             &contract,
             contract_hash,
+            target_artifact_digest,
+            target_execution_id,
         )
         .await
     }
@@ -931,6 +984,7 @@ impl DeliveryReleaseStore {
             project_id,
             work_id,
             &contract_hash,
+            &current_epoch,
             selected.as_ref(),
         )
         .await?;
@@ -1686,12 +1740,11 @@ fn record_latest_outcome(
     check: &str,
     candidate: ObservedCheckOutcome,
 ) {
-    let trimmed = check.trim();
-    if trimmed.is_empty() {
+    if check.trim().is_empty() {
         return;
     }
     outcomes
-        .entry(trimmed.to_owned())
+        .entry(check.to_owned())
         .or_default()
         .record(candidate);
 }
@@ -1716,33 +1769,61 @@ fn extract_check_names(payload: &Value, array_field: &str) -> Vec<String> {
 /// Extract failed check names from `payload["failed_checks"]`, supporting both
 /// plain string items (e.g. `"report"`) and structured objects (e.g.
 /// `{"check": "report", "reason": "..."}`). Returns `(named_checks, has_unstructured)`
-/// where `has_unstructured` is `true` if any non-blank element lacks a check name.
+/// where `has_unstructured` is `true` if any non-blank array element lacks a check
+/// name or if `failed_checks` is a malformed non-null non-array collection.
 fn extract_failed_checks(payload: &Value) -> (Vec<String>, bool) {
     let mut names = Vec::new();
     let mut has_unstructured = false;
-    if let Some(checks) = payload.get("failed_checks").and_then(Value::as_array) {
-        for item in checks {
-            if let Some(s) = item.as_str() {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() && !names.iter().any(|existing| existing == trimmed) {
-                    names.push(trimmed.to_owned());
-                }
-            } else if let Some(obj) = item.as_object() {
-                let extracted = ["check", "name", "id"]
-                    .into_iter()
-                    .find_map(|key| obj.get(key).and_then(Value::as_str))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(name) = extracted {
-                    if !names.iter().any(|existing| existing == name) {
-                        names.push(name.to_owned());
+    let Some(raw) = payload.get("failed_checks") else {
+        return (names, has_unstructured);
+    };
+    match raw {
+        Value::Null => {}
+        Value::Array(checks) => {
+            for item in checks {
+                if let Some(s) = item.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && !names.iter().any(|existing| existing == trimmed) {
+                        names.push(trimmed.to_owned());
+                    }
+                } else if let Some(obj) = item.as_object() {
+                    let extracted = ["check", "name", "id"]
+                        .into_iter()
+                        .find_map(|key| obj.get(key).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(name) = extracted {
+                        if !names.iter().any(|existing| existing == name) {
+                            names.push(name.to_owned());
+                        }
+                    } else {
+                        has_unstructured = true;
                     }
                 } else {
                     has_unstructured = true;
                 }
-            } else {
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                names.push(trimmed.to_owned());
                 has_unstructured = true;
             }
+        }
+        Value::Object(obj) => {
+            let extracted = ["check", "name", "id"]
+                .into_iter()
+                .find_map(|key| obj.get(key).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(name) = extracted {
+                names.push(name.to_owned());
+            }
+            has_unstructured = true;
+        }
+        Value::Bool(_) | Value::Number(_) => {
+            has_unstructured = true;
         }
     }
     (names, has_unstructured)
@@ -1790,20 +1871,15 @@ fn source_revision_matches(
 }
 
 /// Returns `true` when an evidence payload explicitly declares verification
-/// failure — either via `"passed": false` or via a non-empty `"failed_checks"`
-/// array (even when `"passed"` is omitted, null, or inconsistently `true`).
+/// failure — either via `"passed": false` or via a non-empty / malformed
+/// `"failed_checks"` value (even when `"passed"` is omitted, null, or
+/// inconsistently `true`).
 pub(crate) fn evidence_payload_declares_failure(payload: &Value) -> bool {
     if payload.get("passed").and_then(Value::as_bool) == Some(false) {
         return true;
     }
-    payload
-        .get("failed_checks")
-        .and_then(Value::as_array)
-        .is_some_and(|checks| {
-            checks
-                .iter()
-                .any(|item| item.as_str().map_or(true, |s| !s.trim().is_empty()))
-        })
+    let (named, has_unstructured) = extract_failed_checks(payload);
+    !named.is_empty() || has_unstructured
 }
 
 /// Shared strict check verifying that an evidence payload binds positively to
@@ -2040,8 +2116,11 @@ async fn project_verified_detailed(
     let mut any_stale = false;
 
     // Query ALL applied verification observations in `delivery_facts` (not just
-    // the overwritten single head row in `delivery_fact_heads`) so an earlier
-    // adapter failure is never erased by a newer `running` or `unknown` rerun.
+    // the overwritten single head row in `delivery_fact_heads`) in ascending
+    // monotonic generation order per connector so:
+    // 1. an earlier adapter failure is never erased by a newer `running`/`unknown` rerun, and
+    // 2. a receipt-clock backward step within a connector can never let an older
+    //    generation override a higher generation head.
     let fact_rows = tx
         .query(
             "SELECT f.envelope_json, (extract(epoch FROM i.recorded_at) * 1000000)::bigint,
@@ -2049,7 +2128,8 @@ async fn project_verified_detailed(
                     x.binding_digest, x.selection_version, x.connector_version,
                     dc.enabled, dc.version, dc.fact_source,
                     x.source_snapshot_id, x.ownership_version,
-                    x.coordinator_epoch, dc.coordinator_epoch
+                    x.coordinator_epoch, dc.coordinator_epoch,
+                    dc.id
              FROM awr_team.delivery_facts f
              JOIN awr_team.delivery_inbox i
                ON i.tenant_id = f.tenant_id AND i.project_id = f.project_id AND i.id = f.inbox_id
@@ -2060,10 +2140,13 @@ async fn project_verified_detailed(
              WHERE f.tenant_id = $1 AND f.project_id = $2 AND dc.work_id = $3
                AND i.state = 'applied'
                AND f.envelope_json->'record'->>'kind' = 'verification'
-             ORDER BY x.generation DESC, i.recorded_at DESC, f.slot ASC, f.id DESC",
+             ORDER BY dc.id ASC, x.generation ASC, i.recorded_at ASC, f.slot ASC, f.id ASC",
             &[&tenant_id, &project_id, &work_id],
         )
         .await?;
+    let mut connector_monotonic_us: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    let mut adapter_runs: Vec<(i64, i64, String, VerificationRunSummary)> = Vec::new();
     for row in fact_rows {
         let envelope_val: Value = row.get(0);
         let recorded_at_us: i64 = row.get(1);
@@ -2079,6 +2162,7 @@ async fn project_verified_detailed(
         let inspection_ownership_version: i64 = row.get(11);
         let inspection_epoch: String = row.get(12);
         let connector_epoch: String = row.get(13);
+        let connector_id: String = row.get(14);
         if let Ok(envelope) = serde_json::from_value::<DeliveryEnvelope>(envelope_val)
             && let DeliveryRecord::Verification(run) = &envelope.record
         {
@@ -2115,31 +2199,53 @@ async fn project_verified_detailed(
             };
             if connector_current && run.binding.contract_hash == contract_hash && selection_current
             {
+                let effective_us = {
+                    let entry = connector_monotonic_us
+                        .entry(connector_id)
+                        .or_insert(recorded_at_us);
+                    if recorded_at_us > *entry {
+                        *entry = recorded_at_us;
+                    }
+                    *entry
+                };
                 record_latest_outcome(
                     &mut latest_check_outcomes,
                     &run.check,
                     ObservedCheckOutcome {
-                        recorded_at_us,
+                        recorded_at_us: effective_us,
                         generation,
-                        record_id: fact_id,
+                        record_id: fact_id.clone(),
                         outcome,
                     },
                 );
-                runs.push(VerificationRunSummary {
-                    check: run.check.clone(),
-                    run_id: run.run_id.clone(),
-                    outcome: outcome.to_owned(),
-                    input_digest: run
-                        .binding
-                        .source_revision
-                        .as_ref()
-                        .map(|r| r.value.clone()),
-                    source: run.provenance.source.as_str().to_owned(),
-                });
+                adapter_runs.push((
+                    generation,
+                    effective_us,
+                    fact_id,
+                    VerificationRunSummary {
+                        check: run.check.clone(),
+                        run_id: run.run_id.clone(),
+                        outcome: outcome.to_owned(),
+                        input_digest: run
+                            .binding
+                            .source_revision
+                            .as_ref()
+                            .map(|r| r.value.clone()),
+                        source: run.provenance.source.as_str().to_owned(),
+                    },
+                ));
             } else {
                 any_stale = true;
             }
         }
+    }
+    adapter_runs.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    for (_, _, _, summary) in adapter_runs {
+        runs.push(summary);
     }
 
     // Resolve originating coordinator epochs recorded on `evidence.recorded`
@@ -2154,7 +2260,8 @@ async fn project_verified_detailed(
              FROM awr_team.events
              WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
                AND event_type = 'evidence.recorded'
-               AND payload_json ? 'coordinator_epoch'",
+               AND payload_json ? 'coordinator_epoch'
+             ORDER BY project_revision ASC, event_index ASC",
                 &[&tenant_id, &project_id, &work_id],
             )
             .await?
@@ -2162,7 +2269,7 @@ async fn project_verified_detailed(
             .filter_map(|r| {
                 let eid: Option<String> = r.get(0);
                 let ep: Option<String> = r.get(1);
-                eid.zip(ep)
+                eid.zip(ep).filter(|(_, ep)| !ep.is_empty())
             })
             .collect()
         };
@@ -2234,26 +2341,45 @@ async fn project_verified_detailed(
         }
         // Distinguish the declared deliverable digest (`execution_result_digest` /
         // `payload_json->>'output_digest'`) from an auxiliary attachment hash (`output_digest`).
+        // A failure report that positively identifies the active selected candidate
+        // (either targeting a digest in the selected manifest, or omitting optional
+        // output/execution identifiers) is never dropped by a different unreviewed execution.
+        let declares_failure = evidence_payload_declares_failure(&payload);
+        let manifest_matches = |digest: &str| {
+            selected.is_some_and(|sel| {
+                sel.candidate
+                    .manifest
+                    .entries
+                    .iter()
+                    .any(|entry| entry.sha256 == digest)
+            })
+        };
         let declared_deliverable_digest = execution_result_digest
             .as_deref()
             .or_else(|| payload.get("output_digest").and_then(Value::as_str));
         if let Some(expected_digest) = current_artifact_digest {
+            let expected_in_manifest = manifest_matches(expected_digest);
             if let Some(declared) = declared_deliverable_digest {
-                if declared != expected_digest {
+                if declared != expected_digest
+                    && !(!expected_in_manifest && declares_failure && manifest_matches(declared))
+                {
                     any_stale = true;
                     continue;
                 }
             } else if let Some(att_digest) = output_digest.as_deref() {
                 let bound_to_current_exec = current_execution_id.is_some()
                     && ev_execution_id.as_deref() == current_execution_id;
-                if att_digest != expected_digest && !bound_to_current_exec {
+                if att_digest != expected_digest
+                    && !bound_to_current_exec
+                    && !(!expected_in_manifest && declares_failure && manifest_matches(att_digest))
+                {
                     any_stale = true;
                     continue;
                 }
             } else {
                 let bound_to_current_exec = current_execution_id.is_some()
                     && ev_execution_id.as_deref() == current_execution_id;
-                if !bound_to_current_exec {
+                if !bound_to_current_exec && !(selected.is_some() && declares_failure) {
                     any_stale = true;
                     continue;
                 }
@@ -2720,6 +2846,7 @@ async fn project_approved(
     project_id: &str,
     work_id: &str,
     contract_hash: &str,
+    current_epoch: &str,
     selected: Option<&ActiveCandidateSelection>,
 ) -> PgResult<ApprovedFact> {
     let round = tx
@@ -2748,13 +2875,64 @@ async fn project_approved(
     let round_evidence_id: Option<String> = round.get(4);
     let round_bundle_hash: String = round.get(5);
 
+    let evidence_event_epochs: std::collections::HashMap<String, String> =
+        if current_epoch.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            tx.query(
+                "SELECT payload_json->>'evidence_id', payload_json->>'coordinator_epoch'
+                 FROM awr_team.events
+                 WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
+                   AND event_type = 'evidence.recorded'
+                   AND payload_json ? 'coordinator_epoch'
+                 ORDER BY project_revision ASC, event_index ASC",
+                &[&tenant_id, &project_id, &work_id],
+            )
+            .await?
+            .into_iter()
+            .filter_map(|r| {
+                let eid: Option<String> = r.get(0);
+                let ep: Option<String> = r.get(1);
+                eid.zip(ep).filter(|(_, ep)| !ep.is_empty())
+            })
+            .collect()
+        };
+    let approved_evidence_epoch_valid =
+        |ev_id: &str, ev_exec_id: Option<&str>, exec_epoch: Option<&str>| -> bool {
+            if current_epoch.is_empty() {
+                return true;
+            }
+            let exec_epoch = exec_epoch.filter(|s| !s.is_empty());
+            let event_epoch = evidence_event_epochs.get(ev_id).map(String::as_str);
+            if selected.is_some() {
+                // Mirror completion validation: execution-bound reviewed evidence
+                // on a selected candidate must carry a matching execution epoch
+                // (never letting an event fallback credit an untagged execution).
+                if ev_exec_id.is_some() {
+                    exec_epoch == Some(current_epoch)
+                } else {
+                    event_epoch == Some(current_epoch)
+                }
+            } else if let Some(ep) = exec_epoch {
+                ep == current_epoch
+            } else if let Some(ep) = event_epoch {
+                ep == current_epoch
+            } else {
+                true
+            }
+        };
+
     let mut evidence_invalidated = selected.is_some_and(|sel| !sel.is_current);
     if let Some(eid) = round_evidence_id.as_deref() {
         let ev_row = tx
             .query_opt(
-                "SELECT status, revoked_at IS NOT NULL, payload_json
-                 FROM awr_team.evidence
-                 WHERE tenant_id = $1 AND project_id = $2 AND id = $3",
+                "SELECT e.status, e.revoked_at IS NOT NULL, e.payload_json,
+                        e.execution_id, ex.coordinator_epoch
+                 FROM awr_team.evidence e
+                 LEFT JOIN awr_team.executions ex
+                   ON ex.tenant_id = e.tenant_id AND ex.project_id = e.project_id
+                  AND ex.id = e.execution_id
+                 WHERE e.tenant_id = $1 AND e.project_id = $2 AND e.id = $3",
                 &[&tenant_id, &project_id, &eid],
             )
             .await?;
@@ -2764,11 +2942,19 @@ async fn project_approved(
                 let ev_status: String = row.get(0);
                 let ev_revoked: bool = row.get(1);
                 let ev_payload: Value = row.get(2);
+                let ev_exec_id: Option<String> = row.get(3);
+                let exec_epoch: Option<String> = row.get(4);
                 if ev_status != "active" || ev_revoked {
                     evidence_invalidated = true;
                 } else if let Some(sel) = selected
                     && !evidence_matches_selected(&ev_payload, sel)
                 {
+                    evidence_invalidated = true;
+                } else if !approved_evidence_epoch_valid(
+                    eid,
+                    ev_exec_id.as_deref(),
+                    exec_epoch.as_deref(),
+                ) {
                     evidence_invalidated = true;
                 }
             }
@@ -2777,26 +2963,38 @@ async fn project_approved(
         // Legacy ReviewStore rounds bind by `bundle_hash` with `evidence_id = NULL`.
         // Verify that no matching evidence row has been revoked and that, when
         // matching rows exist or an active candidate selection is present, an active
-        // row still satisfies the current candidate binding.
+        // row still satisfies the current candidate binding and epoch origin.
         let bundle_rows = tx
             .query(
-                "SELECT status, revoked_at IS NOT NULL, payload_json
-                 FROM awr_team.evidence
-                 WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
-                   AND digest = $4",
+                "SELECT e.id, e.status, e.revoked_at IS NOT NULL, e.payload_json,
+                        e.execution_id, ex.coordinator_epoch
+                 FROM awr_team.evidence e
+                 LEFT JOIN awr_team.executions ex
+                   ON ex.tenant_id = e.tenant_id AND ex.project_id = e.project_id
+                  AND ex.id = e.execution_id
+                 WHERE e.tenant_id = $1 AND e.project_id = $2 AND e.work_id = $3
+                   AND e.digest = $4",
                 &[&tenant_id, &project_id, &work_id, &round_bundle_hash],
             )
             .await?;
         let any_revoked = bundle_rows
             .iter()
-            .any(|r| r.get::<_, String>(0) != "active" || r.get::<_, bool>(1));
+            .any(|r| r.get::<_, String>(1) != "active" || r.get::<_, bool>(2));
         let any_active_valid = bundle_rows.iter().any(|r| {
-            let active = r.get::<_, String>(0) == "active" && !r.get::<_, bool>(1);
+            let ev_id: String = r.get(0);
+            let active = r.get::<_, String>(1) == "active" && !r.get::<_, bool>(2);
             if !active {
                 return false;
             }
+            let payload: Value = r.get(3);
+            let ev_exec_id: Option<String> = r.get(4);
+            let exec_epoch: Option<String> = r.get(5);
+            if !approved_evidence_epoch_valid(&ev_id, ev_exec_id.as_deref(), exec_epoch.as_deref())
+            {
+                return false;
+            }
             match selected {
-                Some(sel) => evidence_matches_selected(&r.get::<_, Value>(2), sel),
+                Some(sel) => evidence_matches_selected(&payload, sel),
                 None => true,
             }
         });

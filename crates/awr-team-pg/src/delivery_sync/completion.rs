@@ -71,7 +71,16 @@ pub(crate) async fn bind_new_receipt(
         &set.contract_hash,
     )
     .await?;
-    verify_artifacts(tx, tenant, project, &candidate, &selected, evidence).await?;
+    verify_artifacts(
+        tx,
+        tenant,
+        project,
+        &candidate,
+        &selected,
+        evidence,
+        Some(auth.epoch.as_str()),
+    )
+    .await?;
     Ok(Some(selected))
 }
 
@@ -184,10 +193,19 @@ pub(super) async fn verify_artifacts(
     candidate: &DeliveryCandidate,
     selected: &str,
     evidence: AcceptedEvidence<'_>,
+    required_epoch: Option<&str>,
 ) -> PgResult<()> {
-    artifact_refs(tx, tenant, project, candidate, selected, evidence)
-        .await
-        .map(|_| ())
+    artifact_refs(
+        tx,
+        tenant,
+        project,
+        candidate,
+        selected,
+        evidence,
+        required_epoch,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// The same exact-byte checks serve completion and review content discovery.
@@ -199,6 +217,7 @@ pub(crate) async fn artifact_refs(
     candidate: &DeliveryCandidate,
     selected: &str,
     evidence: AcceptedEvidence<'_>,
+    required_epoch: Option<&str>,
 ) -> PgResult<Vec<Value>> {
     DeliveryRecord::Candidate(candidate.clone())
         .validate()
@@ -252,14 +271,41 @@ pub(crate) async fn artifact_refs(
             pinned: (entry.sha256 == primary_digest).then_some(primary),
         });
     }
+    let required_epoch = required_epoch.filter(|s| !s.is_empty());
+    let evidence_event_epochs: std::collections::HashMap<String, String> =
+        if required_epoch.is_some() {
+            tx.query(
+                "SELECT payload_json->>'evidence_id', payload_json->>'coordinator_epoch'
+                 FROM awr_team.events
+                 WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
+                   AND event_type = 'evidence.recorded'
+                   AND payload_json ? 'coordinator_epoch'
+                 ORDER BY project_revision ASC, event_index ASC",
+                &[&tenant, &project, &binding.work_id.as_str()],
+            )
+            .await?
+            .into_iter()
+            .filter_map(|r| {
+                let eid: Option<String> = r.get(0);
+                let ep: Option<String> = r.get(1);
+                eid.zip(ep).filter(|(_, ep)| !ep.is_empty())
+            })
+            .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
     let mut references = Vec::with_capacity(targets.len());
     for target in targets {
         let rows = tx
             .query(
                 "SELECT a.sha256,a.byte_length,a.state,a.content,e.digest,e.input_digest,
-                     e.output_digest,e.execution_result_digest,e.payload_json,a.id
-             FROM awr_team.artifacts a JOIN awr_team.evidence e
+                     e.output_digest,e.execution_result_digest,e.payload_json,a.id,
+                     e.id,e.execution_id,ex.coordinator_epoch
+             FROM awr_team.artifacts a
+             JOIN awr_team.evidence e
                ON e.tenant_id=a.tenant_id AND e.project_id=a.project_id AND e.artifact_id=a.id
+             LEFT JOIN awr_team.executions ex
+               ON ex.tenant_id=e.tenant_id AND ex.project_id=e.project_id AND ex.id=e.execution_id
              WHERE a.tenant_id=$1 AND a.project_id=$2 AND e.work_id=$3 AND e.contract_hash=$4
                AND a.sha256=$5 AND ($6::text IS NULL OR a.id=$6)
                AND e.status='active' AND e.revoked_at IS NULL
@@ -285,6 +331,19 @@ pub(crate) async fn artifact_refs(
             let output: Option<String> = row.get(6);
             let result: Option<String> = row.get(7);
             let payload: Value = row.get(8);
+            let ev_id: String = row.get(10);
+            let ev_exec_id: Option<String> = row.get(11);
+            let exec_epoch: Option<String> = row.get(12);
+            if let Some(req_epoch) = required_epoch {
+                let epoch_ok = if ev_exec_id.is_some() {
+                    exec_epoch.as_deref() == Some(req_epoch)
+                } else {
+                    evidence_event_epochs.get(&ev_id).map(String::as_str) == Some(req_epoch)
+                };
+                if !epoch_ok {
+                    continue;
+                }
+            }
             if row.get::<_, String>(2) != "finalized"
                 || bytes.len() > crate::WorkstreamQuery::MAX_ARTIFACT_BYTES
                 || row.get::<_, String>(0) != target.sha256

@@ -713,6 +713,11 @@ impl ReviewStore {
                 work_id,
                 &contract,
                 &evidence.contract_hash,
+                evidence
+                    .execution_result_digest
+                    .as_deref()
+                    .or(evidence.output_digest.as_deref()),
+                evidence.execution_id.as_deref(),
             )
             .await?
             {
@@ -745,6 +750,7 @@ impl ReviewStore {
                 project_id,
                 work_id,
                 &evidence.contract_hash,
+                evidence_id,
                 &evidence.payload,
                 exec_epoch.as_deref(),
             )

@@ -371,6 +371,7 @@ pub(crate) async fn inspect(
                 artifact_id: artifact.as_deref(),
                 output_digest: output.as_deref(),
             },
+            current.then_some(auth.epoch.as_str()),
         )
         .await
         {

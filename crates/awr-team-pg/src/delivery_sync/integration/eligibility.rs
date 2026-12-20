@@ -168,6 +168,7 @@ pub(super) async fn resolve(
             artifact_id: Some(&artifact_id),
             output_digest: output.as_deref(),
         },
+        Some(auth.epoch.as_str()),
     )
     .await?;
     let artifacts: Vec<Value> = references
@@ -250,6 +251,18 @@ pub(super) async fn resolve(
         )
         .await?
     } else {
+        let exec_epoch: Option<String> = exec.get("coordinator_epoch");
+        crate::delivery_releases::DeliveryReleaseStore::validate_evidence_against_active_selection_in_tx(
+            tx,
+            tenant,
+            project,
+            &set.work_id,
+            &set.contract_hash,
+            &request.evidence_id,
+            &payload,
+            exec_epoch.as_deref(),
+        )
+        .await?;
         Value::Null
     };
     let round = tx.query_opt(
@@ -393,6 +406,8 @@ pub(super) async fn resolve(
         &set.work_id,
         &contract,
         &set.contract_hash,
+        result.as_deref().or(output.as_deref()),
+        Some(execution_id.as_str()),
     )
     .await?
     {
