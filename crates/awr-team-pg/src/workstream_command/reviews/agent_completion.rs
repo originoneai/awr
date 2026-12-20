@@ -65,10 +65,15 @@ pub(crate) async fn verify_execution_with_context(
     let payload: Value =
         serde_json::from_str(&payload_text).map_err(|_| PgError::EvidenceInvalid)?;
     let workspace_settled = exec.get::<_, bool>("workspace_effects_settled");
+    let canonical_positive_version = |value: &Value| -> Option<i64> {
+        let text = value.as_str()?;
+        executions::settlement::canonical_positive_receipt_version(text)
+    };
     if row.get::<_, String>(1) == "caller_asserted" && workspace_settled {
         if row.get::<_, String>(4) != exec.get::<_, String>("executor_actor_id")
             || awr_team::request_hash(&payload).map_err(|_| PgError::EvidenceInvalid)?
                 != row.get::<_, String>(2)
+            || canonical_positive_version(&payload["execution_version"]).is_none()
         {
             return Err(PgError::EvidenceInvalid);
         }
@@ -108,11 +113,6 @@ pub(crate) async fn verify_execution_with_context(
     let top_payload = cur_payload.clone();
     let mut seen_ids = std::collections::BTreeSet::from([receipt_id.clone()]);
     let expected_exec_epoch = exec.get::<_, Option<String>>("coordinator_epoch");
-    let canonical_positive_version = |value: &Value| -> Option<i64> {
-        let text = value.as_str()?;
-        let number = text.parse::<i64>().ok()?;
-        (number > 0 && number.to_string() == text).then_some(number)
-    };
     let (caller_id, caller) = {
         let mut is_top = true;
         loop {
@@ -218,6 +218,14 @@ pub(crate) async fn verify_execution_with_context(
         || report.get("settlement_policy").is_some()
         || report.get("settlement_scope").is_some()
         || report.get("resource_proof").is_some()
+        || report.get("admission_mode").is_some()
+        || report.get("admission_lease_version").is_some()
+        || report.get("lease_observation").is_some()
+        || report.get("claim_id").is_some()
+        || report.get("fence").is_some()
+        || report.get("execution_id").is_some()
+        || report.get("work_id").is_some()
+        || report.get("session_version").is_some()
         || report
             .get("effects_settled")
             .is_some_and(|v| v != &Value::Bool(false));
@@ -293,6 +301,11 @@ pub(crate) async fn verify_execution_with_context(
             ),
         )
         .await?;
+    } else if let Some(ws_decl) = report.get("workspace_settlement") {
+        if report["terminal_reported"] != true || report["artifact_verified"] != false {
+            return Err(PgError::EvidenceInvalid);
+        }
+        executions::settlement::verify_unsettled_declaration(exec, ws_decl)?;
     }
     let mut binding = json!({"caller_receipt_id":caller_id,"reconcile_receipt_id":receipt_id,
         "executor_client_id":client,"execution_basis":"caller_asserted_reconciled"});

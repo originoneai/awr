@@ -69,7 +69,7 @@ async fn derive_inner(
         }
     }
     let rows = tx.query(
-        "SELECT c.work_id,c.contract_hash,c.contract_json,o.workstream_id,o.ownership_version,
+        "SELECT c.work_id,c.contract_hash,c.contract_json::text,o.workstream_id,o.ownership_version,
                 current.workstream_id AS current_stream,current.ownership_version AS current_ownership,c.definition_state
          FROM awr_team.work_contracts c
          LEFT JOIN awr_team.workstream_snapshot_ownership o
@@ -98,8 +98,9 @@ async fn derive_inner(
     for row in rows {
         let work: String = row.get(0);
         let hash: String = row.get(1);
+        let contract_text: String = row.get(2);
         let contract: WorkContract =
-            serde_json::from_value(row.get(2)).map_err(|_| PgError::SourceDivergence)?;
+            serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
         if contract.work_id.as_str() != work
             || contract.hash().map_err(|_| PgError::SourceDivergence)? != hash
         {
@@ -326,8 +327,14 @@ pub(super) async fn require_settled(
 
 fn positive_decimal(value: &Value) -> Option<i64> {
     let text = value.as_str()?;
-    let number = text.parse::<i64>().ok()?;
-    (number > 0 && number.to_string() == text).then_some(number)
+    if text.is_empty()
+        || text.len() > 18
+        || text.starts_with('0')
+        || !text.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    text.parse::<i64>().ok().filter(|&n| n > 0)
 }
 
 fn required_string_matches(run: &Row, payload: &Value, key: &str, column: &str) -> bool {

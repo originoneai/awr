@@ -563,8 +563,8 @@ pub(crate) async fn verify_receipt_at_version_with_context(
         _ => return Err(PgError::EvidenceInvalid),
     }
     let declaration = &receipt.workspace_settlement;
-    let terminal_version = version(&receipt.execution_version)
-        .map_err(|_| PgError::EvidenceInvalid)?
+    let terminal_version = canonical_positive_receipt_version(&receipt.execution_version)
+        .ok_or(PgError::EvidenceInvalid)?
         .checked_add(1);
     if receipt.outcome != "succeeded"
         || !receipt.terminal_reported
@@ -625,16 +625,16 @@ pub(crate) async fn verify_receipt_at_version_with_context(
     {
         return Err(PgError::EvidenceInvalid);
     }
-    let current: Value = tx
+    let current_text: String = tx
         .query_one(
-            "SELECT contract_json FROM awr_team.work_contracts WHERE tenant_id=$1 AND project_id=$2
+            "SELECT contract_json::text FROM awr_team.work_contracts WHERE tenant_id=$1 AND project_id=$2
          AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
             &[&tenant, &project, &ctx.snapshot_id, &ctx.work_id],
         )
         .await?
         .get(0);
     let contract: awr_team::WorkContract =
-        serde_json::from_value(current).map_err(|_| PgError::EvidenceInvalid)?;
+        serde_json::from_str(&current_text).map_err(|_| PgError::EvidenceInvalid)?;
     let declared: Vec<String> = serde_json::from_value(run.get("declared_scope_json"))
         .map_err(|_| PgError::EvidenceInvalid)?;
     if contract.execution_settlement.as_ref() != Some(&stored)
@@ -663,4 +663,53 @@ pub(crate) async fn verify_receipt_at_version_with_context(
         binding["baseline_transition_provenance"] = provenance;
     }
     Ok(binding)
+}
+
+/// Canonical positive 1–18 digit decimal string matching SQL receipt ordering
+/// (`^[1-9][0-9]{0,17}$`) and source-activation terminal version checks.
+pub(crate) fn canonical_positive_receipt_version(s: &str) -> Option<i64> {
+    if s.is_empty() || s.len() > 18 || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    s.parse::<i64>().ok().filter(|&v| v > 0)
+}
+
+/// Validate a retained `workspace_settlement` declaration stored on an unsettled
+/// caller report (`effects_settled = false`) against the execution's admitted
+/// settlement policy and immutable run identity.
+pub(crate) fn verify_unsettled_declaration(run: &Row, value: &Value) -> PgResult<()> {
+    let declaration: Declaration =
+        serde_json::from_value(value.clone()).map_err(|_| PgError::EvidenceInvalid)?;
+    declaration
+        .validate()
+        .map_err(|_| PgError::EvidenceInvalid)?;
+    let stored = policy(run)
+        .map_err(|_| PgError::EvidenceInvalid)?
+        .ok_or(PgError::EvidenceInvalid)?;
+    if run.get::<_, Option<String>>("admission_mode").as_deref() != Some("caller_managed")
+        || declaration.workspace_id != stored.workspace_id
+        || run.get::<_, Option<String>>("input_digest").as_deref()
+            != Some(declaration.input_digest.as_str())
+        || run.get::<_, Option<String>>("claim_id").as_deref()
+            != Some(declaration.claim_id.as_str())
+        || run.get::<_, i64>("fence")
+            != version(&declaration.expected_fence).map_err(|_| PgError::EvidenceInvalid)?
+        || run
+            .get::<_, Option<i64>>("admission_lease_version")
+            .is_none_or(|admitted| {
+                version(&declaration.expected_lease_version)
+                    .ok()
+                    .is_none_or(|v| v < admitted)
+            })
+        || declaration.executor_stopped.is_none()
+        || declaration.no_external_effects.is_none()
+        || (stored.mode == ExecutionSettlementMode::IndependentWorkspaceV2
+            && run
+                .get::<_, Option<String>>("environment_digest")
+                .is_some_and(|digest| digest != declaration.environment_digest))
+    {
+        return Err(PgError::EvidenceInvalid);
+    }
+    Ok(())
 }

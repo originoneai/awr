@@ -113,7 +113,7 @@ pub(crate) async fn require_contracts(
 ) -> PgResult<()> {
     let definitions = tx
         .query_opt(
-            "SELECT original.contract_json,current.contract_json
+            "SELECT original.contract_json::text,current.contract_json::text
          FROM awr_team.work_contracts original JOIN awr_team.work_contracts current
            ON current.tenant_id=original.tenant_id AND current.project_id=original.project_id
            AND current.scope_id=original.scope_id AND current.work_id=original.work_id
@@ -133,8 +133,9 @@ pub(crate) async fn require_contracts(
         .await?
         .ok_or(PgError::PreconditionsChanged)?;
     for index in [0, 1] {
-        let definition: WorkContract = serde_json::from_value(definitions.get(index))
-            .map_err(|_| PgError::SourceDivergence)?;
+        let text: String = definitions.get(index);
+        let definition: WorkContract =
+            serde_json::from_str(&text).map_err(|_| PgError::SourceDivergence)?;
         if definition.work_id.as_str() != work
             || definition.hash().map_err(|_| PgError::SourceDivergence)? != contract_hash
         {

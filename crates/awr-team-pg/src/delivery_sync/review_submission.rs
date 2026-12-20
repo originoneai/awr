@@ -302,7 +302,7 @@ pub(crate) async fn inspect(
     };
     let candidate_row = tx
         .query_opt(
-            "SELECT body_json FROM awr_team.delivery_candidates
+            "SELECT body_json::text FROM awr_team.delivery_candidates
          WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND binding_digest=$4",
             &[&tenant, &project, &work, &original],
         )
@@ -312,8 +312,9 @@ pub(crate) async fn inspect(
         result["guidance"] = guidance(work, result["reason"].as_str().unwrap());
         return Ok(result);
     };
+    let candidate_text: String = candidate_row.get(0);
     let candidate: DeliveryCandidate =
-        serde_json::from_value(candidate_row.get(0)).map_err(|_| PgError::SourceDivergence)?;
+        serde_json::from_str(&candidate_text).map_err(|_| PgError::SourceDivergence)?;
     if candidate
         .binding
         .digest()

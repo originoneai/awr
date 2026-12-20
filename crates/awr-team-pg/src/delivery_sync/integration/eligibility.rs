@@ -81,12 +81,12 @@ pub(super) async fn resolve(
          WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.id=$3 FOR SHARE OF c,a",
         &[&tenant,&project,&request.connector_id],
     ).await?.ok_or(PgError::Forbidden)?;
-    let value: Value = tx.query_one(
-        "SELECT contract_json FROM awr_team.work_contracts WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
+    let contract_text: String = tx.query_one(
+        "SELECT contract_json::text FROM awr_team.work_contracts WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
         &[&tenant,&project,&auth.snapshot,&set.work_id],
     ).await?.get(0);
     let contract: awr_team::WorkContract =
-        serde_json::from_value(value).map_err(|_| PgError::SourceDivergence)?;
+        serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
     let connector_fact_source: String = connector.get(3);
     let operator_recorded_integration = connector_fact_source == "operator_recorded";
     let allowed_fact_source = connector_fact_source == "adapter_observation"
@@ -373,7 +373,7 @@ pub(super) async fn resolve(
              FROM awr_team.delivery_fact_heads h JOIN awr_team.delivery_facts f ON f.tenant_id=h.tenant_id AND f.project_id=h.project_id AND f.id=h.fact_id
              JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
              JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
-             WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.connector_id=$3 AND h.work_id=$4 AND h.slot=$5 AND i.state='applied'",
+             WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.connector_id=$3 AND h.work_id=$4 AND h.slot=$5 AND f.slot=h.slot AND i.state='applied'",
             &[&tenant,&project,&request.connector_id,&set.work_id,&hash(&json!(["verification",check]))?],
         ).await?.ok_or(PgError::EvidenceInvalid)?;
         let envelope_text: String = row.get(1);

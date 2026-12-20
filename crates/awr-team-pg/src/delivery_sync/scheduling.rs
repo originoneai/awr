@@ -88,15 +88,16 @@ impl DeliverySyncStore {
         )?;
         let row = tx
             .query_opt(
-                "SELECT contract_json,contract_hash FROM awr_team.work_contracts
+                "SELECT contract_json::text,contract_hash FROM awr_team.work_contracts
                 WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
                   AND scope_id='main' AND work_id=$4",
                 &[&tenant, &project, &auth.snapshot, &query.work_id],
             )
             .await?
             .ok_or(PgError::SourceDivergence)?;
+        let contract_text: String = row.get(0);
         let contract: WorkContract =
-            serde_json::from_value(row.get(0)).map_err(|_| PgError::SourceDivergence)?;
+            serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
         let contract_hash: String = row.get(1);
         if contract.work_id.as_str() != query.work_id
             || contract.hash().map_err(|_| PgError::SourceDivergence)? != contract_hash
@@ -319,7 +320,7 @@ impl DeliverySyncStore {
                     )
                 } else {
                     tx.query_opt(
-                        "SELECT contract_json FROM awr_team.work_contracts
+                        "SELECT contract_json::text FROM awr_team.work_contracts
                              WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
                                AND scope_id='main' AND work_id=$4 AND contract_hash=$5",
                         &[
@@ -332,7 +333,8 @@ impl DeliverySyncStore {
                     )
                     .await?
                     .map(|r| {
-                        serde_json::from_value::<WorkContract>(r.get(0))
+                        let text: String = r.get(0);
+                        serde_json::from_str::<WorkContract>(&text)
                             .map(|c| (c.scope_paths, c.logical_resources))
                             .map_err(|_| PgError::SourceDivergence)
                     })

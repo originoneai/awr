@@ -165,9 +165,23 @@ impl DeliverySyncStore {
             return Ok(result);
         }
         auth::require_executor(&tx, tenant, project, &auth, &request).await?;
-        let checks: Vec<String> = serde_json::from_value(tx.query_one("SELECT contract_json->'verification_requirements'
+        let contract_text: String = tx
+            .query_one(
+                "SELECT contract_json::text
             FROM awr_team.work_contracts WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
-            &[&tenant,&project,&auth.snapshot,&set.work_id]).await?.get(0)).map_err(|_| PgError::SourceDivergence)?;
+                &[&tenant, &project, &auth.snapshot, &set.work_id],
+            )
+            .await?
+            .get(0);
+        let contract_val: Value =
+            serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
+        let checks: Vec<String> = serde_json::from_value(
+            contract_val
+                .get("verification_requirements")
+                .cloned()
+                .ok_or(PgError::SourceDivergence)?,
+        )
+        .map_err(|_| PgError::SourceDivergence)?;
         if checks.iter().collect::<std::collections::BTreeSet<_>>()
             != request.candidate.binding.required_checks.iter().collect()
         {
@@ -369,7 +383,7 @@ impl DeliverySyncStore {
         )?;
         let row = tx
             .query_one(
-                "SELECT contract_hash, contract_json::text, contract_json->'verification_requirements'
+                "SELECT contract_hash, contract_json::text
             FROM awr_team.work_contracts WHERE tenant_id=$1 AND project_id=$2
             AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
                 &[&tenant, &project, &auth.snapshot, &work],
@@ -377,12 +391,14 @@ impl DeliverySyncStore {
             .await?;
         let contract: String = row.get(0);
         let contract_text: String = row.get(1);
-        let contract_body_valid = serde_json::from_str::<awr_team::WorkContract>(&contract_text)
-            .ok()
-            .is_some_and(|c| {
-                c.work_id.as_str() == work && c.hash().ok().as_deref() == Some(contract.as_str())
-            });
-        let checks: Value = row.get(2);
+        let parsed_contract = serde_json::from_str::<awr_team::WorkContract>(&contract_text).ok();
+        let contract_body_valid = parsed_contract.as_ref().is_some_and(|c| {
+            c.work_id.as_str() == work && c.hash().ok().as_deref() == Some(contract.as_str())
+        });
+        let checks: Value = parsed_contract
+            .as_ref()
+            .map(|c| json!(c.verification_requirements))
+            .unwrap_or_else(|| json!([]));
         let selected = selection(tx, tenant, project, work).await?;
         let current = contract_body_valid
             && selected
@@ -434,13 +450,12 @@ impl DeliverySyncStore {
             &[&tenant,&project,&auth.snapshot,&work]).await?;
         let current_contract: String = contract_row.get(0);
         let current_contract_text: String = contract_row.get(1);
-        let contract_body_valid =
-            serde_json::from_str::<awr_team::WorkContract>(&current_contract_text)
-                .ok()
-                .is_some_and(|c| {
-                    c.work_id.as_str() == work
-                        && c.hash().ok().as_deref() == Some(current_contract.as_str())
-                });
+        let parsed_contract =
+            serde_json::from_str::<awr_team::WorkContract>(&current_contract_text).ok();
+        let contract_body_valid = parsed_contract.as_ref().is_some_and(|c| {
+            c.work_id.as_str() == work
+                && c.hash().ok().as_deref() == Some(current_contract.as_str())
+        });
         // A delivered work keeps the delivery it recorded under an earlier snapshot while its
         // contract is unchanged; a work in flight needs the current snapshot.
         let selected_snapshot = selected.as_ref().map(|s| s.2.clone());
@@ -466,7 +481,7 @@ impl DeliverySyncStore {
         let mut facts = Vec::new();
         let rows = tx.query("SELECT f.envelope_json::text,f.id,i.receipt_json::text,x.binding_digest,x.source_snapshot_id,
             x.ownership_version,x.coordinator_epoch,c.version=x.connector_version AND c.enabled AND c.coordinator_epoch=x.coordinator_epoch,x.selection_version,
-            i.state='applied',c.fact_source,f.slot
+            i.state='applied',c.fact_source,f.slot,h.slot
             FROM awr_team.delivery_fact_heads h JOIN awr_team.delivery_facts f ON f.tenant_id=h.tenant_id AND f.project_id=h.project_id AND f.id=h.fact_id
             JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
             JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
@@ -482,24 +497,26 @@ impl DeliverySyncStore {
             let inbox_applied: bool = row.get(9);
             let connector_fact_source: String = row.get(10);
             let fact_slot: String = row.get(11);
+            let head_slot: String = row.get(12);
             match serde_json::from_str::<DeliveryEnvelope>(&env_text) {
                 Ok(envelope) => {
-                    let record_matches_connector_and_slot = match &envelope.record {
-                        awr_team::delivery::DeliveryRecord::Verification(v) => {
-                            v.provenance.source.as_str() == connector_fact_source
-                                && awr_team::request_hash(&json!(["verification", &v.check]))
-                                    .ok()
-                                    .as_deref()
-                                    == Some(fact_slot.as_str())
-                        }
-                        awr_team::delivery::DeliveryRecord::IntegrationObservation(o) => {
-                            o.provenance.source.as_str() == connector_fact_source
-                        }
-                        awr_team::delivery::DeliveryRecord::IntegrationContentProof(p) => {
-                            p.provenance.source.as_str() == connector_fact_source
-                        }
-                        _ => true,
-                    };
+                    let record_matches_connector_and_slot = fact_slot == head_slot
+                        && match &envelope.record {
+                            awr_team::delivery::DeliveryRecord::Verification(v) => {
+                                v.provenance.source.as_str() == connector_fact_source
+                                    && awr_team::request_hash(&json!(["verification", &v.check]))
+                                        .ok()
+                                        .as_deref()
+                                        == Some(fact_slot.as_str())
+                            }
+                            awr_team::delivery::DeliveryRecord::IntegrationObservation(o) => {
+                                o.provenance.source.as_str() == connector_fact_source
+                            }
+                            awr_team::delivery::DeliveryRecord::IntegrationContentProof(p) => {
+                                p.provenance.source.as_str() == connector_fact_source
+                            }
+                            _ => true,
+                        };
                     let envelope_valid = envelope.validate().is_ok()
                         && record_matches_connector_and_slot
                         && selected
@@ -586,15 +603,10 @@ impl DeliverySyncStore {
             "op":"delivery.submission.describe","work_id":work});
         route_missing_candidate_guidance(&mut result);
         if result["submission"]["delivery_required"] == true {
-            let checks: Value = tx
-                .query_one(
-                    "SELECT contract_json->'verification_requirements'
-                FROM awr_team.work_contracts WHERE tenant_id=$1 AND project_id=$2
-                AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
-                    &[&tenant, &project, &auth.snapshot, &work],
-                )
-                .await?
-                .get(0);
+            let checks: Value = parsed_contract
+                .as_ref()
+                .map(|c| json!(c.verification_requirements))
+                .unwrap_or_else(|| json!([]));
             result["submission"]["candidate_context"] = super::submission_contract::context(
                 tenant,
                 project,

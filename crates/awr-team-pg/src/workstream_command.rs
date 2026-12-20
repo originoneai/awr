@@ -743,13 +743,16 @@ impl WorkstreamCommandStore {
         }
         let contract: Option<awr_team::WorkContract> = tx
             .query_opt(
-                "SELECT contract_json FROM awr_team.work_contracts
+                "SELECT contract_json::text FROM awr_team.work_contracts
                  WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
                    AND scope_id='main' AND work_id=$4",
                 &[&tenant, &project, &auth.snapshot, &command.work_id],
             )
             .await?
-            .and_then(|row| serde_json::from_value(row.get(0)).ok());
+            .and_then(|row| {
+                let text: String = row.get(0);
+                serde_json::from_str(&text).ok()
+            });
         let stream_id_str = command.workstream_id.to_string();
         let mut ws_targets = vec![stream_id_str.as_str()];
         if let Ok(ws_meta) = auth.catalog.get(command.workstream_id) {
@@ -910,11 +913,12 @@ impl WorkstreamCommandStore {
             &command.op,
             CommandAuthPhase::Effect,
         )?;
-        let stored = tx.query_one("SELECT contract_json,contract_hash FROM awr_team.work_contracts
+        let stored = tx.query_one("SELECT contract_json::text,contract_hash FROM awr_team.work_contracts
             WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
             &[&tenant,&project,&auth.snapshot,&command.work_id]).await?;
+        let contract_text: String = stored.get(0);
         let contract: awr_team::WorkContract =
-            serde_json::from_value(stored.get(0)).map_err(|_| PgError::SourceDivergence)?;
+            serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
         let contract_hash: String = stored.get(1);
         if contract.work_id.as_str() != command.work_id
             || contract.hash().map_err(|_| PgError::SourceDivergence)? != contract_hash

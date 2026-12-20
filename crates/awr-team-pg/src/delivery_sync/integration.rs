@@ -2,7 +2,7 @@
 mod content;
 mod eligibility;
 mod lifecycle;
-mod recovery;
+pub(crate) mod recovery;
 pub(super) use content::current_target_contains;
 
 use super::*;
@@ -131,7 +131,7 @@ pub(super) async fn load_candidate_manifest_paths_in_tx(
 ) -> PgResult<Vec<String>> {
     let row = tx
         .query_opt(
-            "SELECT body_json FROM awr_team.delivery_candidates
+            "SELECT body_json::text FROM awr_team.delivery_candidates
              WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND binding_digest=$4",
             &[&tenant, &project, &work_id, &candidate_digest],
         )
@@ -139,8 +139,9 @@ pub(super) async fn load_candidate_manifest_paths_in_tx(
     let Some(row) = row else {
         return Ok(Vec::new());
     };
+    let body_text: String = row.get(0);
     let candidate: DeliveryCandidate =
-        serde_json::from_value(row.get(0)).map_err(|_| PgError::SourceDivergence)?;
+        serde_json::from_str(&body_text).map_err(|_| PgError::SourceDivergence)?;
     Ok(candidate_manifest_paths(&candidate))
 }
 
@@ -153,7 +154,7 @@ pub(super) async fn load_contract_resources_in_tx(
 ) -> PgResult<(Vec<String>, Vec<awr_team::DeclaredResource>)> {
     let row = tx
         .query_opt(
-            "SELECT contract_json FROM awr_team.work_contracts
+            "SELECT contract_json::text FROM awr_team.work_contracts
              WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
                AND scope_id='main' AND work_id=$4",
             &[&tenant, &project, &snapshot_id, &work_id],
@@ -162,8 +163,9 @@ pub(super) async fn load_contract_resources_in_tx(
     let Some(row) = row else {
         return Ok((Vec::new(), Vec::new()));
     };
+    let contract_text: String = row.get(0);
     let contract: awr_team::WorkContract =
-        serde_json::from_value(row.get(0)).map_err(|_| PgError::SourceDivergence)?;
+        serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
     Ok((contract.scope_paths, contract.logical_resources))
 }
 

@@ -2642,11 +2642,12 @@ fn read_scoped_op<'a>(
                 let mut value =
                     crate::workstream_command::reviews::inspect_delivery(tx, tenant, project, work)
                         .await?;
-                let row = tx.query_one("SELECT contract_json,contract_hash FROM awr_team.work_contracts
+                let row = tx.query_one("SELECT contract_json::text,contract_hash FROM awr_team.work_contracts
                 WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
                 &[&tenant,&project,&auth.snapshot,&work]).await?;
+                let contract_text: String = row.get(0);
                 let contract: WorkContract =
-                    serde_json::from_value(row.get(0)).map_err(|_| PgError::SourceDivergence)?;
+                    serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
                 if contract.work_id.as_str() != work
                     || contract.hash().map_err(|_| PgError::SourceDivergence)?
                         != row.get::<_, String>(1)
@@ -2818,11 +2819,12 @@ fn read_prepare_or_snapshot<'a>(
             .work_item_id
             .as_ref()
             .ok_or_else(|| PgError::Protocol("work required".into()))?;
-        let row = tx.query_one("SELECT contract_json,contract_hash,definition_state,title FROM awr_team.work_contracts
+        let row = tx.query_one("SELECT contract_json::text,contract_hash,definition_state,title FROM awr_team.work_contracts
             WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
             &[&tenant,&project,&auth.snapshot,&work]).await?;
+        let contract_text: String = row.get(0);
         let mut contract: WorkContract =
-            serde_json::from_value(row.get(0)).map_err(|_| PgError::SourceDivergence)?;
+            serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
         let contract_hash: String = row.get(1);
         if contract.work_id.as_str() != work
             || contract.hash().map_err(|_| PgError::SourceDivergence)? != contract_hash

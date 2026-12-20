@@ -108,7 +108,7 @@ pub(super) async fn next(
     let limit = i64::from(q.limit.unwrap_or(20));
     // Definitions can be inactive before any runtime exists. Keep those out of
     // candidate selection; explicit observation remains available.
-    let rows = tx.query("SELECT c.work_id,c.title,c.contract_json,o.workstream_id,r.state,r.recovery_blocked,o.ownership_version,c.definition_state,
+    let rows = tx.query("SELECT c.work_id,c.title,c.contract_json::text,o.workstream_id,r.state,r.recovery_blocked,o.ownership_version,c.definition_state,
           c.contract_hash,r.last_fence,s.status='active' AND r.selected_completion_id IS NULL AS scope_ready,
           EXISTS(SELECT 1 FROM awr_team.snapshot_governance WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3) AS governed
         FROM awr_team.work_contracts c JOIN awr_team.workstream_snapshot_ownership o
@@ -199,8 +199,9 @@ pub(super) async fn next(
     for row in rows.iter().take(limit as usize) {
         let work: String = row.get(0);
         let stream: String = row.get(3);
+        let contract_text: String = row.get(2);
         let contract: WorkContract =
-            serde_json::from_value(row.get(2)).map_err(|_| PgError::SourceDivergence)?;
+            serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
         contract.validate().map_err(|_| PgError::SourceDivergence)?;
         if contract.work_id.as_str() != work
             || contract.hash().map_err(|_| PgError::SourceDivergence)?

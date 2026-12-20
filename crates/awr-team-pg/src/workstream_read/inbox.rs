@@ -93,7 +93,26 @@ pub(super) async fn facts(
             "candidate_digest":r.get::<_,Option<String>>(4),
             "requested_person_id":r.get::<_,Option<String>>(5),"repeated_return":!stale_scope && r.get::<_,bool>(6)});
     }
-    let selected = tx.query_opt("SELECT s.binding_digest,c.body_json,s.selection_version,
+    let contract_body_valid = tx
+        .query_opt(
+            "SELECT contract_json::text, contract_hash FROM awr_team.work_contracts
+             WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
+               AND scope_id='main' AND work_id=$4",
+            &[&tenant, &project, &auth.snapshot, &work],
+        )
+        .await?
+        .is_some_and(|r| {
+            let text: String = r.get(0);
+            let hash: String = r.get(1);
+            hash == contract
+                && serde_json::from_str::<awr_team::WorkContract>(&text)
+                    .ok()
+                    .is_some_and(|c| {
+                        c.work_id.as_str() == work
+                            && c.hash().ok().as_deref() == Some(hash.as_str())
+                    })
+        });
+    let selected = tx.query_opt("SELECT s.binding_digest,c.body_json::text,s.selection_version,
         s.ownership_version=$4 AND w.last_fence=s.fence AND cl.coordinator_epoch=$5,
         s.source_snapshot_id
         FROM awr_team.delivery_selections s JOIN awr_team.delivery_candidates c
@@ -104,8 +123,9 @@ pub(super) async fn facts(
         &[&tenant,&project,&work,&ownership,&auth.epoch]).await?;
     if let Some(s) = selected {
         let digest: String = s.get(0);
+        let body_text: String = s.get(1);
         let candidate: DeliveryCandidate =
-            serde_json::from_value(s.get(1)).map_err(|_| PgError::SourceDivergence)?;
+            serde_json::from_str(&body_text).map_err(|_| PgError::SourceDivergence)?;
         if candidate
             .binding
             .digest()
@@ -124,7 +144,8 @@ pub(super) async fn facts(
         // contract a later activation left alone keeps that selection (its delivery is read
         // under the recorded snapshot); a work still in flight needs the current snapshot.
         let recorded: String = s.get(4);
-        let current = s.get::<_, Option<bool>>(3).unwrap_or(false)
+        let current = contract_body_valid
+            && s.get::<_, Option<bool>>(3).unwrap_or(false)
             && crate::delivery_sync::completion::carried_across_snapshots(
                 tx,
                 tenant,
@@ -199,7 +220,7 @@ pub(super) async fn facts(
                 JOIN awr_team.delivery_inbox i ON (i.tenant_id,i.project_id,i.id)=(f.tenant_id,f.project_id,f.inbox_id)
                 JOIN awr_team.delivery_inspections x ON (x.tenant_id,x.project_id,x.id)=(i.tenant_id,i.project_id,i.inspection_id)
                 JOIN awr_team.delivery_connectors c ON (c.tenant_id,c.project_id,c.id)=(h.tenant_id,h.project_id,h.connector_id)
-                WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND i.state='applied'
+                WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND f.slot=h.slot AND i.state='applied'
                   AND x.binding_digest=$4
                   AND x.selection_version=$5 AND x.source_snapshot_id=$6 AND x.ownership_version=$7
                   AND x.coordinator_epoch=$8 AND c.version=x.connector_version AND c.enabled

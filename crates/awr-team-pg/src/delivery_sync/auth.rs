@@ -105,14 +105,15 @@ async fn admit_authority(
     }
     let row = tx
         .query_opt(
-            "SELECT contract_json,contract_hash FROM awr_team.work_contracts
+            "SELECT contract_json::text,contract_hash FROM awr_team.work_contracts
         WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
             &[&tenant, &project, &auth.snapshot, &set.work_id],
         )
         .await?
         .ok_or(PgError::SourceDivergence)?;
+    let contract_text: String = row.get(0);
     let contract: awr_team::WorkContract =
-        serde_json::from_value(row.get(0)).map_err(|_| PgError::SourceDivergence)?;
+        serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
     let actual: String = row.get(1);
     if contract.work_id.as_str() != set.work_id
         || contract.hash().map_err(|_| PgError::SourceDivergence)? != actual

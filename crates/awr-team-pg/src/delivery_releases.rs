@@ -1570,7 +1570,7 @@ async fn load_contract_for_snapshot(
 ) -> PgResult<Option<(WorkContract, String)>> {
     let Some(row) = tx
         .query_opt(
-            "SELECT contract_json, contract_hash
+            "SELECT contract_json::text, contract_hash
              FROM awr_team.work_contracts
              WHERE tenant_id = $1 AND project_id = $2
                AND snapshot_id = $3 AND scope_id = 'main' AND work_id = $4",
@@ -1580,10 +1580,10 @@ async fn load_contract_for_snapshot(
     else {
         return Ok(None);
     };
-    let contract_json: Value = row.get(0);
+    let contract_text: String = row.get(0);
     let contract_hash: String = row.get(1);
     let contract: WorkContract =
-        serde_json::from_value(contract_json).map_err(|_| PgError::SourceDivergence)?;
+        serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
     Ok(Some((contract, contract_hash)))
 }
 
@@ -2337,7 +2337,7 @@ async fn load_active_selection_with_mode(
     let Some(row) = tx
         .query_opt(
             "SELECT s.binding_digest, s.selection_version, s.source_snapshot_id,
-                    s.ownership_version, c.body_json,
+                    s.ownership_version, c.body_json::text,
                     COALESCE(w.last_fence = s.fence, FALSE) AS fence_current,
                     p.active_snapshot_id,
                     COALESCE(o.ownership_version = s.ownership_version, FALSE) AS ownership_current,
@@ -2370,7 +2370,7 @@ async fn load_active_selection_with_mode(
     let selection_version: i64 = row.get(1);
     let source_snapshot_id: String = row.get(2);
     let ownership_version: i64 = row.get(3);
-    let body_json: Value = row.get(4);
+    let body_text: String = row.get(4);
     let fence_current: bool = row.get(5);
     let active_snapshot_id: Option<String> = row.get(6);
     let ownership_current: bool = row.get(7);
@@ -2407,7 +2407,7 @@ async fn load_active_selection_with_mode(
         None => false,
     };
     let candidate: DeliveryCandidate =
-        serde_json::from_value(body_json).map_err(|_| PgError::SourceDivergence)?;
+        serde_json::from_str(&body_text).map_err(|_| PgError::SourceDivergence)?;
     let is_current = fence_current
         && snapshot_current
         && ownership_current
@@ -4378,40 +4378,20 @@ async fn project_merged(
         let confirmed_rows = tx
             .query(
                 "SELECT f.envelope_json::text, f.inbox_id, d.confirmation_current,
-                        d.request_json#>>'{prepare,candidate_digest}',
-                        d.request_json#>>'{prepare,selection_version}',
-                        d.request_json#>>'{prepare,read_set,source_snapshot_id}',
-                        d.request_json#>>'{prepare,read_set,ownership_version}',
-                        d.request_json#>>'{prepare,read_set,contract_hash}',
-                        d.request_json#>>'{prepare,read_set,coordinator_epoch}',
                         d.id,
                         COALESCE(x.created_at >= d.dispatched_at AND di.recorded_at >= d.dispatched_at, FALSE),
-                        COALESCE(
-                            di.state = 'applied'
-                            AND di.connector_id = d.connector_id
-                            AND d.request_json#>>'{prepare,connector_id}' = d.connector_id
-                            AND d.request_json#>>'{prepare,connector_id}' = d.eligibility_json->>'connector_id'
-                            AND d.request_json#>>'{prepare,connector_version}' = d.eligibility_json->>'connector_version'
-                            AND d.request_json#>>'{prepare,candidate_digest}' = d.eligibility_json->>'candidate_digest'
-                            AND d.request_json#>>'{prepare,selection_version}' = d.eligibility_json->>'selection_version'
-                            AND d.request_json#>>'{prepare,read_set,authority_version}' = d.eligibility_json#>>'{read_set,authority_version}'
-                            AND COALESCE(d.request_json#>>'{prepare,read_set,authority_version}', '') <> ''
-                            AND d.request_json#>>'{prepare,read_set,source_snapshot_id}' = d.eligibility_json#>>'{read_set,source_snapshot_id}'
-                            AND d.request_json#>>'{prepare,read_set,ownership_version}' = d.eligibility_json#>>'{read_set,ownership_version}'
-                            AND d.request_json#>>'{prepare,read_set,contract_hash}' = d.eligibility_json#>>'{read_set,contract_hash}'
-                            AND d.request_json#>>'{prepare,read_set,coordinator_epoch}' = d.eligibility_json#>>'{read_set,coordinator_epoch}'
-                            AND d.request_json#>>'{prepare,read_set,work_id}' = d.eligibility_json#>>'{read_set,work_id}'
-                            AND d.request_json#>>'{prepare,read_set,workstream_id}' = d.eligibility_json#>>'{read_set,workstream_id}'
-                            AND x.connector_version::text = d.request_json#>>'{prepare,connector_version}'
-                            AND x.binding_digest = d.request_json#>>'{prepare,candidate_digest}'
-                            AND x.selection_version::text = d.request_json#>>'{prepare,selection_version}'
-                            AND x.source_snapshot_id = d.request_json#>>'{prepare,read_set,source_snapshot_id}'
-                            AND x.ownership_version::text = d.request_json#>>'{prepare,read_set,ownership_version}'
-                            AND x.coordinator_epoch = d.request_json#>>'{prepare,read_set,coordinator_epoch}',
-                            FALSE
-                        ),
-                        d.request_json#>>'{prepare,read_set,work_id}',
-                        d.request_json#>>'{prepare,read_set,workstream_id}'
+                        d.connector_id,
+                        d.request_json::text,
+                        d.eligibility_json::text,
+                        d.eligibility_digest,
+                        di.state,
+                        di.connector_id,
+                        x.binding_digest,
+                        x.selection_version,
+                        x.source_snapshot_id,
+                        x.ownership_version,
+                        x.coordinator_epoch,
+                        x.connector_version
                  FROM awr_team.delivery_integration_intents d
                  JOIN awr_team.delivery_facts f
                    ON f.tenant_id = d.tenant_id AND f.project_id = d.project_id
@@ -4429,44 +4409,59 @@ async fn project_merged(
                 &[&tenant_id, &project_id, &work_id],
             )
             .await?;
+        let sel_workstream = selected.map(|sel| sel.candidate.binding.workstream_id.to_string());
         for row in confirmed_rows {
             let envelope_text: String = row.get(0);
             let inbox_id: String = row.get(1);
             let confirmation_current: Option<bool> = row.get(2);
-            let intent_candidate: Option<String> = row.get(3);
-            let intent_selection_version: Option<String> = row.get(4);
-            let intent_snapshot: Option<String> = row.get(5);
-            let intent_ownership: Option<String> = row.get(6);
-            let intent_contract: Option<String> = row.get(7);
-            let intent_epoch: Option<String> = row.get(8);
-            let intent_id: String = row.get(9);
-            let after_dispatch: bool = row.get(10);
-            let connector_version_matches: bool = row.get(11);
-            let intent_work_id: Option<String> = row.get(12);
-            let intent_workstream_id: Option<String> = row.get(13);
-            if confirmation_current != Some(true)
-                || !after_dispatch
-                || !connector_version_matches
-                || intent_work_id.as_deref() != Some(work_id)
-            {
+            let intent_id: String = row.get(3);
+            let after_dispatch: bool = row.get(4);
+            let intent_connector_id: String = row.get(5);
+            let request_text: String = row.get(6);
+            let eligibility_text: String = row.get(7);
+            let eligibility_digest: String = row.get(8);
+            let inbox_state: Option<String> = row.get(9);
+            let inbox_connector_id: Option<String> = row.get(10);
+            let insp_binding_digest: Option<String> = row.get(11);
+            let insp_selection_version: Option<i64> = row.get(12);
+            let insp_source_snapshot_id: Option<String> = row.get(13);
+            let insp_ownership_version: Option<i64> = row.get(14);
+            let insp_coordinator_epoch: Option<String> = row.get(15);
+            let insp_connector_version: Option<i64> = row.get(16);
+            if confirmation_current != Some(true) || !after_dispatch {
                 continue;
             }
-            if !current_epoch.is_empty() && intent_epoch.as_deref() != Some(current_epoch) {
+            let sel_tuple = selected.zip(sel_workstream.as_deref()).map(|(sel, ws)| {
+                (
+                    sel.binding_digest.as_str(),
+                    sel.selection_version,
+                    sel.source_snapshot_id.as_str(),
+                    sel.ownership_version,
+                    ws,
+                    contract_hash,
+                )
+            });
+            if !crate::delivery_sync::integration::recovery::validate_confirmed_intent_records(
+                &crate::delivery_sync::integration::recovery::ConfirmedIntentRecords {
+                    work_id,
+                    intent_id: &intent_id,
+                    intent_connector_id: &intent_connector_id,
+                    request_text: &request_text,
+                    eligibility_text: &eligibility_text,
+                    eligibility_digest: &eligibility_digest,
+                    inbox_state: inbox_state.as_deref(),
+                    inbox_connector_id: inbox_connector_id.as_deref(),
+                    insp_binding_digest: insp_binding_digest.as_deref(),
+                    insp_selection_version,
+                    insp_source_snapshot_id: insp_source_snapshot_id.as_deref(),
+                    insp_ownership_version,
+                    insp_coordinator_epoch: insp_coordinator_epoch.as_deref(),
+                    insp_connector_version,
+                    current_epoch,
+                    selected: sel_tuple,
+                },
+            ) {
                 continue;
-            }
-            if let Some(sel) = selected {
-                let sel_workstream = sel.candidate.binding.workstream_id.to_string();
-                if intent_candidate.as_deref() != Some(sel.binding_digest.as_str())
-                    || intent_selection_version.as_deref()
-                        != Some(sel.selection_version.to_string().as_str())
-                    || intent_snapshot.as_deref() != Some(sel.source_snapshot_id.as_str())
-                    || intent_ownership.as_deref()
-                        != Some(sel.ownership_version.to_string().as_str())
-                    || intent_workstream_id.as_deref() != Some(sel_workstream.as_str())
-                    || intent_contract.as_deref() != Some(contract_hash)
-                {
-                    continue;
-                }
             }
             if let Some(merged) = Box::pin(evaluate_integration_observation_row(
                 tx,
@@ -4505,6 +4500,7 @@ async fn project_merged(
                  LEFT JOIN awr_team.delivery_connectors dc
                    ON dc.tenant_id = h.tenant_id AND dc.project_id = h.project_id AND dc.id = h.connector_id
                  WHERE h.tenant_id = $1 AND h.project_id = $2 AND h.work_id = $3
+                   AND f.slot = h.slot
                    AND i.state = 'applied'
                    AND f.envelope_json->'record'->>'kind' = 'integration_observation'
                    AND NOT EXISTS (

@@ -73,12 +73,40 @@ async fn load(
     let row = tx.query_opt(
         "SELECT request_json::text,eligibility_digest,issuer_credential_id,issuer_secret_hash,issuer_authority_binding,
                 state,lease_id,lease_actor_id,lease_client_id,lease_authority_binding,
-                COALESCE(lease_expires_at>clock_timestamp(),false),dispatch_receipt_json::text
+                COALESCE(lease_expires_at>clock_timestamp(),false),dispatch_receipt_json::text,
+                eligibility_json::text
          FROM awr_team.delivery_integration_intents WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND work_id=$4 FOR UPDATE",
         &[&tenant,&project,&id,&work],
     ).await?.ok_or(PgError::Forbidden)?;
     let req_text: String = row.get(0);
     let value: Value = serde_json::from_str(&req_text).map_err(|_| PgError::SourceDivergence)?;
+    let prepare: PrepareDeliveryIntegration =
+        serde_json::from_value(value["prepare"].clone()).map_err(|_| PgError::SourceDivergence)?;
+    let request: IntegrationRequest =
+        serde_json::from_value(value["request"].clone()).map_err(|_| PgError::SourceDivergence)?;
+    let eligibility_digest: String = row.get(1);
+    let eligibility_text: String = row.get(12);
+    let eligibility_json: Value =
+        serde_json::from_str(&eligibility_text).map_err(|_| PgError::SourceDivergence)?;
+    if hash(&eligibility_json)? != eligibility_digest
+        || eligibility_json.get("connector_id").and_then(Value::as_str)
+            != Some(prepare.connector_id.as_str())
+        || eligibility_json
+            .get("connector_version")
+            .and_then(Value::as_str)
+            != Some(prepare.connector_version.as_str())
+        || eligibility_json
+            .get("candidate_digest")
+            .and_then(Value::as_str)
+            != Some(prepare.candidate_digest.as_str())
+        || eligibility_json
+            .get("selection_version")
+            .and_then(Value::as_str)
+            != Some(prepare.selection_version.as_str())
+        || eligibility_json.get("read_set") != Some(&json!(&prepare.read_set))
+    {
+        return Err(PgError::SourceDivergence);
+    }
     let dispatch_receipt = match row.get::<_, Option<String>>(11) {
         Some(text) => {
             Some(serde_json::from_str::<Value>(&text).map_err(|_| PgError::SourceDivergence)?)
@@ -86,11 +114,9 @@ async fn load(
         None => None,
     };
     Ok(Intent {
-        prepare: serde_json::from_value(value["prepare"].clone())
-            .map_err(|_| PgError::SourceDivergence)?,
-        request: serde_json::from_value(value["request"].clone())
-            .map_err(|_| PgError::SourceDivergence)?,
-        eligibility_digest: row.get(1),
+        prepare,
+        request,
+        eligibility_digest,
         issuer: CredentialReference {
             credential_id: row.get(2),
             secret_hash: row.get(3),
@@ -1215,7 +1241,7 @@ impl DeliverySyncStore {
             }
             _ => tx
                 .query_opt(
-                    "SELECT contract_json FROM awr_team.work_contracts
+                    "SELECT contract_json::text FROM awr_team.work_contracts
                      WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3
                        AND scope_id='main' AND work_id=$4 AND contract_hash=$5",
                     &[
@@ -1228,7 +1254,8 @@ impl DeliverySyncStore {
                 )
                 .await?
                 .map(|r| {
-                    serde_json::from_value::<awr_team::WorkContract>(r.get(0))
+                    let text: String = r.get(0);
+                    serde_json::from_str::<awr_team::WorkContract>(&text)
                         .map(|c| c.scope_paths)
                         .map_err(|_| PgError::SourceDivergence)
                 })

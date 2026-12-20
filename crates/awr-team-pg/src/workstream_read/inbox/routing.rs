@@ -257,7 +257,7 @@ impl crate::WorkstreamReadStore {
         let (streams, tasks, owners) = navigation::visible_work_scope(&auth);
         let rows = tx
             .query(
-                "SELECT c.work_id, c.title, c.contract_json, c.contract_hash,
+                "SELECT c.work_id, c.title, c.contract_json::text, c.contract_hash,
                         o.workstream_id, o.ownership_version
                  FROM awr_team.work_contracts c
                  JOIN awr_team.workstream_snapshot_ownership o
@@ -276,8 +276,9 @@ impl crate::WorkstreamReadStore {
         for row in rows {
             let work: String = row.get(0);
             let title: String = row.get(1);
+            let contract_text: String = row.get(2);
             let contract: WorkContract =
-                serde_json::from_value(row.get(2)).map_err(|_| PgError::SourceDivergence)?;
+                serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
             let contract_hash: String = row.get(3);
             let stream: String = row.get(4);
             let ownership: i64 = row.get(5);

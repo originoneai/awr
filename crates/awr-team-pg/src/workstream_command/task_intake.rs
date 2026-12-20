@@ -254,14 +254,16 @@ pub(crate) async fn dependencies_ready(
     work: &str,
     stream: &str,
 ) -> PgResult<bool> {
-    let contract: Value = tx
+    let contract_text: String = tx
         .query_one(
-            "SELECT contract_json FROM awr_team.work_contracts
+            "SELECT contract_json::text FROM awr_team.work_contracts
         WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
             &[&tenant, &project, &auth.snapshot, &work],
         )
         .await?
         .get(0);
+    let contract: Value =
+        serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
     let parsed: awr_team::WorkContract =
         serde_json::from_value(contract.clone()).map_err(|_| PgError::SourceDivergence)?;
     if !crate::cross_workstream_adoption::dependency_streams_match(
