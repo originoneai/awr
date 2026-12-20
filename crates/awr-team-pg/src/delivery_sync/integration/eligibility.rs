@@ -299,6 +299,13 @@ pub(super) async fn resolve(
     let reviewer_client: Option<String> = decision.get("reviewer_client_id");
     let independence: String = decision.get("independence_kind");
     let basis: String = decision.get("approval_basis");
+    let round_author: String = round.get("author_actor_id");
+    let resolved_author_person = match round.get::<_, Option<String>>("author_person_id") {
+        Some(p) => p,
+        None => crate::review::resolve_person_id_readonly(tx, tenant, project, &round_author)
+            .await
+            .unwrap_or_else(|_| round_author.clone()),
+    };
     if decision.get::<_, String>("id") != request.review_decision_id
         || decision.get::<_, String>("decision") != "approve"
         || decision.get::<_, String>("work_id") != set.work_id
@@ -310,7 +317,7 @@ pub(super) async fn resolve(
             independence != "agent_review"
                 || basis != "agent_review"
                 || reviewer == ev.get::<_, String>("created_by")
-                || reviewer == round.get::<_, String>("author_actor_id")
+                || reviewer == round_author
                 || reviewer_client.as_deref().is_none_or(|c| {
                     Some(c)
                         == round
@@ -327,12 +334,14 @@ pub(super) async fn resolve(
                 || independence == "personal_self_review"
                     && !crate::review::self_review_permitted(policy)
                 || independence == "team_independent"
-                    && (reviewer == round.get::<_, String>("author_actor_id")
+                    && (reviewer == round_author
                         || decision
                             .get::<_, Option<String>>("reviewer_person_id")
                             .is_none()
-                        || decision.get::<_, Option<String>>("reviewer_person_id")
-                            == round.get::<_, Option<String>>("author_person_id"))
+                        || decision
+                            .get::<_, Option<String>>("reviewer_person_id")
+                            .as_deref()
+                            == Some(resolved_author_person.as_str()))
         }
     {
         return Err(PgError::ReviewRequired);

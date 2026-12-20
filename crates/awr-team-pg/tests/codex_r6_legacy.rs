@@ -169,21 +169,70 @@ async fn legacy(case: &str, allow: bool) {
         reselect(&admin, &reads, &delivery, selection.unwrap()).await;
         admin.execute("UPDATE awr_team.workstream_modes SET enabled=false WHERE tenant_id=$1 AND project_id=$2",&[&TENANT,&PROJECT]).await.unwrap();
     }
-    let round = store
-        .open_review(TENANT, PROJECT, "agent", ITEM, &ev.id)
-        .await
-        .unwrap();
-    store
-        .decide_review(
-            TENANT,
-            PROJECT,
-            "reviewer",
-            &round.id,
-            "approve",
-            "Verified archive against acceptance criteria",
-        )
-        .await
-        .unwrap();
+    if matches!(case, "selected-reselected" | "selected-wrong-version") {
+        assert!(matches!(
+            store
+                .open_review(TENANT, PROJECT, "agent", ITEM, &ev.id)
+                .await,
+            Err(PgError::EvidenceInvalid)
+        ));
+        admin
+            .execute(
+                "INSERT INTO awr_team.persons(tenant_id, project_id, id, display_name, status)
+                 SELECT tenant_id, $2, id, COALESCE(NULLIF(trim(display_name),''), id), 'active'
+                 FROM awr_team.actors WHERE tenant_id=$1 AND id='reviewer'
+                 ON CONFLICT (tenant_id, project_id, id) DO NOTHING",
+                &[&TENANT, &PROJECT],
+            )
+            .await
+            .unwrap();
+        admin
+            .execute(
+                "INSERT INTO awr_team.review_rounds(
+                     tenant_id, project_id, id, work_id, round_index, bundle_hash,
+                     contract_hash, author_actor_id, state, evidence_id)
+                 SELECT e.tenant_id, e.project_id, 'hist-' || e.id, e.work_id,
+                        (SELECT COALESCE(max(round_index),0)+1 FROM awr_team.review_rounds
+                         WHERE tenant_id=e.tenant_id AND project_id=e.project_id AND work_id=e.work_id),
+                        e.digest, e.contract_hash, 'agent', 'approved', e.id
+                 FROM awr_team.evidence e
+                 WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
+                &[&TENANT, &PROJECT, &ev.id],
+            )
+            .await
+            .unwrap();
+        admin
+            .execute(
+                "INSERT INTO awr_team.review_decisions(
+                     tenant_id, project_id, id, review_round_id, work_id, bundle_hash,
+                     reviewer_actor_id, decision, reason, reviewer_person_id,
+                     independence_kind, approval_basis)
+                 SELECT e.tenant_id, e.project_id, 'hist-dec-' || e.id, 'hist-' || e.id, e.work_id,
+                        e.digest, 'reviewer', 'approve', 'Verified archive against acceptance criteria',
+                        'reviewer', 'team_independent', 'human_independent_review'
+                 FROM awr_team.evidence e
+                 WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
+                &[&TENANT, &PROJECT, &ev.id],
+            )
+            .await
+            .unwrap();
+    } else {
+        let round = store
+            .open_review(TENANT, PROJECT, "agent", ITEM, &ev.id)
+            .await
+            .unwrap();
+        store
+            .decide_review(
+                TENANT,
+                PROJECT,
+                "reviewer",
+                &round.id,
+                "approve",
+                "Verified archive against acceptance criteria",
+            )
+            .await
+            .unwrap();
+    }
     if case == "selected-rotated" {
         rotate(&admin).await;
     }

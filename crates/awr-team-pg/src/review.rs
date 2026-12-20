@@ -273,6 +273,51 @@ impl ReviewStore {
         if evidence.work_id != work_id {
             return Err(PgError::EvidenceInvalid);
         }
+        if let Ok(live_contract) =
+            current_contract(&tx, tenant_id, project_id, "main", work_id).await
+        {
+            let policy = live_contract
+                .get("completion_policy")
+                .and_then(Value::as_str)
+                .unwrap_or("trusted_execution_and_review");
+            if policy != "ordinary_confirm"
+                && crate::delivery_releases::evidence_payload_declares_failure(&evidence.payload)
+            {
+                return Err(PgError::EvidenceInvalid);
+            }
+        }
+        let has_active_selection: bool = tx
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM awr_team.delivery_selections
+                 WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3)",
+                &[&tenant_id, &project_id, &work_id],
+            )
+            .await?
+            .get(0);
+        if has_active_selection || evidence.payload.get("delivery_candidate_digest").is_some() {
+            let exec_epoch: Option<String> = if let Some(eid) = evidence.execution_id.as_deref() {
+                tx.query_opt(
+                    "SELECT coordinator_epoch FROM awr_team.executions
+                     WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                    &[&tenant_id, &project_id, &eid],
+                )
+                .await?
+                .and_then(|r| r.get::<_, Option<String>>(0))
+            } else {
+                None
+            };
+            crate::delivery_releases::DeliveryReleaseStore::validate_evidence_against_active_selection_in_tx(
+                &tx,
+                tenant_id,
+                project_id,
+                work_id,
+                &evidence.contract_hash,
+                evidence_id,
+                &evidence.payload,
+                exec_epoch.as_deref(),
+            )
+            .await?;
+        }
         // The author must be a real account in this tenant; accepting an
         // arbitrary string proves nothing about author/reviewer separation
         // (CR #42 P2-5).
@@ -353,7 +398,8 @@ impl ReviewStore {
         let row = tx
             .query_opt(
                 "SELECT work_id, author_actor_id, bundle_hash, state, round_index, contract_hash,
-                        evidence_id, execution_id, artifact_digest, execution_result_digest
+                        evidence_id, execution_id, artifact_digest, execution_result_digest,
+                        governance_binding
                  FROM awr_team.review_rounds
                  WHERE tenant_id=$1 AND project_id=$2 AND id=$3
                  FOR UPDATE",
@@ -372,15 +418,53 @@ impl ReviewStore {
         let round_exec_id: Option<String> = row.get(7);
         let round_artifact_digest: Option<String> = row.get(8);
         let round_exec_result_digest: Option<String> = row.get(9);
+        let round_governance_binding: Option<String> = row.get(10);
         if state != "open" {
             return Err(PgError::ReviewRequired);
         }
         let contract = current_contract(&tx, tenant_id, project_id, "main", &work_id).await?;
         let live_contract_hash = current_contract_hash(&contract);
+        let live_policy = contract
+            .get("completion_policy")
+            .and_then(Value::as_str)
+            .unwrap_or("trusted_execution_and_review");
         if decision == "approve" {
             if round_contract_hash != live_contract_hash {
                 return Err(PgError::ReviewRequired);
             }
+            let active_snapshot_id: String = tx
+                .query_opt(
+                    "SELECT COALESCE(active_snapshot_id, '') FROM awr_team.projects
+                     WHERE tenant_id=$1 AND id=$2",
+                    &[&tenant_id, &project_id],
+                )
+                .await?
+                .map(|r| r.get(0))
+                .unwrap_or_default();
+            let governance_ok = if !active_snapshot_id.is_empty() {
+                Box::pin(crate::governance::current_binding(
+                    &tx,
+                    tenant_id,
+                    project_id,
+                    &active_snapshot_id,
+                    &work_id,
+                ))
+                .await
+                .is_ok_and(|expected| expected == round_governance_binding)
+            } else {
+                round_governance_binding.is_none()
+            };
+            if !governance_ok {
+                return Err(PgError::ReviewRequired);
+            }
+            let has_active_selection: bool = tx
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM awr_team.delivery_selections
+                     WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3)",
+                    &[&tenant_id, &project_id, &work_id],
+                )
+                .await?
+                .get(0);
             let round_pins_ok =
                 |ev_exec_id: Option<&str>, ev_output: Option<&str>, ev_result: Option<&str>| {
                     round_exec_id
@@ -417,11 +501,15 @@ impl ReviewStore {
                         "SELECT e.status, e.revoked_at IS NOT NULL, e.work_id, e.contract_hash,
                                 e.input_digest, e.output_digest, e.execution_result_digest,
                                 e.digest, e.payload_json, e.execution_id, e.artifact_id,
-                                a.state, a.sha256, a.content, a.byte_length
+                                a.state, a.sha256, a.content, a.byte_length,
+                                ex.coordinator_epoch
                          FROM awr_team.evidence e
                          LEFT JOIN awr_team.artifacts a
                            ON a.tenant_id=e.tenant_id AND a.project_id=e.project_id
                           AND a.id=e.artifact_id
+                         LEFT JOIN awr_team.executions ex
+                           ON ex.tenant_id=e.tenant_id AND ex.project_id=e.project_id
+                          AND ex.id=e.execution_id
                          WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
                         &[&tenant_id, &project_id, &eid],
                     )
@@ -442,6 +530,7 @@ impl ReviewStore {
                 let a_sha: Option<String> = ev_row.get(12);
                 let a_content: Option<Vec<u8>> = ev_row.get(13);
                 let a_len: Option<i64> = ev_row.get(14);
+                let exec_epoch: Option<String> = ev_row.get(15);
                 let expected = evidence_digest(
                     &ev_work,
                     &ev_contract,
@@ -457,6 +546,8 @@ impl ReviewStore {
                     || bundle_hash.is_empty()
                     || ev_digest != bundle_hash
                     || ev_digest != expected
+                    || (live_policy != "ordinary_confirm"
+                        && crate::delivery_releases::evidence_payload_declares_failure(&ev_payload))
                     || !round_pins_ok(
                         ev_exec.as_deref(),
                         ev_output.as_deref(),
@@ -473,6 +564,19 @@ impl ReviewStore {
                 {
                     return Err(PgError::EvidenceInvalid);
                 }
+                if has_active_selection || ev_payload.get("delivery_candidate_digest").is_some() {
+                    crate::delivery_releases::DeliveryReleaseStore::validate_evidence_against_active_selection_in_tx(
+                        &tx,
+                        tenant_id,
+                        project_id,
+                        &work_id,
+                        &live_contract_hash,
+                        eid,
+                        &ev_payload,
+                        exec_epoch.as_deref(),
+                    )
+                    .await?;
+                }
             } else {
                 if bundle_hash.is_empty() {
                     return Err(PgError::EvidenceInvalid);
@@ -482,11 +586,15 @@ impl ReviewStore {
                         "SELECT e.status, e.revoked_at IS NOT NULL, e.contract_hash, e.input_digest,
                                 e.output_digest, e.execution_result_digest, e.digest, e.payload_json,
                                 e.execution_id, e.artifact_id,
-                                a.state, a.sha256, a.content, a.byte_length
+                                a.state, a.sha256, a.content, a.byte_length,
+                                e.id, ex.coordinator_epoch
                          FROM awr_team.evidence e
                          LEFT JOIN awr_team.artifacts a
                            ON a.tenant_id=e.tenant_id AND a.project_id=e.project_id
                           AND a.id=e.artifact_id
+                         LEFT JOIN awr_team.executions ex
+                           ON ex.tenant_id=e.tenant_id AND ex.project_id=e.project_id
+                          AND ex.id=e.execution_id
                          WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.work_id=$3
                            AND e.digest=$4",
                         &[&tenant_id, &project_id, &work_id, &bundle_hash],
@@ -512,6 +620,8 @@ impl ReviewStore {
                     let a_sha: Option<String> = r.get(11);
                     let a_content: Option<Vec<u8>> = r.get(12);
                     let a_len: Option<i64> = r.get(13);
+                    let r_id: String = r.get(14);
+                    let r_exec_epoch: Option<String> = r.get(15);
                     let expected = evidence_digest(
                         &work_id,
                         &r_contract,
@@ -522,6 +632,10 @@ impl ReviewStore {
                     )?;
                     if r_contract == live_contract_hash
                         && r_digest == expected
+                        && !(live_policy != "ordinary_confirm"
+                            && crate::delivery_releases::evidence_payload_declares_failure(
+                                &r_payload,
+                            ))
                         && round_pins_ok(
                             r_exec.as_deref(),
                             r_output.as_deref(),
@@ -535,6 +649,20 @@ impl ReviewStore {
                             a_content.as_deref(),
                             a_len,
                         )
+                        && (!(has_active_selection
+                            || r_payload.get("delivery_candidate_digest").is_some())
+                            || crate::delivery_releases::DeliveryReleaseStore::validate_evidence_against_active_selection_in_tx(
+                                &tx,
+                                tenant_id,
+                                project_id,
+                                &work_id,
+                                &live_contract_hash,
+                                &r_id,
+                                &r_payload,
+                                r_exec_epoch.as_deref(),
+                            )
+                            .await
+                            .is_ok())
                     {
                         any_valid_active = true;
                         break;
@@ -2486,7 +2614,8 @@ async fn current_review(
     let row = tx
         .query_opt(
             "SELECT id, author_actor_id, author_person_id, state, evidence_id,
-                    execution_id, artifact_digest, execution_result_digest
+                    execution_id, artifact_digest, execution_result_digest,
+                    contract_hash, governance_binding
              FROM awr_team.review_rounds
              WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND bundle_hash=$4
              ORDER BY round_index DESC LIMIT 1",
@@ -2509,6 +2638,31 @@ async fn current_review(
             let round_exec_id: Option<String> = row.get(5);
             let round_art_digest: Option<String> = row.get(6);
             let round_res_digest: Option<String> = row.get(7);
+            let round_contract_hash: String = row.get(8);
+            let round_governance_binding: Option<String> = row.get(9);
+            let active_snapshot_id: String = tx
+                .query_opt(
+                    "SELECT COALESCE(active_snapshot_id, '') FROM awr_team.projects
+                     WHERE tenant_id=$1 AND id=$2",
+                    &[&tenant_id, &project_id],
+                )
+                .await?
+                .map(|r| r.get(0))
+                .unwrap_or_default();
+            let governance_ok = if !active_snapshot_id.is_empty() {
+                Box::pin(crate::governance::current_binding(
+                    tx,
+                    tenant_id,
+                    project_id,
+                    &active_snapshot_id,
+                    work_id,
+                ))
+                .await
+                .is_ok_and(|expected| expected == round_governance_binding)
+            } else {
+                round_governance_binding.is_none()
+            };
+            let round_contract_ok = round_contract_hash == evidence.contract_hash;
             let round_pins_ok = round_exec_id
                 .as_deref()
                 .is_none_or(|x| Some(x) == evidence.execution_id.as_deref())
@@ -2559,7 +2713,7 @@ async fn current_review(
                 .await?;
             let resolved_author_person = match &author_person {
                 Some(p) => p.clone(),
-                None => resolve_person_id(tx, tenant_id, project_id, &author)
+                None => resolve_person_id_readonly(tx, tenant_id, project_id, &author)
                     .await
                     .unwrap_or_else(|_| author.clone()),
             };
@@ -2595,6 +2749,8 @@ async fn current_review(
                 required: true,
                 author_may_self_approve: self_review_permitted(policy),
                 approved: state == "approved"
+                    && round_contract_ok
+                    && governance_ok
                     && round_pins_ok
                     && round_evidence_valid
                     && decision_ok,
@@ -2691,6 +2847,21 @@ pub(crate) async fn resolve_person_ids(
         }
     }
     Ok(resolved)
+}
+
+/// Read-only counterpart of `resolve_person_id` for projections and read-side
+/// verification. Resolves the responsible person without inserting missing
+/// `awr_team.persons` rows so read-only transactions never abort.
+pub(crate) async fn resolve_person_id_readonly(
+    tx: &tokio_postgres::Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    actor_id: &str,
+) -> PgResult<String> {
+    let actor_ids = [actor_id.to_owned()];
+    let resolved = resolve_person_ids(tx, tenant_id, project_id, &actor_ids).await?;
+    let resolved = resolved.get(actor_id).ok_or(PgError::Forbidden)?;
+    Ok(resolved.person_id().ok_or(PgError::Forbidden)?.to_owned())
 }
 
 /// Resolve the responsible person for an actor.

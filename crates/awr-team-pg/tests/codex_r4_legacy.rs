@@ -161,39 +161,88 @@ async fn complete_case(case: &str) {
         )
     };
     let original = record().await;
-    let round = store
-        .open_review(TENANT, PROJECT, AUTHOR, "work-a", &original.id)
-        .await
-        .unwrap();
-    let pinned: String = admin
-        .query_one(
-            "SELECT evidence_id FROM awr_team.review_rounds WHERE id=$1",
-            &[&round.id],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(pinned, original.id);
-    if case.starts_with("historical") {
+    if case == "failed_checks" || case == "passed_false" {
+        assert!(matches!(
+            store
+                .open_review(TENANT, PROJECT, AUTHOR, "work-a", &original.id)
+                .await,
+            Err(awr_team_pg::PgError::EvidenceInvalid)
+        ));
         admin
             .execute(
-                "UPDATE awr_team.review_rounds SET evidence_id=NULL WHERE id=$1",
+                "INSERT INTO awr_team.persons(tenant_id, project_id, id, display_name, status)
+                 SELECT tenant_id, $2, id, COALESCE(NULLIF(trim(display_name),''), id), 'active'
+                 FROM awr_team.actors WHERE tenant_id=$1 AND id=$3
+                 ON CONFLICT (tenant_id, project_id, id) DO NOTHING",
+                &[&TENANT, &PROJECT, &REVIEWER],
+            )
+            .await
+            .unwrap();
+        admin
+            .execute(
+                "INSERT INTO awr_team.review_rounds(
+                     tenant_id, project_id, id, work_id, round_index, bundle_hash,
+                     contract_hash, author_actor_id, state, evidence_id)
+                 SELECT e.tenant_id, e.project_id, 'hist-' || e.id, e.work_id,
+                        (SELECT COALESCE(max(round_index),0)+1 FROM awr_team.review_rounds
+                         WHERE tenant_id=e.tenant_id AND project_id=e.project_id AND work_id=e.work_id),
+                        e.digest, e.contract_hash, $4, 'approved', e.id
+                 FROM awr_team.evidence e
+                 WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
+                &[&TENANT, &PROJECT, &original.id, &AUTHOR],
+            )
+            .await
+            .unwrap();
+        admin
+            .execute(
+                "INSERT INTO awr_team.review_decisions(
+                     tenant_id, project_id, id, review_round_id, work_id, bundle_hash,
+                     reviewer_actor_id, decision, reason, reviewer_person_id,
+                     independence_kind, approval_basis)
+                 SELECT e.tenant_id, e.project_id, 'hist-dec-' || e.id, 'hist-' || e.id, e.work_id,
+                        e.digest, $4, 'approve', 'Independent review', $4,
+                        'team_independent', 'human_independent_review'
+                 FROM awr_team.evidence e
+                 WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
+                &[&TENANT, &PROJECT, &original.id, &REVIEWER],
+            )
+            .await
+            .unwrap();
+    } else {
+        let round = store
+            .open_review(TENANT, PROJECT, AUTHOR, "work-a", &original.id)
+            .await
+            .unwrap();
+        let pinned: String = admin
+            .query_one(
+                "SELECT evidence_id FROM awr_team.review_rounds WHERE id=$1",
                 &[&round.id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(pinned, original.id);
+        if case.starts_with("historical") {
+            admin
+                .execute(
+                    "UPDATE awr_team.review_rounds SET evidence_id=NULL WHERE id=$1",
+                    &[&round.id],
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .decide_review(
+                TENANT,
+                PROJECT,
+                REVIEWER,
+                &round.id,
+                "approve",
+                "Independent review",
             )
             .await
             .unwrap();
     }
-    store
-        .decide_review(
-            TENANT,
-            PROJECT,
-            REVIEWER,
-            &round.id,
-            "approve",
-            "Independent review",
-        )
-        .await
-        .unwrap();
     let before = facts
         .five_fact_projection(TENANT, PROJECT, "work-a")
         .await

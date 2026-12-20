@@ -1612,17 +1612,32 @@ async fn decide(
         // A round opened before the check existed, or whose execution record has drifted, can still be returned.
         let mut bound_row_valid = false;
         let mut bound_payload: Option<Value> = None;
+        let has_active_selection: bool = tx
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM awr_team.delivery_selections
+                 WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3)",
+                &[&tenant, &project, &command.work_id],
+            )
+            .await?
+            .get(0);
+        let strict_pins = agent_policy || has_active_selection;
         let round_pins_ok =
             |ev_exec_id: Option<&str>, ev_output: Option<&str>, ev_result: Option<&str>| {
-                round_exec_id
-                    .as_deref()
-                    .is_none_or(|x| Some(x) == ev_exec_id)
-                    && round_artifact_digest
+                if strict_pins {
+                    round_exec_id.as_deref() == ev_exec_id
+                        && round_artifact_digest.as_deref() == ev_output
+                        && round_exec_result_digest.as_deref() == ev_result
+                } else {
+                    round_exec_id
                         .as_deref()
-                        .is_none_or(|x| Some(x) == ev_output)
-                    && round_exec_result_digest
-                        .as_deref()
-                        .is_none_or(|x| Some(x) == ev_result)
+                        .is_none_or(|x| Some(x) == ev_exec_id)
+                        && round_artifact_digest
+                            .as_deref()
+                            .is_none_or(|x| Some(x) == ev_output)
+                        && round_exec_result_digest
+                            .as_deref()
+                            .is_none_or(|x| Some(x) == ev_result)
+                }
             };
         let artifact_intact = |ev_artifact_id: Option<&str>,
                                ev_output: Option<&str>,
@@ -1728,7 +1743,7 @@ async fn decide(
                     && bound_payload
                         .as_ref()
                         .is_none_or(crate::delivery_releases::evidence_payload_declares_failure))
-        } else if !bundle_hash.is_empty() {
+        } else if !strict_pins && !bundle_hash.is_empty() {
             let rows = tx
                 .query(
                     "SELECT e.status, e.revoked_at IS NOT NULL, e.contract_hash, e.input_digest,
@@ -2152,6 +2167,41 @@ async fn complete(
         if kind != "human" {
             return Err(PgError::Forbidden);
         }
+        if !auth.epoch.is_empty() {
+            if let Some(eid) = execution_id.as_deref() {
+                let exec_epoch: Option<String> = tx
+                    .query_opt(
+                        "SELECT coordinator_epoch FROM awr_team.executions
+                         WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                        &[&tenant, &project, &eid],
+                    )
+                    .await?
+                    .and_then(|r| r.get::<_, Option<String>>(0))
+                    .filter(|s| !s.is_empty());
+                if exec_epoch.as_deref().is_some_and(|ep| ep != auth.epoch) {
+                    return Err(PgError::EvidenceInvalid);
+                }
+            } else {
+                let event_epoch: Option<String> = tx
+                    .query_opt(
+                        "SELECT payload_json->>'coordinator_epoch'
+                         FROM awr_team.events
+                         WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                           AND event_type='evidence.recorded'
+                           AND payload_json->>'evidence_id'=$4
+                           AND payload_json ? 'coordinator_epoch'
+                         ORDER BY project_revision DESC, event_index DESC
+                         LIMIT 1",
+                        &[&tenant, &project, &command.work_id, &a.evidence_id],
+                    )
+                    .await?
+                    .and_then(|r| r.get::<_, Option<String>>(0))
+                    .filter(|s| !s.is_empty());
+                if event_epoch.as_deref().is_some_and(|ep| ep != auth.epoch) {
+                    return Err(PgError::EvidenceInvalid);
+                }
+            }
+        }
     } else if if agent_policy {
         trust_basis != "caller_asserted" || artifact_id.is_none() || input_digest.is_none()
     } else {
@@ -2399,7 +2449,7 @@ async fn complete(
         original_review_ids = Some((round_id.clone(), d.get::<_, String>(6)));
         let resolved_author_person = match &round_author_person {
             Some(p) => p.clone(),
-            None => resolve_person_id(tx, tenant, project, &round_author)
+            None => crate::review::resolve_person_id_readonly(tx, tenant, project, &round_author)
                 .await
                 .unwrap_or_else(|_| round_author.clone()),
         };

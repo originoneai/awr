@@ -197,7 +197,7 @@ async fn source_declared_completed_does_not_write_a_team_receipt() {
 #[tokio::test]
 async fn trusted_grade_requires_a_successful_bound_execution() {
     let (_lock, admin, store) = setup("trusted_execution_and_review").await;
-    // payload admits failure -> rejected even with an approval
+    // payload admits failure -> refused by strict review admission and rejected even with a historical approval
     let failed = evidence(
         &store,
         "hash-a",
@@ -206,7 +206,51 @@ async fn trusted_grade_requires_a_successful_bound_execution() {
         None,
     )
     .await;
-    approve(&store, &failed.id).await;
+    assert!(matches!(
+        store
+            .open_review(TENANT, PROJECT, AUTHOR, "work-a", &failed.id)
+            .await,
+        Err(PgError::EvidenceInvalid)
+    ));
+    admin
+        .execute(
+            "INSERT INTO awr_team.persons(tenant_id, project_id, id, display_name, status)
+             SELECT tenant_id, $2, id, COALESCE(NULLIF(trim(display_name),''), id), 'active'
+             FROM awr_team.actors WHERE tenant_id=$1 AND id=$3
+             ON CONFLICT (tenant_id, project_id, id) DO NOTHING",
+            &[&TENANT, &PROJECT, &REVIEWER],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.review_rounds(
+                 tenant_id, project_id, id, work_id, round_index, bundle_hash,
+                 contract_hash, author_actor_id, state, evidence_id)
+             SELECT e.tenant_id, e.project_id, 'hist-' || e.id, e.work_id,
+                    (SELECT COALESCE(max(round_index),0)+1 FROM awr_team.review_rounds
+                     WHERE tenant_id=e.tenant_id AND project_id=e.project_id AND work_id=e.work_id),
+                    e.digest, e.contract_hash, $4, 'approved', e.id
+             FROM awr_team.evidence e
+             WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
+            &[&TENANT, &PROJECT, &failed.id, &AUTHOR],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.review_decisions(
+                 tenant_id, project_id, id, review_round_id, work_id, bundle_hash,
+                 reviewer_actor_id, decision, reason, reviewer_person_id,
+                 independence_kind, approval_basis)
+             SELECT e.tenant_id, e.project_id, 'hist-dec-' || e.id, 'hist-' || e.id, e.work_id,
+                    e.digest, $4, 'approve', 'ok', $4, 'team_independent', 'human_independent_review'
+             FROM awr_team.evidence e
+             WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
+            &[&TENANT, &PROJECT, &failed.id, &REVIEWER],
+        )
+        .await
+        .unwrap();
     let err = complete(&store, &failed.id, "c-fail").await.unwrap_err();
     assert!(matches!(err, PgError::EvidenceInvalid), "got {err}");
     // no execution binding -> rejected

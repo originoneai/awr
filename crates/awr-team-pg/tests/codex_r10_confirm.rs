@@ -628,10 +628,34 @@ async fn negative_legacy_and_fresh_retry() {
                 json!({"check":"report","passed":false,"output_digest":hash(CONTENT)}),
             )
             .await;
-        t.approve(&bad).await;
-        if !pinned {
-            t.unpin().await;
-        }
+        assert!(matches!(
+            t.legacy
+                .open_review(TENANT, PROJECT, "agent", "a", &bad)
+                .await,
+            Err(PgError::EvidenceInvalid)
+        ));
+        assert_eq!(
+            t.db.execute(
+                "insert into awr_team.review_rounds(tenant_id,project_id,id,work_id,round_index,bundle_hash,contract_hash,author_actor_id,author_person_id,state,evidence_id,execution_id,artifact_digest,execution_result_digest,author_client_id)
+                 select tenant_id,project_id,'imported','a',1,digest,contract_hash,'agent','agent','approved',case when $2 then id end,execution_id,output_digest,execution_result_digest,'cli-a'
+                 from awr_team.evidence where tenant_id=$3 and project_id=$4 and id=$1",
+                &[&bad, &pinned, &TENANT, &PROJECT],
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            t.db.execute(
+                "insert into awr_team.review_decisions(tenant_id,project_id,id,review_round_id,work_id,bundle_hash,reviewer_actor_id,decision,reason,reviewer_person_id,independence_kind,approval_basis)
+                 select tenant_id,project_id,'imported-dec','imported','a',digest,'reviewer','approve','Checked the supplied report.','reviewer','team_independent','human_independent_review'
+                 from awr_team.evidence where tenant_id=$2 and project_id=$3 and id=$1",
+                &[&bad, &TENANT, &PROJECT],
+            )
+            .await
+            .unwrap(),
+            1
+        );
         let good = t
             .evidence("good", Some("artifact-job"), passing(CONTENT))
             .await;

@@ -339,6 +339,54 @@ impl Legacy {
             .await
             .unwrap();
     }
+    async fn historical_approved(&self, id: &str) {
+        assert!(matches!(
+            self.store
+                .open_review(TENANT, PROJECT, "agent", "a", id)
+                .await,
+            Err(PgError::EvidenceInvalid)
+        ));
+        self.admin
+            .execute(
+                "INSERT INTO awr_team.persons(tenant_id, project_id, id, display_name, status)
+                 SELECT tenant_id, $2, id, COALESCE(NULLIF(trim(display_name),''), id), 'active'
+                 FROM awr_team.actors WHERE tenant_id=$1 AND id='reviewer'
+                 ON CONFLICT (tenant_id, project_id, id) DO NOTHING",
+                &[&TENANT, &PROJECT],
+            )
+            .await
+            .unwrap();
+        self.admin
+            .execute(
+                "INSERT INTO awr_team.review_rounds(
+                     tenant_id, project_id, id, work_id, round_index, bundle_hash,
+                     contract_hash, author_actor_id, state, evidence_id)
+                 SELECT e.tenant_id, e.project_id, 'hist-' || e.id, e.work_id,
+                        (SELECT COALESCE(max(round_index),0)+1 FROM awr_team.review_rounds
+                         WHERE tenant_id=e.tenant_id AND project_id=e.project_id AND work_id=e.work_id),
+                        e.digest, e.contract_hash, 'agent', 'approved', e.id
+                 FROM awr_team.evidence e
+                 WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
+                &[&TENANT, &PROJECT, &id],
+            )
+            .await
+            .unwrap();
+        self.admin
+            .execute(
+                "INSERT INTO awr_team.review_decisions(
+                     tenant_id, project_id, id, review_round_id, work_id, bundle_hash,
+                     reviewer_actor_id, decision, reason, reviewer_person_id,
+                     independence_kind, approval_basis)
+                 SELECT e.tenant_id, e.project_id, 'hist-dec-' || e.id, 'hist-' || e.id, e.work_id,
+                        e.digest, 'reviewer', 'approve', 'Reviewed the submitted build and its checks.',
+                        'reviewer', 'team_independent', 'human_independent_review'
+                 FROM awr_team.evidence e
+                 WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
+                &[&TENANT, &PROJECT, &id],
+            )
+            .await
+            .unwrap();
+    }
     async fn inspect(&self) -> Value {
         json!(
             self.facts
@@ -985,7 +1033,11 @@ async fn r8_m4_stale_review_positive_control_matrix() {
                 )
                 .await;
                 let id = l.imported(Some("old"), "epoch-a").await;
-                l.reviewed(&id).await;
+                if selected && stale {
+                    l.historical_approved(&id).await;
+                } else {
+                    l.reviewed(&id).await;
+                }
                 if !pinned {
                     l.admin.execute("UPDATE awr_team.review_rounds SET evidence_id=NULL WHERE evidence_id=$1",&[&id]).await.unwrap();
                 }

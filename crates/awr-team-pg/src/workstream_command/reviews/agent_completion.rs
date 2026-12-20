@@ -58,9 +58,8 @@ pub(crate) async fn verify_execution_with_context(
         &[&tenant,&project,&id]).await?.ok_or(PgError::EvidenceInvalid)?;
     let receipt_id: String = row.get(0);
     let payload: Value = row.get(3);
-    if row.get::<_, String>(1) == "caller_asserted"
-        && exec.get::<_, bool>("workspace_effects_settled")
-    {
+    let workspace_settled = exec.get::<_, bool>("workspace_effects_settled");
+    if row.get::<_, String>(1) == "caller_asserted" && workspace_settled {
         if row.get::<_, String>(4) != exec.get::<_, String>("executor_actor_id")
             || awr_team::request_hash(&payload).map_err(|_| PgError::EvidenceInvalid)?
                 != row.get::<_, String>(2)
@@ -81,58 +80,110 @@ pub(crate) async fn verify_execution_with_context(
         binding["executor_client_id"] = json!(client);
         return Ok(binding);
     }
-    if row.get::<_, String>(1) != "reconcile"
-        || awr_team::request_hash(&payload).map_err(|_| PgError::EvidenceInvalid)?
-            != row.get::<_, String>(2)
-        || payload["outcome"] != "succeeded"
-        || payload["effects_settled"] != true
-        || payload["scope_violation"] != false
-        || payload["input_digest"].as_str()
-            != exec.get::<_, Option<String>>("input_digest").as_deref()
-        || payload["output_digest"].as_str()
-            != exec.get::<_, Option<String>>("result_digest").as_deref()
-        || payload["environment_digest"].as_str()
-            != exec
-                .get::<_, Option<String>>("environment_digest")
-                .as_deref()
-        || payload["observed_paths"]
-            != exec
-                .get::<_, Option<Value>>("observed_paths_json")
-                .unwrap_or(Value::Null)
-        || payload["contract_hash"] != ctx.contract_hash
-        || payload["workstream_id"] != ctx.workstream_id
-        || payload["ownership_version"] != ctx.ownership_version
-        || payload["coordinator_epoch"] != ctx.coordinator_epoch
-        || payload["execution_session_id"] != session
-        || payload["execution_version"]
-            .as_str()
-            .and_then(|v| v.parse::<i64>().ok())
-            .and_then(|v| v.checked_add(1))
-            != Some(exec.get::<_, i64>("execution_version"))
+    if workspace_settled
+        && (artifact_digest.is_none()
+            || exec.get::<_, Option<String>>("result_digest").as_deref() != artifact_digest)
     {
         return Err(PgError::EvidenceInvalid);
     }
-    let caller_id = payload["reviewed_receipt_id"]
-        .as_str()
+    let expected_input = exec.get::<_, Option<String>>("input_digest");
+    let expected_result = exec.get::<_, Option<String>>("result_digest");
+    let expected_env = exec.get::<_, Option<String>>("environment_digest");
+    let expected_paths = exec
+        .get::<_, Option<Value>>("observed_paths_json")
+        .unwrap_or(Value::Null);
+    let mut expected_prev_version = exec
+        .get::<_, i64>("execution_version")
+        .checked_sub(1)
         .ok_or(PgError::EvidenceInvalid)?;
-    let caller = tx.query_opt(
-        "SELECT receipt_kind,digest,payload_json,reporter_actor_id FROM awr_team.execution_receipts
-         WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3 AND id=$4",
-        &[&tenant,&project,&id,&caller_id]).await?.ok_or(PgError::EvidenceInvalid)?;
+    let mut cur_kind: String = row.get(1);
+    let mut cur_digest: String = row.get(2);
+    let mut cur_payload: Value = payload;
+    let top_payload = cur_payload.clone();
+    let mut seen_ids = std::collections::BTreeSet::from([receipt_id.clone()]);
+    let (caller_id, caller) = {
+        const MAX_RECONCILE_CHAIN: usize = 32;
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > MAX_RECONCILE_CHAIN
+                || cur_kind != "reconcile"
+                || awr_team::request_hash(&cur_payload).map_err(|_| PgError::EvidenceInvalid)?
+                    != cur_digest
+                || cur_payload["outcome"] != "succeeded"
+                || cur_payload["effects_settled"] != true
+                || cur_payload["scope_violation"] != false
+                || cur_payload["input_digest"].as_str() != expected_input.as_deref()
+                || cur_payload["output_digest"].as_str() != expected_result.as_deref()
+                || (workspace_settled && cur_payload["output_digest"].as_str() != artifact_digest)
+                || cur_payload["environment_digest"].as_str() != expected_env.as_deref()
+                || cur_payload["observed_paths"] != expected_paths
+                || cur_payload["contract_hash"] != ctx.contract_hash
+                || cur_payload["workstream_id"] != ctx.workstream_id
+                || cur_payload["ownership_version"] != ctx.ownership_version
+                || cur_payload["coordinator_epoch"] != ctx.coordinator_epoch
+                || cur_payload["execution_session_id"] != session
+                || cur_payload["execution_version"]
+                    .as_str()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    != Some(expected_prev_version)
+            {
+                return Err(PgError::EvidenceInvalid);
+            }
+            let parent_id = cur_payload["reviewed_receipt_id"]
+                .as_str()
+                .ok_or(PgError::EvidenceInvalid)?
+                .to_owned();
+            if !seen_ids.insert(parent_id.clone()) {
+                return Err(PgError::EvidenceInvalid);
+            }
+            let parent = tx
+                .query_opt(
+                    "SELECT receipt_kind,digest,payload_json,reporter_actor_id FROM awr_team.execution_receipts
+                     WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3 AND id=$4",
+                    &[&tenant, &project, &id, &parent_id],
+                )
+                .await?
+                .ok_or(PgError::EvidenceInvalid)?;
+            let parent_kind: String = parent.get(0);
+            if parent_kind == "reconcile" {
+                expected_prev_version = expected_prev_version
+                    .checked_sub(1)
+                    .ok_or(PgError::EvidenceInvalid)?;
+                cur_kind = parent_kind;
+                cur_digest = parent.get(1);
+                cur_payload = parent.get(2);
+                continue;
+            }
+            break (parent_id, parent);
+        }
+    };
     let report: Value = caller.get(2);
     let baseline_transition_provenance =
         executions::baseline_transition::validate_stored_receipt(&report)?;
+    let caller_work_ok = if workspace_settled {
+        report.get("work_id").and_then(Value::as_str) == Some(ctx.work_id)
+            && report.get("execution_id").and_then(Value::as_str) == Some(id.as_str())
+    } else {
+        report
+            .get("work_id")
+            .is_none_or(|v| v.as_str() == Some(ctx.work_id))
+            && report
+                .get("execution_id")
+                .is_none_or(|v| v.as_str() == Some(id.as_str()))
+    };
     if caller.get::<_, String>(0) != "caller_asserted"
         || caller.get::<_, String>(3) != exec.get::<_, String>("executor_actor_id")
         || awr_team::request_hash(&report).map_err(|_| PgError::EvidenceInvalid)?
             != caller.get::<_, String>(1)
+        || !caller_work_ok
         || report["outcome"] != "succeeded"
         || report["scope_violation"] != false
-        || report["output_digest"] != payload["output_digest"]
-        || report["observed_paths"] != payload["observed_paths"]
-        || report["contract_hash"] != payload["contract_hash"]
-        || report["workstream_id"] != payload["workstream_id"]
-        || report["ownership_version"] != payload["ownership_version"]
+        || report["output_digest"] != top_payload["output_digest"]
+        || report["observed_paths"] != top_payload["observed_paths"]
+        || report["contract_hash"] != top_payload["contract_hash"]
+        || report["workstream_id"] != top_payload["workstream_id"]
+        || report["ownership_version"] != top_payload["ownership_version"]
         || report["coordinator_epoch"].as_str()
             != exec
                 .get::<_, Option<String>>("coordinator_epoch")

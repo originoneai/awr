@@ -123,7 +123,8 @@ impl DeliverySyncStore {
                     coalesce(f.envelope_json#>>'{record,data,outcome}'='rejected'
                       AND jsonb_typeof(f.envelope_json#>'{record,data,result_revision}')='object'
                       AND (f.envelope_json#>>'{record,data,binding,target,precondition,kind}'='missing'
-                        OR f.envelope_json#>'{record,data,result_revision}'<>f.envelope_json#>'{record,data,binding,target,precondition,revision}'),false)
+                        OR f.envelope_json#>'{record,data,result_revision}'<>f.envelope_json#>'{record,data,binding,target,precondition,revision}'),false),
+                    f.envelope_json,f.inbox_id,s.binding_digest,c.body_json
                  FROM awr_team.delivery_integration_intents i
                  JOIN awr_team.delivery_selections s ON (s.tenant_id,s.project_id,s.work_id)=(i.tenant_id,i.project_id,i.work_id) AND s.scope_id='main'
                  JOIN awr_team.delivery_candidates c ON (c.tenant_id,c.project_id,c.binding_digest)=(s.tenant_id,s.project_id,s.binding_digest)
@@ -145,7 +146,37 @@ impl DeliverySyncStore {
             let state: String = row.get(0);
             let confirmation_current = row.get::<_, Option<bool>>(1).unwrap_or(false);
             if state == "confirmed" && confirmation_current {
-                return Ok(());
+                let fact_env: Option<Value> = row.get(3);
+                let fact_inbox: Option<String> = row.get(4);
+                let binding_digest: String = row.get(5);
+                let candidate_json: Value = row.get(6);
+                let fact_valid = match (fact_env, fact_inbox) {
+                    (Some(env), Some(inbox_id)) => {
+                        Box::pin(
+                            crate::delivery_releases::is_confirmed_integration_fact_valid_in_tx(
+                                tx,
+                                tenant,
+                                project,
+                                work,
+                                env,
+                                inbox_id,
+                                &binding_digest,
+                                &candidate_json,
+                            ),
+                        )
+                        .await?
+                    }
+                    _ => false,
+                };
+                if fact_valid {
+                    return Ok(());
+                }
+                explained.get_or_insert(if row.get::<_, bool>(2) {
+                    "integration_target_changed"
+                } else {
+                    "integration_confirmation_not_current"
+                });
+                continue;
             }
             explained.get_or_insert(match state.as_str() {
                 "prepared" | "leased" => "integration_prepared",
