@@ -128,13 +128,15 @@ impl DeliverySyncStore {
                     i.id,
                     i.request_json#>>'{prepare,read_set,coordinator_epoch}',
                     COALESCE(p.coordinator_epoch, ''),
-                    COALESCE(di.recorded_at >= i.dispatched_at, FALSE)
+                    COALESCE(x.created_at >= i.dispatched_at AND di.recorded_at >= i.dispatched_at, FALSE),
+                    COALESCE(x.connector_version::text = i.request_json#>>'{prepare,connector_version}', FALSE)
                  FROM awr_team.delivery_integration_intents i
                  JOIN awr_team.projects p ON (p.tenant_id,p.id)=(i.tenant_id,i.project_id)
                  JOIN awr_team.delivery_selections s ON (s.tenant_id,s.project_id,s.work_id)=(i.tenant_id,i.project_id,i.work_id) AND s.scope_id='main'
                  JOIN awr_team.delivery_candidates c ON (c.tenant_id,c.project_id,c.binding_digest)=(s.tenant_id,s.project_id,s.binding_digest)
                  LEFT JOIN awr_team.delivery_facts f ON (f.tenant_id,f.project_id,f.id)=(i.tenant_id,i.project_id,i.confirmation_fact_id)
                  LEFT JOIN awr_team.delivery_inbox di ON (di.tenant_id,di.project_id,di.id)=(f.tenant_id,f.project_id,f.inbox_id)
+                 LEFT JOIN awr_team.delivery_inspections x ON (x.tenant_id,x.project_id,x.id)=(di.tenant_id,di.project_id,di.inspection_id)
                  WHERE i.tenant_id=$1 AND i.project_id=$2 AND i.work_id=$3
                    AND i.request_json#>>'{prepare,candidate_digest}'=s.binding_digest
                    AND i.request_json#>>'{prepare,selection_version}'=s.selection_version::text
@@ -160,10 +162,11 @@ impl DeliverySyncStore {
                 let intent_epoch: Option<String> = row.get(8);
                 let project_epoch: String = row.get(9);
                 let after_dispatch: bool = row.get(10);
+                let connector_version_matches: bool = row.get(11);
                 let epoch_ok = project_epoch.is_empty()
                     || intent_epoch.as_deref() == Some(project_epoch.as_str());
                 let fact_valid =
-                    if epoch_ok && after_dispatch {
+                    if epoch_ok && after_dispatch && connector_version_matches {
                         match (fact_env_text, fact_inbox) {
                             (Some(env_text), Some(inbox_id)) => Box::pin(
                                 crate::delivery_releases::is_confirmed_integration_fact_valid_in_tx(

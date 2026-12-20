@@ -854,8 +854,35 @@ async fn r9_confirm_stale_event_cannot_be_approved() {
         None,
     )
     .await;
-    let rr = open8(f, "old-round", &e["evidence_id"]).await.unwrap();
-    let id = &rr["receipt"]["data"]["round_id"];
+    assert!(matches!(
+        open8(f, "old-round", &e["evidence_id"]).await,
+        Err(PgError::EvidenceInvalid)
+    ));
+    let hist_round_id = "hist-stale-event-round";
+    assert_eq!(
+        f.admin
+            .execute(
+                "INSERT INTO awr_team.review_rounds(
+                     tenant_id, project_id, id, work_id, round_index, bundle_hash,
+                     contract_hash, author_actor_id, state, author_person_id, evidence_id,
+                     execution_id, artifact_digest, execution_result_digest, author_client_id)
+                 SELECT e.tenant_id, e.project_id, $4, e.work_id,
+                        (SELECT COALESCE(MAX(round_index), 0) + 1 FROM awr_team.review_rounds
+                         WHERE tenant_id=e.tenant_id AND project_id=e.project_id AND work_id=e.work_id),
+                        e.digest, e.contract_hash, 'agent', 'open',
+                        (SELECT person_id FROM awr_team.person_agent_bindings
+                         WHERE tenant_id=e.tenant_id AND project_id=e.project_id
+                           AND agent_id='agent' AND status='active' LIMIT 1),
+                        e.id, e.execution_id, e.output_digest, e.execution_result_digest, 'cli-a'
+                 FROM awr_team.evidence e
+                 WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
+                &[&TENANT, &PROJECT, &e["evidence_id"].as_str().unwrap(), &hist_round_id],
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    let id = json!(hist_round_id);
     renew_selection(f).await;
     let p = prepare(&f.reads, REVIEWER, "a").await;
     let result=f.reads.commands().execute(TENANT,PROJECT,REVIEWER,command(&p,"after-rotate","review.decide",json!({"session_id":"session-reviewer","expected_session_version":"1","round_id":id,"decision":"approve","reason":"Checked the original submission."}))).await;

@@ -109,24 +109,42 @@ pub(crate) async fn verify_execution_with_context(
         let mut is_top = true;
         loop {
             let link_settled = cur_payload.get("effects_settled").and_then(Value::as_bool);
-            let link_stopped = cur_payload.get("executor_stopped").and_then(Value::as_bool);
-            let link_settlement_valid = if is_top {
-                link_settled == Some(true) && link_stopped != Some(false)
+            let link_stopped_field = cur_payload.get("executor_stopped");
+            let link_stopped_valid_when_settled = match link_stopped_field {
+                None => true,
+                Some(Value::Bool(true)) => true,
+                Some(_) => false,
+            };
+            let link_stopped_valid_when_unsettled = match link_stopped_field {
+                None => true,
+                Some(Value::Bool(_)) => true,
+                Some(_) => false,
+            };
+            let link_outcome = cur_payload.get("outcome").and_then(Value::as_str);
+            let link_settlement_and_outcome_valid = if is_top {
+                link_settled == Some(true)
+                    && link_stopped_valid_when_settled
+                    && link_outcome == Some("succeeded")
             } else {
                 // Intermediate reconciliation links may represent an earlier uncertain
-                // observation (`effects_settled=false`), but can never contradict themselves
-                // by declaring both `effects_settled=true` and `executor_stopped=false`.
+                // observation (`effects_settled=false`, outcome `"succeeded"` or `"unknown"`),
+                // but can never contradict themselves by declaring `effects_settled=true`
+                // with `executor_stopped=false` or any malformed non-boolean `executor_stopped`.
                 match link_settled {
-                    Some(true) => link_stopped != Some(false),
-                    Some(false) => true,
+                    Some(true) => {
+                        link_stopped_valid_when_settled && link_outcome == Some("succeeded")
+                    }
+                    Some(false) => {
+                        link_stopped_valid_when_unsettled
+                            && matches!(link_outcome, Some("succeeded" | "unknown"))
+                    }
                     None => false,
                 }
             };
             if cur_kind != "reconcile"
                 || awr_team::request_hash(&cur_payload).map_err(|_| PgError::EvidenceInvalid)?
                     != cur_digest
-                || cur_payload["outcome"] != "succeeded"
-                || !link_settlement_valid
+                || !link_settlement_and_outcome_valid
                 || cur_payload["scope_violation"] != false
                 || cur_payload["input_digest"].as_str() != expected_input.as_deref()
                 || cur_payload["output_digest"].as_str() != expected_result.as_deref()
@@ -184,7 +202,10 @@ pub(crate) async fn verify_execution_with_context(
         .as_str()
         .and_then(|v| v.parse::<i64>().ok())
         == Some(expected_root_version);
-    let root_input_ok = if workspace_settled {
+    let root_workspace_settled = workspace_settled
+        || report.get("effects_settled") == Some(&Value::Bool(true))
+        || report.get("settlement_scope").is_some();
+    let root_input_ok = if root_workspace_settled {
         report.get("input_digest").and_then(Value::as_str) == expected_input.as_deref()
     } else {
         report
@@ -192,7 +213,7 @@ pub(crate) async fn verify_execution_with_context(
             .is_none_or(|v| v.as_str() == expected_input.as_deref())
     };
     let expected_fence = exec.get::<_, i64>("fence");
-    let root_fence_ok = if workspace_settled {
+    let root_fence_ok = if root_workspace_settled {
         report
             .get("fence")
             .and_then(Value::as_str)
@@ -203,9 +224,9 @@ pub(crate) async fn verify_execution_with_context(
             .get("fence")
             .is_none_or(|v| v.as_str().and_then(|s| s.parse::<i64>().ok()) == Some(expected_fence))
     };
-    let root_settlement_ok = !workspace_settled
+    let root_settlement_ok = !root_workspace_settled
         || (report["effects_settled"] == true && report["terminal_reported"] == true);
-    let caller_work_ok = if workspace_settled {
+    let caller_work_ok = if root_workspace_settled {
         report.get("work_id").and_then(Value::as_str) == Some(ctx.work_id)
             && report.get("execution_id").and_then(Value::as_str) == Some(id.as_str())
     } else {
@@ -241,7 +262,7 @@ pub(crate) async fn verify_execution_with_context(
     {
         return Err(PgError::EvidenceInvalid);
     }
-    if workspace_settled {
+    if root_workspace_settled {
         Box::pin(
             executions::settlement::verify_receipt_at_version_with_context(
                 tx,
@@ -252,6 +273,7 @@ pub(crate) async fn verify_execution_with_context(
                 &report,
                 artifact_digest,
                 expected_prev_version,
+                workspace_settled,
             ),
         )
         .await?;

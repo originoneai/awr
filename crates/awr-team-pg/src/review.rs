@@ -287,6 +287,32 @@ impl ReviewStore {
         {
             return Err(PgError::EvidenceInvalid);
         }
+        if evidence_bytes_changed(&evidence)? {
+            return Err(PgError::EvidenceInvalid);
+        }
+        if evidence.artifact_id.is_some() {
+            let art = tx
+                .query_opt(
+                    "SELECT sha256, state, content, byte_length FROM awr_team.artifacts
+                     WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                    &[&tenant_id, &project_id, &evidence.artifact_id],
+                )
+                .await?
+                .ok_or(PgError::EvidenceInvalid)?;
+            let sha: String = art.get(0);
+            let art_state: String = art.get(1);
+            let content: Option<Vec<u8>> = art.get(2);
+            let content = content.ok_or(PgError::EvidenceInvalid)?;
+            if art_state != "finalized"
+                || sha256_hex(&content) != sha
+                || evidence.output_digest.as_deref() != Some(sha.as_str())
+                || art.get::<_, i64>(3) != content.len() as i64
+            {
+                return Err(PgError::EvidenceInvalid);
+            }
+        } else if evidence.output_digest.is_some() {
+            return Err(PgError::EvidenceInvalid);
+        }
         let has_active_selection: bool = tx
             .query_one(
                 "SELECT EXISTS(SELECT 1 FROM awr_team.delivery_selections
@@ -2040,6 +2066,14 @@ async fn current_contract(
         .ok_or(PgError::EvidenceInvalid)?;
     let hash: String = row.get(0);
     let mut json: Value = row.get(1);
+    if json.get("work_id").is_some() {
+        let parsed: awr_team::WorkContract =
+            serde_json::from_value(json.clone()).map_err(|_| PgError::SourceDivergence)?;
+        let recomputed = parsed.hash().map_err(|_| PgError::SourceDivergence)?;
+        if parsed.work_id.as_str() != work_id || recomputed != hash {
+            return Err(PgError::SourceDivergence);
+        }
+    }
     json.as_object_mut()
         .map(|map| map.insert("contract_hash".into(), Value::String(hash)));
     Ok(json)
@@ -2802,6 +2836,10 @@ impl ResolvedPerson {
     /// the actor row itself, independent of whether a person resolved.
     pub(crate) fn kind(&self) -> &str {
         &self.kind
+    }
+
+    pub(crate) fn has_conflicting_bindings(&self) -> bool {
+        self.bindings.len() > 1
     }
 }
 

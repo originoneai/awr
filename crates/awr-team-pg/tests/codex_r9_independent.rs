@@ -1376,8 +1376,34 @@ async fn r9_event_only_historical_primary() {
         None,
     )
     .await;
-    let opened = open8(f, "open-event", &event["evidence_id"]).await.unwrap();
-    let id = opened["receipt"]["data"]["round_id"].as_str().unwrap();
+    assert!(matches!(
+        open8(f, "open-event", &event["evidence_id"]).await,
+        Err(PgError::EvidenceInvalid)
+    ));
+    let id = "hist-event-only-primary";
+    assert_eq!(
+        f.admin
+            .execute(
+                "INSERT INTO awr_team.review_rounds(
+                     tenant_id, project_id, id, work_id, round_index, bundle_hash,
+                     contract_hash, author_actor_id, state, author_person_id, evidence_id,
+                     execution_id, artifact_digest, execution_result_digest, author_client_id)
+                 SELECT e.tenant_id, e.project_id, $4, e.work_id,
+                        (SELECT COALESCE(MAX(round_index), 0) + 1 FROM awr_team.review_rounds
+                         WHERE tenant_id=e.tenant_id AND project_id=e.project_id AND work_id=e.work_id),
+                        e.digest, e.contract_hash, 'agent', 'open',
+                        (SELECT person_id FROM awr_team.person_agent_bindings
+                         WHERE tenant_id=e.tenant_id AND project_id=e.project_id
+                           AND agent_id='agent' AND status='active' LIMIT 1),
+                        e.id, e.execution_id, e.output_digest, e.execution_result_digest, 'cli-a'
+                 FROM awr_team.evidence e
+                 WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
+                &[&TENANT, &PROJECT, &event["evidence_id"].as_str().unwrap(), &id],
+            )
+            .await
+            .unwrap(),
+        1
+    );
     let before = submission8(f, id).await;
     assert_eq!(before["candidate_current"], true);
     renew_selection(f).await;
@@ -1506,10 +1532,40 @@ async fn r9_agent_event_only_and_simulated_execution() {
             None,
         )
         .await;
-        let opened = open8(&f, "new-review", &event["evidence_id"])
-            .await
-            .unwrap();
-        let id = &opened["receipt"]["data"]["round_id"];
+        assert!(matches!(
+            open8(&f, "new-review", &event["evidence_id"]).await,
+            Err(PgError::EvidenceInvalid)
+        ));
+        let hist_round_id = "hist-event-only-round";
+        assert_eq!(
+            f.admin
+                .execute(
+                    "INSERT INTO awr_team.review_rounds(
+                         tenant_id, project_id, id, work_id, round_index, bundle_hash,
+                         contract_hash, author_actor_id, state, author_person_id, evidence_id,
+                         execution_id, artifact_digest, execution_result_digest, author_client_id)
+                     SELECT e.tenant_id, e.project_id, $4, e.work_id,
+                            (SELECT COALESCE(MAX(round_index), 0) + 1 FROM awr_team.review_rounds
+                             WHERE tenant_id=e.tenant_id AND project_id=e.project_id AND work_id=e.work_id),
+                            e.digest, e.contract_hash, 'agent', 'open',
+                            (SELECT person_id FROM awr_team.person_agent_bindings
+                             WHERE tenant_id=e.tenant_id AND project_id=e.project_id
+                               AND agent_id='agent' AND status='active' LIMIT 1),
+                            e.id, e.execution_id, e.output_digest, e.execution_result_digest, 'cli-a'
+                     FROM awr_team.evidence e
+                     WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
+                    &[
+                        &TENANT,
+                        &PROJECT,
+                        &event["evidence_id"].as_str().unwrap(),
+                        &hist_round_id,
+                    ],
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let id = json!(hist_round_id);
         let prep_rev = prepare(&f.reads, REVIEWER, "a").await;
         let denied = f
             .reads

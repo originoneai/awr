@@ -501,6 +501,7 @@ pub(crate) async fn verify_receipt_with_context(
         payload,
         artifact_digest,
         run.get::<_, i64>("execution_version"),
+        true,
     )
     .await
 }
@@ -518,6 +519,7 @@ pub(crate) async fn verify_receipt_at_version_with_context(
     payload: &Value,
     artifact_digest: Option<&str>,
     expected_terminal_version: i64,
+    require_exec_workspace_settled_flag: bool,
 ) -> PgResult<Value> {
     let receipt: WorkspaceReceipt =
         serde_json::from_value(payload.clone()).map_err(|_| PgError::EvidenceInvalid)?;
@@ -569,7 +571,7 @@ pub(crate) async fn verify_receipt_at_version_with_context(
         || !receipt.effects_settled
         || receipt.artifact_verified
         || !run.get::<_, bool>("terminal_reported")
-        || !run.get::<_, bool>("workspace_effects_settled")
+        || (require_exec_workspace_settled_flag && !run.get::<_, bool>("workspace_effects_settled"))
         || receipt.scope_violation
         || receipt.settlement_scope != "admitted_workspace_paths"
         || receipt.admission_mode != "caller_managed"

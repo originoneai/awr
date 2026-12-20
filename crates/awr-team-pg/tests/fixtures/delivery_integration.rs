@@ -68,7 +68,11 @@ pub async fn setup_unmapped_integration() -> Fixture {
 
 /// Synthetic exact-base setup; all execution, evidence and review commands still run.
 pub async fn setup_content_integration() -> Fixture {
-    setup_integration_inner(None, None, None, false, true, &[], None, true).await
+    let fixture = setup_integration_inner(None, None, None, false, true, &[], None, true).await;
+    fixture.admin.execute("INSERT INTO awr_team.sessions(tenant_id,project_id,id,scope_id,work_id,actor_id,client_id,conversation_id,state,workstream_id,ownership_version)
+        VALUES($1,$2,'session-supervisor','main','a','supervisor','cli-supervisor','supervisor-conversation','active',$3,1)",
+        &[&TENANT,&PROJECT,&awr_core::Id::from(1).to_string()]).await.unwrap();
+    fixture
 }
 
 /// Bind an actual repository candidate before submitting evidence or approval.

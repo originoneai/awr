@@ -68,9 +68,13 @@ pub(super) async fn selection(
     work: &str,
 ) -> PgResult<Option<(DeliveryCandidate, String, String, i64, bool, i64)>> {
     let row = tx.query_opt("SELECT c.body_json,s.binding_digest,s.source_snapshot_id,s.ownership_version,
-        w.last_fence=s.fence,s.selection_version FROM awr_team.delivery_selections s
+        COALESCE(w.last_fence=s.fence, FALSE)
+          AND COALESCE(p.coordinator_epoch='' OR cl.coordinator_epoch=p.coordinator_epoch, FALSE),
+        s.selection_version FROM awr_team.delivery_selections s
         JOIN awr_team.delivery_candidates c USING(tenant_id,project_id,binding_digest)
         JOIN awr_team.work_runtime w ON w.tenant_id=s.tenant_id AND w.project_id=s.project_id AND w.scope_id=s.scope_id AND w.work_id=s.work_id
+        JOIN awr_team.projects p ON p.tenant_id=s.tenant_id AND p.id=s.project_id
+        LEFT JOIN awr_team.claims cl ON cl.tenant_id=s.tenant_id AND cl.project_id=s.project_id AND cl.id=s.claim_id
         WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.scope_id='main' AND s.work_id=$3",
         &[&tenant,&project,&work]).await?;
     row.map(|r| {
@@ -442,8 +446,9 @@ impl DeliverySyncStore {
                 *o == ownership && *f && c.binding.contract_hash == current_contract
             });
         let mut facts = Vec::new();
-        let rows = tx.query("SELECT f.envelope_json,f.id,i.receipt_json,x.binding_digest,x.source_snapshot_id,
-            x.ownership_version,x.coordinator_epoch,c.version=x.connector_version AND c.enabled AND c.coordinator_epoch=x.coordinator_epoch,x.selection_version
+        let rows = tx.query("SELECT f.envelope_json::text,f.id,i.receipt_json,x.binding_digest,x.source_snapshot_id,
+            x.ownership_version,x.coordinator_epoch,c.version=x.connector_version AND c.enabled AND c.coordinator_epoch=x.coordinator_epoch,x.selection_version,
+            i.state='applied'
             FROM awr_team.delivery_fact_heads h JOIN awr_team.delivery_facts f ON f.tenant_id=h.tenant_id AND f.project_id=h.project_id AND f.id=h.fact_id
             JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
             JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
@@ -452,23 +457,37 @@ impl DeliverySyncStore {
             &[&tenant,&project,&work]).await?;
         let facts_truncated = rows.len() > 32;
         for row in rows.into_iter().take(32) {
-            let envelope: DeliveryEnvelope =
-                serde_json::from_value(row.get(0)).map_err(|_| PgError::SourceDivergence)?;
-            let is_current = selected_current
-                && selected
-                    .as_ref()
-                    .is_some_and(|s| s.1 == row.get::<_, String>(3))
-                && Some(row.get::<_, String>(4)) == selected_snapshot
-                && row.get::<_, i64>(5) == ownership
-                && row.get::<_, String>(6) == auth.epoch
-                && row.get::<_, bool>(7)
-                && selected
-                    .as_ref()
-                    .is_some_and(|s| s.5 == row.get::<_, i64>(8));
-            facts.push(
-                json!({"fact_id":row.get::<_,String>(1),"current":is_current,
-                "observation":inbox::summary(&envelope),"receipt":row.get::<_,Value>(2)}),
-            );
+            let env_text: String = row.get(0);
+            let inbox_applied: bool = row.get(9);
+            match serde_json::from_str::<DeliveryEnvelope>(&env_text) {
+                Ok(envelope) => {
+                    let envelope_valid = envelope.validate().is_ok()
+                        && selected
+                            .as_ref()
+                            .is_none_or(|s| envelope.record.validate_against(&s.0.binding).is_ok());
+                    let is_current = envelope_valid
+                        && inbox_applied
+                        && selected_current
+                        && selected
+                            .as_ref()
+                            .is_some_and(|s| s.1 == row.get::<_, String>(3))
+                        && Some(row.get::<_, String>(4)) == selected_snapshot
+                        && row.get::<_, i64>(5) == ownership
+                        && row.get::<_, String>(6) == auth.epoch
+                        && row.get::<_, bool>(7)
+                        && selected
+                            .as_ref()
+                            .is_some_and(|s| s.5 == row.get::<_, i64>(8));
+                    facts.push(
+                        json!({"fact_id":row.get::<_,String>(1),"current":is_current,
+                        "observation":inbox::summary(&envelope),"receipt":row.get::<_,Value>(2)}),
+                    );
+                }
+                Err(_) => {
+                    facts.push(json!({"fact_id":row.get::<_,String>(1),"current":false,
+                        "observation":{"invalid_envelope":true},"receipt":row.get::<_,Value>(2)}));
+                }
+            }
         }
         let rows = tx.query("SELECT i.receipt_json FROM awr_team.delivery_inbox i JOIN awr_team.delivery_connectors c
             ON c.tenant_id=i.tenant_id AND c.project_id=i.project_id AND c.id=i.connector_id

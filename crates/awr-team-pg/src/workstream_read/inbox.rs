@@ -194,12 +194,13 @@ pub(super) async fn facts(
                 "mapping_present":configured_delivery,
                 "matching_template_available":matching_template_available,
                 "basis":"current_enabled_connector_registration"});
-            let rows = tx.query("SELECT f.envelope_json FROM awr_team.delivery_fact_heads h
+            let rows = tx.query("SELECT f.envelope_json::text FROM awr_team.delivery_fact_heads h
                 JOIN awr_team.delivery_facts f ON (f.tenant_id,f.project_id,f.id)=(h.tenant_id,h.project_id,h.fact_id)
                 JOIN awr_team.delivery_inbox i ON (i.tenant_id,i.project_id,i.id)=(f.tenant_id,f.project_id,f.inbox_id)
                 JOIN awr_team.delivery_inspections x ON (x.tenant_id,x.project_id,x.id)=(i.tenant_id,i.project_id,i.inspection_id)
                 JOIN awr_team.delivery_connectors c ON (c.tenant_id,c.project_id,c.id)=(h.tenant_id,h.project_id,h.connector_id)
-                WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND x.binding_digest=$4
+                WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND i.state='applied'
+                  AND x.binding_digest=$4
                   AND x.selection_version=$5 AND x.source_snapshot_id=$6 AND x.ownership_version=$7
                   AND x.coordinator_epoch=$8 AND c.version=x.connector_version AND c.enabled
                   AND c.coordinator_epoch=x.coordinator_epoch
@@ -208,8 +209,9 @@ pub(super) async fn facts(
             data["facts_truncated"] = json!(rows.len() > 32);
             let mut checks = Vec::new();
             for row in rows.iter().take(32) {
+                let env_text: String = row.get(0);
                 let envelope: DeliveryEnvelope =
-                    serde_json::from_value(row.get(0)).map_err(|_| PgError::SourceDivergence)?;
+                    serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
                 if envelope
                     .record
                     .binding()
@@ -217,7 +219,9 @@ pub(super) async fn facts(
                 {
                     return Err(PgError::SourceDivergence);
                 }
-                if let DeliveryRecord::Verification(r) = envelope.record {
+                if envelope.validate().is_ok()
+                    && let DeliveryRecord::Verification(r) = envelope.record
+                {
                     checks.push(json!({"check":r.check,"run_id":r.run_id,"outcome":r.outcome}));
                 }
             }

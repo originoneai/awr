@@ -689,8 +689,13 @@ impl DeliveryReleaseStore {
         project_id: &str,
         work_id: &str,
     ) -> PgResult<FiveFactCompletionProjection> {
-        let (contract, contract_hash) =
+        let (mut contract, contract_hash, is_live_snapshot) =
             load_active_contract(tx, tenant_id, project_id, work_id).await?;
+        if !is_live_snapshot {
+            // Historical snapshots may still be read for diagnostics, but their
+            // manual attestation opt-ins are never active release/integration policy.
+            contract.manual_attestation_policy = None;
+        }
         Self::five_fact_projection_with_contract_in_tx(
             tx,
             tenant_id,
@@ -797,6 +802,7 @@ impl DeliveryReleaseStore {
                                AND event_type = 'evidence.recorded'
                                AND payload_json->>'evidence_id' = $4
                                AND payload_json ? 'coordinator_epoch'
+                               AND COALESCE(payload_json->>'coordinator_epoch', '') <> ''
                              ORDER BY project_revision DESC, event_index DESC
                              LIMIT 1",
                             &[&tenant_id, &project_id, &work_id, &evidence_id],
@@ -844,6 +850,7 @@ impl DeliveryReleaseStore {
                            AND event_type = 'evidence.recorded'
                            AND payload_json->>'evidence_id' = $4
                            AND payload_json ? 'coordinator_epoch'
+                           AND COALESCE(payload_json->>'coordinator_epoch', '') <> ''
                          ORDER BY project_revision DESC, event_index DESC
                          LIMIT 1",
                         &[&tenant_id, &project_id, &work_id, &evidence_id],
@@ -1540,13 +1547,13 @@ async fn load_contract_for_snapshot(
     Ok(Some((contract, contract_hash)))
 }
 
-async fn load_active_contract(
+async fn load_live_active_contract(
     tx: &Transaction<'_>,
     tenant_id: &str,
     project_id: &str,
     work_id: &str,
-) -> PgResult<(WorkContract, String)> {
-    let row = tx
+) -> PgResult<Option<(WorkContract, String)>> {
+    let Some(row) = tx
         .query_opt(
             "SELECT c.contract_json, c.contract_hash
              FROM awr_team.work_contracts c
@@ -1557,28 +1564,46 @@ async fn load_active_contract(
                AND c.scope_id = 'main' AND c.work_id = $3",
             &[&tenant_id, &project_id, &work_id],
         )
-        .await?;
-    let row = match row {
-        Some(row) => row,
-        None => tx
-            .query_opt(
-                "SELECT c.contract_json, c.contract_hash
-                 FROM awr_team.work_contracts c
-                 JOIN awr_team.source_snapshots s
-                   ON s.tenant_id = c.tenant_id AND s.project_id = c.project_id AND s.id = c.snapshot_id
-                 WHERE c.tenant_id = $1 AND c.project_id = $2
-                   AND c.scope_id = 'main' AND c.work_id = $3
-                 ORDER BY s.created_at DESC, c.snapshot_id DESC LIMIT 1",
-                &[&tenant_id, &project_id, &work_id],
-            )
-            .await?
-            .ok_or(PgError::PreconditionsChanged)?,
+        .await?
+    else {
+        return Ok(None);
     };
     let contract_json: Value = row.get(0);
     let contract_hash: String = row.get(1);
     let contract: WorkContract =
         serde_json::from_value(contract_json).map_err(|_| PgError::SourceDivergence)?;
-    Ok((contract, contract_hash))
+    Ok(Some((contract, contract_hash)))
+}
+
+async fn load_active_contract(
+    tx: &Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    work_id: &str,
+) -> PgResult<(WorkContract, String, bool)> {
+    if let Some((contract, contract_hash)) =
+        load_live_active_contract(tx, tenant_id, project_id, work_id).await?
+    {
+        return Ok((contract, contract_hash, true));
+    }
+    let row = tx
+        .query_opt(
+            "SELECT c.contract_json, c.contract_hash
+             FROM awr_team.work_contracts c
+             JOIN awr_team.source_snapshots s
+               ON s.tenant_id = c.tenant_id AND s.project_id = c.project_id AND s.id = c.snapshot_id
+             WHERE c.tenant_id = $1 AND c.project_id = $2
+               AND c.scope_id = 'main' AND c.work_id = $3
+             ORDER BY s.created_at DESC, c.snapshot_id DESC LIMIT 1",
+            &[&tenant_id, &project_id, &work_id],
+        )
+        .await?
+        .ok_or(PgError::PreconditionsChanged)?;
+    let contract_json: Value = row.get(0);
+    let contract_hash: String = row.get(1);
+    let contract: WorkContract =
+        serde_json::from_value(contract_json).map_err(|_| PgError::SourceDivergence)?;
+    Ok((contract, contract_hash, false))
 }
 
 async fn enforce_release_trust_policy(
@@ -1593,7 +1618,11 @@ async fn enforce_release_trust_policy(
         if automatically_verified {
             return Err(PgError::EvidenceInvalid);
         }
-        let (contract, _) = load_active_contract(tx, tenant_id, project_id, work_id).await?;
+        let Some((contract, _)) =
+            load_live_active_contract(tx, tenant_id, project_id, work_id).await?
+        else {
+            return Err(PgError::Forbidden);
+        };
         let allowed = contract
             .manual_attestation_policy
             .as_ref()
@@ -2468,7 +2497,7 @@ async fn project_verified_detailed(
         let raw_check: Option<String> = row.get(16);
         let raw_outcome: Option<String> = row.get(17);
         let raw_contract_hash: Option<String> = row.get(18);
-        let raw_source: Option<String> = row.get(19);
+        let _raw_source: Option<String> = row.get(19);
         let epoch_current = current_epoch.is_empty()
             || (inspection_epoch == current_epoch && connector_epoch == current_epoch);
         let inspection_selection_matches = match selected {
@@ -2481,6 +2510,14 @@ async fn project_verified_detailed(
             }
             None => true,
         };
+        let connector_source_allowed = connector_fact_source == "adapter_observation"
+            || (allow_operator_integration && connector_fact_source == "operator_recorded");
+        let immutable_binding_current = connector_enabled
+            && inspection_connector_version == connector_version
+            && connector_source_allowed
+            && epoch_current
+            && inspection_selection_matches
+            && (selected.is_some() || raw_contract_hash.as_deref() == Some(contract_hash));
         let parsed = serde_json::from_str::<DeliveryEnvelope>(&envelope_text).ok();
         let envelope_valid = parsed.as_ref().is_some_and(|env| env.validate().is_ok());
         if let Some(envelope) = parsed
@@ -2543,23 +2580,42 @@ async fn project_verified_detailed(
                 });
             } else {
                 any_stale = true;
+                // A current-inspection non-passing observation whose envelope copy
+                // drifted (e.g. target reference, contract_hash, or source mismatch)
+                // can never grant passing credit, nor silently disappear to revive
+                // an older pass.
+                if immutable_binding_current && outcome != "passed" && !run.check.trim().is_empty()
+                {
+                    let causal_hint_us =
+                        receipt_recorded_at_us.map_or(recorded_at_us, |r| recorded_at_us.max(r));
+                    per_connector_check
+                        .entry((connector_id, run.check.clone()))
+                        .or_default()
+                        .record(
+                            ObservedCheckOutcome {
+                                recorded_at_us,
+                                generation,
+                                record_id: fact_id,
+                                outcome,
+                            },
+                            causal_hint_us,
+                        );
+                }
             }
         } else {
             // An invalid/corrupted verification record can never grant passing credit,
-            // but an invalid current-selection failure must still preserve the unresolved
-            // failure so an older passing observation cannot revive.
+            // but any current-inspection non-passing observation (`failed`, `running`,
+            // `unknown`) must still supersede older passes until a fresh valid pass
+            // replaces it.
             any_stale = true;
-            let raw_source_allowed = raw_source.as_deref() == Some("adapter_observation")
-                || (allow_operator_integration
-                    && raw_source.as_deref() == Some("operator_recorded"));
-            if raw_outcome.as_deref() == Some("failed")
-                && connector_enabled
-                && inspection_connector_version == connector_version
-                && raw_source.as_deref() == Some(connector_fact_source.as_str())
-                && raw_source_allowed
-                && epoch_current
-                && raw_contract_hash.as_deref() == Some(contract_hash)
-                && inspection_selection_matches
+            let preserved_non_pass = match raw_outcome.as_deref() {
+                Some("failed") => Some("failed"),
+                Some("running") => Some("running"),
+                Some("unknown") => Some("unknown"),
+                _ => None,
+            };
+            if let Some(non_pass_outcome) = preserved_non_pass
+                && immutable_binding_current
                 && let Some(check_name) = raw_check
                     .as_deref()
                     .map(str::trim)
@@ -2575,7 +2631,7 @@ async fn project_verified_detailed(
                             recorded_at_us,
                             generation,
                             record_id: fact_id,
-                            outcome: "failed",
+                            outcome: non_pass_outcome,
                         },
                         causal_hint_us,
                     );
@@ -4243,7 +4299,10 @@ async fn project_merged(
                         d.request_json#>>'{prepare,read_set,contract_hash}',
                         d.request_json#>>'{prepare,read_set,coordinator_epoch}',
                         d.id,
-                        COALESCE(di.recorded_at >= d.dispatched_at, FALSE)
+                        COALESCE(x.created_at >= d.dispatched_at AND di.recorded_at >= d.dispatched_at, FALSE),
+                        COALESCE(x.connector_version::text = d.request_json#>>'{prepare,connector_version}', FALSE),
+                        d.request_json#>>'{prepare,read_set,work_id}',
+                        d.request_json#>>'{prepare,read_set,workstream_id}'
                  FROM awr_team.delivery_integration_intents d
                  JOIN awr_team.delivery_facts f
                    ON f.tenant_id = d.tenant_id AND f.project_id = d.project_id
@@ -4251,9 +4310,13 @@ async fn project_merged(
                  LEFT JOIN awr_team.delivery_inbox di
                    ON di.tenant_id = f.tenant_id AND di.project_id = f.project_id
                   AND di.id = f.inbox_id
+                 LEFT JOIN awr_team.delivery_inspections x
+                   ON x.tenant_id = di.tenant_id AND x.project_id = di.project_id
+                  AND x.id = di.inspection_id
                  WHERE d.tenant_id = $1 AND d.project_id = $2 AND d.work_id = $3
                    AND d.state = 'confirmed'
-                 ORDER BY d.created_at DESC, d.id DESC LIMIT 8",
+                   AND d.confirmation_current = TRUE
+                 ORDER BY d.created_at DESC, d.id DESC",
                 &[&tenant_id, &project_id, &work_id],
             )
             .await?;
@@ -4269,19 +4332,28 @@ async fn project_merged(
             let intent_epoch: Option<String> = row.get(8);
             let intent_id: String = row.get(9);
             let after_dispatch: bool = row.get(10);
-            if confirmation_current != Some(true) || !after_dispatch {
+            let connector_version_matches: bool = row.get(11);
+            let intent_work_id: Option<String> = row.get(12);
+            let intent_workstream_id: Option<String> = row.get(13);
+            if confirmation_current != Some(true)
+                || !after_dispatch
+                || !connector_version_matches
+                || intent_work_id.as_deref() != Some(work_id)
+            {
                 continue;
             }
             if !current_epoch.is_empty() && intent_epoch.as_deref() != Some(current_epoch) {
                 continue;
             }
             if let Some(sel) = selected {
+                let sel_workstream = sel.candidate.binding.workstream_id.to_string();
                 if intent_candidate.as_deref() != Some(sel.binding_digest.as_str())
                     || intent_selection_version.as_deref()
                         != Some(sel.selection_version.to_string().as_str())
                     || intent_snapshot.as_deref() != Some(sel.source_snapshot_id.as_str())
                     || intent_ownership.as_deref()
                         != Some(sel.ownership_version.to_string().as_str())
+                    || intent_workstream_id.as_deref() != Some(sel_workstream.as_str())
                     || intent_contract.as_deref() != Some(contract_hash)
                 {
                     continue;
@@ -4305,7 +4377,8 @@ async fn project_merged(
         }
 
         // 2. Otherwise inspect current integration_observation heads (e.g. pull-only / external merge).
-        // Observations belonging to any recorded integration intent are governed exclusively by Step 1.
+        // Observations belonging to any recorded integration intent (even if moved to another work)
+        // are governed exclusively by Step 1.
         let heads = tx
             .query(
                 "SELECT f.envelope_json::text, f.inbox_id,
@@ -4327,7 +4400,6 @@ async fn project_merged(
                    AND NOT EXISTS (
                        SELECT 1 FROM awr_team.delivery_integration_intents d
                        WHERE d.tenant_id = f.tenant_id AND d.project_id = f.project_id
-                         AND d.work_id = $3
                          AND (
                              d.confirmation_fact_id = f.id
                              OR (
@@ -4336,7 +4408,7 @@ async fn project_merged(
                              )
                          )
                    )
-                 ORDER BY h.generation DESC, h.slot ASC LIMIT 8",
+                 ORDER BY h.generation DESC, h.slot ASC",
                 &[&tenant_id, &project_id, &work_id],
             )
             .await?;
@@ -4483,41 +4555,54 @@ async fn evaluate_integration_observation_row(
             "SELECT envelope_json::text FROM awr_team.delivery_facts
              WHERE tenant_id = $1 AND project_id = $2 AND inbox_id = $3
                AND envelope_json->'record'->>'kind' = 'integration_content_proof'
-             ORDER BY id ASC LIMIT 16",
-            &[&tenant_id, &project_id, &inbox_id],
+               AND envelope_json->'record'->'data'->>'observation_reference' = $4
+             ORDER BY id ASC",
+            &[&tenant_id, &project_id, &inbox_id, &obs.external_reference],
         )
         .await?;
-    for row in proof_rows {
-        let proof_text: String = row.get(0);
-        let Ok(proof_env) = serde_json::from_str::<DeliveryEnvelope>(&proof_text) else {
-            continue;
-        };
-        if proof_env.validate().is_err() {
-            continue;
-        }
-        let DeliveryRecord::IntegrationContentProof(proof) = proof_env.record else {
-            continue;
-        };
-        if proof.observation_reference != obs.external_reference {
-            continue;
-        }
-        if proof.proves_observation(&obs).unwrap_or(false) {
-            let target_checks_verified = match &proof.witness {
-                IntegrationContentWitness::EquivalentMovedTargetDiff {
-                    target_checks_verified,
-                    ..
-                } => Some(*target_checks_verified),
-                _ => Some(true),
-            };
-            return Ok(Some(MergedFact {
-                status: MergedFactStatus::Satisfied,
-                target_commit: Some(result_rev.value.clone()),
-                content_proof_kind: Some(proof.witness.kind().to_owned()),
+    // Exactly one matching content proof for this observation is required —
+    // matching `delivery_sync::integration::content::resolve` at confirmation time.
+    if proof_rows.len() != 1 {
+        return Ok(None);
+    }
+    let proof_text: String = proof_rows[0].get(0);
+    let Ok(proof_env) = serde_json::from_str::<DeliveryEnvelope>(&proof_text) else {
+        return Ok(None);
+    };
+    if proof_env.validate().is_err() {
+        return Ok(None);
+    }
+    let DeliveryRecord::IntegrationContentProof(proof) = proof_env.record else {
+        return Ok(None);
+    };
+    if proof.observation_reference != obs.external_reference {
+        return Ok(None);
+    }
+    if proof.proves_observation(&obs).unwrap_or(false) {
+        let target_checks_verified = match &proof.witness {
+            IntegrationContentWitness::EquivalentMovedTargetDiff {
+                result_snapshot,
+                expected_merged_tree,
                 target_checks_verified,
-                trust_level: Some("adapter_observation".into()),
-                automatically_verified: true,
-            }));
-        }
+                ..
+            } => {
+                if result_snapshot != expected_merged_tree
+                    || (!obs.binding.required_checks.is_empty() && !*target_checks_verified)
+                {
+                    return Ok(None);
+                }
+                Some(*target_checks_verified)
+            }
+            _ => Some(true),
+        };
+        return Ok(Some(MergedFact {
+            status: MergedFactStatus::Satisfied,
+            target_commit: Some(result_rev.value.clone()),
+            content_proof_kind: Some(proof.witness.kind().to_owned()),
+            target_checks_verified,
+            trust_level: Some("adapter_observation".into()),
+            automatically_verified: true,
+        }));
     }
     Ok(None)
 }
@@ -4537,8 +4622,8 @@ pub(crate) async fn is_confirmed_integration_fact_valid_in_tx(
     let Ok(candidate) = serde_json::from_value::<DeliveryCandidate>(candidate_json.clone()) else {
         return Ok(false);
     };
-    let Ok((contract, contract_hash)) =
-        load_active_contract(tx, tenant_id, project_id, work_id).await
+    let Ok(Some((contract, contract_hash))) =
+        load_live_active_contract(tx, tenant_id, project_id, work_id).await
     else {
         return Ok(false);
     };

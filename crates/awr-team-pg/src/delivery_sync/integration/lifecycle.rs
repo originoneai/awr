@@ -971,14 +971,15 @@ impl DeliverySyncStore {
         if !matches!(intent.state.as_str(), "dispatched" | "unknown") {
             return Err(PgError::RecoveryBlocked);
         }
-        let row = tx.query_opt("SELECT f.envelope_json,i.connector_id,x.binding_digest,x.connector_version,i.id
+        let row = tx.query_opt("SELECT f.envelope_json::text,i.connector_id,x.binding_digest,x.connector_version,i.id
             FROM awr_team.delivery_facts f JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
             JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
             JOIN awr_team.delivery_integration_intents d ON d.tenant_id=f.tenant_id AND d.project_id=f.project_id AND d.id=$4
             WHERE f.tenant_id=$1 AND f.project_id=$2 AND f.id=$3 AND x.created_at>=d.dispatched_at AND i.recorded_at>=d.dispatched_at",
             &[&tenant,&project,&request.fact_id,&request.integration_id]).await?.ok_or(PgError::EvidenceInvalid)?;
+        let env_text: String = row.get(0);
         let envelope: DeliveryEnvelope =
-            serde_json::from_value(row.get(0)).map_err(|_| PgError::SourceDivergence)?;
+            serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
         envelope.validate().map_err(|_| PgError::EvidenceInvalid)?;
         envelope
             .record
@@ -1206,7 +1207,7 @@ impl DeliverySyncStore {
             .get(0);
         let state: String = row.get(0);
         let confirmation = if let Some(fact) = row.get::<_, Option<String>>(7) {
-            let proof = tx.query_opt("SELECT f.envelope_json,i.receipt_json,x.connector_version,
+            let proof = tx.query_opt("SELECT f.envelope_json::text,i.receipt_json,x.connector_version,
                 x.binding_digest,x.id,i.id FROM awr_team.delivery_facts f
                 JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
                 JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
@@ -1214,14 +1215,16 @@ impl DeliverySyncStore {
                 WHERE f.tenant_id=$1 AND f.project_id=$2 AND f.id=$3 AND i.connector_id=$4 AND c.work_id=$5",
                 &[&tenant, &project, &fact, &prepare.connector_id, &work]).await?
                 .ok_or(PgError::SourceDivergence)?;
-            let envelope: Value = proof.get(0);
+            let env_text: String = proof.get(0);
+            let envelope: Value =
+                serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
             let reference = envelope["record"]["data"]["external_reference"]
                 .as_str()
                 .ok_or(PgError::SourceDivergence)?;
             let content_facts =
                 content::details(tx, tenant, project, &proof.get::<_, String>(5), reference)
                     .await?;
-            json!({"fact_id":fact,"envelope":proof.get::<_,Value>(0),
+            json!({"fact_id":fact,"envelope":envelope,
                 "receipt":proof.get::<_,Value>(1),"connector_version":proof.get::<_,i64>(2).to_string(),
                 "candidate_digest":proof.get::<_,String>(3),"inspection_id":proof.get::<_,String>(4),
                 "content_proof_facts":content_facts})

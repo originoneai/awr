@@ -98,7 +98,7 @@ pub(super) async fn resolve(
     }
     let rows = tx
         .query(
-            "SELECT id,envelope_json FROM awr_team.delivery_facts
+            "SELECT id,envelope_json::text FROM awr_team.delivery_facts
          WHERE tenant_id=$1 AND project_id=$2 AND inbox_id=$3
            AND envelope_json->'record'->>'kind'='integration_content_proof'
          ORDER BY id LIMIT 33",
@@ -110,8 +110,9 @@ pub(super) async fn resolve(
     }
     let mut matched = None;
     for row in rows {
+        let env_text: String = row.get(1);
         let envelope: DeliveryEnvelope =
-            serde_json::from_value(row.get(1)).map_err(|_| PgError::SourceDivergence)?;
+            serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
         envelope.validate().map_err(|_| PgError::EvidenceInvalid)?;
         let DeliveryRecord::IntegrationContentProof(proof) = envelope.record else {
             return Err(PgError::EvidenceInvalid);
@@ -170,7 +171,7 @@ pub(in crate::delivery_sync) async fn current_target_contains(
     candidate: &DeliveryCandidate,
     selection: i64,
 ) -> PgResult<bool> {
-    let rows = tx.query("SELECT f.envelope_json,i.id,x.connector_version FROM awr_team.delivery_fact_heads h
+    let rows = tx.query("SELECT f.envelope_json::text,i.id,x.connector_version FROM awr_team.delivery_fact_heads h
         JOIN awr_team.delivery_facts f ON (f.tenant_id,f.project_id,f.id)=(h.tenant_id,h.project_id,h.fact_id)
         JOIN awr_team.delivery_inbox i ON (i.tenant_id,i.project_id,i.id)=(f.tenant_id,f.project_id,f.inbox_id)
         JOIN awr_team.delivery_inspections x ON (x.tenant_id,x.project_id,x.id)=(i.tenant_id,i.project_id,i.inspection_id)
@@ -188,8 +189,9 @@ pub(in crate::delivery_sync) async fn current_target_contains(
         return Err(PgError::ResponseTooLarge);
     }
     for row in rows {
+        let env_text: String = row.get(0);
         let envelope: DeliveryEnvelope =
-            serde_json::from_value(row.get(0)).map_err(|_| PgError::SourceDivergence)?;
+            serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
         envelope.validate().map_err(|_| PgError::EvidenceInvalid)?;
         envelope
             .record
@@ -239,7 +241,7 @@ pub(super) async fn details(
 ) -> PgResult<Value> {
     let rows = tx
         .query(
-            "SELECT id,envelope_json FROM awr_team.delivery_facts
+            "SELECT id,envelope_json::text FROM awr_team.delivery_facts
          WHERE tenant_id=$1 AND project_id=$2 AND inbox_id=$3
            AND envelope_json->'record'->>'kind'='integration_content_proof'
            AND envelope_json->'record'->'data'->>'observation_reference'=$4
@@ -247,9 +249,12 @@ pub(super) async fn details(
             &[&tenant, &project, &inbox, &reference],
         )
         .await?;
-    Ok(json!(
-        rows.into_iter()
-            .map(|r| json!({"fact_id":r.get::<_,String>(0),"envelope":r.get::<_,Value>(1)}))
-            .collect::<Vec<_>>()
-    ))
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let env_text: String = r.get(1);
+        let env_val: Value = serde_json::from_str(&env_text)
+            .unwrap_or_else(|_| json!({"unparseable_json": true, "raw_envelope_text": env_text}));
+        out.push(json!({"fact_id": r.get::<_, String>(0), "envelope": env_val}));
+    }
+    Ok(json!(out))
 }

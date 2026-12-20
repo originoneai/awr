@@ -296,7 +296,11 @@ pub(super) async fn require_settled(
         }
         let receipt = tx.query_opt(
             "SELECT receipt_kind,digest,payload_json,reporter_actor_id FROM awr_team.execution_receipts
-             WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3 ORDER BY created_at DESC,id DESC LIMIT 1",
+             WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
+             ORDER BY (CASE WHEN payload_json->>'execution_version' ~ '^[0-9]{1,18}$'
+                            THEN (payload_json->>'execution_version')::bigint
+                            ELSE NULL END) DESC NULLS LAST,
+                      created_at DESC, id DESC LIMIT 1",
             &[&tenant,&project,&run.get::<_,String>("id")],
         ).await?.ok_or(PgError::RecoveryBlocked)?;
         let kind: String = receipt.get(0);
@@ -405,7 +409,9 @@ fn bound_terminal_receipt(run: &Row, payload: &Value, kind: &str) -> bool {
                     "execution_coordinator_epoch",
                     "coordinator_epoch",
                 )
-                && payload["executor_stopped"] != false
+                && payload
+                    .get("executor_stopped")
+                    .is_none_or(|v| v == &Value::Bool(true))
         }
         _ => false,
     }

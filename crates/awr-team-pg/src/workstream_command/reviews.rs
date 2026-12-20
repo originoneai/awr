@@ -1188,10 +1188,14 @@ async fn open(
     let requested_reviewer = json!(requested_reviewer);
     let row = tx
         .query_opt(
-            "SELECT work_id, contract_hash, digest, execution_id, output_digest, execution_result_digest,
-                    member_origins_json, created_by, input_digest, status, payload_json,
-                    revoked_at IS NOT NULL
-             FROM awr_team.evidence WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            "SELECT e.work_id, e.contract_hash, e.digest, e.execution_id, e.output_digest,
+                    e.execution_result_digest, e.member_origins_json, e.created_by, e.input_digest,
+                    e.status, e.payload_json, e.revoked_at IS NOT NULL,
+                    e.artifact_id, a.state, a.sha256, a.content, a.byte_length
+             FROM awr_team.evidence e
+             LEFT JOIN awr_team.artifacts a
+               ON a.tenant_id=e.tenant_id AND a.project_id=e.project_id AND a.id=e.artifact_id
+             WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.id=$3",
             &[&tenant, &project, &a.evidence_id],
         )
         .await?
@@ -1202,9 +1206,15 @@ async fn open(
     let execution_id: Option<String> = row.get(3);
     let artifact_digest: Option<String> = row.get(4);
     let execution_result_digest: Option<String> = row.get(5);
+    let ev_input: Option<String> = row.get(8);
     let ev_status: String = row.get(9);
     let ev_payload: Value = row.get(10);
     let ev_revoked: bool = row.get(11);
+    let ev_artifact_id: Option<String> = row.get(12);
+    let art_state: Option<String> = row.get(13);
+    let art_sha: Option<String> = row.get(14);
+    let art_content: Option<Vec<u8>> = row.get(15);
+    let art_len: Option<i64> = row.get(16);
     if work_id != command.work_id || ev_status != "active" || ev_revoked {
         return Err(PgError::EvidenceInvalid);
     }
@@ -1242,6 +1252,43 @@ async fn open(
         &digest_v,
     )
     .await?;
+    let expected_digest = crate::review::evidence_digest(
+        &work_id,
+        &contract_hash,
+        ev_input.as_deref(),
+        artifact_digest.as_deref(),
+        execution_result_digest.as_deref(),
+        &ev_payload,
+    )?;
+    let artifact_ok = if ev_artifact_id.is_some() {
+        art_state.as_deref() == Some("finalized")
+            && art_content.as_deref().is_some_and(|bytes| {
+                let actual = crate::source::sha256_hex(bytes);
+                art_len == Some(bytes.len() as i64)
+                    && art_sha.as_deref() == Some(actual.as_str())
+                    && artifact_digest.as_deref() == Some(actual.as_str())
+            })
+    } else {
+        artifact_digest.is_none()
+    };
+    if digest_v != expected_digest || !artifact_ok {
+        return Err(PgError::EvidenceInvalid);
+    }
+    let has_active_selection: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM awr_team.delivery_selections
+             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3)",
+            &[&tenant, &project, &command.work_id],
+        )
+        .await?
+        .get(0);
+    let open_agent_policy = contract.completion_policy == crate::review::AGENT_REVIEW_POLICY
+        || contract.completion_policy == simulated_member::POLICY;
+    let require_execution = has_active_selection
+        && (open_agent_policy || contract.completion_policy == "trusted_execution_and_review");
+    if require_execution && execution_id.is_none() {
+        return Err(PgError::EvidenceInvalid);
+    }
     if contract.completion_policy != "ordinary_confirm"
         && crate::delivery_releases::evidence_payload_declares_failure(&ev_payload)
     {
@@ -1273,29 +1320,40 @@ async fn open(
         None
     };
     let author_person = if let Some(origins) = &member_origins {
-        origins.opener.member_id.clone()
+        Some(origins.opener.member_id.clone())
     } else {
-        match resolve_person_id(tx, tenant, project, &auth.actor_id).await {
-            Ok(p) => p,
-            Err(_) => {
-                tx.execute(
-                    "INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status)
-                 SELECT $1,$2,a.id,COALESCE(NULLIF(trim(a.display_name), ''), a.id),'active'
-                 FROM awr_team.actors a
-                 WHERE a.tenant_id=$1 AND a.id=$3
-                 ON CONFLICT (tenant_id, project_id, id) DO NOTHING",
-                    &[&tenant, &project, &auth.actor_id],
-                )
-                .await?;
-                if auth.actor_kind == "agent" {
+        let actor_ids = [auth.actor_id.clone()];
+        let resolved = crate::review::resolve_person_ids(tx, tenant, project, &actor_ids).await?;
+        let has_conflicting_bindings = resolved
+            .get(&auth.actor_id)
+            .is_some_and(crate::review::ResolvedPerson::has_conflicting_bindings);
+        if has_conflicting_bindings {
+            // Never mask conflicting active person_agent_bindings by synthesizing
+            // or pinning a raw actor_id self-binding.
+            None
+        } else {
+            match resolve_person_id(tx, tenant, project, &auth.actor_id).await {
+                Ok(p) => Some(p),
+                Err(_) => {
                     tx.execute(
-                        "INSERT INTO awr_team.person_agent_bindings(tenant_id,project_id,id,person_id,agent_id,status)
-                     VALUES ($1,$2,$3,$4,$4,'active') ON CONFLICT DO NOTHING",
-                        &[&tenant, &project, &crate::tx::new_id(), &auth.actor_id],
+                        "INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status)
+                     SELECT $1,$2,a.id,COALESCE(NULLIF(trim(a.display_name), ''), a.id),'active'
+                     FROM awr_team.actors a
+                     WHERE a.tenant_id=$1 AND a.id=$3
+                     ON CONFLICT (tenant_id, project_id, id) DO NOTHING",
+                        &[&tenant, &project, &auth.actor_id],
                     )
                     .await?;
+                    if auth.actor_kind == "agent" {
+                        tx.execute(
+                            "INSERT INTO awr_team.person_agent_bindings(tenant_id,project_id,id,person_id,agent_id,status)
+                         VALUES ($1,$2,$3,$4,$4,'active') ON CONFLICT DO NOTHING",
+                            &[&tenant, &project, &crate::tx::new_id(), &auth.actor_id],
+                        )
+                        .await?;
+                    }
+                    Some(auth.actor_id.clone())
                 }
-                auth.actor_id.clone()
             }
         }
     };
@@ -2216,6 +2274,7 @@ async fn complete(
                            AND event_type='evidence.recorded'
                            AND payload_json->>'evidence_id'=$4
                            AND payload_json ? 'coordinator_epoch'
+                           AND COALESCE(payload_json->>'coordinator_epoch', '') <> ''
                          ORDER BY project_revision DESC, event_index DESC
                          LIMIT 1",
                         &[&tenant, &project, &command.work_id, &a.evidence_id],
