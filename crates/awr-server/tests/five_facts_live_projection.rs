@@ -28,7 +28,34 @@ use awr_team::{
 use awr_team_pg::{IngestRequest, SourceFile, SourceStore, WorkstreamReadStore};
 use fixture::{A, PROJECT, TENANT, enable_writes};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
+
+const LIVE_BYTES: &[u8] = b"live-five-facts-artifact-bytes-1";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn canonical_evidence_digest(
+    work_id: &str,
+    contract_hash: &str,
+    input_digest: Option<&str>,
+    output_digest: Option<&str>,
+    execution_result_digest: Option<&str>,
+    payload: &Value,
+) -> String {
+    let canonical = awr_team::canonical_json(&json!({
+        "work_id": work_id,
+        "contract_hash": contract_hash,
+        "input_digest": input_digest,
+        "output_digest": output_digest,
+        "execution_result_digest": execution_result_digest,
+        "payload": payload,
+    }))
+    .unwrap();
+    sha256_hex(&canonical)
+}
 
 struct Server {
     query_url: String,
@@ -293,13 +320,23 @@ async fn insert_evidence(
     contract_hash: &str,
     result_digest: &str,
     payload: Value,
-) {
+) -> String {
+    let input_digest = "b".repeat(64);
+    let ev_digest = canonical_evidence_digest(
+        work_id,
+        contract_hash,
+        Some(&input_digest),
+        Some(result_digest),
+        Some(result_digest),
+        &payload,
+    );
     admin
         .execute(
             "INSERT INTO awr_team.evidence(
                 tenant_id, project_id, id, work_id, execution_id, artifact_id, contract_hash,
-                input_digest, output_digest, evidence_kind, trust_basis, digest, payload_json, created_by
-             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'report','trusted_executor',$10,$11,'agent')",
+                input_digest, output_digest, execution_result_digest, evidence_kind, trust_basis,
+                digest, payload_json, created_by
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,'report','trusted_executor',$10,$11,'agent')",
             &[
                 &TENANT,
                 &PROJECT,
@@ -308,14 +345,15 @@ async fn insert_evidence(
                 &exec_id,
                 &art_id,
                 &contract_hash,
-                &"b".repeat(64),
+                &input_digest,
                 &result_digest,
-                &"c".repeat(64),
+                &ev_digest,
                 &payload,
             ],
         )
         .await
         .unwrap();
+    ev_digest
 }
 
 async fn seed_merge_observation(
@@ -465,7 +503,7 @@ async fn live_http_read_endpoints_project_five_facts_across_verification_merge_r
     let (contract_hash, snapshot_id) = publish_five_stage_contract(&db, work_id).await;
     let server = start(store).await;
 
-    let result_digest = "a".repeat(64);
+    let result_digest = sha256_hex(LIVE_BYTES);
     let exec_id = "exec-live-a";
     let art_id = "art-live-a";
     admin
@@ -489,9 +527,16 @@ async fn live_http_read_endpoints_project_five_facts_across_verification_merge_r
     admin
         .execute(
             "INSERT INTO awr_team.artifacts(
-                tenant_id, project_id, id, object_key, sha256, byte_length, media_type, state, created_by
-             ) VALUES ($1,$2,$3,'obj/live-a',$4,32,'application/octet-stream','finalized','agent')",
-            &[&TENANT, &PROJECT, &art_id, &result_digest],
+                tenant_id, project_id, id, object_key, sha256, byte_length, media_type, state, created_by, content
+             ) VALUES ($1,$2,$3,'obj/live-a',$4,$5,'application/octet-stream','finalized','agent',$6)",
+            &[
+                &TENANT,
+                &PROJECT,
+                &art_id,
+                &result_digest,
+                &(LIVE_BYTES.len() as i64),
+                &LIVE_BYTES,
+            ],
         )
         .await
         .unwrap();
@@ -551,7 +596,7 @@ async fn live_http_read_endpoints_project_five_facts_across_verification_merge_r
     );
 
     // Step 0c: Fresh active re-run + independent review + merge (Stage 1: MERGED, not yet released).
-    insert_evidence(
+    let active_ev_digest = insert_evidence(
         &admin,
         work_id,
         "ev-active-rerun",
@@ -576,9 +621,19 @@ async fn live_http_read_endpoints_project_five_facts_across_verification_merge_r
         .execute(
             "INSERT INTO awr_team.review_rounds(
                 tenant_id, project_id, id, work_id, round_index, bundle_hash,
-                contract_hash, author_actor_id, author_person_id, state
-             ) VALUES ($1,$2,'rr-live-1',$3,1,repeat('d',64),$4,'agent','person-dev','approved')",
-            &[&TENANT, &PROJECT, &work_id, &contract_hash],
+                contract_hash, author_actor_id, author_person_id, state,
+                evidence_id, execution_id, artifact_digest, execution_result_digest
+             ) VALUES ($1,$2,'rr-live-1',$3,1,$4,$5,'agent','person-dev','approved',
+                       'ev-active-rerun',$6,$7,$7)",
+            &[
+                &TENANT,
+                &PROJECT,
+                &work_id,
+                &active_ev_digest,
+                &contract_hash,
+                &exec_id,
+                &result_digest,
+            ],
         )
         .await
         .unwrap();
@@ -588,9 +643,9 @@ async fn live_http_read_endpoints_project_five_facts_across_verification_merge_r
                 tenant_id, project_id, id, review_round_id, work_id, bundle_hash,
                 reviewer_actor_id, reviewer_person_id, decision, reason,
                 independence_kind, approval_basis
-             ) VALUES ($1,$2,'dec-live-1','rr-live-1',$3,repeat('d',64),'reviewer','person-rev',
+             ) VALUES ($1,$2,'dec-live-1','rr-live-1',$3,$4,'reviewer','person-rev',
                        'approve','looks good','team_independent','human_independent_review')",
-            &[&TENANT, &PROJECT, &work_id],
+            &[&TENANT, &PROJECT, &work_id, &active_ev_digest],
         )
         .await
         .unwrap();

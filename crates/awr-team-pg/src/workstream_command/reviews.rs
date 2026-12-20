@@ -1640,27 +1640,39 @@ async fn decide(
         )
         .await?;
         if live_policy != "ordinary_confirm" {
-            let declares_failure = if let Some(payload) = bound_payload.as_ref() {
-                crate::delivery_releases::evidence_payload_declares_failure(payload)
+            let invalid_or_failure = if evidence_id.is_some() {
+                match bound_payload.as_ref() {
+                    None => true,
+                    Some(payload) => {
+                        crate::delivery_releases::evidence_payload_declares_failure(payload)
+                    }
+                }
             } else if !bundle_hash.is_empty() {
                 let rows = tx
                     .query(
-                        "SELECT payload_json FROM awr_team.evidence
+                        "SELECT status, revoked_at IS NOT NULL, payload_json FROM awr_team.evidence
                          WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
-                           AND digest=$4 AND status='active' AND revoked_at IS NULL",
+                           AND digest=$4",
                         &[&tenant, &project, &work_id, &bundle_hash],
                     )
                     .await?;
-                !rows.is_empty()
-                    && rows.iter().all(|r| {
-                        crate::delivery_releases::evidence_payload_declares_failure(
-                            &r.get::<_, Value>(0),
-                        )
-                    })
+                let any_revoked = rows
+                    .iter()
+                    .any(|r| r.get::<_, String>(0) != "active" || r.get::<_, bool>(1));
+                let active_rows: Vec<Value> = rows
+                    .into_iter()
+                    .filter(|r| r.get::<_, String>(0) == "active" && !r.get::<_, bool>(1))
+                    .map(|r| r.get::<_, Value>(2))
+                    .collect();
+                any_revoked
+                    || active_rows.is_empty()
+                    || active_rows
+                        .iter()
+                        .all(crate::delivery_releases::evidence_payload_declares_failure)
             } else {
-                false
+                true
             };
-            if declares_failure {
+            if invalid_or_failure {
                 return Err(PgError::EvidenceInvalid);
             }
         }
@@ -2063,7 +2075,11 @@ async fn complete(
         let exec_executor: String = exec.get(3);
         let exec_scope: String = exec.get(4);
         let exec_result: Option<String> = exec.get(5);
-        if exec_state != "succeeded" || exec_contract != ev_contract {
+        let exec_work_id: String = exec.get(7);
+        if exec_state != "succeeded"
+            || exec_contract != ev_contract
+            || exec_work_id != command.work_id
+        {
             return Err(PgError::EvidenceInvalid);
         }
         if (!simulated_policy && exec_executor != created_by) || exec_scope != "main" {

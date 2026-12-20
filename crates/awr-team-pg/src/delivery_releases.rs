@@ -965,18 +965,17 @@ impl DeliveryReleaseStore {
             load_active_selection(tx, tenant_id, project_id, work_id, &contract_hash).await?;
         let implemented =
             project_implemented(tx, tenant_id, project_id, work_id, &contract_hash).await?;
-        let (approved, reviewed_target, approved_evidence_declares_failure) =
-            project_approved_detailed(
-                tx,
-                tenant_id,
-                project_id,
-                work_id,
-                &contract,
-                &contract_hash,
-                &current_epoch,
-                selected.as_ref(),
-            )
-            .await?;
+        let (approved, reviewed_target, approved_not_closable) = project_approved_detailed(
+            tx,
+            tenant_id,
+            project_id,
+            work_id,
+            &contract,
+            &contract_hash,
+            &current_epoch,
+            selected.as_ref(),
+        )
+        .await?;
         let (verify_artifact_digest, verify_execution_id) = match reviewed_target {
             Some((digest, exec_id)) => (digest, exec_id),
             None => (
@@ -1030,8 +1029,7 @@ impl DeliveryReleaseStore {
                 }
                 CompletionStage::Verified => verified.status == VerifiedFactStatus::Satisfied,
                 CompletionStage::Approved => {
-                    approved.status == ApprovedFactStatus::Satisfied
-                        && !approved_evidence_declares_failure
+                    approved.status == ApprovedFactStatus::Satisfied && !approved_not_closable
                 }
                 CompletionStage::Merged => merged.status == MergedFactStatus::Satisfied,
                 CompletionStage::ReleasedOrDelivered => {
@@ -1684,10 +1682,14 @@ struct CheckOutcomeTracker {
     latest: Option<ObservedCheckOutcome>,
     latest_failed: Option<ObservedCheckOutcome>,
     latest_passed: Option<ObservedCheckOutcome>,
+    has_pending_rerun: bool,
 }
 
 impl CheckOutcomeTracker {
     fn record(&mut self, candidate: ObservedCheckOutcome) {
+        if matches!(candidate.outcome, "running" | "unknown") {
+            self.has_pending_rerun = true;
+        }
         let replace_latest = match &self.latest {
             None => true,
             Some(existing) if candidate.recency_key() > existing.recency_key() => true,
@@ -1755,9 +1757,11 @@ impl CheckOutcomeTracker {
     }
 
     fn is_non_passing_rerun(&self) -> bool {
-        self.latest
-            .as_ref()
-            .is_some_and(|obs| matches!(obs.outcome, "running" | "unknown"))
+        self.has_pending_rerun
+            || self
+                .latest
+                .as_ref()
+                .is_some_and(|obs| matches!(obs.outcome, "running" | "unknown"))
     }
 }
 
@@ -2368,7 +2372,8 @@ async fn project_verified_detailed(
             "SELECT e.id, e.contract_hash, e.execution_id, e.artifact_id, e.input_digest,
                     e.output_digest, e.execution_result_digest, e.trust_basis, e.payload_json,
                     (extract(epoch FROM e.created_at) * 1000000)::bigint,
-                    ex.coordinator_epoch, ex.result_digest, ex.state
+                    ex.coordinator_epoch, ex.result_digest, ex.state,
+                    e.digest, ex.work_id, ex.scope_id, ex.contract_hash, ex.input_digest
              FROM awr_team.evidence e
              LEFT JOIN awr_team.executions ex
                ON ex.tenant_id = e.tenant_id AND ex.project_id = e.project_id
@@ -2404,6 +2409,11 @@ async fn project_verified_detailed(
         let exec_epoch: Option<String> = row.get(10);
         let exec_result_digest: Option<String> = row.get(11);
         let exec_state: Option<String> = row.get(12);
+        let ev_digest: String = row.get(13);
+        let exec_work_id: Option<String> = row.get(14);
+        let exec_scope_id: Option<String> = row.get(15);
+        let exec_contract_hash: Option<String> = row.get(16);
+        let exec_input_digest: Option<String> = row.get(17);
         if ev_hash != contract_hash {
             any_stale = true;
             continue;
@@ -2446,8 +2456,21 @@ async fn project_verified_detailed(
             .as_deref()
             .or_else(|| payload.get("output_digest").and_then(Value::as_str));
         let mut failure_only_exception = false;
+        let expected_ev_digest = crate::review::evidence_digest(
+            work_id,
+            &ev_hash,
+            input_digest.as_deref(),
+            output_digest.as_deref(),
+            execution_result_digest.as_deref(),
+            &payload,
+        )?;
+        let digest_tampered = ev_digest != expected_ev_digest;
         let exec_contradicts_passing = ev_execution_id.is_some()
             && (exec_state.as_deref() != Some("succeeded")
+                || exec_work_id.as_deref() != Some(work_id)
+                || exec_scope_id.as_deref() != Some("main")
+                || exec_contract_hash.as_deref() != Some(contract_hash)
+                || exec_input_digest != input_digest
                 || match (exec_result_digest.as_deref(), declared_deliverable_digest) {
                     (Some(recorded), Some(declared)) => recorded != declared,
                     _ => false,
@@ -2456,6 +2479,10 @@ async fn project_verified_detailed(
                     (Some(recorded), Some(expected)) => recorded != expected,
                     _ => false,
                 });
+        if digest_tampered {
+            any_stale = true;
+            failure_only_exception = true;
+        }
         if exec_contradicts_passing {
             if !declares_failure {
                 any_stale = true;
@@ -2964,7 +2991,8 @@ async fn project_approved_detailed(
 ) -> PgResult<(ApprovedFact, Option<(Option<String>, Option<String>)>, bool)> {
     let round = tx
         .query_opt(
-            "SELECT id, round_index, state, contract_hash, evidence_id, bundle_hash
+            "SELECT id, round_index, state, contract_hash, evidence_id, bundle_hash,
+                    execution_id, artifact_digest, execution_result_digest
              FROM awr_team.review_rounds
              WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
              ORDER BY round_index DESC LIMIT 1",
@@ -2991,13 +3019,26 @@ async fn project_approved_detailed(
     let round_contract_hash: String = round.get(3);
     let round_evidence_id: Option<String> = round.get(4);
     let round_bundle_hash: String = round.get(5);
-    let requires_execution = !matches!(
-        contract.completion_policy.as_str(),
-        "ordinary_confirm" | "review"
-    );
+    let round_execution_id: Option<String> = round.get(6);
+    let round_artifact_digest: Option<String> = round.get(7);
+    let round_execution_result_digest: Option<String> = round.get(8);
+    let workstream_enabled: bool = tx
+        .query_opt(
+            "SELECT enabled FROM awr_team.workstream_modes
+             WHERE tenant_id = $1 AND project_id = $2",
+            &[&tenant_id, &project_id],
+        )
+        .await?
+        .map(|r| r.get(0))
+        .unwrap_or(false);
+    let is_ordinary_confirm = contract.completion_policy == "ordinary_confirm";
+    let is_legacy_review_policy = contract.completion_policy == "review";
+    let execution_required_for_closure = !is_ordinary_confirm;
+    let execution_invalidates_status = execution_required_for_closure && !is_legacy_review_policy;
     let simulated_policy = contract.completion_policy == crate::review::simulated_member::POLICY;
     let agent_policy =
         contract.completion_policy == crate::review::AGENT_REVIEW_POLICY || simulated_policy;
+    let strict_round_pins = agent_policy || (workstream_enabled && selected.is_some());
     let approved_evidence_execution_valid = |ev_contract: &str,
                                              ev_trust_basis: &str,
                                              ev_created_by: &str,
@@ -3013,7 +3054,7 @@ async fn project_approved_detailed(
                                              exec_input: Option<&str>,
                                              exec_result_digest: Option<&str>|
      -> bool {
-        if !requires_execution {
+        if !execution_required_for_closure {
             return true;
         }
         if ev_contract != contract_hash {
@@ -3045,6 +3086,42 @@ async fn project_approved_detailed(
             (Some(declared), Some(recorded)) => declared == recorded,
             _ => false,
         }
+    };
+    let round_pins_match = |ev_exec_id: Option<&str>,
+                            ev_output_digest: Option<&str>,
+                            ev_exec_result_digest: Option<&str>|
+     -> bool {
+        if strict_round_pins {
+            round_execution_id.as_deref() == ev_exec_id
+                && round_artifact_digest.as_deref() == ev_output_digest
+                && round_execution_result_digest.as_deref() == ev_exec_result_digest
+        } else {
+            round_execution_id
+                .as_deref()
+                .is_none_or(|x| Some(x) == ev_exec_id)
+                && round_artifact_digest
+                    .as_deref()
+                    .is_none_or(|x| Some(x) == ev_output_digest)
+                && round_execution_result_digest
+                    .as_deref()
+                    .is_none_or(|x| Some(x) == ev_exec_result_digest)
+        }
+    };
+    let artifact_content_valid = |ev_artifact_id: Option<&str>,
+                                  ev_output_digest: Option<&str>,
+                                  art_state: Option<&str>,
+                                  art_sha256: Option<&str>,
+                                  art_content: Option<&[u8]>|
+     -> bool {
+        if ev_artifact_id.is_none() {
+            return true;
+        }
+        art_state == Some("finalized")
+            && art_content.is_some_and(|bytes| {
+                let actual_sha = crate::source::sha256_hex(bytes);
+                art_sha256 == Some(actual_sha.as_str())
+                    && ev_output_digest == Some(actual_sha.as_str())
+            })
     };
 
     let evidence_event_epochs: std::collections::HashMap<String, String> =
@@ -3095,8 +3172,9 @@ async fn project_approved_detailed(
         };
 
     let mut evidence_invalidated = selected.is_some_and(|sel| !sel.is_current);
-    let mut approved_evidence_declares_failure = false;
+    let mut approved_not_closable = false;
     let mut reviewed_target: Option<(Option<String>, Option<String>)> = None;
+    let required_manifest_epoch = (!current_epoch.is_empty()).then_some(current_epoch);
     if let Some(eid) = round_evidence_id.as_deref() {
         let ev_row = tx
             .query_opt(
@@ -3105,11 +3183,15 @@ async fn project_approved_detailed(
                         e.execution_result_digest, e.output_digest,
                         e.trust_basis, e.created_by, e.input_digest, e.artifact_id, e.contract_hash,
                         ex.contract_hash, ex.scope_id, ex.work_id, ex.executor_actor_id,
-                        ex.input_digest, ex.result_digest
+                        ex.input_digest, ex.result_digest,
+                        e.work_id, e.digest, a.state, a.sha256, a.content
                  FROM awr_team.evidence e
                  LEFT JOIN awr_team.executions ex
                    ON ex.tenant_id = e.tenant_id AND ex.project_id = e.project_id
                   AND ex.id = e.execution_id
+                 LEFT JOIN awr_team.artifacts a
+                   ON a.tenant_id = e.tenant_id AND a.project_id = e.project_id
+                  AND a.id = e.artifact_id
                  WHERE e.tenant_id = $1 AND e.project_id = $2 AND e.id = $3",
                 &[&tenant_id, &project_id, &eid],
             )
@@ -3136,9 +3218,20 @@ async fn project_approved_detailed(
                 let exec_executor_actor_id: Option<String> = row.get(16);
                 let exec_input_digest: Option<String> = row.get(17);
                 let exec_result_digest: Option<String> = row.get(18);
-                if ev_status != "active" || ev_revoked {
-                    evidence_invalidated = true;
-                } else if !approved_evidence_execution_valid(
+                let ev_work_id: String = row.get(19);
+                let ev_digest: String = row.get(20);
+                let art_state: Option<String> = row.get(21);
+                let art_sha256: Option<String> = row.get(22);
+                let art_content: Option<Vec<u8>> = row.get(23);
+                let expected_ev_digest = crate::review::evidence_digest(
+                    &ev_work_id,
+                    &ev_contract_hash,
+                    ev_input_digest.as_deref(),
+                    ev_output_digest.as_deref(),
+                    ev_exec_result_digest.as_deref(),
+                    &ev_payload,
+                )?;
+                let exec_valid = approved_evidence_execution_valid(
                     &ev_contract_hash,
                     &ev_trust_basis,
                     &ev_created_by,
@@ -3153,47 +3246,85 @@ async fn project_approved_detailed(
                     exec_executor_actor_id.as_deref(),
                     exec_input_digest.as_deref(),
                     exec_result_digest.as_deref(),
-                ) {
-                    evidence_invalidated = true;
-                } else if let Some(sel) = selected
-                    && !evidence_matches_selected(&ev_payload, sel)
+                );
+                let manifest_ok = if let Some(sel) = selected {
+                    evidence_matches_selected(&ev_payload, sel)
+                        && (evidence_payload_declares_failure(&ev_payload)
+                            || crate::delivery_sync::completion::artifact_refs(
+                                tx,
+                                tenant_id,
+                                project_id,
+                                &sel.candidate,
+                                &sel.binding_digest,
+                                crate::delivery_sync::completion::AcceptedEvidence {
+                                    payload: &ev_payload,
+                                    artifact_id: ev_artifact_id.as_deref(),
+                                    output_digest: ev_output_digest.as_deref(),
+                                },
+                                required_manifest_epoch,
+                            )
+                            .await
+                            .is_ok())
+                } else {
+                    true
+                };
+                if ev_status != "active"
+                    || ev_revoked
+                    || ev_work_id != work_id
+                    || ev_contract_hash != contract_hash
+                    || ev_digest != round_bundle_hash
+                    || ev_digest != expected_ev_digest
+                    || !artifact_content_valid(
+                        ev_artifact_id.as_deref(),
+                        ev_output_digest.as_deref(),
+                        art_state.as_deref(),
+                        art_sha256.as_deref(),
+                        art_content.as_deref(),
+                    )
+                    || !round_pins_match(
+                        ev_exec_id.as_deref(),
+                        ev_output_digest.as_deref(),
+                        ev_exec_result_digest.as_deref(),
+                    )
+                    || (execution_invalidates_status && !exec_valid)
+                    || !manifest_ok
+                    || !approved_evidence_epoch_valid(
+                        eid,
+                        ev_exec_id.as_deref(),
+                        exec_epoch.as_deref(),
+                    )
                 {
                     evidence_invalidated = true;
-                } else if !approved_evidence_epoch_valid(
-                    eid,
-                    ev_exec_id.as_deref(),
-                    exec_epoch.as_deref(),
-                ) {
-                    evidence_invalidated = true;
                 } else {
-                    if contract.completion_policy != "ordinary_confirm"
-                        && evidence_payload_declares_failure(&ev_payload)
-                    {
-                        approved_evidence_declares_failure = true;
+                    let declares_failure = execution_required_for_closure
+                        && evidence_payload_declares_failure(&ev_payload);
+                    if declares_failure || (execution_required_for_closure && !exec_valid) {
+                        approved_not_closable = true;
                     }
-                    let target_digest = if requires_execution {
-                        ev_exec_result_digest
-                    } else {
-                        ev_exec_result_digest
-                            .or_else(|| {
-                                ev_payload
-                                    .get("output_digest")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            })
-                            .or(ev_output_digest)
-                    };
-                    if target_digest.is_some() || ev_exec_id.is_some() {
-                        reviewed_target = Some((target_digest, ev_exec_id));
+                    if !execution_required_for_closure || exec_valid {
+                        let target_digest = if execution_required_for_closure {
+                            ev_exec_result_digest
+                        } else {
+                            ev_exec_result_digest
+                                .or_else(|| {
+                                    ev_payload
+                                        .get("output_digest")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                                .or(ev_output_digest)
+                        };
+                        if target_digest.is_some() || ev_exec_id.is_some() {
+                            reviewed_target = Some((target_digest, ev_exec_id));
+                        }
                     }
                 }
             }
         }
     } else if !round_bundle_hash.is_empty() {
         // Legacy ReviewStore rounds bind by `bundle_hash` with `evidence_id = NULL`.
-        // Verify that no matching evidence row has been revoked and that, when
-        // matching rows exist or an active candidate selection is present, an active
-        // row still satisfies the current candidate binding, execution, failure,
+        // Verify that no matching evidence row has been revoked and that an active
+        // row satisfies the current candidate binding, integrity, execution, pin,
         // and epoch requirements.
         let bundle_rows = tx
             .query(
@@ -3202,11 +3333,15 @@ async fn project_approved_detailed(
                         e.execution_result_digest, e.output_digest,
                         e.trust_basis, e.created_by, e.input_digest, e.artifact_id, e.contract_hash,
                         ex.contract_hash, ex.scope_id, ex.work_id, ex.executor_actor_id,
-                        ex.input_digest, ex.result_digest
+                        ex.input_digest, ex.result_digest,
+                        e.digest, a.state, a.sha256, a.content
                  FROM awr_team.evidence e
                  LEFT JOIN awr_team.executions ex
                    ON ex.tenant_id = e.tenant_id AND ex.project_id = e.project_id
                   AND ex.id = e.execution_id
+                 LEFT JOIN awr_team.artifacts a
+                   ON a.tenant_id = e.tenant_id AND a.project_id = e.project_id
+                  AND a.id = e.artifact_id
                  WHERE e.tenant_id = $1 AND e.project_id = $2 AND e.work_id = $3
                    AND e.digest = $4
                  ORDER BY e.created_at DESC, e.id DESC",
@@ -3218,7 +3353,7 @@ async fn project_approved_detailed(
             .any(|r| r.get::<_, String>(1) != "active" || r.get::<_, bool>(2));
         let mut first_valid_target: Option<(Option<String>, Option<String>)> = None;
         let mut any_active_valid = false;
-        let mut any_active_valid_passing = false;
+        let mut any_active_closable = false;
         for r in &bundle_rows {
             let ev_id: String = r.get(0);
             let active = r.get::<_, String>(1) == "active" && !r.get::<_, bool>(2);
@@ -3242,7 +3377,36 @@ async fn project_approved_detailed(
             let exec_executor_actor_id: Option<String> = r.get(17);
             let exec_input_digest: Option<String> = r.get(18);
             let exec_result_digest: Option<String> = r.get(19);
-            if !approved_evidence_execution_valid(
+            let ev_digest: String = r.get(20);
+            let art_state: Option<String> = r.get(21);
+            let art_sha256: Option<String> = r.get(22);
+            let art_content: Option<Vec<u8>> = r.get(23);
+            let expected_ev_digest = crate::review::evidence_digest(
+                work_id,
+                &ev_contract_hash,
+                ev_input_digest.as_deref(),
+                ev_output_digest.as_deref(),
+                ev_exec_result_digest.as_deref(),
+                &payload,
+            )?;
+            if ev_contract_hash != contract_hash
+                || ev_digest != expected_ev_digest
+                || !artifact_content_valid(
+                    ev_artifact_id.as_deref(),
+                    ev_output_digest.as_deref(),
+                    art_state.as_deref(),
+                    art_sha256.as_deref(),
+                    art_content.as_deref(),
+                )
+                || !round_pins_match(
+                    ev_exec_id.as_deref(),
+                    ev_output_digest.as_deref(),
+                    ev_exec_result_digest.as_deref(),
+                )
+            {
+                continue;
+            }
+            let exec_valid = approved_evidence_execution_valid(
                 &ev_contract_hash,
                 &ev_trust_basis,
                 &ev_created_by,
@@ -3257,24 +3421,46 @@ async fn project_approved_detailed(
                 exec_executor_actor_id.as_deref(),
                 exec_input_digest.as_deref(),
                 exec_result_digest.as_deref(),
-            ) {
+            );
+            if execution_invalidates_status && !exec_valid {
                 continue;
             }
             if !approved_evidence_epoch_valid(&ev_id, ev_exec_id.as_deref(), exec_epoch.as_deref())
             {
                 continue;
             }
-            if let Some(sel) = selected
-                && !evidence_matches_selected(&payload, sel)
-            {
-                continue;
+            if let Some(sel) = selected {
+                if !evidence_matches_selected(&payload, sel) {
+                    continue;
+                }
+                if !evidence_payload_declares_failure(&payload)
+                    && crate::delivery_sync::completion::artifact_refs(
+                        tx,
+                        tenant_id,
+                        project_id,
+                        &sel.candidate,
+                        &sel.binding_digest,
+                        crate::delivery_sync::completion::AcceptedEvidence {
+                            payload: &payload,
+                            artifact_id: ev_artifact_id.as_deref(),
+                            output_digest: ev_output_digest.as_deref(),
+                        },
+                        required_manifest_epoch,
+                    )
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
             }
             any_active_valid = true;
-            if !evidence_payload_declares_failure(&payload) {
-                any_active_valid_passing = true;
+            let row_closable = (!execution_required_for_closure || exec_valid)
+                && !evidence_payload_declares_failure(&payload);
+            if row_closable {
+                any_active_closable = true;
             }
-            if first_valid_target.is_none() {
-                let target_digest = if requires_execution {
+            if first_valid_target.is_none() && (!execution_required_for_closure || exec_valid) {
+                let target_digest = if execution_required_for_closure {
                     ev_exec_result_digest
                 } else {
                     ev_exec_result_digest
@@ -3293,42 +3479,60 @@ async fn project_approved_detailed(
         }
         if any_revoked
             || (!bundle_rows.is_empty() && !any_active_valid)
-            || (selected.is_some() && !any_active_valid)
+            || ((execution_required_for_closure || selected.is_some()) && !any_active_valid)
         {
             evidence_invalidated = true;
+        } else if strict_round_pins {
+            // Selected workstream delivery and agent review require an explicit
+            // `evidence_id` pin on the review round; keep historical `approved.status`
+            // visible while preventing closure and verification retargeting.
+            approved_not_closable = true;
         } else {
-            if contract.completion_policy != "ordinary_confirm"
-                && any_active_valid
-                && !any_active_valid_passing
-            {
-                approved_evidence_declares_failure = true;
+            if execution_required_for_closure && any_active_valid && !any_active_closable {
+                approved_not_closable = true;
             }
             reviewed_target = first_valid_target;
         }
+    } else if execution_required_for_closure || selected.is_some() {
+        evidence_invalidated = true;
     }
 
     let decision = tx
         .query_opt(
-            "SELECT reviewer_actor_id, decision, independence_kind, approval_basis
+            "SELECT reviewer_actor_id, decision, independence_kind, approval_basis, work_id, bundle_hash
              FROM awr_team.review_decisions
              WHERE tenant_id = $1 AND project_id = $2 AND review_round_id = $3
              ORDER BY created_at DESC, id DESC LIMIT 1",
             &[&tenant_id, &project_id, &round_id],
         )
         .await?;
-    let (reviewer_actor_id, decision_kind, independence_kind, approval_basis) = match decision {
-        Some(row) => (
-            Some(row.get::<_, String>(0)),
-            Some(row.get::<_, String>(1)),
-            Some(row.get::<_, String>(2)),
-            Some(row.get::<_, String>(3)),
-        ),
-        None => (None, None, None, None),
+    let (
+        reviewer_actor_id,
+        decision_kind,
+        independence_kind,
+        approval_basis,
+        decision_binding_mismatch,
+    ) = match decision {
+        Some(row) => {
+            let dec_work: String = row.get(4);
+            let dec_bundle: String = row.get(5);
+            let mismatch = execution_required_for_closure
+                && (dec_work != work_id || dec_bundle != round_bundle_hash);
+            (
+                Some(row.get::<_, String>(0)),
+                Some(row.get::<_, String>(1)),
+                Some(row.get::<_, String>(2)),
+                Some(row.get::<_, String>(3)),
+                mismatch,
+            )
+        }
+        None => (None, None, None, None, false),
     };
 
     let status = if round_state == "invalidated"
         || round_contract_hash != contract_hash
         || evidence_invalidated
+        || decision_binding_mismatch
     {
         ApprovedFactStatus::Invalidated
     } else if round_state == "approved" && decision_kind.as_deref() == Some("approve") {
@@ -3348,8 +3552,7 @@ async fn project_approved_detailed(
     .then_some(reviewed_target)
     .flatten();
 
-    let effective_declares_failure =
-        approved_evidence_declares_failure && status == ApprovedFactStatus::Satisfied;
+    let effective_not_closable = approved_not_closable && status == ApprovedFactStatus::Satisfied;
 
     Ok((
         ApprovedFact {
@@ -3361,7 +3564,7 @@ async fn project_approved_detailed(
             round_index: Some(round_index),
         },
         effective_target,
-        effective_declares_failure,
+        effective_not_closable,
     ))
 }
 

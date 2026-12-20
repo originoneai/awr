@@ -16,9 +16,37 @@ use awr_team_pg::{
     ReleaseTrustLevel, ReleasedFactStatus, VerifiedFactStatus, WebhookDedupOutcome, check_schema,
     migrate,
 };
-use serde_json::json;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use tokio_postgres::Client;
+
+const PKG_BYTES: &[u8] = b"pkg-bytes-v1";
+const LOG_BYTES: &[u8] = b"ci log output bytes v1!!";
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn canonical_evidence_digest(
+    work_id: &str,
+    contract_hash: &str,
+    input_digest: Option<&str>,
+    output_digest: Option<&str>,
+    execution_result_digest: Option<&str>,
+    payload: &Value,
+) -> String {
+    let canonical = awr_team::canonical_json(&json!({
+        "work_id": work_id,
+        "contract_hash": contract_hash,
+        "input_digest": input_digest,
+        "output_digest": output_digest,
+        "execution_result_digest": execution_result_digest,
+        "payload": payload,
+    }))
+    .unwrap();
+    sha256_hex(&canonical)
+}
 
 const TENANT: &str = "tenant-5f";
 const PROJECT: &str = "proj-5f";
@@ -177,7 +205,8 @@ async fn seed_implemented_and_verified(
     let exec_id = format!("exec-{work_id}");
     let art_id = format!("art-{work_id}");
     let ev_id = format!("ev-{work_id}");
-    let result_digest = "a".repeat(64);
+    let result_digest = sha256_hex(PKG_BYTES);
+    let input_digest = "b".repeat(64);
     admin
         .execute(
             "INSERT INTO awr_team.executions(
@@ -190,7 +219,7 @@ async fn seed_implemented_and_verified(
                 &exec_id,
                 &work_id,
                 &contract_hash,
-                &"b".repeat(64),
+                &input_digest,
                 &ACTOR_DEV,
                 &result_digest,
             ],
@@ -200,9 +229,17 @@ async fn seed_implemented_and_verified(
     admin
         .execute(
             "INSERT INTO awr_team.artifacts(
-                tenant_id, project_id, id, object_key, sha256, byte_length, media_type, state, created_by
-             ) VALUES ($1, $2, $3, 'obj/pkg', $4, 12, 'application/octet-stream', 'finalized', $5)",
-            &[&TENANT, &PROJECT, &art_id, &result_digest, &ACTOR_DEV],
+                tenant_id, project_id, id, object_key, sha256, byte_length, media_type, state, created_by, content
+             ) VALUES ($1, $2, $3, 'obj/pkg', $4, $5, 'application/octet-stream', 'finalized', $6, $7)",
+            &[
+                &TENANT,
+                &PROJECT,
+                &art_id,
+                &result_digest,
+                &(PKG_BYTES.len() as i64),
+                &ACTOR_DEV,
+                &PKG_BYTES,
+            ],
         )
         .await
         .unwrap();
@@ -210,12 +247,21 @@ async fn seed_implemented_and_verified(
         "passed": true,
         "verified_checks": checks,
     });
+    let ev_digest = canonical_evidence_digest(
+        work_id,
+        contract_hash,
+        Some(&input_digest),
+        Some(&result_digest),
+        Some(&result_digest),
+        &payload,
+    );
     admin
         .execute(
             "INSERT INTO awr_team.evidence(
                 tenant_id, project_id, id, work_id, execution_id, artifact_id, contract_hash,
-                input_digest, output_digest, evidence_kind, trust_basis, digest, payload_json, created_by
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'report', 'trusted_executor', $10, $11, $12)",
+                input_digest, output_digest, execution_result_digest, evidence_kind, trust_basis,
+                digest, payload_json, created_by
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, 'report', 'trusted_executor', $10, $11, $12)",
             &[
                 &TENANT,
                 &PROJECT,
@@ -224,9 +270,9 @@ async fn seed_implemented_and_verified(
                 &exec_id,
                 &art_id,
                 &contract_hash,
-                &"b".repeat(64),
+                &input_digest,
                 &result_digest,
-                &"c".repeat(64),
+                &ev_digest,
                 &payload,
                 &ACTOR_DEV,
             ],
@@ -297,25 +343,50 @@ async fn seed_review_approval(
     } else {
         (None, None, None, None)
     };
+    let ev_row = admin
+        .query_opt(
+            "SELECT id, digest, execution_id, output_digest, execution_result_digest
+             FROM awr_team.evidence
+             WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            &[&TENANT, &PROJECT, &work_id],
+        )
+        .await
+        .unwrap();
+    let (ev_id, bundle_hash, exec_id, art_digest, exec_result_digest): (
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = match ev_row {
+        Some(r) => (Some(r.get(0)), r.get(1), r.get(2), r.get(3), r.get(4)),
+        None => (None, "c".repeat(64), None, None, None),
+    };
     admin
         .execute(
             "INSERT INTO awr_team.review_rounds(
                 tenant_id, project_id, id, work_id, round_index, bundle_hash,
                 contract_hash, author_actor_id, author_person_id, author_client_id,
-                member_origins_json, state
-             ) VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11)",
+                member_origins_json, state, evidence_id, execution_id, artifact_digest,
+                execution_result_digest
+             ) VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
             &[
                 &TENANT,
                 &PROJECT,
                 &round_id,
                 &work_id,
-                &"c".repeat(64),
+                &bundle_hash,
                 &contract_hash,
                 &ACTOR_DEV,
                 &PERSON_DEV,
                 &author_client_id,
                 &round_origins,
                 &round_state,
+                &ev_id,
+                &exec_id,
+                &art_digest,
+                &exec_result_digest,
             ],
         )
         .await
@@ -333,7 +404,7 @@ async fn seed_review_approval(
                 &decision_id,
                 &round_id,
                 &work_id,
-                &"c".repeat(64),
+                &bundle_hash,
                 &ACTOR_REV,
                 &PERSON_REV,
                 &reviewer_client_id,
@@ -1160,6 +1231,7 @@ async fn equivalent_moved_target_diff_and_post_delivery_risk_are_projected_accur
     // 3. Simulated review is reported as SimulatedOnly, never Satisfied.
     let sim_contract = make_contract("work-sim", vec![], vec![CompletionStage::Approved], None);
     let sim_hash = seed_work(&admin, TENANT, PROJECT, SNAPSHOT, &sim_contract).await;
+    seed_implemented_and_verified(&admin, "work-sim", &sim_hash, &[]).await;
     seed_review_approval(
         &admin,
         "work-sim",
@@ -1447,12 +1519,22 @@ async fn verification_missing_partial_failed_revoked_and_rerun_recovery() {
         output_digest: &str,
         payload: serde_json::Value,
     ) {
+        let input_digest = "b".repeat(64);
+        let ev_digest = canonical_evidence_digest(
+            work_id,
+            contract_hash,
+            Some(&input_digest),
+            Some(output_digest),
+            Some(output_digest),
+            &payload,
+        );
         admin
             .execute(
                 "INSERT INTO awr_team.evidence(
                     tenant_id, project_id, id, work_id, execution_id, artifact_id, contract_hash,
-                    input_digest, output_digest, evidence_kind, trust_basis, digest, payload_json, created_by
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'report', 'trusted_executor', $10, $11, $12)",
+                    input_digest, output_digest, execution_result_digest, evidence_kind, trust_basis,
+                    digest, payload_json, created_by
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, 'report', 'trusted_executor', $10, $11, $12)",
                 &[
                     &TENANT,
                     &PROJECT,
@@ -1461,9 +1543,9 @@ async fn verification_missing_partial_failed_revoked_and_rerun_recovery() {
                     &exec_id,
                     &art_id,
                     &contract_hash,
-                    &"b".repeat(64),
+                    &input_digest,
                     &output_digest,
-                    &"c".repeat(64),
+                    &ev_digest,
                     &payload,
                     &ACTOR_DEV,
                 ],
@@ -1484,7 +1566,7 @@ async fn verification_missing_partial_failed_revoked_and_rerun_recovery() {
     let (art_id, first_ev) =
         seed_implemented_and_verified(&admin, work_id, &hash, &["ci.test"]).await;
     let exec_id = format!("exec-{work_id}");
-    let out_digest = "a".repeat(64);
+    let out_digest = sha256_hex(PKG_BYTES);
 
     let partial = store
         .five_fact_projection(TENANT, PROJECT, work_id)
@@ -1676,9 +1758,10 @@ async fn verification_distinguishes_auxiliary_log_from_mismatched_deliverable_an
         None,
     );
     let hash = seed_work(&admin, TENANT, PROJECT, SNAPSHOT, &contract).await;
-    let current_digest = "a".repeat(64);
+    let current_digest = sha256_hex(PKG_BYTES);
     let other_digest = "9".repeat(64);
-    let log_digest = "7".repeat(64);
+    let log_digest = sha256_hex(LOG_BYTES);
+    let input_digest = "b".repeat(64);
     let exec_id = "exec-aux-1";
 
     admin
@@ -1693,7 +1776,7 @@ async fn verification_distinguishes_auxiliary_log_from_mismatched_deliverable_an
                 &exec_id,
                 &work_id,
                 &hash,
-                &"b".repeat(64),
+                &input_digest,
                 &ACTOR_DEV,
                 &current_digest,
             ],
@@ -1703,14 +1786,31 @@ async fn verification_distinguishes_auxiliary_log_from_mismatched_deliverable_an
     admin
         .execute(
             "INSERT INTO awr_team.artifacts(
-                tenant_id, project_id, id, object_key, sha256, byte_length, media_type, state, created_by
-             ) VALUES ($1,$2,'art-aux-log','obj/ci.log',$3,24,'text/plain','finalized',$4)",
-            &[&TENANT, &PROJECT, &log_digest, &ACTOR_DEV],
+                tenant_id, project_id, id, object_key, sha256, byte_length, media_type, state, created_by, content
+             ) VALUES ($1,$2,'art-aux-log','obj/ci.log',$3,$4,'text/plain','finalized',$5,$6)",
+            &[
+                &TENANT,
+                &PROJECT,
+                &log_digest,
+                &(LOG_BYTES.len() as i64),
+                &ACTOR_DEV,
+                &LOG_BYTES,
+            ],
         )
         .await
         .unwrap();
 
     // 1. Unattached report declaring a DIFFERENT deliverable `output_digest` -> Stale, never Satisfied.
+    let p1 =
+        json!({ "passed": true, "output_digest": other_digest, "verified_checks": ["ci.test"] });
+    let d1 = canonical_evidence_digest(
+        work_id,
+        &hash,
+        Some(&input_digest),
+        None,
+        Some(&other_digest),
+        &p1,
+    );
     admin
         .execute(
             "INSERT INTO awr_team.evidence(
@@ -1724,10 +1824,10 @@ async fn verification_distinguishes_auxiliary_log_from_mismatched_deliverable_an
                 &PROJECT,
                 &work_id,
                 &hash,
-                &"b".repeat(64),
+                &input_digest,
                 &other_digest,
-                &"c".repeat(64),
-                &json!({ "passed": true, "output_digest": other_digest, "verified_checks": ["ci.test"] }),
+                &d1,
+                &p1,
                 &ACTOR_DEV,
             ],
         )
@@ -1741,6 +1841,15 @@ async fn verification_distinguishes_auxiliary_log_from_mismatched_deliverable_an
     assert!(!stale_unattached.goal_closable);
 
     // 2. Arbitrary auxiliary log attachment with no execution_id and no matching deliverable digest -> still Stale.
+    let p2 = json!({ "passed": true, "verified_checks": ["ci.test"] });
+    let d2 = canonical_evidence_digest(
+        work_id,
+        &hash,
+        Some(&input_digest),
+        Some(&log_digest),
+        None,
+        &p2,
+    );
     admin
         .execute(
             "INSERT INTO awr_team.evidence(
@@ -1754,10 +1863,10 @@ async fn verification_distinguishes_auxiliary_log_from_mismatched_deliverable_an
                 &PROJECT,
                 &work_id,
                 &hash,
-                &"b".repeat(64),
+                &input_digest,
                 &log_digest,
-                &"d".repeat(64),
-                &json!({ "passed": true, "verified_checks": ["ci.test"] }),
+                &d2,
+                &p2,
                 &ACTOR_DEV,
             ],
         )
@@ -1771,6 +1880,16 @@ async fn verification_distinguishes_auxiliary_log_from_mismatched_deliverable_an
     assert!(!stale_log.goal_closable);
 
     // 3. Auxiliary log attachment paired with the MATCHING deliverable `execution_result_digest` -> Satisfied!
+    let p3 =
+        json!({ "passed": true, "output_digest": current_digest, "verified_checks": ["ci.test"] });
+    let d3 = canonical_evidence_digest(
+        work_id,
+        &hash,
+        Some(&input_digest),
+        Some(&log_digest),
+        Some(&current_digest),
+        &p3,
+    );
     admin
         .execute(
             "INSERT INTO awr_team.evidence(
@@ -1785,11 +1904,11 @@ async fn verification_distinguishes_auxiliary_log_from_mismatched_deliverable_an
                 &work_id,
                 &exec_id,
                 &hash,
-                &"b".repeat(64),
+                &input_digest,
                 &log_digest,
                 &current_digest,
-                &"e".repeat(64),
-                &json!({ "passed": true, "output_digest": current_digest, "verified_checks": ["ci.test"] }),
+                &d3,
+                &p3,
                 &ACTOR_DEV,
             ],
         )

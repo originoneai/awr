@@ -730,7 +730,7 @@ impl ReviewStore {
             let exec = tx
                 .query_opt(
                     "SELECT state, contract_hash, input_digest, executor_actor_id,
-                            scope_id, result_digest, coordinator_epoch
+                            scope_id, result_digest, coordinator_epoch, work_id
                      FROM awr_team.executions
                      WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
                     &[&tenant_id, &project_id, &execution_id],
@@ -744,6 +744,7 @@ impl ReviewStore {
             let exec_scope: String = exec.get(4);
             let exec_result: Option<String> = exec.get(5);
             let exec_epoch: Option<String> = exec.get(6);
+            let exec_work: String = exec.get(7);
             crate::delivery_releases::DeliveryReleaseStore::validate_evidence_against_active_selection_in_tx(
                 &tx,
                 tenant_id,
@@ -755,7 +756,10 @@ impl ReviewStore {
                 exec_epoch.as_deref(),
             )
             .await?;
-            if exec_state != "succeeded" || exec_contract != evidence.contract_hash {
+            if exec_state != "succeeded"
+                || exec_contract != evidence.contract_hash
+                || exec_work != work_id
+            {
                 return Err(PgError::EvidenceInvalid);
             }
             // The binding is complete: the evidence's submitter IS the
