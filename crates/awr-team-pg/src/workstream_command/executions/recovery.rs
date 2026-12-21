@@ -241,31 +241,39 @@ pub(super) async fn apply(
     // same facts, as exercised by `codex_r24_consistency.rs:140-150,2125`),
     // the original terminal outcome, output digest, environment digest, and
     // observed paths remain permanently immutable across all later recovery
-    // confirmations.
-    if let Some(prior_settled) = tx
-        .query_opt(
+    // confirmations. Check every retained settled receipt so an inconsistent
+    // later settlement cannot be cleared by matching only the earliest row.
+    let prior_settled_rows = tx
+        .query(
             "SELECT payload_json->>'outcome',
                     payload_json->>'output_digest',
                     payload_json->>'environment_digest',
                     payload_json->'observed_paths'
              FROM awr_team.execution_receipts
              WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
-               AND payload_json->'effects_settled' = 'true'::jsonb
-             ORDER BY (CASE WHEN payload_json->>'execution_version' ~ '^[1-9][0-9]{0,17}$'
-                            THEN (payload_json->>'execution_version')::bigint
-                            ELSE NULL END) ASC NULLS LAST,
-                      created_at ASC, id ASC
-             LIMIT 1",
+               AND payload_json->'effects_settled' = 'true'::jsonb",
             &[&tenant, &project, &id],
         )
-        .await?
-    {
+        .await?;
+    let mut expected_prior_outcome: Option<String> = None;
+    for prior_settled in prior_settled_rows {
         let prior_outcome: Option<String> = prior_settled.get(0);
         let prior_output: Option<String> = prior_settled.get(1);
         let prior_env: Option<String> = prior_settled.get(2);
         let prior_paths: Option<Value> = prior_settled.get(3);
-        let outcome_ok = prior_outcome.as_deref() == Some(facts.outcome.as_str())
-            || (!terminal && facts.outcome == "unknown");
+        let Some(po) =
+            prior_outcome.filter(|o| matches!(o.as_str(), "succeeded" | "failed" | "cancelled"))
+        else {
+            return Err(PgError::PreconditionsChanged);
+        };
+        if let Some(ref first_po) = expected_prior_outcome {
+            if first_po != &po {
+                return Err(PgError::PreconditionsChanged);
+            }
+        } else {
+            expected_prior_outcome = Some(po.clone());
+        }
+        let outcome_ok = po == facts.outcome || (!terminal && facts.outcome == "unknown");
         if !outcome_ok
             || prior_output != facts.output_digest
             || prior_env.as_deref() != Some(facts.environment_digest.as_str())
@@ -291,6 +299,25 @@ pub(super) async fn apply(
             return Err(PgError::PreconditionsChanged);
         }
         clear = a.clear_recovery_block;
+    } else if let Action::Attest(a) = &action
+        && let Some(reviewed_id) = a.reviewed_receipt_id.as_deref()
+    {
+        let reviewed_exists: bool = tx
+            .query_one(
+                "SELECT EXISTS(
+                     SELECT 1 FROM awr_team.execution_receipts
+                     WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3 AND id=$4
+                       AND payload_json->>'execution_version' ~ '^[1-9][0-9]{0,17}$'
+                       AND (payload_json->>'execution_version')::bigint >= 2
+                       AND (payload_json->>'execution_version')::bigint < $5
+                 )",
+                &[&tenant, &project, &id, &reviewed_id, &ev],
+            )
+            .await?
+            .get(0);
+        if !reviewed_exists {
+            return Err(PgError::PreconditionsChanged);
+        }
     }
     let paths: Vec<String> = serde_json::from_value(r.get("declared_scope_json"))
         .map_err(|_| PgError::SourceDivergence)?;

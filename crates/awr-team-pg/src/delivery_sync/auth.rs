@@ -325,7 +325,66 @@ fn non_empty_str<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.trim().is_empty())
 }
 
-fn op_payload_identity(op: &str, data: &Value) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+enum OpPayloadIdentity<'a> {
+    FactsIngest {
+        replayed: bool,
+        receipt_id: &'a str,
+    },
+    CandidateSelect {
+        candidate_digest: &'a str,
+        selection_version: &'a str,
+    },
+    ConnectorConfigure {
+        connector_id: &'a str,
+        connector_version: &'a str,
+    },
+    InspectionReserve {
+        inspection_id: &'a str,
+        generation: &'a str,
+    },
+    IntegrationPrepare {
+        integration_id: &'a str,
+        eligibility_digest: &'a str,
+    },
+    IntegrationLease {
+        integration_id: &'a str,
+        lease_id: &'a str,
+    },
+    IntegrationDispatch {
+        integration_id: &'a str,
+        lease_id: &'a str,
+        eligibility_digest: &'a str,
+    },
+    IntegrationConfirm {
+        integration_id: &'a str,
+        fact_id: &'a str,
+    },
+    IntegrationRejectPrepared {
+        integration_id: &'a str,
+        state: &'a str,
+    },
+    SourcePublication {
+        publication_id: &'a str,
+        fence: &'a str,
+        phase: &'a str,
+    },
+    PumpIntent {
+        intent_id: &'a str,
+        fence: &'a str,
+    },
+    RouteConfigure {
+        template_id: &'a str,
+        template_version: &'a str,
+    },
+    RouteReuse {
+        template_id: &'a str,
+        template_version: &'a str,
+        connector_id: &'a str,
+    },
+}
+
+fn op_payload_identity<'a>(op: &str, data: &'a Value) -> Option<OpPayloadIdentity<'a>> {
     if !data.is_object() {
         return None;
     }
@@ -336,76 +395,73 @@ fn op_payload_identity(op: &str, data: &Value) -> Option<String> {
             if !receipt.is_object() {
                 return None;
             }
-            let rid = non_empty_str(receipt, "receipt_id")?;
-            Some(format!("ingest:{replayed}:{rid}"))
+            let receipt_id = non_empty_str(receipt, "receipt_id")?;
+            Some(OpPayloadIdentity::FactsIngest {
+                replayed,
+                receipt_id,
+            })
         }
-        "delivery.candidate.select" => Some(format!(
-            "select:{}:{}",
-            non_empty_str(data, "candidate_digest")?,
-            non_empty_str(data, "selection_version")?
-        )),
-        "delivery.connector.configure" => Some(format!(
-            "connector:{}:{}",
-            non_empty_str(data, "connector_id")?,
-            non_empty_str(data, "connector_version")?
-        )),
-        "delivery.inspection.reserve" | "delivery.integration.inspection.reserve" => Some(format!(
-            "inspection:{}:{}",
-            non_empty_str(data, "inspection_id")?,
-            non_empty_str(data, "generation")?
-        )),
-        "delivery.integration.prepare" => Some(format!(
-            "integration-prepare:{}:{}",
-            non_empty_str(data, "integration_id")?,
-            non_empty_str(data, "eligibility_digest")?
-        )),
-        "delivery.integration.lease" => Some(format!(
-            "integration-lease:{}:{}",
-            non_empty_str(data, "integration_id")?,
-            non_empty_str(data, "lease_id")?
-        )),
-        "delivery.integration.dispatch" => Some(format!(
-            "integration-dispatch:{}:{}:{}",
-            non_empty_str(data, "integration_id")?,
-            non_empty_str(data, "lease_id")?,
-            non_empty_str(data, "eligibility_digest")?
-        )),
-        "delivery.integration.confirm" => Some(format!(
-            "integration-confirm:{}:{}",
-            non_empty_str(data, "integration_id")?,
-            non_empty_str(data, "fact_id")?
-        )),
-        "delivery.integration.reject_prepared" => Some(format!(
-            "integration-reject:{}:{}",
-            non_empty_str(data, "integration_id")?,
-            non_empty_str(data, "state")?
-        )),
+        "delivery.candidate.select" => Some(OpPayloadIdentity::CandidateSelect {
+            candidate_digest: non_empty_str(data, "candidate_digest")?,
+            selection_version: non_empty_str(data, "selection_version")?,
+        }),
+        "delivery.connector.configure" => Some(OpPayloadIdentity::ConnectorConfigure {
+            connector_id: non_empty_str(data, "connector_id")?,
+            connector_version: non_empty_str(data, "connector_version")?,
+        }),
+        "delivery.inspection.reserve" | "delivery.integration.inspection.reserve" => {
+            Some(OpPayloadIdentity::InspectionReserve {
+                inspection_id: non_empty_str(data, "inspection_id")?,
+                generation: non_empty_str(data, "generation")?,
+            })
+        }
+        "delivery.integration.prepare" => Some(OpPayloadIdentity::IntegrationPrepare {
+            integration_id: non_empty_str(data, "integration_id")?,
+            eligibility_digest: non_empty_str(data, "eligibility_digest")?,
+        }),
+        "delivery.integration.lease" => Some(OpPayloadIdentity::IntegrationLease {
+            integration_id: non_empty_str(data, "integration_id")?,
+            lease_id: non_empty_str(data, "lease_id")?,
+        }),
+        "delivery.integration.dispatch" => Some(OpPayloadIdentity::IntegrationDispatch {
+            integration_id: non_empty_str(data, "integration_id")?,
+            lease_id: non_empty_str(data, "lease_id")?,
+            eligibility_digest: non_empty_str(data, "eligibility_digest")?,
+        }),
+        "delivery.integration.confirm" => Some(OpPayloadIdentity::IntegrationConfirm {
+            integration_id: non_empty_str(data, "integration_id")?,
+            fact_id: non_empty_str(data, "fact_id")?,
+        }),
+        "delivery.integration.reject_prepared" => {
+            Some(OpPayloadIdentity::IntegrationRejectPrepared {
+                integration_id: non_empty_str(data, "integration_id")?,
+                state: non_empty_str(data, "state")?,
+            })
+        }
         "delivery.source.prepare"
         | "delivery.source.renew"
         | "delivery.source.write"
         | "delivery.source.confirm"
-        | "delivery.source.abandon" => Some(format!(
-            "publication:{}:{}:{}",
-            non_empty_str(data, "publication_id")?,
-            non_empty_str(data, "fence")?,
-            non_empty_str(data, "phase")?
-        )),
-        "delivery.pump.claim" | "delivery.pump.refresh" | "delivery.pump.defer" => Some(format!(
-            "intent:{}:{}",
-            non_empty_str(data, "intent_id")?,
-            non_empty_str(data, "fence")?
-        )),
-        "delivery.route.configure" => Some(format!(
-            "route-configure:{}:{}",
-            non_empty_str(data, "template_id")?,
-            non_empty_str(data, "template_version")?
-        )),
-        "delivery.route.reuse" => Some(format!(
-            "route-reuse:{}:{}:{}",
-            non_empty_str(data, "template_id")?,
-            non_empty_str(data, "template_version")?,
-            non_empty_str(data, "connector_id")?
-        )),
+        | "delivery.source.abandon" => Some(OpPayloadIdentity::SourcePublication {
+            publication_id: non_empty_str(data, "publication_id")?,
+            fence: non_empty_str(data, "fence")?,
+            phase: non_empty_str(data, "phase")?,
+        }),
+        "delivery.pump.claim" | "delivery.pump.refresh" | "delivery.pump.defer" => {
+            Some(OpPayloadIdentity::PumpIntent {
+                intent_id: non_empty_str(data, "intent_id")?,
+                fence: non_empty_str(data, "fence")?,
+            })
+        }
+        "delivery.route.configure" => Some(OpPayloadIdentity::RouteConfigure {
+            template_id: non_empty_str(data, "template_id")?,
+            template_version: non_empty_str(data, "template_version")?,
+        }),
+        "delivery.route.reuse" => Some(OpPayloadIdentity::RouteReuse {
+            template_id: non_empty_str(data, "template_id")?,
+            template_version: non_empty_str(data, "template_version")?,
+            connector_id: non_empty_str(data, "connector_id")?,
+        }),
         _ => None,
     }
 }
@@ -469,6 +525,110 @@ pub(crate) async fn validate_committed_receipt_in_tx(
     else {
         return Err(PgError::SourceDivergence);
     };
+    if committed_rev > auth.revision {
+        return Err(PgError::SourceDivergence);
+    }
+    let duplicate_rev: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM awr_team.delivery_sync_requests
+                 WHERE tenant_id=$1 AND project_id=$2
+                   AND NOT (actor_id=$3 AND client_id=$4 AND request_id=$5)
+                   AND jsonb_typeof(result_json)='object'
+                   AND result_json->>'committed_project_revision' ~ '^[1-9][0-9]{0,17}$'
+                   AND (result_json->>'committed_project_revision')::bigint = $6
+             )",
+            &[
+                &tenant,
+                &project,
+                &auth.actor_id,
+                &auth.client_id,
+                &request_id,
+                &committed_rev,
+            ],
+        )
+        .await?
+        .get(0);
+    if duplicate_rev {
+        return Err(PgError::SourceDivergence);
+    }
+    // Verify the snapshot recorded on this receipt was the active snapshot at
+    // `committed_rev` rather than an earlier or later snapshot that also owned
+    // the same workstream.
+    let prior_activation = tx
+        .query_opt(
+            "SELECT CASE WHEN jsonb_typeof(payload_json->'snapshot_id')='string'
+                         THEN payload_json->>'snapshot_id' ELSE NULL END
+             FROM awr_team.events
+             WHERE tenant_id=$1 AND project_id=$2
+               AND event_type='source.activated'
+               AND project_revision < $3
+             ORDER BY project_revision DESC, event_index DESC
+             LIMIT 1",
+            &[&tenant, &project, &committed_rev],
+        )
+        .await?;
+    let snapshot_active_at_commit = if let Some(row) = prior_activation {
+        row.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
+    } else if let Some(next_activation) = tx
+        .query_opt(
+            "SELECT CASE WHEN jsonb_typeof(payload_json->'previous_snapshot_id')='string'
+                         THEN payload_json->>'previous_snapshot_id' ELSE NULL END
+             FROM awr_team.events
+             WHERE tenant_id=$1 AND project_id=$2
+               AND event_type='source.activated'
+               AND project_revision > $3
+             ORDER BY project_revision ASC, event_index ASC
+             LIMIT 1",
+            &[&tenant, &project, &committed_rev],
+        )
+        .await?
+    {
+        next_activation.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
+    } else {
+        receipt_snapshot == auth.snapshot
+    };
+    if !snapshot_active_at_commit {
+        return Err(PgError::SourceDivergence);
+    }
+    let audit_rows = tx
+        .query(
+            "SELECT action, result, work_id, source_version,
+                    CASE WHEN jsonb_typeof(summary_json->'committed_project_revision')='string'
+                         THEN summary_json->>'committed_project_revision' ELSE NULL END
+             FROM awr_team.ops_audit_records
+             WHERE tenant_id=$1 AND project_id=$2
+               AND category='delivery'
+               AND actor_id=$3 AND client_id=$4 AND request_id=$5",
+            &[
+                &tenant,
+                &project,
+                &auth.actor_id,
+                &auth.client_id,
+                &request_id,
+            ],
+        )
+        .await?;
+    if audit_rows.len() != 1 {
+        return Err(PgError::SourceDivergence);
+    }
+    let audit_row = &audit_rows[0];
+    let audit_action: String = audit_row.get(0);
+    let audit_result: String = audit_row.get(1);
+    let audit_work: Option<String> = audit_row.get(2);
+    let audit_source_version: Option<String> = audit_row.get(3);
+    let audit_rev: Option<String> = audit_row.get(4);
+    if audit_action != receipt_op
+        || audit_result != "committed"
+        || audit_work.as_deref() != Some(receipt_work)
+        || audit_source_version.as_deref() != Some(receipt_snapshot)
+        || audit_rev.as_deref().and_then(
+            crate::workstream_command::executions::settlement::canonical_positive_receipt_version,
+        ) != Some(committed_rev)
+    {
+        return Err(PgError::SourceDivergence);
+    }
     let Some(ownership_row) = tx
         .query_opt(
             "SELECT workstream_id
@@ -565,7 +725,11 @@ pub(super) async fn finish(
         .and_then(Value::as_str)
         .map(str::to_owned);
     audit.digest = Some(crate::digest_of(&data));
-    audit.summary = data;
+    let mut audit_summary = data;
+    if let Some(obj) = audit_summary.as_object_mut() {
+        obj.insert("committed_project_revision".into(), json!(next.to_string()));
+    }
+    audit.summary = audit_summary;
     crate::record_in_tx(tx, tenant, project, &audit).await?;
     Ok(result)
 }

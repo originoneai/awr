@@ -1041,10 +1041,15 @@ again. Use `execution.inspect` first, then fresh `work.prepare` preconditions.
 
 `facts` contains `outcome` (`succeeded`, `failed`, `cancelled`, `unknown`), the
 original `input_digest`, optional `output_digest` (required for success),
-`environment_digest`, `observed_paths` and `note`. Digests are 64 lowercase hex
-characters. Paths and notes have the same bounds as `execution.report`. These
-facts identify what the authorized reporter verified; the server does not inspect
-the external process or independently hash its outputs.
+`environment_digest`, `observed_paths`, `note` and optional boolean
+`executor_stopped`. Explicit `executor_stopped: false` keeps even a known
+outcome unsettled (`unknown`) and preserves resources and any recovery block;
+omitting `executor_stopped` preserves ordinary legacy settlement; explicit
+`executor_stopped: true` is required for controlled recovery confirmation.
+Digests are 64 lowercase hex characters. Paths and notes have the same bounds as
+`execution.report`. These facts identify what the authorized reporter verified;
+the server does not inspect the external process or independently hash its
+outputs.
 
 An attestation requires an operator-provisioned `system` actor, effective write
 access and the explicit `can_attest_execution` workstream grant. That authority

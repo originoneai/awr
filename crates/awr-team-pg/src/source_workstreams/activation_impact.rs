@@ -483,6 +483,7 @@ pub(super) async fn require_settled(
             let mut cur_kind = kind;
             let mut cur_payload = payload;
             let mut cur_version = positive_decimal(&cur_payload["execution_version"])
+                .filter(|&v| v >= 2)
                 .ok_or(PgError::RecoveryBlocked)?;
             let top_version = cur_version;
             let mut seen_versions = BTreeSet::from([top_version]);
@@ -490,7 +491,7 @@ pub(super) async fn require_settled(
             let mut above_payloads = vec![cur_payload.clone()];
             let mut saw_caller_observation_above = false;
             let mut saw_version_gap_above = false;
-            let mut reconcile_spans = Vec::new();
+            let mut predecessor_spans = Vec::new();
             let mut required_reviewed_ids: Vec<(i64, String)> = Vec::new();
             let mut reached_caller_id: Option<String> = None;
             let mut terminated_at_reconcile_version: Option<i64> = None;
@@ -555,7 +556,7 @@ pub(super) async fn require_settled(
                     return Err(PgError::RecoveryBlocked);
                 }
                 let parent_version = positive_decimal(&parent_payload["execution_version"])
-                    .filter(|&v| v < cur_version)
+                    .filter(|&v| v >= 2 && v < cur_version)
                     .ok_or(PgError::RecoveryBlocked)?;
                 if parent_version.checked_add(1) != Some(cur_version) {
                     if !cancel_requested {
@@ -567,8 +568,8 @@ pub(super) async fn require_settled(
                     return Err(PgError::RecoveryBlocked);
                 }
                 seen_versions_by_id.insert(parent_id.clone(), parent_version);
-                if cur_kind == "reconcile" && parent_version + 1 < cur_version {
-                    reconcile_spans.push((parent_version, cur_version));
+                if parent_version + 1 < cur_version {
+                    predecessor_spans.push((parent_version, cur_version));
                 }
                 match parent_kind.as_str() {
                     "reconcile" | "trusted_executor" => {
@@ -706,12 +707,11 @@ pub(super) async fn require_settled(
             if !caller_observation_ids
                 .iter()
                 .all(|id| seen_ids.contains(id))
-                || !required_reviewed_ids.iter().all(|(link_v, rid)| {
-                    seen_versions_by_id.get(rid).is_some_and(|&rv| rv < *link_v)
-                })
             {
                 return Err(PgError::RecoveryBlocked);
             }
+            let mut all_versions_by_id = seen_versions_by_id.clone();
+            let mut unvisited_rows: Vec<(&str, &str, Value, i64)> = Vec::new();
             for (rid, (rkind, rdigest, rtext, rreporter)) in &receipts_by_id {
                 if seen_ids.contains(rid) {
                     continue;
@@ -729,12 +729,13 @@ pub(super) async fn require_settled(
                 if rpayload.get("effects_settled") != Some(&Value::Bool(false)) {
                     return Err(PgError::RecoveryBlocked);
                 }
-                let Some(rv) = positive_decimal(&rpayload["execution_version"]) else {
+                let Some(rv) = positive_decimal(&rpayload["execution_version"]).filter(|&v| v >= 2)
+                else {
                     return Err(PgError::RecoveryBlocked);
                 };
                 if rv >= top_version
                     || !seen_versions.insert(rv)
-                    || reconcile_spans.iter().any(|&(lo, hi)| lo < rv && rv < hi)
+                    || predecessor_spans.iter().any(|&(lo, hi)| lo < rv && rv < hi)
                     || terminated_at_reconcile_version.is_some_and(|tv| rv < tv)
                     || !validate_intermediate_recovery_receipt(&run, &rpayload, rkind)
                     || !recovery_receipt_attributed(
@@ -756,6 +757,77 @@ pub(super) async fn require_settled(
                     && rpayload.get("scope_violation") != Some(&Value::Bool(true))
                 {
                     return Err(PgError::RecoveryBlocked);
+                }
+                all_versions_by_id.insert(rid.clone(), rv);
+                unvisited_rows.push((rid.as_str(), rkind.as_str(), rpayload, rv));
+            }
+            if !required_reviewed_ids
+                .iter()
+                .all(|(link_v, rid)| all_versions_by_id.get(rid).is_some_and(|&rv| rv < *link_v))
+            {
+                return Err(PgError::RecoveryBlocked);
+            }
+            for (rid, rkind, rpayload, rv) in &unvisited_rows {
+                if *rkind == "reconcile" {
+                    if !rpayload
+                        .get("previous_receipt_id")
+                        .is_none_or(Value::is_null)
+                    {
+                        return Err(PgError::RecoveryBlocked);
+                    }
+                    match rpayload.get("reviewed_receipt_id") {
+                        None | Some(Value::Null) => {
+                            if seen_versions.range(..*rv).next().is_some() {
+                                return Err(PgError::RecoveryBlocked);
+                            }
+                        }
+                        Some(Value::String(ref_id))
+                            if !ref_id.trim().is_empty() && ref_id.as_str() != *rid =>
+                        {
+                            let Some(&ref_v) = all_versions_by_id.get(ref_id.as_str()) else {
+                                return Err(PgError::RecoveryBlocked);
+                            };
+                            if ref_v >= *rv
+                                || (ref_v.checked_add(1) != Some(*rv) && !cancel_requested)
+                                || seen_versions.range((ref_v + 1)..*rv).next().is_some()
+                            {
+                                return Err(PgError::RecoveryBlocked);
+                            }
+                        }
+                        _ => return Err(PgError::RecoveryBlocked),
+                    }
+                } else {
+                    match rpayload.get("previous_receipt_id") {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(prev_id))
+                            if !prev_id.trim().is_empty() && prev_id.as_str() != *rid =>
+                        {
+                            let Some(&prev_v) = all_versions_by_id.get(prev_id.as_str()) else {
+                                return Err(PgError::RecoveryBlocked);
+                            };
+                            if prev_v >= *rv
+                                || (prev_v.checked_add(1) != Some(*rv) && !cancel_requested)
+                                || seen_versions.range((prev_v + 1)..*rv).next().is_some()
+                            {
+                                return Err(PgError::RecoveryBlocked);
+                            }
+                        }
+                        _ => return Err(PgError::RecoveryBlocked),
+                    }
+                    match rpayload.get("reviewed_receipt_id") {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(ref_id))
+                            if !ref_id.trim().is_empty() && ref_id.as_str() != *rid =>
+                        {
+                            let Some(&ref_v) = all_versions_by_id.get(ref_id.as_str()) else {
+                                return Err(PgError::RecoveryBlocked);
+                            };
+                            if ref_v >= *rv {
+                                return Err(PgError::RecoveryBlocked);
+                            }
+                        }
+                        _ => return Err(PgError::RecoveryBlocked),
+                    }
                 }
             }
             match &reached_caller_id {
@@ -1244,7 +1316,7 @@ fn bound_terminal_receipt(
     kind: &str,
     counters: &RetainedCounters,
 ) -> bool {
-    let version = positive_decimal(&payload["execution_version"]);
+    let version = positive_decimal(&payload["execution_version"]).filter(|&v| v >= 2);
     let Some(outcome) = payload.get("outcome").and_then(Value::as_str) else {
         return false;
     };

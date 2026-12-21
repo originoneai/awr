@@ -82,10 +82,15 @@ pub(crate) async fn verify_execution_with_context(
             || !payload
                 .get("reviewed_receipt_id")
                 .is_none_or(Value::is_null)
+            || !payload
+                .get("previous_receipt_id")
+                .is_none_or(Value::is_null)
             || row.get::<_, String>(4) != exec.get::<_, String>("executor_actor_id")
             || awr_team::request_hash(&payload).map_err(|_| PgError::EvidenceInvalid)?
                 != row.get::<_, String>(2)
-            || canonical_positive_version(&payload["execution_version"]).is_none()
+            || canonical_positive_version(&payload["execution_version"])
+                .filter(|&v| v >= 2)
+                .is_none()
         {
             return Err(PgError::EvidenceInvalid);
         }
@@ -241,6 +246,7 @@ pub(crate) async fn verify_execution_with_context(
                 };
                 let Some(this_version) =
                     canonical_positive_version(&cur_payload["execution_version"])
+                        .filter(|&v| v >= 2)
                 else {
                     return Err(PgError::EvidenceInvalid);
                 };
@@ -262,6 +268,9 @@ pub(crate) async fn verify_execution_with_context(
                     .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'));
                 if awr_team::request_hash(&cur_payload).map_err(|_| PgError::EvidenceInvalid)?
                     != cur_digest
+                    || !cur_payload
+                        .get("previous_receipt_id")
+                        .is_none_or(Value::is_null)
                     || !link_note_ok
                     || !link_settlement_and_outcome_valid
                     || !link_version_ok
@@ -319,6 +328,9 @@ pub(crate) async fn verify_execution_with_context(
                     .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'));
                 if workspace_settled
                     || has_settled_shape(&cur_payload)
+                    || !cur_payload
+                        .get("previous_receipt_id")
+                        .is_none_or(Value::is_null)
                     || cur_reporter != exec.get::<_, String>("executor_actor_id")
                     || awr_team::request_hash(&cur_payload).map_err(|_| PgError::EvidenceInvalid)?
                         != cur_digest
@@ -459,6 +471,7 @@ pub(crate) async fn verify_execution_with_context(
     if caller.get::<_, String>(0) != "caller_asserted"
         || caller.get::<_, String>(3) != exec.get::<_, String>("executor_actor_id")
         || !report.get("reviewed_receipt_id").is_none_or(Value::is_null)
+        || !report.get("previous_receipt_id").is_none_or(Value::is_null)
         || awr_team::request_hash(&report).map_err(|_| PgError::EvidenceInvalid)?
             != caller.get::<_, String>(1)
         || !caller_work_ok
