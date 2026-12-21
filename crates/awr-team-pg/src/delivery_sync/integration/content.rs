@@ -140,7 +140,7 @@ pub(super) async fn resolve(
         let inbox_event_id: String = row.get(12);
         let inbox_input_digest: String = row.get(13);
         let envelope: DeliveryEnvelope =
-            serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
+            serde_json::from_str(&env_text).map_err(|_| PgError::EvidenceInvalid)?;
         envelope.validate().map_err(|_| PgError::EvidenceInvalid)?;
         if inbox::canonical_slot(&envelope.record).map_err(|_| PgError::EvidenceInvalid)?
             != fact_slot
@@ -304,7 +304,16 @@ pub(in crate::delivery_sync) async fn current_target_contains(
             head_generation: Some(head_gen),
             require_applied: true,
             allow_string_recorded_at: false,
-        }) {
+        }) || !inbox::validate_inbox_receipt_batch_in_tx(
+            tx,
+            tenant,
+            project,
+            &inbox,
+            &set.work_id,
+            &receipt_text,
+        )
+        .await?
+        {
             continue;
         }
         let DeliveryRecord::IntegrationObservation(observation) = envelope.record else {

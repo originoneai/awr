@@ -317,7 +317,21 @@ pub(super) async fn require_settled(
             return Err(PgError::RecoveryBlocked);
         }
         if kind == "caller_asserted" {
+            let run_id: String = run.get("id");
+            let caller_count: i64 = tx
+                .query_one(
+                    "SELECT count(*) FROM awr_team.execution_receipts
+                     WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
+                       AND receipt_kind='caller_asserted'",
+                    &[&tenant, &project, &run_id],
+                )
+                .await?
+                .get(0);
             if top_reporter != run.get::<_, String>("executor_actor_id")
+                || caller_count != 1
+                || !payload
+                    .get("reviewed_receipt_id")
+                    .is_none_or(Value::is_null)
                 || !Box::pin(workspace_resources_match(
                     tx, tenant, project, &run, &payload,
                 ))
@@ -373,9 +387,33 @@ pub(super) async fn require_settled(
                     return Err(PgError::RecoveryBlocked);
                 }
             }
-            // Follow every declared `reviewed_receipt_id` link down the chain,
-            // checking parent existence, digest integrity, strictly descending
-            // canonical versions, and root caller receipt validity.
+            // Load all receipts for this execution once and follow every
+            // declared `reviewed_receipt_id` link down the full chain without
+            // an arbitrary depth cap, checking parent existence, cycles,
+            // digests, strictly descending canonical versions, intermediate
+            // reconciliation facts, and single-root caller validity.
+            let all_receipt_rows = tx
+                .query(
+                    "SELECT id,receipt_kind,digest,payload_json::text,reporter_actor_id
+                     FROM awr_team.execution_receipts
+                     WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3",
+                    &[&tenant, &project, &run_id],
+                )
+                .await?;
+            let mut receipts_by_id =
+                std::collections::HashMap::with_capacity(all_receipt_rows.len());
+            let mut caller_ids = Vec::new();
+            for rrow in all_receipt_rows {
+                let rid: String = rrow.get(0);
+                let rkind: String = rrow.get(1);
+                let rdigest: String = rrow.get(2);
+                let rtext: String = rrow.get(3);
+                let rreporter: String = rrow.get(4);
+                if rkind == "caller_asserted" {
+                    caller_ids.push(rid.clone());
+                }
+                receipts_by_id.insert(rid, (rkind, rdigest, rtext, rreporter));
+            }
             let mut seen_ids = BTreeSet::from([top_id]);
             let mut cur_payload = payload;
             let mut cur_version = positive_decimal(&cur_payload["execution_version"])
@@ -385,29 +423,19 @@ pub(super) async fn require_settled(
                 let parent_id = match cur_payload.get("reviewed_receipt_id") {
                     None | Some(Value::Null) => break,
                     Some(Value::String(pid))
-                        if !pid.trim().is_empty()
-                            && seen_ids.len() < 256
-                            && seen_ids.insert(pid.clone()) =>
+                        if !pid.trim().is_empty() && seen_ids.insert(pid.clone()) =>
                     {
                         pid.clone()
                     }
                     _ => return Err(PgError::RecoveryBlocked),
                 };
-                let parent = tx
-                    .query_opt(
-                        "SELECT receipt_kind,digest,payload_json::text,reporter_actor_id
-                         FROM awr_team.execution_receipts
-                         WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3 AND id=$4",
-                        &[&tenant, &project, &run_id, &parent_id],
-                    )
-                    .await?
-                    .ok_or(PgError::RecoveryBlocked)?;
-                let parent_kind: String = parent.get(0);
-                let parent_digest: String = parent.get(1);
-                let parent_text: String = parent.get(2);
-                let parent_reporter: String = parent.get(3);
+                let Some((parent_kind, parent_digest, parent_text, parent_reporter)) =
+                    receipts_by_id.get(&parent_id)
+                else {
+                    return Err(PgError::RecoveryBlocked);
+                };
                 let parent_payload: Value =
-                    serde_json::from_str(&parent_text).map_err(|_| PgError::RecoveryBlocked)?;
+                    serde_json::from_str(parent_text).map_err(|_| PgError::RecoveryBlocked)?;
                 if awr_team::request_hash(&parent_payload).ok().as_deref()
                     != Some(parent_digest.as_str())
                 {
@@ -418,31 +446,11 @@ pub(super) async fn require_settled(
                     .ok_or(PgError::RecoveryBlocked)?;
                 match parent_kind.as_str() {
                     "reconcile" | "trusted_executor" => {
-                        if !required_string_matches(
+                        if !validate_intermediate_recovery_receipt(
                             &run,
                             &parent_payload,
-                            "execution_session_id",
-                            "session_id",
-                        ) || !required_string_matches(
-                            &run,
-                            &parent_payload,
-                            "execution_coordinator_epoch",
-                            "coordinator_epoch",
-                        ) || parent_payload["contract_hash"]
-                            != run.get::<_, String>("contract_hash")
-                            || !required_string_matches(
-                                &run,
-                                &parent_payload,
-                                "workstream_id",
-                                "workstream_id",
-                            )
-                            || positive_decimal(&parent_payload["ownership_version"])
-                                .zip(run.get::<_, Option<i64>>("ownership_version"))
-                                .is_none_or(|(declared, stored)| declared != stored)
-                            || !parent_payload["note"].as_str().is_some_and(|n| {
-                                !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0')
-                            })
-                        {
+                            parent_kind,
+                        ) {
                             return Err(PgError::RecoveryBlocked);
                         }
                         cur_payload = parent_payload;
@@ -452,11 +460,8 @@ pub(super) async fn require_settled(
                         if !validate_caller_receipt_for_activation(
                             &run,
                             &parent_payload,
-                            &parent_reporter,
-                        ) || !parent_payload
-                            .get("reviewed_receipt_id")
-                            .is_none_or(Value::is_null)
-                        {
+                            parent_reporter,
+                        ) {
                             return Err(PgError::RecoveryBlocked);
                         }
                         reached_caller_id = Some(parent_id);
@@ -465,28 +470,16 @@ pub(super) async fn require_settled(
                     _ => return Err(PgError::RecoveryBlocked),
                 }
             }
-            let caller_rows = tx
-                .query(
-                    "SELECT digest,payload_json::text,reporter_actor_id FROM awr_team.execution_receipts
-                     WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
-                       AND receipt_kind='caller_asserted'",
-                    &[&tenant, &project, &run_id],
-                )
-                .await?;
-            if (run_settled || !caller_rows.is_empty()) && reached_caller_id.is_none() {
-                return Err(PgError::RecoveryBlocked);
-            }
-            for crow in caller_rows {
-                let cdigest: String = crow.get(0);
-                let ctext: String = crow.get(1);
-                let creporter: String = crow.get(2);
-                let Ok(cpayload) = serde_json::from_str::<Value>(&ctext) else {
-                    return Err(PgError::RecoveryBlocked);
-                };
-                if awr_team::request_hash(&cpayload).ok().as_deref() != Some(cdigest.as_str())
-                    || !validate_caller_receipt_for_activation(&run, &cpayload, &creporter)
-                {
-                    return Err(PgError::RecoveryBlocked);
+            match &reached_caller_id {
+                Some(root_id) => {
+                    if caller_ids.len() != 1 || caller_ids[0] != *root_id {
+                        return Err(PgError::RecoveryBlocked);
+                    }
+                }
+                None => {
+                    if run_settled || !caller_ids.is_empty() {
+                        return Err(PgError::RecoveryBlocked);
+                    }
                 }
             }
         }
@@ -494,8 +487,99 @@ pub(super) async fn require_settled(
     Ok(())
 }
 
+fn is_hex_digest(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_intermediate_recovery_receipt(run: &Row, payload: &Value, kind: &str) -> bool {
+    let Some(outcome) = payload.get("outcome").and_then(Value::as_str) else {
+        return false;
+    };
+    if !matches!(outcome, "succeeded" | "failed" | "cancelled" | "unknown") {
+        return false;
+    }
+    let output_ok = match payload.get("output_digest") {
+        None | Some(Value::Null) => outcome != "succeeded",
+        Some(Value::String(s)) => is_hex_digest(s),
+        _ => false,
+    };
+    let Some(scope_violation) = payload.get("scope_violation").and_then(Value::as_bool) else {
+        return false;
+    };
+    let executor_stopped = match payload.get("executor_stopped") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        _ => return false,
+    };
+    let Some(effects_settled) = payload.get("effects_settled").and_then(Value::as_bool) else {
+        return false;
+    };
+    if kind == "reconcile" && scope_violation && outcome == "succeeded" {
+        return false;
+    }
+    let expected_settled = outcome != "unknown"
+        && executor_stopped != Some(false)
+        && (kind == "reconcile" || !scope_violation);
+    output_ok
+        && effects_settled == expected_settled
+        && required_digest_matches(run, payload, "input_digest")
+        && payload
+            .get("environment_digest")
+            .and_then(Value::as_str)
+            .is_some_and(is_hex_digest)
+        && required_string_matches(run, payload, "execution_session_id", "session_id")
+        && required_string_matches(
+            run,
+            payload,
+            "execution_coordinator_epoch",
+            "coordinator_epoch",
+        )
+        && payload["contract_hash"] == run.get::<_, String>("contract_hash")
+        && required_string_matches(run, payload, "workstream_id", "workstream_id")
+        && positive_decimal(&payload["ownership_version"])
+            .zip(run.get::<_, Option<i64>>("ownership_version"))
+            .is_some_and(|(declared, stored)| declared == stored)
+        && payload["note"]
+            .as_str()
+            .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'))
+}
+
 fn validate_caller_receipt_for_activation(run: &Row, cpayload: &Value, creporter: &str) -> bool {
-    if creporter != run.get::<_, String>("executor_actor_id") {
+    if creporter != run.get::<_, String>("executor_actor_id")
+        || !cpayload
+            .get("reviewed_receipt_id")
+            .is_none_or(Value::is_null)
+    {
+        return false;
+    }
+    let Some(outcome) = cpayload.get("outcome").and_then(Value::as_str) else {
+        return false;
+    };
+    if !matches!(outcome, "succeeded" | "failed" | "cancelled" | "unknown") {
+        return false;
+    }
+    let output_ok = match cpayload.get("output_digest") {
+        None | Some(Value::Null) => outcome != "succeeded",
+        Some(Value::String(s)) => is_hex_digest(s),
+        _ => false,
+    };
+    if !output_ok
+        || positive_decimal(&cpayload["execution_version"]).is_none()
+        || cpayload["contract_hash"] != run.get::<_, String>("contract_hash")
+        || !required_string_matches(run, cpayload, "session_id", "session_id")
+        || !required_string_matches(run, cpayload, "client_id", "executor_client_id")
+        || !required_string_matches(run, cpayload, "workstream_id", "workstream_id")
+        || positive_decimal(&cpayload["ownership_version"])
+            .zip(run.get::<_, Option<i64>>("ownership_version"))
+            .is_none_or(|(declared, stored)| declared != stored)
+        || !required_string_matches(run, cpayload, "coordinator_epoch", "coordinator_epoch")
+        || !cpayload["note"]
+            .as_str()
+            .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'))
+        || !cpayload
+            .get("scope_violation")
+            .is_some_and(Value::is_boolean)
+    {
         return false;
     }
     let stored_policy = run.get::<_, Option<Value>>("settlement_policy_json");
@@ -512,7 +596,30 @@ fn validate_caller_receipt_for_activation(run: &Row, cpayload: &Value, creporter
         || cpayload.get("settlement_scope").is_some()
         || cpayload.get("resource_proof").is_some();
     if caller_settled_shape {
-        if stored_policy.is_none() || cpayload.get("settlement_policy") != stored_policy.as_ref() {
+        if !caller_managed
+            || stored_policy.is_none()
+            || cpayload.get("settlement_policy") != stored_policy.as_ref()
+            || cpayload["admission_mode"] != "caller_managed"
+            || cpayload["settlement_scope"] != "admitted_workspace_paths"
+            || cpayload["effects_settled"] != true
+            || cpayload["terminal_reported"] != true
+            || cpayload["artifact_verified"] != false
+            || cpayload["scope_violation"] != false
+            || outcome == "unknown"
+            || cpayload["execution_id"] != run.get::<_, String>("id")
+            || cpayload["work_id"] != run.get::<_, String>("work_id")
+            || positive_decimal(&cpayload["session_version"]).is_none()
+            || !required_string_matches(run, cpayload, "claim_id", "claim_id")
+            || positive_decimal(&cpayload["fence"]) != Some(run.get::<_, i64>("fence"))
+            || positive_decimal(&cpayload["admission_lease_version"])
+                .zip(run.get::<_, Option<i64>>("admission_lease_version"))
+                .is_none_or(|(declared, stored)| declared != stored)
+            || !required_digest_matches(run, cpayload, "input_digest")
+            || !cpayload
+                .get("environment_digest")
+                .and_then(Value::as_str)
+                .is_some_and(is_hex_digest)
+        {
             return false;
         }
         let Some(ws_decl) = cpayload.get("workspace_settlement") else {
@@ -521,9 +628,9 @@ fn validate_caller_receipt_for_activation(run: &Row, cpayload: &Value, creporter
         return ws_decl.get("workspace_id") == expected_ws_id.as_ref()
             && ws_decl.get("executor_stopped") == Some(&Value::Bool(true))
             && ws_decl.get("no_external_effects") == Some(&Value::Bool(true))
-            && ws_decl.get("claim_id") == cpayload.get("claim_id")
-            && ws_decl.get("expected_fence") == cpayload.get("fence")
-            && ws_decl.get("input_digest") == cpayload.get("input_digest")
+            && required_string_matches(run, ws_decl, "claim_id", "claim_id")
+            && positive_decimal(&ws_decl["expected_fence"]) == Some(run.get::<_, i64>("fence"))
+            && required_digest_matches(run, ws_decl, "input_digest")
             && ws_decl.get("environment_digest") == cpayload.get("environment_digest")
             && positive_decimal(&ws_decl["expected_lease_version"])
                 .zip(run.get::<_, Option<i64>>("admission_lease_version"))
@@ -534,7 +641,7 @@ fn validate_caller_receipt_for_activation(run: &Row, cpayload: &Value, creporter
     } else if caller_managed && stored_policy.is_some() {
         // `outcome=unknown` is explicitly permitted without a workspace declaration
         // and may be settled by a subsequent verified reconciliation chain.
-        cpayload.get("outcome").and_then(Value::as_str) == Some("unknown")
+        outcome == "unknown"
     } else {
         true
     }

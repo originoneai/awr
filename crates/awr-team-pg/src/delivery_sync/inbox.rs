@@ -169,13 +169,15 @@ pub(crate) fn validate_inbox_fact(b: &InboxFactValidation<'_>) -> bool {
 }
 
 /// Verify database-backed completeness of an inbox observation receipt:
-/// non-acceptance flags, exact notification linkage, and exact 1:1 membership
-/// between `receipt_json.fact_ids` and persisted `delivery_facts` rows.
+/// non-acceptance flags, exact notification linkage (including work identity),
+/// persisted membership of all listed facts, prohibition of unlisted non-proof
+/// siblings, and exact `fact_ids` parity with the original durable ingest record.
 pub(crate) async fn validate_inbox_receipt_batch_in_tx(
     tx: &tokio_postgres::Transaction<'_>,
     tenant: &str,
     project: &str,
     inbox_id: &str,
+    expected_work_id: &str,
     receipt_text: &str,
 ) -> PgResult<bool> {
     let Ok(receipt) = serde_json::from_str::<Value>(receipt_text) else {
@@ -195,13 +197,16 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
     };
     let notif_rows = tx
         .query(
-            "SELECT id FROM awr_team.delivery_notifications
+            "SELECT id,work_id FROM awr_team.delivery_notifications
              WHERE tenant_id=$1 AND project_id=$2 AND inbox_id=$3
              ORDER BY id LIMIT 2",
             &[&tenant, &project, &inbox_id],
         )
         .await?;
-    if notif_rows.len() != 1 || notif_rows[0].get::<_, String>(0) != receipt_notification_id {
+    if notif_rows.len() != 1
+        || notif_rows[0].get::<_, String>(0) != receipt_notification_id
+        || notif_rows[0].get::<_, String>(1) != expected_work_id
+    {
         return Ok(false);
     }
     let Some(fact_ids_arr) = receipt.get("fact_ids").and_then(Value::as_array) else {
@@ -221,16 +226,73 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
     }
     let persisted_rows = tx
         .query(
-            "SELECT id FROM awr_team.delivery_facts
+            "SELECT id,COALESCE(envelope_json->'record'->>'kind','')
+             FROM awr_team.delivery_facts
              WHERE tenant_id=$1 AND project_id=$2 AND inbox_id=$3",
             &[&tenant, &project, &inbox_id],
         )
         .await?;
-    let persisted_ids: BTreeSet<String> = persisted_rows
-        .into_iter()
-        .map(|row| row.get::<_, String>(0))
-        .collect();
-    Ok(receipt_ids.is_subset(&persisted_ids))
+    let mut persisted_ids = BTreeSet::new();
+    for row in persisted_rows {
+        let fid: String = row.get(0);
+        let kind: String = row.get(1);
+        if !receipt_ids.contains(&fid) && kind != "integration_content_proof" {
+            return Ok(false);
+        }
+        persisted_ids.insert(fid);
+    }
+    if !receipt_ids.is_subset(&persisted_ids) {
+        return Ok(false);
+    }
+    let journal_rows = tx
+        .query(
+            "SELECT result_json->>'work_id',result_json#>'{data,observation_receipt,fact_ids}'
+             FROM awr_team.delivery_sync_requests
+             WHERE tenant_id=$1 AND project_id=$2
+               AND result_json->>'op'='delivery.facts.ingest'
+               AND result_json#>>'{data,observation_receipt,receipt_id}'=$3
+               AND result_json#>>'{data,event_replayed}'='false'
+             LIMIT 2",
+            &[&tenant, &project, &inbox_id],
+        )
+        .await?;
+    if !journal_rows.is_empty() {
+        if journal_rows.len() != 1 {
+            return Ok(false);
+        }
+        let journal_work_id: Option<String> = journal_rows[0].get(0);
+        let journal_fact_ids: Option<Value> = journal_rows[0].get(1);
+        if journal_work_id.as_deref() != Some(expected_work_id)
+            || journal_fact_ids.as_ref() != receipt.get("fact_ids")
+        {
+            return Ok(false);
+        }
+    }
+    let event_rows = tx
+        .query(
+            "SELECT work_id,payload_json#>'{observation_receipt,fact_ids}'
+             FROM awr_team.events
+             WHERE tenant_id=$1 AND project_id=$2
+               AND event_type='delivery.facts.ingest'
+               AND payload_json#>>'{observation_receipt,receipt_id}'=$3
+               AND payload_json#>>'{event_replayed}'='false'
+             LIMIT 2",
+            &[&tenant, &project, &inbox_id],
+        )
+        .await?;
+    if !event_rows.is_empty() {
+        if event_rows.len() != 1 {
+            return Ok(false);
+        }
+        let ev_work_id: Option<String> = event_rows[0].get(0);
+        let ev_fact_ids: Option<Value> = event_rows[0].get(1);
+        if ev_work_id.as_deref() != Some(expected_work_id)
+            || ev_fact_ids.as_ref() != receipt.get("fact_ids")
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn slot(record: &DeliveryRecord) -> PgResult<String> {
@@ -461,17 +523,18 @@ impl DeliverySyncStore {
                 .ok_or(PgError::SourceDivergence)?;
             let notif_rows = tx
                 .query(
-                    "SELECT id FROM awr_team.delivery_notifications
+                    "SELECT id,work_id FROM awr_team.delivery_notifications
                      WHERE tenant_id=$1 AND project_id=$2 AND inbox_id=$3
                      ORDER BY id LIMIT 2",
                     &[&tenant, &project, &existing_inbox_id],
                 )
                 .await?;
-            let notification_id = if notif_rows.len() == 1 {
-                Some(notif_rows[0].get::<_, String>(0))
-            } else {
-                None
-            };
+            let notification_id =
+                if notif_rows.len() == 1 && notif_rows[0].get::<_, String>(1) == set.work_id {
+                    Some(notif_rows[0].get::<_, String>(0))
+                } else {
+                    None
+                };
             if existing_insp_id != request.inspection_id
                 || !matches!(existing_state.as_str(), "applied" | "superseded")
                 || notification_id.is_none()

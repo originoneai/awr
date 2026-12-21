@@ -1231,6 +1231,7 @@ impl DeliverySyncStore {
             tenant,
             project,
             &inbox_id,
+            &set.work_id,
             &receipt_text,
         )
         .await?
@@ -1328,9 +1329,40 @@ impl DeliverySyncStore {
                     tenant,
                     project,
                     &other_inbox_id,
+                    &set.work_id,
                     &other_receipt_text,
                 )
                 .await?
+            {
+                return Err(PgError::PreconditionsChanged);
+            }
+            let same_batch_sibling_proof = other_inbox_id == inbox_id
+                && other_slot != fact_slot
+                && matches!(other_env.record, DeliveryRecord::IntegrationContentProof(_));
+            if !same_batch_sibling_proof
+                && !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
+                    inbox_id: &other_inbox_id,
+                    inbox_connector_id: &other_inbox_conn,
+                    inbox_event_id: &other_event_id,
+                    inbox_input_digest: &other_input_digest,
+                    inbox_state: &other_inbox_state,
+                    inspection_id: &other_insp_id,
+                    inspection_connector_id: &other_insp_conn,
+                    inspection_generation: other_insp_gen,
+                    inspection_binding_digest: &other_insp_digest,
+                    inspection_selection_version: other_insp_sel_ver,
+                    inspection_source_snapshot_id: &other_insp_snap,
+                    receipt_text: &other_receipt_text,
+                    fact_id: &other_fact_id,
+                    fact_slot: &other_slot,
+                    envelope: &other_env,
+                    expected_fact_source: Some(connector.source.as_str()),
+                    head_connector_id: None,
+                    head_slot: None,
+                    head_generation: None,
+                    require_applied: true,
+                    allow_string_recorded_at: false,
+                })
             {
                 return Err(PgError::PreconditionsChanged);
             }
@@ -1350,31 +1382,6 @@ impl DeliverySyncStore {
                     return Err(PgError::PreconditionsChanged);
                 }
                 continue;
-            }
-            if !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
-                inbox_id: &other_inbox_id,
-                inbox_connector_id: &other_inbox_conn,
-                inbox_event_id: &other_event_id,
-                inbox_input_digest: &other_input_digest,
-                inbox_state: &other_inbox_state,
-                inspection_id: &other_insp_id,
-                inspection_connector_id: &other_insp_conn,
-                inspection_generation: other_insp_gen,
-                inspection_binding_digest: &other_insp_digest,
-                inspection_selection_version: other_insp_sel_ver,
-                inspection_source_snapshot_id: &other_insp_snap,
-                receipt_text: &other_receipt_text,
-                fact_id: &other_fact_id,
-                fact_slot: &other_slot,
-                envelope: &other_env,
-                expected_fact_source: Some(connector.source.as_str()),
-                head_connector_id: None,
-                head_slot: None,
-                head_generation: None,
-                require_applied: true,
-                allow_string_recorded_at: false,
-            }) {
-                return Err(PgError::PreconditionsChanged);
             }
             let DeliveryRecord::IntegrationObservation(other_obs) = &other_env.record else {
                 return Err(PgError::PreconditionsChanged);

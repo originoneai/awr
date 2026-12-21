@@ -562,6 +562,7 @@ pub(crate) async fn validate_intent_db_invariants_in_tx(
                 tenant,
                 project,
                 &cf_inbox_id,
+                work_id,
                 &cf_receipt_text,
             )
             .await?
@@ -751,7 +752,16 @@ pub(crate) async fn validate_pinned_verification_facts_in_tx(
             head_generation: None,
             require_applied: true,
             allow_string_recorded_at: false,
-        }) {
+        }) || !inbox::validate_inbox_receipt_batch_in_tx(
+            tx,
+            tenant,
+            project,
+            &inbox_id,
+            work_id,
+            &receipt_text,
+        )
+        .await?
+        {
             return Ok(false);
         }
         let DeliveryRecord::Verification(verification) = &envelope.record else {

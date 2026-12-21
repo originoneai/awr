@@ -294,7 +294,13 @@ pub(super) async fn replay<T: Serialize>(
         let result_text: String = row.get(1);
         let mut result: Value =
             serde_json::from_str(&result_text).map_err(|_| PgError::SourceDivergence)?;
-        result["replayed"] = json!(true);
+        let Some(obj) = result.as_object_mut() else {
+            return Err(PgError::SourceDivergence);
+        };
+        if obj.get("replayed") != Some(&Value::Bool(false)) {
+            return Err(PgError::SourceDivergence);
+        }
+        obj.insert("replayed".into(), Value::Bool(true));
         return Ok((request_hash, Some(result)));
     }
     Ok((request_hash, None))
