@@ -79,7 +79,7 @@ impl Action {
             _ => return Err(invalid()),
         };
         let (id, v, facts) = a.execution();
-        if !identity(id) || version(v)? == 0 {
+        if !identity(id) || super::settlement::canonical_positive_receipt_version(v).is_none() {
             return Err(invalid());
         }
         facts.validate()?;

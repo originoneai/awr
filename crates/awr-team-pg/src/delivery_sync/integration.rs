@@ -142,6 +142,17 @@ pub(super) async fn load_candidate_manifest_paths_in_tx(
     let body_text: String = row.get(0);
     let candidate: DeliveryCandidate =
         serde_json::from_str(&body_text).map_err(|_| PgError::SourceDivergence)?;
+    if awr_team::delivery::DeliveryRecord::Candidate(candidate.clone())
+        .validate()
+        .is_err()
+        || candidate
+            .binding
+            .digest()
+            .map_err(|_| PgError::SourceDivergence)?
+            != candidate_digest
+    {
+        return Err(PgError::SourceDivergence);
+    }
     Ok(candidate_manifest_paths(&candidate))
 }
 

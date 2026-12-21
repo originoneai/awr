@@ -315,11 +315,14 @@ pub(crate) async fn inspect(
     let candidate_text: String = candidate_row.get(0);
     let candidate: DeliveryCandidate =
         serde_json::from_str(&candidate_text).map_err(|_| PgError::SourceDivergence)?;
-    if candidate
-        .binding
-        .digest()
-        .map_err(|_| PgError::SourceDivergence)?
-        != original
+    if awr_team::delivery::DeliveryRecord::Candidate(candidate.clone())
+        .validate()
+        .is_err()
+        || candidate
+            .binding
+            .digest()
+            .map_err(|_| PgError::SourceDivergence)?
+            != original
         || candidate.binding.tenant_id.as_str() != tenant
         || candidate.binding.project_id.as_str() != project
         || candidate.binding.scope_id.as_str() != "main"

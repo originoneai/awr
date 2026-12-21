@@ -8,6 +8,8 @@ pub(crate) struct ConfirmedIntentRecords<'a> {
     pub request_text: &'a str,
     pub eligibility_text: &'a str,
     pub eligibility_digest: &'a str,
+    pub dispatch_receipt_text: Option<&'a str>,
+    pub candidate_text: &'a str,
     pub inbox_state: Option<&'a str>,
     pub inbox_connector_id: Option<&'a str>,
     pub insp_binding_digest: Option<&'a str>,
@@ -27,10 +29,100 @@ fn canonical_positive_i64(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|&v| v > 0)
 }
 
+/// Shared structural and cryptographic consistency check for one integration
+/// intent's persisted `prepare`, `request`, `eligibility_json`,
+/// `eligibility_digest`, and (when present or required by state) its
+/// `dispatch_receipt_json`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_intent_records(
+    id: &str,
+    work_id: &str,
+    connector_id: &str,
+    state: &str,
+    dispatched: bool,
+    prepare: &PrepareDeliveryIntegration,
+    request: &awr_team::delivery::IntegrationRequest,
+    eligibility_json: &Value,
+    eligibility_digest: &str,
+    dispatch_receipt: Option<&Value>,
+) -> bool {
+    if DeliveryRecord::IntegrationRequest(request.clone())
+        .validate()
+        .is_err()
+    {
+        return false;
+    }
+    if awr_team::request_hash(eligibility_json).ok().as_deref() != Some(eligibility_digest) {
+        return false;
+    }
+    if prepare.operation != IntegrationOperation::FastForward
+        || request.operation != prepare.operation
+        || request.request_id.as_str() != id
+        || prepare.connector_id != connector_id
+        || prepare.read_set.work_id != work_id
+        || prepare.read_set.authority_version.trim().is_empty()
+        || prepare.evidence_id.trim().is_empty()
+        || request.review_round_id != prepare.review_round_id
+        || request.review_decision_id != prepare.review_decision_id
+        || request.binding.digest().ok().as_deref() != Some(prepare.candidate_digest.as_str())
+    {
+        return false;
+    }
+    if eligibility_json.get("connector_id").and_then(Value::as_str)
+        != Some(prepare.connector_id.as_str())
+        || eligibility_json
+            .get("connector_version")
+            .and_then(Value::as_str)
+            != Some(prepare.connector_version.as_str())
+        || eligibility_json
+            .get("candidate_digest")
+            .and_then(Value::as_str)
+            != Some(prepare.candidate_digest.as_str())
+        || eligibility_json
+            .get("selection_version")
+            .and_then(Value::as_str)
+            != Some(prepare.selection_version.as_str())
+        || eligibility_json.get("read_set") != Some(&json!(&prepare.read_set))
+        || eligibility_json.get("evidence_id").and_then(Value::as_str)
+            != Some(prepare.evidence_id.as_str())
+        || eligibility_json
+            .get("review_round_id")
+            .and_then(Value::as_str)
+            != Some(prepare.review_round_id.as_str())
+        || eligibility_json
+            .get("review_decision_id")
+            .and_then(Value::as_str)
+            != Some(prepare.review_decision_id.as_str())
+    {
+        return false;
+    }
+    let needs_dispatch_receipt =
+        dispatched || matches!(state, "dispatched" | "unknown" | "confirmed");
+    match dispatch_receipt {
+        Some(rcpt) => {
+            let Some(data) = rcpt.get("data") else {
+                return false;
+            };
+            if data.get("integration_id").and_then(Value::as_str) != Some(id)
+                || data.get("candidate_digest").and_then(Value::as_str)
+                    != Some(prepare.candidate_digest.as_str())
+                || data.get("eligibility_digest").and_then(Value::as_str)
+                    != Some(eligibility_digest)
+                || data.get("integration_request") != Some(&json!(request))
+            {
+                return false;
+            }
+        }
+        None if needs_dispatch_receipt => return false,
+        None => {}
+    }
+    true
+}
+
 /// Shared typed validation of a confirmed integration intent's persisted
-/// `request_json`, `eligibility_json`, `eligibility_digest`, inbox state,
-/// and inspection binding across both replay (`require_confirmed_integration_in_tx`)
-/// and projection (`project_merged`).
+/// `request_json`, `eligibility_json`, `eligibility_digest`, `dispatch_receipt_json`,
+/// candidate record, inbox state, and inspection binding across both replay
+/// (`require_confirmed_integration_in_tx`) and projection (`project_merged`).
 pub(crate) fn validate_confirmed_intent_records(r: &ConfirmedIntentRecords<'_>) -> bool {
     if r.inbox_state != Some("applied") || r.inbox_connector_id != Some(r.intent_connector_id) {
         return false;
@@ -51,24 +143,34 @@ pub(crate) fn validate_confirmed_intent_records(r: &ConfirmedIntentRecords<'_>) 
     let Ok(elig_val) = serde_json::from_str::<Value>(r.eligibility_text) else {
         return false;
     };
-    if awr_team::request_hash(&elig_val).ok().as_deref() != Some(r.eligibility_digest) {
+    let Some(dispatch_text) = r.dispatch_receipt_text else {
+        return false;
+    };
+    let Ok(dispatch_val) = serde_json::from_str::<Value>(dispatch_text) else {
+        return false;
+    };
+    if !validate_intent_records(
+        r.intent_id,
+        r.work_id,
+        r.intent_connector_id,
+        "confirmed",
+        true,
+        &prepare,
+        &request,
+        &elig_val,
+        r.eligibility_digest,
+        Some(&dispatch_val),
+    ) {
         return false;
     }
-    if prepare.connector_id != r.intent_connector_id
-        || prepare.read_set.work_id != r.work_id
-        || prepare.read_set.authority_version.trim().is_empty()
-        || request.request_id.as_str() != r.intent_id
-    {
+    let Ok(candidate) = serde_json::from_str::<DeliveryCandidate>(r.candidate_text) else {
         return false;
-    }
-    if elig_val.get("connector_id").and_then(Value::as_str) != Some(prepare.connector_id.as_str())
-        || elig_val.get("connector_version").and_then(Value::as_str)
-            != Some(prepare.connector_version.as_str())
-        || elig_val.get("candidate_digest").and_then(Value::as_str)
-            != Some(prepare.candidate_digest.as_str())
-        || elig_val.get("selection_version").and_then(Value::as_str)
-            != Some(prepare.selection_version.as_str())
-        || elig_val.get("read_set") != Some(&json!(&prepare.read_set))
+    };
+    if DeliveryRecord::Candidate(candidate.clone())
+        .validate()
+        .is_err()
+        || candidate.binding != request.binding
+        || candidate.binding.digest().ok().as_deref() != Some(prepare.candidate_digest.as_str())
     {
         return false;
     }
@@ -159,7 +261,11 @@ impl DeliverySyncStore {
               AND jsonb_typeof(f.envelope_json#>'{record,data,result_revision}')='object'
               AND (f.envelope_json#>>'{record,data,binding,target,precondition,kind}'='missing'
                 OR f.envelope_json#>'{record,data,result_revision}'<>f.envelope_json#>'{record,data,binding,target,precondition,revision}'),false),i.work_id,
-            wc.contract_json::text,wc.contract_hash,wc.work_id
+            wc.contract_json::text,wc.contract_hash,wc.work_id,
+            c.body_json::text,s.binding_digest,
+            i.connector_id,i.dispatched_at IS NOT NULL,
+            i.request_json::text,i.eligibility_json::text,i.eligibility_digest,
+            i.dispatch_receipt_json::text
         FROM awr_team.delivery_integration_intents i
         LEFT JOIN awr_team.delivery_selections s ON (s.tenant_id,s.project_id,s.work_id)=(i.tenant_id,i.project_id,i.work_id) AND s.scope_id='main'
         LEFT JOIN awr_team.claims cl ON (cl.tenant_id,cl.project_id,cl.id)=(s.tenant_id,s.project_id,s.claim_id)
@@ -189,11 +295,78 @@ impl DeliverySyncStore {
                     }
                     _ => false,
                 };
+                let parsed_candidate = match (
+                    r.get::<_, Option<String>>(9),
+                    r.get::<_, Option<String>>(10),
+                ) {
+                    (Some(text), Some(digest)) => serde_json::from_str::<DeliveryCandidate>(&text)
+                        .ok()
+                        .filter(|cand| {
+                            DeliveryRecord::Candidate(cand.clone()).validate().is_ok()
+                                && cand.binding.digest().ok().as_deref() == Some(digest.as_str())
+                        }),
+                    _ => None,
+                };
+                let candidate_body_valid = parsed_candidate.is_some();
+                let intent_id: String = r.get(0);
+                let intent_state: String = r.get(1);
+                let work_id: String = r.get(5);
+                let connector_id: String = r.get(11);
+                let dispatched: bool = r.get(12);
+                let req_text: String = r.get(13);
+                let elig_text: String = r.get(14);
+                let elig_digest: String = r.get(15);
+                let dispatch_receipt: Option<String> = r.get(16);
+                let intent_records_valid = (|| -> bool {
+                    let Ok(req_val) = serde_json::from_str::<Value>(&req_text) else {
+                        return false;
+                    };
+                    let Ok(prepare) = serde_json::from_value::<PrepareDeliveryIntegration>(
+                        req_val["prepare"].clone(),
+                    ) else {
+                        return false;
+                    };
+                    let Ok(request) =
+                        serde_json::from_value::<IntegrationRequest>(req_val["request"].clone())
+                    else {
+                        return false;
+                    };
+                    let Ok(elig_val) = serde_json::from_str::<Value>(&elig_text) else {
+                        return false;
+                    };
+                    let dispatch_receipt_val = match dispatch_receipt.as_deref() {
+                        Some(text) => match serde_json::from_str::<Value>(text) {
+                            Ok(v) => Some(v),
+                            Err(_) => return false,
+                        },
+                        None => None,
+                    };
+                    if !validate_intent_records(
+                        &intent_id,
+                        &work_id,
+                        &connector_id,
+                        &intent_state,
+                        dispatched,
+                        &prepare,
+                        &request,
+                        &elig_val,
+                        &elig_digest,
+                        dispatch_receipt_val.as_ref(),
+                    ) {
+                        return false;
+                    }
+                    if let Some(cand) = parsed_candidate.as_ref()
+                        && cand.binding != request.binding
+                    {
+                        return false;
+                    }
+                    true
+                })();
                 (
-                    r.get::<_, String>(5),
-                    json!({"id":r.get::<_,String>(0),
-            "state":r.get::<_,String>(1),"reviewed_execution_id":r.get::<_,Option<String>>(2),
-            "current_binding":r.get::<_,bool>(3) && contract_body_valid,"target_changed":r.get::<_,bool>(4)}),
+                    work_id,
+                    json!({"id":intent_id,
+            "state":intent_state,"reviewed_execution_id":r.get::<_,Option<String>>(2),
+            "current_binding":r.get::<_,bool>(3) && contract_body_valid && candidate_body_valid && intent_records_valid,"target_changed":r.get::<_,bool>(4)}),
                 )
             })
             .collect())
@@ -269,7 +442,8 @@ impl DeliverySyncStore {
                     s.source_snapshot_id,
                     s.ownership_version,
                     c.body_json->'binding'->>'workstream_id',
-                    c.body_json->'binding'->>'contract_hash'
+                    c.body_json->'binding'->>'contract_hash',
+                    i.dispatch_receipt_json::text
                  FROM awr_team.delivery_integration_intents i
                  JOIN awr_team.projects p ON (p.tenant_id,p.id)=(i.tenant_id,i.project_id)
                  JOIN awr_team.delivery_selections s ON (s.tenant_id,s.project_id,s.work_id)=(i.tenant_id,i.project_id,i.work_id) AND s.scope_id='main'
@@ -320,6 +494,7 @@ impl DeliverySyncStore {
                 let sel_ownership: i64 = row.get(24);
                 let sel_workstream: Option<String> = row.get(25);
                 let sel_contract: Option<String> = row.get(26);
+                let dispatch_receipt_text: Option<String> = row.get(27);
                 let intent_records_ok = after_dispatch
                     && sel_workstream
                         .as_deref()
@@ -332,6 +507,8 @@ impl DeliverySyncStore {
                                 request_text: &request_text,
                                 eligibility_text: &eligibility_text,
                                 eligibility_digest: &eligibility_digest,
+                                dispatch_receipt_text: dispatch_receipt_text.as_deref(),
+                                candidate_text: &candidate_text,
                                 inbox_state: inbox_state.as_deref(),
                                 inbox_connector_id: inbox_connector_id.as_deref(),
                                 insp_binding_digest: insp_binding_digest.as_deref(),

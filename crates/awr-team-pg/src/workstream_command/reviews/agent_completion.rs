@@ -226,6 +226,8 @@ pub(crate) async fn verify_execution_with_context(
         || report.get("execution_id").is_some()
         || report.get("work_id").is_some()
         || report.get("session_version").is_some()
+        || report.get("environment_digest").is_some()
+        || report.get("input_digest").is_some()
         || report
             .get("effects_settled")
             .is_some_and(|v| v != &Value::Bool(false));
@@ -302,10 +304,16 @@ pub(crate) async fn verify_execution_with_context(
         )
         .await?;
     } else if let Some(ws_decl) = report.get("workspace_settlement") {
-        if report["terminal_reported"] != true || report["artifact_verified"] != false {
+        if report.get("effects_settled") != Some(&Value::Bool(false))
+            || report.get("terminal_reported") != Some(&Value::Bool(true))
+            || report.get("artifact_verified") != Some(&Value::Bool(false))
+        {
             return Err(PgError::EvidenceInvalid);
         }
-        executions::settlement::verify_unsettled_declaration(exec, ws_decl)?;
+        executions::settlement::verify_unsettled_declaration(
+            tx, tenant, project, ctx, exec, ws_decl,
+        )
+        .await?;
     }
     let mut binding = json!({"caller_receipt_id":caller_id,"reconcile_receipt_id":receipt_id,
         "executor_client_id":client,"execution_basis":"caller_asserted_reconciled"});

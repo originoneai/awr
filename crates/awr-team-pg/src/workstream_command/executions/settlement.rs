@@ -626,18 +626,21 @@ pub(crate) async fn verify_receipt_at_version_with_context(
         return Err(PgError::EvidenceInvalid);
     }
     let current_text: String = tx
-        .query_one(
+        .query_opt(
             "SELECT contract_json::text FROM awr_team.work_contracts WHERE tenant_id=$1 AND project_id=$2
          AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
             &[&tenant, &project, &ctx.snapshot_id, &ctx.work_id],
         )
         .await?
+        .ok_or(PgError::EvidenceInvalid)?
         .get(0);
     let contract: awr_team::WorkContract =
         serde_json::from_str(&current_text).map_err(|_| PgError::EvidenceInvalid)?;
     let declared: Vec<String> = serde_json::from_value(run.get("declared_scope_json"))
         .map_err(|_| PgError::EvidenceInvalid)?;
-    if contract.execution_settlement.as_ref() != Some(&stored)
+    if contract.work_id.as_str() != ctx.work_id
+        || contract.hash().map_err(|_| PgError::EvidenceInvalid)? != ctx.contract_hash
+        || contract.execution_settlement.as_ref() != Some(&stored)
         || require_paths(&contract, &declared).is_err()
         || receipt.observed_paths.len() > 128
         || receipt.observed_paths.iter().any(|path| {
@@ -677,8 +680,15 @@ pub(crate) fn canonical_positive_receipt_version(s: &str) -> Option<i64> {
 
 /// Validate a retained `workspace_settlement` declaration stored on an unsettled
 /// caller report (`effects_settled = false`) against the execution's admitted
-/// settlement policy and immutable run identity.
-pub(crate) fn verify_unsettled_declaration(run: &Row, value: &Value) -> PgResult<()> {
+/// settlement policy, active work contract policy, and immutable run identity.
+pub(crate) async fn verify_unsettled_declaration(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    ctx: &ReceiptVerifyContext<'_>,
+    run: &Row,
+    value: &Value,
+) -> PgResult<()> {
     let declaration: Declaration =
         serde_json::from_value(value.clone()).map_err(|_| PgError::EvidenceInvalid)?;
     declaration
@@ -708,6 +718,23 @@ pub(crate) fn verify_unsettled_declaration(run: &Row, value: &Value) -> PgResult
             && run
                 .get::<_, Option<String>>("environment_digest")
                 .is_some_and(|digest| digest != declaration.environment_digest))
+    {
+        return Err(PgError::EvidenceInvalid);
+    }
+    let current_text: String = tx
+        .query_opt(
+            "SELECT contract_json::text FROM awr_team.work_contracts WHERE tenant_id=$1 AND project_id=$2
+         AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
+            &[&tenant, &project, &ctx.snapshot_id, &ctx.work_id],
+        )
+        .await?
+        .ok_or(PgError::EvidenceInvalid)?
+        .get(0);
+    let contract: awr_team::WorkContract =
+        serde_json::from_str(&current_text).map_err(|_| PgError::EvidenceInvalid)?;
+    if contract.work_id.as_str() != ctx.work_id
+        || contract.hash().map_err(|_| PgError::EvidenceInvalid)? != ctx.contract_hash
+        || contract.execution_settlement.as_ref() != Some(&stored)
     {
         return Err(PgError::EvidenceInvalid);
     }

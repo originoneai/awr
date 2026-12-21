@@ -204,7 +204,11 @@ async fn current_note(
 ) -> PgResult<DeliverySourceNote> {
     let (candidate, selected, snapshot, ownership, fence_current, selection_version) =
         snapshots::selection(tx, tenant, project, &set.work_id)
-            .await?
+            .await
+            .map_err(|err| match err {
+                PgError::SourceDivergence => PgError::EvidenceInvalid,
+                other => other,
+            })?
             .ok_or(PgError::InactiveCandidate)?;
     auth::bind_candidate(tenant, project, set, &candidate.binding)?;
     if selected != expected_digest
@@ -232,7 +236,7 @@ async fn current_note(
         JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
         JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
         JOIN awr_team.delivery_connectors c ON c.tenant_id=h.tenant_id AND c.project_id=h.project_id AND c.id=h.connector_id
-        WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND i.state='applied'
+        WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND f.slot=h.slot AND h.generation=x.generation AND i.state='applied'
           AND x.binding_digest=$4 AND x.source_snapshot_id=$5 AND x.ownership_version=$6
           AND x.selection_version=$7 AND x.coordinator_epoch=$8 AND c.enabled
           AND c.version=x.connector_version AND c.coordinator_epoch=x.coordinator_epoch
@@ -660,8 +664,14 @@ impl DeliverySyncStore {
                 &[&tenant,&project,&set.work_id]).await?
             {
                 let receipt: String = row.get(0);
-                let candidate = snapshots::selection(&tx, tenant, project, &set.work_id).await?
-                    .ok_or(PgError::InactiveCandidate)?.0;
+                let candidate = snapshots::selection(&tx, tenant, project, &set.work_id)
+                    .await
+                    .map_err(|err| match err {
+                        PgError::SourceDivergence => PgError::EvidenceInvalid,
+                        other => other,
+                    })?
+                    .ok_or(PgError::InactiveCandidate)?
+                    .0;
                 if acceptance::current(&tx, tenant, project, set, &receipt,
                     &request.candidate_digest, selection).await?
                     && integration::current_target_contains(&tx, tenant, project, set, &candidate, selection).await?

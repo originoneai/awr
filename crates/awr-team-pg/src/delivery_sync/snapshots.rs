@@ -79,9 +79,23 @@ pub(super) async fn selection(
         &[&tenant,&project,&work]).await?;
     row.map(|r| {
         let body_text: String = r.get(0);
+        let binding_digest: String = r.get(1);
+        let candidate: DeliveryCandidate =
+            serde_json::from_str(&body_text).map_err(|_| PgError::SourceDivergence)?;
+        if awr_team::delivery::DeliveryRecord::Candidate(candidate.clone())
+            .validate()
+            .is_err()
+            || candidate
+                .binding
+                .digest()
+                .map_err(|_| PgError::SourceDivergence)?
+                != binding_digest
+        {
+            return Err(PgError::SourceDivergence);
+        }
         Ok((
-            serde_json::from_str(&body_text).map_err(|_| PgError::SourceDivergence)?,
-            r.get(1),
+            candidate,
+            binding_digest,
             r.get(2),
             r.get(3),
             r.get::<_, Option<bool>>(4).unwrap_or(false),
@@ -481,7 +495,7 @@ impl DeliverySyncStore {
         let mut facts = Vec::new();
         let rows = tx.query("SELECT f.envelope_json::text,f.id,i.receipt_json::text,x.binding_digest,x.source_snapshot_id,
             x.ownership_version,x.coordinator_epoch,c.version=x.connector_version AND c.enabled AND c.coordinator_epoch=x.coordinator_epoch,x.selection_version,
-            i.state='applied',c.fact_source,f.slot,h.slot
+            i.state='applied',c.fact_source,f.slot,h.slot,h.generation=x.generation
             FROM awr_team.delivery_fact_heads h JOIN awr_team.delivery_facts f ON f.tenant_id=h.tenant_id AND f.project_id=h.project_id AND f.id=h.fact_id
             JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
             JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
@@ -498,9 +512,11 @@ impl DeliverySyncStore {
             let connector_fact_source: String = row.get(10);
             let fact_slot: String = row.get(11);
             let head_slot: String = row.get(12);
+            let generation_matches: bool = row.get(13);
             match serde_json::from_str::<DeliveryEnvelope>(&env_text) {
                 Ok(envelope) => {
-                    let record_matches_connector_and_slot = fact_slot == head_slot
+                    let record_matches_connector_and_slot = generation_matches
+                        && fact_slot == head_slot
                         && match &envelope.record {
                             awr_team::delivery::DeliveryRecord::Verification(v) => {
                                 v.provenance.source.as_str() == connector_fact_source

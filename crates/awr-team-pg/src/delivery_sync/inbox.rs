@@ -141,9 +141,21 @@ impl DeliverySyncStore {
         if reserved.get::<_, i64>(0) != connector.version {
             return Err(PgError::PreconditionsChanged);
         }
+        let reserved_binding_digest: String = reserved.get(2);
         let candidate_text: String = reserved.get(10);
         let candidate: DeliveryCandidate =
             serde_json::from_str(&candidate_text).map_err(|_| PgError::SourceDivergence)?;
+        if awr_team::delivery::DeliveryRecord::Candidate(candidate.clone())
+            .validate()
+            .is_err()
+            || candidate
+                .binding
+                .digest()
+                .map_err(|_| PgError::SourceDivergence)?
+                != reserved_binding_digest
+        {
+            return Err(PgError::SourceDivergence);
+        }
         for envelope in &request.records {
             envelope
                 .record

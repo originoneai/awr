@@ -195,9 +195,15 @@ impl DeliverySyncStore {
         let (after, upper) = if let Some(c) = cursor {
             let count: i64 = tx
                 .query_one(
-                    "SELECT count(*) FROM awr_team.delivery_integration_intents
-                WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND connector_id=$4
-                  AND request_json->'request'->'binding'->'target'->>'resource'=$5 AND id=ANY($6)",
+                    "SELECT count(*) FROM awr_team.delivery_integration_intents d
+                 LEFT JOIN awr_team.delivery_candidates c
+                   ON c.tenant_id=d.tenant_id AND c.project_id=d.project_id AND c.work_id=d.work_id
+                  AND c.binding_digest=d.request_json->'prepare'->>'candidate_digest'
+                WHERE d.tenant_id=$1 AND d.project_id=$2 AND d.work_id=$3 AND d.connector_id=$4
+                  AND (d.request_json->'request'->'binding'->'target'->>'resource'=$5
+                       OR d.request_json->'request' IS NULL
+                       OR c.body_json->'binding'->'target'->>'resource'=$5)
+                  AND d.id=ANY($6)",
                     &[
                         &tenant,
                         &project,
@@ -216,10 +222,15 @@ impl DeliverySyncStore {
         } else {
             let upper = tx
                 .query_opt(
-                    "SELECT id FROM awr_team.delivery_integration_intents
-                WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND connector_id=$4
-                  AND request_json->'request'->'binding'->'target'->>'resource'=$5
-                ORDER BY created_at DESC,id DESC LIMIT 1",
+                    "SELECT d.id FROM awr_team.delivery_integration_intents d
+                 LEFT JOIN awr_team.delivery_candidates c
+                   ON c.tenant_id=d.tenant_id AND c.project_id=d.project_id AND c.work_id=d.work_id
+                  AND c.binding_digest=d.request_json->'prepare'->>'candidate_digest'
+                WHERE d.tenant_id=$1 AND d.project_id=$2 AND d.work_id=$3 AND d.connector_id=$4
+                  AND (d.request_json->'request'->'binding'->'target'->>'resource'=$5
+                       OR d.request_json->'request' IS NULL
+                       OR c.body_json->'binding'->'target'->>'resource'=$5)
+                ORDER BY d.created_at DESC,d.id DESC LIMIT 1",
                     &[
                         &tenant,
                         &project,
@@ -234,12 +245,15 @@ impl DeliverySyncStore {
         };
         let rows = tx.query("SELECT d.id,d.state,(d.request_json->'prepare')::text,(d.request_json->'request')::text,c.body_json::text,
             d.lease_id,d.lease_expires_at::text,d.lease_expires_at>clock_timestamp(),
-            d.dispatched_at::text,d.confirmation_fact_id,d.confirmation_current
+            d.dispatched_at::text,d.confirmation_fact_id,d.confirmation_current,
+            d.eligibility_json::text,d.eligibility_digest,d.dispatch_receipt_json::text
             FROM awr_team.delivery_integration_intents d LEFT JOIN awr_team.delivery_candidates c
               ON c.tenant_id=d.tenant_id AND c.project_id=d.project_id AND c.work_id=d.work_id
               AND c.binding_digest=d.request_json->'prepare'->>'candidate_digest'
             WHERE d.tenant_id=$1 AND d.project_id=$2 AND d.work_id=$3 AND d.connector_id=$4
-              AND d.request_json->'request'->'binding'->'target'->>'resource'=$5
+              AND (d.request_json->'request'->'binding'->'target'->>'resource'=$5
+                   OR d.request_json->'request' IS NULL
+                   OR c.body_json->'binding'->'target'->>'resource'=$5)
               AND ($6::text IS NULL OR (d.created_at,d.id)>(SELECT created_at,id
                 FROM awr_team.delivery_integration_intents WHERE tenant_id=$1 AND project_id=$2 AND id=$6))
               AND (d.created_at,d.id)<=(SELECT created_at,id FROM awr_team.delivery_integration_intents
@@ -295,6 +309,18 @@ impl DeliverySyncStore {
                 .map_err(|_| PgError::SourceDivergence)?;
             auth::bind_candidate(tenant, project, &prepare.read_set, &candidate.binding)
                 .map_err(|_| PgError::SourceDivergence)?;
+            let state: String = row.get(1);
+            let dispatched_at: Option<String> = row.get(8);
+            let eligibility_text: String = row.get(11);
+            let eligibility_json: Value =
+                serde_json::from_str(&eligibility_text).map_err(|_| PgError::SourceDivergence)?;
+            let eligibility_digest: String = row.get(12);
+            let dispatch_receipt = match row.get::<_, Option<String>>(13) {
+                Some(text) => Some(
+                    serde_json::from_str::<Value>(&text).map_err(|_| PgError::SourceDivergence)?,
+                ),
+                None => None,
+            };
             if prepare.read_set.work_id != query.work_id
                 || prepare.connector_id != query.connector_id
                 || candidate.binding != request.binding
@@ -304,11 +330,24 @@ impl DeliverySyncStore {
                     .digest()
                     .map_err(|_| PgError::SourceDivergence)?
                     != prepare.candidate_digest
+                || !integration::recovery::validate_intent_records(
+                    &id,
+                    &query.work_id,
+                    &query.connector_id,
+                    &state,
+                    dispatched_at.is_some(),
+                    &prepare,
+                    &request,
+                    &eligibility_json,
+                    &eligibility_digest,
+                    dispatch_receipt.as_ref(),
+                )
             {
                 return Err(PgError::SourceDivergence);
             }
-            let state: String = row.get(1);
-            let dispatched_at: Option<String> = row.get(8);
+            if request.binding.target.resource != resource {
+                continue;
+            }
             let query_original = dispatched_at.is_some();
             let (intent_scope_paths, intent_logical_resources) =
                 if prepare.read_set.source_snapshot_id == auth.snapshot

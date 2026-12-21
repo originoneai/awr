@@ -62,7 +62,8 @@ impl Report {
     pub(super) fn parse(args: Value) -> PgResult<Self> {
         let a: Self = serde_json::from_value(args).map_err(|_| invalid())?;
         if !identity(&a.execution_id)
-            || version(&a.expected_execution_version)? == 0
+            || settlement::canonical_positive_receipt_version(&a.expected_execution_version)
+                .is_none()
             || !matches!(
                 a.outcome.as_str(),
                 "succeeded" | "failed" | "cancelled" | "unknown"

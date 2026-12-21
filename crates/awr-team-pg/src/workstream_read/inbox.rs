@@ -126,11 +126,14 @@ pub(super) async fn facts(
         let body_text: String = s.get(1);
         let candidate: DeliveryCandidate =
             serde_json::from_str(&body_text).map_err(|_| PgError::SourceDivergence)?;
-        if candidate
-            .binding
-            .digest()
-            .map_err(|_| PgError::SourceDivergence)?
-            != digest
+        if DeliveryRecord::Candidate(candidate.clone())
+            .validate()
+            .is_err()
+            || candidate
+                .binding
+                .digest()
+                .map_err(|_| PgError::SourceDivergence)?
+                != digest
             || candidate.binding.work_id.as_str() != work
             || candidate.binding.tenant_id.as_str() != tenant
             || candidate.binding.project_id.as_str() != project
@@ -220,7 +223,7 @@ pub(super) async fn facts(
                 JOIN awr_team.delivery_inbox i ON (i.tenant_id,i.project_id,i.id)=(f.tenant_id,f.project_id,f.inbox_id)
                 JOIN awr_team.delivery_inspections x ON (x.tenant_id,x.project_id,x.id)=(i.tenant_id,i.project_id,i.inspection_id)
                 JOIN awr_team.delivery_connectors c ON (c.tenant_id,c.project_id,c.id)=(h.tenant_id,h.project_id,h.connector_id)
-                WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND f.slot=h.slot AND i.state='applied'
+                WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND f.slot=h.slot AND h.generation=x.generation AND i.state='applied'
                   AND x.binding_digest=$4
                   AND x.selection_version=$5 AND x.source_snapshot_id=$6 AND x.ownership_version=$7
                   AND x.coordinator_epoch=$8 AND c.version=x.connector_version AND c.enabled

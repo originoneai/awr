@@ -2408,10 +2408,15 @@ async fn load_active_selection_with_mode(
     };
     let candidate: DeliveryCandidate =
         serde_json::from_str(&body_text).map_err(|_| PgError::SourceDivergence)?;
+    let candidate_valid = DeliveryRecord::Candidate(candidate.clone())
+        .validate()
+        .is_ok()
+        && candidate.binding.digest().ok().as_deref() == Some(binding_digest.as_str());
     let is_current = fence_current
         && snapshot_current
         && ownership_current
         && epoch_current
+        && candidate_valid
         && candidate.binding.contract_hash == contract_hash;
     Ok(Some(ActiveCandidateSelection {
         binding_digest,
@@ -4391,11 +4396,17 @@ async fn project_merged(
                         x.source_snapshot_id,
                         x.ownership_version,
                         x.coordinator_epoch,
-                        x.connector_version
+                        x.connector_version,
+                        d.dispatch_receipt_json::text,
+                        dc.body_json::text
                  FROM awr_team.delivery_integration_intents d
                  JOIN awr_team.delivery_facts f
                    ON f.tenant_id = d.tenant_id AND f.project_id = d.project_id
                   AND f.id = d.confirmation_fact_id
+                 LEFT JOIN awr_team.delivery_candidates dc
+                   ON dc.tenant_id = d.tenant_id AND dc.project_id = d.project_id
+                  AND dc.work_id = d.work_id
+                  AND dc.binding_digest = d.request_json#>>'{prepare,candidate_digest}'
                  LEFT JOIN awr_team.delivery_inbox di
                    ON di.tenant_id = f.tenant_id AND di.project_id = f.project_id
                   AND di.id = f.inbox_id
@@ -4428,9 +4439,14 @@ async fn project_merged(
             let insp_ownership_version: Option<i64> = row.get(14);
             let insp_coordinator_epoch: Option<String> = row.get(15);
             let insp_connector_version: Option<i64> = row.get(16);
+            let dispatch_receipt_text: Option<String> = row.get(17);
+            let candidate_text: Option<String> = row.get(18);
             if confirmation_current != Some(true) || !after_dispatch {
                 continue;
             }
+            let Some(candidate_text) = candidate_text else {
+                continue;
+            };
             let sel_tuple = selected.zip(sel_workstream.as_deref()).map(|(sel, ws)| {
                 (
                     sel.binding_digest.as_str(),
@@ -4449,6 +4465,8 @@ async fn project_merged(
                     request_text: &request_text,
                     eligibility_text: &eligibility_text,
                     eligibility_digest: &eligibility_digest,
+                    dispatch_receipt_text: dispatch_receipt_text.as_deref(),
+                    candidate_text: &candidate_text,
                     inbox_state: inbox_state.as_deref(),
                     inbox_connector_id: inbox_connector_id.as_deref(),
                     insp_binding_digest: insp_binding_digest.as_deref(),
@@ -4501,6 +4519,7 @@ async fn project_merged(
                    ON dc.tenant_id = h.tenant_id AND dc.project_id = h.project_id AND dc.id = h.connector_id
                  WHERE h.tenant_id = $1 AND h.project_id = $2 AND h.work_id = $3
                    AND f.slot = h.slot
+                   AND h.generation = x.generation
                    AND i.state = 'applied'
                    AND f.envelope_json->'record'->>'kind' = 'integration_observation'
                    AND NOT EXISTS (
