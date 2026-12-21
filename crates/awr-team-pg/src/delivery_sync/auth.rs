@@ -260,6 +260,7 @@ pub(super) async fn replay<T: Serialize>(
     tenant: &str,
     project: &str,
     auth: &ReaderAuthority,
+    set: &DeliveryReadSet,
     op: &str,
     request_id: &str,
     request: &T,
@@ -297,9 +298,39 @@ pub(super) async fn replay<T: Serialize>(
         let Some(obj) = result.as_object_mut() else {
             return Err(PgError::SourceDivergence);
         };
+        let expected_ws = set.workstream_id.to_string();
+        let Some(committed_rev) = obj
+            .get("committed_project_revision")
+            .and_then(Value::as_str)
+            .and_then(
+                crate::workstream_command::executions::settlement::canonical_positive_receipt_version,
+            )
+        else {
+            return Err(PgError::SourceDivergence);
+        };
         if obj.get("replayed") != Some(&Value::Bool(false))
             || obj.get("request_id").and_then(Value::as_str) != Some(request_id)
             || obj.get("op").and_then(Value::as_str) != Some(op)
+            || obj.get("work_id").and_then(Value::as_str) != Some(set.work_id.as_str())
+            || obj.get("workstream_id").and_then(Value::as_str) != Some(expected_ws.as_str())
+        {
+            return Err(PgError::SourceDivergence);
+        }
+        let Some(ev) = tx
+            .query_opt(
+                "SELECT event_type, actor_id, work_id, workstream_id
+                 FROM awr_team.events
+                 WHERE tenant_id=$1 AND project_id=$2 AND project_revision=$3 AND event_index=0",
+                &[&tenant, &project, &committed_rev],
+            )
+            .await?
+        else {
+            return Err(PgError::SourceDivergence);
+        };
+        if ev.get::<_, String>(0) != op
+            || ev.get::<_, String>(1) != auth.actor_id
+            || ev.get::<_, Option<String>>(2).as_deref() != Some(set.work_id.as_str())
+            || ev.get::<_, Option<String>>(3).as_deref() != Some(expected_ws.as_str())
         {
             return Err(PgError::SourceDivergence);
         }

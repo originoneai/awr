@@ -497,6 +497,7 @@ impl DeliverySyncStore {
             tenant,
             project,
             &auth,
+            &request.read_set,
             "delivery.pump.claim",
             &request.request_id,
             &request,

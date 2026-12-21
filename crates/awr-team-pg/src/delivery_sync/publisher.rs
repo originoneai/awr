@@ -682,6 +682,7 @@ impl DeliverySyncStore {
             tenant,
             project,
             &auth,
+            set,
             op,
             &request.request_id,
             &request,
@@ -856,8 +857,17 @@ impl DeliverySyncStore {
         .await?;
         let op = "delivery.source.renew";
         pump::publication_guard(&tx, tenant, project, &auth, &step.publication_id, worker).await?;
-        let (hash, replayed) =
-            auth::replay(&tx, tenant, project, &auth, op, &step.request_id, &request).await?;
+        let (hash, replayed) = auth::replay(
+            &tx,
+            tenant,
+            project,
+            &auth,
+            &step.read_set,
+            op,
+            &step.request_id,
+            &request,
+        )
+        .await?;
         if let Some(result) = replayed {
             tx.commit().await?;
             return Ok(result);
@@ -967,6 +977,7 @@ impl DeliverySyncStore {
             tenant,
             project,
             &auth,
+            set,
             op,
             &request.request_id,
             &request,
@@ -1235,6 +1246,7 @@ impl DeliverySyncStore {
             tenant,
             project,
             &auth,
+            set,
             op,
             &request.request_id,
             &request,

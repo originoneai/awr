@@ -384,6 +384,19 @@ pub(super) async fn require_settled(
                 return Err(PgError::RecoveryBlocked);
             }
         } else {
+            if !recovery_receipt_attributed(
+                tx,
+                tenant,
+                project,
+                &run,
+                &kind,
+                &top_reporter,
+                &payload,
+            )
+            .await?
+            {
+                return Err(PgError::RecoveryBlocked);
+            }
             let run_id: String = run.get("id");
             let run_settled: bool = run.get("workspace_effects_settled");
             if run_settled
@@ -466,11 +479,18 @@ pub(super) async fn require_settled(
             let mut cur_payload = payload;
             let mut cur_version = positive_decimal(&cur_payload["execution_version"])
                 .ok_or(PgError::RecoveryBlocked)?;
+            let top_version = cur_version;
             let mut reconcile_spans = Vec::new();
             let mut reached_caller_id: Option<String> = None;
+            let mut terminated_at_reconcile_version: Option<i64> = None;
             loop {
                 let parent_id = match cur_payload.get("reviewed_receipt_id") {
-                    None | Some(Value::Null) => break,
+                    None | Some(Value::Null) => {
+                        if cur_kind == "reconcile" {
+                            terminated_at_reconcile_version = Some(cur_version);
+                        }
+                        break;
+                    }
                     Some(Value::String(pid))
                         if !pid.trim().is_empty() && seen_ids.insert(pid.clone()) =>
                     {
@@ -502,7 +522,17 @@ pub(super) async fn require_settled(
                             &run,
                             &parent_payload,
                             parent_kind,
-                        ) {
+                        ) || !recovery_receipt_attributed(
+                            tx,
+                            tenant,
+                            project,
+                            &run,
+                            parent_kind,
+                            parent_reporter,
+                            &parent_payload,
+                        )
+                        .await?
+                        {
                             return Err(PgError::RecoveryBlocked);
                         }
                         if receipt_scope_exceeds_admission(
@@ -520,6 +550,7 @@ pub(super) async fn require_settled(
                         }
                         if parent_payload.get("effects_settled") == Some(&Value::Bool(true))
                             && (cur_kind == "caller_observation"
+                                || parent_version.checked_add(1) != Some(cur_version)
                                 || !settled_parent_agrees_with_child(&parent_payload, &cur_payload))
                         {
                             return Err(PgError::RecoveryBlocked);
@@ -581,6 +612,7 @@ pub(super) async fn require_settled(
                         }
                         if caller_settled
                             && (cur_kind == "caller_observation"
+                                || parent_version.checked_add(1) != Some(cur_version)
                                 || !settled_parent_agrees_with_child(&parent_payload, &cur_payload)
                                 || !crate::workstream_command::executions::settlement::verify_lease_observation_for_policy(
                                     tx,
@@ -628,8 +660,12 @@ pub(super) async fn require_settled(
                 if rpayload.get("effects_settled") != Some(&Value::Bool(false)) {
                     return Err(PgError::RecoveryBlocked);
                 }
-                if let Some(rv) = positive_decimal(&rpayload["execution_version"])
-                    && reconcile_spans.iter().any(|&(lo, hi)| lo < rv && rv < hi)
+                let Some(rv) = positive_decimal(&rpayload["execution_version"]) else {
+                    return Err(PgError::RecoveryBlocked);
+                };
+                if rv >= top_version
+                    || reconcile_spans.iter().any(|&(lo, hi)| lo < rv && rv < hi)
+                    || terminated_at_reconcile_version.is_some_and(|tv| rv < tv)
                 {
                     return Err(PgError::RecoveryBlocked);
                 }
@@ -768,6 +804,59 @@ fn settled_parent_agrees_with_child(parent: &Value, child: &Value) -> bool {
         && normalized_optional_output(parent) == normalized_optional_output(child)
         && parent.get("environment_digest") == child.get("environment_digest")
         && parent.get("observed_paths") == child.get("observed_paths")
+}
+
+async fn recovery_receipt_attributed(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    run: &Row,
+    kind: &str,
+    reporter_actor_id: &str,
+    payload: &Value,
+) -> PgResult<bool> {
+    let Some(op_session_id) = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+    else {
+        return Ok(false);
+    };
+    let Some(op_client_id) = payload
+        .get("client_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+    else {
+        return Ok(false);
+    };
+    let Some(op_actor_kind) = payload
+        .get("actor_kind")
+        .and_then(Value::as_str)
+        .filter(|k| matches!(*k, "human" | "system"))
+    else {
+        return Ok(false);
+    };
+    if !matches!(kind, "reconcile" | "trusted_executor") {
+        return Ok(false);
+    }
+    let expected_work_id: String = run.get("work_id");
+    let Some(row) = tx
+        .query_opt(
+            "SELECT s.actor_id, s.client_id, s.work_id, a.kind
+             FROM awr_team.sessions s
+             JOIN awr_team.actors a
+               ON a.tenant_id = s.tenant_id AND a.id = s.actor_id
+             WHERE s.tenant_id = $1 AND s.project_id = $2 AND s.id = $3",
+            &[&tenant, &project, &op_session_id],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    Ok(row.get::<_, String>(0) == reporter_actor_id
+        && row.get::<_, String>(1) == op_client_id
+        && row.get::<_, Option<String>>(2).as_deref() == Some(expected_work_id.as_str())
+        && row.get::<_, String>(3) == op_actor_kind)
 }
 
 fn validate_intermediate_recovery_receipt(run: &Row, payload: &Value, kind: &str) -> bool {

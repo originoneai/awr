@@ -1009,14 +1009,18 @@ for the exact input and separately reviewed baseline-task workflow.
 
 These are **caller assertions**, not trusted result or stop confirmations. Each
 report is kept verbatim in an attributed execution receipt, including observations
-outside the declared scope and conflicting later reports. The execution becomes
-`unknown`, recovery remains blocked and only reservations bound to that execution
-by the persisted schema 13 execution identity become `unknown`; legacy/unbound or
-other-execution reservations on the same work are preserved. Work is not completed
-and resources are not released. An already terminal attempt cannot be rewritten.
-Unknown fields such as `receipt_kind: "trusted_executor"` are rejected. A newer
-current contract does not erase observations against the original execution
-contract.
+outside the declared scope and conflicting later reports. Unless a live
+`caller_managed` attempt satisfies an admitted direct workspace settlement
+policy (see [explicit workspace settlement](team-execution-settlement.md)), the
+execution becomes `unknown`, recovery remains blocked and only reservations
+bound to that execution by the persisted schema 13 execution identity become
+`unknown`; legacy/unbound or other-execution reservations on the same work are
+preserved, and resources are not released. Direct workspace settlement releases
+only that execution's admitted workspace reservations and never completes work
+or verifies artifacts. Work is not completed by `execution.report`. An already
+terminal attempt cannot be rewritten. Unknown fields such as
+`receipt_kind: "trusted_executor"` are rejected. A newer current contract does
+not erase observations against the original execution contract.
 
 ## Executor attestations and operator reconciliation
 
@@ -1026,8 +1030,8 @@ again. Use `execution.inspect` first, then fresh `work.prepare` preconditions.
 
 | Operation | Strict `args` object |
 | --- | --- |
-| `execution.attest` | `session_id`, `expected_session_version`, `execution_id`, `expected_execution_version`, `facts` |
-| `execution.reconcile` | The same fields plus `expected_work_version`, `reviewed_receipt_id` (the latest inspected receipt ID, or null when absent), `clear_recovery_block`, optional `previous_epoch_recovery` |
+| `execution.attest` | `session_id`, `expected_session_version`, `execution_id`, `expected_execution_version`, `facts`, optional `reviewed_receipt_id` (required for controlled recovery confirmation) |
+| `execution.reconcile` | `session_id`, `expected_session_version`, `execution_id`, `expected_execution_version`, `facts`, `expected_work_version`, `reviewed_receipt_id` (the latest inspected receipt ID, or null when absent), `clear_recovery_block`, optional `previous_epoch_recovery` |
 
 `facts` contains `outcome` (`succeeded`, `failed`, `cancelled`, `unknown`), the
 original `input_digest`, optional `output_digest` (required for success),
@@ -1112,11 +1116,19 @@ cannot certify an out-of-scope success, but may reconcile failure or cancellatio
 Existing terminal facts cannot be rewritten; an operator may confirm identical
 facts to resolve an outstanding block.
 
-Only reconciliation with `clear_recovery_block: true` may clear an existing work
-block, and only when the result is settled and no other nonterminal execution or
-reserved/unknown resource remains on the work. Clearing an unknown result is
-rejected. Partial settlement keeps the remaining barrier and does not release
-another attempt's resources. An executor cannot clear a work recovery block.
+Ordinarily, only reconciliation with `clear_recovery_block: true` may clear an
+existing work block, and only when the result is settled and no other
+nonterminal execution or reserved/unknown resource remains on the work. The
+narrow exception is an explicitly admitted `reference_write_v1` controlled
+execution whose recovery barrier is attributed solely to its own connected,
+in-scope, unsettled caller report chain on an unexposed run, which its original
+authorized system client may clear via `execution.attest` with
+`reviewed_receipt_id` matching the latest inspected receipt and
+`facts.executor_stopped: true` (see
+[confirm a controlled execution](team-execution-settlement.md#confirm-a-controlled-execution)).
+Clearing an unknown result is rejected. Partial settlement keeps the remaining
+barrier and does not release another attempt's resources. An ordinary executor
+or unattributed barrier cannot clear a work recovery block.
 
 `execution.inspect` exposes current `attestation_authority` and
 `reconciliation_authority`, plus `execution_coordinator_epoch`,

@@ -125,6 +125,7 @@ impl DeliverySyncStore {
             tenant,
             project,
             &auth,
+            set,
             op,
             &request.request_id,
             &request,

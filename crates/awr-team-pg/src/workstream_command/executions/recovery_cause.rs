@@ -95,7 +95,11 @@ pub(super) async fn available(
         return Ok(false);
     };
     let run_id: String = run.get("id");
+    let work_id: String = run.get("work_id");
+    let claim_id: Option<String> = run.get("claim_id");
     if !controlled(run, auth, stream, contract)
+        || run.get::<_, String>("state") != "unknown"
+        || run.get::<_, bool>("workspace_effects_settled")
         || !run.get::<_, bool>("recovery_blocked")
         || run
             .get::<_, Option<String>>("recovery_execution_id")
@@ -105,6 +109,35 @@ pub(super) async fn available(
             .get::<_, Option<String>>("recovery_receipt_id")
             .as_deref()
             != Some(latest_id)
+    {
+        return Ok(false);
+    }
+    let Ok(declared_scope) = serde_json::from_value::<Vec<String>>(run.get("declared_scope_json"))
+    else {
+        return Ok(false);
+    };
+    let Some(contract_row) = tx
+        .query_opt(
+            "SELECT c.contract_json::text
+             FROM awr_team.work_contracts c
+             JOIN awr_team.projects p
+               ON p.tenant_id = c.tenant_id AND p.id = c.project_id
+             WHERE c.tenant_id = $1 AND c.project_id = $2
+               AND c.scope_id = 'main' AND c.work_id = $3 AND c.contract_hash = $4
+             ORDER BY (c.snapshot_id = p.active_snapshot_id) DESC, c.snapshot_id DESC
+             LIMIT 1",
+            &[&tenant, &project, &work_id, &contract],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    let contract_text: String = contract_row.get(0);
+    let Ok(work_contract) = serde_json::from_str::<awr_team::WorkContract>(&contract_text) else {
+        return Ok(false);
+    };
+    if work_contract.work_id.as_str() != work_id
+        || work_contract.hash().ok().as_deref() != Some(contract)
     {
         return Ok(false);
     }
@@ -129,25 +162,95 @@ pub(super) async fn available(
         .get::<_, Option<String>>("session_id")
         .unwrap_or_default();
     let expected_ownership = run.get::<_, Option<i64>>("ownership_version");
-    let mut expected_version = run.get::<_, i64>("execution_version").checked_sub(1);
+    let cancel_requested: bool = run.get("cancel_requested");
+    let run_exec_version: i64 = run.get("execution_version");
+    let mut is_top = true;
+    let mut prev_child_version: Option<i64> = None;
     let mut seen = std::collections::BTreeSet::new();
     let mut cur_id = latest_id.to_owned();
+    let has_forbidden_settled_fields = |p: &Value| {
+        p.get("effects_settled")
+            .is_some_and(|v| v != &Value::Bool(false))
+            || p.get("artifact_verified")
+                .is_some_and(|v| v != &Value::Bool(false))
+            || p.get("terminal_reported").is_some_and(|v| !v.is_boolean())
+            || p.get("settlement_policy").is_some()
+            || p.get("settlement_scope").is_some()
+            || p.get("resource_proof").is_some()
+            || p.get("admission_mode").is_some()
+            || p.get("admission_lease_version").is_some()
+            || p.get("lease_observation").is_some()
+            || p.get("claim_id").is_some()
+            || p.get("fence").is_some()
+            || p.get("session_version").is_some()
+            || p.get("environment_digest").is_some()
+            || p.get("input_digest").is_some()
+            || p.get("work_id").is_some()
+            || p.get("execution_id").is_some()
+            || p.get("workspace_settlement").is_some()
+    };
     loop {
         if !seen.insert(cur_id.clone()) {
             return Ok(false);
         }
-        let Some((kind, digest, payload_text, reporter)) = by_id.get(&cur_id) else {
+        let Some((kind, digest_str, payload_text, reporter)) = by_id.get(&cur_id) else {
             return Ok(false);
         };
         let Ok(payload) = serde_json::from_str::<Value>(payload_text) else {
             return Ok(false);
         };
-        let Some(exp_v) = expected_version else {
+        let Some(this_v) = payload["execution_version"]
+            .as_str()
+            .and_then(settlement::canonical_positive_receipt_version)
+            .filter(|&v| v >= 2)
+        else {
+            return Ok(false);
+        };
+        let version_ok = if is_top {
+            if cancel_requested {
+                this_v < run_exec_version
+            } else {
+                this_v.checked_add(1) == Some(run_exec_version)
+            }
+        } else {
+            prev_child_version.is_some_and(|cv| {
+                this_v < cv && (cancel_requested || this_v.checked_add(1) == Some(cv))
+            })
+        };
+        let Some(outcome) = payload.get("outcome").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let output_ok = match payload.get("output_digest") {
+            None | Some(Value::Null) => outcome != "succeeded",
+            Some(Value::String(s)) => digest(s),
+            _ => false,
+        };
+        let note_ok = payload
+            .get("note")
+            .and_then(Value::as_str)
+            .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'));
+        let Some(observed_paths) = payload
+            .get("observed_paths")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
+        else {
             return Ok(false);
         };
         if reporter != &auth.actor_id
             || !matches!(kind.as_str(), "caller_asserted" | "caller_observation")
-            || awr_team::request_hash(&payload).ok().as_deref() != Some(digest.as_str())
+            || awr_team::request_hash(&payload).ok().as_deref() != Some(digest_str.as_str())
+            || !version_ok
+            || !matches!(outcome, "succeeded" | "failed" | "cancelled" | "unknown")
+            || !output_ok
+            || !note_ok
+            || baseline_transition::validate_stored_receipt(&payload).is_err()
+            || has_forbidden_settled_fields(&payload)
+            || observed_paths.len() > 128
+            || observed_paths.iter().any(|p| !canonical_path(p))
             || payload["scope_violation"] != false
             || payload["client_id"] != auth.client_id
             || payload["session_id"] != expected_session
@@ -156,13 +259,19 @@ pub(super) async fn available(
             || payload["workstream_id"] != stream.to_string()
             || payload["ownership_version"]
                 .as_str()
-                .and_then(|v| settlement::canonical_positive_receipt_version(v))
+                .and_then(settlement::canonical_positive_receipt_version)
                 != expected_ownership
-            || payload["execution_version"]
-                .as_str()
-                .and_then(|v| settlement::canonical_positive_receipt_version(v))
-                .filter(|&v| v >= 2)
-                != Some(exp_v)
+            || observed_paths_exceed_effective_scope(
+                tx,
+                tenant,
+                project,
+                &work_id,
+                claim_id.as_deref(),
+                &work_contract,
+                &declared_scope,
+                &observed_paths,
+            )
+            .await?
         {
             return Ok(false);
         }
@@ -182,7 +291,8 @@ pub(super) async fn available(
         else {
             return Ok(false);
         };
-        expected_version = exp_v.checked_sub(1);
+        is_top = false;
+        prev_child_version = Some(this_v);
         cur_id = parent_id.to_owned();
     }
     if seen.len() != by_id.len() {

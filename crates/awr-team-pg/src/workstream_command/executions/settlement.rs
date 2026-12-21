@@ -692,17 +692,27 @@ pub(crate) async fn verify_receipt_at_version_with_context(
         serde_json::from_str(&current_text).map_err(|_| PgError::EvidenceInvalid)?;
     let declared: Vec<String> = serde_json::from_value(run.get("declared_scope_json"))
         .map_err(|_| PgError::EvidenceInvalid)?;
+    let claim_id: Option<String> = run.get("claim_id");
     if contract.work_id.as_str() != ctx.work_id
         || contract.hash().map_err(|_| PgError::EvidenceInvalid)? != ctx.contract_hash
         || contract.execution_settlement.as_ref() != Some(&stored)
         || require_paths(&contract, &declared).is_err()
         || receipt.observed_paths.len() > 128
-        || receipt.observed_paths.iter().any(|path| {
-            !canonical_path(path)
-                || !declared.iter().any(|scope| {
-                    canonical_path(scope) && crate::graph::path_within_scope(scope, path)
-                })
-        })
+        || receipt
+            .observed_paths
+            .iter()
+            .any(|path| !canonical_path(path))
+        || observed_paths_exceed_effective_scope(
+            tx,
+            tenant,
+            project,
+            ctx.work_id,
+            claim_id.as_deref(),
+            &contract,
+            &declared,
+            &receipt.observed_paths,
+        )
+        .await?
     {
         return Err(PgError::EvidenceInvalid);
     }

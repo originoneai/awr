@@ -70,7 +70,19 @@ pub(crate) async fn verify_execution_with_context(
         executions::settlement::canonical_positive_receipt_version(text)
     };
     if row.get::<_, String>(1) == "caller_asserted" && workspace_settled {
-        if row.get::<_, String>(4) != exec.get::<_, String>("executor_actor_id")
+        let receipt_count: i64 = tx
+            .query_one(
+                "SELECT count(*) FROM awr_team.execution_receipts
+                 WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3",
+                &[&tenant, &project, &id],
+            )
+            .await?
+            .get(0);
+        if receipt_count != 1
+            || !payload
+                .get("reviewed_receipt_id")
+                .is_none_or(Value::is_null)
+            || row.get::<_, String>(4) != exec.get::<_, String>("executor_actor_id")
             || awr_team::request_hash(&payload).map_err(|_| PgError::EvidenceInvalid)?
                 != row.get::<_, String>(2)
             || canonical_positive_version(&payload["execution_version"]).is_none()
@@ -103,10 +115,23 @@ pub(crate) async fn verify_execution_with_context(
     let expected_paths = exec
         .get::<_, Option<Value>>("observed_paths_json")
         .unwrap_or(Value::Null);
-    let mut expected_prev_version = exec
+    let cancel_requested: bool = match exec.try_get("cancel_requested") {
+        Ok(v) => v,
+        Err(_) => tx
+            .query_one(
+                "SELECT cancel_requested FROM awr_team.executions
+                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                &[&tenant, &project, &id],
+            )
+            .await?
+            .get(0),
+    };
+    let top_version = exec
         .get::<_, i64>("execution_version")
         .checked_sub(1)
         .ok_or(PgError::EvidenceInvalid)?;
+    let mut prev_child_kind: Option<String> = None;
+    let mut prev_child_version: Option<i64> = None;
     let mut cur_kind: String = row.get(1);
     let mut cur_digest: String = row.get(2);
     let mut cur_payload: Value = payload;
@@ -171,6 +196,7 @@ pub(crate) async fn verify_execution_with_context(
     let (caller_id, caller) = {
         let mut is_top = true;
         loop {
+            let cur_version: i64;
             if cur_kind == "reconcile" {
                 let link_settled = cur_payload.get("effects_settled").and_then(Value::as_bool);
                 let link_stopped_field = cur_payload.get("executor_stopped");
@@ -193,10 +219,13 @@ pub(crate) async fn verify_execution_with_context(
                     // Mirror `executions/recovery.rs`: an unsettled reconciliation link
                     // with `scope_violation=false` can only be produced when outcome is
                     // `"unknown"` OR when outcome is `"succeeded"` with explicit
-                    // `executor_stopped=false`.
+                    // `executor_stopped=false`. A settled reconciliation ends the
+                    // execution and cannot precede a `caller_observation`.
                     match link_settled {
                         Some(true) => {
-                            link_stopped_valid_when_settled && link_outcome == Some("succeeded")
+                            link_stopped_valid_when_settled
+                                && link_outcome == Some("succeeded")
+                                && prev_child_kind.as_deref() != Some("caller_observation")
                         }
                         Some(false) => match link_outcome {
                             Some("unknown") => link_stopped_valid_when_unsettled,
@@ -206,6 +235,23 @@ pub(crate) async fn verify_execution_with_context(
                         None => false,
                     }
                 };
+                let Some(this_version) =
+                    canonical_positive_version(&cur_payload["execution_version"])
+                else {
+                    return Err(PgError::EvidenceInvalid);
+                };
+                let link_version_ok = if is_top {
+                    this_version == top_version
+                } else {
+                    prev_child_version.is_some_and(|cv| {
+                        this_version < cv
+                            && (if link_settled == Some(true) || !cancel_requested {
+                                this_version.checked_add(1) == Some(cv)
+                            } else {
+                                true
+                            })
+                    })
+                };
                 let link_note_ok = cur_payload
                     .get("note")
                     .and_then(Value::as_str)
@@ -214,6 +260,16 @@ pub(crate) async fn verify_execution_with_context(
                     != cur_digest
                     || !link_note_ok
                     || !link_settlement_and_outcome_valid
+                    || !link_version_ok
+                    || !reconcile_operator_attributed(
+                        tx,
+                        tenant,
+                        project,
+                        ctx.work_id,
+                        &cur_reporter,
+                        &cur_payload,
+                    )
+                    .await?
                     || cur_payload["scope_violation"] != false
                     || cur_payload["input_digest"].as_str() != expected_input.as_deref()
                     || cur_payload["output_digest"].as_str() != expected_result.as_deref()
@@ -230,13 +286,26 @@ pub(crate) async fn verify_execution_with_context(
                         .and_then(Value::as_str)
                         != expected_exec_epoch.as_deref()
                     || cur_payload["execution_session_id"] != session
-                    || canonical_positive_version(&cur_payload["execution_version"])
-                        != Some(expected_prev_version)
                 {
                     return Err(PgError::EvidenceInvalid);
                 }
+                cur_version = this_version;
             } else if cur_kind == "caller_observation" && !is_top {
                 executions::baseline_transition::validate_stored_receipt(&cur_payload)?;
+                let Some(this_version) =
+                    canonical_positive_version(&cur_payload["execution_version"])
+                        .filter(|&v| v >= 2)
+                else {
+                    return Err(PgError::EvidenceInvalid);
+                };
+                let obs_version_ok = prev_child_version.is_some_and(|cv| {
+                    this_version < cv
+                        && (if !cancel_requested {
+                            this_version.checked_add(1) == Some(cv)
+                        } else {
+                            true
+                        })
+                });
                 let obs_note_ok = cur_payload
                     .get("note")
                     .and_then(Value::as_str)
@@ -247,9 +316,7 @@ pub(crate) async fn verify_execution_with_context(
                     || awr_team::request_hash(&cur_payload).map_err(|_| PgError::EvidenceInvalid)?
                         != cur_digest
                     || !obs_note_ok
-                    || canonical_positive_version(&cur_payload["execution_version"])
-                        .filter(|&v| v >= 2)
-                        != Some(expected_prev_version)
+                    || !obs_version_ok
                     || cur_payload["outcome"] != "succeeded"
                     || cur_payload["scope_violation"] != false
                     || cur_payload["output_digest"] != top_payload["output_digest"]
@@ -263,6 +330,7 @@ pub(crate) async fn verify_execution_with_context(
                 {
                     return Err(PgError::EvidenceInvalid);
                 }
+                cur_version = this_version;
                 if let Some(ws_decl) = cur_payload.get("workspace_settlement") {
                     if cur_payload.get("effects_settled") != Some(&Value::Bool(false))
                         || cur_payload.get("terminal_reported") != Some(&Value::Bool(true))
@@ -287,6 +355,8 @@ pub(crate) async fn verify_execution_with_context(
             } else {
                 return Err(PgError::EvidenceInvalid);
             }
+            prev_child_kind = Some(cur_kind.clone());
+            prev_child_version = Some(cur_version);
             is_top = false;
             let parent_id = cur_payload["reviewed_receipt_id"]
                 .as_str()
@@ -308,9 +378,6 @@ pub(crate) async fn verify_execution_with_context(
             let parent_payload: Value =
                 serde_json::from_str(&parent_payload_text).map_err(|_| PgError::EvidenceInvalid)?;
             if matches!(parent_kind.as_str(), "reconcile" | "caller_observation") {
-                expected_prev_version = expected_prev_version
-                    .checked_sub(1)
-                    .ok_or(PgError::EvidenceInvalid)?;
                 cur_kind = parent_kind;
                 cur_digest = parent.get(1);
                 cur_reporter = parent.get(3);
@@ -323,13 +390,21 @@ pub(crate) async fn verify_execution_with_context(
     let (caller, report) = caller;
     let baseline_transition_provenance =
         executions::baseline_transition::validate_stored_receipt(&report)?;
-    let expected_root_version = expected_prev_version
-        .checked_sub(1)
-        .ok_or(PgError::EvidenceInvalid)?;
+    let root_workspace_settled = workspace_settled || has_settled_shape(&report);
     let root_version_ok = canonical_positive_version(&report["execution_version"])
         .filter(|&v| v >= 2)
-        == Some(expected_root_version);
-    let root_workspace_settled = workspace_settled || has_settled_shape(&report);
+        .zip(prev_child_version)
+        .is_some_and(|(rv, cv)| {
+            rv < cv
+                && (if root_workspace_settled || !cancel_requested {
+                    rv.checked_add(1) == Some(cv)
+                } else {
+                    true
+                })
+        });
+    if root_workspace_settled && prev_child_kind.as_deref() == Some("caller_observation") {
+        return Err(PgError::EvidenceInvalid);
+    }
     let root_input_ok = if root_workspace_settled {
         report.get("input_digest").and_then(Value::as_str) == expected_input.as_deref()
     } else {
@@ -394,6 +469,7 @@ pub(crate) async fn verify_execution_with_context(
         return Err(PgError::EvidenceInvalid);
     }
     if root_workspace_settled {
+        let root_terminal_version = prev_child_version.ok_or(PgError::EvidenceInvalid)?;
         Box::pin(
             executions::settlement::verify_receipt_at_version_with_context(
                 tx,
@@ -403,7 +479,7 @@ pub(crate) async fn verify_execution_with_context(
                 exec,
                 &report,
                 artifact_digest,
-                expected_prev_version,
+                root_terminal_version,
                 workspace_settled,
             ),
         )
@@ -529,4 +605,52 @@ pub(crate) async fn verify_execution_with_context(
         binding["baseline_transition_provenance"] = provenance;
     }
     Ok(binding)
+}
+
+async fn reconcile_operator_attributed(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    expected_work_id: &str,
+    reporter_actor_id: &str,
+    payload: &Value,
+) -> PgResult<bool> {
+    let Some(op_session_id) = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+    else {
+        return Ok(false);
+    };
+    let Some(op_client_id) = payload
+        .get("client_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+    else {
+        return Ok(false);
+    };
+    let Some(op_actor_kind) = payload
+        .get("actor_kind")
+        .and_then(Value::as_str)
+        .filter(|k| matches!(*k, "human" | "system"))
+    else {
+        return Ok(false);
+    };
+    let Some(row) = tx
+        .query_opt(
+            "SELECT s.actor_id, s.client_id, s.work_id, a.kind
+             FROM awr_team.sessions s
+             JOIN awr_team.actors a
+               ON a.tenant_id = s.tenant_id AND a.id = s.actor_id
+             WHERE s.tenant_id = $1 AND s.project_id = $2 AND s.id = $3",
+            &[&tenant, &project, &op_session_id],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    Ok(row.get::<_, String>(0) == reporter_actor_id
+        && row.get::<_, String>(1) == op_client_id
+        && row.get::<_, Option<String>>(2).as_deref() == Some(expected_work_id)
+        && row.get::<_, String>(3) == op_actor_kind)
 }

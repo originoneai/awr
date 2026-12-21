@@ -328,6 +328,46 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
     if proof_count > 32 {
         return Ok(false);
     }
+    let binding_row = tx
+        .query_opt(
+            "SELECT c.work_id, c.workstream_id,
+                    dc.work_id, dc.candidate_id, dc.candidate_version, dc.body_json::text,
+                    x.binding_digest
+             FROM awr_team.delivery_inbox i
+             JOIN awr_team.delivery_connectors c
+               ON c.tenant_id=i.tenant_id AND c.project_id=i.project_id AND c.id=i.connector_id
+             JOIN awr_team.delivery_inspections x
+               ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
+             JOIN awr_team.delivery_candidates dc
+               ON dc.tenant_id=x.tenant_id AND dc.project_id=x.project_id
+              AND dc.work_id=c.work_id AND dc.binding_digest=x.binding_digest
+             WHERE i.tenant_id=$1 AND i.project_id=$2 AND i.id=$3",
+            &[&tenant, &project, &inbox_id],
+        )
+        .await?;
+    let Some(brow) = binding_row else {
+        return Ok(false);
+    };
+    let conn_work_id: String = brow.get(0);
+    let conn_ws_id: String = brow.get(1);
+    let cand_work_id: String = brow.get(2);
+    let cand_id: String = brow.get(3);
+    let cand_ver: String = brow.get(4);
+    let cand_body: String = brow.get(5);
+    let insp_binding_digest: String = brow.get(6);
+    let Ok(candidate) = validate_candidate_row(
+        &cand_work_id,
+        &cand_id,
+        &cand_ver,
+        &insp_binding_digest,
+        &cand_body,
+    ) else {
+        return Ok(false);
+    };
+    let expected_ws_id = candidate.binding.workstream_id.to_string();
+    if conn_work_id != expected_work_id || conn_ws_id != expected_ws_id {
+        return Ok(false);
+    }
     let journal_rows = tx
         .query(
             "SELECT request_id,
@@ -347,21 +387,32 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
                     result_json#>>'{data,observation_receipt,notification_id}',
                     COALESCE(result_json#>'{data,observation_receipt,acceptance_ready}'='false'::jsonb, FALSE),
                     COALESCE(result_json#>'{data,observation_receipt,source_synchronized}'='false'::jsonb, FALSE),
-                    (jsonb_typeof(result_json#>'{data,observation_receipt,connector_id}')='string'
-                     AND jsonb_typeof(result_json#>'{data,observation_receipt,event_id}')='string'
-                     AND jsonb_typeof(result_json#>'{data,observation_receipt,input_digest}')='string'
-                     AND jsonb_typeof(result_json#>'{data,observation_receipt,inspection_id}')='string'
-                     AND jsonb_typeof(result_json#>'{data,observation_receipt,candidate_digest}')='string'
-                     AND jsonb_typeof(result_json#>'{data,observation_receipt,selection_version}')='string'
-                     AND jsonb_typeof(result_json#>'{data,observation_receipt,source_snapshot_id}')='string'
-                     AND jsonb_typeof(result_json#>'{data,observation_receipt,state}')='string'
-                     AND jsonb_typeof(result_json#>'{data,observation_receipt,fact_source}')='string'
-                     AND jsonb_typeof(result_json#>'{data,observation_receipt,notification_id}')='string')
+                    COALESCE(
+                        jsonb_typeof(result_json->'request_id')='string'
+                        AND jsonb_typeof(result_json->'work_id')='string'
+                        AND jsonb_typeof(result_json->'workstream_id')='string'
+                        AND jsonb_typeof(result_json->'committed_project_revision')='string'
+                        AND jsonb_typeof(result_json#>'{data,observation_receipt,connector_id}')='string'
+                        AND jsonb_typeof(result_json#>'{data,observation_receipt,event_id}')='string'
+                        AND jsonb_typeof(result_json#>'{data,observation_receipt,input_digest}')='string'
+                        AND jsonb_typeof(result_json#>'{data,observation_receipt,inspection_id}')='string'
+                        AND jsonb_typeof(result_json#>'{data,observation_receipt,candidate_digest}')='string'
+                        AND jsonb_typeof(result_json#>'{data,observation_receipt,selection_version}')='string'
+                        AND jsonb_typeof(result_json#>'{data,observation_receipt,source_snapshot_id}')='string'
+                        AND jsonb_typeof(result_json#>'{data,observation_receipt,state}')='string'
+                        AND jsonb_typeof(result_json#>'{data,observation_receipt,fact_source}')='string'
+                        AND jsonb_typeof(result_json#>'{data,observation_receipt,notification_id}')='string',
+                        FALSE
+                    ),
+                    actor_id,
+                    result_json->>'committed_project_revision'
              FROM awr_team.delivery_sync_requests
              WHERE tenant_id=$1 AND project_id=$2
                AND jsonb_typeof(result_json)='object'
+               AND jsonb_typeof(result_json->'op')='string'
                AND result_json->>'op'='delivery.facts.ingest'
                AND result_json->'replayed'='false'::jsonb
+               AND jsonb_typeof(result_json#>'{data,observation_receipt,receipt_id}')='string'
                AND result_json#>>'{data,observation_receipt,receipt_id}'=$3
                AND result_json#>'{data,event_replayed}'='false'::jsonb
              LIMIT 2",
@@ -376,9 +427,11 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
     let journal_json_req_id: Option<String> = jrow.get(1);
     let journal_work_id: Option<String> = jrow.get(2);
     let journal_ws_id: Option<String> = jrow.get(3);
+    let journal_actor_id: String = jrow.get(18);
+    let journal_committed_rev: Option<String> = jrow.get(19);
     if journal_json_req_id.as_deref() != Some(journal_col_req_id.as_str())
         || journal_work_id.as_deref() != Some(expected_work_id)
-        || journal_ws_id.as_deref().is_none_or(|s| s.trim().is_empty())
+        || journal_ws_id.as_deref() != Some(expected_ws_id.as_str())
         || !immutable_observation_fields_match(
             &receipt,
             jrow.get::<_, Option<String>>(4).as_deref(),
@@ -416,20 +469,26 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
                     payload_json#>>'{observation_receipt,notification_id}',
                     COALESCE(payload_json#>'{observation_receipt,acceptance_ready}'='false'::jsonb, FALSE),
                     COALESCE(payload_json#>'{observation_receipt,source_synchronized}'='false'::jsonb, FALSE),
-                    (jsonb_typeof(payload_json#>'{observation_receipt,connector_id}')='string'
-                     AND jsonb_typeof(payload_json#>'{observation_receipt,event_id}')='string'
-                     AND jsonb_typeof(payload_json#>'{observation_receipt,input_digest}')='string'
-                     AND jsonb_typeof(payload_json#>'{observation_receipt,inspection_id}')='string'
-                     AND jsonb_typeof(payload_json#>'{observation_receipt,candidate_digest}')='string'
-                     AND jsonb_typeof(payload_json#>'{observation_receipt,selection_version}')='string'
-                     AND jsonb_typeof(payload_json#>'{observation_receipt,source_snapshot_id}')='string'
-                     AND jsonb_typeof(payload_json#>'{observation_receipt,state}')='string'
-                     AND jsonb_typeof(payload_json#>'{observation_receipt,fact_source}')='string'
-                     AND jsonb_typeof(payload_json#>'{observation_receipt,notification_id}')='string')
+                    COALESCE(
+                        jsonb_typeof(payload_json#>'{observation_receipt,connector_id}')='string'
+                        AND jsonb_typeof(payload_json#>'{observation_receipt,event_id}')='string'
+                        AND jsonb_typeof(payload_json#>'{observation_receipt,input_digest}')='string'
+                        AND jsonb_typeof(payload_json#>'{observation_receipt,inspection_id}')='string'
+                        AND jsonb_typeof(payload_json#>'{observation_receipt,candidate_digest}')='string'
+                        AND jsonb_typeof(payload_json#>'{observation_receipt,selection_version}')='string'
+                        AND jsonb_typeof(payload_json#>'{observation_receipt,source_snapshot_id}')='string'
+                        AND jsonb_typeof(payload_json#>'{observation_receipt,state}')='string'
+                        AND jsonb_typeof(payload_json#>'{observation_receipt,fact_source}')='string'
+                        AND jsonb_typeof(payload_json#>'{observation_receipt,notification_id}')='string',
+                        FALSE
+                    ),
+                    actor_id,
+                    project_revision
              FROM awr_team.events
              WHERE tenant_id=$1 AND project_id=$2
                AND event_type='delivery.facts.ingest'
                AND jsonb_typeof(payload_json)='object'
+               AND jsonb_typeof(payload_json#>'{observation_receipt,receipt_id}')='string'
                AND payload_json#>>'{observation_receipt,receipt_id}'=$3
                AND payload_json->'event_replayed'='false'::jsonb
              LIMIT 2",
@@ -442,8 +501,12 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
     let erow = &event_rows[0];
     let ev_work_id: Option<String> = erow.get(0);
     let ev_ws_id: Option<String> = erow.get(1);
+    let ev_actor_id: String = erow.get(16);
+    let ev_proj_rev: i64 = erow.get(17);
     if ev_work_id.as_deref() != Some(expected_work_id)
-        || ev_ws_id != journal_ws_id
+        || ev_ws_id.as_deref() != Some(expected_ws_id.as_str())
+        || ev_actor_id != journal_actor_id
+        || journal_committed_rev.as_deref() != Some(ev_proj_rev.to_string().as_str())
         || !immutable_observation_fields_match(
             &receipt,
             erow.get::<_, Option<String>>(2).as_deref(),
@@ -633,6 +696,7 @@ impl DeliverySyncStore {
             tenant,
             project,
             &auth,
+            set,
             op,
             &request.request_id,
             &request,
