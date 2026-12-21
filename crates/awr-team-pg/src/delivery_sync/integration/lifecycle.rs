@@ -293,12 +293,14 @@ async fn require_owns_target_guard(
     tenant: &str,
     project: &str,
     id: &str,
+    target: &awr_team::delivery::DeliveryTarget,
 ) -> PgResult<()> {
     let owned: bool = tx
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM awr_team.delivery_integration_target_guards
-             WHERE tenant_id=$1 AND project_id=$2 AND intent_id=$3)",
-            &[&tenant, &project, &id],
+             WHERE tenant_id=$1 AND project_id=$2 AND intent_id=$3
+               AND resource=$4 AND reference IS NOT DISTINCT FROM $5)",
+            &[&tenant, &project, &id, &target.resource, &target.reference],
         )
         .await?
         .get(0);
@@ -313,9 +315,18 @@ async fn release_guard(
     tenant: &str,
     project: &str,
     id: &str,
+    target: &awr_team::delivery::DeliveryTarget,
 ) -> PgResult<()> {
-    if tx.execute("DELETE FROM awr_team.delivery_integration_target_guards WHERE tenant_id=$1 AND project_id=$2 AND intent_id=$3",
-        &[&tenant,&project,&id]).await? != 1 {
+    if tx
+        .execute(
+            "DELETE FROM awr_team.delivery_integration_target_guards
+             WHERE tenant_id=$1 AND project_id=$2 AND intent_id=$3
+               AND resource=$4 AND reference IS NOT DISTINCT FROM $5",
+            &[&tenant, &project, &id, &target.resource, &target.reference],
+        )
+        .await?
+        != 1
+    {
         return Err(PgError::SourceDivergence);
     }
     Ok(())
@@ -479,6 +490,21 @@ impl DeliverySyncStore {
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'prepared')",
             &[&tenant,&project,&id,&set.work_id,&request.connector_id,&json!({"prepare":request,"request":neutral}),
               &eligibility.binding,&eligibility_digest,&reference.credential_id,&reference.secret_hash,&authority_binding(&tx,tenant,project,&auth,set).await?]).await?;
+        if !Box::pin(recovery::validate_pinned_verification_facts_in_tx(
+            &tx,
+            tenant,
+            project,
+            &id,
+            &set.work_id,
+            &request.connector_id,
+            &request,
+            &neutral,
+            &eligibility.binding,
+        ))
+        .await?
+        {
+            return Err(PgError::SourceDivergence);
+        }
         let target = &eligibility.candidate.binding.target;
         if tx.execute("INSERT INTO awr_team.delivery_integration_target_guards(tenant_id,resource,reference,project_id,intent_id)
             VALUES($1,$2,$3,$4,$5) ON CONFLICT(tenant_id,resource,reference) DO NOTHING",
@@ -541,7 +567,14 @@ impl DeliverySyncStore {
         if intent.dispatched || intent.dispatch_receipt.is_some() {
             return Err(PgError::SourceDivergence);
         }
-        require_owns_target_guard(&tx, tenant, project, &request.integration_id).await?;
+        require_owns_target_guard(
+            &tx,
+            tenant,
+            project,
+            &request.integration_id,
+            &intent.request.binding.target,
+        )
+        .await?;
         if intent.state == "leased" && intent.lease_live {
             return Err(PgError::ClaimHeld);
         }
@@ -631,7 +664,14 @@ impl DeliverySyncStore {
         if intent.dispatched || intent.dispatch_receipt.is_some() {
             return Err(PgError::SourceDivergence);
         }
-        require_owns_target_guard(&tx, tenant, project, &request.integration_id).await?;
+        require_owns_target_guard(
+            &tx,
+            tenant,
+            project,
+            &request.integration_id,
+            &intent.request.binding.target,
+        )
+        .await?;
         if !intent.lease_live {
             return Err(PgError::LeaseExpired);
         }
@@ -787,7 +827,7 @@ impl DeliverySyncStore {
             None,
         )
         .await?;
-        require_owns_target_guard(&tx, tenant, project, id).await?;
+        require_owns_target_guard(&tx, tenant, project, id, &intent.request.binding.target).await?;
         let live: bool = tx.query_one("SELECT lease_expires_at>clock_timestamp() FROM awr_team.delivery_integration_intents
             WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND state='dispatched'", &[&tenant,&project,&id]).await?.get(0);
         if !live {
@@ -1107,7 +1147,14 @@ impl DeliverySyncStore {
         if !matches!(intent.state.as_str(), "dispatched" | "unknown") {
             return Err(PgError::RecoveryBlocked);
         }
-        require_owns_target_guard(&tx, tenant, project, &request.integration_id).await?;
+        require_owns_target_guard(
+            &tx,
+            tenant,
+            project,
+            &request.integration_id,
+            &intent.request.binding.target,
+        )
+        .await?;
         let row = tx.query_opt("SELECT f.envelope_json::text,i.connector_id,x.binding_digest,x.connector_version,i.id,
                 i.state,x.selection_version,x.source_snapshot_id,x.ownership_version,x.coordinator_epoch,
                 f.slot,i.receipt_json::text,x.id,x.connector_id,x.generation,i.event_id,i.input_digest
@@ -1176,27 +1223,31 @@ impl DeliverySyncStore {
         {
             return Err(PgError::EvidenceInvalid);
         }
-        let newer_rows = tx
+        let peer_or_newer_rows = tx
             .query(
-                "SELECT f.envelope_json::text
+                "SELECT f.id,f.slot,f.envelope_json::text,
+                        i.id,i.connector_id,i.event_id,i.input_digest,i.state,i.receipt_json::text,
+                        x.id,x.connector_id,x.generation,x.binding_digest,
+                        x.selection_version,x.source_snapshot_id,x.connector_version,
+                        COALESCE(x.created_at >= d.dispatched_at AND i.recorded_at >= d.dispatched_at, FALSE)
                  FROM awr_team.delivery_facts f
                  JOIN awr_team.delivery_inbox i
                    ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
                  JOIN awr_team.delivery_inspections x
                    ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
+                 JOIN awr_team.delivery_integration_intents d
+                   ON d.tenant_id=f.tenant_id AND d.project_id=f.project_id AND d.id=$6
                  WHERE f.tenant_id=$1 AND f.project_id=$2
-                   AND i.connector_id=$3 AND x.connector_id=$3
+                   AND (i.connector_id=$3 OR x.connector_id=$3)
                    AND i.state='applied'
-                   AND x.generation > $4
-                   AND f.envelope_json->'record'->>'kind'='integration_observation'
+                   AND x.generation >= $4
+                   AND f.id <> $7
                    AND (
-                       f.envelope_json#>>'{record,data,request_id}'=$6
+                       f.slot=$5
                        OR (
-                           f.slot=$5
-                           AND (
-                               f.envelope_json#>>'{record,data,request_id}' IS NULL
-                               OR f.envelope_json#>>'{record,data,request_id}'=$6
-                           )
+                           f.envelope_json#>>'{record,data,request_id}'=$6
+                           AND COALESCE(f.envelope_json->'record'->>'kind','')
+                               NOT IN ('integration_content_proof','integration_intent_reference')
                        )
                    )
                  ORDER BY x.generation DESC, f.id DESC",
@@ -1207,22 +1258,94 @@ impl DeliverySyncStore {
                     &insp_gen,
                     &fact_slot,
                     &request.integration_id,
+                    &request.fact_id,
                 ],
             )
             .await?;
-        for newer_row in newer_rows {
-            let newer_text: String = newer_row.get(0);
-            let Ok(newer_env) = serde_json::from_str::<DeliveryEnvelope>(&newer_text) else {
+        for other_row in peer_or_newer_rows {
+            let other_fact_id: String = other_row.get(0);
+            let other_slot: String = other_row.get(1);
+            let other_text: String = other_row.get(2);
+            let other_inbox_id: String = other_row.get(3);
+            let other_inbox_conn: String = other_row.get(4);
+            let other_event_id: String = other_row.get(5);
+            let other_input_digest: String = other_row.get(6);
+            let other_inbox_state: String = other_row.get(7);
+            let other_receipt_text: String = other_row.get(8);
+            let other_insp_id: String = other_row.get(9);
+            let other_insp_conn: String = other_row.get(10);
+            let other_insp_gen: i64 = other_row.get(11);
+            let other_insp_digest: String = other_row.get(12);
+            let other_insp_sel_ver: i64 = other_row.get(13);
+            let other_insp_snap: String = other_row.get(14);
+            let other_insp_conn_ver: i64 = other_row.get(15);
+            let other_after_dispatch: bool = other_row.get(16);
+            let Ok(other_env) = serde_json::from_str::<DeliveryEnvelope>(&other_text) else {
                 return Err(PgError::PreconditionsChanged);
             };
-            if newer_env.validate().is_err() {
+            if !other_after_dispatch
+                || other_inbox_conn != intent.prepare.connector_id
+                || other_insp_conn != intent.prepare.connector_id
+                || other_env.validate().is_err()
+                || !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
+                    inbox_id: &other_inbox_id,
+                    inbox_connector_id: &other_inbox_conn,
+                    inbox_event_id: &other_event_id,
+                    inbox_input_digest: &other_input_digest,
+                    inbox_state: &other_inbox_state,
+                    inspection_id: &other_insp_id,
+                    inspection_connector_id: &other_insp_conn,
+                    inspection_generation: other_insp_gen,
+                    inspection_binding_digest: &other_insp_digest,
+                    inspection_selection_version: other_insp_sel_ver,
+                    inspection_source_snapshot_id: &other_insp_snap,
+                    receipt_text: &other_receipt_text,
+                    fact_id: &other_fact_id,
+                    fact_slot: &other_slot,
+                    envelope: &other_env,
+                    expected_fact_source: Some(connector.source.as_str()),
+                    head_connector_id: None,
+                    head_slot: None,
+                    head_generation: None,
+                    require_applied: true,
+                    allow_string_recorded_at: false,
+                })
+            {
                 return Err(PgError::PreconditionsChanged);
             }
-            let DeliveryRecord::IntegrationObservation(newer_obs) = &newer_env.record else {
+            let DeliveryRecord::IntegrationObservation(other_obs) = &other_env.record else {
                 return Err(PgError::PreconditionsChanged);
             };
-            if newer_obs.outcome != observation.outcome
-                || newer_obs.result_revision != observation.result_revision
+            if other_obs.request_id.as_ref().map(|r| r.as_str())
+                == Some(request.integration_id.as_str())
+                && other_env
+                    .record
+                    .validate_against(&intent.request.binding)
+                    .is_err()
+            {
+                return Err(PgError::PreconditionsChanged);
+            }
+            if other_obs.outcome != observation.outcome
+                || other_obs.result_revision != observation.result_revision
+            {
+                return Err(PgError::PreconditionsChanged);
+            }
+            if other_obs.outcome == IntegrationOutcome::Applied
+                && other_obs.provenance.source == FactSource::AdapterObservation
+                && other_obs.binding.source_revision.as_ref() != other_obs.result_revision.as_ref()
+                && content::resolve(
+                    &tx,
+                    tenant,
+                    project,
+                    content::ConfirmationBinding {
+                        inbox_id: &other_inbox_id,
+                        original_connector_version: version(&intent.prepare.connector_version)?,
+                        observed_connector_version: other_insp_conn_ver,
+                        observation: other_obs,
+                    },
+                )
+                .await
+                .is_err()
             {
                 return Err(PgError::PreconditionsChanged);
             }
@@ -1267,7 +1390,14 @@ impl DeliverySyncStore {
             WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             &[&tenant,&project,&request.integration_id,&state,&request.fact_id,&current]).await?;
         if terminal {
-            release_guard(&tx, tenant, project, &request.integration_id).await?;
+            release_guard(
+                &tx,
+                tenant,
+                project,
+                &request.integration_id,
+                &intent.request.binding.target,
+            )
+            .await?;
         }
         let receipt = auth::finish(&tx,tenant,project,&auth,set,op,&request.request_id,&request_hash,
             json!({"integration_id":request.integration_id,"state":state,"fact_id":request.fact_id,
@@ -1329,7 +1459,14 @@ impl DeliverySyncStore {
         if intent.dispatched || intent.dispatch_receipt.is_some() {
             return Err(PgError::SourceDivergence);
         }
-        require_owns_target_guard(&tx, tenant, project, &request.integration_id).await?;
+        require_owns_target_guard(
+            &tx,
+            tenant,
+            project,
+            &request.integration_id,
+            &intent.request.binding.target,
+        )
+        .await?;
         if tx.execute(
             "UPDATE awr_team.delivery_integration_intents SET state='rejected'
              WHERE tenant_id=$1 AND project_id=$2 AND id=$3
@@ -1342,7 +1479,14 @@ impl DeliverySyncStore {
         {
             return Err(PgError::SourceDivergence);
         }
-        release_guard(&tx, tenant, project, &request.integration_id).await?;
+        release_guard(
+            &tx,
+            tenant,
+            project,
+            &request.integration_id,
+            &intent.request.binding.target,
+        )
+        .await?;
         let receipt = auth::finish(&tx,tenant,project,&auth,set,op,&request.request_id,&request_hash,
             json!({"integration_id":request.integration_id,"state":"rejected","before_dispatch":true,"reason":request.reason,"guard_released":true})).await?;
         tx.commit().await?;
@@ -1506,12 +1650,13 @@ impl DeliverySyncStore {
                 .unwrap_or_default(),
         };
         let candidate_row = tx
-            .query_one(
+            .query_opt(
                 "SELECT work_id,candidate_id,candidate_version,body_json::text FROM awr_team.delivery_candidates
             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND binding_digest=$4",
                 &[&tenant, &project, &work, &prepare.candidate_digest],
             )
-            .await?;
+            .await?
+            .ok_or(PgError::SourceDivergence)?;
         let cand_work: String = candidate_row.get(0);
         let cand_id: String = candidate_row.get(1);
         let cand_ver: String = candidate_row.get(2);

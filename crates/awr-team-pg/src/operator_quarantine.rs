@@ -385,7 +385,7 @@ impl OperatorQuarantine {
                             WHERE tenant_id=$1 AND project_id=$2 AND id=$3
                               AND workstream_id IS NULL
                               AND state NOT IN ('succeeded','failed','cancelled')
-                              AND execution_version < 999999999999999999",
+                              AND execution_version < 999999999999999998",
                             &[&tenant, &project, &id],
                         )
                         .await?;

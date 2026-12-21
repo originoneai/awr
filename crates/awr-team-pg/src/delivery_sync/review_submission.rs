@@ -128,6 +128,8 @@ pub(crate) async fn configured(
     Ok(tx
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM awr_team.delivery_connectors
+             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3)
+             OR EXISTS(SELECT 1 FROM awr_team.delivery_integration_intents
              WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3)",
             &[&tenant, &project, &work],
         )

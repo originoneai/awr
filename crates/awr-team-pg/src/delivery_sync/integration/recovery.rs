@@ -34,6 +34,7 @@ pub(crate) struct ConfirmedIntentRecords<'a> {
     pub insp_connector_version: Option<i64>,
     pub conn_fact_source: Option<&'a str>,
     pub conn_work_id: Option<&'a str>,
+    pub conn_workstream_id: Option<&'a str>,
     pub current_epoch: &'a str,
     pub selected: Option<(&'a str, i64, &'a str, i64, &'a str, &'a str)>,
 }
@@ -198,6 +199,15 @@ pub(crate) fn validate_intent_records(
                 != Some(prepare.read_set.workstream_id.to_string().as_str())
             || rcpt.get("source_snapshot_id").and_then(Value::as_str)
                 != Some(prepare.read_set.source_snapshot_id.as_str())
+            || rcpt
+                .get("committed_project_revision")
+                .and_then(Value::as_str)
+                .and_then(canonical_positive_i64)
+                .is_none()
+            || rcpt.get("state_basis").and_then(Value::as_str) != Some("at_commit")
+            || rcpt.get("acceptance_ready") != Some(&Value::Bool(false))
+            || rcpt.get("execution_authorized") != Some(&Value::Bool(false))
+            || rcpt.get("source_synchronized") != Some(&Value::Bool(false))
             || rcpt_lease.trim().is_empty()
             || lease_id != Some(rcpt_lease)
             || data.get("state").and_then(Value::as_str) != Some("dispatched")
@@ -228,9 +238,12 @@ fn dispatch_receipt_matches_journal(receipt: &Value, journal: &Value) -> bool {
         "execution_authorized",
         "source_synchronized",
     ];
-    FIELDS
-        .iter()
-        .all(|key| receipt.get(*key) == journal.get(*key))
+    FIELDS.iter().all(|key| {
+        matches!(
+            (receipt.get(*key), journal.get(*key)),
+            (Some(a), Some(b)) if a == b
+        )
+    })
 }
 
 /// Shared database-backed invariant check for an integration intent:
@@ -260,10 +273,14 @@ pub(crate) async fn validate_intent_db_invariants_in_tx(
     // 1. Durable dispatch journal parity.
     let journal_rows = tx
         .query(
-            "SELECT result_json::text FROM awr_team.delivery_sync_requests
-             WHERE tenant_id=$1 AND project_id=$2
-               AND result_json->>'op'='delivery.integration.dispatch'
-               AND result_json#>>'{data,integration_id}'=$3
+            "SELECT r.actor_id,r.client_id,r.request_id,r.request_hash,r.result_json::text,
+                    d.lease_actor_id,d.lease_client_id
+             FROM awr_team.delivery_sync_requests r
+             JOIN awr_team.delivery_integration_intents d
+               ON d.tenant_id=r.tenant_id AND d.project_id=r.project_id AND d.id=$3
+             WHERE r.tenant_id=$1 AND r.project_id=$2
+               AND r.result_json->>'op'='delivery.integration.dispatch'
+               AND r.result_json#>>'{data,integration_id}'=$3
              LIMIT 2",
             &[&tenant, &project, &intent_id],
         )
@@ -279,11 +296,28 @@ pub(crate) async fn validate_intent_db_invariants_in_tx(
         let Some(receipt) = dispatch_receipt else {
             return Ok(false);
         };
-        let journal_text: String = journal_rows[0].get(0);
+        let journal_actor_id: String = journal_rows[0].get(0);
+        let journal_client_id: String = journal_rows[0].get(1);
+        let journal_request_id: String = journal_rows[0].get(2);
+        let journal_request_hash: String = journal_rows[0].get(3);
+        let journal_text: String = journal_rows[0].get(4);
+        let lease_actor_id: Option<String> = journal_rows[0].get(5);
+        let lease_client_id: Option<String> = journal_rows[0].get(6);
         let Ok(journal) = serde_json::from_str::<Value>(&journal_text) else {
             return Ok(false);
         };
-        if !dispatch_receipt_matches_journal(receipt, &journal) {
+        if journal_request_id.trim().is_empty()
+            || !inbox::is_hex_sha256(&journal_request_hash)
+            || lease_actor_id.as_deref() != Some(journal_actor_id.as_str())
+            || lease_client_id.as_deref() != Some(journal_client_id.as_str())
+            || journal.get("replayed") != Some(&Value::Bool(false))
+            || receipt.get("replayed") != Some(&Value::Bool(false))
+            || journal.get("request_id").and_then(Value::as_str)
+                != Some(journal_request_id.as_str())
+            || receipt.get("request_id").and_then(Value::as_str)
+                != Some(journal_request_id.as_str())
+            || !dispatch_receipt_matches_journal(receipt, &journal)
+        {
             return Ok(false);
         }
     }
@@ -295,12 +329,15 @@ pub(crate) async fn validate_intent_db_invariants_in_tx(
                         i.id,i.connector_id,i.event_id,i.input_digest,i.state,i.receipt_json::text,
                         x.id,x.connector_id,x.generation,x.binding_digest,
                         x.selection_version,x.source_snapshot_id,
-                        COALESCE(x.created_at >= d.dispatched_at AND i.recorded_at >= d.dispatched_at, FALSE)
+                        COALESCE(x.created_at >= d.dispatched_at AND i.recorded_at >= d.dispatched_at, FALSE),
+                        c.fact_source,c.work_id,c.workstream_id
                  FROM awr_team.delivery_facts f
                  JOIN awr_team.delivery_inbox i
                    ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
                  JOIN awr_team.delivery_inspections x
                    ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
+                 JOIN awr_team.delivery_connectors c
+                   ON c.tenant_id=i.tenant_id AND c.project_id=i.project_id AND c.id=i.connector_id
                  JOIN awr_team.delivery_integration_intents d
                    ON d.tenant_id=f.tenant_id AND d.project_id=f.project_id AND d.id=$4
                  WHERE f.tenant_id=$1 AND f.project_id=$2 AND f.id=$3",
@@ -325,14 +362,20 @@ pub(crate) async fn validate_intent_db_invariants_in_tx(
         let cf_insp_sel_ver: i64 = cf_row.get(12);
         let cf_insp_snap: String = cf_row.get(13);
         let cf_after_dispatch: bool = cf_row.get(14);
+        let cf_conn_source: String = cf_row.get(15);
+        let cf_conn_work: String = cf_row.get(16);
+        let cf_conn_ws: String = cf_row.get(17);
         let Ok(env) = serde_json::from_str::<DeliveryEnvelope>(&env_text) else {
             return Ok(false);
         };
         if !cf_after_dispatch
+            || cf_conn_work != work_id
+            || cf_conn_ws != prepare.read_set.workstream_id.to_string()
             || cf_inbox_conn != connector_id
             || cf_insp_conn != connector_id
             || cf_insp_digest != prepare.candidate_digest
             || env.validate().is_err()
+            || env.record.validate_against(&request.binding).is_err()
             || !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
                 inbox_id: &cf_inbox_id,
                 inbox_connector_id: &cf_inbox_conn,
@@ -349,7 +392,7 @@ pub(crate) async fn validate_intent_db_invariants_in_tx(
                 fact_id: cfid,
                 fact_slot: &cf_slot,
                 envelope: &env,
-                expected_fact_source: None,
+                expected_fact_source: Some(&cf_conn_source),
                 head_connector_id: None,
                 head_slot: None,
                 head_generation: None,
@@ -455,7 +498,7 @@ pub(crate) async fn validate_pinned_verification_facts_in_tx(
                         x.id,x.connector_id,x.generation,x.binding_digest,
                         x.selection_version,x.source_snapshot_id,x.ownership_version,
                         x.coordinator_epoch,x.connector_version,
-                        c.work_id,c.fact_source,
+                        c.work_id,c.workstream_id,c.fact_source,
                         (x.created_at <= d.created_at AND i.recorded_at <= d.created_at
                           AND (d.dispatched_at IS NULL
                             OR (x.created_at <= d.dispatched_at AND i.recorded_at <= d.dispatched_at)))
@@ -493,10 +536,12 @@ pub(crate) async fn validate_pinned_verification_facts_in_tx(
         let insp_epoch: String = row.get(15);
         let insp_conn_ver: i64 = row.get(16);
         let conn_work: String = row.get(17);
-        let conn_fact_source: String = row.get(18);
-        let recorded_before_intent: bool = row.get(19);
+        let conn_ws: String = row.get(18);
+        let conn_fact_source: String = row.get(19);
+        let recorded_before_intent: bool = row.get(20);
         if !recorded_before_intent
             || conn_work != work_id
+            || conn_ws != prepare.read_set.workstream_id.to_string()
             || inbox_conn != connector_id
             || insp_conn != connector_id
             || insp_gen != expected_gen
@@ -604,7 +649,8 @@ pub(crate) fn validate_confirmed_intent_records(r: &ConfirmedIntentRecords<'_>) 
         &elig_val,
         r.eligibility_digest,
         Some(&dispatch_val),
-    ) {
+    ) || r.conn_workstream_id != Some(prepare.read_set.workstream_id.to_string().as_str())
+    {
         return false;
     }
     let Ok(candidate) = inbox::validate_candidate_row(
@@ -994,7 +1040,8 @@ impl DeliverySyncStore {
                     c.candidate_id,
                     c.candidate_version,
                     dc.fact_source,
-                    dc.work_id
+                    dc.work_id,
+                    dc.workstream_id
                  FROM awr_team.delivery_integration_intents i
                  JOIN awr_team.projects p ON (p.tenant_id,p.id)=(i.tenant_id,i.project_id)
                  JOIN awr_team.delivery_selections s ON (s.tenant_id,s.project_id,s.work_id)=(i.tenant_id,i.project_id,i.work_id) AND s.scope_id='main'
@@ -1061,6 +1108,7 @@ impl DeliverySyncStore {
                 let cand_ver: String = row.get(39);
                 let conn_fact_source: Option<String> = row.get(40);
                 let conn_work_id: Option<String> = row.get(41);
+                let conn_workstream_id: Option<String> = row.get(42);
                 let intent_records_ok = after_dispatch
                     && fact_id
                         .as_deref()
@@ -1101,6 +1149,7 @@ impl DeliverySyncStore {
                                 insp_connector_version,
                                 conn_fact_source: conn_fact_source.as_deref(),
                                 conn_work_id: conn_work_id.as_deref(),
+                                conn_workstream_id: conn_workstream_id.as_deref(),
                                 current_epoch: &project_epoch,
                                 selected: Some((
                                     &binding_digest,

@@ -4456,7 +4456,8 @@ async fn project_merged(
                         dc.candidate_id,
                         dc.candidate_version,
                         conn.fact_source,
-                        conn.work_id
+                        conn.work_id,
+                        conn.workstream_id
                  FROM awr_team.delivery_integration_intents d
                  JOIN awr_team.delivery_facts f
                    ON f.tenant_id = d.tenant_id AND f.project_id = d.project_id
@@ -4516,6 +4517,7 @@ async fn project_merged(
             let cand_ver: Option<String> = row.get(30);
             let conn_fact_source: Option<String> = row.get(31);
             let conn_work_id: Option<String> = row.get(32);
+            let conn_workstream_id: Option<String> = row.get(33);
             if confirmation_current != Some(true) || !after_dispatch {
                 continue;
             }
@@ -4568,6 +4570,7 @@ async fn project_merged(
                     insp_connector_version,
                     conn_fact_source: conn_fact_source.as_deref(),
                     conn_work_id: conn_work_id.as_deref(),
+                    conn_workstream_id: conn_workstream_id.as_deref(),
                     current_epoch,
                     selected: sel_tuple,
                 },
@@ -4652,7 +4655,8 @@ async fn project_merged(
                             WHERE n.tenant_id = i.tenant_id
                               AND n.project_id = i.project_id
                               AND n.inbox_id = i.id
-                        )
+                        ),
+                        dc.workstream_id
                  FROM awr_team.delivery_fact_heads h
                  JOIN awr_team.delivery_facts f
                    ON f.tenant_id = h.tenant_id AND f.project_id = h.project_id AND f.id = h.fact_id
@@ -4729,6 +4733,12 @@ async fn project_merged(
             let inbox_event_id: String = row.get(23);
             let inbox_input_digest: String = row.get(24);
             let has_ingest_notification: bool = row.get(25);
+            let conn_workstream_id: String = row.get(26);
+            if let Some(sel) = selected
+                && conn_workstream_id != sel.candidate.binding.workstream_id.to_string()
+            {
+                continue;
+            }
             let insp_binding_val: String = row.get(2);
             let insp_sel_ver_val: i64 = row.get(3);
             let insp_snap_val: String = row.get(4);
@@ -4747,6 +4757,7 @@ async fn project_merged(
                 let env_source_matches = match &parsed_env.record {
                     DeliveryRecord::IntegrationObservation(o) => {
                         o.provenance.source.as_str() == conn_fact_source
+                            && o.binding.workstream_id.to_string() == conn_workstream_id
                     }
                     _ => false,
                 };

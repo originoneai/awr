@@ -216,11 +216,12 @@ impl DeliverySyncStore {
             .query(
                 "SELECT binding_digest,work_id,candidate_id,candidate_version,body_json::text
                  FROM awr_team.delivery_candidates
-                 WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                 WHERE tenant_id=$1 AND project_id=$2
                    AND (
-                       (candidate_id=$4 AND candidate_version=$5)
+                       (work_id=$3 AND candidate_id=$4 AND candidate_version=$5)
                        OR (
-                           body_json->'binding'->>'candidate_id'=$4
+                           body_json->'binding'->>'work_id'=$3
+                           AND body_json->'binding'->>'candidate_id'=$4
                            AND body_json->'binding'->>'candidate_version'=$5
                        )
                    )",

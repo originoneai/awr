@@ -335,27 +335,84 @@ pub(super) async fn require_settled(
             {
                 return Err(PgError::RecoveryBlocked);
             }
-            if run.get::<_, bool>("workspace_effects_settled") {
-                let stored_policy = run.get::<_, Option<Value>>("settlement_policy_json");
-                let caller_rows = tx
-                    .query(
-                        "SELECT payload_json::text FROM awr_team.execution_receipts
-                         WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
-                           AND receipt_kind='caller_asserted'",
-                        &[&tenant, &project, &run.get::<_, String>("id")],
-                    )
-                    .await?;
-                for crow in caller_rows {
-                    let ctext: String = crow.get(0);
-                    let Ok(cpayload) = serde_json::from_str::<Value>(&ctext) else {
-                        return Err(PgError::RecoveryBlocked);
-                    };
-                    if let Some(cpol) = cpayload.get("settlement_policy")
-                        && Some(cpol) != stored_policy.as_ref()
-                    {
+            let stored_policy = run.get::<_, Option<Value>>("settlement_policy_json");
+            let expected_ws_id = stored_policy
+                .as_ref()
+                .and_then(|p| p.get("workspace_id"))
+                .cloned();
+            let executor_actor: String = run.get("executor_actor_id");
+            let run_settled: bool = run.get("workspace_effects_settled");
+            let caller_managed =
+                run.get::<_, Option<String>>("admission_mode").as_deref() == Some("caller_managed");
+            let caller_rows = tx
+                .query(
+                    "SELECT digest,payload_json::text,reporter_actor_id FROM awr_team.execution_receipts
+                     WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
+                       AND receipt_kind='caller_asserted'",
+                    &[&tenant, &project, &run.get::<_, String>("id")],
+                )
+                .await?;
+            for crow in caller_rows {
+                let cdigest: String = crow.get(0);
+                let ctext: String = crow.get(1);
+                let creporter: String = crow.get(2);
+                let Ok(cpayload) = serde_json::from_str::<Value>(&ctext) else {
+                    return Err(PgError::RecoveryBlocked);
+                };
+                if creporter != executor_actor
+                    || awr_team::request_hash(&cpayload).ok().as_deref() != Some(cdigest.as_str())
+                {
+                    return Err(PgError::RecoveryBlocked);
+                }
+                let caller_settled_shape = run_settled
+                    || cpayload.get("effects_settled") == Some(&Value::Bool(true))
+                    || cpayload.get("settlement_policy").is_some()
+                    || cpayload.get("settlement_scope").is_some()
+                    || cpayload.get("resource_proof").is_some();
+                if caller_settled_shape
+                    && cpayload.get("settlement_policy") != stored_policy.as_ref()
+                {
+                    return Err(PgError::RecoveryBlocked);
+                }
+                if let Some(ws_decl) = cpayload.get("workspace_settlement") {
+                    if ws_decl.get("workspace_id") != expected_ws_id.as_ref() {
                         return Err(PgError::RecoveryBlocked);
                     }
+                } else if !caller_settled_shape && caller_managed && stored_policy.is_some() {
+                    return Err(PgError::RecoveryBlocked);
                 }
+            }
+        } else if run.get::<_, Option<String>>("admission_mode").as_deref()
+            == Some("caller_managed")
+        {
+            let work_id: String = run.get("work_id");
+            let contract_hash: String = run.get("contract_hash");
+            let contract_row = tx
+                .query_opt(
+                    "SELECT c.contract_json::text
+                     FROM awr_team.work_contracts c
+                     JOIN awr_team.projects p
+                       ON p.tenant_id = c.tenant_id AND p.id = c.project_id
+                     WHERE c.tenant_id = $1 AND c.project_id = $2
+                       AND c.scope_id = 'main' AND c.work_id = $3 AND c.contract_hash = $4
+                     ORDER BY (c.snapshot_id = p.active_snapshot_id) DESC, c.snapshot_id DESC
+                     LIMIT 1",
+                    &[&tenant, &project, &work_id, &contract_hash],
+                )
+                .await?;
+            let Some(contract_row) = contract_row else {
+                return Err(PgError::RecoveryBlocked);
+            };
+            let contract_text: String = contract_row.get(0);
+            let Ok(contract) = serde_json::from_str::<awr_team::WorkContract>(&contract_text)
+            else {
+                return Err(PgError::RecoveryBlocked);
+            };
+            if contract.work_id.as_str() != work_id
+                || contract.hash().ok().as_deref() != Some(contract_hash.as_str())
+                || contract.execution_settlement.is_some()
+            {
+                return Err(PgError::RecoveryBlocked);
             }
         }
     }

@@ -374,7 +374,8 @@ pub(super) async fn resolve(
              FROM awr_team.delivery_fact_heads h JOIN awr_team.delivery_facts f ON f.tenant_id=h.tenant_id AND f.project_id=h.project_id AND f.id=h.fact_id
              JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
              JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
-             WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.connector_id=$3 AND h.work_id=$4 AND h.slot=$5 AND f.slot=h.slot AND h.generation=x.generation AND i.connector_id=h.connector_id AND x.connector_id=i.connector_id AND i.state='applied'",
+             WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.connector_id=$3 AND h.work_id=$4 AND h.slot=$5 AND f.slot=h.slot AND h.generation=x.generation AND i.connector_id=h.connector_id AND x.connector_id=i.connector_id AND i.state='applied'
+               AND x.created_at<=clock_timestamp() AND i.recorded_at<=clock_timestamp()",
             &[&tenant,&project,&request.connector_id,&set.work_id,&hash(&json!(["verification",check]))?],
         ).await?.ok_or(PgError::EvidenceInvalid)?;
         let fact_id: String = row.get(0);

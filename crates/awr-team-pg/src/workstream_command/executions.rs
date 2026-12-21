@@ -57,11 +57,11 @@ const PREPARE_NON_SESSION_FIELDS: &[&str] = &[
 
 fn validate_prepare(a: &Prepare) -> PgResult<()> {
     if !identity(&a.session_id)
-        || version(&a.expected_session_version)? == 0
+        || settlement::canonical_positive_receipt_version(&a.expected_session_version).is_none()
         || !identity(&a.claim_id)
         || !digest(&a.input_digest)
-        || version(&a.expected_fence)? == 0
-        || version(&a.expected_lease_version)? == 0
+        || settlement::canonical_positive_receipt_version(&a.expected_fence).is_none()
+        || settlement::canonical_positive_receipt_version(&a.expected_lease_version).is_none()
         || version(&a.expected_work_version)? == 0
         || a.declared_scope.len() > 128
         || a.declared_scope.iter().any(|p| !canonical_path(p))

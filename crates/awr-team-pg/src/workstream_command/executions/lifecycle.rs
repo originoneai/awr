@@ -22,11 +22,12 @@ impl Start {
         let a: Self = serde_json::from_value(args).map_err(|_| invalid())?;
         if !identity(&a.execution_id)
             || !identity(&a.claim_id)
+            || settlement::canonical_positive_receipt_version(&a.expected_session_version).is_none()
             || settlement::canonical_positive_receipt_version(&a.expected_execution_version)
                 .is_none_or(|v| v >= settlement::MAX_RECEIPT_VERSION)
             || version(&a.expected_work_version)? == 0
-            || version(&a.expected_fence)? == 0
-            || version(&a.expected_lease_version)? == 0
+            || settlement::canonical_positive_receipt_version(&a.expected_fence).is_none()
+            || settlement::canonical_positive_receipt_version(&a.expected_lease_version).is_none()
         {
             return Err(invalid());
         }

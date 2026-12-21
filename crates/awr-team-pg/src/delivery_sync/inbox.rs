@@ -341,18 +341,99 @@ impl DeliverySyncStore {
             hash(&json!({"inspection_id":request.inspection_id,"records":request.records}))?;
         if let Some(row) = tx
             .query_opt(
-                "SELECT input_digest,receipt_json::text FROM awr_team.delivery_inbox
-            WHERE tenant_id=$1 AND project_id=$2 AND connector_id=$3 AND event_id=$4",
+                "SELECT i.id,i.input_digest,i.state,i.receipt_json::text,
+                        i.inspection_id,x.connector_id,x.generation,x.binding_digest,
+                        x.selection_version,x.source_snapshot_id
+                 FROM awr_team.delivery_inbox i
+                 JOIN awr_team.delivery_inspections x
+                   ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
+                 WHERE i.tenant_id=$1 AND i.project_id=$2 AND i.connector_id=$3 AND i.event_id=$4",
                 &[&tenant, &project, &request.connector_id, &request.event_id],
             )
             .await?
         {
-            if row.get::<_, String>(0) != input_digest {
+            let existing_inbox_id: String = row.get(0);
+            let existing_input_digest: String = row.get(1);
+            if existing_input_digest != input_digest {
                 return Err(PgError::IdempotencyConflict);
             }
-            let receipt_text: String = row.get(1);
+            let existing_state: String = row.get(2);
+            let receipt_text: String = row.get(3);
+            let existing_insp_id: String = row.get(4);
+            let existing_insp_conn: String = row.get(5);
+            let existing_insp_gen: i64 = row.get(6);
+            let existing_insp_digest: String = row.get(7);
+            let existing_insp_sel_ver: i64 = row.get(8);
+            let existing_insp_snap: String = row.get(9);
             let receipt: Value =
                 serde_json::from_str(&receipt_text).map_err(|_| PgError::SourceDivergence)?;
+            let fact_rows = tx
+                .query(
+                    "SELECT id,slot,envelope_json::text FROM awr_team.delivery_facts
+                     WHERE tenant_id=$1 AND project_id=$2 AND inbox_id=$3 ORDER BY id",
+                    &[&tenant, &project, &existing_inbox_id],
+                )
+                .await?;
+            let receipt_fact_count = receipt
+                .get("fact_ids")
+                .and_then(Value::as_array)
+                .map(Vec::len);
+            let notification_id: Option<String> = tx
+                .query_opt(
+                    "SELECT id FROM awr_team.delivery_notifications
+                     WHERE tenant_id=$1 AND project_id=$2 AND inbox_id=$3
+                     ORDER BY id LIMIT 1",
+                    &[&tenant, &project, &existing_inbox_id],
+                )
+                .await?
+                .map(|r| r.get(0));
+            if existing_insp_id != request.inspection_id
+                || !matches!(existing_state.as_str(), "applied" | "superseded")
+                || notification_id.is_none()
+                || receipt.get("notification_id").and_then(Value::as_str)
+                    != notification_id.as_deref()
+                || receipt.get("acceptance_ready") != Some(&Value::Bool(false))
+                || receipt.get("source_synchronized") != Some(&Value::Bool(false))
+                || fact_rows.is_empty()
+                || fact_rows.len() != request.records.len()
+                || receipt_fact_count != Some(fact_rows.len())
+            {
+                return Err(PgError::SourceDivergence);
+            }
+            for frow in fact_rows {
+                let fid: String = frow.get(0);
+                let fslot: String = frow.get(1);
+                let fenv_text: String = frow.get(2);
+                let fenv: DeliveryEnvelope =
+                    serde_json::from_str(&fenv_text).map_err(|_| PgError::SourceDivergence)?;
+                if fenv.validate().is_err()
+                    || !validate_inbox_fact(&InboxFactValidation {
+                        inbox_id: &existing_inbox_id,
+                        inbox_connector_id: &request.connector_id,
+                        inbox_event_id: &request.event_id,
+                        inbox_input_digest: &existing_input_digest,
+                        inbox_state: &existing_state,
+                        inspection_id: &existing_insp_id,
+                        inspection_connector_id: &existing_insp_conn,
+                        inspection_generation: existing_insp_gen,
+                        inspection_binding_digest: &existing_insp_digest,
+                        inspection_selection_version: existing_insp_sel_ver,
+                        inspection_source_snapshot_id: &existing_insp_snap,
+                        receipt_text: &receipt_text,
+                        fact_id: &fid,
+                        fact_slot: &fslot,
+                        envelope: &fenv,
+                        expected_fact_source: Some(connector.source.as_str()),
+                        head_connector_id: None,
+                        head_slot: None,
+                        head_generation: None,
+                        require_applied: false,
+                        allow_string_recorded_at: false,
+                    })
+                {
+                    return Err(PgError::SourceDivergence);
+                }
+            }
             let result = auth::finish(
                 &tx,
                 tenant,
