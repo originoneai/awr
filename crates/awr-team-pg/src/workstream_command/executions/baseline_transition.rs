@@ -93,9 +93,7 @@ pub(super) fn provenance_descriptor() -> Value {
 
 /// Validate the full immutable caller statement and its exact server descriptor.
 /// Both fields must be absent on a legacy receipt.
-pub(in crate::workstream_command) fn validate_stored_receipt(
-    payload: &Value,
-) -> PgResult<Option<Value>> {
+pub(crate) fn validate_stored_receipt(payload: &Value) -> PgResult<Option<Value>> {
     match (
         payload.get("baseline_transition"),
         payload.get("baseline_transition_provenance"),

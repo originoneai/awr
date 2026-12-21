@@ -236,6 +236,44 @@ pub(super) async fn apply(
     {
         return Err(PgError::PreconditionsChanged);
     }
+    // Once any settled receipt exists on this execution (even if an operator
+    // subsequently recorded an unsettled stop-not-confirmed review with the
+    // same facts, as exercised by `codex_r24_consistency.rs:140-150,2125`),
+    // the original terminal outcome, output digest, environment digest, and
+    // observed paths remain permanently immutable across all later recovery
+    // confirmations.
+    if let Some(prior_settled) = tx
+        .query_opt(
+            "SELECT payload_json->>'outcome',
+                    payload_json->>'output_digest',
+                    payload_json->>'environment_digest',
+                    payload_json->'observed_paths'
+             FROM awr_team.execution_receipts
+             WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
+               AND payload_json->'effects_settled' = 'true'::jsonb
+             ORDER BY (CASE WHEN payload_json->>'execution_version' ~ '^[1-9][0-9]{0,17}$'
+                            THEN (payload_json->>'execution_version')::bigint
+                            ELSE NULL END) ASC NULLS LAST,
+                      created_at ASC, id ASC
+             LIMIT 1",
+            &[&tenant, &project, &id],
+        )
+        .await?
+    {
+        let prior_outcome: Option<String> = prior_settled.get(0);
+        let prior_output: Option<String> = prior_settled.get(1);
+        let prior_env: Option<String> = prior_settled.get(2);
+        let prior_paths: Option<Value> = prior_settled.get(3);
+        let outcome_ok = prior_outcome.as_deref() == Some(facts.outcome.as_str())
+            || (!terminal && facts.outcome == "unknown");
+        if !outcome_ok
+            || prior_output != facts.output_digest
+            || prior_env.as_deref() != Some(facts.environment_digest.as_str())
+            || prior_paths != Some(json!(facts.observed_paths))
+        {
+            return Err(PgError::PreconditionsChanged);
+        }
+    }
     let mut clear = false;
     if let Action::Reconcile(a) = &action {
         let w = tx
@@ -326,6 +364,12 @@ pub(super) async fn apply(
         "grant_version":auth.grant_versions[&command.workstream_id].to_string(),
         "admission_attestation_grant_version":r.get::<_,Option<i64>>("attestation_grant_version").map(|v|v.to_string()),
         "reviewed_receipt_id":match &action { Action::Reconcile(a)=>a.reviewed_receipt_id.as_deref(), Action::Attest(a)=>a.reviewed_receipt_id.as_deref() }});
+    if let Action::Attest(a) = &action
+        && let Some(prev_id) = latest.as_ref().and_then(|v| v["receipt_id"].as_str())
+        && a.reviewed_receipt_id.as_deref() != Some(prev_id)
+    {
+        payload["previous_receipt_id"] = json!(prev_id);
+    }
     if let Some(stopped) = facts.executor_stopped {
         payload["executor_stopped"] = json!(stopped);
     }

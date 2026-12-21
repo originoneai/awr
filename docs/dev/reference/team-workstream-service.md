@@ -992,7 +992,11 @@ resource identity is a later protocol.
 `execution.report` takes `session_id`, `expected_session_version`, `execution_id`,
 `expected_execution_version`, `outcome` (`succeeded`, `failed`, `cancelled` or
 `unknown`), `output_digest` (64 lowercase hex, required for `succeeded`),
-`observed_paths` (at most 128 canonical paths) and a nonempty `note` (at most 4 KiB).
+`observed_paths` (at most 128 canonical paths), a nonempty `note` (at most 4 KiB),
+optional `baseline_transition`, and `workspace_settlement` (required for terminal
+outcomes on policy-bound `caller_managed` runs, including explicit boolean
+`executor_stopped` and `no_external_effects`; see
+[explicit workspace settlement](team-execution-settlement.md)).
 Only the original actor/client with current write authority may report. An elapsed
 claim does not prevent recording an observation; current session, ownership and
 epoch binding still apply. Reports may be recorded while the workstream is paused.
@@ -1024,7 +1028,9 @@ not erase observations against the original execution contract.
 
 ## Executor attestations and operator reconciliation
 
-Two commands can settle actual execution effects. Neither completes work, selects
+Two privileged recovery commands can settle actual execution effects (in addition
+to direct workspace settlement via `execution.report` on policy-bound
+`caller_managed` runs). Neither completes work, selects
 a completion receipt, upgrades its execution policy or grants permission to run
 again. Use `execution.inspect` first, then fresh `work.prepare` preconditions.
 

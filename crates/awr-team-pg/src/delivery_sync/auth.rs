@@ -295,49 +295,228 @@ pub(super) async fn replay<T: Serialize>(
         let result_text: String = row.get(1);
         let mut result: Value =
             serde_json::from_str(&result_text).map_err(|_| PgError::SourceDivergence)?;
+        let expected_ws = set.workstream_id.to_string();
+        validate_committed_receipt_in_tx(
+            tx,
+            tenant,
+            project,
+            auth,
+            request_id,
+            &result,
+            Some(op),
+            &set.work_id,
+            Some(expected_ws.as_str()),
+            Some(set.source_snapshot_id.as_str()),
+            PgError::SourceDivergence,
+        )
+        .await?;
         let Some(obj) = result.as_object_mut() else {
             return Err(PgError::SourceDivergence);
         };
-        let expected_ws = set.workstream_id.to_string();
-        let Some(committed_rev) = obj
-            .get("committed_project_revision")
-            .and_then(Value::as_str)
-            .and_then(
-                crate::workstream_command::executions::settlement::canonical_positive_receipt_version,
-            )
-        else {
-            return Err(PgError::SourceDivergence);
-        };
-        if obj.get("replayed") != Some(&Value::Bool(false))
-            || obj.get("request_id").and_then(Value::as_str) != Some(request_id)
-            || obj.get("op").and_then(Value::as_str) != Some(op)
-            || obj.get("work_id").and_then(Value::as_str) != Some(set.work_id.as_str())
-            || obj.get("workstream_id").and_then(Value::as_str) != Some(expected_ws.as_str())
-        {
-            return Err(PgError::SourceDivergence);
-        }
-        let Some(ev) = tx
-            .query_opt(
-                "SELECT event_type, actor_id, work_id, workstream_id
-                 FROM awr_team.events
-                 WHERE tenant_id=$1 AND project_id=$2 AND project_revision=$3 AND event_index=0",
-                &[&tenant, &project, &committed_rev],
-            )
-            .await?
-        else {
-            return Err(PgError::SourceDivergence);
-        };
-        if ev.get::<_, String>(0) != op
-            || ev.get::<_, String>(1) != auth.actor_id
-            || ev.get::<_, Option<String>>(2).as_deref() != Some(set.work_id.as_str())
-            || ev.get::<_, Option<String>>(3).as_deref() != Some(expected_ws.as_str())
-        {
-            return Err(PgError::SourceDivergence);
-        }
         obj.insert("replayed".into(), Value::Bool(true));
         return Ok((request_hash, Some(result)));
     }
     Ok((request_hash, None))
+}
+
+fn non_empty_str<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn op_payload_identity(op: &str, data: &Value) -> Option<String> {
+    if !data.is_object() {
+        return None;
+    }
+    match op {
+        "delivery.facts.ingest" => {
+            let replayed = data.get("event_replayed")?.as_bool()?;
+            let receipt = data.get("observation_receipt")?;
+            if !receipt.is_object() {
+                return None;
+            }
+            let rid = non_empty_str(receipt, "receipt_id")?;
+            Some(format!("ingest:{replayed}:{rid}"))
+        }
+        "delivery.candidate.select" => Some(format!(
+            "select:{}:{}",
+            non_empty_str(data, "candidate_digest")?,
+            non_empty_str(data, "selection_version")?
+        )),
+        "delivery.connector.configure" => Some(format!(
+            "connector:{}:{}",
+            non_empty_str(data, "connector_id")?,
+            non_empty_str(data, "connector_version")?
+        )),
+        "delivery.inspection.reserve" | "delivery.integration.inspection.reserve" => Some(format!(
+            "inspection:{}:{}",
+            non_empty_str(data, "inspection_id")?,
+            non_empty_str(data, "generation")?
+        )),
+        "delivery.integration.prepare" => Some(format!(
+            "integration-prepare:{}:{}",
+            non_empty_str(data, "integration_id")?,
+            non_empty_str(data, "eligibility_digest")?
+        )),
+        "delivery.integration.lease" => Some(format!(
+            "integration-lease:{}:{}",
+            non_empty_str(data, "integration_id")?,
+            non_empty_str(data, "lease_id")?
+        )),
+        "delivery.integration.dispatch" => Some(format!(
+            "integration-dispatch:{}:{}:{}",
+            non_empty_str(data, "integration_id")?,
+            non_empty_str(data, "lease_id")?,
+            non_empty_str(data, "eligibility_digest")?
+        )),
+        "delivery.integration.confirm" => Some(format!(
+            "integration-confirm:{}:{}",
+            non_empty_str(data, "integration_id")?,
+            non_empty_str(data, "fact_id")?
+        )),
+        "delivery.integration.reject_prepared" => Some(format!(
+            "integration-reject:{}:{}",
+            non_empty_str(data, "integration_id")?,
+            non_empty_str(data, "state")?
+        )),
+        "delivery.source.prepare"
+        | "delivery.source.renew"
+        | "delivery.source.write"
+        | "delivery.source.confirm"
+        | "delivery.source.abandon" => Some(format!(
+            "publication:{}:{}:{}",
+            non_empty_str(data, "publication_id")?,
+            non_empty_str(data, "fence")?,
+            non_empty_str(data, "phase")?
+        )),
+        "delivery.pump.claim" | "delivery.pump.refresh" | "delivery.pump.defer" => Some(format!(
+            "intent:{}:{}",
+            non_empty_str(data, "intent_id")?,
+            non_empty_str(data, "fence")?
+        )),
+        "delivery.route.configure" => Some(format!(
+            "route-configure:{}:{}",
+            non_empty_str(data, "template_id")?,
+            non_empty_str(data, "template_version")?
+        )),
+        "delivery.route.reuse" => Some(format!(
+            "route-reuse:{}:{}:{}",
+            non_empty_str(data, "template_id")?,
+            non_empty_str(data, "template_version")?,
+            non_empty_str(data, "connector_id")?
+        )),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn validate_committed_receipt_in_tx(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    request_id: &str,
+    receipt: &Value,
+    expected_op: Option<&str>,
+    expected_work_id: &str,
+    expected_workstream_id: Option<&str>,
+    expected_snapshot_id: Option<&str>,
+    wrong_work_error: PgError,
+) -> PgResult<()> {
+    if !receipt.is_object()
+        || receipt.get("replayed") != Some(&Value::Bool(false))
+        || receipt.get("request_id").and_then(Value::as_str) != Some(request_id)
+    {
+        return Err(PgError::SourceDivergence);
+    }
+    let Some(receipt_op) = non_empty_str(receipt, "op") else {
+        return Err(PgError::SourceDivergence);
+    };
+    if let Some(op) = expected_op
+        && receipt_op != op
+    {
+        return Err(PgError::SourceDivergence);
+    }
+    let Some(receipt_work) = non_empty_str(receipt, "work_id") else {
+        return Err(PgError::SourceDivergence);
+    };
+    if receipt_work != expected_work_id {
+        return Err(wrong_work_error);
+    }
+    let Some(receipt_ws) = non_empty_str(receipt, "workstream_id") else {
+        return Err(PgError::SourceDivergence);
+    };
+    if let Some(ws) = expected_workstream_id
+        && receipt_ws != ws
+    {
+        return Err(PgError::SourceDivergence);
+    }
+    let Some(receipt_snapshot) = non_empty_str(receipt, "source_snapshot_id") else {
+        return Err(PgError::SourceDivergence);
+    };
+    if let Some(snap) = expected_snapshot_id
+        && receipt_snapshot != snap
+    {
+        return Err(PgError::SourceDivergence);
+    }
+    let Some(committed_rev) = receipt
+        .get("committed_project_revision")
+        .and_then(Value::as_str)
+        .and_then(
+            crate::workstream_command::executions::settlement::canonical_positive_receipt_version,
+        )
+    else {
+        return Err(PgError::SourceDivergence);
+    };
+    let Some(ownership_row) = tx
+        .query_opt(
+            "SELECT workstream_id
+             FROM awr_team.workstream_snapshot_ownership
+             WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND work_id=$4",
+            &[&tenant, &project, &receipt_snapshot, &receipt_work],
+        )
+        .await?
+    else {
+        return Err(PgError::SourceDivergence);
+    };
+    if ownership_row.get::<_, String>(0) != receipt_ws {
+        return Err(PgError::SourceDivergence);
+    }
+    let Some(ev) = tx
+        .query_opt(
+            "SELECT event_type, actor_id, work_id, workstream_id, payload_json::text
+             FROM awr_team.events
+             WHERE tenant_id=$1 AND project_id=$2 AND project_revision=$3 AND event_index=0",
+            &[&tenant, &project, &committed_rev],
+        )
+        .await?
+    else {
+        return Err(PgError::SourceDivergence);
+    };
+    if ev.get::<_, String>(0) != receipt_op
+        || ev.get::<_, String>(1) != auth.actor_id
+        || ev.get::<_, Option<String>>(2).as_deref() != Some(receipt_work)
+        || ev.get::<_, Option<String>>(3).as_deref() != Some(receipt_ws)
+    {
+        return Err(PgError::SourceDivergence);
+    }
+    let ev_payload_text: String = ev.get(4);
+    let ev_payload: Value =
+        serde_json::from_str(&ev_payload_text).map_err(|_| PgError::SourceDivergence)?;
+    let Some(receipt_data) = receipt.get("data") else {
+        return Err(PgError::SourceDivergence);
+    };
+    let Some(receipt_identity) = op_payload_identity(receipt_op, receipt_data) else {
+        return Err(PgError::SourceDivergence);
+    };
+    let Some(event_identity) = op_payload_identity(receipt_op, &ev_payload) else {
+        return Err(PgError::SourceDivergence);
+    };
+    if receipt_identity != event_identity {
+        return Err(PgError::SourceDivergence);
+    }
+    Ok(())
 }
 
 pub(super) async fn finish(

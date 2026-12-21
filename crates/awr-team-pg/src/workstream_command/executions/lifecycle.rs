@@ -478,6 +478,20 @@ pub(super) async fn report(
     if !matches!(r.get::<_, String>("state").as_str(), "running" | "unknown") {
         return Err(PgError::PreconditionsChanged);
     }
+    let already_settled: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                SELECT 1 FROM awr_team.execution_receipts
+                WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
+                  AND payload_json->'effects_settled' = 'true'::jsonb
+             )",
+            &[&tenant, &project, &a.execution_id],
+        )
+        .await?
+        .get(0);
+    if already_settled {
+        return Err(PgError::PreconditionsChanged);
+    }
     // Reject live caller reports from a superseded fence; stale-fence outcomes
     // must go through explicit recovery (`execution.attest` / `execution.reconcile`).
     if r.get::<_, i64>("fence") != r.get::<_, i64>("work_last_fence") {

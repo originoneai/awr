@@ -483,7 +483,8 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
                         FALSE
                     ),
                     actor_id,
-                    project_revision
+                    project_revision,
+                    event_index
              FROM awr_team.events
              WHERE tenant_id=$1 AND project_id=$2
                AND event_type='delivery.facts.ingest'
@@ -503,7 +504,9 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
     let ev_ws_id: Option<String> = erow.get(1);
     let ev_actor_id: String = erow.get(16);
     let ev_proj_rev: i64 = erow.get(17);
-    if ev_work_id.as_deref() != Some(expected_work_id)
+    let ev_index: i32 = erow.get(18);
+    if ev_index != 0
+        || ev_work_id.as_deref() != Some(expected_work_id)
         || ev_ws_id.as_deref() != Some(expected_ws_id.as_str())
         || ev_actor_id != journal_actor_id
         || journal_committed_rev.as_deref() != Some(ev_proj_rev.to_string().as_str())

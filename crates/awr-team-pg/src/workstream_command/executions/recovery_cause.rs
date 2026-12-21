@@ -173,7 +173,6 @@ pub(super) async fn available(
             .is_some_and(|v| v != &Value::Bool(false))
             || p.get("artifact_verified")
                 .is_some_and(|v| v != &Value::Bool(false))
-            || p.get("terminal_reported").is_some_and(|v| !v.is_boolean())
             || p.get("settlement_policy").is_some()
             || p.get("settlement_scope").is_some()
             || p.get("resource_proof").is_some()
@@ -188,6 +187,7 @@ pub(super) async fn available(
             || p.get("work_id").is_some()
             || p.get("execution_id").is_some()
             || p.get("workspace_settlement").is_some()
+            || p.get("previous_receipt_id").is_some_and(|v| !v.is_null())
     };
     loop {
         if !seen.insert(cur_id.clone()) {
@@ -245,6 +245,9 @@ pub(super) async fn available(
             || awr_team::request_hash(&payload).ok().as_deref() != Some(digest_str.as_str())
             || !version_ok
             || !matches!(outcome, "succeeded" | "failed" | "cancelled" | "unknown")
+            || !payload
+                .get("terminal_reported")
+                .is_none_or(|v| v == &Value::Bool(outcome != "unknown"))
             || !output_ok
             || !note_ok
             || baseline_transition::validate_stored_receipt(&payload).is_err()

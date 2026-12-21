@@ -1,6 +1,6 @@
 //! Execution intents and caller-managed admission under live authority.
 //! Preparation never dispatches. Admission is not physical effect confinement.
-pub(super) mod baseline_transition;
+pub(crate) mod baseline_transition;
 mod lifecycle;
 mod recovery;
 mod recovery_cause;
@@ -593,6 +593,20 @@ async fn cancel(
     }
     let state: String = r.get("state");
     if matches!(state.as_str(), "succeeded" | "failed" | "cancelled") {
+        return Err(PgError::PreconditionsChanged);
+    }
+    let already_settled: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                SELECT 1 FROM awr_team.execution_receipts
+                WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
+                  AND payload_json->'effects_settled' = 'true'::jsonb
+             )",
+            &[&tenant, &project, &a.execution_id],
+        )
+        .await?
+        .get(0);
+    if already_settled {
         return Err(PgError::PreconditionsChanged);
     }
     // Only an intent never exposed to a dispatcher/executor can be cancelled

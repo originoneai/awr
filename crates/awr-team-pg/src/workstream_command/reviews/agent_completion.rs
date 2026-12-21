@@ -132,6 +132,8 @@ pub(crate) async fn verify_execution_with_context(
         .ok_or(PgError::EvidenceInvalid)?;
     let mut prev_child_kind: Option<String> = None;
     let mut prev_child_version: Option<i64> = None;
+    let mut saw_caller_observation_above = false;
+    let mut saw_version_gap_above = false;
     let mut cur_kind: String = row.get(1);
     let mut cur_digest: String = row.get(2);
     let mut cur_payload: Value = payload;
@@ -219,13 +221,15 @@ pub(crate) async fn verify_execution_with_context(
                     // Mirror `executions/recovery.rs`: an unsettled reconciliation link
                     // with `scope_violation=false` can only be produced when outcome is
                     // `"unknown"` OR when outcome is `"succeeded"` with explicit
-                    // `executor_stopped=false`. A settled reconciliation ends the
-                    // execution and cannot precede a `caller_observation`.
+                    // `executor_stopped=false`. A settled reconciliation cannot precede
+                    // a `caller_observation` or any version gap.
                     match link_settled {
                         Some(true) => {
                             link_stopped_valid_when_settled
                                 && link_outcome == Some("succeeded")
                                 && prev_child_kind.as_deref() != Some("caller_observation")
+                                && !saw_caller_observation_above
+                                && !saw_version_gap_above
                         }
                         Some(false) => match link_outcome {
                             Some("unknown") => link_stopped_valid_when_unsettled,
@@ -289,6 +293,9 @@ pub(crate) async fn verify_execution_with_context(
                 {
                     return Err(PgError::EvidenceInvalid);
                 }
+                if prev_child_version.is_some_and(|cv| this_version.checked_add(1) != Some(cv)) {
+                    saw_version_gap_above = true;
+                }
                 cur_version = this_version;
             } else if cur_kind == "caller_observation" && !is_top {
                 executions::baseline_transition::validate_stored_receipt(&cur_payload)?;
@@ -330,6 +337,10 @@ pub(crate) async fn verify_execution_with_context(
                 {
                     return Err(PgError::EvidenceInvalid);
                 }
+                if prev_child_version.is_some_and(|cv| this_version.checked_add(1) != Some(cv)) {
+                    saw_version_gap_above = true;
+                }
+                saw_caller_observation_above = true;
                 cur_version = this_version;
                 if let Some(ws_decl) = cur_payload.get("workspace_settlement") {
                     if cur_payload.get("effects_settled") != Some(&Value::Bool(false))
@@ -402,7 +413,11 @@ pub(crate) async fn verify_execution_with_context(
                     true
                 })
         });
-    if root_workspace_settled && prev_child_kind.as_deref() == Some("caller_observation") {
+    if root_workspace_settled
+        && (prev_child_kind.as_deref() == Some("caller_observation")
+            || saw_caller_observation_above
+            || saw_version_gap_above)
+    {
         return Err(PgError::EvidenceInvalid);
     }
     let root_input_ok = if root_workspace_settled {

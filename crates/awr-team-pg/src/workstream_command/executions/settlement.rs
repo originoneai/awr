@@ -471,6 +471,8 @@ struct WorkspaceReceipt {
     _baseline_transition: Option<baseline_transition::BaselineTransition>,
     #[serde(default, rename = "baseline_transition_provenance")]
     _baseline_transition_provenance: Option<Value>,
+    #[serde(default, rename = "reviewed_receipt_id")]
+    _reviewed_receipt_id: Option<()>,
 }
 
 pub(crate) struct ReceiptVerifyContext<'a> {

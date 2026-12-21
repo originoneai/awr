@@ -37,63 +37,20 @@ pub(super) async fn read(
                     let text: String = row.get(0);
                     let val = serde_json::from_str::<Value>(&text)
                         .map_err(|_| PgError::SourceDivergence)?;
-                    if !val.is_object()
-                        || val.get("replayed") != Some(&Value::Bool(false))
-                        || val.get("request_id").and_then(Value::as_str) != Some(request_id)
-                    {
-                        return Err(PgError::SourceDivergence);
-                    }
-                    let Some(receipt_op) = val
-                        .get("op")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                    else {
-                        return Err(PgError::SourceDivergence);
-                    };
-                    let Some(receipt_work) = val
-                        .get("work_id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                    else {
-                        return Err(PgError::SourceDivergence);
-                    };
-                    if receipt_work != work {
-                        return Err(PgError::Forbidden);
-                    }
-                    let Some(receipt_ws) = val
-                        .get("workstream_id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                    else {
-                        return Err(PgError::SourceDivergence);
-                    };
-                    let Some(committed_rev) = val
-                        .get("committed_project_revision")
-                        .and_then(Value::as_str)
-                        .and_then(
-                            crate::workstream_command::executions::settlement::canonical_positive_receipt_version,
-                        )
-                    else {
-                        return Err(PgError::SourceDivergence);
-                    };
-                    let Some(ev) = tx
-                        .query_opt(
-                            "SELECT event_type, actor_id, work_id, workstream_id
-                             FROM awr_team.events
-                             WHERE tenant_id=$1 AND project_id=$2 AND project_revision=$3 AND event_index=0",
-                            &[&tenant, &project, &committed_rev],
-                        )
-                        .await?
-                    else {
-                        return Err(PgError::SourceDivergence);
-                    };
-                    if ev.get::<_, String>(0) != receipt_op
-                        || ev.get::<_, String>(1) != auth.actor_id
-                        || ev.get::<_, Option<String>>(2).as_deref() != Some(receipt_work)
-                        || ev.get::<_, Option<String>>(3).as_deref() != Some(receipt_ws)
-                    {
-                        return Err(PgError::SourceDivergence);
-                    }
+                    crate::delivery_sync::auth::validate_committed_receipt_in_tx(
+                        tx,
+                        tenant,
+                        project,
+                        auth,
+                        request_id,
+                        &val,
+                        None,
+                        work,
+                        None,
+                        None,
+                        PgError::Forbidden,
+                    )
+                    .await?;
                     Some(val)
                 }
                 None => None,
