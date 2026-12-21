@@ -684,6 +684,55 @@ pub(crate) fn canonical_positive_receipt_version(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|&v| v > 0)
 }
 
+/// Validate a retained `workspace_settlement` declaration on an unsettled caller
+/// receipt against the admitted settlement policy, run identity, and retained
+/// monotonic lease counter bound.
+pub(crate) fn validate_unsettled_declaration_shape(
+    run: &Row,
+    outcome: &str,
+    value: &Value,
+    max_lease_version: Option<i64>,
+) -> bool {
+    let Ok(declaration) = serde_json::from_value::<Declaration>(value.clone()) else {
+        return false;
+    };
+    if declaration.validate().is_err() {
+        return false;
+    }
+    let Ok(Some(stored)) = policy(run) else {
+        return false;
+    };
+    if run.get::<_, Option<String>>("admission_mode").as_deref() != Some("caller_managed")
+        || declaration.workspace_id != stored.workspace_id
+        || run.get::<_, Option<String>>("input_digest").as_deref()
+            != Some(declaration.input_digest.as_str())
+        || run.get::<_, Option<String>>("claim_id").as_deref()
+            != Some(declaration.claim_id.as_str())
+        || version(&declaration.expected_fence).ok() != Some(run.get::<_, i64>("fence"))
+    {
+        return false;
+    }
+    let Some(admitted) = run.get::<_, Option<i64>>("admission_lease_version") else {
+        return false;
+    };
+    let Some(declared_lease) =
+        canonical_positive_receipt_version(&declaration.expected_lease_version)
+    else {
+        return false;
+    };
+    if declared_lease < admitted
+        || max_lease_version.is_none_or(|retained| declared_lease > retained)
+    {
+        return false;
+    }
+    if outcome != "unknown"
+        && (declaration.executor_stopped.is_none() || declaration.no_external_effects.is_none())
+    {
+        return false;
+    }
+    true
+}
+
 /// Validate a retained `workspace_settlement` declaration stored on an unsettled
 /// caller report (`effects_settled = false`) against the execution's admitted
 /// settlement policy, active work contract policy, and immutable run identity.

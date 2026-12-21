@@ -4,7 +4,7 @@ pub(super) mod baseline_transition;
 mod lifecycle;
 mod recovery;
 mod recovery_cause;
-pub(super) mod settlement;
+pub(crate) mod settlement;
 use super::*;
 use tokio_postgres::Row;
 
@@ -149,7 +149,7 @@ impl Action {
 
 // The remote coordinator can validate portable lexical scope, not inspect the
 // executor's filesystem. Reject aliases instead of claiming physical confinement.
-fn canonical_path(p: &str) -> bool {
+pub(crate) fn canonical_path(p: &str) -> bool {
     !p.is_empty()
         && p.len() <= 4096
         && !p.chars().any(char::is_control)

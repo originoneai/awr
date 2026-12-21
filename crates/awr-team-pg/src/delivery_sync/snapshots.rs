@@ -614,7 +614,15 @@ impl DeliverySyncStore {
                             head_generation: Some(head_generation),
                             require_applied: true,
                             allow_string_recorded_at: false,
-                        });
+                        }) && inbox::validate_inbox_receipt_batch_in_tx(
+                            tx,
+                            tenant,
+                            project,
+                            &inbox_id,
+                            work,
+                            &receipt_text,
+                        )
+                        .await?;
                     let envelope_valid = envelope.validate().is_ok()
                         && fact_binding_valid
                         && selected

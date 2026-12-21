@@ -35,10 +35,12 @@ pub(super) async fn read(
             let receipt = match row {
                 Some(row) => {
                     let text: String = row.get(0);
-                    Some(
-                        serde_json::from_str::<Value>(&text)
-                            .map_err(|_| PgError::SourceDivergence)?,
-                    )
+                    let val = serde_json::from_str::<Value>(&text)
+                        .map_err(|_| PgError::SourceDivergence)?;
+                    if !val.is_object() || val.get("replayed") != Some(&Value::Bool(false)) {
+                        return Err(PgError::SourceDivergence);
+                    }
+                    Some(val)
                 }
                 None => None,
             };

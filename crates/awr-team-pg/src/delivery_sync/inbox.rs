@@ -226,22 +226,56 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
     }
     let persisted_rows = tx
         .query(
-            "SELECT id,COALESCE(envelope_json->'record'->>'kind','')
+            "SELECT id,slot,envelope_json::text
              FROM awr_team.delivery_facts
              WHERE tenant_id=$1 AND project_id=$2 AND inbox_id=$3",
             &[&tenant, &project, &inbox_id],
         )
         .await?;
     let mut persisted_ids = BTreeSet::new();
+    let mut listed_obs_refs = BTreeSet::new();
+    let mut unlisted_rows = Vec::new();
+    let mut proof_count = 0usize;
     for row in persisted_rows {
         let fid: String = row.get(0);
-        let kind: String = row.get(1);
-        if !receipt_ids.contains(&fid) && kind != "integration_content_proof" {
-            return Ok(false);
+        let fslot: String = row.get(1);
+        let env_text: String = row.get(2);
+        if receipt_ids.contains(&fid) {
+            if let Ok(env) = serde_json::from_str::<DeliveryEnvelope>(&env_text) {
+                match env.record {
+                    DeliveryRecord::IntegrationObservation(obs) => {
+                        listed_obs_refs.insert(obs.external_reference);
+                    }
+                    DeliveryRecord::IntegrationContentProof(_) => {
+                        proof_count += 1;
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            unlisted_rows.push((fslot, env_text));
         }
         persisted_ids.insert(fid);
     }
     if !receipt_ids.is_subset(&persisted_ids) {
+        return Ok(false);
+    }
+    for (fslot, env_text) in unlisted_rows {
+        let Ok(env) = serde_json::from_str::<DeliveryEnvelope>(&env_text) else {
+            return Ok(false);
+        };
+        if env.validate().is_err() || slot(&env.record).ok().as_deref() != Some(fslot.as_str()) {
+            return Ok(false);
+        }
+        let DeliveryRecord::IntegrationContentProof(proof) = env.record else {
+            return Ok(false);
+        };
+        if listed_obs_refs.contains(&proof.observation_reference) {
+            return Ok(false);
+        }
+        proof_count += 1;
+    }
+    if proof_count > 32 {
         return Ok(false);
     }
     let journal_rows = tx
@@ -249,24 +283,24 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
             "SELECT result_json->>'work_id',result_json#>'{data,observation_receipt,fact_ids}'
              FROM awr_team.delivery_sync_requests
              WHERE tenant_id=$1 AND project_id=$2
+               AND jsonb_typeof(result_json)='object'
                AND result_json->>'op'='delivery.facts.ingest'
+               AND result_json->'replayed'='false'::jsonb
                AND result_json#>>'{data,observation_receipt,receipt_id}'=$3
-               AND result_json#>>'{data,event_replayed}'='false'
+               AND result_json#>'{data,event_replayed}'='false'::jsonb
              LIMIT 2",
             &[&tenant, &project, &inbox_id],
         )
         .await?;
-    if !journal_rows.is_empty() {
-        if journal_rows.len() != 1 {
-            return Ok(false);
-        }
-        let journal_work_id: Option<String> = journal_rows[0].get(0);
-        let journal_fact_ids: Option<Value> = journal_rows[0].get(1);
-        if journal_work_id.as_deref() != Some(expected_work_id)
-            || journal_fact_ids.as_ref() != receipt.get("fact_ids")
-        {
-            return Ok(false);
-        }
+    if journal_rows.len() != 1 {
+        return Ok(false);
+    }
+    let journal_work_id: Option<String> = journal_rows[0].get(0);
+    let journal_fact_ids: Option<Value> = journal_rows[0].get(1);
+    if journal_work_id.as_deref() != Some(expected_work_id)
+        || journal_fact_ids.as_ref() != receipt.get("fact_ids")
+    {
+        return Ok(false);
     }
     let event_rows = tx
         .query(
@@ -274,23 +308,22 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
              FROM awr_team.events
              WHERE tenant_id=$1 AND project_id=$2
                AND event_type='delivery.facts.ingest'
+               AND jsonb_typeof(payload_json)='object'
                AND payload_json#>>'{observation_receipt,receipt_id}'=$3
-               AND payload_json#>>'{event_replayed}'='false'
+               AND payload_json->'event_replayed'='false'::jsonb
              LIMIT 2",
             &[&tenant, &project, &inbox_id],
         )
         .await?;
-    if !event_rows.is_empty() {
-        if event_rows.len() != 1 {
-            return Ok(false);
-        }
-        let ev_work_id: Option<String> = event_rows[0].get(0);
-        let ev_fact_ids: Option<Value> = event_rows[0].get(1);
-        if ev_work_id.as_deref() != Some(expected_work_id)
-            || ev_fact_ids.as_ref() != receipt.get("fact_ids")
-        {
-            return Ok(false);
-        }
+    if event_rows.len() != 1 {
+        return Ok(false);
+    }
+    let ev_work_id: Option<String> = event_rows[0].get(0);
+    let ev_fact_ids: Option<Value> = event_rows[0].get(1);
+    if ev_work_id.as_deref() != Some(expected_work_id)
+        || ev_fact_ids.as_ref() != receipt.get("fact_ids")
+    {
+        return Ok(false);
     }
     Ok(true)
 }
@@ -500,6 +533,18 @@ impl DeliverySyncStore {
             let existing_insp_snap: String = row.get(9);
             let receipt: Value =
                 serde_json::from_str(&receipt_text).map_err(|_| PgError::SourceDivergence)?;
+            if !validate_inbox_receipt_batch_in_tx(
+                &tx,
+                tenant,
+                project,
+                &existing_inbox_id,
+                &set.work_id,
+                &receipt_text,
+            )
+            .await?
+            {
+                return Err(PgError::SourceDivergence);
+            }
             let fact_rows = tx
                 .query(
                     "SELECT id,slot,envelope_json::text FROM awr_team.delivery_facts
@@ -521,36 +566,23 @@ impl DeliverySyncStore {
                 .and_then(Value::as_u64)
                 .filter(|&ms| ms > 0)
                 .ok_or(PgError::SourceDivergence)?;
-            let notif_rows = tx
-                .query(
-                    "SELECT id,work_id FROM awr_team.delivery_notifications
-                     WHERE tenant_id=$1 AND project_id=$2 AND inbox_id=$3
-                     ORDER BY id LIMIT 2",
-                    &[&tenant, &project, &existing_inbox_id],
-                )
-                .await?;
-            let notification_id =
-                if notif_rows.len() == 1 && notif_rows[0].get::<_, String>(1) == set.work_id {
-                    Some(notif_rows[0].get::<_, String>(0))
-                } else {
-                    None
-                };
+            let listed_ids: BTreeSet<&str> = receipt_fact_ids.iter().copied().collect();
             if existing_insp_id != request.inspection_id
                 || !matches!(existing_state.as_str(), "applied" | "superseded")
-                || notification_id.is_none()
-                || receipt.get("notification_id").and_then(Value::as_str)
-                    != notification_id.as_deref()
-                || receipt.get("acceptance_ready") != Some(&Value::Bool(false))
-                || receipt.get("source_synchronized") != Some(&Value::Bool(false))
-                || fact_rows.is_empty()
-                || fact_rows.len() != request.records.len()
-                || receipt_fact_ids.len() != fact_rows.len()
+                || receipt_fact_ids.is_empty()
+                || receipt_fact_ids.len() != request.records.len()
+                || listed_ids.len() != receipt_fact_ids.len()
             {
                 return Err(PgError::SourceDivergence);
             }
-            let mut stored_by_id = std::collections::HashMap::with_capacity(fact_rows.len());
+            let mut stored_by_id = std::collections::HashMap::with_capacity(receipt_fact_ids.len());
             for frow in fact_rows {
                 let fid: String = frow.get(0);
+                if !listed_ids.contains(fid.as_str()) {
+                    // Valid nonmatching supplemental proofs were already verified by
+                    // `validate_inbox_receipt_batch_in_tx` above.
+                    continue;
+                }
                 let fslot: String = frow.get(1);
                 let fenv_text: String = frow.get(2);
                 let fenv: DeliveryEnvelope =

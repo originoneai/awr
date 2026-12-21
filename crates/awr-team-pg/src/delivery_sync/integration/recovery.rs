@@ -391,6 +391,81 @@ pub(crate) async fn validate_intent_db_invariants_in_tx(
     request: &awr_team::delivery::IntegrationRequest,
     eligibility_json: &Value,
 ) -> PgResult<bool> {
+    Box::pin(validate_intent_db_invariants_core(
+        tx,
+        tenant,
+        project,
+        intent_id,
+        work_id,
+        connector_id,
+        state,
+        dispatched,
+        dispatch_receipt,
+        confirmation_fact_id,
+        prepare,
+        request,
+        eligibility_json,
+        true,
+    ))
+    .await
+}
+
+/// Same database-backed invariant check as `validate_intent_db_invariants_in_tx`,
+/// except historical inspection skips live rewritten-content proof resolution so
+/// callers can still view the stored envelope while `integration_summary_in_tx`
+/// reports `current_binding: false`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn validate_intent_db_invariants_for_inspection_in_tx(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    intent_id: &str,
+    work_id: &str,
+    connector_id: &str,
+    state: &str,
+    dispatched: bool,
+    dispatch_receipt: Option<&Value>,
+    confirmation_fact_id: Option<&str>,
+    prepare: &PrepareDeliveryIntegration,
+    request: &awr_team::delivery::IntegrationRequest,
+    eligibility_json: &Value,
+) -> PgResult<bool> {
+    Box::pin(validate_intent_db_invariants_core(
+        tx,
+        tenant,
+        project,
+        intent_id,
+        work_id,
+        connector_id,
+        state,
+        dispatched,
+        dispatch_receipt,
+        confirmation_fact_id,
+        prepare,
+        request,
+        eligibility_json,
+        false,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn validate_intent_db_invariants_core(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    intent_id: &str,
+    work_id: &str,
+    connector_id: &str,
+    state: &str,
+    dispatched: bool,
+    dispatch_receipt: Option<&Value>,
+    confirmation_fact_id: Option<&str>,
+    prepare: &PrepareDeliveryIntegration,
+    request: &awr_team::delivery::IntegrationRequest,
+    eligibility_json: &Value,
+    require_content_proof: bool,
+) -> PgResult<bool> {
     // 1. Durable dispatch journal parity.
     let journal_rows = tx
         .query(
@@ -488,7 +563,7 @@ pub(crate) async fn validate_intent_db_invariants_in_tx(
                         x.id,x.connector_id,x.generation,x.binding_digest,
                         x.selection_version,x.source_snapshot_id,
                         COALESCE(x.created_at >= d.dispatched_at AND i.recorded_at >= d.dispatched_at, FALSE),
-                        c.fact_source,c.work_id,c.workstream_id
+                        c.fact_source,c.work_id,c.workstream_id,x.connector_version
                  FROM awr_team.delivery_facts f
                  JOIN awr_team.delivery_inbox i
                    ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
@@ -523,6 +598,7 @@ pub(crate) async fn validate_intent_db_invariants_in_tx(
         let cf_conn_source: String = cf_row.get(15);
         let cf_conn_work: String = cf_row.get(16);
         let cf_conn_ws: String = cf_row.get(17);
+        let cf_insp_conn_ver: i64 = cf_row.get(18);
         let Ok(env) = serde_json::from_str::<DeliveryEnvelope>(&env_text) else {
             return Ok(false);
         };
@@ -583,6 +659,30 @@ pub(crate) async fn validate_intent_db_invariants_in_tx(
         };
         if state != expected_state {
             return Ok(false);
+        }
+        if require_content_proof && obs.outcome == IntegrationOutcome::Applied {
+            let Ok(original_connector_version) = version(&prepare.connector_version) else {
+                return Ok(false);
+            };
+            match Box::pin(content::resolve(
+                tx,
+                tenant,
+                project,
+                content::ConfirmationBinding {
+                    inbox_id: &cf_inbox_id,
+                    original_connector_version,
+                    observed_connector_version: cf_insp_conn_ver,
+                    observation: obs,
+                },
+            ))
+            .await
+            {
+                Ok(_) => {}
+                Err(PgError::EvidenceInvalid | PgError::Forbidden | PgError::SourceDivergence) => {
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
     // 3. Pinned verification facts + pre-dispatch causal order.

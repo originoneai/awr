@@ -2661,7 +2661,16 @@ async fn project_verified_detailed(
                     require_applied: true,
                     allow_string_recorded_at: true,
                 },
-            );
+            )
+                && crate::delivery_sync::inbox::validate_inbox_receipt_batch_in_tx(
+                    tx,
+                    tenant_id,
+                    project_id,
+                    &inbox_id,
+                    work_id,
+                    &receipt_text,
+                )
+                .await?;
             if connector_current
                 && run.binding.contract_hash == contract_hash
                 && selection_current
@@ -4787,6 +4796,15 @@ async fn project_merged(
                             allow_string_recorded_at: false,
                         },
                     )
+                    || !crate::delivery_sync::inbox::validate_inbox_receipt_batch_in_tx(
+                        tx,
+                        tenant_id,
+                        project_id,
+                        &inbox_id,
+                        work_id,
+                        &receipt_text,
+                    )
+                    .await?
                 {
                     continue;
                 }

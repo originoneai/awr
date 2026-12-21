@@ -1662,21 +1662,23 @@ impl DeliverySyncStore {
             &eligibility_json,
             &eligibility_digest,
             dispatch_receipt.as_ref(),
-        ) || !Box::pin(recovery::validate_intent_db_invariants_in_tx(
-            tx,
-            tenant,
-            project,
-            id,
-            work,
-            &connector_id,
-            &state,
-            dispatched_at.is_some(),
-            dispatch_receipt.as_ref(),
-            confirmation_fact_id.as_deref(),
-            &prepare,
-            &request,
-            &eligibility_json,
-        ))
+        ) || !Box::pin(
+            recovery::validate_intent_db_invariants_for_inspection_in_tx(
+                tx,
+                tenant,
+                project,
+                id,
+                work,
+                &connector_id,
+                &state,
+                dispatched_at.is_some(),
+                dispatch_receipt.as_ref(),
+                confirmation_fact_id.as_deref(),
+                &prepare,
+                &request,
+                &eligibility_json,
+            ),
+        )
         .await?
         {
             return Err(PgError::SourceDivergence);

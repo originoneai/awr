@@ -141,14 +141,14 @@ impl Intent {
         let current: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM awr_team.delivery_connectors c
             JOIN awr_team.delivery_selections s ON (s.tenant_id,s.project_id,s.work_id)=(c.tenant_id,c.project_id,c.work_id)
             JOIN awr_team.work_runtime w ON (w.tenant_id,w.project_id,w.scope_id,w.work_id)=(s.tenant_id,s.project_id,s.scope_id,s.work_id)
-            JOIN awr_team.delivery_notifications n ON (n.tenant_id,n.project_id,n.id)=(c.tenant_id,c.project_id,$3)
-            WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.id=$4 AND c.enabled
+            JOIN awr_team.delivery_notifications n ON (n.tenant_id,n.project_id,n.id,n.work_id)=(c.tenant_id,c.project_id,$3,c.work_id)
+            WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.id=$4 AND c.work_id=$12 AND c.enabled
             AND c.version=$5 AND c.inspection_generation=$6 AND c.coordinator_epoch=$7
             AND s.binding_digest=$8 AND s.selection_version=$9 AND s.source_snapshot_id=$10
             AND s.ownership_version=$11 AND w.last_fence=s.fence AND n.state IN ('pending','delivered'))",
             &[&tenant,&project,&self.notification,&self.connector,&self.connector_version,&self.generation,
               &self.set.coordinator_epoch,&self.candidate,&self.selection,&self.set.source_snapshot_id,
-              &version(&self.set.ownership_version)?]).await?.get(0);
+              &version(&self.set.ownership_version)?,&self.set.work_id]).await?.get(0);
         Ok(current)
     }
 
@@ -664,8 +664,8 @@ impl DeliverySyncStore {
         let changed = tx
             .execute(
                 "UPDATE awr_team.delivery_notifications SET state='delivered'
-            WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND state='pending'",
-                &[&tenant, &project, &intent.notification],
+            WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND work_id=$4 AND state='pending'",
+                &[&tenant, &project, &intent.notification, &intent.set.work_id],
             )
             .await?;
         if changed != 1 {

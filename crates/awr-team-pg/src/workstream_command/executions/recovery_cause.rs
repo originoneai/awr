@@ -102,7 +102,10 @@ pub(super) async fn available(
             .get::<_, Option<String>>("recovery_receipt_id")
             .as_deref()
             != latest["receipt_id"].as_str()
-        || latest["receipt_kind"] != "caller_asserted"
+        || !matches!(
+            latest["receipt_kind"].as_str(),
+            Some("caller_asserted" | "caller_observation")
+        )
         || awr_team::request_hash(payload).ok().as_deref() != latest["digest"].as_str()
         || payload["scope_violation"] != false
         || payload["client_id"] != auth.client_id

@@ -530,12 +530,28 @@ pub(super) async fn report(
             exceeded,
         )
         .await?;
+    let prior_receipt = recovery::latest_receipt(tx, tenant, project, &a.execution_id).await?;
+    let (receipt_kind, reviewed_receipt_id) = match prior_receipt.as_ref() {
+        Some(latest) => (
+            "caller_observation",
+            Some(
+                latest["receipt_id"]
+                    .as_str()
+                    .ok_or(PgError::SourceDivergence)?
+                    .to_owned(),
+            ),
+        ),
+        None => ("caller_asserted", None),
+    };
     let id = crate::tx::new_id();
     let mut payload = json!({"outcome":a.outcome,"output_digest":a.output_digest,"observed_paths":a.observed_paths,
         "note":a.note,"client_id":auth.client_id,"session_id":a.session_id,
         "workstream_id":command.workstream_id,"ownership_version":ownership.to_string(),
         "execution_version":a.expected_execution_version,"coordinator_epoch":auth.epoch,
         "contract_hash":r.get::<_,String>("contract_hash"),"scope_violation":exceeded});
+    if let Some(reviewed_id) = reviewed_receipt_id {
+        payload["reviewed_receipt_id"] = json!(reviewed_id);
+    }
     let baseline_transition_provenance = a.baseline_transition.as_ref().map(|transition| {
         payload["baseline_transition"] = json!(transition);
         let provenance = baseline_transition::provenance_descriptor();
@@ -602,13 +618,13 @@ pub(super) async fn report(
     }
     let hash = awr_team::request_hash(&payload).map_err(|_| invalid())?;
     tx.execute("INSERT INTO awr_team.execution_receipts(tenant_id,project_id,id,execution_id,reporter_actor_id,receipt_kind,digest,payload_json)
-        VALUES($1,$2,$3,$4,$5,'caller_asserted',$6,$7)",
-        &[&tenant,&project,&id,&a.execution_id,&auth.actor_id,&hash,&payload]).await?;
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+        &[&tenant,&project,&id,&a.execution_id,&auth.actor_id,&receipt_kind,&hash,&payload]).await?;
     if attributable {
         recovery_cause::attribute(tx, tenant, project, &r, &id).await?;
     }
     let mut response = json!({"execution_id":a.execution_id,"execution_version":(r.get::<_,i64>("execution_version")+1).to_string(),
-        "session_id":a.session_id,"state":next,"receipt_id":id,"receipt_kind":"caller_asserted",
+        "session_id":a.session_id,"state":next,"receipt_id":id,"receipt_kind":receipt_kind,
         "reported_outcome":a.outcome,"scope_violation":exceeded,"recovery_blocked":!effects_settled,
         "terminal_reported":terminal_reported,"artifact_verified":false,"effects_settled":effects_settled,
         "settlement_scope":if effects_settled {Some("admitted_workspace_paths")} else {None},

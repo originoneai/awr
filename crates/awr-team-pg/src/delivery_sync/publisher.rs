@@ -304,6 +304,15 @@ async fn current_note(
                 require_applied: true,
                 allow_string_recorded_at: false,
             })
+            || !inbox::validate_inbox_receipt_batch_in_tx(
+                tx,
+                tenant,
+                project,
+                &inbox_id,
+                &set.work_id,
+                &receipt_text,
+            )
+            .await?
         {
             continue;
         }

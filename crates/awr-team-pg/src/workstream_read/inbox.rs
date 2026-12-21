@@ -291,6 +291,15 @@ pub(super) async fn facts(
                             allow_string_recorded_at: false,
                         },
                     )
+                    && crate::delivery_sync::inbox::validate_inbox_receipt_batch_in_tx(
+                        tx,
+                        tenant,
+                        project,
+                        &inbox_id,
+                        work,
+                        &receipt_text,
+                    )
+                    .await?
                     && let DeliveryRecord::Verification(r) = envelope.record
                 {
                     checks.push(json!({"check":r.check,"run_id":r.run_id,"outcome":r.outcome}));
