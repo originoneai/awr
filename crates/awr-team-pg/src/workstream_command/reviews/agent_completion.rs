@@ -150,9 +150,14 @@ pub(crate) async fn verify_execution_with_context(
                     None => false,
                 }
             };
+            let link_note_ok = cur_payload
+                .get("note")
+                .and_then(Value::as_str)
+                .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'));
             if cur_kind != "reconcile"
                 || awr_team::request_hash(&cur_payload).map_err(|_| PgError::EvidenceInvalid)?
                     != cur_digest
+                || !link_note_ok
                 || !link_settlement_and_outcome_valid
                 || cur_payload["scope_violation"] != false
                 || cur_payload["input_digest"].as_str() != expected_input.as_deref()
@@ -320,11 +325,40 @@ pub(crate) async fn verify_execution_with_context(
         ))
         .await?;
     } else {
-        let requires_workspace_declaration =
+        let mut requires_workspace_declaration =
             exec.get::<_, Option<String>>("admission_mode").as_deref() == Some("caller_managed")
                 && executions::settlement::policy(exec)
                     .map_err(|_| PgError::EvidenceInvalid)?
                     .is_some();
+        if !requires_workspace_declaration {
+            let contract_row = tx
+                .query_opt(
+                    "SELECT c.contract_json::text
+                     FROM awr_team.work_contracts c
+                     JOIN awr_team.projects p
+                       ON p.tenant_id = c.tenant_id AND p.id = c.project_id
+                     WHERE c.tenant_id = $1 AND c.project_id = $2
+                       AND c.scope_id = 'main' AND c.work_id = $3 AND c.contract_hash = $4
+                     ORDER BY (c.snapshot_id = p.active_snapshot_id) DESC, c.snapshot_id DESC
+                     LIMIT 1",
+                    &[&tenant, &project, &ctx.work_id, &ctx.contract_hash],
+                )
+                .await?;
+            let Some(contract_row) = contract_row else {
+                return Err(PgError::EvidenceInvalid);
+            };
+            let contract_text: String = contract_row.get(0);
+            let contract: awr_team::WorkContract =
+                serde_json::from_str(&contract_text).map_err(|_| PgError::EvidenceInvalid)?;
+            if contract.work_id.as_str() != ctx.work_id
+                || contract.hash().map_err(|_| PgError::EvidenceInvalid)? != ctx.contract_hash
+            {
+                return Err(PgError::EvidenceInvalid);
+            }
+            if contract.execution_settlement.is_some() {
+                requires_workspace_declaration = true;
+            }
+        }
         if requires_workspace_declaration
             || report
                 .get("terminal_reported")

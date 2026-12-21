@@ -1,7 +1,7 @@
 //! Current actionable conditions, projected from durable facts without a second ledger.
 use super::*;
 use awr_team::Action;
-use awr_team::delivery::{DeliveryCandidate, DeliveryEnvelope, DeliveryRecord};
+use awr_team::delivery::{DeliveryEnvelope, DeliveryRecord};
 
 mod routing;
 
@@ -114,7 +114,7 @@ pub(super) async fn facts(
         });
     let selected = tx.query_opt("SELECT s.binding_digest,c.body_json::text,s.selection_version,
         s.ownership_version=$4 AND w.last_fence=s.fence AND cl.coordinator_epoch=$5,
-        s.source_snapshot_id
+        s.source_snapshot_id,c.work_id,c.candidate_id,c.candidate_version
         FROM awr_team.delivery_selections s JOIN awr_team.delivery_candidates c
           USING(tenant_id,project_id,binding_digest)
         JOIN awr_team.work_runtime w ON (w.tenant_id,w.project_id,w.scope_id,w.work_id)=(s.tenant_id,s.project_id,s.scope_id,s.work_id)
@@ -124,17 +124,13 @@ pub(super) async fn facts(
     if let Some(s) = selected {
         let digest: String = s.get(0);
         let body_text: String = s.get(1);
-        let candidate: DeliveryCandidate =
-            serde_json::from_str(&body_text).map_err(|_| PgError::SourceDivergence)?;
-        if DeliveryRecord::Candidate(candidate.clone())
-            .validate()
-            .is_err()
-            || candidate
-                .binding
-                .digest()
-                .map_err(|_| PgError::SourceDivergence)?
-                != digest
-            || candidate.binding.work_id.as_str() != work
+        let cand_work: String = s.get(5);
+        let cand_id: String = s.get(6);
+        let cand_ver: String = s.get(7);
+        let candidate = crate::delivery_sync::inbox::validate_candidate_row(
+            &cand_work, &cand_id, &cand_ver, &digest, &body_text,
+        )?;
+        if cand_work != work
             || candidate.binding.tenant_id.as_str() != tenant
             || candidate.binding.project_id.as_str() != project
             || candidate.binding.scope_id.as_str() != "main"
@@ -222,7 +218,8 @@ pub(super) async fn facts(
                     f.id, h.slot, h.connector_id, h.generation,
                     i.id, i.connector_id, i.state, i.receipt_json::text,
                     x.id, x.connector_id, x.generation, x.binding_digest,
-                    x.selection_version, x.source_snapshot_id
+                    x.selection_version, x.source_snapshot_id,
+                    i.event_id, i.input_digest
                 FROM awr_team.delivery_fact_heads h
                 JOIN awr_team.delivery_facts f ON (f.tenant_id,f.project_id,f.id)=(h.tenant_id,h.project_id,h.fact_id)
                 JOIN awr_team.delivery_inbox i ON (i.tenant_id,i.project_id,i.id)=(f.tenant_id,f.project_id,f.inbox_id)
@@ -233,9 +230,10 @@ pub(super) async fn facts(
                   AND x.binding_digest=$4
                   AND x.selection_version=$5 AND x.source_snapshot_id=$6 AND x.ownership_version=$7
                   AND x.coordinator_epoch=$8 AND c.version=x.connector_version AND c.enabled
+                  AND c.work_id=h.work_id AND c.workstream_id=$9
                   AND c.coordinator_epoch=x.coordinator_epoch
                 ORDER BY h.connector_id,h.slot LIMIT 33",
-                &[&tenant,&project,&work,&digest,&version,&bound_snapshot,&ownership,&auth.epoch]).await?;
+                &[&tenant,&project,&work,&digest,&version,&bound_snapshot,&ownership,&auth.epoch,&binding.workstream_id.to_string()]).await?;
             data["facts_truncated"] = json!(rows.len() > 32);
             let mut checks = Vec::new();
             for row in rows.iter().take(32) {
@@ -256,6 +254,8 @@ pub(super) async fn facts(
                 let insp_digest: String = row.get(14);
                 let insp_sel_ver: i64 = row.get(15);
                 let insp_snap: String = row.get(16);
+                let inbox_event_id: String = row.get(17);
+                let inbox_input_digest: String = row.get(18);
                 let envelope: DeliveryEnvelope =
                     serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
                 if envelope
@@ -270,6 +270,8 @@ pub(super) async fn facts(
                         &crate::delivery_sync::inbox::InboxFactValidation {
                             inbox_id: &inbox_id,
                             inbox_connector_id: &inbox_conn,
+                            inbox_event_id: &inbox_event_id,
+                            inbox_input_digest: &inbox_input_digest,
                             inbox_state: &inbox_state,
                             inspection_id: &insp_id,
                             inspection_connector_id: &insp_conn,
@@ -286,6 +288,7 @@ pub(super) async fn facts(
                             head_slot: Some(&head_slot),
                             head_generation: Some(head_gen),
                             require_applied: true,
+                            allow_string_recorded_at: false,
                         },
                     )
                     && let DeliveryRecord::Verification(r) = envelope.record

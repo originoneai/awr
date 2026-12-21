@@ -323,6 +323,40 @@ pub(super) async fn require_settled(
             {
                 return Err(PgError::RecoveryBlocked);
             }
+        } else if run.get::<_, bool>("workspace_effects_settled")
+            || run
+                .get::<_, Option<Value>>("settlement_policy_json")
+                .is_some()
+        {
+            if !Box::pin(contract_settlement_policy_matches(
+                tx, tenant, project, &run,
+            ))
+            .await?
+            {
+                return Err(PgError::RecoveryBlocked);
+            }
+            if run.get::<_, bool>("workspace_effects_settled") {
+                let stored_policy = run.get::<_, Option<Value>>("settlement_policy_json");
+                let caller_rows = tx
+                    .query(
+                        "SELECT payload_json::text FROM awr_team.execution_receipts
+                         WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
+                           AND receipt_kind='caller_asserted'",
+                        &[&tenant, &project, &run.get::<_, String>("id")],
+                    )
+                    .await?;
+                for crow in caller_rows {
+                    let ctext: String = crow.get(0);
+                    let Ok(cpayload) = serde_json::from_str::<Value>(&ctext) else {
+                        return Err(PgError::RecoveryBlocked);
+                    };
+                    if let Some(cpol) = cpayload.get("settlement_policy")
+                        && Some(cpol) != stored_policy.as_ref()
+                    {
+                        return Err(PgError::RecoveryBlocked);
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -438,12 +472,11 @@ fn bound_terminal_receipt(run: &Row, payload: &Value, kind: &str) -> bool {
     }
 }
 
-async fn workspace_resources_match(
+async fn contract_settlement_policy_matches(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,
     run: &Row,
-    payload: &Value,
 ) -> PgResult<bool> {
     let Some(policy_val) = run.get::<_, Option<Value>>("settlement_policy_json") else {
         return Ok(false);
@@ -478,10 +511,19 @@ async fn workspace_resources_match(
     let Ok(contract) = serde_json::from_str::<awr_team::WorkContract>(&contract_text) else {
         return Ok(false);
     };
-    if contract.work_id.as_str() != work_id
-        || contract.hash().ok().as_deref() != Some(contract_hash.as_str())
-        || contract.execution_settlement.as_ref() != Some(&stored_policy)
-    {
+    Ok(contract.work_id.as_str() == work_id
+        && contract.hash().ok().as_deref() == Some(contract_hash.as_str())
+        && contract.execution_settlement.as_ref() == Some(&stored_policy))
+}
+
+async fn workspace_resources_match(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    run: &Row,
+    payload: &Value,
+) -> PgResult<bool> {
+    if !Box::pin(contract_settlement_policy_matches(tx, tenant, project, run)).await? {
         return Ok(false);
     }
     let rows = tx.query(

@@ -13,9 +13,37 @@ pub(crate) fn is_hex_sha256(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+pub(crate) fn validate_candidate_row(
+    work_id: &str,
+    candidate_id: &str,
+    candidate_version: &str,
+    binding_digest: &str,
+    body_text: &str,
+) -> PgResult<DeliveryCandidate> {
+    let candidate: DeliveryCandidate =
+        serde_json::from_str(body_text).map_err(|_| PgError::SourceDivergence)?;
+    if DeliveryRecord::Candidate(candidate.clone())
+        .validate()
+        .is_err()
+        || candidate
+            .binding
+            .digest()
+            .map_err(|_| PgError::SourceDivergence)?
+            != binding_digest
+        || candidate.binding.work_id.as_str() != work_id
+        || candidate.binding.candidate_id.as_str() != candidate_id
+        || candidate.binding.candidate_version != candidate_version
+    {
+        return Err(PgError::SourceDivergence);
+    }
+    Ok(candidate)
+}
+
 pub(crate) struct InboxFactValidation<'a> {
     pub inbox_id: &'a str,
     pub inbox_connector_id: &'a str,
+    pub inbox_event_id: &'a str,
+    pub inbox_input_digest: &'a str,
     pub inbox_state: &'a str,
     pub inspection_id: &'a str,
     pub inspection_connector_id: &'a str,
@@ -32,13 +60,15 @@ pub(crate) struct InboxFactValidation<'a> {
     pub head_slot: Option<&'a str>,
     pub head_generation: Option<i64>,
     pub require_applied: bool,
+    pub allow_string_recorded_at: bool,
 }
 
 /// Shared consistency validator for a persisted `delivery_facts` row joined to
 /// its `delivery_inbox`, `delivery_inspections`, and optional `delivery_fact_heads`
 /// coordinates: verifies connector identity parity, head generation/slot parity,
 /// canonical typed record slot, provenance source, and original inbox observation
-/// receipt integrity (including membership of `fact_id` in `receipt.fact_ids`).
+/// receipt integrity (event/input identity, positive timestamp, and well-formed
+/// unique `fact_ids` containing `fact_id`).
 pub(crate) fn validate_inbox_fact(b: &InboxFactValidation<'_>) -> bool {
     if b.require_applied && b.inbox_state != "applied" {
         return false;
@@ -88,6 +118,8 @@ pub(crate) fn validate_inbox_fact(b: &InboxFactValidation<'_>) -> bool {
     let sel_str = b.inspection_selection_version.to_string();
     if receipt.get("receipt_id").and_then(Value::as_str) != Some(b.inbox_id)
         || receipt.get("connector_id").and_then(Value::as_str) != Some(b.inbox_connector_id)
+        || receipt.get("event_id").and_then(Value::as_str) != Some(b.inbox_event_id)
+        || receipt.get("input_digest").and_then(Value::as_str) != Some(b.inbox_input_digest)
         || receipt.get("inspection_id").and_then(Value::as_str) != Some(b.inspection_id)
         || receipt.get("generation").and_then(Value::as_str) != Some(gen_str.as_str())
         || receipt.get("candidate_digest").and_then(Value::as_str)
@@ -99,6 +131,17 @@ pub(crate) fn validate_inbox_fact(b: &InboxFactValidation<'_>) -> bool {
     {
         return false;
     }
+    let recorded_ms_valid = match receipt.get("recorded_at_unix_ms") {
+        Some(v) if v.as_u64().is_some_and(|ms| ms > 0) => true,
+        Some(v) if b.allow_string_recorded_at => v
+            .as_str()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .is_some_and(|ms| ms > 0),
+        _ => false,
+    };
+    if !recorded_ms_valid {
+        return false;
+    }
     if let Some(expected_source) = b.expected_fact_source
         && receipt.get("fact_source").and_then(Value::as_str) != Some(expected_source)
     {
@@ -107,7 +150,16 @@ pub(crate) fn validate_inbox_fact(b: &InboxFactValidation<'_>) -> bool {
     let Some(fact_ids) = receipt.get("fact_ids").and_then(Value::as_array) else {
         return false;
     };
-    fact_ids.iter().any(|id| id.as_str() == Some(b.fact_id))
+    let mut seen_fact_ids = BTreeSet::new();
+    for item in fact_ids {
+        let Some(fid) = item.as_str() else {
+            return false;
+        };
+        if fid.trim().is_empty() || !seen_fact_ids.insert(fid) {
+            return false;
+        }
+    }
+    seen_fact_ids.contains(b.fact_id)
 }
 
 fn slot(record: &DeliveryRecord) -> PgResult<String> {
@@ -224,7 +276,8 @@ impl DeliverySyncStore {
             .query_opt(
                 "SELECT x.connector_version,x.generation,x.binding_digest,x.source_snapshot_id,
             x.ownership_version,x.coordinator_epoch,x.actor_id,x.client_id,x.authority_binding,
-            x.expires_at>clock_timestamp(),c.body_json::text,x.selection_version FROM awr_team.delivery_inspections x
+            x.expires_at>clock_timestamp(),c.body_json::text,x.selection_version,
+            c.work_id,c.candidate_id,c.candidate_version FROM awr_team.delivery_inspections x
             JOIN awr_team.delivery_candidates c USING(tenant_id,project_id,binding_digest)
             WHERE x.tenant_id=$1 AND x.project_id=$2 AND x.id=$3 AND x.connector_id=$4",
                 &[
@@ -250,17 +303,17 @@ impl DeliverySyncStore {
         }
         let reserved_binding_digest: String = reserved.get(2);
         let candidate_text: String = reserved.get(10);
-        let candidate: DeliveryCandidate =
-            serde_json::from_str(&candidate_text).map_err(|_| PgError::SourceDivergence)?;
-        if awr_team::delivery::DeliveryRecord::Candidate(candidate.clone())
-            .validate()
-            .is_err()
-            || candidate
-                .binding
-                .digest()
-                .map_err(|_| PgError::SourceDivergence)?
-                != reserved_binding_digest
-        {
+        let cand_work: String = reserved.get(12);
+        let cand_id: String = reserved.get(13);
+        let cand_ver: String = reserved.get(14);
+        let candidate = validate_candidate_row(
+            &cand_work,
+            &cand_id,
+            &cand_ver,
+            &reserved_binding_digest,
+            &candidate_text,
+        )?;
+        if cand_work != set.work_id {
             return Err(PgError::SourceDivergence);
         }
         for envelope in &request.records {

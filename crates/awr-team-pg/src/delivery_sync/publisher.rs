@@ -234,7 +234,7 @@ async fn current_note(
     let rows = tx.query("SELECT f.id,i.id,f.envelope_json::text,f.slot,h.slot,h.connector_id,h.generation,
             i.connector_id,i.state,i.receipt_json::text,
             x.id,x.connector_id,x.generation,x.binding_digest,x.selection_version,x.source_snapshot_id,
-            c.fact_source
+            c.fact_source,i.event_id,i.input_digest
         FROM awr_team.delivery_fact_heads h
         JOIN awr_team.delivery_facts f ON f.tenant_id=h.tenant_id AND f.project_id=h.project_id AND f.id=h.fact_id
         JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
@@ -244,9 +244,10 @@ async fn current_note(
           AND i.connector_id=h.connector_id AND x.connector_id=i.connector_id AND i.state='applied'
           AND x.binding_digest=$4 AND x.source_snapshot_id=$5 AND x.ownership_version=$6
           AND x.selection_version=$7 AND x.coordinator_epoch=$8 AND c.enabled
+          AND c.work_id=h.work_id AND c.workstream_id=$9
           AND c.version=x.connector_version AND c.coordinator_epoch=x.coordinator_epoch
         ORDER BY h.connector_id,h.slot LIMIT 33",
-        &[&tenant,&project,&set.work_id,&selected,&set.source_snapshot_id,&ownership,&selection_version,&auth.epoch]).await?;
+        &[&tenant,&project,&set.work_id,&selected,&set.source_snapshot_id,&ownership,&selection_version,&auth.epoch,&set.workstream_id.to_string()]).await?;
     if rows.len() > 32 {
         return Err(PgError::ResponseTooLarge);
     }
@@ -270,6 +271,8 @@ async fn current_note(
         let insp_sel_ver: i64 = r.get(14);
         let insp_snap: String = r.get(15);
         let conn_fact_source: String = r.get(16);
+        let inbox_event_id: String = r.get(17);
+        let inbox_input_digest: String = r.get(18);
         let Ok(envelope) = serde_json::from_str::<DeliveryEnvelope>(&env_text) else {
             continue;
         };
@@ -281,6 +284,8 @@ async fn current_note(
             || !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
                 inbox_id: &inbox_id,
                 inbox_connector_id: &inbox_conn,
+                inbox_event_id: &inbox_event_id,
+                inbox_input_digest: &inbox_input_digest,
                 inbox_state: &inbox_state,
                 inspection_id: &insp_id,
                 inspection_connector_id: &insp_conn,
@@ -297,6 +302,7 @@ async fn current_note(
                 head_slot: Some(&head_slot),
                 head_generation: Some(head_gen),
                 require_applied: true,
+                allow_string_recorded_at: false,
             })
         {
             continue;

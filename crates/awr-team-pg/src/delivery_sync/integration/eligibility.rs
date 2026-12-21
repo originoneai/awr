@@ -370,7 +370,7 @@ pub(super) async fn resolve(
     for check in &candidate.binding.required_checks {
         let row = tx.query_opt(
             "SELECT f.id,f.envelope_json::text,h.generation,x.binding_digest,x.source_snapshot_id,x.ownership_version,x.coordinator_epoch,x.connector_version,x.selection_version,
-                    i.id,i.connector_id,i.state,i.receipt_json::text,x.id,x.connector_id,f.slot,h.slot,h.connector_id
+                    i.id,i.connector_id,i.state,i.receipt_json::text,x.id,x.connector_id,f.slot,h.slot,h.connector_id,i.event_id,i.input_digest
              FROM awr_team.delivery_fact_heads h JOIN awr_team.delivery_facts f ON f.tenant_id=h.tenant_id AND f.project_id=h.project_id AND f.id=h.fact_id
              JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
              JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
@@ -395,6 +395,8 @@ pub(super) async fn resolve(
         let fact_slot: String = row.get(15);
         let head_slot: String = row.get(16);
         let head_conn: String = row.get(17);
+        let inbox_event_id: String = row.get(18);
+        let inbox_input_digest: String = row.get(19);
         let envelope: DeliveryEnvelope =
             serde_json::from_str(&envelope_text).map_err(|_| PgError::SourceDivergence)?;
         envelope.validate().map_err(|_| PgError::EvidenceInvalid)?;
@@ -405,6 +407,8 @@ pub(super) async fn resolve(
         if !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
             inbox_id: &inbox_id,
             inbox_connector_id: &inbox_conn,
+            inbox_event_id: &inbox_event_id,
+            inbox_input_digest: &inbox_input_digest,
             inbox_state: &inbox_state,
             inspection_id: &insp_id,
             inspection_connector_id: &insp_conn,
@@ -421,6 +425,7 @@ pub(super) async fn resolve(
             head_slot: Some(&head_slot),
             head_generation: Some(generation),
             require_applied: true,
+            allow_string_recorded_at: false,
         }) {
             return Err(PgError::EvidenceInvalid);
         }

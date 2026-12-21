@@ -246,7 +246,8 @@ impl DeliverySyncStore {
         let rows = tx.query("SELECT d.id,d.state,(d.request_json->'prepare')::text,(d.request_json->'request')::text,c.body_json::text,
             d.lease_id,d.lease_expires_at::text,d.lease_expires_at>clock_timestamp(),
             d.dispatched_at::text,d.confirmation_fact_id,d.confirmation_current,
-            d.eligibility_json::text,d.eligibility_digest,d.dispatch_receipt_json::text
+            d.eligibility_json::text,d.eligibility_digest,d.dispatch_receipt_json::text,
+            c.work_id,c.candidate_id,c.candidate_version
             FROM awr_team.delivery_integration_intents d LEFT JOIN awr_team.delivery_candidates c
               ON c.tenant_id=d.tenant_id AND c.project_id=d.project_id AND c.work_id=d.work_id
               AND c.binding_digest=d.request_json->'prepare'->>'candidate_digest'
@@ -299,11 +300,22 @@ impl DeliverySyncStore {
             let candidate_text: String = row
                 .try_get::<_, Option<String>>(4)?
                 .ok_or(PgError::SourceDivergence)?;
-            let candidate: DeliveryCandidate =
-                serde_json::from_str(&candidate_text).map_err(|_| PgError::SourceDivergence)?;
-            DeliveryRecord::Candidate(candidate.clone())
-                .validate()
-                .map_err(|_| PgError::SourceDivergence)?;
+            let cand_work: String = row
+                .try_get::<_, Option<String>>(14)?
+                .ok_or(PgError::SourceDivergence)?;
+            let cand_id: String = row
+                .try_get::<_, Option<String>>(15)?
+                .ok_or(PgError::SourceDivergence)?;
+            let cand_ver: String = row
+                .try_get::<_, Option<String>>(16)?
+                .ok_or(PgError::SourceDivergence)?;
+            let candidate = inbox::validate_candidate_row(
+                &cand_work,
+                &cand_id,
+                &cand_ver,
+                &prepare.candidate_digest,
+                &candidate_text,
+            )?;
             DeliveryRecord::IntegrationRequest(request.clone())
                 .validate()
                 .map_err(|_| PgError::SourceDivergence)?;
@@ -312,6 +324,8 @@ impl DeliverySyncStore {
             let state: String = row.get(1);
             let lease_id: Option<String> = row.get(5);
             let dispatched_at: Option<String> = row.get(8);
+            let confirmation_fact_id: Option<String> = row.get(9);
+            let confirmation_current: Option<bool> = row.get(10);
             let eligibility_text: String = row.get(11);
             let eligibility_json: Value =
                 serde_json::from_str(&eligibility_text).map_err(|_| PgError::SourceDivergence)?;
@@ -324,13 +338,9 @@ impl DeliverySyncStore {
             };
             if prepare.read_set.work_id != query.work_id
                 || prepare.connector_id != query.connector_id
+                || cand_work != query.work_id
                 || candidate.binding != request.binding
                 || request.request_id.as_str() != id
-                || candidate
-                    .binding
-                    .digest()
-                    .map_err(|_| PgError::SourceDivergence)?
-                    != prepare.candidate_digest
                 || !integration::recovery::validate_intent_records(
                     &id,
                     &query.work_id,
@@ -338,24 +348,29 @@ impl DeliverySyncStore {
                     &state,
                     dispatched_at.is_some(),
                     lease_id.as_deref(),
+                    confirmation_fact_id.as_deref(),
+                    confirmation_current,
                     &prepare,
                     &request,
                     &eligibility_json,
                     &eligibility_digest,
                     dispatch_receipt.as_ref(),
                 )
-                || !Box::pin(
-                    integration::recovery::validate_pinned_verification_facts_in_tx(
-                        &tx,
-                        tenant,
-                        project,
-                        &query.work_id,
-                        &query.connector_id,
-                        &prepare,
-                        &request,
-                        &eligibility_json,
-                    ),
-                )
+                || !Box::pin(integration::recovery::validate_intent_db_invariants_in_tx(
+                    &tx,
+                    tenant,
+                    project,
+                    &id,
+                    &query.work_id,
+                    &query.connector_id,
+                    &state,
+                    dispatched_at.is_some(),
+                    dispatch_receipt.as_ref(),
+                    confirmation_fact_id.as_deref(),
+                    &prepare,
+                    &request,
+                    &eligibility_json,
+                ))
                 .await?
             {
                 return Err(PgError::SourceDivergence);

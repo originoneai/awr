@@ -29,8 +29,8 @@ impl Declaration {
         if !digest(&self.input_digest)
             || !digest(&self.environment_digest)
             || !identity(&self.claim_id)
-            || version(&self.expected_fence)? == 0
-            || version(&self.expected_lease_version)? == 0
+            || canonical_positive_receipt_version(&self.expected_fence).is_none()
+            || canonical_positive_receipt_version(&self.expected_lease_version).is_none()
         {
             return Err(invalid());
         }
@@ -586,7 +586,7 @@ pub(crate) async fn verify_receipt_at_version_with_context(
             != run
                 .get::<_, Option<String>>("session_id")
                 .unwrap_or_default()
-        || version(&receipt.session_version).map_err(|_| PgError::EvidenceInvalid)? == 0
+        || canonical_positive_receipt_version(&receipt.session_version).is_none()
         || receipt.workstream_id != ctx.workstream_id
         || receipt.ownership_version != ctx.ownership_version
         || terminal_version != Some(expected_terminal_version)
@@ -598,12 +598,14 @@ pub(crate) async fn verify_receipt_at_version_with_context(
         || receipt.claim_id != run.get::<_, Option<String>>("claim_id").unwrap_or_default()
         || receipt.claim_id != declaration.claim_id
         || receipt.fence != declaration.expected_fence
-        || version(&receipt.fence).map_err(|_| PgError::EvidenceInvalid)?
-            != run.get::<_, i64>("fence")
-        || Some(version(&receipt.admission_lease_version).map_err(|_| PgError::EvidenceInvalid)?)
+        || canonical_positive_receipt_version(&receipt.fence) != Some(run.get::<_, i64>("fence"))
+        || canonical_positive_receipt_version(&receipt.admission_lease_version)
             != run.get::<_, Option<i64>>("admission_lease_version")
-        || version(&declaration.expected_lease_version).map_err(|_| PgError::EvidenceInvalid)?
-            < version(&receipt.admission_lease_version).map_err(|_| PgError::EvidenceInvalid)?
+        || canonical_positive_receipt_version(&declaration.expected_lease_version)
+            .zip(canonical_positive_receipt_version(
+                &receipt.admission_lease_version,
+            ))
+            .is_none_or(|(declared, admitted)| declared < admitted)
         || receipt.settlement_policy != stored
         || declaration.workspace_id != stored.workspace_id
         || declaration.executor_stopped != Some(true)

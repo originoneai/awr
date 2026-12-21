@@ -70,7 +70,7 @@ pub(super) async fn selection(
     let row = tx.query_opt("SELECT c.body_json::text,s.binding_digest,s.source_snapshot_id,s.ownership_version,
         COALESCE(w.last_fence=s.fence, FALSE)
           AND COALESCE(p.coordinator_epoch='' OR cl.coordinator_epoch=p.coordinator_epoch, FALSE),
-        s.selection_version FROM awr_team.delivery_selections s
+        s.selection_version,c.work_id,c.candidate_id,c.candidate_version FROM awr_team.delivery_selections s
         JOIN awr_team.delivery_candidates c USING(tenant_id,project_id,binding_digest)
         JOIN awr_team.work_runtime w ON w.tenant_id=s.tenant_id AND w.project_id=s.project_id AND w.scope_id=s.scope_id AND w.work_id=s.work_id
         JOIN awr_team.projects p ON p.tenant_id=s.tenant_id AND p.id=s.project_id
@@ -80,17 +80,17 @@ pub(super) async fn selection(
     row.map(|r| {
         let body_text: String = r.get(0);
         let binding_digest: String = r.get(1);
-        let candidate: DeliveryCandidate =
-            serde_json::from_str(&body_text).map_err(|_| PgError::SourceDivergence)?;
-        if awr_team::delivery::DeliveryRecord::Candidate(candidate.clone())
-            .validate()
-            .is_err()
-            || candidate
-                .binding
-                .digest()
-                .map_err(|_| PgError::SourceDivergence)?
-                != binding_digest
-        {
+        let cand_work: String = r.get(6);
+        let cand_id: String = r.get(7);
+        let cand_ver: String = r.get(8);
+        let candidate = inbox::validate_candidate_row(
+            &cand_work,
+            &cand_id,
+            &cand_ver,
+            &binding_digest,
+            &body_text,
+        )?;
+        if cand_work != work {
             return Err(PgError::SourceDivergence);
         }
         Ok((
@@ -212,33 +212,64 @@ impl DeliverySyncStore {
             .checked_add(1)
             .ok_or(PgError::PreconditionsChanged)?;
         let binding = &request.candidate.binding;
-        let old = tx.query_opt("SELECT binding_digest FROM awr_team.delivery_candidates
-            WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND candidate_id=$4 AND candidate_version=$5",
-            &[&tenant,&project,&set.work_id,&binding.candidate_id.as_str(),&binding.candidate_version]).await?;
-        if old.is_some_and(|r| r.get::<_, String>(0) != candidate_digest) {
-            return Err(PgError::IdempotencyConflict);
+        let existing_versions = tx
+            .query(
+                "SELECT binding_digest,work_id,candidate_id,candidate_version,body_json::text
+                 FROM awr_team.delivery_candidates
+                 WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                   AND (
+                       (candidate_id=$4 AND candidate_version=$5)
+                       OR (
+                           body_json->'binding'->>'candidate_id'=$4
+                           AND body_json->'binding'->>'candidate_version'=$5
+                       )
+                   )",
+                &[
+                    &tenant,
+                    &project,
+                    &set.work_id,
+                    &binding.candidate_id.as_str(),
+                    &binding.candidate_version,
+                ],
+            )
+            .await?;
+        for row in existing_versions {
+            let row_digest: String = row.get(0);
+            let row_work: String = row.get(1);
+            let row_cid: String = row.get(2);
+            let row_cver: String = row.get(3);
+            let row_body: String = row.get(4);
+            let _ = inbox::validate_candidate_row(
+                &row_work,
+                &row_cid,
+                &row_cver,
+                &row_digest,
+                &row_body,
+            )?;
+            if row_digest != candidate_digest {
+                return Err(PgError::IdempotencyConflict);
+            }
         }
         if let Some(existing) = tx
             .query_opt(
-                "SELECT body_json::text FROM awr_team.delivery_candidates
+                "SELECT work_id,candidate_id,candidate_version,body_json::text FROM awr_team.delivery_candidates
                  WHERE tenant_id=$1 AND project_id=$2 AND binding_digest=$3",
                 &[&tenant, &project, &candidate_digest],
             )
             .await?
         {
-            let existing_text: String = existing.get(0);
-            let stored: DeliveryCandidate =
-                serde_json::from_str(&existing_text).map_err(|_| PgError::SourceDivergence)?;
-            if awr_team::delivery::DeliveryRecord::Candidate(stored.clone())
-                .validate()
-                .is_err()
-                || stored
-                    .binding
-                    .digest()
-                    .map_err(|_| PgError::SourceDivergence)?
-                    != candidate_digest
-                || stored != request.candidate
-            {
+            let row_work: String = existing.get(0);
+            let row_cid: String = existing.get(1);
+            let row_cver: String = existing.get(2);
+            let existing_text: String = existing.get(3);
+            let stored = inbox::validate_candidate_row(
+                &row_work,
+                &row_cid,
+                &row_cver,
+                &candidate_digest,
+                &existing_text,
+            )?;
+            if row_work != set.work_id || stored != request.candidate {
                 return Err(PgError::SourceDivergence);
             }
         } else {
@@ -519,15 +550,18 @@ impl DeliverySyncStore {
             });
         let mut facts = Vec::new();
         let rows = tx.query("SELECT f.envelope_json::text,f.id,i.receipt_json::text,x.binding_digest,x.source_snapshot_id,
-            x.ownership_version,x.coordinator_epoch,c.version=x.connector_version AND c.enabled AND c.coordinator_epoch=x.coordinator_epoch,x.selection_version,
+            x.ownership_version,x.coordinator_epoch,
+            c.version=x.connector_version AND c.enabled AND c.coordinator_epoch=x.coordinator_epoch AND c.work_id=$3 AND c.workstream_id=$4,
+            x.selection_version,
             i.state,c.fact_source,f.slot,h.slot,h.generation,x.generation,
-            i.id,i.connector_id,x.id,x.connector_id,h.connector_id
+            i.id,i.connector_id,x.id,x.connector_id,h.connector_id,
+            i.event_id,i.input_digest
             FROM awr_team.delivery_fact_heads h JOIN awr_team.delivery_facts f ON f.tenant_id=h.tenant_id AND f.project_id=h.project_id AND f.id=h.fact_id
             JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
             JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
             JOIN awr_team.delivery_connectors c ON c.tenant_id=h.tenant_id AND c.project_id=h.project_id AND c.id=h.connector_id
             WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 ORDER BY h.connector_id,h.slot LIMIT 33",
-            &[&tenant,&project,&work]).await?;
+            &[&tenant,&project,&work,&binding.workstream_id.to_string()]).await?;
         let facts_truncated = rows.len() > 32;
         for row in rows.into_iter().take(32) {
             let env_text: String = row.get(0);
@@ -552,12 +586,16 @@ impl DeliverySyncStore {
             let insp_id: String = row.get(17);
             let insp_conn: String = row.get(18);
             let head_conn: String = row.get(19);
+            let inbox_event_id: String = row.get(20);
+            let inbox_input_digest: String = row.get(21);
             match serde_json::from_str::<DeliveryEnvelope>(&env_text) {
                 Ok(envelope) => {
                     let fact_binding_valid =
                         inbox::validate_inbox_fact(&inbox::InboxFactValidation {
                             inbox_id: &inbox_id,
                             inbox_connector_id: &inbox_conn,
+                            inbox_event_id: &inbox_event_id,
+                            inbox_input_digest: &inbox_input_digest,
                             inbox_state: &inbox_state,
                             inspection_id: &insp_id,
                             inspection_connector_id: &insp_conn,
@@ -574,6 +612,7 @@ impl DeliverySyncStore {
                             head_slot: Some(&head_slot),
                             head_generation: Some(head_generation),
                             require_applied: true,
+                            allow_string_recorded_at: false,
                         });
                     let envelope_valid = envelope.validate().is_ok()
                         && fact_binding_valid

@@ -330,7 +330,10 @@ impl OperatorExecutionAttribution {
                       AND workstream_id IS NULL AND ownership_version IS NULL
                       AND executor_client_id IS NULL
                       AND session_id IS NOT NULL AND claim_id IS NOT NULL
-                      AND session_id <> '' AND claim_id <> ''",
+                      AND session_id <> '' AND claim_id <> ''
+                      AND execution_version < 9223372036854775807
+                      AND (state IN ('succeeded','failed','cancelled')
+                           OR execution_version < 999999999999999999)",
                     &[
                         &plan.tenant_id,
                         &plan.project_id,

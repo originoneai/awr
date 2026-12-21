@@ -108,7 +108,7 @@ pub(super) async fn resolve(
             "SELECT f.id,f.envelope_json::text,f.slot,
                     i.connector_id,i.state,i.receipt_json::text,
                     x.id,x.connector_id,x.generation,x.binding_digest,
-                    x.selection_version,x.source_snapshot_id
+                    x.selection_version,x.source_snapshot_id,i.event_id,i.input_digest
              FROM awr_team.delivery_facts f
              JOIN awr_team.delivery_inbox i
                ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
@@ -137,6 +137,8 @@ pub(super) async fn resolve(
         let insp_digest: String = row.get(9);
         let insp_sel_ver: i64 = row.get(10);
         let insp_snap: String = row.get(11);
+        let inbox_event_id: String = row.get(12);
+        let inbox_input_digest: String = row.get(13);
         let envelope: DeliveryEnvelope =
             serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
         envelope.validate().map_err(|_| PgError::EvidenceInvalid)?;
@@ -154,6 +156,8 @@ pub(super) async fn resolve(
         if !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
             inbox_id: binding.inbox_id,
             inbox_connector_id: &inbox_conn,
+            inbox_event_id: &inbox_event_id,
+            inbox_input_digest: &inbox_input_digest,
             inbox_state: &inbox_state,
             inspection_id: &insp_id,
             inspection_connector_id: &insp_conn,
@@ -170,6 +174,7 @@ pub(super) async fn resolve(
             head_slot: None,
             head_generation: None,
             require_applied: false,
+            allow_string_recorded_at: false,
         }) {
             return Err(PgError::EvidenceInvalid);
         }
@@ -227,7 +232,8 @@ pub(in crate::delivery_sync) async fn current_target_contains(
             f.id,f.slot,h.slot,h.connector_id,h.generation,
             i.connector_id,i.state,i.receipt_json::text,
             x.id,x.connector_id,x.generation,x.binding_digest,
-            x.selection_version,x.source_snapshot_id,c.fact_source
+            x.selection_version,x.source_snapshot_id,c.fact_source,
+            i.event_id,i.input_digest
         FROM awr_team.delivery_fact_heads h
         JOIN awr_team.delivery_facts f ON (f.tenant_id,f.project_id,f.id)=(h.tenant_id,h.project_id,h.fact_id)
         JOIN awr_team.delivery_inbox i ON (i.tenant_id,i.project_id,i.id)=(f.tenant_id,f.project_id,f.inbox_id)
@@ -237,12 +243,14 @@ pub(in crate::delivery_sync) async fn current_target_contains(
           AND i.connector_id=h.connector_id AND x.connector_id=i.connector_id AND i.state='applied'
           AND x.binding_digest=$4 AND x.source_snapshot_id=$5 AND x.ownership_version=$6
           AND x.selection_version=$7 AND x.coordinator_epoch=$8 AND c.enabled
+          AND c.work_id=h.work_id AND c.workstream_id=$9
           AND c.version=x.connector_version AND c.coordinator_epoch=x.coordinator_epoch
           AND c.fact_source IN ('adapter_observation','operator_recorded')
           AND f.envelope_json#>>'{record,kind}'='integration_observation'
         ORDER BY h.connector_id,h.slot LIMIT 33",
         &[&tenant,&project,&set.work_id,&candidate.binding.digest().map_err(|_| PgError::BindingInvalid)?,
-            &set.source_snapshot_id,&version(&set.ownership_version)?,&selection,&set.coordinator_epoch]).await?;
+            &set.source_snapshot_id,&version(&set.ownership_version)?,&selection,&set.coordinator_epoch,
+            &set.workstream_id.to_string()]).await?;
     if rows.len() > 32 {
         return Err(PgError::ResponseTooLarge);
     }
@@ -265,6 +273,8 @@ pub(in crate::delivery_sync) async fn current_target_contains(
         let insp_sel_ver: i64 = row.get(15);
         let insp_snap: String = row.get(16);
         let conn_fact_source: String = row.get(17);
+        let inbox_event_id: String = row.get(18);
+        let inbox_input_digest: String = row.get(19);
         let envelope: DeliveryEnvelope =
             serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
         envelope.validate().map_err(|_| PgError::EvidenceInvalid)?;
@@ -275,6 +285,8 @@ pub(in crate::delivery_sync) async fn current_target_contains(
         if !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
             inbox_id: &inbox,
             inbox_connector_id: &inbox_conn,
+            inbox_event_id: &inbox_event_id,
+            inbox_input_digest: &inbox_input_digest,
             inbox_state: &inbox_state,
             inspection_id: &insp_id,
             inspection_connector_id: &insp_conn,
@@ -291,6 +303,7 @@ pub(in crate::delivery_sync) async fn current_target_contains(
             head_slot: Some(&head_slot),
             head_generation: Some(head_gen),
             require_applied: true,
+            allow_string_recorded_at: false,
         }) {
             continue;
         }
