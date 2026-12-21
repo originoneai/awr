@@ -236,6 +236,25 @@ pub(super) async fn require_executor(
     Ok(())
 }
 
+pub(super) fn request_hash<T: Serialize>(
+    tenant: &str,
+    project: &str,
+    actor_id: &str,
+    client_id: &str,
+    op: &str,
+    request: &T,
+) -> PgResult<String> {
+    hash(&json!({
+        "protocol": "awr-delivery-sync-v1",
+        "op": op,
+        "request": request,
+        "tenant": tenant,
+        "project": project,
+        "actor": actor_id,
+        "client": client_id,
+    }))
+}
+
 pub(super) async fn replay<T: Serialize>(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -247,9 +266,13 @@ pub(super) async fn replay<T: Serialize>(
 ) -> PgResult<(String, Option<Value>)> {
     identity(request_id)?;
     bounded(request)?;
-    let request_hash = hash(
-        &json!({"protocol":"awr-delivery-sync-v1","op":op,"request":request,
-        "tenant":tenant,"project":project,"actor":auth.actor_id,"client":auth.client_id}),
+    let request_hash = request_hash(
+        tenant,
+        project,
+        &auth.actor_id,
+        &auth.client_id,
+        op,
+        request,
     )?;
     let row = tx
         .query_opt(

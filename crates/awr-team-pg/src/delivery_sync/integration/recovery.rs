@@ -181,46 +181,167 @@ pub(crate) fn validate_intent_records(
         }
         _ => return false,
     }
-    if let Some(rcpt) = dispatch_receipt {
-        let Some(data) = rcpt.get("data") else {
-            return false;
-        };
-        let Some(rcpt_lease) = data.get("lease_id").and_then(Value::as_str) else {
-            return false;
-        };
-        if rcpt.get("protocol").and_then(Value::as_str) != Some("awr-delivery-sync-v1")
-            || rcpt.get("op").and_then(Value::as_str) != Some("delivery.integration.dispatch")
-            || rcpt
-                .get("request_id")
-                .and_then(Value::as_str)
-                .is_none_or(|s| s.trim().is_empty())
-            || rcpt.get("work_id").and_then(Value::as_str) != Some(work_id)
-            || rcpt.get("workstream_id").and_then(Value::as_str)
-                != Some(prepare.read_set.workstream_id.to_string().as_str())
-            || rcpt.get("source_snapshot_id").and_then(Value::as_str)
-                != Some(prepare.read_set.source_snapshot_id.as_str())
-            || rcpt
-                .get("committed_project_revision")
-                .and_then(Value::as_str)
-                .and_then(canonical_positive_i64)
-                .is_none()
-            || rcpt.get("state_basis").and_then(Value::as_str) != Some("at_commit")
-            || rcpt.get("acceptance_ready") != Some(&Value::Bool(false))
-            || rcpt.get("execution_authorized") != Some(&Value::Bool(false))
-            || rcpt.get("source_synchronized") != Some(&Value::Bool(false))
-            || rcpt_lease.trim().is_empty()
-            || lease_id != Some(rcpt_lease)
-            || data.get("state").and_then(Value::as_str) != Some("dispatched")
-            || data.get("integration_id").and_then(Value::as_str) != Some(id)
-            || data.get("candidate_digest").and_then(Value::as_str)
-                != Some(prepare.candidate_digest.as_str())
-            || data.get("eligibility_digest").and_then(Value::as_str) != Some(eligibility_digest)
-            || data.get("integration_request") != Some(&json!(request))
-        {
-            return false;
-        }
+    if let Some(rcpt) = dispatch_receipt
+        && !validate_dispatch_receipt_fields(
+            rcpt,
+            id,
+            work_id,
+            lease_id,
+            prepare,
+            request,
+            eligibility_digest,
+        )
+    {
+        return false;
     }
     true
+}
+
+pub(crate) fn validate_dispatch_journal_receipt_self(
+    rcpt: &Value,
+    request: &DispatchDeliveryIntegration,
+) -> bool {
+    let Some(data) = rcpt.get("data") else {
+        return false;
+    };
+    let Some(cand_digest) = data.get("candidate_digest").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(elig_digest) = data.get("eligibility_digest").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(ir_val) = data.get("integration_request") else {
+        return false;
+    };
+    let Ok(ir) = serde_json::from_value::<awr_team::delivery::IntegrationRequest>(ir_val.clone())
+    else {
+        return false;
+    };
+    rcpt.get("protocol").and_then(Value::as_str) == Some("awr-delivery-sync-v1")
+        && rcpt.get("op").and_then(Value::as_str) == Some("delivery.integration.dispatch")
+        && rcpt.get("request_id").and_then(Value::as_str) == Some(request.request_id.as_str())
+        && rcpt.get("work_id").and_then(Value::as_str) == Some(request.read_set.work_id.as_str())
+        && rcpt.get("workstream_id").and_then(Value::as_str)
+            == Some(request.read_set.workstream_id.to_string().as_str())
+        && rcpt.get("source_snapshot_id").and_then(Value::as_str)
+            == Some(request.read_set.source_snapshot_id.as_str())
+        && rcpt
+            .get("committed_project_revision")
+            .and_then(Value::as_str)
+            .and_then(canonical_positive_i64)
+            .is_some()
+        && rcpt.get("state_basis").and_then(Value::as_str) == Some("at_commit")
+        && rcpt.get("acceptance_ready") == Some(&Value::Bool(false))
+        && rcpt.get("execution_authorized") == Some(&Value::Bool(false))
+        && rcpt.get("source_synchronized") == Some(&Value::Bool(false))
+        && data.get("state").and_then(Value::as_str) == Some("dispatched")
+        && data.get("integration_id").and_then(Value::as_str)
+            == Some(request.integration_id.as_str())
+        && data.get("lease_id").and_then(Value::as_str) == Some(request.lease_id.as_str())
+        && inbox::is_hex_sha256(cand_digest)
+        && inbox::is_hex_sha256(elig_digest)
+        && DeliveryRecord::IntegrationRequest(ir.clone())
+            .validate()
+            .is_ok()
+        && ir.request_id.as_str() == request.integration_id
+        && ir.binding.digest().ok().as_deref() == Some(cand_digest)
+}
+
+pub(crate) fn validate_dispatch_receipt_fields(
+    rcpt: &Value,
+    id: &str,
+    work_id: &str,
+    lease_id: Option<&str>,
+    prepare: &PrepareDeliveryIntegration,
+    request: &awr_team::delivery::IntegrationRequest,
+    eligibility_digest: &str,
+) -> bool {
+    let Some(data) = rcpt.get("data") else {
+        return false;
+    };
+    let Some(rcpt_lease) = data.get("lease_id").and_then(Value::as_str) else {
+        return false;
+    };
+    rcpt.get("protocol").and_then(Value::as_str) == Some("awr-delivery-sync-v1")
+        && rcpt.get("op").and_then(Value::as_str) == Some("delivery.integration.dispatch")
+        && rcpt
+            .get("request_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        && rcpt.get("work_id").and_then(Value::as_str) == Some(work_id)
+        && rcpt.get("workstream_id").and_then(Value::as_str)
+            == Some(prepare.read_set.workstream_id.to_string().as_str())
+        && rcpt.get("source_snapshot_id").and_then(Value::as_str)
+            == Some(prepare.read_set.source_snapshot_id.as_str())
+        && rcpt
+            .get("committed_project_revision")
+            .and_then(Value::as_str)
+            .and_then(canonical_positive_i64)
+            .is_some()
+        && rcpt.get("state_basis").and_then(Value::as_str) == Some("at_commit")
+        && rcpt.get("acceptance_ready") == Some(&Value::Bool(false))
+        && rcpt.get("execution_authorized") == Some(&Value::Bool(false))
+        && rcpt.get("source_synchronized") == Some(&Value::Bool(false))
+        && !rcpt_lease.trim().is_empty()
+        && lease_id == Some(rcpt_lease)
+        && data.get("state").and_then(Value::as_str) == Some("dispatched")
+        && data.get("integration_id").and_then(Value::as_str) == Some(id)
+        && data.get("candidate_digest").and_then(Value::as_str)
+            == Some(prepare.candidate_digest.as_str())
+        && data.get("eligibility_digest").and_then(Value::as_str) == Some(eligibility_digest)
+        && data.get("integration_request") == Some(&json!(request))
+}
+
+pub(crate) async fn validate_dispatch_event_in_tx(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work_id: &str,
+    workstream_id: &str,
+    actor_id: &str,
+    receipt: &Value,
+) -> PgResult<bool> {
+    let Some(committed_rev) = receipt
+        .get("committed_project_revision")
+        .and_then(Value::as_str)
+        .and_then(canonical_positive_i64)
+    else {
+        return Ok(false);
+    };
+    let Some(event_row) = tx
+        .query_opt(
+            "SELECT p.project_revision >= $3,
+                    e.work_id,
+                    e.workstream_id,
+                    e.actor_id,
+                    e.payload_json::text
+             FROM awr_team.projects p
+             JOIN awr_team.events e
+               ON e.tenant_id = p.tenant_id
+              AND e.project_id = p.id
+              AND e.project_revision = $3
+              AND e.event_index = 0
+              AND e.event_type = 'delivery.integration.dispatch'
+             WHERE p.tenant_id = $1 AND p.id = $2",
+            &[&tenant, &project, &committed_rev],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    let rev_in_bounds: bool = event_row.get(0);
+    let ev_work_id: Option<String> = event_row.get(1);
+    let ev_workstream_id: Option<String> = event_row.get(2);
+    let ev_actor_id: Option<String> = event_row.get(3);
+    let ev_payload_text: String = event_row.get(4);
+    let Ok(ev_payload) = serde_json::from_str::<Value>(&ev_payload_text) else {
+        return Ok(false);
+    };
+    Ok(rev_in_bounds
+        && ev_work_id.as_deref() == Some(work_id)
+        && ev_workstream_id.as_deref() == Some(workstream_id)
+        && ev_actor_id.as_deref() == Some(actor_id)
+        && receipt.get("data") == Some(&ev_payload))
 }
 
 fn dispatch_receipt_matches_journal(receipt: &Value, journal: &Value) -> bool {
@@ -320,6 +441,43 @@ pub(crate) async fn validate_intent_db_invariants_in_tx(
         {
             return Ok(false);
         }
+        let Some(lease_id) = receipt
+            .get("data")
+            .and_then(|d| d.get("lease_id"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(false);
+        };
+        let expected_dispatch = DispatchDeliveryIntegration {
+            request_id: journal_request_id.clone(),
+            read_set: prepare.read_set.clone(),
+            integration_id: intent_id.to_owned(),
+            lease_id: lease_id.to_owned(),
+        };
+        let Ok(expected_request_hash) = auth::request_hash(
+            tenant,
+            project,
+            &journal_actor_id,
+            &journal_client_id,
+            "delivery.integration.dispatch",
+            &expected_dispatch,
+        ) else {
+            return Ok(false);
+        };
+        if journal_request_hash != expected_request_hash
+            || !validate_dispatch_event_in_tx(
+                tx,
+                tenant,
+                project,
+                work_id,
+                &prepare.read_set.workstream_id.to_string(),
+                &journal_actor_id,
+                receipt,
+            )
+            .await?
+        {
+            return Ok(false);
+        }
     }
     // 2. Confirmation fact integrity, binding, causal order, and outcome agreement with intent state.
     if let Some(cfid) = confirmation_fact_id {
@@ -399,6 +557,14 @@ pub(crate) async fn validate_intent_db_invariants_in_tx(
                 require_applied: false,
                 allow_string_recorded_at: false,
             })
+            || !inbox::validate_inbox_receipt_batch_in_tx(
+                tx,
+                tenant,
+                project,
+                &cf_inbox_id,
+                &cf_receipt_text,
+            )
+            .await?
         {
             return Ok(false);
         }

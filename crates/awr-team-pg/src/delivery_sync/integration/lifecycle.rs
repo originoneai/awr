@@ -631,6 +631,24 @@ impl DeliverySyncStore {
         )
         .await?;
         if let Some(receipt) = replay {
+            // Verify the stored historical dispatch journal receipt is complete
+            // and backed by its durable dispatch event before returning a replay
+            // (preserving historical replay with `permit: None` even if the
+            // intent row itself was later altered or reverted).
+            if !recovery::validate_dispatch_journal_receipt_self(&receipt, &request)
+                || !recovery::validate_dispatch_event_in_tx(
+                    &tx,
+                    tenant,
+                    project,
+                    &set.work_id,
+                    &set.workstream_id.to_string(),
+                    &auth.actor_id,
+                    &receipt,
+                )
+                .await?
+            {
+                return Err(PgError::SourceDivergence);
+            }
             tx.commit().await?;
             return Ok(DeliveryIntegrationDispatch {
                 receipt,
@@ -1208,7 +1226,15 @@ impl DeliverySyncStore {
             head_generation: None,
             require_applied: false,
             allow_string_recorded_at: false,
-        }) {
+        }) || !inbox::validate_inbox_receipt_batch_in_tx(
+            &tx,
+            tenant,
+            project,
+            &inbox_id,
+            &receipt_text,
+        )
+        .await?
+        {
             return Err(PgError::EvidenceInvalid);
         }
         let DeliveryRecord::IntegrationObservation(observation) = &envelope.record else {
@@ -1223,6 +1249,18 @@ impl DeliverySyncStore {
         {
             return Err(PgError::EvidenceInvalid);
         }
+        let content_proof = content::resolve(
+            &tx,
+            tenant,
+            project,
+            content::ConfirmationBinding {
+                inbox_id: &row.get::<_, String>(4),
+                original_connector_version: version(&intent.prepare.connector_version)?,
+                observed_connector_version: row.get(3),
+                observation,
+            },
+        )
+        .await?;
         let peer_or_newer_rows = tx
             .query(
                 "SELECT f.id,f.slot,f.envelope_json::text,
@@ -1244,11 +1282,7 @@ impl DeliverySyncStore {
                    AND f.id <> $7
                    AND (
                        f.slot=$5
-                       OR (
-                           f.envelope_json#>>'{record,data,request_id}'=$6
-                           AND COALESCE(f.envelope_json->'record'->>'kind','')
-                               NOT IN ('integration_content_proof','integration_intent_reference')
-                       )
+                       OR f.envelope_json#>>'{record,data,request_id}'=$6
                    )
                  ORDER BY x.generation DESC, f.id DESC",
                 &[
@@ -1287,30 +1321,59 @@ impl DeliverySyncStore {
                 || other_inbox_conn != intent.prepare.connector_id
                 || other_insp_conn != intent.prepare.connector_id
                 || other_env.validate().is_err()
-                || !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
-                    inbox_id: &other_inbox_id,
-                    inbox_connector_id: &other_inbox_conn,
-                    inbox_event_id: &other_event_id,
-                    inbox_input_digest: &other_input_digest,
-                    inbox_state: &other_inbox_state,
-                    inspection_id: &other_insp_id,
-                    inspection_connector_id: &other_insp_conn,
-                    inspection_generation: other_insp_gen,
-                    inspection_binding_digest: &other_insp_digest,
-                    inspection_selection_version: other_insp_sel_ver,
-                    inspection_source_snapshot_id: &other_insp_snap,
-                    receipt_text: &other_receipt_text,
-                    fact_id: &other_fact_id,
-                    fact_slot: &other_slot,
-                    envelope: &other_env,
-                    expected_fact_source: Some(connector.source.as_str()),
-                    head_connector_id: None,
-                    head_slot: None,
-                    head_generation: None,
-                    require_applied: true,
-                    allow_string_recorded_at: false,
-                })
+                || inbox::canonical_slot(&other_env.record).ok().as_deref()
+                    != Some(other_slot.as_str())
+                || !inbox::validate_inbox_receipt_batch_in_tx(
+                    &tx,
+                    tenant,
+                    project,
+                    &other_inbox_id,
+                    &other_receipt_text,
+                )
+                .await?
             {
+                return Err(PgError::PreconditionsChanged);
+            }
+            if other_slot != fact_slot
+                && matches!(
+                    other_env.record,
+                    DeliveryRecord::IntegrationContentProof(_)
+                        | DeliveryRecord::IntegrationRequest(_)
+                )
+            {
+                if other_insp_digest != intent.prepare.candidate_digest
+                    || other_env
+                        .record
+                        .validate_against(&intent.request.binding)
+                        .is_err()
+                {
+                    return Err(PgError::PreconditionsChanged);
+                }
+                continue;
+            }
+            if !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
+                inbox_id: &other_inbox_id,
+                inbox_connector_id: &other_inbox_conn,
+                inbox_event_id: &other_event_id,
+                inbox_input_digest: &other_input_digest,
+                inbox_state: &other_inbox_state,
+                inspection_id: &other_insp_id,
+                inspection_connector_id: &other_insp_conn,
+                inspection_generation: other_insp_gen,
+                inspection_binding_digest: &other_insp_digest,
+                inspection_selection_version: other_insp_sel_ver,
+                inspection_source_snapshot_id: &other_insp_snap,
+                receipt_text: &other_receipt_text,
+                fact_id: &other_fact_id,
+                fact_slot: &other_slot,
+                envelope: &other_env,
+                expected_fact_source: Some(connector.source.as_str()),
+                head_connector_id: None,
+                head_slot: None,
+                head_generation: None,
+                require_applied: true,
+                allow_string_recorded_at: false,
+            }) {
                 return Err(PgError::PreconditionsChanged);
             }
             let DeliveryRecord::IntegrationObservation(other_obs) = &other_env.record else {
@@ -1318,10 +1381,11 @@ impl DeliverySyncStore {
             };
             if other_obs.request_id.as_ref().map(|r| r.as_str())
                 == Some(request.integration_id.as_str())
-                && other_env
-                    .record
-                    .validate_against(&intent.request.binding)
-                    .is_err()
+                && (other_insp_digest != intent.prepare.candidate_digest
+                    || other_env
+                        .record
+                        .validate_against(&intent.request.binding)
+                        .is_err())
             {
                 return Err(PgError::PreconditionsChanged);
             }
@@ -1350,18 +1414,6 @@ impl DeliverySyncStore {
                 return Err(PgError::PreconditionsChanged);
             }
         }
-        let content_proof = content::resolve(
-            &tx,
-            tenant,
-            project,
-            content::ConfirmationBinding {
-                inbox_id: &row.get::<_, String>(4),
-                original_connector_version: version(&intent.prepare.connector_version)?,
-                observed_connector_version: row.get(3),
-                observation,
-            },
-        )
-        .await?;
         let inspection_matches_intent = inbox_state == "applied"
             && version(&intent.prepare.selection_version).ok() == Some(insp_selection_version)
             && insp_snapshot == intent.prepare.read_set.source_snapshot_id

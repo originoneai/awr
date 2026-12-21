@@ -155,6 +155,15 @@ pub async fn setup_simulated_member_integration() -> Fixture {
     setup_simulated_integration(false).await
 }
 
+/// Simulated member flow with no declared repository connector for this work.
+pub async fn setup_unmapped_simulated_member_integration() -> Fixture {
+    let fixture = setup_integration_inner(None, None, None, true, false, &[], None, false).await;
+    fixture.admin.execute("INSERT INTO awr_team.sessions(tenant_id,project_id,id,scope_id,work_id,actor_id,client_id,conversation_id,state,workstream_id,ownership_version)
+        VALUES($1,$2,'session-supervisor','main','a','supervisor','cli-supervisor','supervisor-conversation','active',$3,1)",
+        &[&TENANT,&PROJECT,&awr_core::Id::from(1).to_string()]).await.unwrap();
+    fixture
+}
+
 pub async fn setup_simulated_content_integration() -> Fixture {
     setup_simulated_integration(true).await
 }

@@ -1438,6 +1438,20 @@ async fn apply(
                     .check_order(tx, tenant, project, &a.session_id)
                     .await?;
             }
+            if current >= executions::settlement::MAX_RECEIPT_VERSION {
+                let run_depends_on_session: bool = tx
+                    .query_one(
+                        "SELECT EXISTS(SELECT 1 FROM awr_team.executions
+                         WHERE tenant_id=$1 AND project_id=$2 AND session_id=$3
+                           AND state NOT IN ('succeeded','failed','cancelled'))",
+                        &[&tenant, &project, &a.session_id],
+                    )
+                    .await?
+                    .get(0);
+                if run_depends_on_session {
+                    return Err(PgError::PreconditionsChanged);
+                }
+            }
             let checkpoint = crate::tx::new_id();
             tx.execute("INSERT INTO awr_team.checkpoints(tenant_id,project_id,id,session_id,context_hash,contract_hash,observed_revision,next_action,open_loops_json,progress_json,usage_json)
                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",

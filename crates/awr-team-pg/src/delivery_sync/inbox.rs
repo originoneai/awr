@@ -128,6 +128,12 @@ pub(crate) fn validate_inbox_fact(b: &InboxFactValidation<'_>) -> bool {
         || receipt.get("source_snapshot_id").and_then(Value::as_str)
             != Some(b.inspection_source_snapshot_id)
         || receipt.get("state").and_then(Value::as_str) != Some(b.inbox_state)
+        || receipt.get("acceptance_ready") != Some(&Value::Bool(false))
+        || receipt.get("source_synchronized") != Some(&Value::Bool(false))
+        || receipt
+            .get("notification_id")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
     {
         return false;
     }
@@ -160,6 +166,71 @@ pub(crate) fn validate_inbox_fact(b: &InboxFactValidation<'_>) -> bool {
         }
     }
     seen_fact_ids.contains(b.fact_id)
+}
+
+/// Verify database-backed completeness of an inbox observation receipt:
+/// non-acceptance flags, exact notification linkage, and exact 1:1 membership
+/// between `receipt_json.fact_ids` and persisted `delivery_facts` rows.
+pub(crate) async fn validate_inbox_receipt_batch_in_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    inbox_id: &str,
+    receipt_text: &str,
+) -> PgResult<bool> {
+    let Ok(receipt) = serde_json::from_str::<Value>(receipt_text) else {
+        return Ok(false);
+    };
+    if receipt.get("acceptance_ready") != Some(&Value::Bool(false))
+        || receipt.get("source_synchronized") != Some(&Value::Bool(false))
+    {
+        return Ok(false);
+    }
+    let Some(receipt_notification_id) = receipt
+        .get("notification_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(false);
+    };
+    let notif_rows = tx
+        .query(
+            "SELECT id FROM awr_team.delivery_notifications
+             WHERE tenant_id=$1 AND project_id=$2 AND inbox_id=$3
+             ORDER BY id LIMIT 2",
+            &[&tenant, &project, &inbox_id],
+        )
+        .await?;
+    if notif_rows.len() != 1 || notif_rows[0].get::<_, String>(0) != receipt_notification_id {
+        return Ok(false);
+    }
+    let Some(fact_ids_arr) = receipt.get("fact_ids").and_then(Value::as_array) else {
+        return Ok(false);
+    };
+    if fact_ids_arr.is_empty() {
+        return Ok(false);
+    }
+    let mut receipt_ids = BTreeSet::new();
+    for item in fact_ids_arr {
+        let Some(fid) = item.as_str() else {
+            return Ok(false);
+        };
+        if fid.trim().is_empty() || !receipt_ids.insert(fid.to_owned()) {
+            return Ok(false);
+        }
+    }
+    let persisted_rows = tx
+        .query(
+            "SELECT id FROM awr_team.delivery_facts
+             WHERE tenant_id=$1 AND project_id=$2 AND inbox_id=$3",
+            &[&tenant, &project, &inbox_id],
+        )
+        .await?;
+    let persisted_ids: BTreeSet<String> = persisted_rows
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    Ok(receipt_ids.is_subset(&persisted_ids))
 }
 
 fn slot(record: &DeliveryRecord) -> PgResult<String> {
@@ -374,19 +445,33 @@ impl DeliverySyncStore {
                     &[&tenant, &project, &existing_inbox_id],
                 )
                 .await?;
-            let receipt_fact_count = receipt
+            let receipt_fact_ids: Vec<&str> = receipt
                 .get("fact_ids")
                 .and_then(Value::as_array)
-                .map(Vec::len);
-            let notification_id: Option<String> = tx
-                .query_opt(
+                .and_then(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_str().filter(|s| !s.trim().is_empty()))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .ok_or(PgError::SourceDivergence)?;
+            let recorded_at = receipt
+                .get("recorded_at_unix_ms")
+                .and_then(Value::as_u64)
+                .filter(|&ms| ms > 0)
+                .ok_or(PgError::SourceDivergence)?;
+            let notif_rows = tx
+                .query(
                     "SELECT id FROM awr_team.delivery_notifications
                      WHERE tenant_id=$1 AND project_id=$2 AND inbox_id=$3
-                     ORDER BY id LIMIT 1",
+                     ORDER BY id LIMIT 2",
                     &[&tenant, &project, &existing_inbox_id],
                 )
-                .await?
-                .map(|r| r.get(0));
+                .await?;
+            let notification_id = if notif_rows.len() == 1 {
+                Some(notif_rows[0].get::<_, String>(0))
+            } else {
+                None
+            };
             if existing_insp_id != request.inspection_id
                 || !matches!(existing_state.as_str(), "applied" | "superseded")
                 || notification_id.is_none()
@@ -396,10 +481,11 @@ impl DeliverySyncStore {
                 || receipt.get("source_synchronized") != Some(&Value::Bool(false))
                 || fact_rows.is_empty()
                 || fact_rows.len() != request.records.len()
-                || receipt_fact_count != Some(fact_rows.len())
+                || receipt_fact_ids.len() != fact_rows.len()
             {
                 return Err(PgError::SourceDivergence);
             }
+            let mut stored_by_id = std::collections::HashMap::with_capacity(fact_rows.len());
             for frow in fact_rows {
                 let fid: String = frow.get(0);
                 let fslot: String = frow.get(1);
@@ -431,6 +517,24 @@ impl DeliverySyncStore {
                         allow_string_recorded_at: false,
                     })
                 {
+                    return Err(PgError::SourceDivergence);
+                }
+                let fenv_val =
+                    serde_json::to_value(&fenv).map_err(|_| PgError::SourceDivergence)?;
+                stored_by_id.insert(fid, (fslot, fenv_val));
+            }
+            let mut expected_records = request.records.clone();
+            for record in &mut expected_records {
+                normalize(record, &connector.source, recorded_at)?;
+            }
+            for (fid, expected_env) in receipt_fact_ids.iter().zip(&expected_records) {
+                let Some((stored_slot, stored_env_val)) = stored_by_id.get(*fid) else {
+                    return Err(PgError::SourceDivergence);
+                };
+                let expected_slot = slot(&expected_env.record)?;
+                let expected_env_val =
+                    serde_json::to_value(expected_env).map_err(|_| PgError::SourceDivergence)?;
+                if stored_slot != &expected_slot || stored_env_val != &expected_env_val {
                     return Err(PgError::SourceDivergence);
                 }
             }

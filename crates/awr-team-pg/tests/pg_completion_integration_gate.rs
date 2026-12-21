@@ -344,12 +344,8 @@ async fn a_new_attempt_follows_a_confirmation_that_was_not_current() {
 
 #[tokio::test]
 async fn work_without_a_delivery_channel_completes_as_before() {
-    let f = setup_simulated_member_integration().await;
+    let f = setup_unmapped_simulated_member_integration().await;
     // The project declared no repository connector for this work.
-    f.admin
-        .batch_execute("UPDATE awr_team.delivery_connectors SET work_id='c' WHERE work_id='a'")
-        .await
-        .unwrap();
     let done = complete(&f, "finalize-without-channel", "delivery.finalize")
         .await
         .unwrap();

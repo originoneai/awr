@@ -182,6 +182,22 @@ pub(super) async fn apply(
             if !r.get::<_, bool>(10) {
                 return Err(PgError::LeaseExpired);
             }
+            if version(&a.expected_lease_version)?
+                >= super::executions::settlement::MAX_RECEIPT_VERSION
+            {
+                let run_depends_on_claim: bool = tx
+                    .query_one(
+                        "SELECT EXISTS(SELECT 1 FROM awr_team.executions
+                         WHERE tenant_id=$1 AND project_id=$2 AND claim_id=$3
+                           AND state NOT IN ('succeeded','failed','cancelled'))",
+                        &[&tenant, &project, &a.claim_id],
+                    )
+                    .await?
+                    .get(0);
+                if run_depends_on_claim {
+                    return Err(PgError::PreconditionsChanged);
+                }
+            }
             // Check the clock again in the update; waiting or evaluating guards
             // must never resurrect a lease that expired after the first read.
             let updated = tx.query_opt("UPDATE awr_team.claims

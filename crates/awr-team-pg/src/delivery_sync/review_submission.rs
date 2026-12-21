@@ -123,14 +123,33 @@ pub(crate) async fn configured(
     project: &str,
     work: &str,
 ) -> PgResult<bool> {
-    // Disabled mappings retain the declared delivery chain instead of silently
-    // allowing report-only approval. Connector credentials are not disclosed.
+    // Disabled mappings and prior mapping/observation evidence retain the
+    // declared delivery chain instead of silently allowing report-only
+    // approval. Connector credentials are not disclosed.
     Ok(tx
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM awr_team.delivery_connectors
              WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3)
              OR EXISTS(SELECT 1 FROM awr_team.delivery_integration_intents
-             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3)",
+             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3)
+             OR EXISTS(SELECT 1 FROM awr_team.delivery_fact_heads
+             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3)
+             OR EXISTS(SELECT 1 FROM awr_team.delivery_notifications
+             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND inbox_id IS NOT NULL)
+             OR (
+                 EXISTS(SELECT 1 FROM awr_team.delivery_selections
+                 WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id=$3)
+                 AND (
+                     EXISTS(SELECT 1 FROM awr_team.delivery_sync_requests
+                     WHERE tenant_id=$1 AND project_id=$2
+                       AND result_json->>'op' IN ('delivery.connector.configure','delivery.route.reuse')
+                       AND result_json->>'work_id'=$3)
+                     OR EXISTS(SELECT 1 FROM awr_team.events
+                     WHERE tenant_id=$1 AND project_id=$2
+                       AND event_type IN ('delivery.connector.configure','delivery.route.reuse')
+                       AND work_id=$3)
+                 )
+             )",
             &[&tenant, &project, &work],
         )
         .await?
