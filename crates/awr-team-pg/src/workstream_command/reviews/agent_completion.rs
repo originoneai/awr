@@ -113,70 +113,178 @@ pub(crate) async fn verify_execution_with_context(
     let top_payload = cur_payload.clone();
     let mut seen_ids = std::collections::BTreeSet::from([receipt_id.clone()]);
     let expected_exec_epoch = exec.get::<_, Option<String>>("coordinator_epoch");
+    let mut requires_workspace_declaration =
+        exec.get::<_, Option<String>>("admission_mode").as_deref() == Some("caller_managed")
+            && executions::settlement::policy(exec)
+                .map_err(|_| PgError::EvidenceInvalid)?
+                .is_some();
+    if !requires_workspace_declaration {
+        let contract_row = tx
+            .query_opt(
+                "SELECT c.contract_json::text
+                 FROM awr_team.work_contracts c
+                 JOIN awr_team.projects p
+                   ON p.tenant_id = c.tenant_id AND p.id = c.project_id
+                 WHERE c.tenant_id = $1 AND c.project_id = $2
+                   AND c.scope_id = 'main' AND c.work_id = $3 AND c.contract_hash = $4
+                 ORDER BY (c.snapshot_id = p.active_snapshot_id) DESC, c.snapshot_id DESC
+                 LIMIT 1",
+                &[&tenant, &project, &ctx.work_id, &ctx.contract_hash],
+            )
+            .await?;
+        if let Some(contract_row) = contract_row {
+            let contract_text: String = contract_row.get(0);
+            let contract: awr_team::WorkContract =
+                serde_json::from_str(&contract_text).map_err(|_| PgError::EvidenceInvalid)?;
+            if contract.work_id.as_str() != ctx.work_id
+                || contract.hash().map_err(|_| PgError::EvidenceInvalid)? != ctx.contract_hash
+            {
+                return Err(PgError::EvidenceInvalid);
+            }
+            if contract.execution_settlement.is_some() {
+                requires_workspace_declaration = true;
+            }
+        } else if exec.get::<_, Option<String>>("admission_mode").as_deref()
+            == Some("caller_managed")
+        {
+            return Err(PgError::EvidenceInvalid);
+        }
+    }
+    let has_settled_shape = |p: &Value| {
+        p.get("settlement_policy").is_some()
+            || p.get("settlement_scope").is_some()
+            || p.get("resource_proof").is_some()
+            || p.get("admission_mode").is_some()
+            || p.get("admission_lease_version").is_some()
+            || p.get("lease_observation").is_some()
+            || p.get("claim_id").is_some()
+            || p.get("fence").is_some()
+            || p.get("execution_id").is_some()
+            || p.get("work_id").is_some()
+            || p.get("session_version").is_some()
+            || p.get("environment_digest").is_some()
+            || p.get("input_digest").is_some()
+            || p.get("effects_settled")
+                .is_some_and(|v| v != &Value::Bool(false))
+    };
+    let mut cur_reporter: String = row.get(4);
     let (caller_id, caller) = {
         let mut is_top = true;
         loop {
-            let link_settled = cur_payload.get("effects_settled").and_then(Value::as_bool);
-            let link_stopped_field = cur_payload.get("executor_stopped");
-            let link_stopped_valid_when_settled = match link_stopped_field {
-                None => true,
-                Some(Value::Bool(true)) => true,
-                Some(_) => false,
-            };
-            let link_stopped_valid_when_unsettled = match link_stopped_field {
-                None => true,
-                Some(Value::Bool(_)) => true,
-                Some(_) => false,
-            };
-            let link_outcome = cur_payload.get("outcome").and_then(Value::as_str);
-            let link_settlement_and_outcome_valid = if is_top {
-                link_settled == Some(true)
-                    && link_stopped_valid_when_settled
-                    && link_outcome == Some("succeeded")
-            } else {
-                // Mirror `executions/recovery.rs`: an unsettled reconciliation link
-                // with `scope_violation=false` can only be produced when outcome is
-                // `"unknown"` OR when outcome is `"succeeded"` with explicit
-                // `executor_stopped=false`.
-                match link_settled {
-                    Some(true) => {
-                        link_stopped_valid_when_settled && link_outcome == Some("succeeded")
+            if cur_kind == "reconcile" {
+                let link_settled = cur_payload.get("effects_settled").and_then(Value::as_bool);
+                let link_stopped_field = cur_payload.get("executor_stopped");
+                let link_stopped_valid_when_settled = match link_stopped_field {
+                    None => true,
+                    Some(Value::Bool(true)) => true,
+                    Some(_) => false,
+                };
+                let link_stopped_valid_when_unsettled = match link_stopped_field {
+                    None => true,
+                    Some(Value::Bool(_)) => true,
+                    Some(_) => false,
+                };
+                let link_outcome = cur_payload.get("outcome").and_then(Value::as_str);
+                let link_settlement_and_outcome_valid = if is_top {
+                    link_settled == Some(true)
+                        && link_stopped_valid_when_settled
+                        && link_outcome == Some("succeeded")
+                } else {
+                    // Mirror `executions/recovery.rs`: an unsettled reconciliation link
+                    // with `scope_violation=false` can only be produced when outcome is
+                    // `"unknown"` OR when outcome is `"succeeded"` with explicit
+                    // `executor_stopped=false`.
+                    match link_settled {
+                        Some(true) => {
+                            link_stopped_valid_when_settled && link_outcome == Some("succeeded")
+                        }
+                        Some(false) => match link_outcome {
+                            Some("unknown") => link_stopped_valid_when_unsettled,
+                            Some("succeeded") => link_stopped_field == Some(&Value::Bool(false)),
+                            _ => false,
+                        },
+                        None => false,
                     }
-                    Some(false) => match link_outcome {
-                        Some("unknown") => link_stopped_valid_when_unsettled,
-                        Some("succeeded") => link_stopped_field == Some(&Value::Bool(false)),
-                        _ => false,
-                    },
-                    None => false,
-                }
-            };
-            let link_note_ok = cur_payload
-                .get("note")
-                .and_then(Value::as_str)
-                .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'));
-            if cur_kind != "reconcile"
-                || awr_team::request_hash(&cur_payload).map_err(|_| PgError::EvidenceInvalid)?
-                    != cur_digest
-                || !link_note_ok
-                || !link_settlement_and_outcome_valid
-                || cur_payload["scope_violation"] != false
-                || cur_payload["input_digest"].as_str() != expected_input.as_deref()
-                || cur_payload["output_digest"].as_str() != expected_result.as_deref()
-                || (workspace_settled && cur_payload["output_digest"].as_str() != artifact_digest)
-                || cur_payload["environment_digest"].as_str() != expected_env.as_deref()
-                || cur_payload["observed_paths"] != expected_paths
-                || cur_payload["contract_hash"] != ctx.contract_hash
-                || cur_payload["workstream_id"] != ctx.workstream_id
-                || cur_payload["ownership_version"] != ctx.ownership_version
-                || cur_payload["coordinator_epoch"] != ctx.coordinator_epoch
-                || cur_payload
-                    .get("execution_coordinator_epoch")
+                };
+                let link_note_ok = cur_payload
+                    .get("note")
                     .and_then(Value::as_str)
-                    != expected_exec_epoch.as_deref()
-                || cur_payload["execution_session_id"] != session
-                || canonical_positive_version(&cur_payload["execution_version"])
-                    != Some(expected_prev_version)
-            {
+                    .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'));
+                if awr_team::request_hash(&cur_payload).map_err(|_| PgError::EvidenceInvalid)?
+                    != cur_digest
+                    || !link_note_ok
+                    || !link_settlement_and_outcome_valid
+                    || cur_payload["scope_violation"] != false
+                    || cur_payload["input_digest"].as_str() != expected_input.as_deref()
+                    || cur_payload["output_digest"].as_str() != expected_result.as_deref()
+                    || (workspace_settled
+                        && cur_payload["output_digest"].as_str() != artifact_digest)
+                    || cur_payload["environment_digest"].as_str() != expected_env.as_deref()
+                    || cur_payload["observed_paths"] != expected_paths
+                    || cur_payload["contract_hash"] != ctx.contract_hash
+                    || cur_payload["workstream_id"] != ctx.workstream_id
+                    || cur_payload["ownership_version"] != ctx.ownership_version
+                    || cur_payload["coordinator_epoch"] != ctx.coordinator_epoch
+                    || cur_payload
+                        .get("execution_coordinator_epoch")
+                        .and_then(Value::as_str)
+                        != expected_exec_epoch.as_deref()
+                    || cur_payload["execution_session_id"] != session
+                    || canonical_positive_version(&cur_payload["execution_version"])
+                        != Some(expected_prev_version)
+                {
+                    return Err(PgError::EvidenceInvalid);
+                }
+            } else if cur_kind == "caller_observation" && !is_top {
+                executions::baseline_transition::validate_stored_receipt(&cur_payload)?;
+                let obs_note_ok = cur_payload
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'));
+                if workspace_settled
+                    || has_settled_shape(&cur_payload)
+                    || cur_reporter != exec.get::<_, String>("executor_actor_id")
+                    || awr_team::request_hash(&cur_payload).map_err(|_| PgError::EvidenceInvalid)?
+                        != cur_digest
+                    || !obs_note_ok
+                    || canonical_positive_version(&cur_payload["execution_version"])
+                        .filter(|&v| v >= 2)
+                        != Some(expected_prev_version)
+                    || cur_payload["outcome"] != "succeeded"
+                    || cur_payload["scope_violation"] != false
+                    || cur_payload["output_digest"] != top_payload["output_digest"]
+                    || cur_payload["observed_paths"] != top_payload["observed_paths"]
+                    || cur_payload["contract_hash"] != top_payload["contract_hash"]
+                    || cur_payload["workstream_id"] != top_payload["workstream_id"]
+                    || cur_payload["ownership_version"] != top_payload["ownership_version"]
+                    || cur_payload["coordinator_epoch"].as_str() != expected_exec_epoch.as_deref()
+                    || cur_payload["client_id"] != client
+                    || cur_payload["session_id"] != session
+                {
+                    return Err(PgError::EvidenceInvalid);
+                }
+                if let Some(ws_decl) = cur_payload.get("workspace_settlement") {
+                    if cur_payload.get("effects_settled") != Some(&Value::Bool(false))
+                        || cur_payload.get("terminal_reported") != Some(&Value::Bool(true))
+                        || cur_payload.get("artifact_verified") != Some(&Value::Bool(false))
+                    {
+                        return Err(PgError::EvidenceInvalid);
+                    }
+                    Box::pin(executions::settlement::verify_unsettled_declaration(
+                        tx, tenant, project, ctx, exec, ws_decl,
+                    ))
+                    .await?;
+                } else if requires_workspace_declaration
+                    || cur_payload
+                        .get("terminal_reported")
+                        .is_some_and(|v| v != &Value::Bool(true))
+                    || cur_payload
+                        .get("artifact_verified")
+                        .is_some_and(|v| v != &Value::Bool(false))
+                {
+                    return Err(PgError::EvidenceInvalid);
+                }
+            } else {
                 return Err(PgError::EvidenceInvalid);
             }
             is_top = false;
@@ -199,12 +307,13 @@ pub(crate) async fn verify_execution_with_context(
             let parent_payload_text: String = parent.get(2);
             let parent_payload: Value =
                 serde_json::from_str(&parent_payload_text).map_err(|_| PgError::EvidenceInvalid)?;
-            if parent_kind == "reconcile" {
+            if matches!(parent_kind.as_str(), "reconcile" | "caller_observation") {
                 expected_prev_version = expected_prev_version
                     .checked_sub(1)
                     .ok_or(PgError::EvidenceInvalid)?;
                 cur_kind = parent_kind;
                 cur_digest = parent.get(1);
+                cur_reporter = parent.get(3);
                 cur_payload = parent_payload;
                 continue;
             }
@@ -217,25 +326,10 @@ pub(crate) async fn verify_execution_with_context(
     let expected_root_version = expected_prev_version
         .checked_sub(1)
         .ok_or(PgError::EvidenceInvalid)?;
-    let root_version_ok =
-        canonical_positive_version(&report["execution_version"]) == Some(expected_root_version);
-    let root_workspace_settled = workspace_settled
-        || report.get("settlement_policy").is_some()
-        || report.get("settlement_scope").is_some()
-        || report.get("resource_proof").is_some()
-        || report.get("admission_mode").is_some()
-        || report.get("admission_lease_version").is_some()
-        || report.get("lease_observation").is_some()
-        || report.get("claim_id").is_some()
-        || report.get("fence").is_some()
-        || report.get("execution_id").is_some()
-        || report.get("work_id").is_some()
-        || report.get("session_version").is_some()
-        || report.get("environment_digest").is_some()
-        || report.get("input_digest").is_some()
-        || report
-            .get("effects_settled")
-            .is_some_and(|v| v != &Value::Bool(false));
+    let root_version_ok = canonical_positive_version(&report["execution_version"])
+        .filter(|&v| v >= 2)
+        == Some(expected_root_version);
+    let root_workspace_settled = workspace_settled || has_settled_shape(&report);
     let root_input_ok = if root_workspace_settled {
         report.get("input_digest").and_then(Value::as_str) == expected_input.as_deref()
     } else {
@@ -274,6 +368,7 @@ pub(crate) async fn verify_execution_with_context(
         .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'));
     if caller.get::<_, String>(0) != "caller_asserted"
         || caller.get::<_, String>(3) != exec.get::<_, String>("executor_actor_id")
+        || !report.get("reviewed_receipt_id").is_none_or(Value::is_null)
         || awr_team::request_hash(&report).map_err(|_| PgError::EvidenceInvalid)?
             != caller.get::<_, String>(1)
         || !caller_work_ok
@@ -325,40 +420,6 @@ pub(crate) async fn verify_execution_with_context(
         ))
         .await?;
     } else {
-        let mut requires_workspace_declaration =
-            exec.get::<_, Option<String>>("admission_mode").as_deref() == Some("caller_managed")
-                && executions::settlement::policy(exec)
-                    .map_err(|_| PgError::EvidenceInvalid)?
-                    .is_some();
-        if !requires_workspace_declaration {
-            let contract_row = tx
-                .query_opt(
-                    "SELECT c.contract_json::text
-                     FROM awr_team.work_contracts c
-                     JOIN awr_team.projects p
-                       ON p.tenant_id = c.tenant_id AND p.id = c.project_id
-                     WHERE c.tenant_id = $1 AND c.project_id = $2
-                       AND c.scope_id = 'main' AND c.work_id = $3 AND c.contract_hash = $4
-                     ORDER BY (c.snapshot_id = p.active_snapshot_id) DESC, c.snapshot_id DESC
-                     LIMIT 1",
-                    &[&tenant, &project, &ctx.work_id, &ctx.contract_hash],
-                )
-                .await?;
-            let Some(contract_row) = contract_row else {
-                return Err(PgError::EvidenceInvalid);
-            };
-            let contract_text: String = contract_row.get(0);
-            let contract: awr_team::WorkContract =
-                serde_json::from_str(&contract_text).map_err(|_| PgError::EvidenceInvalid)?;
-            if contract.work_id.as_str() != ctx.work_id
-                || contract.hash().map_err(|_| PgError::EvidenceInvalid)? != ctx.contract_hash
-            {
-                return Err(PgError::EvidenceInvalid);
-            }
-            if contract.execution_settlement.is_some() {
-                requires_workspace_declaration = true;
-            }
-        }
         if requires_workspace_declaration
             || report
                 .get("terminal_reported")
@@ -369,6 +430,98 @@ pub(crate) async fn verify_execution_with_context(
         {
             return Err(PgError::EvidenceInvalid);
         }
+    }
+    let observed_paths: Vec<String> = top_payload
+        .get("observed_paths")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or(PgError::EvidenceInvalid)?;
+    if observed_paths.len() > 128
+        || observed_paths
+            .iter()
+            .any(|p| !executions::canonical_path(p))
+    {
+        return Err(PgError::EvidenceInvalid);
+    }
+    let declared_scope: Vec<String> = serde_json::from_value(exec.get("declared_scope_json"))
+        .map_err(|_| PgError::EvidenceInvalid)?;
+    let scope_contract_row = tx
+        .query_opt(
+            "SELECT c.contract_json::text
+             FROM awr_team.work_contracts c
+             JOIN awr_team.projects p
+               ON p.tenant_id = c.tenant_id AND p.id = c.project_id
+             WHERE c.tenant_id = $1 AND c.project_id = $2
+               AND c.scope_id = 'main' AND c.work_id = $3 AND c.contract_hash = $4
+             ORDER BY (c.snapshot_id = p.active_snapshot_id) DESC, c.snapshot_id DESC
+             LIMIT 1",
+            &[&tenant, &project, &ctx.work_id, &ctx.contract_hash],
+        )
+        .await?;
+    let scope_contract = match scope_contract_row {
+        Some(row) => {
+            let text: String = row.get(0);
+            let contract: awr_team::WorkContract =
+                serde_json::from_str(&text).map_err(|_| PgError::EvidenceInvalid)?;
+            if contract.work_id.as_str() != ctx.work_id
+                || contract.hash().map_err(|_| PgError::EvidenceInvalid)? != ctx.contract_hash
+            {
+                return Err(PgError::EvidenceInvalid);
+            }
+            Some(contract)
+        }
+        None => None,
+    };
+    let scope_exceeded = if let Some(contract) = scope_contract.as_ref() {
+        let claim_id: Option<String> = exec.get("claim_id");
+        executions::observed_paths_exceed_effective_scope(
+            tx,
+            tenant,
+            project,
+            ctx.work_id,
+            claim_id.as_deref(),
+            contract,
+            &declared_scope,
+            &observed_paths,
+        )
+        .await?
+    } else {
+        !observed_paths.is_empty()
+            && observed_paths.iter().any(|p| {
+                !declared_scope
+                    .iter()
+                    .any(|s| executions::canonical_path(s) && crate::graph::path_within_scope(s, p))
+            })
+    };
+    if scope_exceeded {
+        return Err(PgError::EvidenceInvalid);
+    }
+    let all_receipt_rows = tx
+        .query(
+            "SELECT id,receipt_kind FROM awr_team.execution_receipts
+             WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3",
+            &[&tenant, &project, &id],
+        )
+        .await?;
+    let mut caller_root_count = 0usize;
+    for rrow in all_receipt_rows {
+        let rid: String = rrow.get(0);
+        let rkind: String = rrow.get(1);
+        if rkind == "caller_asserted" {
+            caller_root_count += 1;
+            if rid != caller_id {
+                return Err(PgError::EvidenceInvalid);
+            }
+        } else if !seen_ids.contains(&rid) {
+            return Err(PgError::EvidenceInvalid);
+        }
+    }
+    if caller_root_count != 1 {
+        return Err(PgError::EvidenceInvalid);
     }
     let mut binding = json!({"caller_receipt_id":caller_id,"reconcile_receipt_id":receipt_id,
         "executor_client_id":client,"execution_basis":"caller_asserted_reconciled"});

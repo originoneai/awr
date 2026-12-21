@@ -168,6 +168,52 @@ pub(crate) fn validate_inbox_fact(b: &InboxFactValidation<'_>) -> bool {
     seen_fact_ids.contains(b.fact_id)
 }
 
+fn immutable_observation_fields_match(
+    inbox_receipt: &Value,
+    fact_ids_text: Option<&str>,
+    connector_id: Option<&str>,
+    event_id: Option<&str>,
+    input_digest: Option<&str>,
+    inspection_id: Option<&str>,
+    candidate_digest: Option<&str>,
+    selection_version: Option<&str>,
+    source_snapshot_id: Option<&str>,
+    state: Option<&str>,
+    fact_source: Option<&str>,
+    notification_id: Option<&str>,
+    acceptance_ready_false: bool,
+    source_synchronized_false: bool,
+    all_strings_typed: bool,
+) -> bool {
+    if !acceptance_ready_false || !source_synchronized_false || !all_strings_typed {
+        return false;
+    }
+    let Some(orig_fact_ids) = fact_ids_text.and_then(|t| serde_json::from_str::<Value>(t).ok())
+    else {
+        return false;
+    };
+    inbox_receipt.get("fact_ids") == Some(&orig_fact_ids)
+        && inbox_receipt.get("connector_id").and_then(Value::as_str) == connector_id
+        && inbox_receipt.get("event_id").and_then(Value::as_str) == event_id
+        && inbox_receipt.get("input_digest").and_then(Value::as_str) == input_digest
+        && inbox_receipt.get("inspection_id").and_then(Value::as_str) == inspection_id
+        && inbox_receipt
+            .get("candidate_digest")
+            .and_then(Value::as_str)
+            == candidate_digest
+        && inbox_receipt
+            .get("selection_version")
+            .and_then(Value::as_str)
+            == selection_version
+        && inbox_receipt
+            .get("source_snapshot_id")
+            .and_then(Value::as_str)
+            == source_snapshot_id
+        && inbox_receipt.get("state").and_then(Value::as_str) == state
+        && inbox_receipt.get("fact_source").and_then(Value::as_str) == fact_source
+        && inbox_receipt.get("notification_id").and_then(Value::as_str) == notification_id
+}
+
 /// Verify database-backed completeness of an inbox observation receipt:
 /// non-acceptance flags, exact notification linkage (including work identity),
 /// persisted membership of all listed facts, prohibition of unlisted non-proof
@@ -241,16 +287,20 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
         let fslot: String = row.get(1);
         let env_text: String = row.get(2);
         if receipt_ids.contains(&fid) {
-            if let Ok(env) = serde_json::from_str::<DeliveryEnvelope>(&env_text) {
-                match env.record {
-                    DeliveryRecord::IntegrationObservation(obs) => {
-                        listed_obs_refs.insert(obs.external_reference);
-                    }
-                    DeliveryRecord::IntegrationContentProof(_) => {
-                        proof_count += 1;
-                    }
-                    _ => {}
+            let Ok(env) = serde_json::from_str::<DeliveryEnvelope>(&env_text) else {
+                return Ok(false);
+            };
+            if slot(&env.record).ok().as_deref() != Some(fslot.as_str()) {
+                return Ok(false);
+            }
+            match env.record {
+                DeliveryRecord::IntegrationObservation(obs) => {
+                    listed_obs_refs.insert(obs.external_reference);
                 }
+                DeliveryRecord::IntegrationContentProof(_) => {
+                    proof_count += 1;
+                }
+                _ => {}
             }
         } else {
             unlisted_rows.push((fslot, env_text));
@@ -280,7 +330,33 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
     }
     let journal_rows = tx
         .query(
-            "SELECT result_json->>'work_id',result_json#>'{data,observation_receipt,fact_ids}'
+            "SELECT request_id,
+                    result_json->>'request_id',
+                    result_json->>'work_id',
+                    result_json->>'workstream_id',
+                    (result_json#>'{data,observation_receipt,fact_ids}')::text,
+                    result_json#>>'{data,observation_receipt,connector_id}',
+                    result_json#>>'{data,observation_receipt,event_id}',
+                    result_json#>>'{data,observation_receipt,input_digest}',
+                    result_json#>>'{data,observation_receipt,inspection_id}',
+                    result_json#>>'{data,observation_receipt,candidate_digest}',
+                    result_json#>>'{data,observation_receipt,selection_version}',
+                    result_json#>>'{data,observation_receipt,source_snapshot_id}',
+                    result_json#>>'{data,observation_receipt,state}',
+                    result_json#>>'{data,observation_receipt,fact_source}',
+                    result_json#>>'{data,observation_receipt,notification_id}',
+                    COALESCE(result_json#>'{data,observation_receipt,acceptance_ready}'='false'::jsonb, FALSE),
+                    COALESCE(result_json#>'{data,observation_receipt,source_synchronized}'='false'::jsonb, FALSE),
+                    (jsonb_typeof(result_json#>'{data,observation_receipt,connector_id}')='string'
+                     AND jsonb_typeof(result_json#>'{data,observation_receipt,event_id}')='string'
+                     AND jsonb_typeof(result_json#>'{data,observation_receipt,input_digest}')='string'
+                     AND jsonb_typeof(result_json#>'{data,observation_receipt,inspection_id}')='string'
+                     AND jsonb_typeof(result_json#>'{data,observation_receipt,candidate_digest}')='string'
+                     AND jsonb_typeof(result_json#>'{data,observation_receipt,selection_version}')='string'
+                     AND jsonb_typeof(result_json#>'{data,observation_receipt,source_snapshot_id}')='string'
+                     AND jsonb_typeof(result_json#>'{data,observation_receipt,state}')='string'
+                     AND jsonb_typeof(result_json#>'{data,observation_receipt,fact_source}')='string'
+                     AND jsonb_typeof(result_json#>'{data,observation_receipt,notification_id}')='string')
              FROM awr_team.delivery_sync_requests
              WHERE tenant_id=$1 AND project_id=$2
                AND jsonb_typeof(result_json)='object'
@@ -295,16 +371,61 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
     if journal_rows.len() != 1 {
         return Ok(false);
     }
-    let journal_work_id: Option<String> = journal_rows[0].get(0);
-    let journal_fact_ids: Option<Value> = journal_rows[0].get(1);
-    if journal_work_id.as_deref() != Some(expected_work_id)
-        || journal_fact_ids.as_ref() != receipt.get("fact_ids")
+    let jrow = &journal_rows[0];
+    let journal_col_req_id: String = jrow.get(0);
+    let journal_json_req_id: Option<String> = jrow.get(1);
+    let journal_work_id: Option<String> = jrow.get(2);
+    let journal_ws_id: Option<String> = jrow.get(3);
+    if journal_json_req_id.as_deref() != Some(journal_col_req_id.as_str())
+        || journal_work_id.as_deref() != Some(expected_work_id)
+        || journal_ws_id.as_deref().is_none_or(|s| s.trim().is_empty())
+        || !immutable_observation_fields_match(
+            &receipt,
+            jrow.get::<_, Option<String>>(4).as_deref(),
+            jrow.get::<_, Option<String>>(5).as_deref(),
+            jrow.get::<_, Option<String>>(6).as_deref(),
+            jrow.get::<_, Option<String>>(7).as_deref(),
+            jrow.get::<_, Option<String>>(8).as_deref(),
+            jrow.get::<_, Option<String>>(9).as_deref(),
+            jrow.get::<_, Option<String>>(10).as_deref(),
+            jrow.get::<_, Option<String>>(11).as_deref(),
+            jrow.get::<_, Option<String>>(12).as_deref(),
+            jrow.get::<_, Option<String>>(13).as_deref(),
+            jrow.get::<_, Option<String>>(14).as_deref(),
+            jrow.get::<_, bool>(15),
+            jrow.get::<_, bool>(16),
+            jrow.get::<_, bool>(17),
+        )
     {
         return Ok(false);
     }
     let event_rows = tx
         .query(
-            "SELECT work_id,payload_json#>'{observation_receipt,fact_ids}'
+            "SELECT work_id,
+                    workstream_id,
+                    (payload_json#>'{observation_receipt,fact_ids}')::text,
+                    payload_json#>>'{observation_receipt,connector_id}',
+                    payload_json#>>'{observation_receipt,event_id}',
+                    payload_json#>>'{observation_receipt,input_digest}',
+                    payload_json#>>'{observation_receipt,inspection_id}',
+                    payload_json#>>'{observation_receipt,candidate_digest}',
+                    payload_json#>>'{observation_receipt,selection_version}',
+                    payload_json#>>'{observation_receipt,source_snapshot_id}',
+                    payload_json#>>'{observation_receipt,state}',
+                    payload_json#>>'{observation_receipt,fact_source}',
+                    payload_json#>>'{observation_receipt,notification_id}',
+                    COALESCE(payload_json#>'{observation_receipt,acceptance_ready}'='false'::jsonb, FALSE),
+                    COALESCE(payload_json#>'{observation_receipt,source_synchronized}'='false'::jsonb, FALSE),
+                    (jsonb_typeof(payload_json#>'{observation_receipt,connector_id}')='string'
+                     AND jsonb_typeof(payload_json#>'{observation_receipt,event_id}')='string'
+                     AND jsonb_typeof(payload_json#>'{observation_receipt,input_digest}')='string'
+                     AND jsonb_typeof(payload_json#>'{observation_receipt,inspection_id}')='string'
+                     AND jsonb_typeof(payload_json#>'{observation_receipt,candidate_digest}')='string'
+                     AND jsonb_typeof(payload_json#>'{observation_receipt,selection_version}')='string'
+                     AND jsonb_typeof(payload_json#>'{observation_receipt,source_snapshot_id}')='string'
+                     AND jsonb_typeof(payload_json#>'{observation_receipt,state}')='string'
+                     AND jsonb_typeof(payload_json#>'{observation_receipt,fact_source}')='string'
+                     AND jsonb_typeof(payload_json#>'{observation_receipt,notification_id}')='string')
              FROM awr_team.events
              WHERE tenant_id=$1 AND project_id=$2
                AND event_type='delivery.facts.ingest'
@@ -318,10 +439,28 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
     if event_rows.len() != 1 {
         return Ok(false);
     }
-    let ev_work_id: Option<String> = event_rows[0].get(0);
-    let ev_fact_ids: Option<Value> = event_rows[0].get(1);
+    let erow = &event_rows[0];
+    let ev_work_id: Option<String> = erow.get(0);
+    let ev_ws_id: Option<String> = erow.get(1);
     if ev_work_id.as_deref() != Some(expected_work_id)
-        || ev_fact_ids.as_ref() != receipt.get("fact_ids")
+        || ev_ws_id != journal_ws_id
+        || !immutable_observation_fields_match(
+            &receipt,
+            erow.get::<_, Option<String>>(2).as_deref(),
+            erow.get::<_, Option<String>>(3).as_deref(),
+            erow.get::<_, Option<String>>(4).as_deref(),
+            erow.get::<_, Option<String>>(5).as_deref(),
+            erow.get::<_, Option<String>>(6).as_deref(),
+            erow.get::<_, Option<String>>(7).as_deref(),
+            erow.get::<_, Option<String>>(8).as_deref(),
+            erow.get::<_, Option<String>>(9).as_deref(),
+            erow.get::<_, Option<String>>(10).as_deref(),
+            erow.get::<_, Option<String>>(11).as_deref(),
+            erow.get::<_, Option<String>>(12).as_deref(),
+            erow.get::<_, bool>(13),
+            erow.get::<_, bool>(14),
+            erow.get::<_, bool>(15),
+        )
     {
         return Ok(false);
     }

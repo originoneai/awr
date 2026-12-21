@@ -338,8 +338,22 @@ pub(super) async fn require_settled(
             session_version: retained_session_version,
             lease_version: retained_lease_version,
         };
+        let exec_contract = load_execution_contract(tx, tenant, project, &run).await?;
         if awr_team::request_hash(&payload).map_err(|_| PgError::EvidenceInvalid)? != hash
             || !bound_terminal_receipt(&run, &payload, &kind, &counters)
+        {
+            return Err(PgError::RecoveryBlocked);
+        }
+        if receipt_scope_exceeds_admission(
+            tx,
+            tenant,
+            project,
+            &run,
+            exec_contract.as_ref(),
+            &payload,
+        )
+        .await?
+            && payload.get("scope_violation") != Some(&Value::Bool(true))
         {
             return Err(PgError::RecoveryBlocked);
         }
@@ -358,6 +372,10 @@ pub(super) async fn require_settled(
                 || !payload
                     .get("reviewed_receipt_id")
                     .is_none_or(Value::is_null)
+                || !crate::workstream_command::executions::settlement::verify_lease_observation_for_policy(
+                    tx, &run, &payload,
+                )
+                .await?
                 || !Box::pin(workspace_resources_match(
                     tx, tenant, project, &run, &payload,
                 ))
@@ -448,6 +466,7 @@ pub(super) async fn require_settled(
             let mut cur_payload = payload;
             let mut cur_version = positive_decimal(&cur_payload["execution_version"])
                 .ok_or(PgError::RecoveryBlocked)?;
+            let mut reconcile_spans = Vec::new();
             let mut reached_caller_id: Option<String> = None;
             loop {
                 let parent_id = match cur_payload.get("reviewed_receipt_id") {
@@ -474,6 +493,9 @@ pub(super) async fn require_settled(
                 let parent_version = positive_decimal(&parent_payload["execution_version"])
                     .filter(|&v| v < cur_version)
                     .ok_or(PgError::RecoveryBlocked)?;
+                if cur_kind == "reconcile" && parent_version + 1 < cur_version {
+                    reconcile_spans.push((parent_version, cur_version));
+                }
                 match parent_kind.as_str() {
                     "reconcile" | "trusted_executor" => {
                         if !validate_intermediate_recovery_receipt(
@@ -481,6 +503,19 @@ pub(super) async fn require_settled(
                             &parent_payload,
                             parent_kind,
                         ) {
+                            return Err(PgError::RecoveryBlocked);
+                        }
+                        if receipt_scope_exceeds_admission(
+                            tx,
+                            tenant,
+                            project,
+                            &run,
+                            exec_contract.as_ref(),
+                            &parent_payload,
+                        )
+                        .await?
+                            && parent_payload.get("scope_violation") != Some(&Value::Bool(true))
+                        {
                             return Err(PgError::RecoveryBlocked);
                         }
                         if parent_payload.get("effects_settled") == Some(&Value::Bool(true))
@@ -504,6 +539,19 @@ pub(super) async fn require_settled(
                         {
                             return Err(PgError::RecoveryBlocked);
                         }
+                        if receipt_scope_exceeds_admission(
+                            tx,
+                            tenant,
+                            project,
+                            &run,
+                            exec_contract.as_ref(),
+                            &parent_payload,
+                        )
+                        .await?
+                            && parent_payload.get("scope_violation") != Some(&Value::Bool(true))
+                        {
+                            return Err(PgError::RecoveryBlocked);
+                        }
                         cur_kind = parent_kind.clone();
                         cur_payload = parent_payload;
                         cur_version = parent_version;
@@ -518,9 +566,28 @@ pub(super) async fn require_settled(
                         ) else {
                             return Err(PgError::RecoveryBlocked);
                         };
+                        if receipt_scope_exceeds_admission(
+                            tx,
+                            tenant,
+                            project,
+                            &run,
+                            exec_contract.as_ref(),
+                            &parent_payload,
+                        )
+                        .await?
+                            && parent_payload.get("scope_violation") != Some(&Value::Bool(true))
+                        {
+                            return Err(PgError::RecoveryBlocked);
+                        }
                         if caller_settled
                             && (cur_kind == "caller_observation"
                                 || !settled_parent_agrees_with_child(&parent_payload, &cur_payload)
+                                || !crate::workstream_command::executions::settlement::verify_lease_observation_for_policy(
+                                    tx,
+                                    &run,
+                                    &parent_payload,
+                                )
+                                .await?
                                 || !Box::pin(workspace_resources_match(
                                     tx,
                                     tenant,
@@ -544,6 +611,29 @@ pub(super) async fn require_settled(
             {
                 return Err(PgError::RecoveryBlocked);
             }
+            for (rid, (rkind, rdigest, rtext, _)) in &receipts_by_id {
+                if seen_ids.contains(rid) {
+                    continue;
+                }
+                if !matches!(rkind.as_str(), "reconcile" | "trusted_executor") {
+                    return Err(PgError::RecoveryBlocked);
+                }
+                let Ok(rpayload) = serde_json::from_str::<Value>(rtext) else {
+                    return Err(PgError::RecoveryBlocked);
+                };
+                if awr_team::request_hash(&rpayload).ok().as_deref() != Some(rdigest.as_str()) {
+                    return Err(PgError::RecoveryBlocked);
+                }
+                // A settled recovery receipt can never be bypassed or skipped by a later link.
+                if rpayload.get("effects_settled") != Some(&Value::Bool(false)) {
+                    return Err(PgError::RecoveryBlocked);
+                }
+                if let Some(rv) = positive_decimal(&rpayload["execution_version"])
+                    && reconcile_spans.iter().any(|&(lo, hi)| lo < rv && rv < hi)
+                {
+                    return Err(PgError::RecoveryBlocked);
+                }
+            }
             match &reached_caller_id {
                 Some(root_id) => {
                     if caller_ids.len() != 1 || caller_ids[0] != *root_id {
@@ -564,6 +654,88 @@ pub(super) async fn require_settled(
 struct RetainedCounters {
     session_version: Option<i64>,
     lease_version: Option<i64>,
+}
+
+async fn load_execution_contract(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    run: &Row,
+) -> PgResult<Option<awr_team::WorkContract>> {
+    let work_id: String = run.get("work_id");
+    let contract_hash: String = run.get("contract_hash");
+    let row = tx
+        .query_opt(
+            "SELECT c.contract_json::text
+             FROM awr_team.work_contracts c
+             JOIN awr_team.projects p
+               ON p.tenant_id = c.tenant_id AND p.id = c.project_id
+             WHERE c.tenant_id = $1 AND c.project_id = $2
+               AND c.scope_id = 'main' AND c.work_id = $3 AND c.contract_hash = $4
+             ORDER BY (c.snapshot_id = p.active_snapshot_id) DESC, c.snapshot_id DESC
+             LIMIT 1",
+            &[&tenant, &project, &work_id, &contract_hash],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let text: String = row.get(0);
+    let Ok(contract) = serde_json::from_str::<awr_team::WorkContract>(&text) else {
+        return Err(PgError::RecoveryBlocked);
+    };
+    if contract.work_id.as_str() != work_id
+        || contract.hash().ok().as_deref() != Some(contract_hash.as_str())
+    {
+        return Err(PgError::RecoveryBlocked);
+    }
+    Ok(Some(contract))
+}
+
+async fn receipt_scope_exceeds_admission(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    run: &Row,
+    contract: Option<&awr_team::WorkContract>,
+    payload: &Value,
+) -> PgResult<bool> {
+    let observed: Vec<String> = payload
+        .get("observed_paths")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or(PgError::RecoveryBlocked)?;
+    if observed.is_empty() {
+        return Ok(false);
+    }
+    let declared: Vec<String> = serde_json::from_value(run.get("declared_scope_json"))
+        .map_err(|_| PgError::RecoveryBlocked)?;
+    if let Some(contract) = contract {
+        let work_id: String = run.get("work_id");
+        let claim_id: Option<String> = run.get("claim_id");
+        return crate::workstream_command::executions::observed_paths_exceed_effective_scope(
+            tx,
+            tenant,
+            project,
+            &work_id,
+            claim_id.as_deref(),
+            contract,
+            &declared,
+            &observed,
+        )
+        .await;
+    }
+    let within_declared = |path: &str| {
+        declared.iter().any(|s| {
+            crate::workstream_command::executions::canonical_path(s)
+                && crate::graph::path_within_scope(s, path)
+        })
+    };
+    Ok(observed.iter().any(|p| !within_declared(p)))
 }
 
 fn is_hex_digest(s: &str) -> bool {
@@ -726,7 +898,15 @@ fn validate_caller_receipt_for_activation(
         || cpayload.get("effects_settled") == Some(&Value::Bool(true))
         || cpayload.get("settlement_policy").is_some()
         || cpayload.get("settlement_scope").is_some()
-        || cpayload.get("resource_proof").is_some();
+        || cpayload.get("resource_proof").is_some()
+        || cpayload.get("admission_mode").is_some()
+        || cpayload.get("admission_lease_version").is_some()
+        || cpayload.get("lease_observation").is_some()
+        || cpayload.get("claim_id").is_some()
+        || cpayload.get("fence").is_some()
+        || cpayload.get("session_version").is_some()
+        || cpayload.get("environment_digest").is_some()
+        || cpayload.get("input_digest").is_some();
     if is_followup {
         if caller_settled_shape {
             return None;

@@ -91,41 +91,101 @@ pub(super) async fn available(
     let Some(latest) = latest else {
         return Ok(false);
     };
-    let payload = &latest["payload"];
+    let Some(latest_id) = latest["receipt_id"].as_str() else {
+        return Ok(false);
+    };
+    let run_id: String = run.get("id");
     if !controlled(run, auth, stream, contract)
         || !run.get::<_, bool>("recovery_blocked")
         || run
             .get::<_, Option<String>>("recovery_execution_id")
             .as_deref()
-            != Some(run.get::<_, String>("id").as_str())
+            != Some(run_id.as_str())
         || run
             .get::<_, Option<String>>("recovery_receipt_id")
             .as_deref()
-            != latest["receipt_id"].as_str()
-        || !matches!(
-            latest["receipt_kind"].as_str(),
-            Some("caller_asserted" | "caller_observation")
-        )
-        || awr_team::request_hash(payload).ok().as_deref() != latest["digest"].as_str()
-        || payload["scope_violation"] != false
-        || payload["client_id"] != auth.client_id
-        || payload["session_id"]
-            != run
-                .get::<_, Option<String>>("session_id")
-                .unwrap_or_default()
-        || payload["coordinator_epoch"] != auth.epoch
-        || payload["contract_hash"] != contract
-        || payload["workstream_id"] != stream.to_string()
-        || payload["ownership_version"]
-            .as_str()
-            .and_then(|v| version(v).ok())
-            != run.get::<_, Option<i64>>("ownership_version")
-        || payload["execution_version"]
-            .as_str()
-            .and_then(|v| version(v).ok())
-            .and_then(|v| v.checked_add(1))
-            != Some(run.get::<_, i64>("execution_version"))
+            != Some(latest_id)
     {
+        return Ok(false);
+    }
+    let all_rows = tx
+        .query(
+            "SELECT id,receipt_kind,digest,payload_json::text,reporter_actor_id
+             FROM awr_team.execution_receipts
+             WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3",
+            &[&tenant, &project, &run_id],
+        )
+        .await?;
+    let mut by_id = std::collections::HashMap::with_capacity(all_rows.len());
+    for row in all_rows {
+        let rid: String = row.get(0);
+        let rkind: String = row.get(1);
+        let rdigest: String = row.get(2);
+        let rtext: String = row.get(3);
+        let rreporter: String = row.get(4);
+        by_id.insert(rid, (rkind, rdigest, rtext, rreporter));
+    }
+    let expected_session = run
+        .get::<_, Option<String>>("session_id")
+        .unwrap_or_default();
+    let expected_ownership = run.get::<_, Option<i64>>("ownership_version");
+    let mut expected_version = run.get::<_, i64>("execution_version").checked_sub(1);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cur_id = latest_id.to_owned();
+    loop {
+        if !seen.insert(cur_id.clone()) {
+            return Ok(false);
+        }
+        let Some((kind, digest, payload_text, reporter)) = by_id.get(&cur_id) else {
+            return Ok(false);
+        };
+        let Ok(payload) = serde_json::from_str::<Value>(payload_text) else {
+            return Ok(false);
+        };
+        let Some(exp_v) = expected_version else {
+            return Ok(false);
+        };
+        if reporter != &auth.actor_id
+            || !matches!(kind.as_str(), "caller_asserted" | "caller_observation")
+            || awr_team::request_hash(&payload).ok().as_deref() != Some(digest.as_str())
+            || payload["scope_violation"] != false
+            || payload["client_id"] != auth.client_id
+            || payload["session_id"] != expected_session
+            || payload["coordinator_epoch"] != auth.epoch
+            || payload["contract_hash"] != contract
+            || payload["workstream_id"] != stream.to_string()
+            || payload["ownership_version"]
+                .as_str()
+                .and_then(|v| settlement::canonical_positive_receipt_version(v))
+                != expected_ownership
+            || payload["execution_version"]
+                .as_str()
+                .and_then(|v| settlement::canonical_positive_receipt_version(v))
+                .filter(|&v| v >= 2)
+                != Some(exp_v)
+        {
+            return Ok(false);
+        }
+        if kind == "caller_asserted" {
+            if !payload
+                .get("reviewed_receipt_id")
+                .is_none_or(Value::is_null)
+            {
+                return Ok(false);
+            }
+            break;
+        }
+        let Some(parent_id) = payload
+            .get("reviewed_receipt_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Ok(false);
+        };
+        expected_version = exp_v.checked_sub(1);
+        cur_id = parent_id.to_owned();
+    }
+    if seen.len() != by_id.len() {
         return Ok(false);
     }
     Ok(exact_resources(tx, tenant, project, run).await?

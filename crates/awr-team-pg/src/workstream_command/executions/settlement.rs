@@ -465,8 +465,8 @@ struct WorkspaceReceipt {
     artifact_verified: bool,
     settlement_scope: String,
     resource_proof: Vec<ResourceProof>,
-    #[serde(default)]
-    lease_observation: Option<LeaseObservation>,
+    #[serde(default, rename = "lease_observation")]
+    _lease_observation: Option<LeaseObservation>,
     #[serde(default, rename = "baseline_transition")]
     _baseline_transition: Option<baseline_transition::BaselineTransition>,
     #[serde(default, rename = "baseline_transition_provenance")]
@@ -506,6 +506,54 @@ pub(crate) async fn verify_receipt_with_context(
     .await
 }
 
+/// Verify that a settled caller receipt's `lease_observation` field matches the
+/// execution's admitted settlement policy mode (absent under V1, valid typed
+/// timestamp comparison under V2).
+pub(crate) async fn verify_lease_observation_for_policy(
+    tx: &Transaction<'_>,
+    run: &Row,
+    payload: &Value,
+) -> PgResult<bool> {
+    let Ok(Some(stored)) = policy(run) else {
+        return Ok(false);
+    };
+    let lease_observation: Option<LeaseObservation> = match payload.get("lease_observation") {
+        None => None,
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(obs) => Some(obs),
+            Err(_) => return Ok(false),
+        },
+    };
+    match (stored.mode, &lease_observation) {
+        (ExecutionSettlementMode::IndependentWorkspaceV1, None)
+            if payload.get("lease_observation").is_none() =>
+        {
+            Ok(true)
+        }
+        (ExecutionSettlementMode::IndependentWorkspaceV2, Some(observation)) => {
+            let valid = tx
+                .query_one(
+                    "SELECT CASE WHEN $1='live' THEN $2::text::timestamptz>$3::text::timestamptz
+                 ELSE $2::text::timestamptz<=$3::text::timestamptz END",
+                    &[
+                        &if observation.basis == LeaseBasis::Live {
+                            "live"
+                        } else {
+                            "expired_current"
+                        },
+                        &observation.expires_at,
+                        &observation.observed_at,
+                    ],
+                )
+                .await
+                .map(|r| r.get::<_, bool>(0))
+                .unwrap_or(false);
+            Ok(valid)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Shared verifier for workspace-settled `caller_asserted` receipts, parameterized
 /// by the execution version that immediately followed that receipt so both direct
 /// completion and reconciled chains run the exact same settlement checks.
@@ -535,37 +583,36 @@ pub(crate) async fn verify_receipt_at_version_with_context(
     let stored = policy(run)
         .map_err(|_| PgError::EvidenceInvalid)?
         .ok_or(PgError::EvidenceInvalid)?;
-    match (stored.mode, &receipt.lease_observation) {
-        (ExecutionSettlementMode::IndependentWorkspaceV1, None)
-            if payload.get("lease_observation").is_none() => {}
-        (ExecutionSettlementMode::IndependentWorkspaceV2, Some(observation)) => {
-            let valid: bool = tx
-                .query_one(
-                    "SELECT CASE WHEN $1='live' THEN $2::text::timestamptz>$3::text::timestamptz
-                 ELSE $2::text::timestamptz<=$3::text::timestamptz END",
-                    &[
-                        &if observation.basis == LeaseBasis::Live {
-                            "live"
-                        } else {
-                            "expired_current"
-                        },
-                        &observation.expires_at,
-                        &observation.observed_at,
-                    ],
-                )
-                .await
-                .map_err(|_| PgError::EvidenceInvalid)?
-                .get(0);
-            if !valid {
-                return Err(PgError::EvidenceInvalid);
-            }
-        }
-        _ => return Err(PgError::EvidenceInvalid),
+    if !verify_lease_observation_for_policy(tx, run, payload).await? {
+        return Err(PgError::EvidenceInvalid);
     }
+    let retained_session_version: Option<i64> = match run.get::<_, Option<String>>("session_id") {
+        Some(ref sid) => tx
+            .query_opt(
+                "SELECT session_version FROM awr_team.sessions
+                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                &[&tenant, &project, sid],
+            )
+            .await?
+            .map(|r| r.get(0)),
+        None => None,
+    };
+    let retained_lease_version: Option<i64> = match run.get::<_, Option<String>>("claim_id") {
+        Some(ref cid) => tx
+            .query_opt(
+                "SELECT lease_version FROM awr_team.claims
+                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                &[&tenant, &project, cid],
+            )
+            .await?
+            .map(|r| r.get(0)),
+        None => None,
+    };
     let declaration = &receipt.workspace_settlement;
-    let terminal_version = canonical_positive_receipt_version(&receipt.execution_version)
-        .ok_or(PgError::EvidenceInvalid)?
-        .checked_add(1);
+    let parsed_exec_version = canonical_positive_receipt_version(&receipt.execution_version)
+        .filter(|&v| v >= 2)
+        .ok_or(PgError::EvidenceInvalid)?;
+    let terminal_version = parsed_exec_version.checked_add(1);
     if receipt.outcome != "succeeded"
         || !receipt.terminal_reported
         || !receipt.effects_settled
@@ -586,7 +633,9 @@ pub(crate) async fn verify_receipt_at_version_with_context(
             != run
                 .get::<_, Option<String>>("session_id")
                 .unwrap_or_default()
-        || canonical_positive_receipt_version(&receipt.session_version).is_none()
+        || canonical_positive_receipt_version(&receipt.session_version)
+            .zip(retained_session_version)
+            .is_none_or(|(declared, retained)| declared > retained)
         || receipt.workstream_id != ctx.workstream_id
         || receipt.ownership_version != ctx.ownership_version
         || terminal_version != Some(expected_terminal_version)
@@ -605,7 +654,10 @@ pub(crate) async fn verify_receipt_at_version_with_context(
             .zip(canonical_positive_receipt_version(
                 &receipt.admission_lease_version,
             ))
-            .is_none_or(|(declared, admitted)| declared < admitted)
+            .zip(retained_lease_version)
+            .is_none_or(|((declared, admitted), retained)| {
+                declared < admitted || declared > retained
+            })
         || receipt.settlement_policy != stored
         || declaration.workspace_id != stored.workspace_id
         || declaration.executor_stopped != Some(true)
@@ -752,6 +804,17 @@ pub(crate) async fn verify_unsettled_declaration(
     let stored = policy(run)
         .map_err(|_| PgError::EvidenceInvalid)?
         .ok_or(PgError::EvidenceInvalid)?;
+    let retained_lease_version: Option<i64> = match run.get::<_, Option<String>>("claim_id") {
+        Some(ref cid) => tx
+            .query_opt(
+                "SELECT lease_version FROM awr_team.claims
+                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                &[&tenant, &project, cid],
+            )
+            .await?
+            .map(|r| r.get(0)),
+        None => None,
+    };
     if run.get::<_, Option<String>>("admission_mode").as_deref() != Some("caller_managed")
         || declaration.workspace_id != stored.workspace_id
         || run.get::<_, Option<String>>("input_digest").as_deref()
@@ -762,10 +825,10 @@ pub(crate) async fn verify_unsettled_declaration(
             != version(&declaration.expected_fence).map_err(|_| PgError::EvidenceInvalid)?
         || run
             .get::<_, Option<i64>>("admission_lease_version")
-            .is_none_or(|admitted| {
-                version(&declaration.expected_lease_version)
-                    .ok()
-                    .is_none_or(|v| v < admitted)
+            .zip(retained_lease_version)
+            .is_none_or(|(admitted, retained)| {
+                canonical_positive_receipt_version(&declaration.expected_lease_version)
+                    .is_none_or(|v| v < admitted || v > retained)
             })
         || declaration.executor_stopped.is_none()
         || declaration.no_external_effects.is_none()

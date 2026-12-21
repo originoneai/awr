@@ -37,16 +37,22 @@ pub(super) async fn read(
                     let text: String = row.get(0);
                     let val = serde_json::from_str::<Value>(&text)
                         .map_err(|_| PgError::SourceDivergence)?;
-                    if !val.is_object() || val.get("replayed") != Some(&Value::Bool(false)) {
+                    if !val.is_object()
+                        || val.get("replayed") != Some(&Value::Bool(false))
+                        || val.get("request_id").and_then(Value::as_str) != Some(request_id)
+                    {
                         return Err(PgError::SourceDivergence);
+                    }
+                    let Some(receipt_work) = val.get("work_id").and_then(Value::as_str) else {
+                        return Err(PgError::SourceDivergence);
+                    };
+                    if receipt_work != work {
+                        return Err(PgError::Forbidden);
                     }
                     Some(val)
                 }
                 None => None,
             };
-            if receipt.as_ref().is_some_and(|r| r["work_id"] != work) {
-                return Err(PgError::Forbidden);
-            }
             json!({"request_id":request_id,"work_id":work,
                 "outcome":if receipt.is_some(){"committed"}else{"unknown"},
                 "state_basis":"at_commit","receipt":receipt,"execution_authorized":false,

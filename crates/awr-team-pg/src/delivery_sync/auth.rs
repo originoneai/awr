@@ -297,7 +297,10 @@ pub(super) async fn replay<T: Serialize>(
         let Some(obj) = result.as_object_mut() else {
             return Err(PgError::SourceDivergence);
         };
-        if obj.get("replayed") != Some(&Value::Bool(false)) {
+        if obj.get("replayed") != Some(&Value::Bool(false))
+            || obj.get("request_id").and_then(Value::as_str) != Some(request_id)
+            || obj.get("op").and_then(Value::as_str) != Some(op)
+        {
             return Err(PgError::SourceDivergence);
         }
         obj.insert("replayed".into(), Value::Bool(true));

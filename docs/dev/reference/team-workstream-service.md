@@ -1043,8 +1043,12 @@ version and returns `result_authority: "trusted_executor"`; ordinary admission
 returns `caller_asserted`. A later privilege change cannot upgrade an ordinary
 or legacy attempt into trusted execution. Only the original actor/client/session
 can attest, and the receipt kind is derived by the server as `trusted_executor`.
-Caller strings cannot grant trust. An ordinary `execution.report` always remains
-`caller_asserted`, even when submitted by a trusted executor.
+Caller strings cannot grant trust. An ordinary `execution.report` records the
+initial receipt as `caller_asserted` (with no `reviewed_receipt_id`) and any
+subsequent follow-up observation on an `unknown` execution as
+`caller_observation` linked via `reviewed_receipt_id` to the immediately
+preceding receipt, keeping the same lower-trust caller assertion level even when
+submitted by a trusted executor.
 
 Reconciliation requires an operator-provisioned `human` or `system` actor, admin
 membership, effective write/manage access and explicit `can_reconcile_execution`.

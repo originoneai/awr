@@ -524,7 +524,7 @@ pub(super) fn require_paths_for_claim(
 /// `declared_scope`, the contract's `scope_paths`, OR the bound claim's
 /// narrowed `parallel_intent.declared_scope` (when non-empty).
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn observed_paths_exceed_effective_scope(
+pub(crate) async fn observed_paths_exceed_effective_scope(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,
