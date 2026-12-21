@@ -231,12 +231,17 @@ async fn current_note(
         )
         .await?;
     }
-    let rows = tx.query("SELECT f.id,i.id FROM awr_team.delivery_fact_heads h
+    let rows = tx.query("SELECT f.id,i.id,f.envelope_json::text,f.slot,h.slot,h.connector_id,h.generation,
+            i.connector_id,i.state,i.receipt_json::text,
+            x.id,x.connector_id,x.generation,x.binding_digest,x.selection_version,x.source_snapshot_id,
+            c.fact_source
+        FROM awr_team.delivery_fact_heads h
         JOIN awr_team.delivery_facts f ON f.tenant_id=h.tenant_id AND f.project_id=h.project_id AND f.id=h.fact_id
         JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
         JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
         JOIN awr_team.delivery_connectors c ON c.tenant_id=h.tenant_id AND c.project_id=h.project_id AND c.id=h.connector_id
-        WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND f.slot=h.slot AND h.generation=x.generation AND i.state='applied'
+        WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND f.slot=h.slot AND h.generation=x.generation
+          AND i.connector_id=h.connector_id AND x.connector_id=i.connector_id AND i.state='applied'
           AND x.binding_digest=$4 AND x.source_snapshot_id=$5 AND x.ownership_version=$6
           AND x.selection_version=$7 AND x.coordinator_epoch=$8 AND c.enabled
           AND c.version=x.connector_version AND c.coordinator_epoch=x.coordinator_epoch
@@ -245,13 +250,61 @@ async fn current_note(
     if rows.len() > 32 {
         return Err(PgError::ResponseTooLarge);
     }
-    let facts: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
-    let receipts: Vec<String> = rows
-        .iter()
-        .map(|r| r.get::<_, String>(1))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let mut facts = Vec::new();
+    let mut receipt_set = BTreeSet::new();
+    for r in rows {
+        let fact_id: String = r.get(0);
+        let inbox_id: String = r.get(1);
+        let env_text: String = r.get(2);
+        let fact_slot: String = r.get(3);
+        let head_slot: String = r.get(4);
+        let head_conn: String = r.get(5);
+        let head_gen: i64 = r.get(6);
+        let inbox_conn: String = r.get(7);
+        let inbox_state: String = r.get(8);
+        let receipt_text: String = r.get(9);
+        let insp_id: String = r.get(10);
+        let insp_conn: String = r.get(11);
+        let insp_gen: i64 = r.get(12);
+        let insp_digest: String = r.get(13);
+        let insp_sel_ver: i64 = r.get(14);
+        let insp_snap: String = r.get(15);
+        let conn_fact_source: String = r.get(16);
+        let Ok(envelope) = serde_json::from_str::<DeliveryEnvelope>(&env_text) else {
+            continue;
+        };
+        if envelope.validate().is_err()
+            || envelope
+                .record
+                .validate_against(&candidate.binding)
+                .is_err()
+            || !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
+                inbox_id: &inbox_id,
+                inbox_connector_id: &inbox_conn,
+                inbox_state: &inbox_state,
+                inspection_id: &insp_id,
+                inspection_connector_id: &insp_conn,
+                inspection_generation: insp_gen,
+                inspection_binding_digest: &insp_digest,
+                inspection_selection_version: insp_sel_ver,
+                inspection_source_snapshot_id: &insp_snap,
+                receipt_text: &receipt_text,
+                fact_id: &fact_id,
+                fact_slot: &fact_slot,
+                envelope: &envelope,
+                expected_fact_source: Some(&conn_fact_source),
+                head_connector_id: Some(&head_conn),
+                head_slot: Some(&head_slot),
+                head_generation: Some(head_gen),
+                require_applied: true,
+            })
+        {
+            continue;
+        }
+        facts.push(fact_id);
+        receipt_set.insert(inbox_id);
+    }
+    let receipts: Vec<String> = receipt_set.into_iter().collect();
     let completion_reference = if let Some(id) = completion {
         identity(id)?;
         Some(completion_reference(tx, tenant, project, set, &candidate, &selected, id).await?)

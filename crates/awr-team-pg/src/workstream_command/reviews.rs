@@ -2652,11 +2652,13 @@ async fn complete(
         )
         .await?
     {
-        crate::DeliverySyncStore::require_confirmed_integration_in_tx(
-            tx,
-            tenant,
-            project,
-            &command.work_id,
+        Box::pin(
+            crate::DeliverySyncStore::require_confirmed_integration_in_tx(
+                tx,
+                tenant,
+                project,
+                &command.work_id,
+            ),
         )
         .await?;
     }

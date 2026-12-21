@@ -310,6 +310,7 @@ impl DeliverySyncStore {
             auth::bind_candidate(tenant, project, &prepare.read_set, &candidate.binding)
                 .map_err(|_| PgError::SourceDivergence)?;
             let state: String = row.get(1);
+            let lease_id: Option<String> = row.get(5);
             let dispatched_at: Option<String> = row.get(8);
             let eligibility_text: String = row.get(11);
             let eligibility_json: Value =
@@ -336,12 +337,26 @@ impl DeliverySyncStore {
                     &query.connector_id,
                     &state,
                     dispatched_at.is_some(),
+                    lease_id.as_deref(),
                     &prepare,
                     &request,
                     &eligibility_json,
                     &eligibility_digest,
                     dispatch_receipt.as_ref(),
                 )
+                || !Box::pin(
+                    integration::recovery::validate_pinned_verification_facts_in_tx(
+                        &tx,
+                        tenant,
+                        project,
+                        &query.work_id,
+                        &query.connector_id,
+                        &prepare,
+                        &request,
+                        &eligibility_json,
+                    ),
+                )
+                .await?
             {
                 return Err(PgError::SourceDivergence);
             }

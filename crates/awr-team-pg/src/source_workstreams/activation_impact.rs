@@ -316,7 +316,10 @@ pub(super) async fn require_settled(
         }
         if kind == "caller_asserted" {
             if receipt.get::<_, String>(3) != run.get::<_, String>("executor_actor_id")
-                || !workspace_resources_match(tx, tenant, project, &run, &payload).await?
+                || !Box::pin(workspace_resources_match(
+                    tx, tenant, project, &run, &payload,
+                ))
+                .await?
             {
                 return Err(PgError::RecoveryBlocked);
             }
@@ -380,6 +383,12 @@ fn bound_terminal_receipt(run: &Row, payload: &Value, kind: &str) -> bool {
                     == Some("caller_managed")
                 && payload["admission_mode"] == "caller_managed"
                 && payload["settlement_scope"] == "admitted_workspace_paths"
+                && payload["terminal_reported"] == true
+                && payload["artifact_verified"] == false
+                && positive_decimal(&payload["session_version"]).is_some()
+                && payload["note"]
+                    .as_str()
+                    .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'))
                 && payload["execution_id"] == run.get::<_, String>("id")
                 && payload["work_id"] == run.get::<_, String>("work_id")
                 && required_string_matches(run, payload, "session_id", "session_id")
@@ -418,6 +427,9 @@ fn bound_terminal_receipt(run: &Row, payload: &Value, kind: &str) -> bool {
                     "execution_coordinator_epoch",
                     "coordinator_epoch",
                 )
+                && payload["note"]
+                    .as_str()
+                    .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'))
                 && payload
                     .get("executor_stopped")
                     .is_none_or(|v| v == &Value::Bool(true))
@@ -433,6 +445,45 @@ async fn workspace_resources_match(
     run: &Row,
     payload: &Value,
 ) -> PgResult<bool> {
+    let Some(policy_val) = run.get::<_, Option<Value>>("settlement_policy_json") else {
+        return Ok(false);
+    };
+    let Ok(stored_policy) =
+        serde_json::from_value::<awr_team::ExecutionSettlementPolicy>(policy_val)
+    else {
+        return Ok(false);
+    };
+    if stored_policy.validate().is_err() {
+        return Ok(false);
+    }
+    let work_id: String = run.get("work_id");
+    let contract_hash: String = run.get("contract_hash");
+    let contract_row = tx
+        .query_opt(
+            "SELECT c.contract_json::text
+             FROM awr_team.work_contracts c
+             JOIN awr_team.projects p
+               ON p.tenant_id = c.tenant_id AND p.id = c.project_id
+             WHERE c.tenant_id = $1 AND c.project_id = $2
+               AND c.scope_id = 'main' AND c.work_id = $3 AND c.contract_hash = $4
+             ORDER BY (c.snapshot_id = p.active_snapshot_id) DESC, c.snapshot_id DESC
+             LIMIT 1",
+            &[&tenant, &project, &work_id, &contract_hash],
+        )
+        .await?;
+    let Some(contract_row) = contract_row else {
+        return Ok(false);
+    };
+    let contract_text: String = contract_row.get(0);
+    let Ok(contract) = serde_json::from_str::<awr_team::WorkContract>(&contract_text) else {
+        return Ok(false);
+    };
+    if contract.work_id.as_str() != work_id
+        || contract.hash().ok().as_deref() != Some(contract_hash.as_str())
+        || contract.execution_settlement.as_ref() != Some(&stored_policy)
+    {
+        return Ok(false);
+    }
     let rows = tx.query(
         "SELECT id,resource_kind,canonical_key,worktree_id,fence,lease_generation,state FROM awr_team.resource_reservations
          WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND execution_id=$4 ORDER BY id",

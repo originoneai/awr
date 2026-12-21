@@ -9,6 +9,7 @@ struct Intent {
     issuer: CredentialReference,
     issuer_binding: String,
     state: String,
+    dispatched: bool,
     lease_id: Option<String>,
     lease_actor: Option<String>,
     lease_client: Option<String>,
@@ -87,6 +88,7 @@ async fn load(
         serde_json::from_value(value["request"].clone()).map_err(|_| PgError::SourceDivergence)?;
     let eligibility_digest: String = row.get(1);
     let state: String = row.get(5);
+    let lease_id: Option<String> = row.get(6);
     let eligibility_text: String = row.get(12);
     let connector_id: String = row.get(13);
     let dispatched: bool = row.get(14);
@@ -104,12 +106,24 @@ async fn load(
         &connector_id,
         &state,
         dispatched,
+        lease_id.as_deref(),
         &prepare,
         &request,
         &eligibility_json,
         &eligibility_digest,
         dispatch_receipt.as_ref(),
-    ) {
+    ) || !Box::pin(recovery::validate_pinned_verification_facts_in_tx(
+        tx,
+        tenant,
+        project,
+        work,
+        &connector_id,
+        &prepare,
+        &request,
+        &eligibility_json,
+    ))
+    .await?
+    {
         return Err(PgError::SourceDivergence);
     }
     Ok(Intent {
@@ -123,7 +137,8 @@ async fn load(
         },
         issuer_binding: row.get(4),
         state,
-        lease_id: row.get(6),
+        dispatched,
+        lease_id,
         lease_actor: row.get(7),
         lease_client: row.get(8),
         lease_binding: row.get(9),
@@ -152,14 +167,14 @@ async fn revalidate(
     if authority_binding(tx, tenant, project, &issuer, set).await? != intent.issuer_binding {
         return Err(PgError::Forbidden);
     }
-    let eligibility = eligibility::resolve(
+    let eligibility = Box::pin(eligibility::resolve(
         tx,
         tenant,
         project,
         &issuer,
         &intent.prepare,
         crate::BindingStage::Revalidate,
-    )
+    ))
     .await?;
     if hash(&eligibility.binding)? != intent.eligibility_digest {
         return Err(PgError::PreconditionsChanged);
@@ -392,14 +407,14 @@ impl DeliverySyncStore {
             None,
         )
         .await?;
-        let eligibility = eligibility::resolve(
+        let eligibility = Box::pin(eligibility::resolve(
             &tx,
             tenant,
             project,
             &auth,
             &request,
             crate::BindingStage::Prepare,
-        )
+        ))
         .await?;
         let mut prepare_resources = eligibility.scope_paths.clone();
         prepare_resources.extend(candidate_manifest_paths(&eligibility.candidate));
@@ -493,16 +508,22 @@ impl DeliverySyncStore {
         if !matches!(intent.state.as_str(), "prepared" | "leased") {
             return Err(PgError::RecoveryBlocked);
         }
+        if intent.dispatched || intent.dispatch_receipt.is_some() {
+            return Err(PgError::SourceDivergence);
+        }
         if intent.state == "leased" && intent.lease_live {
             return Err(PgError::ClaimHeld);
         }
         check_intent_freeze_in_tx(&tx, tenant, project, &auth, set, &intent, &[]).await?;
         let eligibility = revalidate(&tx, tenant, project, &intent).await?;
         let lease_id = crate::tx::new_id();
-        let row = tx.query_one("UPDATE awr_team.delivery_integration_intents SET state='leased',lease_id=$4,
+        let row = tx.query_opt("UPDATE awr_team.delivery_integration_intents SET state='leased',lease_id=$4,
             lease_actor_id=$5,lease_client_id=$6,lease_authority_binding=$7,lease_expires_at=clock_timestamp()+make_interval(secs=>$8::integer)
-            WHERE tenant_id=$1 AND project_id=$2 AND id=$3 RETURNING lease_expires_at::text",
-            &[&tenant,&project,&request.integration_id,&lease_id,&auth.actor_id,&auth.client_id,&worker_binding(&tx,tenant,project,&auth,set,bearer).await?,&request.lease_seconds]).await?;
+            WHERE tenant_id=$1 AND project_id=$2 AND id=$3
+              AND state IN ('prepared','leased') AND dispatched_at IS NULL AND dispatch_receipt_json IS NULL
+            RETURNING lease_expires_at::text",
+            &[&tenant,&project,&request.integration_id,&lease_id,&auth.actor_id,&auth.client_id,&worker_binding(&tx,tenant,project,&auth,set,bearer).await?,&request.lease_seconds]).await?
+            .ok_or(PgError::SourceDivergence)?;
         let receipt = auth::finish(&tx,tenant,project,&auth,set,op,&request.request_id,&request_hash,
             json!({"integration_id":request.integration_id,"state":"leased","lease_id":lease_id,"expires_at":row.get::<_,String>(0),"scope_paths":eligibility.scope_paths})).await?;
         tx.commit().await?;
@@ -575,6 +596,9 @@ impl DeliverySyncStore {
         if intent.state != "leased" {
             return Err(PgError::RecoveryBlocked);
         }
+        if intent.dispatched || intent.dispatch_receipt.is_some() {
+            return Err(PgError::SourceDivergence);
+        }
         if !intent.lease_live {
             return Err(PgError::LeaseExpired);
         }
@@ -627,7 +651,7 @@ impl DeliverySyncStore {
             return Err(PgError::Forbidden);
         }
         if tx.execute("UPDATE awr_team.delivery_integration_intents SET state='dispatched',dispatched_at=clock_timestamp(),dispatch_receipt_json=$4
-            WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND lease_id=$5 AND lease_expires_at>clock_timestamp()",
+            WHERE tenant_id=$1 AND project_id=$2 AND id=$3 AND state='leased' AND dispatched_at IS NULL AND dispatch_receipt_json IS NULL AND lease_id=$5 AND lease_expires_at>clock_timestamp()",
             &[&tenant,&project,&request.integration_id,&receipt,&request.lease_id]).await? != 1 {
             return Err(PgError::LeaseExpired);
         }
@@ -923,6 +947,34 @@ impl DeliverySyncStore {
             &intent.prepare.read_set,
             &intent.request.binding,
         )?;
+        let candidate_row = tx
+            .query_opt(
+                "SELECT body_json::text FROM awr_team.delivery_candidates
+                 WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND binding_digest=$4",
+                &[
+                    &tenant,
+                    &project,
+                    &set.work_id,
+                    &intent.prepare.candidate_digest,
+                ],
+            )
+            .await?
+            .ok_or(PgError::SourceDivergence)?;
+        let candidate_text: String = candidate_row.get(0);
+        let candidate_typed: DeliveryCandidate =
+            serde_json::from_str(&candidate_text).map_err(|_| PgError::SourceDivergence)?;
+        if DeliveryRecord::Candidate(candidate_typed.clone())
+            .validate()
+            .is_err()
+            || candidate_typed.binding != intent.request.binding
+            || candidate_typed
+                .binding
+                .digest()
+                .map_err(|_| PgError::SourceDivergence)?
+                != intent.prepare.candidate_digest
+        {
+            return Err(PgError::SourceDivergence);
+        }
         let op = "delivery.integration.inspection.reserve";
         let (request_hash, replay) = auth::replay(
             &tx,
@@ -1022,18 +1074,27 @@ impl DeliverySyncStore {
             return Err(PgError::RecoveryBlocked);
         }
         let row = tx.query_opt("SELECT f.envelope_json::text,i.connector_id,x.binding_digest,x.connector_version,i.id,
-                i.state,x.selection_version,x.source_snapshot_id,x.ownership_version,x.coordinator_epoch
+                i.state,x.selection_version,x.source_snapshot_id,x.ownership_version,x.coordinator_epoch,
+                f.slot,i.receipt_json::text,x.id,x.connector_id,x.generation
             FROM awr_team.delivery_facts f JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
             JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
             JOIN awr_team.delivery_integration_intents d ON d.tenant_id=f.tenant_id AND d.project_id=f.project_id AND d.id=$4
-            WHERE f.tenant_id=$1 AND f.project_id=$2 AND f.id=$3 AND x.created_at>=d.dispatched_at AND i.recorded_at>=d.dispatched_at",
+            WHERE f.tenant_id=$1 AND f.project_id=$2 AND f.id=$3 AND i.connector_id=x.connector_id AND x.created_at>=d.dispatched_at AND i.recorded_at>=d.dispatched_at",
             &[&tenant,&project,&request.fact_id,&request.integration_id]).await?.ok_or(PgError::EvidenceInvalid)?;
         let env_text: String = row.get(0);
+        let inbox_conn: String = row.get(1);
+        let insp_digest: String = row.get(2);
+        let inbox_id: String = row.get(4);
         let inbox_state: String = row.get(5);
         let insp_selection_version: i64 = row.get(6);
         let insp_snapshot: String = row.get(7);
         let insp_ownership: i64 = row.get(8);
         let insp_epoch: String = row.get(9);
+        let fact_slot: String = row.get(10);
+        let receipt_text: String = row.get(11);
+        let insp_id: String = row.get(12);
+        let insp_conn: String = row.get(13);
+        let insp_gen: i64 = row.get(14);
         let envelope: DeliveryEnvelope =
             serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
         envelope.validate().map_err(|_| PgError::EvidenceInvalid)?;
@@ -1041,11 +1102,34 @@ impl DeliverySyncStore {
             .record
             .validate_against(&intent.request.binding)
             .map_err(|_| PgError::BindingInvalid)?;
+        if !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
+            inbox_id: &inbox_id,
+            inbox_connector_id: &inbox_conn,
+            inbox_state: &inbox_state,
+            inspection_id: &insp_id,
+            inspection_connector_id: &insp_conn,
+            inspection_generation: insp_gen,
+            inspection_binding_digest: &insp_digest,
+            inspection_selection_version: insp_selection_version,
+            inspection_source_snapshot_id: &insp_snapshot,
+            receipt_text: &receipt_text,
+            fact_id: &request.fact_id,
+            fact_slot: &fact_slot,
+            envelope: &envelope,
+            expected_fact_source: Some(connector.source.as_str()),
+            head_connector_id: None,
+            head_slot: None,
+            head_generation: None,
+            require_applied: false,
+        }) {
+            return Err(PgError::EvidenceInvalid);
+        }
         let DeliveryRecord::IntegrationObservation(observation) = &envelope.record else {
             return Err(PgError::EvidenceInvalid);
         };
-        if row.get::<_, String>(1) != intent.prepare.connector_id
-            || row.get::<_, String>(2) != intent.prepare.candidate_digest
+        if inbox_conn != intent.prepare.connector_id
+            || insp_conn != intent.prepare.connector_id
+            || insp_digest != intent.prepare.candidate_digest
             || observation.request_id.as_ref().map(|r| r.as_str())
                 != Some(request.integration_id.as_str())
             || observation.provenance.source != FactSource::AdapterObservation
@@ -1151,8 +1235,20 @@ impl DeliverySyncStore {
         if !matches!(intent.state.as_str(), "prepared" | "leased") {
             return Err(PgError::RecoveryBlocked);
         }
-        tx.execute("UPDATE awr_team.delivery_integration_intents SET state='rejected' WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
-            &[&tenant,&project,&request.integration_id]).await?;
+        if intent.dispatched || intent.dispatch_receipt.is_some() {
+            return Err(PgError::SourceDivergence);
+        }
+        if tx.execute(
+            "UPDATE awr_team.delivery_integration_intents SET state='rejected'
+             WHERE tenant_id=$1 AND project_id=$2 AND id=$3
+               AND state IN ('prepared','leased') AND dispatched_at IS NULL AND dispatch_receipt_json IS NULL",
+            &[&tenant, &project, &request.integration_id],
+        )
+        .await?
+            != 1
+        {
+            return Err(PgError::SourceDivergence);
+        }
         release_guard(&tx, tenant, project, &request.integration_id).await?;
         let receipt = auth::finish(&tx,tenant,project,&auth,set,op,&request.request_id,&request_hash,
             json!({"integration_id":request.integration_id,"state":"rejected","before_dispatch":true,"reason":request.reason,"guard_released":true})).await?;
@@ -1238,6 +1334,7 @@ impl DeliverySyncStore {
         let stored: Value =
             serde_json::from_str(&stored_text).map_err(|_| PgError::SourceDivergence)?;
         let eligibility_digest: String = row.get(2);
+        let lease_id: Option<String> = row.get(3);
         let dispatched_at: Option<String> = row.get(5);
         let dispatch_receipt = match row.get::<_, Option<String>>(6) {
             Some(text) => {
@@ -1259,12 +1356,24 @@ impl DeliverySyncStore {
             &connector_id,
             &state,
             dispatched_at.is_some(),
+            lease_id.as_deref(),
             &prepare,
             &request,
             &eligibility_json,
             &eligibility_digest,
             dispatch_receipt.as_ref(),
-        ) {
+        ) || !Box::pin(recovery::validate_pinned_verification_facts_in_tx(
+            tx,
+            tenant,
+            project,
+            work,
+            &connector_id,
+            &prepare,
+            &request,
+            &eligibility_json,
+        ))
+        .await?
+        {
             return Err(PgError::SourceDivergence);
         }
         let scope_paths: Vec<String> = match eligibility_json.get("scope_paths") {
@@ -1320,7 +1429,7 @@ impl DeliverySyncStore {
                 JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
                 JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
                 JOIN awr_team.delivery_candidates c ON c.tenant_id=x.tenant_id AND c.project_id=x.project_id AND c.binding_digest=x.binding_digest
-                WHERE f.tenant_id=$1 AND f.project_id=$2 AND f.id=$3 AND i.connector_id=$4 AND c.work_id=$5",
+                WHERE f.tenant_id=$1 AND f.project_id=$2 AND f.id=$3 AND i.connector_id=$4 AND x.connector_id=i.connector_id AND c.work_id=$5",
                 &[&tenant, &project, &fact, &prepare.connector_id, &work]).await?
                 .ok_or(PgError::SourceDivergence)?;
             let env_text: String = proof.get(0);

@@ -369,14 +369,32 @@ pub(super) async fn resolve(
     let mut facts = Vec::new();
     for check in &candidate.binding.required_checks {
         let row = tx.query_opt(
-            "SELECT f.id,f.envelope_json::text,h.generation,x.binding_digest,x.source_snapshot_id,x.ownership_version,x.coordinator_epoch,x.connector_version,x.selection_version
+            "SELECT f.id,f.envelope_json::text,h.generation,x.binding_digest,x.source_snapshot_id,x.ownership_version,x.coordinator_epoch,x.connector_version,x.selection_version,
+                    i.id,i.connector_id,i.state,i.receipt_json::text,x.id,x.connector_id,f.slot,h.slot,h.connector_id
              FROM awr_team.delivery_fact_heads h JOIN awr_team.delivery_facts f ON f.tenant_id=h.tenant_id AND f.project_id=h.project_id AND f.id=h.fact_id
              JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
              JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
-             WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.connector_id=$3 AND h.work_id=$4 AND h.slot=$5 AND f.slot=h.slot AND h.generation=x.generation AND i.state='applied'",
+             WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.connector_id=$3 AND h.work_id=$4 AND h.slot=$5 AND f.slot=h.slot AND h.generation=x.generation AND i.connector_id=h.connector_id AND x.connector_id=i.connector_id AND i.state='applied'",
             &[&tenant,&project,&request.connector_id,&set.work_id,&hash(&json!(["verification",check]))?],
         ).await?.ok_or(PgError::EvidenceInvalid)?;
+        let fact_id: String = row.get(0);
         let envelope_text: String = row.get(1);
+        let generation: i64 = row.get(2);
+        let insp_digest: String = row.get(3);
+        let insp_snapshot: String = row.get(4);
+        let insp_ownership: i64 = row.get(5);
+        let insp_epoch: String = row.get(6);
+        let insp_conn_ver: i64 = row.get(7);
+        let insp_sel_ver: i64 = row.get(8);
+        let inbox_id: String = row.get(9);
+        let inbox_conn: String = row.get(10);
+        let inbox_state: String = row.get(11);
+        let receipt_text: String = row.get(12);
+        let insp_id: String = row.get(13);
+        let insp_conn: String = row.get(14);
+        let fact_slot: String = row.get(15);
+        let head_slot: String = row.get(16);
+        let head_conn: String = row.get(17);
         let envelope: DeliveryEnvelope =
             serde_json::from_str(&envelope_text).map_err(|_| PgError::SourceDivergence)?;
         envelope.validate().map_err(|_| PgError::EvidenceInvalid)?;
@@ -384,6 +402,28 @@ pub(super) async fn resolve(
             .record
             .validate_against(&candidate.binding)
             .map_err(|_| PgError::BindingInvalid)?;
+        if !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
+            inbox_id: &inbox_id,
+            inbox_connector_id: &inbox_conn,
+            inbox_state: &inbox_state,
+            inspection_id: &insp_id,
+            inspection_connector_id: &insp_conn,
+            inspection_generation: generation,
+            inspection_binding_digest: &insp_digest,
+            inspection_selection_version: insp_sel_ver,
+            inspection_source_snapshot_id: &insp_snapshot,
+            receipt_text: &receipt_text,
+            fact_id: &fact_id,
+            fact_slot: &fact_slot,
+            envelope: &envelope,
+            expected_fact_source: Some(&connector_fact_source),
+            head_connector_id: Some(&head_conn),
+            head_slot: Some(&head_slot),
+            head_generation: Some(generation),
+            require_applied: true,
+        }) {
+            return Err(PgError::EvidenceInvalid);
+        }
         let DeliveryRecord::Verification(verification) = &envelope.record else {
             return Err(PgError::EvidenceInvalid);
         };
@@ -393,12 +433,12 @@ pub(super) async fn resolve(
         if verification.check != *check
             || verification.outcome != VerificationOutcome::Passed
             || !check_source_allowed
-            || row.get::<_, String>(3) != selected
-            || row.get::<_, String>(4) != auth.snapshot
-            || row.get::<_, i64>(5) != ownership
-            || row.get::<_, String>(6) != auth.epoch
-            || row.get::<_, i64>(7) != connector.get::<_, i64>(0)
-            || row.get::<_, i64>(8) != selection
+            || insp_digest != selected
+            || insp_snapshot != auth.snapshot
+            || insp_ownership != ownership
+            || insp_epoch != auth.epoch
+            || insp_conn_ver != connector.get::<_, i64>(0)
+            || insp_sel_ver != selection
         {
             return Err(PgError::EvidenceInvalid);
         }
@@ -406,7 +446,7 @@ pub(super) async fn resolve(
             check: check.clone(),
             run_id: verification.run_id.clone(),
         });
-        facts.push(json!({"fact_id":row.get::<_,String>(0),"generation":row.get::<_,i64>(2).to_string(),"envelope_digest":hash(&json!(envelope))?}));
+        facts.push(json!({"fact_id":fact_id,"generation":generation.to_string(),"envelope_digest":hash(&json!(envelope))?}));
     }
     if Box::pin(
         crate::delivery_releases::DeliveryReleaseStore::has_unrecovered_verification_failure_with_contract_in_tx(

@@ -105,10 +105,18 @@ pub(super) async fn resolve(
     }
     let rows = tx
         .query(
-            "SELECT id,envelope_json::text FROM awr_team.delivery_facts
-         WHERE tenant_id=$1 AND project_id=$2 AND inbox_id=$3
-           AND envelope_json->'record'->>'kind'='integration_content_proof'
-         ORDER BY id LIMIT 33",
+            "SELECT f.id,f.envelope_json::text,f.slot,
+                    i.connector_id,i.state,i.receipt_json::text,
+                    x.id,x.connector_id,x.generation,x.binding_digest,
+                    x.selection_version,x.source_snapshot_id
+             FROM awr_team.delivery_facts f
+             JOIN awr_team.delivery_inbox i
+               ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
+             JOIN awr_team.delivery_inspections x
+               ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
+             WHERE f.tenant_id=$1 AND f.project_id=$2 AND f.inbox_id=$3
+               AND f.envelope_json->'record'->>'kind'='integration_content_proof'
+             ORDER BY f.id LIMIT 33",
             &[&tenant, &project, &binding.inbox_id],
         )
         .await?;
@@ -117,15 +125,53 @@ pub(super) async fn resolve(
     }
     let mut matched = None;
     for row in rows {
+        let fact_id: String = row.get(0);
         let env_text: String = row.get(1);
+        let fact_slot: String = row.get(2);
+        let inbox_conn: String = row.get(3);
+        let inbox_state: String = row.get(4);
+        let receipt_text: String = row.get(5);
+        let insp_id: String = row.get(6);
+        let insp_conn: String = row.get(7);
+        let insp_gen: i64 = row.get(8);
+        let insp_digest: String = row.get(9);
+        let insp_sel_ver: i64 = row.get(10);
+        let insp_snap: String = row.get(11);
         let envelope: DeliveryEnvelope =
             serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
         envelope.validate().map_err(|_| PgError::EvidenceInvalid)?;
-        let DeliveryRecord::IntegrationContentProof(proof) = envelope.record else {
+        if inbox::canonical_slot(&envelope.record).map_err(|_| PgError::EvidenceInvalid)?
+            != fact_slot
+        {
+            return Err(PgError::EvidenceInvalid);
+        }
+        let DeliveryRecord::IntegrationContentProof(proof) = &envelope.record else {
             return Err(PgError::EvidenceInvalid);
         };
         if proof.observation_reference != observation.external_reference {
             continue;
+        }
+        if !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
+            inbox_id: binding.inbox_id,
+            inbox_connector_id: &inbox_conn,
+            inbox_state: &inbox_state,
+            inspection_id: &insp_id,
+            inspection_connector_id: &insp_conn,
+            inspection_generation: insp_gen,
+            inspection_binding_digest: &insp_digest,
+            inspection_selection_version: insp_sel_ver,
+            inspection_source_snapshot_id: &insp_snap,
+            receipt_text: &receipt_text,
+            fact_id: &fact_id,
+            fact_slot: &fact_slot,
+            envelope: &envelope,
+            expected_fact_source: None,
+            head_connector_id: None,
+            head_slot: None,
+            head_generation: None,
+            require_applied: false,
+        }) {
+            return Err(PgError::EvidenceInvalid);
         }
         if matched.is_some()
             || !proof
@@ -134,7 +180,6 @@ pub(super) async fn resolve(
         {
             return Err(PgError::EvidenceInvalid);
         }
-        let fact_id = row.get::<_, String>(0);
         let summary = match &proof.witness {
             IntegrationContentWitness::EquivalentMovedTargetDiff {
                 result_snapshot,
@@ -178,12 +223,18 @@ pub(in crate::delivery_sync) async fn current_target_contains(
     candidate: &DeliveryCandidate,
     selection: i64,
 ) -> PgResult<bool> {
-    let rows = tx.query("SELECT f.envelope_json::text,i.id,x.connector_version FROM awr_team.delivery_fact_heads h
+    let rows = tx.query("SELECT f.envelope_json::text,i.id,x.connector_version,
+            f.id,f.slot,h.slot,h.connector_id,h.generation,
+            i.connector_id,i.state,i.receipt_json::text,
+            x.id,x.connector_id,x.generation,x.binding_digest,
+            x.selection_version,x.source_snapshot_id,c.fact_source
+        FROM awr_team.delivery_fact_heads h
         JOIN awr_team.delivery_facts f ON (f.tenant_id,f.project_id,f.id)=(h.tenant_id,h.project_id,h.fact_id)
         JOIN awr_team.delivery_inbox i ON (i.tenant_id,i.project_id,i.id)=(f.tenant_id,f.project_id,f.inbox_id)
         JOIN awr_team.delivery_inspections x ON (x.tenant_id,x.project_id,x.id)=(i.tenant_id,i.project_id,i.inspection_id)
         JOIN awr_team.delivery_connectors c ON (c.tenant_id,c.project_id,c.id)=(h.tenant_id,h.project_id,h.connector_id)
-        WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND f.slot=h.slot AND h.generation=x.generation AND i.state='applied'
+        WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND f.slot=h.slot AND h.generation=x.generation
+          AND i.connector_id=h.connector_id AND x.connector_id=i.connector_id AND i.state='applied'
           AND x.binding_digest=$4 AND x.source_snapshot_id=$5 AND x.ownership_version=$6
           AND x.selection_version=$7 AND x.coordinator_epoch=$8 AND c.enabled
           AND c.version=x.connector_version AND c.coordinator_epoch=x.coordinator_epoch
@@ -197,6 +248,23 @@ pub(in crate::delivery_sync) async fn current_target_contains(
     }
     for row in rows {
         let env_text: String = row.get(0);
+        let inbox: String = row.get(1);
+        let connector_version: i64 = row.get(2);
+        let fact_id: String = row.get(3);
+        let fact_slot: String = row.get(4);
+        let head_slot: String = row.get(5);
+        let head_conn: String = row.get(6);
+        let head_gen: i64 = row.get(7);
+        let inbox_conn: String = row.get(8);
+        let inbox_state: String = row.get(9);
+        let receipt_text: String = row.get(10);
+        let insp_id: String = row.get(11);
+        let insp_conn: String = row.get(12);
+        let insp_gen: i64 = row.get(13);
+        let insp_digest: String = row.get(14);
+        let insp_sel_ver: i64 = row.get(15);
+        let insp_snap: String = row.get(16);
+        let conn_fact_source: String = row.get(17);
         let envelope: DeliveryEnvelope =
             serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
         envelope.validate().map_err(|_| PgError::EvidenceInvalid)?;
@@ -204,6 +272,28 @@ pub(in crate::delivery_sync) async fn current_target_contains(
             .record
             .validate_against(&candidate.binding)
             .map_err(|_| PgError::BindingInvalid)?;
+        if !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
+            inbox_id: &inbox,
+            inbox_connector_id: &inbox_conn,
+            inbox_state: &inbox_state,
+            inspection_id: &insp_id,
+            inspection_connector_id: &insp_conn,
+            inspection_generation: insp_gen,
+            inspection_binding_digest: &insp_digest,
+            inspection_selection_version: insp_sel_ver,
+            inspection_source_snapshot_id: &insp_snap,
+            receipt_text: &receipt_text,
+            fact_id: &fact_id,
+            fact_slot: &fact_slot,
+            envelope: &envelope,
+            expected_fact_source: Some(&conn_fact_source),
+            head_connector_id: Some(&head_conn),
+            head_slot: Some(&head_slot),
+            head_generation: Some(head_gen),
+            require_applied: true,
+        }) {
+            continue;
+        }
         let DeliveryRecord::IntegrationObservation(observation) = envelope.record else {
             return Err(PgError::SourceDivergence);
         };
@@ -214,8 +304,6 @@ pub(in crate::delivery_sync) async fn current_target_contains(
         {
             continue;
         }
-        let inbox: String = row.get(1);
-        let connector_version: i64 = row.get(2);
         match resolve(
             tx,
             tenant,

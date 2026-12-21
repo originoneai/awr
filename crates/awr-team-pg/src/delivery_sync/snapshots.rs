@@ -218,9 +218,34 @@ impl DeliverySyncStore {
         if old.is_some_and(|r| r.get::<_, String>(0) != candidate_digest) {
             return Err(PgError::IdempotencyConflict);
         }
-        tx.execute("INSERT INTO awr_team.delivery_candidates(tenant_id,project_id,binding_digest,work_id,candidate_id,candidate_version,body_json)
-            VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(tenant_id,project_id,binding_digest) DO NOTHING",
-            &[&tenant,&project,&candidate_digest,&set.work_id,&binding.candidate_id.as_str(),&binding.candidate_version,&json!(request.candidate)]).await?;
+        if let Some(existing) = tx
+            .query_opt(
+                "SELECT body_json::text FROM awr_team.delivery_candidates
+                 WHERE tenant_id=$1 AND project_id=$2 AND binding_digest=$3",
+                &[&tenant, &project, &candidate_digest],
+            )
+            .await?
+        {
+            let existing_text: String = existing.get(0);
+            let stored: DeliveryCandidate =
+                serde_json::from_str(&existing_text).map_err(|_| PgError::SourceDivergence)?;
+            if awr_team::delivery::DeliveryRecord::Candidate(stored.clone())
+                .validate()
+                .is_err()
+                || stored
+                    .binding
+                    .digest()
+                    .map_err(|_| PgError::SourceDivergence)?
+                    != candidate_digest
+                || stored != request.candidate
+            {
+                return Err(PgError::SourceDivergence);
+            }
+        } else {
+            tx.execute("INSERT INTO awr_team.delivery_candidates(tenant_id,project_id,binding_digest,work_id,candidate_id,candidate_version,body_json)
+                VALUES($1,$2,$3,$4,$5,$6,$7)",
+                &[&tenant,&project,&candidate_digest,&set.work_id,&binding.candidate_id.as_str(),&binding.candidate_version,&json!(request.candidate)]).await?;
+        }
         tx.execute("INSERT INTO awr_team.delivery_selections(tenant_id,project_id,scope_id,work_id,binding_digest,source_snapshot_id,
             ownership_version,actor_id,client_id,claim_id,fence,selection_version) VALUES($1,$2,'main',$3,$4,$5,$6,$7,$8,$9,$10,$11)
             ON CONFLICT(tenant_id,project_id,scope_id,work_id) DO UPDATE SET binding_digest=EXCLUDED.binding_digest,
@@ -495,7 +520,8 @@ impl DeliverySyncStore {
         let mut facts = Vec::new();
         let rows = tx.query("SELECT f.envelope_json::text,f.id,i.receipt_json::text,x.binding_digest,x.source_snapshot_id,
             x.ownership_version,x.coordinator_epoch,c.version=x.connector_version AND c.enabled AND c.coordinator_epoch=x.coordinator_epoch,x.selection_version,
-            i.state='applied',c.fact_source,f.slot,h.slot,h.generation=x.generation
+            i.state,c.fact_source,f.slot,h.slot,h.generation,x.generation,
+            i.id,i.connector_id,x.id,x.connector_id,h.connector_id
             FROM awr_team.delivery_fact_heads h JOIN awr_team.delivery_facts f ON f.tenant_id=h.tenant_id AND f.project_id=h.project_id AND f.id=h.fact_id
             JOIN awr_team.delivery_inbox i ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
             JOIN awr_team.delivery_inspections x ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
@@ -505,59 +531,68 @@ impl DeliverySyncStore {
         let facts_truncated = rows.len() > 32;
         for row in rows.into_iter().take(32) {
             let env_text: String = row.get(0);
+            let fact_id: String = row.get(1);
             let receipt_text: String = row.get(2);
             let receipt = serde_json::from_str::<Value>(&receipt_text)
                 .unwrap_or_else(|_| json!({"invalid_receipt":true}));
-            let inbox_applied: bool = row.get(9);
+            let insp_digest: String = row.get(3);
+            let insp_snapshot: String = row.get(4);
+            let insp_ownership: i64 = row.get(5);
+            let insp_epoch: String = row.get(6);
+            let connector_current: bool = row.get(7);
+            let insp_sel_ver: i64 = row.get(8);
+            let inbox_state: String = row.get(9);
             let connector_fact_source: String = row.get(10);
             let fact_slot: String = row.get(11);
             let head_slot: String = row.get(12);
-            let generation_matches: bool = row.get(13);
+            let head_generation: i64 = row.get(13);
+            let insp_generation: i64 = row.get(14);
+            let inbox_id: String = row.get(15);
+            let inbox_conn: String = row.get(16);
+            let insp_id: String = row.get(17);
+            let insp_conn: String = row.get(18);
+            let head_conn: String = row.get(19);
             match serde_json::from_str::<DeliveryEnvelope>(&env_text) {
                 Ok(envelope) => {
-                    let record_matches_connector_and_slot = generation_matches
-                        && fact_slot == head_slot
-                        && match &envelope.record {
-                            awr_team::delivery::DeliveryRecord::Verification(v) => {
-                                v.provenance.source.as_str() == connector_fact_source
-                                    && awr_team::request_hash(&json!(["verification", &v.check]))
-                                        .ok()
-                                        .as_deref()
-                                        == Some(fact_slot.as_str())
-                            }
-                            awr_team::delivery::DeliveryRecord::IntegrationObservation(o) => {
-                                o.provenance.source.as_str() == connector_fact_source
-                            }
-                            awr_team::delivery::DeliveryRecord::IntegrationContentProof(p) => {
-                                p.provenance.source.as_str() == connector_fact_source
-                            }
-                            _ => true,
-                        };
+                    let fact_binding_valid =
+                        inbox::validate_inbox_fact(&inbox::InboxFactValidation {
+                            inbox_id: &inbox_id,
+                            inbox_connector_id: &inbox_conn,
+                            inbox_state: &inbox_state,
+                            inspection_id: &insp_id,
+                            inspection_connector_id: &insp_conn,
+                            inspection_generation: insp_generation,
+                            inspection_binding_digest: &insp_digest,
+                            inspection_selection_version: insp_sel_ver,
+                            inspection_source_snapshot_id: &insp_snapshot,
+                            receipt_text: &receipt_text,
+                            fact_id: &fact_id,
+                            fact_slot: &fact_slot,
+                            envelope: &envelope,
+                            expected_fact_source: Some(&connector_fact_source),
+                            head_connector_id: Some(&head_conn),
+                            head_slot: Some(&head_slot),
+                            head_generation: Some(head_generation),
+                            require_applied: true,
+                        });
                     let envelope_valid = envelope.validate().is_ok()
-                        && record_matches_connector_and_slot
+                        && fact_binding_valid
                         && selected
                             .as_ref()
                             .is_none_or(|s| envelope.record.validate_against(&s.0.binding).is_ok());
                     let is_current = envelope_valid
-                        && inbox_applied
                         && selected_current
-                        && selected
-                            .as_ref()
-                            .is_some_and(|s| s.1 == row.get::<_, String>(3))
-                        && Some(row.get::<_, String>(4)) == selected_snapshot
-                        && row.get::<_, i64>(5) == ownership
-                        && row.get::<_, String>(6) == auth.epoch
-                        && row.get::<_, bool>(7)
-                        && selected
-                            .as_ref()
-                            .is_some_and(|s| s.5 == row.get::<_, i64>(8));
-                    facts.push(
-                        json!({"fact_id":row.get::<_,String>(1),"current":is_current,
-                        "observation":inbox::summary(&envelope),"receipt":receipt}),
-                    );
+                        && selected.as_ref().is_some_and(|s| s.1 == insp_digest)
+                        && Some(insp_snapshot) == selected_snapshot
+                        && insp_ownership == ownership
+                        && insp_epoch == auth.epoch
+                        && connector_current
+                        && selected.as_ref().is_some_and(|s| s.5 == insp_sel_ver);
+                    facts.push(json!({"fact_id":fact_id,"current":is_current,
+                        "observation":inbox::summary(&envelope),"receipt":receipt}));
                 }
                 Err(_) => {
-                    facts.push(json!({"fact_id":row.get::<_,String>(1),"current":false,
+                    facts.push(json!({"fact_id":fact_id,"current":false,
                         "observation":{"invalid_envelope":true},"receipt":receipt}));
                 }
             }

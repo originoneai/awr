@@ -98,7 +98,10 @@ pub(crate) async fn require_confirmed_integration_of_selection(
     {
         return Ok(());
     }
-    DeliverySyncStore::require_confirmed_integration_in_tx(tx, tenant, project, work).await
+    Box::pin(DeliverySyncStore::require_confirmed_integration_in_tx(
+        tx, tenant, project, work,
+    ))
+    .await
 }
 
 /// Recompute both exact definitions; an old source identifier alone is no proof.

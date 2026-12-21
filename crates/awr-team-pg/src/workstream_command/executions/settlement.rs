@@ -143,7 +143,7 @@ pub(super) fn normalized_scope(paths: &[String]) -> PgResult<Vec<String>> {
     Ok(normalized)
 }
 
-pub(super) fn policy(run: &Row) -> PgResult<Option<ExecutionSettlementPolicy>> {
+pub(crate) fn policy(run: &Row) -> PgResult<Option<ExecutionSettlementPolicy>> {
     run.get::<_, Option<Value>>("settlement_policy_json")
         .map(|value| {
             let policy: ExecutionSettlementPolicy =
@@ -667,6 +667,10 @@ pub(crate) async fn verify_receipt_at_version_with_context(
     }
     Ok(binding)
 }
+
+/// Maximum execution receipt version representable in the 1–18 digit canonical
+/// decimal ordering domain (`^[1-9][0-9]{0,17}$`).
+pub(crate) const MAX_RECEIPT_VERSION: i64 = 999_999_999_999_999_999;
 
 /// Canonical positive 1–18 digit decimal string matching SQL receipt ordering
 /// (`^[1-9][0-9]{0,17}$`) and source-activation terminal version checks.

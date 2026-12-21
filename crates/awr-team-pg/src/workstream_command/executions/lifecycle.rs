@@ -22,7 +22,8 @@ impl Start {
         let a: Self = serde_json::from_value(args).map_err(|_| invalid())?;
         if !identity(&a.execution_id)
             || !identity(&a.claim_id)
-            || version(&a.expected_execution_version)? == 0
+            || settlement::canonical_positive_receipt_version(&a.expected_execution_version)
+                .is_none_or(|v| v >= settlement::MAX_RECEIPT_VERSION)
             || version(&a.expected_work_version)? == 0
             || version(&a.expected_fence)? == 0
             || version(&a.expected_lease_version)? == 0
@@ -511,6 +512,9 @@ pub(super) async fn report(
     )
     .await?;
     let effects_settled = settled.is_some();
+    if !effects_settled && r.get::<_, i64>("execution_version") >= settlement::MAX_RECEIPT_VERSION {
+        return Err(PgError::PreconditionsChanged);
+    }
     let terminal_reported = a.outcome != "unknown";
     let attributable = !effects_settled
         && recovery_cause::may_attribute(

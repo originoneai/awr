@@ -5,13 +5,22 @@ pub(crate) struct ConfirmedIntentRecords<'a> {
     pub work_id: &'a str,
     pub intent_id: &'a str,
     pub intent_connector_id: &'a str,
+    pub lease_id: Option<&'a str>,
     pub request_text: &'a str,
     pub eligibility_text: &'a str,
     pub eligibility_digest: &'a str,
     pub dispatch_receipt_text: Option<&'a str>,
     pub candidate_text: &'a str,
+    pub fact_id: &'a str,
+    pub fact_slot: &'a str,
+    pub fact_envelope_text: &'a str,
+    pub inbox_id: Option<&'a str>,
     pub inbox_state: Option<&'a str>,
     pub inbox_connector_id: Option<&'a str>,
+    pub inbox_receipt_text: Option<&'a str>,
+    pub insp_id: Option<&'a str>,
+    pub insp_connector_id: Option<&'a str>,
+    pub insp_generation: Option<i64>,
     pub insp_binding_digest: Option<&'a str>,
     pub insp_selection_version: Option<i64>,
     pub insp_source_snapshot_id: Option<&'a str>,
@@ -30,9 +39,8 @@ fn canonical_positive_i64(s: &str) -> Option<i64> {
 }
 
 /// Shared structural and cryptographic consistency check for one integration
-/// intent's persisted `prepare`, `request`, `eligibility_json`,
-/// `eligibility_digest`, and (when present or required by state) its
-/// `dispatch_receipt_json`.
+/// intent's persisted `state`, `lease_id`, `dispatched_at`, `prepare`, `request`,
+/// `eligibility_json`, `eligibility_digest`, and `dispatch_receipt_json`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_intent_records(
     id: &str,
@@ -40,6 +48,7 @@ pub(crate) fn validate_intent_records(
     connector_id: &str,
     state: &str,
     dispatched: bool,
+    lease_id: Option<&str>,
     prepare: &PrepareDeliveryIntegration,
     request: &awr_team::delivery::IntegrationRequest,
     eligibility_json: &Value,
@@ -96,35 +105,233 @@ pub(crate) fn validate_intent_records(
     {
         return false;
     }
-    let needs_dispatch_receipt =
-        dispatched || matches!(state, "dispatched" | "unknown" | "confirmed");
-    match dispatch_receipt {
-        Some(rcpt) => {
-            let Some(data) = rcpt.get("data") else {
-                return false;
-            };
-            if data.get("integration_id").and_then(Value::as_str) != Some(id)
-                || data.get("candidate_digest").and_then(Value::as_str)
-                    != Some(prepare.candidate_digest.as_str())
-                || data.get("eligibility_digest").and_then(Value::as_str)
-                    != Some(eligibility_digest)
-                || data.get("integration_request") != Some(&json!(request))
-            {
+    let Some(vfacts) = eligibility_json
+        .get("verification_facts")
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    if request.verified_checks.len() != request.binding.required_checks.len()
+        || vfacts.len() != request.verified_checks.len()
+        || request
+            .binding
+            .required_checks
+            .iter()
+            .zip(&request.verified_checks)
+            .any(|(expected, recorded)| recorded.check != *expected)
+    {
+        return false;
+    }
+    let has_lease = lease_id.is_some_and(|l| !l.trim().is_empty());
+    match state {
+        "prepared" => {
+            if dispatched || dispatch_receipt.is_some() || lease_id.is_some() {
                 return false;
             }
         }
-        None if needs_dispatch_receipt => return false,
-        None => {}
+        "leased" => {
+            if dispatched || dispatch_receipt.is_some() || !has_lease {
+                return false;
+            }
+        }
+        "dispatched" | "unknown" | "confirmed" => {
+            if !dispatched || dispatch_receipt.is_none() || !has_lease {
+                return false;
+            }
+        }
+        "rejected" => {
+            // Either a genuine pre-dispatch withdrawal (no dispatch markers) or a
+            // post-dispatch adapter rejection (both dispatch markers + lease).
+            if dispatched != dispatch_receipt.is_some() || (dispatched && !has_lease) {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    if let Some(rcpt) = dispatch_receipt {
+        let Some(data) = rcpt.get("data") else {
+            return false;
+        };
+        let Some(rcpt_lease) = data.get("lease_id").and_then(Value::as_str) else {
+            return false;
+        };
+        if rcpt_lease.trim().is_empty()
+            || lease_id != Some(rcpt_lease)
+            || data.get("state").and_then(Value::as_str) != Some("dispatched")
+            || data.get("integration_id").and_then(Value::as_str) != Some(id)
+            || data.get("candidate_digest").and_then(Value::as_str)
+                != Some(prepare.candidate_digest.as_str())
+            || data.get("eligibility_digest").and_then(Value::as_str) != Some(eligibility_digest)
+            || data.get("integration_request") != Some(&json!(request))
+        {
+            return false;
+        }
     }
     true
 }
 
+/// Resolve every original verification fact pinned in `eligibility_json.verification_facts`
+/// and verify its persisted envelope, digest, run identity, generation, connector,
+/// inspection coordinates, canonical slot, and observation receipt against `request`
+/// and `prepare` (independent of any later verification heads).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn validate_pinned_verification_facts_in_tx(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work_id: &str,
+    connector_id: &str,
+    prepare: &PrepareDeliveryIntegration,
+    request: &awr_team::delivery::IntegrationRequest,
+    eligibility_json: &Value,
+) -> PgResult<bool> {
+    let Some(vfacts) = eligibility_json
+        .get("verification_facts")
+        .and_then(Value::as_array)
+    else {
+        return Ok(false);
+    };
+    if request.verified_checks.len() != request.binding.required_checks.len()
+        || vfacts.len() != request.verified_checks.len()
+    {
+        return Ok(false);
+    }
+    let Some(expected_conn_ver) = canonical_positive_i64(&prepare.connector_version) else {
+        return Ok(false);
+    };
+    let Some(expected_sel_ver) = canonical_positive_i64(&prepare.selection_version) else {
+        return Ok(false);
+    };
+    let Some(expected_own_ver) = canonical_positive_i64(&prepare.read_set.ownership_version) else {
+        return Ok(false);
+    };
+    for ((req_check, vcheck), vfact) in request
+        .binding
+        .required_checks
+        .iter()
+        .zip(&request.verified_checks)
+        .zip(vfacts)
+    {
+        if vcheck.check != *req_check {
+            return Ok(false);
+        }
+        let Some(fact_id) = vfact.get("fact_id").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let Some(gen_str) = vfact.get("generation").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let Some(expected_gen) = canonical_positive_i64(gen_str) else {
+            return Ok(false);
+        };
+        let Some(expected_env_digest) = vfact.get("envelope_digest").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let row = tx
+            .query_opt(
+                "SELECT f.slot,f.envelope_json::text,
+                        i.id,i.connector_id,i.state,i.receipt_json::text,
+                        x.id,x.connector_id,x.generation,x.binding_digest,
+                        x.selection_version,x.source_snapshot_id,x.ownership_version,
+                        x.coordinator_epoch,x.connector_version,
+                        c.work_id,c.fact_source
+                 FROM awr_team.delivery_facts f
+                 JOIN awr_team.delivery_inbox i
+                   ON i.tenant_id=f.tenant_id AND i.project_id=f.project_id AND i.id=f.inbox_id
+                 JOIN awr_team.delivery_inspections x
+                   ON x.tenant_id=i.tenant_id AND x.project_id=i.project_id AND x.id=i.inspection_id
+                 JOIN awr_team.delivery_connectors c
+                   ON c.tenant_id=i.tenant_id AND c.project_id=i.project_id AND c.id=i.connector_id
+                 WHERE f.tenant_id=$1 AND f.project_id=$2 AND f.id=$3",
+                &[&tenant, &project, &fact_id],
+            )
+            .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let fact_slot: String = row.get(0);
+        let env_text: String = row.get(1);
+        let inbox_id: String = row.get(2);
+        let inbox_conn: String = row.get(3);
+        let inbox_state: String = row.get(4);
+        let receipt_text: String = row.get(5);
+        let insp_id: String = row.get(6);
+        let insp_conn: String = row.get(7);
+        let insp_gen: i64 = row.get(8);
+        let insp_digest: String = row.get(9);
+        let insp_sel_ver: i64 = row.get(10);
+        let insp_snap: String = row.get(11);
+        let insp_own_ver: i64 = row.get(12);
+        let insp_epoch: String = row.get(13);
+        let insp_conn_ver: i64 = row.get(14);
+        let conn_work: String = row.get(15);
+        let conn_fact_source: String = row.get(16);
+        if conn_work != work_id
+            || inbox_conn != connector_id
+            || insp_conn != connector_id
+            || insp_gen != expected_gen
+            || insp_digest != prepare.candidate_digest
+            || insp_sel_ver != expected_sel_ver
+            || insp_snap != prepare.read_set.source_snapshot_id
+            || insp_own_ver != expected_own_ver
+            || insp_epoch != prepare.read_set.coordinator_epoch
+            || insp_conn_ver != expected_conn_ver
+        {
+            return Ok(false);
+        }
+        let Ok(envelope) = serde_json::from_str::<DeliveryEnvelope>(&env_text) else {
+            return Ok(false);
+        };
+        if envelope.validate().is_err()
+            || envelope.record.validate_against(&request.binding).is_err()
+            || awr_team::request_hash(&json!(envelope)).ok().as_deref() != Some(expected_env_digest)
+        {
+            return Ok(false);
+        }
+        if !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
+            inbox_id: &inbox_id,
+            inbox_connector_id: &inbox_conn,
+            inbox_state: &inbox_state,
+            inspection_id: &insp_id,
+            inspection_connector_id: &insp_conn,
+            inspection_generation: insp_gen,
+            inspection_binding_digest: &insp_digest,
+            inspection_selection_version: insp_sel_ver,
+            inspection_source_snapshot_id: &insp_snap,
+            receipt_text: &receipt_text,
+            fact_id,
+            fact_slot: &fact_slot,
+            envelope: &envelope,
+            expected_fact_source: Some(&conn_fact_source),
+            head_connector_id: None,
+            head_slot: None,
+            head_generation: None,
+            require_applied: true,
+        }) {
+            return Ok(false);
+        }
+        let DeliveryRecord::Verification(verification) = &envelope.record else {
+            return Ok(false);
+        };
+        if verification.check != *req_check
+            || verification.run_id != vcheck.run_id
+            || verification.outcome != VerificationOutcome::Passed
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Shared typed validation of a confirmed integration intent's persisted
 /// `request_json`, `eligibility_json`, `eligibility_digest`, `dispatch_receipt_json`,
-/// candidate record, inbox state, and inspection binding across both replay
-/// (`require_confirmed_integration_in_tx`) and projection (`project_merged`).
+/// candidate record, confirmation observation fact/inbox receipt, and inspection binding
+/// across both replay (`require_confirmed_integration_in_tx`) and projection (`project_merged`).
 pub(crate) fn validate_confirmed_intent_records(r: &ConfirmedIntentRecords<'_>) -> bool {
-    if r.inbox_state != Some("applied") || r.inbox_connector_id != Some(r.intent_connector_id) {
+    if r.inbox_state != Some("applied")
+        || r.inbox_connector_id != Some(r.intent_connector_id)
+        || r.insp_connector_id != Some(r.intent_connector_id)
+    {
         return false;
     }
     let Ok(req_val) = serde_json::from_str::<Value>(r.request_text) else {
@@ -155,6 +362,7 @@ pub(crate) fn validate_confirmed_intent_records(r: &ConfirmedIntentRecords<'_>) 
         r.intent_connector_id,
         "confirmed",
         true,
+        r.lease_id,
         &prepare,
         &request,
         &elig_val,
@@ -192,6 +400,59 @@ pub(crate) fn validate_confirmed_intent_records(r: &ConfirmedIntentRecords<'_>) 
     {
         return false;
     }
+    let (
+        Some(inbox_id),
+        Some(inbox_state),
+        Some(inbox_conn),
+        Some(receipt_text),
+        Some(insp_id),
+        Some(insp_conn),
+        Some(insp_gen),
+        Some(insp_digest),
+        Some(insp_sel_ver),
+        Some(insp_snap),
+    ) = (
+        r.inbox_id,
+        r.inbox_state,
+        r.inbox_connector_id,
+        r.inbox_receipt_text,
+        r.insp_id,
+        r.insp_connector_id,
+        r.insp_generation,
+        r.insp_binding_digest,
+        r.insp_selection_version,
+        r.insp_source_snapshot_id,
+    )
+    else {
+        return false;
+    };
+    let Ok(obs_env) = serde_json::from_str::<DeliveryEnvelope>(r.fact_envelope_text) else {
+        return false;
+    };
+    if obs_env.validate().is_err()
+        || !inbox::validate_inbox_fact(&inbox::InboxFactValidation {
+            inbox_id,
+            inbox_connector_id: inbox_conn,
+            inbox_state,
+            inspection_id: insp_id,
+            inspection_connector_id: insp_conn,
+            inspection_generation: insp_gen,
+            inspection_binding_digest: insp_digest,
+            inspection_selection_version: insp_sel_ver,
+            inspection_source_snapshot_id: insp_snap,
+            receipt_text,
+            fact_id: r.fact_id,
+            fact_slot: r.fact_slot,
+            envelope: &obs_env,
+            expected_fact_source: None,
+            head_connector_id: None,
+            head_slot: None,
+            head_generation: None,
+            require_applied: true,
+        })
+    {
+        return false;
+    }
     if !r.current_epoch.is_empty() && prepare.read_set.coordinator_epoch != r.current_epoch {
         return false;
     }
@@ -217,12 +478,17 @@ impl DeliverySyncStore {
         work: &str,
         id: Option<&str>,
     ) -> PgResult<Value> {
-        Ok(
-            Self::integration_summaries_in_tx(tx, tenant, project, auth, &[work.into()], id)
-                .await?
-                .remove(work)
-                .unwrap_or(Value::Null),
-        )
+        Ok(Box::pin(Self::integration_summaries_in_tx(
+            tx,
+            tenant,
+            project,
+            auth,
+            &[work.into()],
+            id,
+        ))
+        .await?
+        .remove(work)
+        .unwrap_or(Value::Null))
     }
 
     /// The same selected-version summary used by work.snapshot, batched for a page.
@@ -265,7 +531,7 @@ impl DeliverySyncStore {
             c.body_json::text,s.binding_digest,
             i.connector_id,i.dispatched_at IS NOT NULL,
             i.request_json::text,i.eligibility_json::text,i.eligibility_digest,
-            i.dispatch_receipt_json::text
+            i.dispatch_receipt_json::text,i.lease_id
         FROM awr_team.delivery_integration_intents i
         LEFT JOIN awr_team.delivery_selections s ON (s.tenant_id,s.project_id,s.work_id)=(i.tenant_id,i.project_id,i.work_id) AND s.scope_id='main'
         LEFT JOIN awr_team.claims cl ON (cl.tenant_id,cl.project_id,cl.id)=(s.tenant_id,s.project_id,s.claim_id)
@@ -277,99 +543,112 @@ impl DeliverySyncStore {
         WHERE i.tenant_id=$1 AND i.project_id=$2 AND i.work_id=ANY($3) AND ($6::text IS NULL OR i.id=$6)
         ORDER BY i.work_id,(i.state IN ('dispatched','unknown')) DESC,i.created_at DESC,i.id DESC",
             &[&tenant,&project,&works,&auth.snapshot,&auth.epoch,&id]).await?;
-        Ok(row
-            .into_iter()
-            .map(|r| {
-                let contract_body_valid = match (
-                    r.get::<_, Option<String>>(6),
-                    r.get::<_, Option<String>>(7),
-                    r.get::<_, Option<String>>(8),
-                ) {
-                    (Some(text), Some(hash), Some(wid)) => {
-                        serde_json::from_str::<awr_team::WorkContract>(&text)
-                            .ok()
-                            .is_some_and(|c| {
-                                c.work_id.as_str() == wid
-                                    && c.hash().ok().as_deref() == Some(hash.as_str())
-                            })
-                    }
-                    _ => false,
-                };
-                let parsed_candidate = match (
-                    r.get::<_, Option<String>>(9),
-                    r.get::<_, Option<String>>(10),
-                ) {
-                    (Some(text), Some(digest)) => serde_json::from_str::<DeliveryCandidate>(&text)
+        let mut out = std::collections::BTreeMap::new();
+        for r in row {
+            let contract_body_valid = match (
+                r.get::<_, Option<String>>(6),
+                r.get::<_, Option<String>>(7),
+                r.get::<_, Option<String>>(8),
+            ) {
+                (Some(text), Some(hash), Some(wid)) => {
+                    serde_json::from_str::<awr_team::WorkContract>(&text)
                         .ok()
-                        .filter(|cand| {
-                            DeliveryRecord::Candidate(cand.clone()).validate().is_ok()
-                                && cand.binding.digest().ok().as_deref() == Some(digest.as_str())
-                        }),
-                    _ => None,
+                        .is_some_and(|c| {
+                            c.work_id.as_str() == wid
+                                && c.hash().ok().as_deref() == Some(hash.as_str())
+                        })
+                }
+                _ => false,
+            };
+            let parsed_candidate = match (
+                r.get::<_, Option<String>>(9),
+                r.get::<_, Option<String>>(10),
+            ) {
+                (Some(text), Some(digest)) => serde_json::from_str::<DeliveryCandidate>(&text)
+                    .ok()
+                    .filter(|cand| {
+                        DeliveryRecord::Candidate(cand.clone()).validate().is_ok()
+                            && cand.binding.digest().ok().as_deref() == Some(digest.as_str())
+                    }),
+                _ => None,
+            };
+            let candidate_body_valid = parsed_candidate.is_some();
+            let intent_id: String = r.get(0);
+            let intent_state: String = r.get(1);
+            let work_id: String = r.get(5);
+            let connector_id: String = r.get(11);
+            let dispatched: bool = r.get(12);
+            let req_text: String = r.get(13);
+            let elig_text: String = r.get(14);
+            let elig_digest: String = r.get(15);
+            let dispatch_receipt: Option<String> = r.get(16);
+            let lease_id: Option<String> = r.get(17);
+            let parsed_intent = (|| -> Option<(
+                PrepareDeliveryIntegration,
+                awr_team::delivery::IntegrationRequest,
+                Value,
+            )> {
+                let req_val = serde_json::from_str::<Value>(&req_text).ok()?;
+                let prepare = serde_json::from_value::<PrepareDeliveryIntegration>(
+                    req_val["prepare"].clone(),
+                )
+                .ok()?;
+                let request =
+                    serde_json::from_value::<awr_team::delivery::IntegrationRequest>(
+                        req_val["request"].clone(),
+                    )
+                    .ok()?;
+                let elig_val = serde_json::from_str::<Value>(&elig_text).ok()?;
+                let dispatch_receipt_val = match dispatch_receipt.as_deref() {
+                    Some(text) => Some(serde_json::from_str::<Value>(text).ok()?),
+                    None => None,
                 };
-                let candidate_body_valid = parsed_candidate.is_some();
-                let intent_id: String = r.get(0);
-                let intent_state: String = r.get(1);
-                let work_id: String = r.get(5);
-                let connector_id: String = r.get(11);
-                let dispatched: bool = r.get(12);
-                let req_text: String = r.get(13);
-                let elig_text: String = r.get(14);
-                let elig_digest: String = r.get(15);
-                let dispatch_receipt: Option<String> = r.get(16);
-                let intent_records_valid = (|| -> bool {
-                    let Ok(req_val) = serde_json::from_str::<Value>(&req_text) else {
-                        return false;
-                    };
-                    let Ok(prepare) = serde_json::from_value::<PrepareDeliveryIntegration>(
-                        req_val["prepare"].clone(),
-                    ) else {
-                        return false;
-                    };
-                    let Ok(request) =
-                        serde_json::from_value::<IntegrationRequest>(req_val["request"].clone())
-                    else {
-                        return false;
-                    };
-                    let Ok(elig_val) = serde_json::from_str::<Value>(&elig_text) else {
-                        return false;
-                    };
-                    let dispatch_receipt_val = match dispatch_receipt.as_deref() {
-                        Some(text) => match serde_json::from_str::<Value>(text) {
-                            Ok(v) => Some(v),
-                            Err(_) => return false,
-                        },
-                        None => None,
-                    };
-                    if !validate_intent_records(
-                        &intent_id,
+                if !validate_intent_records(
+                    &intent_id,
+                    &work_id,
+                    &connector_id,
+                    &intent_state,
+                    dispatched,
+                    lease_id.as_deref(),
+                    &prepare,
+                    &request,
+                    &elig_val,
+                    &elig_digest,
+                    dispatch_receipt_val.as_ref(),
+                ) {
+                    return None;
+                }
+                if let Some(cand) = parsed_candidate.as_ref()
+                    && cand.binding != request.binding
+                {
+                    return None;
+                }
+                Some((prepare, request, elig_val))
+            })();
+            let intent_records_valid = match parsed_intent {
+                Some((prepare, request, elig_val)) => {
+                    Box::pin(validate_pinned_verification_facts_in_tx(
+                        tx,
+                        tenant,
+                        project,
                         &work_id,
                         &connector_id,
-                        &intent_state,
-                        dispatched,
                         &prepare,
                         &request,
                         &elig_val,
-                        &elig_digest,
-                        dispatch_receipt_val.as_ref(),
-                    ) {
-                        return false;
-                    }
-                    if let Some(cand) = parsed_candidate.as_ref()
-                        && cand.binding != request.binding
-                    {
-                        return false;
-                    }
-                    true
-                })();
-                (
-                    work_id,
-                    json!({"id":intent_id,
-            "state":intent_state,"reviewed_execution_id":r.get::<_,Option<String>>(2),
-            "current_binding":r.get::<_,bool>(3) && contract_body_valid && candidate_body_valid && intent_records_valid,"target_changed":r.get::<_,bool>(4)}),
-                )
-            })
-            .collect())
+                    ))
+                    .await?
+                }
+                None => false,
+            };
+            out.insert(
+                work_id,
+                json!({"id":intent_id,
+        "state":intent_state,"reviewed_execution_id":r.get::<_,Option<String>>(2),
+        "current_binding":r.get::<_,bool>(3) && contract_body_valid && candidate_body_valid && intent_records_valid,"target_changed":r.get::<_,bool>(4)}),
+            );
+        }
+        Ok(out)
     }
 
     /// Whether completing the work must wait for a confirmed integration: the project declared a
@@ -443,7 +722,14 @@ impl DeliverySyncStore {
                     s.ownership_version,
                     c.body_json->'binding'->>'workstream_id',
                     c.body_json->'binding'->>'contract_hash',
-                    i.dispatch_receipt_json::text
+                    i.dispatch_receipt_json::text,
+                    i.lease_id,
+                    f.id,
+                    f.slot,
+                    di.receipt_json::text,
+                    x.id,
+                    x.connector_id,
+                    x.generation
                  FROM awr_team.delivery_integration_intents i
                  JOIN awr_team.projects p ON (p.tenant_id,p.id)=(i.tenant_id,i.project_id)
                  JOIN awr_team.delivery_selections s ON (s.tenant_id,s.project_id,s.work_id)=(i.tenant_id,i.project_id,i.work_id) AND s.scope_id='main'
@@ -495,22 +781,40 @@ impl DeliverySyncStore {
                 let sel_workstream: Option<String> = row.get(25);
                 let sel_contract: Option<String> = row.get(26);
                 let dispatch_receipt_text: Option<String> = row.get(27);
+                let lease_id: Option<String> = row.get(28);
+                let fact_id: Option<String> = row.get(29);
+                let fact_slot: Option<String> = row.get(30);
+                let inbox_receipt_text: Option<String> = row.get(31);
+                let insp_id: Option<String> = row.get(32);
+                let insp_connector_id: Option<String> = row.get(33);
+                let insp_generation: Option<i64> = row.get(34);
                 let intent_records_ok = after_dispatch
-                    && sel_workstream
+                    && fact_id
                         .as_deref()
-                        .zip(sel_contract.as_deref())
-                        .is_some_and(|(ws, ch)| {
+                        .zip(fact_slot.as_deref())
+                        .zip(fact_env_text.as_deref())
+                        .zip(sel_workstream.as_deref().zip(sel_contract.as_deref()))
+                        .is_some_and(|(((fid, fslot), fenv), (ws, ch))| {
                             validate_confirmed_intent_records(&ConfirmedIntentRecords {
                                 work_id: work,
                                 intent_id: &intent_id,
                                 intent_connector_id: &intent_connector_id,
+                                lease_id: lease_id.as_deref(),
                                 request_text: &request_text,
                                 eligibility_text: &eligibility_text,
                                 eligibility_digest: &eligibility_digest,
                                 dispatch_receipt_text: dispatch_receipt_text.as_deref(),
                                 candidate_text: &candidate_text,
+                                fact_id: fid,
+                                fact_slot: fslot,
+                                fact_envelope_text: fenv,
+                                inbox_id: fact_inbox.as_deref(),
                                 inbox_state: inbox_state.as_deref(),
                                 inbox_connector_id: inbox_connector_id.as_deref(),
+                                inbox_receipt_text: inbox_receipt_text.as_deref(),
+                                insp_id: insp_id.as_deref(),
+                                insp_connector_id: insp_connector_id.as_deref(),
+                                insp_generation,
                                 insp_binding_digest: insp_binding_digest.as_deref(),
                                 insp_selection_version,
                                 insp_source_snapshot_id: insp_source_snapshot_id.as_deref(),
@@ -528,8 +832,43 @@ impl DeliverySyncStore {
                                 )),
                             })
                         });
+                let pinned_checks_ok = if intent_records_ok {
+                    match (
+                        serde_json::from_str::<Value>(&request_text).ok(),
+                        serde_json::from_str::<Value>(&eligibility_text).ok(),
+                    ) {
+                        (Some(rv), Some(ev)) => match (
+                            serde_json::from_value::<PrepareDeliveryIntegration>(
+                                rv["prepare"].clone(),
+                            )
+                            .ok(),
+                            serde_json::from_value::<awr_team::delivery::IntegrationRequest>(
+                                rv["request"].clone(),
+                            )
+                            .ok(),
+                        ) {
+                            (Some(prep), Some(req)) => {
+                                Box::pin(validate_pinned_verification_facts_in_tx(
+                                    tx,
+                                    tenant,
+                                    project,
+                                    work,
+                                    &intent_connector_id,
+                                    &prep,
+                                    &req,
+                                    &ev,
+                                ))
+                                .await?
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
                 let fact_valid =
-                    if intent_records_ok {
+                    if pinned_checks_ok {
                         match (fact_env_text, fact_inbox) {
                             (Some(env_text), Some(inbox_id)) => Box::pin(
                                 crate::delivery_releases::is_confirmed_integration_fact_valid_in_tx(

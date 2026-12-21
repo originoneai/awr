@@ -602,6 +602,9 @@ async fn cancel(
         EXISTS(SELECT 1 FROM awr_team.execution_receipts WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3)",
         &[&tenant,&project,&a.execution_id]).await?.get(0);
     let stopped = state == "prepared" && !exposed;
+    if !stopped && ev >= settlement::MAX_RECEIPT_VERSION {
+        return Err(PgError::PreconditionsChanged);
+    }
     let next = if stopped { "cancelled" } else { &state };
     tx.execute("UPDATE awr_team.executions SET state=$4,cancel_requested=true,execution_version=execution_version+1
         WHERE tenant_id=$1 AND project_id=$2 AND id=$3",&[&tenant,&project,&a.execution_id,&next]).await?;

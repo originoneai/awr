@@ -302,6 +302,9 @@ pub(super) async fn apply(
     let next = if settled {
         facts.outcome.as_str()
     } else {
+        if ev >= super::settlement::MAX_RECEIPT_VERSION {
+            return Err(PgError::PreconditionsChanged);
+        }
         "unknown"
     };
     let stale_fence_recovery =

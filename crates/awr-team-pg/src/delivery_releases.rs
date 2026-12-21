@@ -1077,7 +1077,7 @@ impl DeliveryReleaseStore {
             verify_execution_id.as_deref(),
         ))
         .await?;
-        let mut merged = project_merged(
+        let mut merged = Box::pin(project_merged(
             tx,
             tenant_id,
             project_id,
@@ -1088,7 +1088,7 @@ impl DeliveryReleaseStore {
             selected.as_ref(),
             &required_stages,
             has_delivery_target,
-        )
+        ))
         .await?;
         let releases = Self::list_releases_in_tx(tx, tenant_id, project_id, work_id, None).await?;
         let mut released_or_delivered = project_released(
@@ -2520,7 +2520,9 @@ async fn project_verified_detailed(
                     f.envelope_json#>>'{record,data,outcome}',
                     f.envelope_json#>>'{record,data,binding,contract_hash}',
                     f.envelope_json#>>'{record,data,provenance,source}',
-                    f.slot
+                    f.slot,
+                    i.id, i.connector_id, i.state, i.receipt_json::text,
+                    x.id, x.connector_id
              FROM awr_team.delivery_facts f
              JOIN awr_team.delivery_inbox i
                ON i.tenant_id = f.tenant_id AND i.project_id = f.project_id AND i.id = f.inbox_id
@@ -2529,6 +2531,7 @@ async fn project_verified_detailed(
              JOIN awr_team.delivery_connectors dc
                ON dc.tenant_id = i.tenant_id AND dc.project_id = i.project_id AND dc.id = i.connector_id
              WHERE f.tenant_id = $1 AND f.project_id = $2 AND dc.work_id = $3
+               AND x.connector_id = i.connector_id
                AND i.state = 'applied'
                AND (f.envelope_json->'record'->>'kind' = 'verification' OR f.slot = ANY($4))
              ORDER BY x.generation DESC, i.recorded_at DESC, f.slot ASC, f.id DESC",
@@ -2562,6 +2565,12 @@ async fn project_verified_detailed(
         let raw_contract_hash: Option<String> = row.get(18);
         let _raw_source: Option<String> = row.get(19);
         let fact_slot: String = row.get(20);
+        let inbox_id: String = row.get(21);
+        let inbox_conn: String = row.get(22);
+        let inbox_state: String = row.get(23);
+        let receipt_text: String = row.get(24);
+        let insp_id: String = row.get(25);
+        let insp_conn: String = row.get(26);
         let required_check_for_slot = slot_to_required_check.get(&fact_slot).cloned();
         let epoch_current = current_epoch.is_empty()
             || (inspection_epoch == current_epoch && connector_epoch == current_epoch);
@@ -2614,10 +2623,28 @@ async fn project_verified_detailed(
                 }
                 None => true,
             };
-            let slot_matches_check = awr_team::request_hash(&json!(["verification", &run.check]))
-                .ok()
-                .as_deref()
-                == Some(fact_slot.as_str());
+            let slot_matches_check = crate::delivery_sync::inbox::validate_inbox_fact(
+                &crate::delivery_sync::inbox::InboxFactValidation {
+                    inbox_id: &inbox_id,
+                    inbox_connector_id: &inbox_conn,
+                    inbox_state: &inbox_state,
+                    inspection_id: &insp_id,
+                    inspection_connector_id: &insp_conn,
+                    inspection_generation: generation,
+                    inspection_binding_digest: &inspection_binding_digest,
+                    inspection_selection_version,
+                    inspection_source_snapshot_id: &inspection_snapshot_id,
+                    receipt_text: &receipt_text,
+                    fact_id: &fact_id,
+                    fact_slot: &fact_slot,
+                    envelope: &envelope,
+                    expected_fact_source: Some(&connector_fact_source),
+                    head_connector_id: None,
+                    head_slot: None,
+                    head_generation: None,
+                    require_applied: true,
+                },
+            );
             if connector_current
                 && run.binding.contract_hash == contract_hash
                 && selection_current
@@ -4398,7 +4425,14 @@ async fn project_merged(
                         x.coordinator_epoch,
                         x.connector_version,
                         d.dispatch_receipt_json::text,
-                        dc.body_json::text
+                        dc.body_json::text,
+                        d.lease_id,
+                        f.id,
+                        f.slot,
+                        di.receipt_json::text,
+                        x.id,
+                        x.connector_id,
+                        x.generation
                  FROM awr_team.delivery_integration_intents d
                  JOIN awr_team.delivery_facts f
                    ON f.tenant_id = d.tenant_id AND f.project_id = d.project_id
@@ -4441,6 +4475,13 @@ async fn project_merged(
             let insp_connector_version: Option<i64> = row.get(16);
             let dispatch_receipt_text: Option<String> = row.get(17);
             let candidate_text: Option<String> = row.get(18);
+            let lease_id: Option<String> = row.get(19);
+            let fact_id: String = row.get(20);
+            let fact_slot: String = row.get(21);
+            let inbox_receipt_text: Option<String> = row.get(22);
+            let insp_id: Option<String> = row.get(23);
+            let insp_connector_id: Option<String> = row.get(24);
+            let insp_generation: Option<i64> = row.get(25);
             if confirmation_current != Some(true) || !after_dispatch {
                 continue;
             }
@@ -4462,13 +4503,22 @@ async fn project_merged(
                     work_id,
                     intent_id: &intent_id,
                     intent_connector_id: &intent_connector_id,
+                    lease_id: lease_id.as_deref(),
                     request_text: &request_text,
                     eligibility_text: &eligibility_text,
                     eligibility_digest: &eligibility_digest,
                     dispatch_receipt_text: dispatch_receipt_text.as_deref(),
                     candidate_text: &candidate_text,
+                    fact_id: &fact_id,
+                    fact_slot: &fact_slot,
+                    fact_envelope_text: &envelope_text,
+                    inbox_id: Some(inbox_id.as_str()),
                     inbox_state: inbox_state.as_deref(),
                     inbox_connector_id: inbox_connector_id.as_deref(),
+                    inbox_receipt_text: inbox_receipt_text.as_deref(),
+                    insp_id: insp_id.as_deref(),
+                    insp_connector_id: insp_connector_id.as_deref(),
+                    insp_generation,
                     insp_binding_digest: insp_binding_digest.as_deref(),
                     insp_selection_version,
                     insp_source_snapshot_id: insp_source_snapshot_id.as_deref(),
@@ -4479,6 +4529,40 @@ async fn project_merged(
                     selected: sel_tuple,
                 },
             ) {
+                continue;
+            }
+            let pinned_ok = match (
+                serde_json::from_str::<Value>(&request_text).ok(),
+                serde_json::from_str::<Value>(&eligibility_text).ok(),
+            ) {
+                (Some(rv), Some(ev)) => match (
+                    serde_json::from_value::<crate::delivery_sync::PrepareDeliveryIntegration>(
+                        rv["prepare"].clone(),
+                    )
+                    .ok(),
+                    serde_json::from_value::<awr_team::delivery::IntegrationRequest>(
+                        rv["request"].clone(),
+                    )
+                    .ok(),
+                ) {
+                    (Some(prep), Some(req)) => {
+                        Box::pin(crate::delivery_sync::integration::recovery::validate_pinned_verification_facts_in_tx(
+                            tx,
+                            tenant_id,
+                            project_id,
+                            work_id,
+                            &intent_connector_id,
+                            &prep,
+                            &req,
+                            &ev,
+                        ))
+                        .await?
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !pinned_ok {
                 continue;
             }
             if let Some(merged) = Box::pin(evaluate_integration_observation_row(
@@ -4507,19 +4591,24 @@ async fn project_merged(
                         x.binding_digest, x.selection_version, x.source_snapshot_id,
                         x.ownership_version, x.connector_version,
                         dc.enabled, dc.version,
-                        x.coordinator_epoch, dc.coordinator_epoch
+                        x.coordinator_epoch, dc.coordinator_epoch,
+                        f.id, f.slot, h.slot, h.connector_id, h.generation,
+                        i.connector_id, i.state, i.receipt_json::text,
+                        x.id, x.connector_id, x.generation, dc.fact_source
                  FROM awr_team.delivery_fact_heads h
                  JOIN awr_team.delivery_facts f
                    ON f.tenant_id = h.tenant_id AND f.project_id = h.project_id AND f.id = h.fact_id
                  JOIN awr_team.delivery_inbox i
                    ON i.tenant_id = f.tenant_id AND i.project_id = f.project_id AND i.id = f.inbox_id
-                 LEFT JOIN awr_team.delivery_inspections x
+                 JOIN awr_team.delivery_inspections x
                    ON x.tenant_id = i.tenant_id AND x.project_id = i.project_id AND x.id = i.inspection_id
-                 LEFT JOIN awr_team.delivery_connectors dc
+                 JOIN awr_team.delivery_connectors dc
                    ON dc.tenant_id = h.tenant_id AND dc.project_id = h.project_id AND dc.id = h.connector_id
                  WHERE h.tenant_id = $1 AND h.project_id = $2 AND h.work_id = $3
                    AND f.slot = h.slot
                    AND h.generation = x.generation
+                   AND i.connector_id = h.connector_id
+                   AND x.connector_id = i.connector_id
                    AND i.state = 'applied'
                    AND f.envelope_json->'record'->>'kind' = 'integration_observation'
                    AND NOT EXISTS (
@@ -4562,6 +4651,65 @@ async fn project_merged(
                     || insp_selection_version != Some(sel.selection_version)
                     || insp_snapshot.as_deref() != Some(sel.source_snapshot_id.as_str())
                     || insp_ownership != Some(sel.ownership_version)
+                {
+                    continue;
+                }
+            }
+            let fact_id: String = row.get(11);
+            let fact_slot: String = row.get(12);
+            let head_slot: String = row.get(13);
+            let head_conn: String = row.get(14);
+            let head_gen: i64 = row.get(15);
+            let inbox_conn: String = row.get(16);
+            let inbox_state: String = row.get(17);
+            let receipt_text: String = row.get(18);
+            let insp_id: String = row.get(19);
+            let insp_conn: String = row.get(20);
+            let insp_gen: i64 = row.get(21);
+            let conn_fact_source: String = row.get(22);
+            let insp_binding_val: String = row.get(2);
+            let insp_sel_ver_val: i64 = row.get(3);
+            let insp_snap_val: String = row.get(4);
+            let receipt_is_empty_legacy = serde_json::from_str::<Value>(&receipt_text)
+                .ok()
+                .and_then(|v| v.as_object().map(|o| o.is_empty()))
+                .unwrap_or(false);
+            let strict_receipt_and_slot =
+                !receipt_is_empty_legacy || crate::delivery_sync::inbox::is_hex_sha256(&fact_slot);
+            if strict_receipt_and_slot {
+                let Ok(parsed_env) = serde_json::from_str::<DeliveryEnvelope>(&envelope_text)
+                else {
+                    continue;
+                };
+                let env_source_matches = match &parsed_env.record {
+                    DeliveryRecord::IntegrationObservation(o) => {
+                        o.provenance.source.as_str() == conn_fact_source
+                    }
+                    _ => false,
+                };
+                if !env_source_matches
+                    || !crate::delivery_sync::inbox::validate_inbox_fact(
+                        &crate::delivery_sync::inbox::InboxFactValidation {
+                            inbox_id: &inbox_id,
+                            inbox_connector_id: &inbox_conn,
+                            inbox_state: &inbox_state,
+                            inspection_id: &insp_id,
+                            inspection_connector_id: &insp_conn,
+                            inspection_generation: insp_gen,
+                            inspection_binding_digest: &insp_binding_val,
+                            inspection_selection_version: insp_sel_ver_val,
+                            inspection_source_snapshot_id: &insp_snap_val,
+                            receipt_text: &receipt_text,
+                            fact_id: &fact_id,
+                            fact_slot: &fact_slot,
+                            envelope: &parsed_env,
+                            expected_fact_source: selected.map(|_| conn_fact_source.as_str()),
+                            head_connector_id: Some(&head_conn),
+                            head_slot: Some(&head_slot),
+                            head_generation: Some(head_gen),
+                            require_applied: true,
+                        },
+                    )
                 {
                     continue;
                 }
@@ -4677,10 +4825,18 @@ async fn evaluate_integration_observation_row(
 
     let proof_rows = tx
         .query(
-            "SELECT envelope_json::text FROM awr_team.delivery_facts
-             WHERE tenant_id = $1 AND project_id = $2 AND inbox_id = $3
-               AND envelope_json->'record'->>'kind' = 'integration_content_proof'
-             ORDER BY id ASC LIMIT 33",
+            "SELECT f.id, f.slot, f.envelope_json::text,
+                    i.connector_id, i.state, i.receipt_json::text,
+                    x.id, x.connector_id, x.generation, x.binding_digest,
+                    x.selection_version, x.source_snapshot_id
+             FROM awr_team.delivery_facts f
+             JOIN awr_team.delivery_inbox i
+               ON i.tenant_id = f.tenant_id AND i.project_id = f.project_id AND i.id = f.inbox_id
+             JOIN awr_team.delivery_inspections x
+               ON x.tenant_id = i.tenant_id AND x.project_id = i.project_id AND x.id = i.inspection_id
+             WHERE f.tenant_id = $1 AND f.project_id = $2 AND f.inbox_id = $3
+               AND f.envelope_json->'record'->>'kind' = 'integration_content_proof'
+             ORDER BY f.id ASC LIMIT 33",
             &[&tenant_id, &project_id, &inbox_id],
         )
         .await?;
@@ -4691,18 +4847,69 @@ async fn evaluate_integration_observation_row(
     }
     let mut matched: Option<MergedFact> = None;
     for row in proof_rows {
-        let proof_text: String = row.get(0);
+        let proof_id: String = row.get(0);
+        let proof_slot: String = row.get(1);
+        let proof_text: String = row.get(2);
+        let inbox_conn: String = row.get(3);
+        let inbox_state: String = row.get(4);
+        let receipt_text: String = row.get(5);
+        let insp_id: String = row.get(6);
+        let insp_conn: String = row.get(7);
+        let insp_gen: i64 = row.get(8);
+        let insp_digest: String = row.get(9);
+        let insp_sel_ver: i64 = row.get(10);
+        let insp_snap: String = row.get(11);
         let Ok(proof_env) = serde_json::from_str::<DeliveryEnvelope>(&proof_text) else {
             return Ok(None);
         };
         if proof_env.validate().is_err() {
             return Ok(None);
         }
-        let DeliveryRecord::IntegrationContentProof(proof) = proof_env.record else {
+        let receipt_is_empty_legacy = serde_json::from_str::<Value>(&receipt_text)
+            .ok()
+            .and_then(|v| v.as_object().map(|o| o.is_empty()))
+            .unwrap_or(false);
+        let strict_proof =
+            !receipt_is_empty_legacy || crate::delivery_sync::inbox::is_hex_sha256(&proof_slot);
+        if strict_proof
+            && crate::delivery_sync::inbox::canonical_slot(&proof_env.record)
+                .ok()
+                .as_deref()
+                != Some(proof_slot.as_str())
+        {
+            return Ok(None);
+        }
+        let DeliveryRecord::IntegrationContentProof(proof) = &proof_env.record else {
             return Ok(None);
         };
         if proof.observation_reference != obs.external_reference {
             continue;
+        }
+        if strict_proof
+            && !crate::delivery_sync::inbox::validate_inbox_fact(
+                &crate::delivery_sync::inbox::InboxFactValidation {
+                    inbox_id: &inbox_id,
+                    inbox_connector_id: &inbox_conn,
+                    inbox_state: &inbox_state,
+                    inspection_id: &insp_id,
+                    inspection_connector_id: &insp_conn,
+                    inspection_generation: insp_gen,
+                    inspection_binding_digest: &insp_digest,
+                    inspection_selection_version: insp_sel_ver,
+                    inspection_source_snapshot_id: &insp_snap,
+                    receipt_text: &receipt_text,
+                    fact_id: &proof_id,
+                    fact_slot: &proof_slot,
+                    envelope: &proof_env,
+                    expected_fact_source: None,
+                    head_connector_id: None,
+                    head_slot: None,
+                    head_generation: None,
+                    require_applied: false,
+                },
+            )
+        {
+            return Ok(None);
         }
         if matched.is_some() || !proof.proves_observation(&obs).unwrap_or(false) {
             return Ok(None);

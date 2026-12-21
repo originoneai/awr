@@ -263,11 +263,16 @@ pub(crate) async fn verify_execution_with_context(
                 .get("execution_id")
                 .is_none_or(|v| v.as_str() == Some(id.as_str()))
     };
+    let caller_note_ok = report
+        .get("note")
+        .and_then(Value::as_str)
+        .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'));
     if caller.get::<_, String>(0) != "caller_asserted"
         || caller.get::<_, String>(3) != exec.get::<_, String>("executor_actor_id")
         || awr_team::request_hash(&report).map_err(|_| PgError::EvidenceInvalid)?
             != caller.get::<_, String>(1)
         || !caller_work_ok
+        || !caller_note_ok
         || !root_version_ok
         || !root_input_ok
         || !root_fence_ok
@@ -310,10 +315,26 @@ pub(crate) async fn verify_execution_with_context(
         {
             return Err(PgError::EvidenceInvalid);
         }
-        executions::settlement::verify_unsettled_declaration(
+        Box::pin(executions::settlement::verify_unsettled_declaration(
             tx, tenant, project, ctx, exec, ws_decl,
-        )
+        ))
         .await?;
+    } else {
+        let requires_workspace_declaration =
+            exec.get::<_, Option<String>>("admission_mode").as_deref() == Some("caller_managed")
+                && executions::settlement::policy(exec)
+                    .map_err(|_| PgError::EvidenceInvalid)?
+                    .is_some();
+        if requires_workspace_declaration
+            || report
+                .get("terminal_reported")
+                .is_some_and(|v| v != &Value::Bool(true))
+            || report
+                .get("artifact_verified")
+                .is_some_and(|v| v != &Value::Bool(false))
+        {
+            return Err(PgError::EvidenceInvalid);
+        }
     }
     let mut binding = json!({"caller_receipt_id":caller_id,"reconcile_receipt_id":receipt_id,
         "executor_client_id":client,"execution_basis":"caller_asserted_reconciled"});

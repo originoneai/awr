@@ -4,7 +4,7 @@ pub(crate) mod acceptance;
 mod auth;
 pub(crate) mod completion;
 mod connectors;
-mod inbox;
+pub(crate) mod inbox;
 pub(crate) mod integration;
 mod publisher;
 mod pump;

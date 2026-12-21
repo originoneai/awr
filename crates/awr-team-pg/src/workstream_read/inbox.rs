@@ -218,12 +218,18 @@ pub(super) async fn facts(
                 "mapping_present":configured_delivery,
                 "matching_template_available":matching_template_available,
                 "basis":"current_enabled_connector_registration"});
-            let rows = tx.query("SELECT f.envelope_json::text, c.fact_source, f.slot FROM awr_team.delivery_fact_heads h
+            let rows = tx.query("SELECT f.envelope_json::text, c.fact_source, f.slot,
+                    f.id, h.slot, h.connector_id, h.generation,
+                    i.id, i.connector_id, i.state, i.receipt_json::text,
+                    x.id, x.connector_id, x.generation, x.binding_digest,
+                    x.selection_version, x.source_snapshot_id
+                FROM awr_team.delivery_fact_heads h
                 JOIN awr_team.delivery_facts f ON (f.tenant_id,f.project_id,f.id)=(h.tenant_id,h.project_id,h.fact_id)
                 JOIN awr_team.delivery_inbox i ON (i.tenant_id,i.project_id,i.id)=(f.tenant_id,f.project_id,f.inbox_id)
                 JOIN awr_team.delivery_inspections x ON (x.tenant_id,x.project_id,x.id)=(i.tenant_id,i.project_id,i.inspection_id)
                 JOIN awr_team.delivery_connectors c ON (c.tenant_id,c.project_id,c.id)=(h.tenant_id,h.project_id,h.connector_id)
-                WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND f.slot=h.slot AND h.generation=x.generation AND i.state='applied'
+                WHERE h.tenant_id=$1 AND h.project_id=$2 AND h.work_id=$3 AND f.slot=h.slot AND h.generation=x.generation
+                  AND i.connector_id=h.connector_id AND x.connector_id=i.connector_id AND i.state='applied'
                   AND x.binding_digest=$4
                   AND x.selection_version=$5 AND x.source_snapshot_id=$6 AND x.ownership_version=$7
                   AND x.coordinator_epoch=$8 AND c.version=x.connector_version AND c.enabled
@@ -236,6 +242,20 @@ pub(super) async fn facts(
                 let env_text: String = row.get(0);
                 let connector_fact_source: String = row.get(1);
                 let fact_slot: String = row.get(2);
+                let fact_id: String = row.get(3);
+                let head_slot: String = row.get(4);
+                let head_conn: String = row.get(5);
+                let head_gen: i64 = row.get(6);
+                let inbox_id: String = row.get(7);
+                let inbox_conn: String = row.get(8);
+                let inbox_state: String = row.get(9);
+                let receipt_text: String = row.get(10);
+                let insp_id: String = row.get(11);
+                let insp_conn: String = row.get(12);
+                let insp_gen: i64 = row.get(13);
+                let insp_digest: String = row.get(14);
+                let insp_sel_ver: i64 = row.get(15);
+                let insp_snap: String = row.get(16);
                 let envelope: DeliveryEnvelope =
                     serde_json::from_str(&env_text).map_err(|_| PgError::SourceDivergence)?;
                 if envelope
@@ -246,12 +266,29 @@ pub(super) async fn facts(
                     return Err(PgError::SourceDivergence);
                 }
                 if envelope.validate().is_ok()
+                    && crate::delivery_sync::inbox::validate_inbox_fact(
+                        &crate::delivery_sync::inbox::InboxFactValidation {
+                            inbox_id: &inbox_id,
+                            inbox_connector_id: &inbox_conn,
+                            inbox_state: &inbox_state,
+                            inspection_id: &insp_id,
+                            inspection_connector_id: &insp_conn,
+                            inspection_generation: insp_gen,
+                            inspection_binding_digest: &insp_digest,
+                            inspection_selection_version: insp_sel_ver,
+                            inspection_source_snapshot_id: &insp_snap,
+                            receipt_text: &receipt_text,
+                            fact_id: &fact_id,
+                            fact_slot: &fact_slot,
+                            envelope: &envelope,
+                            expected_fact_source: Some(&connector_fact_source),
+                            head_connector_id: Some(&head_conn),
+                            head_slot: Some(&head_slot),
+                            head_generation: Some(head_gen),
+                            require_applied: true,
+                        },
+                    )
                     && let DeliveryRecord::Verification(r) = envelope.record
-                    && r.provenance.source.as_str() == connector_fact_source
-                    && awr_team::request_hash(&json!(["verification", &r.check]))
-                        .ok()
-                        .as_deref()
-                        == Some(fact_slot.as_str())
                 {
                     checks.push(json!({"check":r.check,"run_id":r.run_id,"outcome":r.outcome}));
                 }

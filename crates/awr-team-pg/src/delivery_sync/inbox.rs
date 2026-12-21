@@ -3,6 +3,113 @@ use awr_team::{Action, delivery::DeliveryRecord};
 use serde_json::json;
 use std::collections::BTreeSet;
 
+pub(crate) fn canonical_slot(record: &DeliveryRecord) -> PgResult<String> {
+    slot(record)
+}
+
+pub(crate) fn is_hex_sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) struct InboxFactValidation<'a> {
+    pub inbox_id: &'a str,
+    pub inbox_connector_id: &'a str,
+    pub inbox_state: &'a str,
+    pub inspection_id: &'a str,
+    pub inspection_connector_id: &'a str,
+    pub inspection_generation: i64,
+    pub inspection_binding_digest: &'a str,
+    pub inspection_selection_version: i64,
+    pub inspection_source_snapshot_id: &'a str,
+    pub receipt_text: &'a str,
+    pub fact_id: &'a str,
+    pub fact_slot: &'a str,
+    pub envelope: &'a DeliveryEnvelope,
+    pub expected_fact_source: Option<&'a str>,
+    pub head_connector_id: Option<&'a str>,
+    pub head_slot: Option<&'a str>,
+    pub head_generation: Option<i64>,
+    pub require_applied: bool,
+}
+
+/// Shared consistency validator for a persisted `delivery_facts` row joined to
+/// its `delivery_inbox`, `delivery_inspections`, and optional `delivery_fact_heads`
+/// coordinates: verifies connector identity parity, head generation/slot parity,
+/// canonical typed record slot, provenance source, and original inbox observation
+/// receipt integrity (including membership of `fact_id` in `receipt.fact_ids`).
+pub(crate) fn validate_inbox_fact(b: &InboxFactValidation<'_>) -> bool {
+    if b.require_applied && b.inbox_state != "applied" {
+        return false;
+    }
+    if b.inbox_connector_id != b.inspection_connector_id {
+        return false;
+    }
+    if let Some(hc) = b.head_connector_id
+        && hc != b.inbox_connector_id
+    {
+        return false;
+    }
+    if let Some(hs) = b.head_slot
+        && hs != b.fact_slot
+    {
+        return false;
+    }
+    if let Some(hg) = b.head_generation
+        && hg != b.inspection_generation
+    {
+        return false;
+    }
+    let Ok(expected_slot) = slot(&b.envelope.record) else {
+        return false;
+    };
+    if expected_slot != b.fact_slot {
+        return false;
+    }
+    if let Some(expected_source) = b.expected_fact_source {
+        let record_source = match &b.envelope.record {
+            DeliveryRecord::Verification(v) => Some(v.provenance.source.as_str()),
+            DeliveryRecord::IntegrationObservation(o) => Some(o.provenance.source.as_str()),
+            DeliveryRecord::IntegrationContentProof(p) => Some(p.provenance.source.as_str()),
+            DeliveryRecord::ChangeRequest(c) => Some(c.provenance.source.as_str()),
+            _ => None,
+        };
+        if let Some(rs) = record_source
+            && rs != expected_source
+        {
+            return false;
+        }
+    }
+    let Ok(receipt) = serde_json::from_str::<Value>(b.receipt_text) else {
+        return false;
+    };
+    let gen_str = b.inspection_generation.to_string();
+    let sel_str = b.inspection_selection_version.to_string();
+    if receipt.get("receipt_id").and_then(Value::as_str) != Some(b.inbox_id)
+        || receipt.get("connector_id").and_then(Value::as_str) != Some(b.inbox_connector_id)
+        || receipt.get("inspection_id").and_then(Value::as_str) != Some(b.inspection_id)
+        || receipt.get("generation").and_then(Value::as_str) != Some(gen_str.as_str())
+        || receipt.get("candidate_digest").and_then(Value::as_str)
+            != Some(b.inspection_binding_digest)
+        || receipt.get("selection_version").and_then(Value::as_str) != Some(sel_str.as_str())
+        || receipt.get("source_snapshot_id").and_then(Value::as_str)
+            != Some(b.inspection_source_snapshot_id)
+        || receipt.get("state").and_then(Value::as_str) != Some(b.inbox_state)
+    {
+        return false;
+    }
+    if let Some(expected_source) = b.expected_fact_source
+        && receipt.get("fact_source").and_then(Value::as_str) != Some(expected_source)
+    {
+        return false;
+    }
+    let Some(fact_ids) = receipt.get("fact_ids").and_then(Value::as_array) else {
+        return false;
+    };
+    fact_ids.iter().any(|id| id.as_str() == Some(b.fact_id))
+}
+
 fn slot(record: &DeliveryRecord) -> PgResult<String> {
     hash(&match record {
         DeliveryRecord::ChangeRequest(r) => json!(["change_request", r.provider, r.resource_id]),
