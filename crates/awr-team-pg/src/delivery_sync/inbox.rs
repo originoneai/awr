@@ -405,7 +405,9 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
                         FALSE
                     ),
                     actor_id,
-                    result_json->>'committed_project_revision'
+                    result_json->>'committed_project_revision',
+                    client_id,
+                    result_json->>'source_snapshot_id'
              FROM awr_team.delivery_sync_requests
              WHERE tenant_id=$1 AND project_id=$2
                AND jsonb_typeof(result_json)='object'
@@ -429,6 +431,8 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
     let journal_ws_id: Option<String> = jrow.get(3);
     let journal_actor_id: String = jrow.get(18);
     let journal_committed_rev: Option<String> = jrow.get(19);
+    let journal_client_id: String = jrow.get(20);
+    let journal_source_snapshot: Option<String> = jrow.get(21);
     if journal_json_req_id.as_deref() != Some(journal_col_req_id.as_str())
         || journal_work_id.as_deref() != Some(expected_work_id)
         || journal_ws_id.as_deref() != Some(expected_ws_id.as_str())
@@ -484,7 +488,8 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
                     ),
                     actor_id,
                     project_revision,
-                    event_index
+                    event_index,
+                    payload_json::text
              FROM awr_team.events
              WHERE tenant_id=$1 AND project_id=$2
                AND event_type='delivery.facts.ingest'
@@ -505,11 +510,17 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
     let ev_actor_id: String = erow.get(16);
     let ev_proj_rev: i64 = erow.get(17);
     let ev_index: i32 = erow.get(18);
+    let ev_payload_text: String = erow.get(19);
+    let Ok(event_payload) = serde_json::from_str::<Value>(&ev_payload_text) else {
+        return Ok(false);
+    };
     if ev_index != 0
         || ev_work_id.as_deref() != Some(expected_work_id)
         || ev_ws_id.as_deref() != Some(expected_ws_id.as_str())
         || ev_actor_id != journal_actor_id
         || journal_committed_rev.as_deref() != Some(ev_proj_rev.to_string().as_str())
+        || !auth::validate_ingest_observation_data(&event_payload)
+        || event_payload.get("observation_receipt") != Some(&receipt)
         || !immutable_observation_fields_match(
             &receipt,
             erow.get::<_, Option<String>>(2).as_deref(),
@@ -527,6 +538,20 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
             erow.get::<_, bool>(14),
             erow.get::<_, bool>(15),
         )
+        || !auth::verify_originating_ingest_audit(
+            tx,
+            tenant,
+            project,
+            &journal_actor_id,
+            &journal_client_id,
+            &journal_col_req_id,
+            ev_proj_rev,
+            expected_work_id,
+            inbox_id,
+            journal_source_snapshot.as_deref(),
+            &event_payload,
+        )
+        .await?
     {
         return Ok(false);
     }

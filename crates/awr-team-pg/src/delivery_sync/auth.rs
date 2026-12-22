@@ -323,6 +323,274 @@ pub(super) async fn replay<T: Serialize>(
     Ok((request_hash, None))
 }
 
+pub(super) async fn preflight_derived_write(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    request_id: &str,
+    request_hash: &str,
+) -> PgResult<()> {
+    identity(request_id)?;
+    if let Some(row) = tx
+        .query_opt(
+            "SELECT request_hash FROM awr_team.delivery_sync_requests
+             WHERE tenant_id=$1 AND project_id=$2 AND actor_id=$3 AND client_id=$4 AND request_id=$5",
+            &[
+                &tenant,
+                &project,
+                &auth.actor_id,
+                &auth.client_id,
+                &request_id,
+            ],
+        )
+        .await?
+    {
+        return Err(if row.get::<_, String>(0) != request_hash {
+            PgError::IdempotencyConflict
+        } else {
+            PgError::SourceDivergence
+        });
+    }
+    let _ = preflight_commit_slot(tx, tenant, project, auth, request_id).await?;
+    Ok(())
+}
+
+pub(super) fn validate_ingest_observation_data(data: &Value) -> bool {
+    let Some(obj) = data.as_object() else {
+        return false;
+    };
+    if obj.len() != 2 || obj.get("event_replayed").and_then(Value::as_bool).is_none() {
+        return false;
+    }
+    let Some(obs) = obj.get("observation_receipt").and_then(Value::as_object) else {
+        return false;
+    };
+    let id_ok = |key: &str| {
+        obs.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| identity(s).is_ok())
+    };
+    let digest_ok = |key: &str| {
+        obs.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| digest(s).is_ok())
+    };
+    let pos_dec_ok = |key: &str| {
+        obs.get(key)
+            .and_then(Value::as_str)
+            .and_then(crate::workstream_command::executions::settlement::canonical_positive_receipt_version)
+            .is_some()
+    };
+    let state_ok = obs
+        .get("state")
+        .and_then(Value::as_str)
+        .is_some_and(|s| matches!(s, "applied" | "superseded"));
+    let fact_source_ok = obs
+        .get("fact_source")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty() && s.len() <= 64 && !s.contains('\0'));
+    let recorded_at_ok = obs
+        .get("recorded_at_unix_ms")
+        .and_then(Value::as_i64)
+        .is_some_and(|ms| ms > 0);
+    let fact_ids_ok = obs
+        .get("fact_ids")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            let mut seen = std::collections::BTreeSet::new();
+            !arr.is_empty()
+                && arr.iter().all(|v| {
+                    v.as_str()
+                        .is_some_and(|s| identity(s).is_ok() && seen.insert(s))
+                })
+        });
+    id_ok("receipt_id")
+        && id_ok("connector_id")
+        && id_ok("event_id")
+        && digest_ok("input_digest")
+        && id_ok("inspection_id")
+        && pos_dec_ok("generation")
+        && digest_ok("candidate_digest")
+        && pos_dec_ok("selection_version")
+        && id_ok("source_snapshot_id")
+        && state_ok
+        && fact_source_ok
+        && recorded_at_ok
+        && fact_ids_ok
+        && id_ok("notification_id")
+        && obs.get("acceptance_ready") == Some(&Value::Bool(false))
+        && obs.get("source_synchronized") == Some(&Value::Bool(false))
+}
+
+async fn canonical_ingest_matches_inbox(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    canonical: &Value,
+) -> PgResult<bool> {
+    let Some(obs) = canonical
+        .get("observation_receipt")
+        .and_then(Value::as_object)
+    else {
+        return Ok(false);
+    };
+    let Some(receipt_id) = obs.get("receipt_id").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    let Some(row) = tx
+        .query_opt(
+            "SELECT connector_id, event_id, inspection_id, input_digest, state, receipt_json::text
+             FROM awr_team.delivery_inbox
+             WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            &[&tenant, &project, &receipt_id],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    let col_conn: String = row.get(0);
+    let col_ev: String = row.get(1);
+    let col_insp: String = row.get(2);
+    let col_in: String = row.get(3);
+    let col_state: String = row.get(4);
+    let inbox_text: String = row.get(5);
+    let Ok(inbox_val) = serde_json::from_str::<Value>(&inbox_text) else {
+        return Ok(false);
+    };
+    let Some(inbox_obj) = inbox_val.as_object() else {
+        return Ok(false);
+    };
+    if obs.get("connector_id").and_then(Value::as_str) != Some(col_conn.as_str())
+        || obs.get("event_id").and_then(Value::as_str) != Some(col_ev.as_str())
+        || obs.get("inspection_id").and_then(Value::as_str) != Some(col_insp.as_str())
+        || obs.get("input_digest").and_then(Value::as_str) != Some(col_in.as_str())
+        || obs.get("state").and_then(Value::as_str) != Some(col_state.as_str())
+    {
+        return Ok(false);
+    }
+    const CANONICAL_OBSERVATION_KEYS: &[&str] = &[
+        "receipt_id",
+        "connector_id",
+        "event_id",
+        "input_digest",
+        "inspection_id",
+        "generation",
+        "candidate_digest",
+        "selection_version",
+        "source_snapshot_id",
+        "state",
+        "fact_source",
+        "recorded_at_unix_ms",
+        "fact_ids",
+        "notification_id",
+        "acceptance_ready",
+        "source_synchronized",
+    ];
+    Ok(CANONICAL_OBSERVATION_KEYS
+        .iter()
+        .all(|k| obs.get(*k) == inbox_obj.get(*k)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn verify_originating_ingest_audit(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    actor_id: &str,
+    client_id: &str,
+    request_id: &str,
+    committed_rev: i64,
+    work_id: &str,
+    inbox_id: &str,
+    source_snapshot_id: Option<&str>,
+    event_payload: &Value,
+) -> PgResult<bool> {
+    let Some(expected_snapshot) = source_snapshot_id else {
+        return Ok(false);
+    };
+    let audit_rows = tx
+        .query(
+            "SELECT id, action, result, work_id, target_id, source_version, digest, summary_json::text
+             FROM awr_team.ops_audit_records
+             WHERE tenant_id=$1 AND project_id=$2
+               AND category='delivery'
+               AND action = ANY($3)
+               AND actor_id=$4 AND client_id=$5 AND request_id=$6",
+            &[
+                &tenant,
+                &project,
+                &DELIVERY_SYNC_OPS,
+                &actor_id,
+                &client_id,
+                &request_id,
+            ],
+        )
+        .await?;
+    if audit_rows.len() != 1 {
+        return Ok(false);
+    }
+    let audit = &audit_rows[0];
+    let audit_id: String = audit.get(0);
+    let audit_action: String = audit.get(1);
+    let audit_result: String = audit.get(2);
+    let audit_work: Option<String> = audit.get(3);
+    let audit_target_id: Option<String> = audit.get(4);
+    let audit_source_version: Option<String> = audit.get(5);
+    let audit_digest: Option<String> = audit.get(6);
+    let audit_summary_text: String = audit.get(7);
+    let Ok(mut audit_summary) = serde_json::from_str::<Value>(&audit_summary_text) else {
+        return Ok(false);
+    };
+    let Some(audit_obj) = audit_summary.as_object_mut() else {
+        return Ok(false);
+    };
+    let audit_rev_ok = match audit_obj.remove("committed_project_revision") {
+        Some(Value::String(s)) => s == committed_rev.to_string(),
+        Some(_) => false,
+        None => true,
+    };
+    if audit_action != "delivery.facts.ingest"
+        || audit_result != "committed"
+        || audit_work.as_deref() != Some(work_id)
+        || audit_target_id.as_deref() != Some(inbox_id)
+        || audit_source_version.as_deref() != Some(expected_snapshot)
+        || !audit_rev_ok
+    {
+        return Ok(false);
+    }
+    let duplicate_audit_rev: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                 SELECT 1 FROM awr_team.ops_audit_records
+                 WHERE tenant_id=$1 AND project_id=$2
+                   AND category='delivery'
+                   AND action = ANY($3)
+                   AND id <> $4
+                   AND summary_json ? 'committed_project_revision'
+                   AND jsonb_typeof(summary_json->'committed_project_revision')='string'
+                   AND summary_json->>'committed_project_revision' ~ '^[1-9][0-9]{0,17}$'
+                   AND (summary_json->>'committed_project_revision')::bigint = $5
+             )",
+            &[
+                &tenant,
+                &project,
+                &DELIVERY_SYNC_OPS,
+                &audit_id,
+                &committed_rev,
+            ],
+        )
+        .await?
+        .get(0);
+    if duplicate_audit_rev {
+        return Ok(false);
+    }
+    Ok(
+        audit_digest.as_deref() == Some(crate::digest_of(event_payload).as_str())
+            && audit_summary == crate::ops_audit::redact_summary(event_payload.clone()),
+    )
+}
+
 async fn preflight_commit_slot(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -983,10 +1251,16 @@ async fn validate_committed_receipt_inner(
         } else {
             return Err(PgError::SourceDivergence);
         };
+        if !validate_ingest_observation_data(&canonical)
+            || !canonical_ingest_matches_inbox(tx, tenant, project, &canonical).await?
+        {
+            return Err(PgError::SourceDivergence);
+        }
         return Ok((receipt_data != &canonical).then_some(canonical));
     } else if receipt_data != &ev_payload
         || audit_digest.as_deref() != Some(crate::digest_of(&ev_payload).as_str())
         || audit_summary != crate::ops_audit::redact_summary(ev_payload.clone())
+        || (receipt_op == "delivery.facts.ingest" && !validate_ingest_observation_data(&ev_payload))
     {
         return Err(PgError::SourceDivergence);
     }

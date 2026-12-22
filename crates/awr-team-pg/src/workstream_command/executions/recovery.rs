@@ -178,6 +178,8 @@ async fn validate_retained_receipts_for_recovery(
     let exec_contract_hash: String = execution_row.get("contract_hash");
     let exec_workstream_id: Option<String> = execution_row.get("workstream_id");
     let exec_ownership_version: Option<i64> = execution_row.get("ownership_version");
+    let exec_attestation_grant_version: Option<i64> =
+        execution_row.get("attestation_grant_version");
     let rows = tx
         .query(
             "SELECT id, receipt_kind, digest, payload_json::text, reporter_actor_id
@@ -271,18 +273,19 @@ async fn validate_retained_receipts_for_recovery(
             else {
                 return Err(PgError::PreconditionsChanged);
             };
-            if !scope_violation
-                && observed_paths_exceed_effective_scope(
-                    tx,
-                    tenant,
-                    project,
-                    &expected_work_id,
-                    claim_id,
-                    contract,
-                    declared_scope,
-                    &obs_paths,
-                )
-                .await?
+            let obs_exceeded = observed_paths_exceed_effective_scope(
+                tx,
+                tenant,
+                project,
+                &expected_work_id,
+                claim_id,
+                contract,
+                declared_scope,
+                &obs_paths,
+            )
+            .await?;
+            if (!scope_violation && obs_exceeded)
+                || (rkind == "trusted_executor" && scope_violation && !obs_exceeded)
             {
                 return Err(PgError::PreconditionsChanged);
             }
@@ -314,10 +317,68 @@ async fn validate_retained_receipts_for_recovery(
                         && !s.contains('\0')
                         && exec_coordinator_epoch.as_deref() == Some(s)
                 });
-            let coord_epoch_ok = rpayload
+            let Some(coord_epoch) = rpayload
                 .get("coordinator_epoch")
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'));
+                .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+            else {
+                return Err(PgError::PreconditionsChanged);
+            };
+            let Some(grant_ver) = rpayload
+                .get("grant_version")
+                .and_then(Value::as_str)
+                .and_then(super::settlement::canonical_positive_receipt_version)
+            else {
+                return Err(PgError::PreconditionsChanged);
+            };
+            let admitted_grant_ok = match (
+                rpayload.get("admission_attestation_grant_version"),
+                exec_attestation_grant_version,
+            ) {
+                (None | Some(Value::Null), None) => true,
+                (Some(Value::String(s)), Some(av)) => {
+                    super::settlement::canonical_positive_receipt_version(s) == Some(av)
+                }
+                _ => false,
+            };
+            let epoch_review_ok = if rkind == "reconcile" {
+                if exec_coordinator_epoch.as_deref() == Some(coord_epoch) {
+                    rpayload
+                        .get("previous_epoch_recovery")
+                        .is_none_or(Value::is_null)
+                        && rpayload
+                            .get("recovery_review_basis")
+                            .is_none_or(Value::is_null)
+                } else {
+                    rpayload
+                        .get("previous_epoch_recovery")
+                        .and_then(|v| {
+                            serde_json::from_value::<PreviousEpochRecovery>(v.clone()).ok()
+                        })
+                        .is_some_and(|rev| {
+                            identity(&rev.execution_epoch)
+                                && exec_coordinator_epoch.as_deref()
+                                    == Some(rev.execution_epoch.as_str())
+                                && !rev.review_reference.trim().is_empty()
+                                && rev.review_reference.len() <= 2048
+                                && !rev.review_reference.chars().any(char::is_control)
+                                && (outcome == "unknown" || rev.executor_stopped)
+                        })
+                        && rpayload
+                            .get("recovery_review_basis")
+                            .and_then(Value::as_str)
+                            == Some("authorized_operator_assertion")
+                }
+            } else {
+                exec_coordinator_epoch.as_deref() == Some(coord_epoch)
+                    && rpayload
+                        .get("previous_epoch_recovery")
+                        .is_none_or(Value::is_null)
+                    && rpayload
+                        .get("recovery_review_basis")
+                        .is_none_or(Value::is_null)
+                    && exec_attestation_grant_version == Some(grant_ver)
+            };
             let ws_ok = rpayload
                 .get("workstream_id")
                 .and_then(Value::as_str)
@@ -338,7 +399,8 @@ async fn validate_retained_receipts_for_recovery(
                 || !env_ok
                 || !exec_session_ok
                 || !exec_epoch_ok
-                || !coord_epoch_ok
+                || !admitted_grant_ok
+                || !epoch_review_ok
                 || rpayload.get("contract_hash").and_then(Value::as_str)
                     != Some(exec_contract_hash.as_str())
                 || !ws_ok
@@ -395,11 +457,146 @@ async fn validate_retained_receipts_for_recovery(
             {
                 return Err(PgError::PreconditionsChanged);
             }
+        } else if !allow_extra_caller_prev_link
+            && matches!(rkind.as_str(), "caller_asserted" | "caller_observation")
+        {
+            super::baseline_transition::validate_stored_receipt(&rpayload)
+                .map_err(|_| PgError::PreconditionsChanged)?;
+            let Some(outcome) = rpayload.get("outcome").and_then(Value::as_str) else {
+                return Err(PgError::PreconditionsChanged);
+            };
+            if !matches!(outcome, "succeeded" | "failed" | "cancelled" | "unknown") {
+                return Err(PgError::PreconditionsChanged);
+            }
+            let output_ok = match rpayload.get("output_digest") {
+                None | Some(Value::Null) => outcome != "succeeded",
+                Some(Value::String(s)) => digest(s),
+                _ => false,
+            };
+            let Some(scope_violation) = rpayload.get("scope_violation").and_then(Value::as_bool)
+            else {
+                return Err(PgError::PreconditionsChanged);
+            };
+            let Some(obs_paths) = rpayload
+                .get("observed_paths")
+                .and_then(Value::as_array)
+                .filter(|arr| arr.len() <= 128)
+                .and_then(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_str().filter(|p| canonical_path(p)).map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                })
+            else {
+                return Err(PgError::PreconditionsChanged);
+            };
+            if !scope_violation
+                && observed_paths_exceed_effective_scope(
+                    tx,
+                    tenant,
+                    project,
+                    &expected_work_id,
+                    claim_id,
+                    contract,
+                    declared_scope,
+                    &obs_paths,
+                )
+                .await?
+            {
+                return Err(PgError::PreconditionsChanged);
+            }
+            let note_ok = rpayload
+                .get("note")
+                .and_then(Value::as_str)
+                .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'));
+            let client_ok = rpayload
+                .get("client_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    !s.trim().is_empty()
+                        && !s.contains('\0')
+                        && exec_client_id.as_deref() == Some(s)
+                });
+            let session_ok = rpayload
+                .get("session_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    !s.trim().is_empty()
+                        && !s.contains('\0')
+                        && exec_session_id.as_deref() == Some(s)
+                });
+            let epoch_ok = rpayload
+                .get("coordinator_epoch")
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    !s.trim().is_empty()
+                        && !s.contains('\0')
+                        && exec_coordinator_epoch.as_deref() == Some(s)
+                });
+            let ws_ok = rpayload
+                .get("workstream_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    !s.trim().is_empty()
+                        && !s.contains('\0')
+                        && exec_workstream_id.as_deref() == Some(s)
+                });
+            let ownership_ok = rpayload
+                .get("ownership_version")
+                .and_then(Value::as_str)
+                .and_then(super::settlement::canonical_positive_receipt_version)
+                .zip(exec_ownership_version)
+                .is_some_and(|(declared, stored)| declared == stored);
+            let expected_terminal_reported = outcome != "unknown";
+            let settlement_ok = match rpayload.get("effects_settled") {
+                None => {
+                    rpayload
+                        .get("artifact_verified")
+                        .is_none_or(|v| v == &Value::Bool(false))
+                        && rpayload
+                            .get("terminal_reported")
+                            .is_none_or(|v| v == &Value::Bool(expected_terminal_reported))
+                }
+                Some(Value::Bool(false)) => {
+                    rpayload
+                        .get("artifact_verified")
+                        .is_none_or(|v| v == &Value::Bool(false))
+                        && rpayload
+                            .get("terminal_reported")
+                            .is_none_or(|v| v == &Value::Bool(expected_terminal_reported))
+                }
+                Some(Value::Bool(true)) => {
+                    rkind == "caller_asserted"
+                        && outcome != "unknown"
+                        && !scope_violation
+                        && rpayload.get("artifact_verified") == Some(&Value::Bool(false))
+                        && rpayload.get("terminal_reported") == Some(&Value::Bool(true))
+                }
+                Some(_) => false,
+            };
+            if rreporter != exec_actor_id
+                || !output_ok
+                || !note_ok
+                || !client_ok
+                || !session_ok
+                || !epoch_ok
+                || rpayload.get("contract_hash").and_then(Value::as_str)
+                    != Some(exec_contract_hash.as_str())
+                || !ws_ok
+                || !ownership_ok
+                || !settlement_ok
+            {
+                return Err(PgError::PreconditionsChanged);
+            }
         }
         versions_by_id.insert(rid.clone(), rv);
         by_id.insert(rid.clone(), parsed.len());
         parsed.push((rid, rkind, rpayload, rv));
     }
+    let min_settled_version: Option<i64> = parsed
+        .iter()
+        .filter(|(_, _, p, _)| p.get("effects_settled") == Some(&Value::Bool(true)))
+        .map(|(_, _, _, rv)| *rv)
+        .min();
     let valid_immediate_parent =
         |parent_id: &str, rid: &str, rv: i64, require_cancel_for_gap: bool| -> bool {
             if parent_id.trim().is_empty() || parent_id == rid {
@@ -408,15 +605,18 @@ async fn validate_retained_receipts_for_recovery(
             let Some(&pv) = versions_by_id.get(parent_id) else {
                 return false;
             };
-            let parent_settled = by_id.get(parent_id).is_some_and(|&idx| {
-                parsed[idx].2.get("effects_settled") == Some(&Value::Bool(true))
-            });
-            let gap_ok = !require_cancel_for_gap || (cancel_requested && !parent_settled);
+            let settled_at_or_before_parent =
+                min_settled_version.is_some_and(|min_sv| min_sv <= pv);
+            let gap_ok =
+                !require_cancel_for_gap || (cancel_requested && !settled_at_or_before_parent);
             pv < rv
                 && (pv.checked_add(1) == Some(rv) || gap_ok)
                 && all_versions.range((pv + 1)..rv).next().is_none()
         };
     for (rid, rkind, rpayload, rv) in &parsed {
+        if rkind == "caller_observation" && min_settled_version.is_some_and(|min_sv| *rv > min_sv) {
+            return Err(PgError::PreconditionsChanged);
+        }
         match rkind.as_str() {
             "caller_asserted" => {
                 if !rpayload
@@ -441,7 +641,7 @@ async fn validate_retained_receipts_for_recovery(
                     }
                 }
                 Some(Value::String(pid)) => {
-                    if !valid_immediate_parent(pid, rid, *rv, false) {
+                    if !valid_immediate_parent(pid, rid, *rv, true) {
                         return Err(PgError::PreconditionsChanged);
                     }
                 }
@@ -482,8 +682,14 @@ async fn validate_retained_receipts_for_recovery(
     }
     // Every retained settled receipt and every caller receipt must remain
     // reachable along the connected chain from the latest tip so a legacy break
-    // cannot strand or hide an earlier settlement.
-    if let Some((tip_id, _, _, _)) = parsed.iter().max_by_key(|(_, _, _, rv)| *rv) {
+    // cannot strand or hide an earlier settlement or caller root, and the
+    // proposed next edge (max_v -> current_version) must also be legal.
+    if let Some((tip_id, _, _, max_v)) = parsed.iter().max_by_key(|(_, _, _, rv)| *rv) {
+        if max_v.checked_add(1) != Some(current_version)
+            && !(cancel_requested && min_settled_version.is_none())
+        {
+            return Err(PgError::PreconditionsChanged);
+        }
         let mut connected_ids = std::collections::BTreeSet::new();
         let mut cur_id = tip_id.as_str();
         while connected_ids.insert(cur_id) {
@@ -506,10 +712,16 @@ async fn validate_retained_receipts_for_recovery(
             };
             cur_id = pid;
         }
+        let reached_caller_root = connected_ids.iter().any(|cid| {
+            by_id
+                .get(*cid)
+                .is_some_and(|&idx| parsed[idx].1 == "caller_asserted")
+        });
         for (rid, rkind, rpayload, _) in &parsed {
             if !connected_ids.contains(rid.as_str())
                 && (rpayload.get("effects_settled") == Some(&Value::Bool(true))
-                    || rkind == "caller_observation")
+                    || rkind == "caller_observation"
+                    || (rkind == "caller_asserted" && !reached_caller_root))
             {
                 return Err(PgError::PreconditionsChanged);
             }
@@ -745,14 +957,66 @@ pub(super) async fn apply(
         false
     };
     let work_currently_blocked: bool = r.get("recovery_blocked");
+    let remaining_after_this: bool = tx
+        .query_one(
+            "SELECT
+                EXISTS(SELECT 1 FROM awr_team.executions
+                       WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                         AND id<>$4 AND state NOT IN ('succeeded','failed','cancelled')) OR
+                EXISTS(SELECT 1 FROM awr_team.resource_reservations
+                       WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                         AND state IN ('reserved','unknown')
+                         AND ($5 = FALSE OR execution_id IS DISTINCT FROM $4))",
+            &[&tenant, &project, &command.work_id, &id, &settled],
+        )
+        .await?
+        .get(0);
     let leaves_mandatory_block = work_currently_blocked && !(clear || controlled_clear);
+    let another_reconcilable_sibling: bool = if remaining_after_this && settled {
+        tx.query_one(
+            "SELECT EXISTS(
+                 SELECT 1 FROM awr_team.executions e
+                 WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.work_id=$3
+                   AND e.id<>$4
+                   AND (
+                       (e.workstream_id IS NOT NULL AND e.executor_client_id IS NOT NULL AND e.execution_version <= $5)
+                       OR e.execution_version < $5
+                   )
+                   AND (
+                       e.state IN ('running', 'unknown')
+                       OR (
+                           e.state = 'prepared'
+                           AND (
+                               EXISTS(SELECT 1 FROM awr_team.outbox o
+                                      WHERE o.tenant_id=e.tenant_id AND o.project_id=e.project_id AND o.aggregate_id=e.id)
+                               OR EXISTS(SELECT 1 FROM awr_team.execution_receipts r
+                                         WHERE r.tenant_id=e.tenant_id AND r.project_id=e.project_id AND r.execution_id=e.id)
+                           )
+                       )
+                   )
+             )",
+            &[
+                &tenant,
+                &project,
+                &command.work_id,
+                &id,
+                &super::settlement::MAX_RECEIPT_VERSION,
+            ],
+        )
+        .await?
+        .get(0)
+    } else {
+        false
+    };
+    let leaves_unrecoverable_block =
+        leaves_mandatory_block || (remaining_after_this && !another_reconcilable_sibling);
     let min_remaining_slots = if !reconcile && !settled {
         // An unsettled trusted_executor attestation sets work_runtime.recovery_blocked = true
         // without establishing a controlled caller_observation clearance cause, so a follow-up
         // trusted_executor settlement attestation plus a final operator clearance reconcile
         // require two subsequent representable receipt versions (ev + 1 and ev + 2).
         2
-    } else if !settled || leaves_mandatory_block {
+    } else if !settled || leaves_unrecoverable_block {
         1
     } else {
         0

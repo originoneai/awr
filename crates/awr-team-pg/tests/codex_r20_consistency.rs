@@ -1471,7 +1471,10 @@ async fn recovery_can_settle_the_last_representable_receipt() {
     let x = package().await;
     let f = &x.f;
     enable_reconciliation(f).await;
-    let id = key(&caller_receipt(f).await["execution_id"]);
+    let mut caller = caller_receipt(f).await;
+    let id = key(&caller["execution_id"]);
+    caller["execution_version"] = json!((MAX - 2).to_string());
+    rewrite_caller(f, &caller).await;
     set_version(&f.admin, &id, MAX - 1).await;
     let first = settle(f, &id, "still-open", false).await.unwrap();
     assert_eq!(first["state"], "unknown");

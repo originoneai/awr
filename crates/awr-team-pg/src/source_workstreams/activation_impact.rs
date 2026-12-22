@@ -591,7 +591,7 @@ pub(super) async fn require_settled(
                         {
                             return Err(PgError::RecoveryBlocked);
                         }
-                        if receipt_scope_exceeds_admission(
+                        let parent_exceeded = receipt_scope_exceeds_admission(
                             tx,
                             tenant,
                             project,
@@ -599,8 +599,13 @@ pub(super) async fn require_settled(
                             exec_contract.as_ref(),
                             &parent_payload,
                         )
-                        .await?
-                            && parent_payload.get("scope_violation") != Some(&Value::Bool(true))
+                        .await?;
+                        if (parent_exceeded
+                            && parent_payload.get("scope_violation") != Some(&Value::Bool(true)))
+                            || (parent_kind == "trusted_executor"
+                                && !parent_exceeded
+                                && parent_payload.get("scope_violation")
+                                    == Some(&Value::Bool(true)))
                         {
                             return Err(PgError::RecoveryBlocked);
                         }
@@ -745,7 +750,7 @@ pub(super) async fn require_settled(
                 {
                     return Err(PgError::RecoveryBlocked);
                 }
-                if receipt_scope_exceeds_admission(
+                let unvisited_exceeded = receipt_scope_exceeds_admission(
                     tx,
                     tenant,
                     project,
@@ -753,8 +758,12 @@ pub(super) async fn require_settled(
                     exec_contract.as_ref(),
                     &rpayload,
                 )
-                .await?
-                    && rpayload.get("scope_violation") != Some(&Value::Bool(true))
+                .await?;
+                if (unvisited_exceeded
+                    && rpayload.get("scope_violation") != Some(&Value::Bool(true)))
+                    || (rkind == "trusted_executor"
+                        && !unvisited_exceeded
+                        && rpayload.get("scope_violation") == Some(&Value::Bool(true)))
                 {
                     return Err(PgError::RecoveryBlocked);
                 }
@@ -1008,8 +1017,74 @@ async fn recovery_receipt_attributed(
     else {
         return Ok(false);
     };
+    let Some(coord_epoch) = payload
+        .get("coordinator_epoch")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+    else {
+        return Ok(false);
+    };
+    let Some(grant_ver) = positive_decimal(&payload["grant_version"]) else {
+        return Ok(false);
+    };
+    let exec_epoch = run.get::<_, Option<String>>("coordinator_epoch");
+    let admitted_grant = run.get::<_, Option<i64>>("attestation_grant_version");
+    let admitted_grant_ok = match (
+        payload.get("admission_attestation_grant_version"),
+        admitted_grant,
+    ) {
+        (None | Some(Value::Null), None) => true,
+        (Some(v), Some(av)) => positive_decimal(v) == Some(av),
+        _ => false,
+    };
+    if !admitted_grant_ok {
+        return Ok(false);
+    }
     match kind {
-        "reconcile" => {}
+        "reconcile" => {
+            let outcome = payload.get("outcome").and_then(Value::as_str);
+            let epoch_review_ok = if exec_epoch.as_deref() == Some(coord_epoch) {
+                payload
+                    .get("previous_epoch_recovery")
+                    .is_none_or(Value::is_null)
+                    && payload
+                        .get("recovery_review_basis")
+                        .is_none_or(Value::is_null)
+            } else {
+                payload
+                    .get("previous_epoch_recovery")
+                    .and_then(Value::as_object)
+                    .is_some_and(|obj| {
+                        obj.len() == 3
+                            && obj
+                                .get("execution_epoch")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| {
+                                    !s.trim().is_empty()
+                                        && s.len() <= 128
+                                        && !s.contains('\0')
+                                        && exec_epoch.as_deref() == Some(s)
+                                })
+                            && obj
+                                .get("review_reference")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| {
+                                    !s.trim().is_empty()
+                                        && s.len() <= 2048
+                                        && !s.chars().any(char::is_control)
+                                })
+                            && obj
+                                .get("executor_stopped")
+                                .and_then(Value::as_bool)
+                                .is_some_and(|stopped| outcome == Some("unknown") || stopped)
+                    })
+                    && payload.get("recovery_review_basis").and_then(Value::as_str)
+                        == Some("authorized_operator_assertion")
+            };
+            if !epoch_review_ok {
+                return Ok(false);
+            }
+        }
         "trusted_executor" => {
             // Preserve compatibility with the existing synthetic intermediate
             // relabeling check in `codex_r24_consistency.rs:722-731`, where a
@@ -1019,16 +1094,25 @@ async fn recovery_receipt_attributed(
             // strictly to the original system executor's actor, client, and
             // session.
             let legacy_r24_synthetic_intermediate = !is_top
-                && run
-                    .get::<_, Option<i64>>("attestation_grant_version")
-                    .is_none()
+                && admitted_grant.is_none()
                 && payload
                     .get("admission_attestation_grant_version")
                     .is_none_or(Value::is_null)
                 && payload.get("effects_settled") == Some(&Value::Bool(false))
                 && payload.get("scope_violation") == Some(&Value::Bool(true));
+            if exec_epoch.as_deref() != Some(coord_epoch)
+                || !payload
+                    .get("previous_epoch_recovery")
+                    .is_none_or(Value::is_null)
+                || !payload
+                    .get("recovery_review_basis")
+                    .is_none_or(Value::is_null)
+            {
+                return Ok(false);
+            }
             if !legacy_r24_synthetic_intermediate
-                && (op_actor_kind != "system"
+                && (admitted_grant != Some(grant_ver)
+                    || op_actor_kind != "system"
                     || reporter_actor_id != run.get::<_, String>("executor_actor_id")
                     || run
                         .get::<_, Option<String>>("executor_client_id")

@@ -660,8 +660,9 @@ impl DeliverySyncStore {
             "kind":"refresh","state":"succeeded","fence":lease.fence.to_string(),
             "refresh_available":true,"source_synchronized":false,"acceptance_ready":false});
         let hash = hash(&json!([request, lease.set, lease.worker, lease.fence]))?;
-        // Recheck time inside this acknowledgement transaction after all reads.
+        // Recheck time and commit-slot/request-key availability before any queue mutation.
         require(&tx, tenant, project, &auth, lease, None).await?;
+        auth::preflight_derived_write(&tx, tenant, project, &auth, &request, &hash).await?;
         let changed = tx
             .execute(
                 "UPDATE awr_team.delivery_notifications SET state='delivered'
@@ -904,6 +905,7 @@ impl DeliverySyncStore {
             "retry_seconds":retry_seconds,"fence":lease.fence.to_string(),"acceptance_ready":false});
         let request = lease.request("defer");
         let hash = hash(&json!([request, data]))?;
+        auth::preflight_derived_write(&tx, tenant, project, &auth, &request, &hash).await?;
         tx.execute("UPDATE awr_team.delivery_sync_intents SET state='blocked',failure_code=$4,
             retry_at=clock_timestamp()+make_interval(secs=>$5::integer),updated_at=clock_timestamp(),result_json=$6
             WHERE tenant_id=$1 AND project_id=$2 AND id=$3", &[&tenant,&project,&lease.id,&failure_code,&retry_seconds,&data]).await?;
