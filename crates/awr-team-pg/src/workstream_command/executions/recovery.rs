@@ -180,6 +180,23 @@ async fn validate_retained_receipts_for_recovery(
     let exec_ownership_version: Option<i64> = execution_row.get("ownership_version");
     let exec_attestation_grant_version: Option<i64> =
         execution_row.get("attestation_grant_version");
+    let exec_admission_mode: Option<String> = execution_row.get("admission_mode");
+    let exec_admission_lease_version: Option<i64> = execution_row.get("admission_lease_version");
+    let exec_fence: i64 = execution_row.get("fence");
+    let exec_claim_id: Option<String> = execution_row.get("claim_id");
+    let exec_settlement_policy: Option<Value> = execution_row.get("settlement_policy_json");
+    let retained_lease_version: i64 = execution_row.get("claim_lease_version");
+    let retained_session_version: Option<i64> = match exec_session_id.as_deref() {
+        Some(sid) => tx
+            .query_opt(
+                "SELECT session_version FROM awr_team.sessions
+                 WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                &[&tenant, &project, &sid],
+            )
+            .await?
+            .map(|r| r.get(0)),
+        None => None,
+    };
     let rows = tx
         .query(
             "SELECT id, receipt_kind, digest, payload_json::text, reporter_actor_id
@@ -327,7 +344,7 @@ async fn validate_retained_receipts_for_recovery(
             let Some(grant_ver) = rpayload
                 .get("grant_version")
                 .and_then(Value::as_str)
-                .and_then(super::settlement::canonical_positive_receipt_version)
+                .and_then(super::settlement::canonical_positive_i64)
             else {
                 return Err(PgError::PreconditionsChanged);
             };
@@ -337,7 +354,7 @@ async fn validate_retained_receipts_for_recovery(
             ) {
                 (None | Some(Value::Null), None) => true,
                 (Some(Value::String(s)), Some(av)) => {
-                    super::settlement::canonical_positive_receipt_version(s) == Some(av)
+                    super::settlement::canonical_positive_i64(s) == Some(av)
                 }
                 _ => false,
             };
@@ -546,33 +563,6 @@ async fn validate_retained_receipts_for_recovery(
                 .and_then(super::settlement::canonical_positive_receipt_version)
                 .zip(exec_ownership_version)
                 .is_some_and(|(declared, stored)| declared == stored);
-            let expected_terminal_reported = outcome != "unknown";
-            let settlement_ok = match rpayload.get("effects_settled") {
-                None => {
-                    rpayload
-                        .get("artifact_verified")
-                        .is_none_or(|v| v == &Value::Bool(false))
-                        && rpayload
-                            .get("terminal_reported")
-                            .is_none_or(|v| v == &Value::Bool(expected_terminal_reported))
-                }
-                Some(Value::Bool(false)) => {
-                    rpayload
-                        .get("artifact_verified")
-                        .is_none_or(|v| v == &Value::Bool(false))
-                        && rpayload
-                            .get("terminal_reported")
-                            .is_none_or(|v| v == &Value::Bool(expected_terminal_reported))
-                }
-                Some(Value::Bool(true)) => {
-                    rkind == "caller_asserted"
-                        && outcome != "unknown"
-                        && !scope_violation
-                        && rpayload.get("artifact_verified") == Some(&Value::Bool(false))
-                        && rpayload.get("terminal_reported") == Some(&Value::Bool(true))
-                }
-                Some(_) => false,
-            };
             if rreporter != exec_actor_id
                 || !output_ok
                 || !note_ok
@@ -583,9 +573,202 @@ async fn validate_retained_receipts_for_recovery(
                     != Some(exec_contract_hash.as_str())
                 || !ws_ok
                 || !ownership_ok
-                || !settlement_ok
+                || !rpayload
+                    .get("work_id")
+                    .is_none_or(|v| v.as_str() == Some(expected_work_id.as_str()))
+                || !rpayload
+                    .get("execution_id")
+                    .is_none_or(|v| v.as_str() == Some(execution_id))
             {
                 return Err(PgError::PreconditionsChanged);
+            }
+            let caller_managed = exec_admission_mode.as_deref() == Some("caller_managed");
+            let caller_settled_shape = rpayload.get("effects_settled") == Some(&Value::Bool(true))
+                || rpayload.get("settlement_policy").is_some()
+                || rpayload.get("settlement_scope").is_some()
+                || rpayload.get("resource_proof").is_some()
+                || rpayload.get("admission_mode").is_some()
+                || rpayload.get("admission_lease_version").is_some()
+                || rpayload.get("lease_observation").is_some()
+                || rpayload.get("claim_id").is_some()
+                || rpayload.get("fence").is_some()
+                || rpayload.get("session_version").is_some()
+                || rpayload.get("environment_digest").is_some()
+                || rpayload.get("input_digest").is_some()
+                || rpayload.get("work_id").is_some()
+                || rpayload.get("execution_id").is_some();
+            if rkind == "caller_observation" {
+                if caller_settled_shape {
+                    return Err(PgError::PreconditionsChanged);
+                }
+            } else if caller_settled_shape {
+                let ws_decl = rpayload
+                    .get("workspace_settlement")
+                    .ok_or(PgError::PreconditionsChanged)?;
+                let valid_settled = caller_managed
+                    && exec_settlement_policy.is_some()
+                    && rpayload.get("settlement_policy") == exec_settlement_policy.as_ref()
+                    && rpayload["admission_mode"] == "caller_managed"
+                    && rpayload["settlement_scope"] == "admitted_workspace_paths"
+                    && rpayload["effects_settled"] == true
+                    && rpayload["terminal_reported"] == true
+                    && rpayload["artifact_verified"] == false
+                    && !scope_violation
+                    && outcome != "unknown"
+                    && rpayload["execution_id"] == execution_id
+                    && rpayload["work_id"] == expected_work_id
+                    && rpayload
+                        .get("session_version")
+                        .and_then(Value::as_str)
+                        .and_then(super::settlement::canonical_positive_receipt_version)
+                        .zip(retained_session_version)
+                        .is_some_and(|(declared, retained)| declared <= retained)
+                    && rpayload
+                        .get("claim_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| {
+                            !s.trim().is_empty()
+                                && !s.contains('\0')
+                                && exec_claim_id.as_deref() == Some(s)
+                        })
+                    && rpayload
+                        .get("fence")
+                        .and_then(Value::as_str)
+                        .and_then(super::settlement::canonical_positive_receipt_version)
+                        == Some(exec_fence)
+                    && rpayload
+                        .get("admission_lease_version")
+                        .and_then(Value::as_str)
+                        .and_then(super::settlement::canonical_positive_receipt_version)
+                        == exec_admission_lease_version
+                    && rpayload
+                        .get("input_digest")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| digest(s) && exec_input_digest.as_deref() == Some(s))
+                    && rpayload
+                        .get("environment_digest")
+                        .and_then(Value::as_str)
+                        .is_some_and(digest)
+                    // Preserve `codex_r15_consistency.rs:481-525`, which runs
+                    // `execution.reconcile` over a settled caller root whose
+                    // `workspace_settlement.workspace_id` differs from the
+                    // policy so completion/activation prove reconciliation does
+                    // not erase the original workspace mismatch.
+                    && ws_decl
+                        .get("workspace_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'))
+                    && ws_decl.get("executor_stopped") == Some(&Value::Bool(true))
+                    && ws_decl.get("no_external_effects") == Some(&Value::Bool(true))
+                    && ws_decl
+                        .get("claim_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| exec_claim_id.as_deref() == Some(s))
+                    && ws_decl
+                        .get("expected_fence")
+                        .and_then(Value::as_str)
+                        .and_then(super::settlement::canonical_positive_receipt_version)
+                        == Some(exec_fence)
+                    && ws_decl
+                        .get("input_digest")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| digest(s) && exec_input_digest.as_deref() == Some(s))
+                    && ws_decl.get("environment_digest") == rpayload.get("environment_digest")
+                    && ws_decl
+                        .get("expected_lease_version")
+                        .and_then(Value::as_str)
+                        .and_then(super::settlement::canonical_positive_receipt_version)
+                        .zip(exec_admission_lease_version)
+                        .is_some_and(|(declared, admitted)| {
+                            declared >= admitted && declared <= retained_lease_version
+                        });
+                if !valid_settled
+                    || !super::settlement::verify_lease_observation_for_policy(
+                        tx,
+                        execution_row,
+                        &rpayload,
+                    )
+                    .await?
+                {
+                    return Err(PgError::PreconditionsChanged);
+                }
+                let res_rows = tx
+                    .query(
+                        "SELECT id,resource_kind,canonical_key,worktree_id,fence,lease_generation,state
+                         FROM awr_team.resource_reservations
+                         WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND execution_id=$4
+                         ORDER BY id",
+                        &[&tenant, &project, &expected_work_id, &execution_id],
+                    )
+                    .await?;
+                let proofs: Vec<Value> = res_rows
+                    .iter()
+                    .map(|row| {
+                        json!({
+                            "reservation_id": row.get::<_, String>(0),
+                            "kind": row.get::<_, String>(1),
+                            "key": row.get::<_, String>(2),
+                            "workspace_id": row.get::<_, String>(3),
+                            "fence": row.get::<_, i64>(4).to_string(),
+                            "admission_lease_version": row.get::<_, i64>(5).to_string(),
+                        })
+                    })
+                    .collect();
+                let normalized_paths: std::collections::BTreeSet<String> = declared_scope
+                    .iter()
+                    .map(|p| crate::graph::normalize_resource_key("dir", p))
+                    .collect::<PgResult<_>>()?;
+                let resources_match = !normalized_paths.is_empty()
+                    && normalized_paths.len() == declared_scope.len()
+                    && res_rows.len() == normalized_paths.len()
+                    && res_rows.iter().all(|row| {
+                        row.get::<_, String>(6) == "released"
+                            && row.get::<_, String>(1) == "dir"
+                            && normalized_paths.contains(&row.get::<_, String>(2))
+                            && rpayload["settlement_policy"]["workspace_id"]
+                                == row.get::<_, String>(3)
+                            && row.get::<_, i64>(4) == exec_fence
+                            && Some(row.get::<_, i64>(5)) == exec_admission_lease_version
+                    })
+                    && rpayload["resource_proof"] == json!(proofs);
+                if !resources_match {
+                    return Err(PgError::PreconditionsChanged);
+                }
+            }
+            if !caller_settled_shape {
+                let expected_terminal_reported = outcome != "unknown";
+                if let Some(ws_decl) = rpayload.get("workspace_settlement") {
+                    let valid_unsettled = rpayload.get("effects_settled")
+                        == Some(&Value::Bool(false))
+                        && rpayload.get("artifact_verified") == Some(&Value::Bool(false))
+                        && rpayload.get("terminal_reported")
+                            == Some(&Value::Bool(expected_terminal_reported))
+                        && super::settlement::validate_unsettled_declaration_shape(
+                            execution_row,
+                            outcome,
+                            ws_decl,
+                            Some(retained_lease_version),
+                        );
+                    if !valid_unsettled {
+                        return Err(PgError::PreconditionsChanged);
+                    }
+                } else {
+                    if !rpayload
+                        .get("effects_settled")
+                        .is_none_or(|v| v == &Value::Bool(false))
+                        || !rpayload
+                            .get("artifact_verified")
+                            .is_none_or(|v| v == &Value::Bool(false))
+                        || !rpayload
+                            .get("terminal_reported")
+                            .is_none_or(|v| v == &Value::Bool(expected_terminal_reported))
+                        || (caller_managed
+                            && exec_settlement_policy.is_some()
+                            && outcome != "unknown")
+                    {
+                        return Err(PgError::PreconditionsChanged);
+                    }
+                }
             }
         }
         versions_by_id.insert(rid.clone(), rv);
@@ -597,6 +780,36 @@ async fn validate_retained_receipts_for_recovery(
         .filter(|(_, _, p, _)| p.get("effects_settled") == Some(&Value::Bool(true)))
         .map(|(_, _, _, rv)| *rv)
         .min();
+    fn normalized_optional_output(p: &Value) -> Option<&str> {
+        match p.get("output_digest") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            _ => Some("\0invalid"),
+        }
+    }
+    for (_, _, settled_payload, sv) in parsed
+        .iter()
+        .filter(|(_, _, p, _)| p.get("effects_settled") == Some(&Value::Bool(true)))
+    {
+        for (_, _, desc_payload, _) in parsed.iter().filter(|(_, _, _, dv)| *dv > *sv) {
+            let desc_settled = desc_payload.get("effects_settled") == Some(&Value::Bool(true));
+            let outcome_ok = if desc_settled {
+                settled_payload.get("outcome") == desc_payload.get("outcome")
+            } else {
+                settled_payload.get("outcome") == desc_payload.get("outcome")
+                    || desc_payload.get("outcome").and_then(Value::as_str) == Some("unknown")
+            };
+            if !outcome_ok
+                || normalized_optional_output(settled_payload)
+                    != normalized_optional_output(desc_payload)
+                || settled_payload.get("environment_digest")
+                    != desc_payload.get("environment_digest")
+                || settled_payload.get("observed_paths") != desc_payload.get("observed_paths")
+            {
+                return Err(PgError::PreconditionsChanged);
+            }
+        }
+    }
     let valid_immediate_parent =
         |parent_id: &str, rid: &str, rv: i64, require_cancel_for_gap: bool| -> bool {
             if parent_id.trim().is_empty() || parent_id == rid {
@@ -978,21 +1191,10 @@ pub(super) async fn apply(
                  SELECT 1 FROM awr_team.executions e
                  WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.work_id=$3
                    AND e.id<>$4
+                   AND e.state IN ('running', 'unknown')
                    AND (
                        (e.workstream_id IS NOT NULL AND e.executor_client_id IS NOT NULL AND e.execution_version <= $5)
                        OR e.execution_version < $5
-                   )
-                   AND (
-                       e.state IN ('running', 'unknown')
-                       OR (
-                           e.state = 'prepared'
-                           AND (
-                               EXISTS(SELECT 1 FROM awr_team.outbox o
-                                      WHERE o.tenant_id=e.tenant_id AND o.project_id=e.project_id AND o.aggregate_id=e.id)
-                               OR EXISTS(SELECT 1 FROM awr_team.execution_receipts r
-                                         WHERE r.tenant_id=e.tenant_id AND r.project_id=e.project_id AND r.execution_id=e.id)
-                           )
-                       )
                    )
              )",
             &[

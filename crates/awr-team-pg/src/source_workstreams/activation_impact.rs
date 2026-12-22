@@ -1024,7 +1024,11 @@ async fn recovery_receipt_attributed(
     else {
         return Ok(false);
     };
-    let Some(grant_ver) = positive_decimal(&payload["grant_version"]) else {
+    let Some(grant_ver) = payload
+        .get("grant_version")
+        .and_then(Value::as_str)
+        .and_then(crate::workstream_command::executions::settlement::canonical_positive_i64)
+    else {
         return Ok(false);
     };
     let exec_epoch = run.get::<_, Option<String>>("coordinator_epoch");
@@ -1034,7 +1038,9 @@ async fn recovery_receipt_attributed(
         admitted_grant,
     ) {
         (None | Some(Value::Null), None) => true,
-        (Some(v), Some(av)) => positive_decimal(v) == Some(av),
+        (Some(Value::String(s)), Some(av)) => {
+            crate::workstream_command::executions::settlement::canonical_positive_i64(s) == Some(av)
+        }
         _ => false,
     };
     if !admitted_grant_ok {

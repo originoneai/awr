@@ -376,10 +376,10 @@ pub(super) fn validate_ingest_observation_data(data: &Value) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|s| digest(s).is_ok())
     };
-    let pos_dec_ok = |key: &str| {
+    let pos_i64_ok = |key: &str| {
         obs.get(key)
             .and_then(Value::as_str)
-            .and_then(crate::workstream_command::executions::settlement::canonical_positive_receipt_version)
+            .and_then(crate::workstream_command::executions::settlement::canonical_positive_i64)
             .is_some()
     };
     let state_ok = obs
@@ -389,17 +389,23 @@ pub(super) fn validate_ingest_observation_data(data: &Value) -> bool {
     let fact_source_ok = obs
         .get("fact_source")
         .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty() && s.len() <= 64 && !s.contains('\0'));
+        .is_some_and(|s| {
+            matches!(
+                s,
+                "caller_declared" | "operator_recorded" | "adapter_observation"
+            )
+        });
     let recorded_at_ok = obs
         .get("recorded_at_unix_ms")
         .and_then(Value::as_i64)
-        .is_some_and(|ms| ms > 0);
+        .is_some_and(|ms| (1..=9_007_199_254_740_991).contains(&ms));
     let fact_ids_ok = obs
         .get("fact_ids")
         .and_then(Value::as_array)
         .is_some_and(|arr| {
             let mut seen = std::collections::BTreeSet::new();
             !arr.is_empty()
+                && arr.len() <= 32
                 && arr.iter().all(|v| {
                     v.as_str()
                         .is_some_and(|s| identity(s).is_ok() && seen.insert(s))
@@ -410,9 +416,9 @@ pub(super) fn validate_ingest_observation_data(data: &Value) -> bool {
         && id_ok("event_id")
         && digest_ok("input_digest")
         && id_ok("inspection_id")
-        && pos_dec_ok("generation")
+        && pos_i64_ok("generation")
         && digest_ok("candidate_digest")
-        && pos_dec_ok("selection_version")
+        && pos_i64_ok("selection_version")
         && id_ok("source_snapshot_id")
         && state_ok
         && fact_source_ok
@@ -493,6 +499,87 @@ async fn canonical_ingest_matches_inbox(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn source_snapshot_valid_at_revision(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    committed_rev: i64,
+    active_snapshot: &str,
+    work_id: &str,
+    workstream_id: &str,
+    receipt_snapshot: &str,
+) -> PgResult<bool> {
+    let same_rev_activation: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                 SELECT 1 FROM awr_team.events
+                 WHERE tenant_id=$1 AND project_id=$2
+                   AND event_type='source.activated'
+                   AND project_revision = $3
+             )",
+            &[&tenant, &project, &committed_rev],
+        )
+        .await?
+        .get(0);
+    if same_rev_activation {
+        return Ok(false);
+    }
+    let prior_activation = tx
+        .query_opt(
+            "SELECT CASE WHEN jsonb_typeof(payload_json->'snapshot_id')='string'
+                         THEN payload_json->>'snapshot_id' ELSE NULL END
+             FROM awr_team.events
+             WHERE tenant_id=$1 AND project_id=$2
+               AND event_type='source.activated'
+               AND project_revision < $3
+             ORDER BY project_revision DESC, event_index DESC
+             LIMIT 1",
+            &[&tenant, &project, &committed_rev],
+        )
+        .await?;
+    let next_activation = tx
+        .query_opt(
+            "SELECT CASE WHEN jsonb_typeof(payload_json->'previous_snapshot_id')='string'
+                         THEN payload_json->>'previous_snapshot_id' ELSE NULL END
+             FROM awr_team.events
+             WHERE tenant_id=$1 AND project_id=$2
+               AND event_type='source.activated'
+               AND project_revision > $3
+             ORDER BY project_revision ASC, event_index ASC
+             LIMIT 1",
+            &[&tenant, &project, &committed_rev],
+        )
+        .await?;
+    let snapshot_active_at_commit = match (prior_activation, next_activation) {
+        (Some(prior), Some(next)) => {
+            prior.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
+                && next.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
+        }
+        (Some(prior), None) => {
+            prior.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
+                && receipt_snapshot == active_snapshot
+        }
+        (None, Some(next)) => next.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot),
+        (None, None) => receipt_snapshot == active_snapshot,
+    };
+    if !snapshot_active_at_commit {
+        return Ok(false);
+    }
+    let Some(ownership_row) = tx
+        .query_opt(
+            "SELECT workstream_id
+             FROM awr_team.workstream_snapshot_ownership
+             WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND work_id=$4",
+            &[&tenant, &project, &receipt_snapshot, &work_id],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    Ok(ownership_row.get::<_, String>(0) == workstream_id)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn verify_originating_ingest_audit(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -502,6 +589,7 @@ pub(super) async fn verify_originating_ingest_audit(
     request_id: &str,
     committed_rev: i64,
     work_id: &str,
+    workstream_id: &str,
     inbox_id: &str,
     source_snapshot_id: Option<&str>,
     event_payload: &Value,
@@ -509,6 +597,66 @@ pub(super) async fn verify_originating_ingest_audit(
     let Some(expected_snapshot) = source_snapshot_id else {
         return Ok(false);
     };
+    let Some(project_row) = tx
+        .query_opt(
+            "SELECT project_revision, active_snapshot_id
+             FROM awr_team.projects
+             WHERE tenant_id=$1 AND id=$2",
+            &[&tenant, &project],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    let current_project_rev: i64 = project_row.get(0);
+    let Some(active_snapshot): Option<String> = project_row.get(1) else {
+        return Ok(false);
+    };
+    if committed_rev < 1
+        || committed_rev > crate::workstream_command::executions::settlement::MAX_RECEIPT_VERSION
+        || committed_rev > current_project_rev
+    {
+        return Ok(false);
+    }
+    let duplicate_journal_rev: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM awr_team.delivery_sync_requests
+                 WHERE tenant_id=$1 AND project_id=$2
+                   AND NOT (actor_id=$3 AND client_id=$4 AND request_id=$5)
+                   AND jsonb_typeof(result_json)='object'
+                   AND result_json->>'committed_project_revision' ~ '^[1-9][0-9]{0,17}$'
+                   AND (result_json->>'committed_project_revision')::bigint = $6
+             )",
+            &[
+                &tenant,
+                &project,
+                &actor_id,
+                &client_id,
+                &request_id,
+                &committed_rev,
+            ],
+        )
+        .await?
+        .get(0);
+    if duplicate_journal_rev {
+        return Ok(false);
+    }
+    if !source_snapshot_valid_at_revision(
+        tx,
+        tenant,
+        project,
+        committed_rev,
+        &active_snapshot,
+        work_id,
+        workstream_id,
+        expected_snapshot,
+    )
+    .await?
+    {
+        return Ok(false);
+    }
     let audit_rows = tx
         .query(
             "SELECT id, action, result, work_id, target_id, source_version, digest, summary_json::text
@@ -954,64 +1102,19 @@ async fn validate_committed_receipt_inner(
         return Err(PgError::SourceDivergence);
     }
     // Verify the snapshot recorded on this receipt matches every boundary of the
-    // activation interval containing `committed_rev`: both endpoints for a closed
-    // interval, both the prior activation and active project for the open tail,
-    // the successor's predecessor before the first activation, or the active
-    // project when no activation events exist.
-    let same_rev_activation: bool = tx
-        .query_one(
-            "SELECT EXISTS(
-                 SELECT 1 FROM awr_team.events
-                 WHERE tenant_id=$1 AND project_id=$2
-                   AND event_type='source.activated'
-                   AND project_revision = $3
-             )",
-            &[&tenant, &project, &committed_rev],
-        )
-        .await?
-        .get(0);
-    if same_rev_activation {
-        return Err(PgError::SourceDivergence);
-    }
-    let prior_activation = tx
-        .query_opt(
-            "SELECT CASE WHEN jsonb_typeof(payload_json->'snapshot_id')='string'
-                         THEN payload_json->>'snapshot_id' ELSE NULL END
-             FROM awr_team.events
-             WHERE tenant_id=$1 AND project_id=$2
-               AND event_type='source.activated'
-               AND project_revision < $3
-             ORDER BY project_revision DESC, event_index DESC
-             LIMIT 1",
-            &[&tenant, &project, &committed_rev],
-        )
-        .await?;
-    let next_activation = tx
-        .query_opt(
-            "SELECT CASE WHEN jsonb_typeof(payload_json->'previous_snapshot_id')='string'
-                         THEN payload_json->>'previous_snapshot_id' ELSE NULL END
-             FROM awr_team.events
-             WHERE tenant_id=$1 AND project_id=$2
-               AND event_type='source.activated'
-               AND project_revision > $3
-             ORDER BY project_revision ASC, event_index ASC
-             LIMIT 1",
-            &[&tenant, &project, &committed_rev],
-        )
-        .await?;
-    let snapshot_active_at_commit = match (prior_activation, next_activation) {
-        (Some(prior), Some(next)) => {
-            prior.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
-                && next.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
-        }
-        (Some(prior), None) => {
-            prior.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
-                && receipt_snapshot == auth.snapshot
-        }
-        (None, Some(next)) => next.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot),
-        (None, None) => receipt_snapshot == auth.snapshot,
-    };
-    if !snapshot_active_at_commit {
+    // activation interval containing `committed_rev` and owns `receipt_work`.
+    if !source_snapshot_valid_at_revision(
+        tx,
+        tenant,
+        project,
+        committed_rev,
+        &auth.snapshot,
+        receipt_work,
+        receipt_ws,
+        receipt_snapshot,
+    )
+    .await?
+    {
         return Err(PgError::SourceDivergence);
     }
     let audit_rows = tx
@@ -1089,20 +1192,6 @@ async fn validate_committed_receipt_inner(
         .await?
         .get(0);
     if duplicate_audit_rev {
-        return Err(PgError::SourceDivergence);
-    }
-    let Some(ownership_row) = tx
-        .query_opt(
-            "SELECT workstream_id
-             FROM awr_team.workstream_snapshot_ownership
-             WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND work_id=$4",
-            &[&tenant, &project, &receipt_snapshot, &receipt_work],
-        )
-        .await?
-    else {
-        return Err(PgError::SourceDivergence);
-    };
-    if ownership_row.get::<_, String>(0) != receipt_ws {
         return Err(PgError::SourceDivergence);
     }
     let Some(ev) = tx

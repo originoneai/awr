@@ -547,6 +547,7 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
             &journal_col_req_id,
             ev_proj_rev,
             expected_work_id,
+            &expected_ws_id,
             inbox_id,
             journal_source_snapshot.as_deref(),
             &event_payload,
@@ -718,6 +719,8 @@ impl DeliverySyncStore {
                 .validate_against(&candidate.binding)
                 .map_err(|_| PgError::BindingInvalid)?;
         }
+        let input_digest =
+            hash(&json!({"inspection_id":request.inspection_id,"records":request.records}))?;
         let op = "delivery.facts.ingest";
         let (request_hash, replayed) = auth::replay(
             &tx,
@@ -731,11 +734,22 @@ impl DeliverySyncStore {
         )
         .await?;
         if let Some(result) = replayed {
+            let obs = result
+                .get("data")
+                .and_then(|d| d.get("observation_receipt"))
+                .ok_or(PgError::SourceDivergence)?;
+            if obs.get("connector_id").and_then(Value::as_str)
+                != Some(request.connector_id.as_str())
+                || obs.get("event_id").and_then(Value::as_str) != Some(request.event_id.as_str())
+                || obs.get("inspection_id").and_then(Value::as_str)
+                    != Some(request.inspection_id.as_str())
+                || obs.get("input_digest").and_then(Value::as_str) != Some(input_digest.as_str())
+            {
+                return Err(PgError::SourceDivergence);
+            }
             tx.commit().await?;
             return Ok(result);
         }
-        let input_digest =
-            hash(&json!({"inspection_id":request.inspection_id,"records":request.records}))?;
         if let Some(row) = tx
             .query_opt(
                 "SELECT i.id,i.input_digest,i.state,i.receipt_json::text,

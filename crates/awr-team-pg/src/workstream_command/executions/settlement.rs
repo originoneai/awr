@@ -748,6 +748,17 @@ pub(crate) fn canonical_positive_receipt_version(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|&v| v > 0)
 }
 
+/// Canonical positive signed 64-bit decimal string (`1..=i64::MAX`, no leading zeros)
+/// for BIGINT counters (`grant_version`, `inspection_generation`, `selection_version`)
+/// that are not SQL-lexicographically ordered receipt coordinates.
+pub(crate) fn canonical_positive_i64(s: &str) -> Option<i64> {
+    if s.is_empty() || s.len() > 19 || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    s.parse::<i64>().ok().filter(|&v| v > 0)
+}
+
 /// Validate a retained `workspace_settlement` declaration on an unsettled caller
 /// receipt against the admitted settlement policy, run identity, and retained
 /// monotonic lease counter bound.

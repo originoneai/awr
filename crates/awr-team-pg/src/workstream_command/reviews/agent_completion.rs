@@ -65,6 +65,14 @@ pub(crate) async fn verify_execution_with_context(
     let payload: Value =
         serde_json::from_str(&payload_text).map_err(|_| PgError::EvidenceInvalid)?;
     let workspace_settled = exec.get::<_, bool>("workspace_effects_settled");
+    let exec_attestation_grant_version: Option<i64> = tx
+        .query_one(
+            "SELECT attestation_grant_version FROM awr_team.executions
+             WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            &[&tenant, &project, &id],
+        )
+        .await?
+        .get(0);
     let canonical_positive_version = |value: &Value| -> Option<i64> {
         let text = value.as_str()?;
         executions::settlement::canonical_positive_receipt_version(text)
@@ -281,6 +289,8 @@ pub(crate) async fn verify_execution_with_context(
                         ctx.work_id,
                         &cur_reporter,
                         &cur_payload,
+                        expected_exec_epoch.as_deref(),
+                        exec_attestation_grant_version,
                     )
                     .await?
                     || cur_payload["scope_violation"] != false
@@ -635,6 +645,7 @@ pub(crate) async fn verify_execution_with_context(
     Ok(binding)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_operator_attributed(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -642,6 +653,8 @@ async fn reconcile_operator_attributed(
     expected_work_id: &str,
     reporter_actor_id: &str,
     payload: &Value,
+    expected_exec_epoch: Option<&str>,
+    exec_attestation_grant_version: Option<i64>,
 ) -> PgResult<bool> {
     let Some(op_session_id) = payload
         .get("session_id")
@@ -664,6 +677,76 @@ async fn reconcile_operator_attributed(
     else {
         return Ok(false);
     };
+    let Some(coord_epoch) = payload
+        .get("coordinator_epoch")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+    else {
+        return Ok(false);
+    };
+    if payload
+        .get("grant_version")
+        .and_then(Value::as_str)
+        .and_then(executions::settlement::canonical_positive_i64)
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let admitted_grant_ok = match (
+        payload.get("admission_attestation_grant_version"),
+        exec_attestation_grant_version,
+    ) {
+        (None | Some(Value::Null), None) => true,
+        (Some(Value::String(s)), Some(av)) => {
+            executions::settlement::canonical_positive_i64(s) == Some(av)
+        }
+        _ => false,
+    };
+    if !admitted_grant_ok {
+        return Ok(false);
+    }
+    let outcome = payload.get("outcome").and_then(Value::as_str);
+    let epoch_review_ok = if expected_exec_epoch == Some(coord_epoch) {
+        payload
+            .get("previous_epoch_recovery")
+            .is_none_or(Value::is_null)
+            && payload
+                .get("recovery_review_basis")
+                .is_none_or(Value::is_null)
+    } else {
+        payload
+            .get("previous_epoch_recovery")
+            .and_then(Value::as_object)
+            .is_some_and(|obj| {
+                obj.len() == 3
+                    && obj
+                        .get("execution_epoch")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| {
+                            !s.trim().is_empty()
+                                && s.len() <= 128
+                                && !s.contains('\0')
+                                && expected_exec_epoch == Some(s)
+                        })
+                    && obj
+                        .get("review_reference")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| {
+                            !s.trim().is_empty()
+                                && s.len() <= 2048
+                                && !s.chars().any(char::is_control)
+                        })
+                    && obj
+                        .get("executor_stopped")
+                        .and_then(Value::as_bool)
+                        .is_some_and(|stopped| outcome == Some("unknown") || stopped)
+            })
+            && payload.get("recovery_review_basis").and_then(Value::as_str)
+                == Some("authorized_operator_assertion")
+    };
+    if !epoch_review_ok {
+        return Ok(false);
+    }
     let Some(row) = tx
         .query_opt(
             "SELECT s.actor_id, s.client_id, s.work_id, a.kind
