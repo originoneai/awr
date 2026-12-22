@@ -316,8 +316,54 @@ pub(super) async fn replay<T: Serialize>(
         obj.insert("replayed".into(), Value::Bool(true));
         return Ok((request_hash, Some(result)));
     }
+    let prior_audit_exists: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                 SELECT 1 FROM awr_team.ops_audit_records
+                 WHERE tenant_id=$1 AND project_id=$2
+                   AND category='delivery'
+                   AND action = ANY($3)
+                   AND actor_id=$4 AND client_id=$5 AND request_id=$6
+             )",
+            &[
+                &tenant,
+                &project,
+                &DELIVERY_SYNC_OPS,
+                &auth.actor_id,
+                &auth.client_id,
+                &request_id,
+            ],
+        )
+        .await?
+        .get(0);
+    if prior_audit_exists {
+        return Err(PgError::SourceDivergence);
+    }
     Ok((request_hash, None))
 }
+
+const DELIVERY_SYNC_OPS: &[&str] = &[
+    "delivery.facts.ingest",
+    "delivery.candidate.select",
+    "delivery.connector.configure",
+    "delivery.inspection.reserve",
+    "delivery.integration.inspection.reserve",
+    "delivery.integration.prepare",
+    "delivery.integration.lease",
+    "delivery.integration.dispatch",
+    "delivery.integration.confirm",
+    "delivery.integration.reject_prepared",
+    "delivery.source.prepare",
+    "delivery.source.renew",
+    "delivery.source.write",
+    "delivery.source.confirm",
+    "delivery.source.abandon",
+    "delivery.pump.claim",
+    "delivery.pump.refresh",
+    "delivery.pump.defer",
+    "delivery.route.configure",
+    "delivery.route.reuse",
+];
 
 fn non_empty_str<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
     obj.get(key)
@@ -481,8 +527,13 @@ pub(crate) async fn validate_committed_receipt_in_tx(
     wrong_work_error: PgError,
 ) -> PgResult<()> {
     if !receipt.is_object()
+        || receipt.get("protocol").and_then(Value::as_str) != Some("awr-delivery-sync-v1")
         || receipt.get("replayed") != Some(&Value::Bool(false))
         || receipt.get("request_id").and_then(Value::as_str) != Some(request_id)
+        || receipt.get("state_basis").and_then(Value::as_str) != Some("at_commit")
+        || receipt.get("acceptance_ready") != Some(&Value::Bool(false))
+        || receipt.get("execution_authorized") != Some(&Value::Bool(false))
+        || receipt.get("source_synchronized") != Some(&Value::Bool(false))
     {
         return Err(PgError::SourceDivergence);
     }
@@ -553,9 +604,11 @@ pub(crate) async fn validate_committed_receipt_in_tx(
     if duplicate_rev {
         return Err(PgError::SourceDivergence);
     }
-    // Verify the snapshot recorded on this receipt was the active snapshot at
-    // `committed_rev` rather than an earlier or later snapshot that also owned
-    // the same workstream.
+    // Verify the snapshot recorded on this receipt matches every boundary of the
+    // activation interval containing `committed_rev`: both endpoints for a closed
+    // interval, both the prior activation and active project for the open tail,
+    // the successor's predecessor before the first activation, or the active
+    // project when no activation events exist.
     let prior_activation = tx
         .query_opt(
             "SELECT CASE WHEN jsonb_typeof(payload_json->'snapshot_id')='string'
@@ -569,9 +622,7 @@ pub(crate) async fn validate_committed_receipt_in_tx(
             &[&tenant, &project, &committed_rev],
         )
         .await?;
-    let snapshot_active_at_commit = if let Some(row) = prior_activation {
-        row.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
-    } else if let Some(next_activation) = tx
+    let next_activation = tx
         .query_opt(
             "SELECT CASE WHEN jsonb_typeof(payload_json->'previous_snapshot_id')='string'
                          THEN payload_json->>'previous_snapshot_id' ELSE NULL END
@@ -583,27 +634,34 @@ pub(crate) async fn validate_committed_receipt_in_tx(
              LIMIT 1",
             &[&tenant, &project, &committed_rev],
         )
-        .await?
-    {
-        next_activation.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
-    } else {
-        receipt_snapshot == auth.snapshot
+        .await?;
+    let snapshot_active_at_commit = match (prior_activation, next_activation) {
+        (Some(prior), Some(next)) => {
+            prior.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
+                && next.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
+        }
+        (Some(prior), None) => {
+            prior.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
+                && receipt_snapshot == auth.snapshot
+        }
+        (None, Some(next)) => next.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot),
+        (None, None) => receipt_snapshot == auth.snapshot,
     };
     if !snapshot_active_at_commit {
         return Err(PgError::SourceDivergence);
     }
     let audit_rows = tx
         .query(
-            "SELECT action, result, work_id, source_version,
-                    CASE WHEN jsonb_typeof(summary_json->'committed_project_revision')='string'
-                         THEN summary_json->>'committed_project_revision' ELSE NULL END
+            "SELECT id, action, result, work_id, source_version, digest, summary_json::text
              FROM awr_team.ops_audit_records
              WHERE tenant_id=$1 AND project_id=$2
                AND category='delivery'
-               AND actor_id=$3 AND client_id=$4 AND request_id=$5",
+               AND action = ANY($3)
+               AND actor_id=$4 AND client_id=$5 AND request_id=$6",
             &[
                 &tenant,
                 &project,
+                &DELIVERY_SYNC_OPS,
                 &auth.actor_id,
                 &auth.client_id,
                 &request_id,
@@ -614,19 +672,58 @@ pub(crate) async fn validate_committed_receipt_in_tx(
         return Err(PgError::SourceDivergence);
     }
     let audit_row = &audit_rows[0];
-    let audit_action: String = audit_row.get(0);
-    let audit_result: String = audit_row.get(1);
-    let audit_work: Option<String> = audit_row.get(2);
-    let audit_source_version: Option<String> = audit_row.get(3);
-    let audit_rev: Option<String> = audit_row.get(4);
+    let audit_id: String = audit_row.get(0);
+    let audit_action: String = audit_row.get(1);
+    let audit_result: String = audit_row.get(2);
+    let audit_work: Option<String> = audit_row.get(3);
+    let audit_source_version: Option<String> = audit_row.get(4);
+    let audit_digest: Option<String> = audit_row.get(5);
+    let audit_summary_text: String = audit_row.get(6);
+    let mut audit_summary: Value =
+        serde_json::from_str(&audit_summary_text).map_err(|_| PgError::SourceDivergence)?;
+    let Some(audit_summary_obj) = audit_summary.as_object_mut() else {
+        return Err(PgError::SourceDivergence);
+    };
+    let audit_rev_ok = match audit_summary_obj.remove("committed_project_revision") {
+        Some(rev_val) => rev_val.as_str().and_then(
+            crate::workstream_command::executions::settlement::canonical_positive_receipt_version,
+        ) == Some(committed_rev),
+        // Retained pre-upgrade audits stored the data digest and data-only
+        // summary without `committed_project_revision`.
+        None => true,
+    };
     if audit_action != receipt_op
         || audit_result != "committed"
         || audit_work.as_deref() != Some(receipt_work)
         || audit_source_version.as_deref() != Some(receipt_snapshot)
-        || audit_rev.as_deref().and_then(
-            crate::workstream_command::executions::settlement::canonical_positive_receipt_version,
-        ) != Some(committed_rev)
+        || !audit_rev_ok
     {
+        return Err(PgError::SourceDivergence);
+    }
+    let duplicate_audit_rev: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                 SELECT 1 FROM awr_team.ops_audit_records
+                 WHERE tenant_id=$1 AND project_id=$2
+                   AND category='delivery'
+                   AND action = ANY($3)
+                   AND id <> $4
+                   AND summary_json ? 'committed_project_revision'
+                   AND jsonb_typeof(summary_json->'committed_project_revision')='string'
+                   AND summary_json->>'committed_project_revision' ~ '^[1-9][0-9]{0,17}$'
+                   AND (summary_json->>'committed_project_revision')::bigint = $5
+             )",
+            &[
+                &tenant,
+                &project,
+                &DELIVERY_SYNC_OPS,
+                &audit_id,
+                &committed_rev,
+            ],
+        )
+        .await?
+        .get(0);
+    if duplicate_audit_rev {
         return Err(PgError::SourceDivergence);
     }
     let Some(ownership_row) = tx
@@ -673,7 +770,55 @@ pub(crate) async fn validate_committed_receipt_in_tx(
     let Some(event_identity) = op_payload_identity(receipt_op, &ev_payload) else {
         return Err(PgError::SourceDivergence);
     };
-    if receipt_identity != event_identity {
+    let Some(audit_identity) = op_payload_identity(receipt_op, &audit_summary) else {
+        return Err(PgError::SourceDivergence);
+    };
+    if receipt_identity != event_identity || audit_identity != event_identity {
+        return Err(PgError::SourceDivergence);
+    }
+    if receipt_op == "delivery.facts.ingest" {
+        let (Some(rd_obj), Some(ev_obj), Some(au_obj)) = (
+            receipt_data.as_object(),
+            ev_payload.as_object(),
+            audit_summary.as_object(),
+        ) else {
+            return Err(PgError::SourceDivergence);
+        };
+        if rd_obj.len() != 2 || ev_obj.len() != 2 || au_obj.len() != 2 {
+            return Err(PgError::SourceDivergence);
+        }
+        let strip_r25_compat = |val: &Value| -> Option<Value> {
+            let mut cloned = val.get("observation_receipt")?.clone();
+            let obj = cloned.as_object_mut()?;
+            if obj.get("acceptance_ready") != Some(&Value::Bool(false))
+                || obj.get("source_synchronized") != Some(&Value::Bool(false))
+            {
+                return None;
+            }
+            for k in [
+                "event_id",
+                "input_digest",
+                "notification_id",
+                "candidate_digest",
+            ] {
+                obj.remove(k);
+            }
+            Some(cloned)
+        };
+        let (Some(r_obs), Some(e_obs), Some(a_obs)) = (
+            strip_r25_compat(receipt_data),
+            strip_r25_compat(&ev_payload),
+            strip_r25_compat(&audit_summary),
+        ) else {
+            return Err(PgError::SourceDivergence);
+        };
+        if r_obs != e_obs || a_obs != e_obs {
+            return Err(PgError::SourceDivergence);
+        }
+    } else if receipt_data != &ev_payload
+        || audit_digest.as_deref() != Some(crate::digest_of(&ev_payload).as_str())
+        || audit_summary != crate::ops_audit::redact_summary(ev_payload.clone())
+    {
         return Err(PgError::SourceDivergence);
     }
     Ok(())
@@ -690,6 +835,29 @@ pub(super) async fn finish(
     request_hash: &str,
     data: Value,
 ) -> PgResult<Value> {
+    let prior_audit_exists: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                 SELECT 1 FROM awr_team.ops_audit_records
+                 WHERE tenant_id=$1 AND project_id=$2
+                   AND category='delivery'
+                   AND action = ANY($3)
+                   AND actor_id=$4 AND client_id=$5 AND request_id=$6
+             )",
+            &[
+                &tenant,
+                &project,
+                &DELIVERY_SYNC_OPS,
+                &auth.actor_id,
+                &auth.client_id,
+                &request_id,
+            ],
+        )
+        .await?
+        .get(0);
+    if prior_audit_exists {
+        return Err(PgError::SourceDivergence);
+    }
     let next = auth
         .revision
         .checked_add(1)

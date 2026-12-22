@@ -797,8 +797,8 @@ pub(super) async fn require_settled(
                         _ => return Err(PgError::RecoveryBlocked),
                     }
                 } else {
-                    match rpayload.get("previous_receipt_id") {
-                        None | Some(Value::Null) => {}
+                    let has_explicit_predecessor = match rpayload.get("previous_receipt_id") {
+                        None | Some(Value::Null) => false,
                         Some(Value::String(prev_id))
                             if !prev_id.trim().is_empty() && prev_id.as_str() != *rid =>
                         {
@@ -811,9 +811,10 @@ pub(super) async fn require_settled(
                             {
                                 return Err(PgError::RecoveryBlocked);
                             }
+                            true
                         }
                         _ => return Err(PgError::RecoveryBlocked),
-                    }
+                    };
                     match rpayload.get("reviewed_receipt_id") {
                         None | Some(Value::Null) => {}
                         Some(Value::String(ref_id))
@@ -822,7 +823,11 @@ pub(super) async fn require_settled(
                             let Some(&ref_v) = all_versions_by_id.get(ref_id.as_str()) else {
                                 return Err(PgError::RecoveryBlocked);
                             };
-                            if ref_v >= *rv {
+                            if ref_v >= *rv
+                                || (!has_explicit_predecessor
+                                    && ((ref_v.checked_add(1) != Some(*rv) && !cancel_requested)
+                                        || seen_versions.range((ref_v + 1)..*rv).next().is_some()))
+                            {
                                 return Err(PgError::RecoveryBlocked);
                             }
                         }

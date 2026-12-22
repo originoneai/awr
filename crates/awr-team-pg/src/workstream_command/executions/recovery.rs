@@ -132,7 +132,8 @@ pub(super) async fn latest_receipt(
         .query_opt(
             "SELECT id,receipt_kind,digest,payload_json::text FROM awr_team.execution_receipts
         WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3
-        ORDER BY (CASE WHEN payload_json->>'execution_version' ~ '^[1-9][0-9]{0,17}$'
+        ORDER BY (CASE WHEN jsonb_typeof(payload_json->'execution_version') = 'string'
+                        AND payload_json->>'execution_version' ~ '^[1-9][0-9]{0,17}$'
                        THEN (payload_json->>'execution_version')::bigint
                        ELSE NULL END) DESC NULLS LAST,
                  created_at DESC, id DESC LIMIT 1",
@@ -151,6 +152,133 @@ pub(super) async fn latest_receipt(
         "digest": r.get::<_, String>(2),
         "payload": payload,
     })))
+}
+
+async fn validate_retained_receipts_for_recovery(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    execution_id: &str,
+    current_version: i64,
+) -> PgResult<()> {
+    let rows = tx
+        .query(
+            "SELECT id, receipt_kind, digest, payload_json::text
+             FROM awr_team.execution_receipts
+             WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3",
+            &[&tenant, &project, &execution_id],
+        )
+        .await?;
+    let mut parsed: Vec<(String, String, Value, i64)> = Vec::with_capacity(rows.len());
+    let mut versions_by_id = std::collections::HashMap::with_capacity(rows.len());
+    let mut all_versions = std::collections::BTreeSet::new();
+    for row in rows {
+        let rid: String = row.get(0);
+        let rkind: String = row.get(1);
+        let rdigest: String = row.get(2);
+        let rtext: String = row.get(3);
+        let rpayload: Value =
+            serde_json::from_str(&rtext).map_err(|_| PgError::PreconditionsChanged)?;
+        if !rpayload.is_object()
+            || awr_team::request_hash(&rpayload).ok().as_deref() != Some(rdigest.as_str())
+        {
+            return Err(PgError::PreconditionsChanged);
+        }
+        let Some(rv) = rpayload
+            .get("execution_version")
+            .and_then(Value::as_str)
+            .and_then(super::settlement::canonical_positive_receipt_version)
+            .filter(|&v| v >= 2 && v < current_version)
+        else {
+            return Err(PgError::PreconditionsChanged);
+        };
+        if !all_versions.insert(rv) {
+            return Err(PgError::PreconditionsChanged);
+        }
+        if rkind != "trusted_executor"
+            && !rpayload
+                .get("previous_receipt_id")
+                .is_none_or(Value::is_null)
+        {
+            return Err(PgError::PreconditionsChanged);
+        }
+        versions_by_id.insert(rid.clone(), rv);
+        parsed.push((rid, rkind, rpayload, rv));
+    }
+    let valid_immediate_parent = |parent_id: &str, rid: &str, rv: i64| -> bool {
+        if parent_id.trim().is_empty() || parent_id == rid {
+            return false;
+        }
+        let Some(&pv) = versions_by_id.get(parent_id) else {
+            return false;
+        };
+        pv < rv && all_versions.range((pv + 1)..rv).next().is_none()
+    };
+    for (rid, rkind, rpayload, rv) in &parsed {
+        match rkind.as_str() {
+            "caller_asserted" => {
+                if !rpayload
+                    .get("reviewed_receipt_id")
+                    .is_none_or(Value::is_null)
+                {
+                    return Err(PgError::PreconditionsChanged);
+                }
+            }
+            "caller_observation" => {
+                let Some(pid) = rpayload.get("reviewed_receipt_id").and_then(Value::as_str) else {
+                    return Err(PgError::PreconditionsChanged);
+                };
+                if !valid_immediate_parent(pid, rid, *rv) {
+                    return Err(PgError::PreconditionsChanged);
+                }
+            }
+            "reconcile" => match rpayload.get("reviewed_receipt_id") {
+                None | Some(Value::Null) => {
+                    if all_versions.range(..*rv).next().is_some() {
+                        return Err(PgError::PreconditionsChanged);
+                    }
+                }
+                Some(Value::String(pid)) => {
+                    if !valid_immediate_parent(pid, rid, *rv) {
+                        return Err(PgError::PreconditionsChanged);
+                    }
+                }
+                _ => return Err(PgError::PreconditionsChanged),
+            },
+            "trusted_executor" => {
+                let has_explicit_predecessor = match rpayload.get("previous_receipt_id") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::String(pid)) => {
+                        if !valid_immediate_parent(pid, rid, *rv) {
+                            return Err(PgError::PreconditionsChanged);
+                        }
+                        true
+                    }
+                    _ => return Err(PgError::PreconditionsChanged),
+                };
+                match rpayload.get("reviewed_receipt_id") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(ref_id)) => {
+                        if has_explicit_predecessor {
+                            if ref_id.trim().is_empty()
+                                || ref_id == rid
+                                || !versions_by_id
+                                    .get(ref_id.as_str())
+                                    .is_some_and(|&ref_v| ref_v < *rv)
+                            {
+                                return Err(PgError::PreconditionsChanged);
+                            }
+                        } else if !valid_immediate_parent(ref_id, rid, *rv) {
+                            return Err(PgError::PreconditionsChanged);
+                        }
+                    }
+                    _ => return Err(PgError::PreconditionsChanged),
+                }
+            }
+            _ => return Err(PgError::PreconditionsChanged),
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -298,6 +426,7 @@ pub(super) async fn apply(
         {
             return Err(PgError::PreconditionsChanged);
         }
+        validate_retained_receipts_for_recovery(tx, tenant, project, id, ev).await?;
         clear = a.clear_recovery_block;
     } else if let Action::Attest(a) = &action
         && let Some(reviewed_id) = a.reviewed_receipt_id.as_deref()
@@ -307,6 +436,7 @@ pub(super) async fn apply(
                 "SELECT EXISTS(
                      SELECT 1 FROM awr_team.execution_receipts
                      WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3 AND id=$4
+                       AND jsonb_typeof(payload_json->'execution_version') = 'string'
                        AND payload_json->>'execution_version' ~ '^[1-9][0-9]{0,17}$'
                        AND (payload_json->>'execution_version')::bigint >= 2
                        AND (payload_json->>'execution_version')::bigint < $5
