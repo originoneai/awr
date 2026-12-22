@@ -296,7 +296,7 @@ pub(super) async fn replay<T: Serialize>(
         let mut result: Value =
             serde_json::from_str(&result_text).map_err(|_| PgError::SourceDivergence)?;
         let expected_ws = set.workstream_id.to_string();
-        validate_committed_receipt_in_tx(
+        let verified_data = validate_committed_receipt_inner(
             tx,
             tenant,
             project,
@@ -313,9 +313,23 @@ pub(super) async fn replay<T: Serialize>(
         let Some(obj) = result.as_object_mut() else {
             return Err(PgError::SourceDivergence);
         };
+        if let Some(canonical_data) = verified_data {
+            obj.insert("data".into(), canonical_data);
+        }
         obj.insert("replayed".into(), Value::Bool(true));
         return Ok((request_hash, Some(result)));
     }
+    let _ = preflight_commit_slot(tx, tenant, project, auth, request_id).await?;
+    Ok((request_hash, None))
+}
+
+async fn preflight_commit_slot(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    request_id: &str,
+) -> PgResult<i64> {
     let prior_audit_exists: bool = tx
         .query_one(
             "SELECT EXISTS(
@@ -339,7 +353,43 @@ pub(super) async fn replay<T: Serialize>(
     if prior_audit_exists {
         return Err(PgError::SourceDivergence);
     }
-    Ok((request_hash, None))
+    let next = auth
+        .revision
+        .checked_add(1)
+        .filter(|&v| v <= crate::workstream_command::executions::settlement::MAX_RECEIPT_VERSION)
+        .ok_or(PgError::PreconditionsChanged)?;
+    let next_revision_occupied: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                 SELECT 1 FROM awr_team.ops_audit_records
+                 WHERE tenant_id=$1 AND project_id=$2
+                   AND category='delivery'
+                   AND action = ANY($3)
+                   AND summary_json ? 'committed_project_revision'
+                   AND jsonb_typeof(summary_json->'committed_project_revision')='string'
+                   AND summary_json->>'committed_project_revision' ~ '^[1-9][0-9]{0,17}$'
+                   AND (summary_json->>'committed_project_revision')::bigint = $4
+             )
+             OR EXISTS(
+                 SELECT 1 FROM awr_team.delivery_sync_requests
+                 WHERE tenant_id=$1 AND project_id=$2
+                   AND jsonb_typeof(result_json)='object'
+                   AND result_json->>'committed_project_revision' ~ '^[1-9][0-9]{0,17}$'
+                   AND (result_json->>'committed_project_revision')::bigint = $4
+             )
+             OR EXISTS(
+                 SELECT 1 FROM awr_team.events
+                 WHERE tenant_id=$1 AND project_id=$2
+                   AND project_revision = $4
+             )",
+            &[&tenant, &project, &DELIVERY_SYNC_OPS, &next],
+        )
+        .await?
+        .get(0);
+    if next_revision_occupied {
+        return Err(PgError::SourceDivergence);
+    }
+    Ok(next)
 }
 
 const DELIVERY_SYNC_OPS: &[&str] = &[
@@ -526,6 +576,37 @@ pub(crate) async fn validate_committed_receipt_in_tx(
     expected_snapshot_id: Option<&str>,
     wrong_work_error: PgError,
 ) -> PgResult<()> {
+    validate_committed_receipt_inner(
+        tx,
+        tenant,
+        project,
+        auth,
+        request_id,
+        receipt,
+        expected_op,
+        expected_work_id,
+        expected_workstream_id,
+        expected_snapshot_id,
+        wrong_work_error,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn validate_committed_receipt_inner(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    request_id: &str,
+    receipt: &Value,
+    expected_op: Option<&str>,
+    expected_work_id: &str,
+    expected_workstream_id: Option<&str>,
+    expected_snapshot_id: Option<&str>,
+    wrong_work_error: PgError,
+) -> PgResult<Option<Value>> {
     if !receipt.is_object()
         || receipt.get("protocol").and_then(Value::as_str) != Some("awr-delivery-sync-v1")
         || receipt.get("replayed") != Some(&Value::Bool(false))
@@ -817,13 +898,6 @@ pub(crate) async fn validate_committed_receipt_in_tx(
         if rd_obj.len() != 2 || ev_obj.len() != 2 || au_obj.len() != 2 {
             return Err(PgError::SourceDivergence);
         }
-        let ev_digest = crate::digest_of(&ev_payload);
-        let rc_digest = crate::digest_of(receipt_data);
-        if audit_digest.as_deref() != Some(ev_digest.as_str())
-            && audit_digest.as_deref() != Some(rc_digest.as_str())
-        {
-            return Err(PgError::SourceDivergence);
-        }
         let (Some(r_obs_raw), Some(e_obs_raw), Some(a_obs_raw)) = (
             receipt_data
                 .get("observation_receipt")
@@ -850,9 +924,21 @@ pub(crate) async fn validate_committed_receipt_in_tx(
             else {
                 return Err(PgError::SourceDivergence);
             };
-            let matches_r = r_obs_raw.get(k).and_then(Value::as_str) == Some(av);
-            let matches_e = e_obs_raw.get(k).and_then(Value::as_str) == Some(av);
-            if !matches_r && !matches_e {
+            let Some(rv) = r_obs_raw
+                .get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Err(PgError::SourceDivergence);
+            };
+            let Some(ev_s) = e_obs_raw
+                .get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Err(PgError::SourceDivergence);
+            };
+            if rv != av && ev_s != av {
                 return Err(PgError::SourceDivergence);
             }
         }
@@ -884,13 +970,27 @@ pub(crate) async fn validate_committed_receipt_in_tx(
         if r_obs != e_obs || a_obs != e_obs {
             return Err(PgError::SourceDivergence);
         }
+        let ev_digest = crate::digest_of(&ev_payload);
+        let rc_digest = crate::digest_of(receipt_data);
+        let canonical = if audit_digest.as_deref() == Some(ev_digest.as_str())
+            && audit_summary == crate::ops_audit::redact_summary(ev_payload.clone())
+        {
+            ev_payload
+        } else if audit_digest.as_deref() == Some(rc_digest.as_str())
+            && audit_summary == crate::ops_audit::redact_summary(receipt_data.clone())
+        {
+            receipt_data.clone()
+        } else {
+            return Err(PgError::SourceDivergence);
+        };
+        return Ok((receipt_data != &canonical).then_some(canonical));
     } else if receipt_data != &ev_payload
         || audit_digest.as_deref() != Some(crate::digest_of(&ev_payload).as_str())
         || audit_summary != crate::ops_audit::redact_summary(ev_payload.clone())
     {
         return Err(PgError::SourceDivergence);
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) async fn finish(
@@ -904,34 +1004,7 @@ pub(super) async fn finish(
     request_hash: &str,
     data: Value,
 ) -> PgResult<Value> {
-    let prior_audit_exists: bool = tx
-        .query_one(
-            "SELECT EXISTS(
-                 SELECT 1 FROM awr_team.ops_audit_records
-                 WHERE tenant_id=$1 AND project_id=$2
-                   AND category='delivery'
-                   AND action = ANY($3)
-                   AND actor_id=$4 AND client_id=$5 AND request_id=$6
-             )",
-            &[
-                &tenant,
-                &project,
-                &DELIVERY_SYNC_OPS,
-                &auth.actor_id,
-                &auth.client_id,
-                &request_id,
-            ],
-        )
-        .await?
-        .get(0);
-    if prior_audit_exists {
-        return Err(PgError::SourceDivergence);
-    }
-    let next = auth
-        .revision
-        .checked_add(1)
-        .filter(|&v| v <= crate::workstream_command::executions::settlement::MAX_RECEIPT_VERSION)
-        .ok_or(PgError::PreconditionsChanged)?;
+    let next = preflight_commit_slot(tx, tenant, project, auth, request_id).await?;
     tx.execute(
         "UPDATE awr_team.projects SET project_revision=$3 WHERE tenant_id=$1 AND id=$2",
         &[&tenant, &project, &next],

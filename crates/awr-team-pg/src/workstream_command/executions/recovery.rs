@@ -154,24 +154,40 @@ pub(super) async fn latest_receipt(
     })))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn validate_retained_receipts_for_recovery(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,
+    execution_row: &Row,
     execution_id: &str,
     current_version: i64,
+    contract: &awr_team::WorkContract,
+    declared_scope: &[String],
+    claim_id: Option<&str>,
     allow_extra_caller_prev_link: bool,
     attested_review_id: Option<&str>,
 ) -> PgResult<()> {
+    let cancel_requested: bool = execution_row.get("cancel_requested");
+    let expected_work_id: String = execution_row.get("work_id");
+    let exec_actor_id: String = execution_row.get("executor_actor_id");
+    let exec_client_id: Option<String> = execution_row.get("executor_client_id");
+    let exec_session_id: Option<String> = execution_row.get("session_id");
+    let exec_input_digest: Option<String> = execution_row.get("input_digest");
+    let exec_coordinator_epoch: Option<String> = execution_row.get("coordinator_epoch");
+    let exec_contract_hash: String = execution_row.get("contract_hash");
+    let exec_workstream_id: Option<String> = execution_row.get("workstream_id");
+    let exec_ownership_version: Option<i64> = execution_row.get("ownership_version");
     let rows = tx
         .query(
-            "SELECT id, receipt_kind, digest, payload_json::text
+            "SELECT id, receipt_kind, digest, payload_json::text, reporter_actor_id
              FROM awr_team.execution_receipts
              WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3",
             &[&tenant, &project, &execution_id],
         )
         .await?;
     let mut parsed: Vec<(String, String, Value, i64)> = Vec::with_capacity(rows.len());
+    let mut by_id = std::collections::HashMap::with_capacity(rows.len());
     let mut versions_by_id = std::collections::HashMap::with_capacity(rows.len());
     let mut all_versions = std::collections::BTreeSet::new();
     for row in rows {
@@ -179,6 +195,7 @@ async fn validate_retained_receipts_for_recovery(
         let rkind: String = row.get(1);
         let rdigest: String = row.get(2);
         let rtext: String = row.get(3);
+        let rreporter: String = row.get(4);
         let rpayload: Value =
             serde_json::from_str(&rtext).map_err(|_| PgError::PreconditionsChanged)?;
         let check_digest = !(allow_extra_caller_prev_link && rkind == "caller_asserted");
@@ -209,30 +226,196 @@ async fn validate_retained_receipts_for_recovery(
             return Err(PgError::PreconditionsChanged);
         }
         if matches!(rkind.as_str(), "reconcile" | "trusted_executor") {
-            let stop_ok = match rpayload.get("executor_stopped") {
-                None => true,
-                Some(Value::Bool(false)) => {
-                    rpayload.get("effects_settled") != Some(&Value::Bool(true))
-                }
-                Some(Value::Bool(true)) => true,
-                Some(_) => false,
+            let Some(outcome) = rpayload.get("outcome").and_then(Value::as_str) else {
+                return Err(PgError::PreconditionsChanged);
             };
-            if !stop_ok {
+            if !matches!(outcome, "succeeded" | "failed" | "cancelled" | "unknown") {
+                return Err(PgError::PreconditionsChanged);
+            }
+            let Some(scope_violation) = rpayload.get("scope_violation").and_then(Value::as_bool)
+            else {
+                return Err(PgError::PreconditionsChanged);
+            };
+            let executor_stopped = match rpayload.get("executor_stopped") {
+                None => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => return Err(PgError::PreconditionsChanged),
+            };
+            let Some(effects_settled) = rpayload.get("effects_settled").and_then(Value::as_bool)
+            else {
+                return Err(PgError::PreconditionsChanged);
+            };
+            if rkind == "reconcile" && scope_violation && outcome == "succeeded" {
+                return Err(PgError::PreconditionsChanged);
+            }
+            let expected_settled = outcome != "unknown"
+                && executor_stopped != Some(false)
+                && (rkind == "reconcile" || !scope_violation);
+            if effects_settled != expected_settled {
+                return Err(PgError::PreconditionsChanged);
+            }
+            let output_ok = match rpayload.get("output_digest") {
+                None | Some(Value::Null) => outcome != "succeeded",
+                Some(Value::String(s)) => digest(s),
+                _ => false,
+            };
+            let Some(obs_paths) = rpayload
+                .get("observed_paths")
+                .and_then(Value::as_array)
+                .filter(|arr| arr.len() <= 128)
+                .and_then(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_str().filter(|p| canonical_path(p)).map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                })
+            else {
+                return Err(PgError::PreconditionsChanged);
+            };
+            if !scope_violation
+                && observed_paths_exceed_effective_scope(
+                    tx,
+                    tenant,
+                    project,
+                    &expected_work_id,
+                    claim_id,
+                    contract,
+                    declared_scope,
+                    &obs_paths,
+                )
+                .await?
+            {
+                return Err(PgError::PreconditionsChanged);
+            }
+            let note_ok = rpayload
+                .get("note")
+                .and_then(Value::as_str)
+                .is_some_and(|n| !n.trim().is_empty() && n.len() <= 4096 && !n.contains('\0'));
+            let input_ok = rpayload
+                .get("input_digest")
+                .and_then(Value::as_str)
+                .is_some_and(|s| digest(s) && exec_input_digest.as_deref() == Some(s));
+            let env_ok = rpayload
+                .get("environment_digest")
+                .and_then(Value::as_str)
+                .is_some_and(digest);
+            let exec_session_ok = rpayload
+                .get("execution_session_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    !s.trim().is_empty()
+                        && !s.contains('\0')
+                        && exec_session_id.as_deref() == Some(s)
+                });
+            let exec_epoch_ok = rpayload
+                .get("execution_coordinator_epoch")
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    !s.trim().is_empty()
+                        && !s.contains('\0')
+                        && exec_coordinator_epoch.as_deref() == Some(s)
+                });
+            let coord_epoch_ok = rpayload
+                .get("coordinator_epoch")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'));
+            let ws_ok = rpayload
+                .get("workstream_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    !s.trim().is_empty()
+                        && !s.contains('\0')
+                        && exec_workstream_id.as_deref() == Some(s)
+                });
+            let ownership_ok = rpayload
+                .get("ownership_version")
+                .and_then(Value::as_str)
+                .and_then(super::settlement::canonical_positive_receipt_version)
+                .zip(exec_ownership_version)
+                .is_some_and(|(declared, stored)| declared == stored);
+            if !output_ok
+                || !note_ok
+                || !input_ok
+                || !env_ok
+                || !exec_session_ok
+                || !exec_epoch_ok
+                || !coord_epoch_ok
+                || rpayload.get("contract_hash").and_then(Value::as_str)
+                    != Some(exec_contract_hash.as_str())
+                || !ws_ok
+                || !ownership_ok
+            {
+                return Err(PgError::PreconditionsChanged);
+            }
+            let Some(op_session_id) = rpayload
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+            else {
+                return Err(PgError::PreconditionsChanged);
+            };
+            let Some(op_client_id) = rpayload
+                .get("client_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+            else {
+                return Err(PgError::PreconditionsChanged);
+            };
+            let Some(op_actor_kind) = rpayload.get("actor_kind").and_then(Value::as_str) else {
+                return Err(PgError::PreconditionsChanged);
+            };
+            if rkind == "reconcile" {
+                if !matches!(op_actor_kind, "human" | "system") {
+                    return Err(PgError::PreconditionsChanged);
+                }
+            } else if op_actor_kind != "system"
+                || rreporter != exec_actor_id
+                || exec_client_id.as_deref() != Some(op_client_id)
+                || exec_session_id.as_deref() != Some(op_session_id)
+            {
+                return Err(PgError::PreconditionsChanged);
+            }
+            let Some(session_row) = tx
+                .query_opt(
+                    "SELECT s.actor_id, s.client_id, s.work_id, a.kind
+                     FROM awr_team.sessions s
+                     JOIN awr_team.actors a
+                       ON a.tenant_id = s.tenant_id AND a.id = s.actor_id
+                     WHERE s.tenant_id = $1 AND s.project_id = $2 AND s.id = $3",
+                    &[&tenant, &project, &op_session_id],
+                )
+                .await?
+            else {
+                return Err(PgError::PreconditionsChanged);
+            };
+            if session_row.get::<_, String>(0) != rreporter
+                || session_row.get::<_, String>(1) != op_client_id
+                || session_row.get::<_, Option<String>>(2).as_deref()
+                    != Some(expected_work_id.as_str())
+                || session_row.get::<_, String>(3) != op_actor_kind
+            {
                 return Err(PgError::PreconditionsChanged);
             }
         }
         versions_by_id.insert(rid.clone(), rv);
+        by_id.insert(rid.clone(), parsed.len());
         parsed.push((rid, rkind, rpayload, rv));
     }
-    let valid_immediate_parent = |parent_id: &str, rid: &str, rv: i64| -> bool {
-        if parent_id.trim().is_empty() || parent_id == rid {
-            return false;
-        }
-        let Some(&pv) = versions_by_id.get(parent_id) else {
-            return false;
+    let valid_immediate_parent =
+        |parent_id: &str, rid: &str, rv: i64, require_cancel_for_gap: bool| -> bool {
+            if parent_id.trim().is_empty() || parent_id == rid {
+                return false;
+            }
+            let Some(&pv) = versions_by_id.get(parent_id) else {
+                return false;
+            };
+            let parent_settled = by_id.get(parent_id).is_some_and(|&idx| {
+                parsed[idx].2.get("effects_settled") == Some(&Value::Bool(true))
+            });
+            let gap_ok = !require_cancel_for_gap || (cancel_requested && !parent_settled);
+            pv < rv
+                && (pv.checked_add(1) == Some(rv) || gap_ok)
+                && all_versions.range((pv + 1)..rv).next().is_none()
         };
-        pv < rv && all_versions.range((pv + 1)..rv).next().is_none()
-    };
     for (rid, rkind, rpayload, rv) in &parsed {
         match rkind.as_str() {
             "caller_asserted" => {
@@ -247,7 +430,7 @@ async fn validate_retained_receipts_for_recovery(
                 let Some(pid) = rpayload.get("reviewed_receipt_id").and_then(Value::as_str) else {
                     return Err(PgError::PreconditionsChanged);
                 };
-                if !valid_immediate_parent(pid, rid, *rv) {
+                if !valid_immediate_parent(pid, rid, *rv, !allow_extra_caller_prev_link) {
                     return Err(PgError::PreconditionsChanged);
                 }
             }
@@ -258,7 +441,7 @@ async fn validate_retained_receipts_for_recovery(
                     }
                 }
                 Some(Value::String(pid)) => {
-                    if !valid_immediate_parent(pid, rid, *rv) {
+                    if !valid_immediate_parent(pid, rid, *rv, false) {
                         return Err(PgError::PreconditionsChanged);
                     }
                 }
@@ -268,7 +451,7 @@ async fn validate_retained_receipts_for_recovery(
                 let has_explicit_predecessor = match rpayload.get("previous_receipt_id") {
                     None | Some(Value::Null) => false,
                     Some(Value::String(pid)) => {
-                        if !valid_immediate_parent(pid, rid, *rv) {
+                        if !valid_immediate_parent(pid, rid, *rv, true) {
                             return Err(PgError::PreconditionsChanged);
                         }
                         true
@@ -287,7 +470,7 @@ async fn validate_retained_receipts_for_recovery(
                             {
                                 return Err(PgError::PreconditionsChanged);
                             }
-                        } else if !valid_immediate_parent(ref_id, rid, *rv) {
+                        } else if !valid_immediate_parent(ref_id, rid, *rv, true) {
                             return Err(PgError::PreconditionsChanged);
                         }
                     }
@@ -295,6 +478,41 @@ async fn validate_retained_receipts_for_recovery(
                 }
             }
             _ => return Err(PgError::PreconditionsChanged),
+        }
+    }
+    // Every retained settled receipt and every caller receipt must remain
+    // reachable along the connected chain from the latest tip so a legacy break
+    // cannot strand or hide an earlier settlement.
+    if let Some((tip_id, _, _, _)) = parsed.iter().max_by_key(|(_, _, _, rv)| *rv) {
+        let mut connected_ids = std::collections::BTreeSet::new();
+        let mut cur_id = tip_id.as_str();
+        while connected_ids.insert(cur_id) {
+            let Some(&idx) = by_id.get(cur_id) else {
+                break;
+            };
+            let (_, ref ckind, ref cpayload, _) = parsed[idx];
+            let next_parent = if ckind == "trusted_executor" {
+                cpayload
+                    .get("previous_receipt_id")
+                    .and_then(Value::as_str)
+                    .or_else(|| cpayload.get("reviewed_receipt_id").and_then(Value::as_str))
+            } else if matches!(ckind.as_str(), "reconcile" | "caller_observation") {
+                cpayload.get("reviewed_receipt_id").and_then(Value::as_str)
+            } else {
+                None
+            };
+            let Some(pid) = next_parent else {
+                break;
+            };
+            cur_id = pid;
+        }
+        for (rid, rkind, rpayload, _) in &parsed {
+            if !connected_ids.contains(rid.as_str())
+                && (rpayload.get("effects_settled") == Some(&Value::Bool(true))
+                    || rkind == "caller_observation")
+            {
+                return Err(PgError::PreconditionsChanged);
+            }
         }
     }
     if let Some(reviewed_id) = attested_review_id
@@ -434,6 +652,9 @@ pub(super) async fn apply(
             return Err(PgError::PreconditionsChanged);
         }
     }
+    let paths: Vec<String> = serde_json::from_value(r.get("declared_scope_json"))
+        .map_err(|_| PgError::SourceDivergence)?;
+    let claim_id: Option<String> = r.get("claim_id");
     let mut clear = false;
     if let Action::Reconcile(a) = &action {
         let w = tx
@@ -450,23 +671,37 @@ pub(super) async fn apply(
         {
             return Err(PgError::PreconditionsChanged);
         }
-        validate_retained_receipts_for_recovery(tx, tenant, project, id, ev, false, None).await?;
+        validate_retained_receipts_for_recovery(
+            tx,
+            tenant,
+            project,
+            &r,
+            id,
+            ev,
+            contract,
+            &paths,
+            claim_id.as_deref(),
+            false,
+            None,
+        )
+        .await?;
         clear = a.clear_recovery_block;
     } else if let Action::Attest(a) = &action {
         validate_retained_receipts_for_recovery(
             tx,
             tenant,
             project,
+            &r,
             id,
             ev,
+            contract,
+            &paths,
+            claim_id.as_deref(),
             true,
             a.reviewed_receipt_id.as_deref(),
         )
         .await?;
     }
-    let paths: Vec<String> = serde_json::from_value(r.get("declared_scope_json"))
-        .map_err(|_| PgError::SourceDivergence)?;
-    let claim_id: Option<String> = r.get("claim_id");
     let exceeded = observed_paths_exceed_effective_scope(
         tx,
         tenant,
@@ -509,12 +744,25 @@ pub(super) async fn apply(
     } else {
         false
     };
+    let work_currently_blocked: bool = r.get("recovery_blocked");
+    let leaves_mandatory_block = work_currently_blocked && !(clear || controlled_clear);
+    let min_remaining_slots = if !reconcile && !settled {
+        // An unsettled trusted_executor attestation sets work_runtime.recovery_blocked = true
+        // without establishing a controlled caller_observation clearance cause, so a follow-up
+        // trusted_executor settlement attestation plus a final operator clearance reconcile
+        // require two subsequent representable receipt versions (ev + 1 and ev + 2).
+        2
+    } else if !settled || leaves_mandatory_block {
+        1
+    } else {
+        0
+    };
+    if ev > super::settlement::MAX_RECEIPT_VERSION - min_remaining_slots {
+        return Err(PgError::PreconditionsChanged);
+    }
     let next = if settled {
         facts.outcome.as_str()
     } else {
-        if ev >= super::settlement::MAX_RECEIPT_VERSION {
-            return Err(PgError::PreconditionsChanged);
-        }
         "unknown"
     };
     let stale_fence_recovery =
