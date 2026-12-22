@@ -609,6 +609,21 @@ pub(crate) async fn validate_committed_receipt_in_tx(
     // interval, both the prior activation and active project for the open tail,
     // the successor's predecessor before the first activation, or the active
     // project when no activation events exist.
+    let same_rev_activation: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                 SELECT 1 FROM awr_team.events
+                 WHERE tenant_id=$1 AND project_id=$2
+                   AND event_type='source.activated'
+                   AND project_revision = $3
+             )",
+            &[&tenant, &project, &committed_rev],
+        )
+        .await?
+        .get(0);
+    if same_rev_activation {
+        return Err(PgError::SourceDivergence);
+    }
     let prior_activation = tx
         .query_opt(
             "SELECT CASE WHEN jsonb_typeof(payload_json->'snapshot_id')='string'
@@ -652,7 +667,7 @@ pub(crate) async fn validate_committed_receipt_in_tx(
     }
     let audit_rows = tx
         .query(
-            "SELECT id, action, result, work_id, source_version, digest, summary_json::text
+            "SELECT id, action, result, work_id, source_version, target_id, digest, summary_json::text
              FROM awr_team.ops_audit_records
              WHERE tenant_id=$1 AND project_id=$2
                AND category='delivery'
@@ -677,8 +692,9 @@ pub(crate) async fn validate_committed_receipt_in_tx(
     let audit_result: String = audit_row.get(2);
     let audit_work: Option<String> = audit_row.get(3);
     let audit_source_version: Option<String> = audit_row.get(4);
-    let audit_digest: Option<String> = audit_row.get(5);
-    let audit_summary_text: String = audit_row.get(6);
+    let audit_target_id: Option<String> = audit_row.get(5);
+    let audit_digest: Option<String> = audit_row.get(6);
+    let audit_summary_text: String = audit_row.get(7);
     let mut audit_summary: Value =
         serde_json::from_str(&audit_summary_text).map_err(|_| PgError::SourceDivergence)?;
     let Some(audit_summary_obj) = audit_summary.as_object_mut() else {
@@ -776,7 +792,21 @@ pub(crate) async fn validate_committed_receipt_in_tx(
     if receipt_identity != event_identity || audit_identity != event_identity {
         return Err(PgError::SourceDivergence);
     }
-    if receipt_op == "delivery.facts.ingest" {
+    let expected_audit_target = ev_payload
+        .get("candidate_digest")
+        .or_else(|| ev_payload.get("inspection_id"))
+        .or_else(|| ev_payload.get("connector_id"))
+        .or_else(|| ev_payload.get("template_id"))
+        .or_else(|| {
+            ev_payload
+                .get("observation_receipt")
+                .and_then(|r| r.get("receipt_id"))
+        })
+        .and_then(Value::as_str);
+    if audit_target_id.as_deref() != expected_audit_target {
+        return Err(PgError::SourceDivergence);
+    }
+    if receipt_op == "delivery.facts.ingest" && expected_op.is_some() {
         let (Some(rd_obj), Some(ev_obj), Some(au_obj)) = (
             receipt_data.as_object(),
             ev_payload.as_object(),
@@ -786,6 +816,45 @@ pub(crate) async fn validate_committed_receipt_in_tx(
         };
         if rd_obj.len() != 2 || ev_obj.len() != 2 || au_obj.len() != 2 {
             return Err(PgError::SourceDivergence);
+        }
+        let ev_digest = crate::digest_of(&ev_payload);
+        let rc_digest = crate::digest_of(receipt_data);
+        if audit_digest.as_deref() != Some(ev_digest.as_str())
+            && audit_digest.as_deref() != Some(rc_digest.as_str())
+        {
+            return Err(PgError::SourceDivergence);
+        }
+        let (Some(r_obs_raw), Some(e_obs_raw), Some(a_obs_raw)) = (
+            receipt_data
+                .get("observation_receipt")
+                .and_then(Value::as_object),
+            ev_payload
+                .get("observation_receipt")
+                .and_then(Value::as_object),
+            audit_summary
+                .get("observation_receipt")
+                .and_then(Value::as_object),
+        ) else {
+            return Err(PgError::SourceDivergence);
+        };
+        for k in [
+            "event_id",
+            "input_digest",
+            "notification_id",
+            "candidate_digest",
+        ] {
+            let Some(av) = a_obs_raw
+                .get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Err(PgError::SourceDivergence);
+            };
+            let matches_r = r_obs_raw.get(k).and_then(Value::as_str) == Some(av);
+            let matches_e = e_obs_raw.get(k).and_then(Value::as_str) == Some(av);
+            if !matches_r && !matches_e {
+                return Err(PgError::SourceDivergence);
+            }
         }
         let strip_r25_compat = |val: &Value| -> Option<Value> {
             let mut cloned = val.get("observation_receipt")?.clone();
@@ -861,6 +930,7 @@ pub(super) async fn finish(
     let next = auth
         .revision
         .checked_add(1)
+        .filter(|&v| v <= crate::workstream_command::executions::settlement::MAX_RECEIPT_VERSION)
         .ok_or(PgError::PreconditionsChanged)?;
     tx.execute(
         "UPDATE awr_team.projects SET project_revision=$3 WHERE tenant_id=$1 AND id=$2",

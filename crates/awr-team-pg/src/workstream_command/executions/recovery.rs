@@ -160,6 +160,8 @@ async fn validate_retained_receipts_for_recovery(
     project: &str,
     execution_id: &str,
     current_version: i64,
+    allow_extra_caller_prev_link: bool,
+    attested_review_id: Option<&str>,
 ) -> PgResult<()> {
     let rows = tx
         .query(
@@ -179,8 +181,10 @@ async fn validate_retained_receipts_for_recovery(
         let rtext: String = row.get(3);
         let rpayload: Value =
             serde_json::from_str(&rtext).map_err(|_| PgError::PreconditionsChanged)?;
+        let check_digest = !(allow_extra_caller_prev_link && rkind == "caller_asserted");
         if !rpayload.is_object()
-            || awr_team::request_hash(&rpayload).ok().as_deref() != Some(rdigest.as_str())
+            || (check_digest
+                && awr_team::request_hash(&rpayload).ok().as_deref() != Some(rdigest.as_str()))
         {
             return Err(PgError::PreconditionsChanged);
         }
@@ -195,12 +199,27 @@ async fn validate_retained_receipts_for_recovery(
         if !all_versions.insert(rv) {
             return Err(PgError::PreconditionsChanged);
         }
-        if rkind != "trusted_executor"
+        let extra_prev_disallowed = rkind != "trusted_executor"
+            && !(allow_extra_caller_prev_link && rkind == "caller_observation");
+        if extra_prev_disallowed
             && !rpayload
                 .get("previous_receipt_id")
                 .is_none_or(Value::is_null)
         {
             return Err(PgError::PreconditionsChanged);
+        }
+        if matches!(rkind.as_str(), "reconcile" | "trusted_executor") {
+            let stop_ok = match rpayload.get("executor_stopped") {
+                None => true,
+                Some(Value::Bool(false)) => {
+                    rpayload.get("effects_settled") != Some(&Value::Bool(true))
+                }
+                Some(Value::Bool(true)) => true,
+                Some(_) => false,
+            };
+            if !stop_ok {
+                return Err(PgError::PreconditionsChanged);
+            }
         }
         versions_by_id.insert(rid.clone(), rv);
         parsed.push((rid, rkind, rpayload, rv));
@@ -277,6 +296,11 @@ async fn validate_retained_receipts_for_recovery(
             }
             _ => return Err(PgError::PreconditionsChanged),
         }
+    }
+    if let Some(reviewed_id) = attested_review_id
+        && !versions_by_id.contains_key(reviewed_id)
+    {
+        return Err(PgError::PreconditionsChanged);
     }
     Ok(())
 }
@@ -426,28 +450,19 @@ pub(super) async fn apply(
         {
             return Err(PgError::PreconditionsChanged);
         }
-        validate_retained_receipts_for_recovery(tx, tenant, project, id, ev).await?;
+        validate_retained_receipts_for_recovery(tx, tenant, project, id, ev, false, None).await?;
         clear = a.clear_recovery_block;
-    } else if let Action::Attest(a) = &action
-        && let Some(reviewed_id) = a.reviewed_receipt_id.as_deref()
-    {
-        let reviewed_exists: bool = tx
-            .query_one(
-                "SELECT EXISTS(
-                     SELECT 1 FROM awr_team.execution_receipts
-                     WHERE tenant_id=$1 AND project_id=$2 AND execution_id=$3 AND id=$4
-                       AND jsonb_typeof(payload_json->'execution_version') = 'string'
-                       AND payload_json->>'execution_version' ~ '^[1-9][0-9]{0,17}$'
-                       AND (payload_json->>'execution_version')::bigint >= 2
-                       AND (payload_json->>'execution_version')::bigint < $5
-                 )",
-                &[&tenant, &project, &id, &reviewed_id, &ev],
-            )
-            .await?
-            .get(0);
-        if !reviewed_exists {
-            return Err(PgError::PreconditionsChanged);
-        }
+    } else if let Action::Attest(a) = &action {
+        validate_retained_receipts_for_recovery(
+            tx,
+            tenant,
+            project,
+            id,
+            ev,
+            true,
+            a.reviewed_receipt_id.as_deref(),
+        )
+        .await?;
     }
     let paths: Vec<String> = serde_json::from_value(r.get("declared_scope_json"))
         .map_err(|_| PgError::SourceDivergence)?;
