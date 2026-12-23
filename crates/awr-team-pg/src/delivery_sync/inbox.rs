@@ -411,6 +411,13 @@ pub(crate) async fn validate_inbox_receipt_batch_in_tx(
              FROM awr_team.delivery_sync_requests
              WHERE tenant_id=$1 AND project_id=$2
                AND jsonb_typeof(result_json)='object'
+               AND jsonb_typeof(result_json->'protocol')='string'
+               AND result_json->>'protocol'='awr-delivery-sync-v1'
+               AND jsonb_typeof(result_json->'state_basis')='string'
+               AND result_json->>'state_basis'='at_commit'
+               AND result_json->'source_synchronized'='false'::jsonb
+               AND result_json->'acceptance_ready'='false'::jsonb
+               AND result_json->'execution_authorized'='false'::jsonb
                AND jsonb_typeof(result_json->'op')='string'
                AND result_json->>'op'='delivery.facts.ingest'
                AND result_json->'replayed'='false'::jsonb

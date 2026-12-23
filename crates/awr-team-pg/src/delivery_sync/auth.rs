@@ -524,42 +524,76 @@ async fn source_snapshot_valid_at_revision(
     if same_rev_activation {
         return Ok(false);
     }
-    let prior_activation = tx
-        .query_opt(
-            "SELECT CASE WHEN jsonb_typeof(payload_json->'snapshot_id')='string'
+    let prior_rows = tx
+        .query(
+            "SELECT event_index,
+                    CASE WHEN jsonb_typeof(payload_json->'snapshot_id')='string'
                          THEN payload_json->>'snapshot_id' ELSE NULL END
              FROM awr_team.events
              WHERE tenant_id=$1 AND project_id=$2
                AND event_type='source.activated'
-               AND project_revision < $3
-             ORDER BY project_revision DESC, event_index DESC
-             LIMIT 1",
+               AND project_revision = (
+                   SELECT MAX(project_revision)
+                   FROM awr_team.events
+                   WHERE tenant_id=$1 AND project_id=$2
+                     AND event_type='source.activated'
+                     AND project_revision < $3
+               )
+             LIMIT 2",
             &[&tenant, &project, &committed_rev],
         )
         .await?;
-    let next_activation = tx
-        .query_opt(
-            "SELECT CASE WHEN jsonb_typeof(payload_json->'previous_snapshot_id')='string'
+    if prior_rows.len() > 1 {
+        return Ok(false);
+    }
+    let prior_activation = match prior_rows.first() {
+        Some(row) => {
+            if row.get::<_, i32>(0) != 0 {
+                return Ok(false);
+            }
+            Some(row.get::<_, Option<String>>(1))
+        }
+        None => None,
+    };
+    let next_rows = tx
+        .query(
+            "SELECT event_index,
+                    CASE WHEN jsonb_typeof(payload_json->'previous_snapshot_id')='string'
                          THEN payload_json->>'previous_snapshot_id' ELSE NULL END
              FROM awr_team.events
              WHERE tenant_id=$1 AND project_id=$2
                AND event_type='source.activated'
-               AND project_revision > $3
-             ORDER BY project_revision ASC, event_index ASC
-             LIMIT 1",
+               AND project_revision = (
+                   SELECT MIN(project_revision)
+                   FROM awr_team.events
+                   WHERE tenant_id=$1 AND project_id=$2
+                     AND event_type='source.activated'
+                     AND project_revision > $3
+               )
+             LIMIT 2",
             &[&tenant, &project, &committed_rev],
         )
         .await?;
+    if next_rows.len() > 1 {
+        return Ok(false);
+    }
+    let next_activation = match next_rows.first() {
+        Some(row) => {
+            if row.get::<_, i32>(0) != 0 {
+                return Ok(false);
+            }
+            Some(row.get::<_, Option<String>>(1))
+        }
+        None => None,
+    };
     let snapshot_active_at_commit = match (prior_activation, next_activation) {
         (Some(prior), Some(next)) => {
-            prior.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
-                && next.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
+            prior.as_deref() == Some(receipt_snapshot) && next.as_deref() == Some(receipt_snapshot)
         }
         (Some(prior), None) => {
-            prior.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot)
-                && receipt_snapshot == active_snapshot
+            prior.as_deref() == Some(receipt_snapshot) && receipt_snapshot == active_snapshot
         }
-        (None, Some(next)) => next.get::<_, Option<String>>(0).as_deref() == Some(receipt_snapshot),
+        (None, Some(next)) => next.as_deref() == Some(receipt_snapshot),
         (None, None) => receipt_snapshot == active_snapshot,
     };
     if !snapshot_active_at_commit {

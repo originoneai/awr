@@ -852,3 +852,167 @@ async fn denied_scope_management_resource_provenance_and_large_payloads_leave_no
         tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
     );
 }
+
+#[tokio::test]
+async fn originating_journal_non_authorizing_envelope_and_same_revision_activation_parity() {
+    let f = setup_sync().await;
+    let reserved = f.reserve("env-check").await;
+    let orig_req = f.ingest(&reserved, "orig-ev");
+    let orig_receipt = f
+        .store
+        .ingest_facts(TENANT, PROJECT, A, orig_req.clone())
+        .await
+        .unwrap();
+    let orig_req_id = orig_req.request_id.clone();
+
+    let mut fresh_req = orig_req.clone();
+    fresh_req.request_id = "fresh-event-replay-envelope".into();
+    assert!(
+        f.store
+            .ingest_facts(TENANT, PROJECT, A, fresh_req.clone())
+            .await
+            .is_ok()
+    );
+
+    // 1. Mutating any top-level non-authorizing envelope field on the originating
+    // delivery_sync_requests row must reject both exact replay and new-key event replay.
+    for (field, bad_val) in [
+        ("protocol", json!("obsolete")),
+        ("state_basis", json!("live")),
+        ("source_synchronized", json!(true)),
+        ("acceptance_ready", json!(true)),
+        ("execution_authorized", json!(true)),
+    ] {
+        let mut tampered = orig_receipt.clone();
+        tampered[field] = bad_val;
+        f.admin
+            .execute(
+                "UPDATE awr_team.delivery_sync_requests SET result_json=$1
+                 WHERE tenant_id=$2 AND project_id=$3 AND request_id=$4",
+                &[&tampered, &TENANT, &PROJECT, &orig_req_id],
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                f.store
+                    .ingest_facts(TENANT, PROJECT, A, orig_req.clone())
+                    .await,
+                Err(PgError::SourceDivergence)
+            ),
+            "exact replay should reject tampered {field}"
+        );
+        let mut new_ev = orig_req.clone();
+        new_ev.request_id = format!("fresh-replay-tampered-{field}");
+        assert!(
+            matches!(
+                f.store.ingest_facts(TENANT, PROJECT, A, new_ev).await,
+                Err(PgError::SourceDivergence)
+            ),
+            "event replay should reject tampered {field}"
+        );
+        f.admin
+            .execute(
+                "UPDATE awr_team.delivery_sync_requests SET result_json=$1
+                 WHERE tenant_id=$2 AND project_id=$3 AND request_id=$4",
+                &[&orig_receipt, &TENANT, &PROJECT, &orig_req_id],
+            )
+            .await
+            .unwrap();
+    }
+
+    // 2. A contradictory second source.activated event at the same prior project_revision
+    // must never mask a conflicting event_index=0 activation.
+    let committed_rev: i64 = orig_receipt["committed_project_revision"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let existing_prior = f
+        .admin
+        .query_opt(
+            "SELECT id, project_revision, payload_json
+             FROM awr_team.events
+             WHERE tenant_id=$1 AND project_id=$2
+               AND event_type='source.activated'
+               AND project_revision < $3
+             ORDER BY project_revision DESC LIMIT 1",
+            &[&TENANT, &PROJECT, &committed_rev],
+        )
+        .await
+        .unwrap();
+    let (ev_id, ev_rev, orig_payload, seeded_prior) = match existing_prior {
+        Some(row) => (row.get::<_, String>(0), row.get::<_, i64>(1), row.get::<_, Value>(2), false),
+        None => {
+            let act_rev = 1i64;
+            assert!(act_rev < committed_rev);
+            let payload = json!({"snapshot_id": f.set.source_snapshot_id});
+            f.admin
+                .execute(
+                    "INSERT INTO awr_team.events
+                     (id, tenant_id, project_id, project_revision, event_index, event_type, actor_id, payload_json)
+                     VALUES('seeded-prior-act', $1, $2, $3, 0, 'source.activated', 'supervisor', $4)",
+                    &[&TENANT, &PROJECT, &act_rev, &payload],
+                )
+                .await
+                .unwrap();
+            ("seeded-prior-act".to_owned(), act_rev, payload, true)
+        }
+    };
+    let mut wrong_payload = orig_payload.clone();
+    wrong_payload["snapshot_id"] = json!("different-published-source");
+    f.admin
+        .execute(
+            "UPDATE awr_team.events SET payload_json=$1 WHERE id=$2",
+            &[&wrong_payload, &ev_id],
+        )
+        .await
+        .unwrap();
+    f.admin
+        .execute(
+            "INSERT INTO awr_team.events
+             (id, tenant_id, project_id, project_revision, event_index, event_type, actor_id, payload_json)
+             VALUES('dup-same-rev-act', $1, $2, $3, 17, 'source.activated', 'supervisor', $4)",
+            &[&TENANT, &PROJECT, &ev_rev, &orig_payload],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.store
+            .ingest_facts(TENANT, PROJECT, A, orig_req.clone())
+            .await,
+        Err(PgError::SourceDivergence)
+    ));
+    let mut amb_ev = orig_req.clone();
+    amb_ev.request_id = "fresh-replay-ambiguous-activation".into();
+    assert!(matches!(
+        f.store.ingest_facts(TENANT, PROJECT, A, amb_ev).await,
+        Err(PgError::SourceDivergence)
+    ));
+    f.admin
+        .execute("DELETE FROM awr_team.events WHERE id='dup-same-rev-act'", &[])
+        .await
+        .unwrap();
+    if seeded_prior {
+        f.admin
+            .execute("DELETE FROM awr_team.events WHERE id=$1", &[&ev_id])
+            .await
+            .unwrap();
+    } else {
+        f.admin
+            .execute(
+                "UPDATE awr_team.events SET payload_json=$1 WHERE id=$2",
+                &[&orig_payload, &ev_id],
+            )
+            .await
+            .unwrap();
+    }
+    let mut restored_ev = orig_req.clone();
+    restored_ev.request_id = "fresh-replay-restored-activation".into();
+    assert!(
+        f.store
+            .ingest_facts(TENANT, PROJECT, A, restored_ev)
+            .await
+            .is_ok()
+    );
+}
