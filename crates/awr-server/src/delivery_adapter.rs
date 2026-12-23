@@ -1,16 +1,29 @@
 //! Optional provider adapters. Observation is neither approval nor completion.
 mod git_process;
+pub mod gitea;
+mod gitea_http;
+mod gitea_poll;
 pub mod github;
 mod github_current;
 mod github_http;
 pub mod github_integration;
 mod github_poll;
 mod github_receive;
+pub mod gitlab;
+mod gitlab_http;
+mod gitlab_poll;
 pub mod local_git;
 pub mod local_git_integration;
 mod local_git_poll;
 pub mod trait_adapter;
+mod tree_proof;
 
+pub use gitea::{
+    GiteaAdapter, GiteaCheckMapping, GiteaCheckObservation, GiteaConfig, GiteaError,
+    GiteaPullObservation, GiteaReport, GiteaReviewSummary, GiteaSnapshot,
+};
+pub use gitea_http::{GiteaResponse, GiteaTransport};
+pub use gitea_poll::GiteaPollRequest;
 pub use github::{
     GitHubAdapter, GitHubCheckMapping, GitHubConfig, GitHubError, GitHubReport, GitHubSnapshot,
 };
@@ -21,6 +34,13 @@ pub use github_integration::{
 };
 pub use github_poll::GitHubPollRequest;
 pub use github_receive::{GitHubReceiveMethod, GitHubReceiveResponse, GitHubReceiveTransport};
+pub use gitlab::{
+    GitLabAdapter, GitLabApprovalObservation, GitLabAuthScheme, GitLabCheckKind,
+    GitLabCheckMapping, GitLabCheckObservation, GitLabConfig, GitLabError,
+    GitLabMergeRequestObservation, GitLabReport, GitLabSnapshot,
+};
+pub use gitlab_http::{GitLabResponse, GitLabTransport};
+pub use gitlab_poll::GitLabPollRequest;
 pub use local_git::{LocalGitAdapter, LocalGitConfig, LocalGitReport, LocalGitSnapshot};
 pub use local_git_integration::{
     LocalGitIntegrationConfig, LocalGitIntegrationPollRequest, LocalGitIntegrationReport,
@@ -28,7 +48,8 @@ pub use local_git_integration::{
 };
 pub use trait_adapter::{
     AdapterContentRequest, AdapterFuture, AdapterInspectRequest, AdapterObservationBatch,
-    AdapterRefreshTrigger, DeliveryAdapter, DeliveryAdapterError,
+    AdapterRefreshTrigger, AdapterReleaseObservation, AdapterReleaseRequest,
+    AdapterRollbackObservation, DeliveryAdapter, DeliveryAdapterError,
 };
 
 use awr_team_pg::{
