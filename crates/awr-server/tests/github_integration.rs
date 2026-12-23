@@ -19,7 +19,7 @@ async fn actual_git_tree_rewrites_are_read_only_and_include_nonmanifest_paths_an
                 .commit("outside.txt", b"not in the selected manifest\n"),
             "mode" => {
                 f.repo
-                    .git(&["update-index", "--chmod=+x", "deliverable.txt"]);
+                    .git(&["update-index", "--chmod=+x", "src/api/result.json"]);
                 f.repo.git(&["commit", "-m", "Change fixture mode"]);
             }
             _ => {}

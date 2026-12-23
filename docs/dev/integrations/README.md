@@ -115,6 +115,9 @@ Cursor MCP merge paths are an [L1 note](cursor.md).
 | --- | --- |
 | Delegation ∩ execution auth (TMCP-030) | [delegation-execution-auth.md](delegation-execution-auth.md) |
 | PR delivery ∩ review/complete (TMCP-031) | [pr-delivery-review.md](pr-delivery-review.md) |
+| GitHub delivery adapter | [github-delivery.md](github-delivery.md) |
+| GitLab delivery adapter | [gitlab-delivery.md](gitlab-delivery.md) |
+| Gitea / Forgejo delivery adapter | [gitea-delivery.md](gitea-delivery.md) |
 | Independent deploy + member handoff (TMCP-041) | [team-deploy-pack.md](../reference/team-deploy-pack.md) |
 | Team MCP · Codex `codex_cli` (TMCP-041) | [team-mcp-codex-cli.md](team-mcp-codex-cli.md) |
 | Team MCP · Claude Code `claude_code` (TMCP-041) | [team-mcp-claude-code.md](team-mcp-claude-code.md) |
