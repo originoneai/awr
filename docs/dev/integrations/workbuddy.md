@@ -27,8 +27,7 @@ merge-path and activation mistakes that L0 cannot name:
   from `tools/list` must call a domain tool, not assume a flat
   `awr_project_status`
 
-Do not copy the L0 tutorial here. Do not add `--client workbuddy`. Do not run
-`awr client install` for this host.
+Do not copy the L0 tutorial here. Use `awr client install --client workbuddy` for project-local `.workbuddy/hooks.json` and `awr client mcp-config --client workbuddy` to preview the user-scope `~/.workbuddy/mcp.json` entry.
 
 ## MCP merge path
 
@@ -105,6 +104,19 @@ awrj client bind --client generic --external-session "$AWR_EXTERNAL" \
 active on that work item (`session start --work … --claim`). `--client
 workbuddy` is an unknown value and is rejected; `awr client install --client
 workbuddy` returns `Unsupported`.
+
+## L2 lifecycle hooks and MCP helper
+
+AWR supports project-local WorkBuddy/CodeBuddy lifecycle hooks in `.workbuddy/hooks.json` (`SessionStart`, `PreCompact`, `PostCompact`, `Stop`, `SessionEnd`, and `PreToolUse` when write gates are active):
+
+```sh
+awr client install --client workbuddy
+awr client install --client workbuddy --accept --expected-preview <PREVIEW_SHA256>
+awr client mcp-config --client workbuddy
+awr client status --client workbuddy
+```
+
+Merge the previewed MCP entry into `~/.workbuddy/mcp.json`, then click **Trust** in the WorkBuddy connector manager. Live activation stays `activation_verified: false` until a real WorkBuddy session triggers a hook receipt.
 
 ## Dated check
 

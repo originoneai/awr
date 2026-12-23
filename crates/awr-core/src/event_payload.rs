@@ -373,7 +373,17 @@ fn domain_fields(kind: &str, payload: &Value) -> Result<()> {
                 .is_some_and(|v| !v.is_empty() && v.len() <= 64 && v.iter().all(id)),
             "client" if kind == "client.gate" => matches!(
                 value.as_str(),
-                Some("codex" | "kimi" | "generic" | "claude")
+                Some(
+                    "codex"
+                        | "kimi"
+                        | "generic"
+                        | "claude"
+                        | "grok"
+                        | "zcode"
+                        | "cursor"
+                        | "trae"
+                        | "workbuddy"
+                )
             ),
             "external_session" if kind == "client.gate" => value
                 .as_str()

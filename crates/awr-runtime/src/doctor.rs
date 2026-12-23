@@ -185,7 +185,7 @@ fn inspect_host_adapters(root: &Path, report: &mut ProjectDoctorReport) {
                 .iter()
                 .any(|a| a.write_gate != "off" || a.completion_reminder);
             if enabled && !adapters.iter().any(|a| a.installed) {
-                report.findings.push(finding("host_adapter_missing", "info", "host_adapter", "project", "Hook gates are enabled; preview an adapter with awr client install --client claude or --client codex."));
+                report.findings.push(finding("host_adapter_missing", "info", "host_adapter", "project", "Hook gates are enabled; preview an adapter with awr client install --detected (or --client claude|codex|grok|zcode|kimi|cursor|trae|workbuddy)."));
             }
             for adapter in adapters.into_iter().filter(|a| a.installed) {
                 if adapter.outdated {

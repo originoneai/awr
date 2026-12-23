@@ -1,4 +1,5 @@
-//! Runtime host capability prober for coding-agent CLIs (`codex`, `claude`, `grok`, `zcode`, `kimi`, `generic`).
+//! Runtime host capability prober for coding-agent CLIs and IDEs
+//! (`codex`, `claude`, `grok`, `zcode`, `kimi`, `cursor`, `trae`, `workbuddy`, `generic`).
 //!
 //! Unknown or unverified host capabilities always default to `unsupported` / `false`.
 use serde::{Deserialize, Serialize};
@@ -80,11 +81,24 @@ impl HostCapabilityProbe {
 struct HostDescriptor {
     client: &'static str,
     display_name: &'static str,
-    binary: Option<&'static str>,
+    binaries: &'static [&'static str],
+    home_config_dirs: &'static [&'static str],
+    macos_app_bundles: &'static [&'static str],
     dialect_can_observe: bool,
     dialect_can_block_pre_write: bool,
     dialect_can_replay_recovery: bool,
     dialect_usage_visibility: CapabilityState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDetectionHint {
+    pub client: String,
+    pub display_name: String,
+    pub detected: bool,
+    pub binary_found: bool,
+    pub config_dir_found: bool,
+    pub app_bundle_found: bool,
+    pub probe: HostCapabilityProbe,
 }
 
 fn descriptor_for(client: &str) -> Option<HostDescriptor> {
@@ -92,7 +106,9 @@ fn descriptor_for(client: &str) -> Option<HostDescriptor> {
         "claude" => Some(HostDescriptor {
             client: "claude",
             display_name: "Claude Code",
-            binary: Some("claude"),
+            binaries: &["claude"],
+            home_config_dirs: &[".claude"],
+            macos_app_bundles: &[],
             dialect_can_observe: true,
             dialect_can_block_pre_write: true,
             dialect_can_replay_recovery: true,
@@ -101,7 +117,9 @@ fn descriptor_for(client: &str) -> Option<HostDescriptor> {
         "codex" => Some(HostDescriptor {
             client: "codex",
             display_name: "Codex CLI",
-            binary: Some("codex"),
+            binaries: &["codex"],
+            home_config_dirs: &[".codex"],
+            macos_app_bundles: &[],
             dialect_can_observe: true,
             // Codex legacy hook dialect continues on Ask/Deny decisions rather than hard-blocking.
             dialect_can_block_pre_write: false,
@@ -111,7 +129,9 @@ fn descriptor_for(client: &str) -> Option<HostDescriptor> {
         "grok" => Some(HostDescriptor {
             client: "grok",
             display_name: "Grok CLI",
-            binary: Some("grok"),
+            binaries: &["grok"],
+            home_config_dirs: &[".grok"],
+            macos_app_bundles: &[],
             dialect_can_observe: true,
             dialect_can_block_pre_write: true,
             dialect_can_replay_recovery: true,
@@ -120,7 +140,9 @@ fn descriptor_for(client: &str) -> Option<HostDescriptor> {
         "zcode" => Some(HostDescriptor {
             client: "zcode",
             display_name: "ZCode CLI",
-            binary: Some("zcode"),
+            binaries: &["zcode"],
+            home_config_dirs: &[".zcode"],
+            macos_app_bundles: &[],
             dialect_can_observe: true,
             dialect_can_block_pre_write: true,
             dialect_can_replay_recovery: true,
@@ -128,17 +150,55 @@ fn descriptor_for(client: &str) -> Option<HostDescriptor> {
         }),
         "kimi" => Some(HostDescriptor {
             client: "kimi",
-            display_name: "Kimi CLI",
-            binary: Some("kimi"),
+            display_name: "Kimi Code CLI",
+            binaries: &["kimi"],
+            home_config_dirs: &[".kimi-code", ".kimi"],
+            macos_app_bundles: &[],
             dialect_can_observe: true,
+            // Kimi hooks are observational; PreCompact/PreToolUse do not hard-block writes.
             dialect_can_block_pre_write: false,
+            dialect_can_replay_recovery: true,
+            dialect_usage_visibility: CapabilityState::Unsupported,
+        }),
+        "cursor" => Some(HostDescriptor {
+            client: "cursor",
+            display_name: "Cursor",
+            binaries: &["cursor"],
+            home_config_dirs: &[".cursor"],
+            macos_app_bundles: &["/Applications/Cursor.app"],
+            dialect_can_observe: true,
+            dialect_can_block_pre_write: true,
+            dialect_can_replay_recovery: true,
+            dialect_usage_visibility: CapabilityState::Unsupported,
+        }),
+        "trae" => Some(HostDescriptor {
+            client: "trae",
+            display_name: "Trae",
+            binaries: &["trae", "trae-cli"],
+            home_config_dirs: &[".trae"],
+            macos_app_bundles: &["/Applications/Trae.app", "/Applications/TRAE.app"],
+            dialect_can_observe: true,
+            dialect_can_block_pre_write: true,
+            dialect_can_replay_recovery: true,
+            dialect_usage_visibility: CapabilityState::Unsupported,
+        }),
+        "workbuddy" => Some(HostDescriptor {
+            client: "workbuddy",
+            display_name: "WorkBuddy",
+            binaries: &["workbuddy", "codebuddy"],
+            home_config_dirs: &[".workbuddy", ".codebuddy"],
+            macos_app_bundles: &["/Applications/WorkBuddy.app", "/Applications/CodeBuddy.app"],
+            dialect_can_observe: true,
+            dialect_can_block_pre_write: true,
             dialect_can_replay_recovery: true,
             dialect_usage_visibility: CapabilityState::Unsupported,
         }),
         "generic" => Some(HostDescriptor {
             client: "generic",
             display_name: "AWR CLI",
-            binary: None,
+            binaries: &[],
+            home_config_dirs: &[],
+            macos_app_bundles: &[],
             dialect_can_observe: true,
             dialect_can_block_pre_write: true,
             dialect_can_replay_recovery: true,
@@ -177,7 +237,7 @@ pub fn probe_host_capabilities_with_path(
         };
     };
 
-    let Some(bin_name) = desc.binary else {
+    if desc.binaries.is_empty() {
         // Built-in generic receiver runs inside AWR CLI itself.
         return HostCapabilityProbe {
             client: desc.client.into(),
@@ -193,13 +253,17 @@ pub fn probe_host_capabilities_with_path(
             progress_reporting: CapabilityState::Supported,
             probe_status: "builtin_generic".into(),
         };
-    };
+    }
 
-    let Some(bin_path) = find_executable(bin_name, path_override) else {
+    let found = desc
+        .binaries
+        .iter()
+        .find_map(|bin| find_executable(bin, path_override).map(|p| (*bin, p)));
+    let Some((bin_name, bin_path)) = found else {
         return HostCapabilityProbe {
             client: desc.client.into(),
             display_name: desc.display_name.into(),
-            executable: Some(bin_name.into()),
+            executable: Some(desc.binaries[0].into()),
             binary_found: false,
             detected_version: None,
             // Without an installed executable, never claim verified runtime support.
@@ -240,9 +304,63 @@ pub fn probe_host_capabilities_with_path(
 }
 
 pub fn probe_all_hosts() -> Vec<HostCapabilityProbe> {
-    ["codex", "claude", "grok", "zcode", "kimi", "generic"]
-        .into_iter()
-        .map(probe_host_capabilities)
+    [
+        "codex",
+        "claude",
+        "grok",
+        "zcode",
+        "kimi",
+        "cursor",
+        "trae",
+        "workbuddy",
+        "generic",
+    ]
+    .into_iter()
+    .map(probe_host_capabilities)
+    .collect()
+}
+
+/// Detects locally installed installable coding-agent hosts via PATH binaries,
+/// home config directories, or desktop app bundles. Does not overclaim CLI
+/// verification when only a config directory or app bundle is present.
+pub fn detect_local_hosts() -> Vec<HostDetectionHint> {
+    let path_env = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    detect_local_hosts_with(path_env.as_deref(), home.as_deref())
+}
+
+pub fn detect_local_hosts_with(
+    path_override: Option<&OsStr>,
+    home_override: Option<&Path>,
+) -> Vec<HostDetectionHint> {
+    super::installation::SUPPORTED_INSTALL_CLIENTS
+        .iter()
+        .filter_map(|client| {
+            let desc = descriptor_for(client)?;
+            let probe = probe_host_capabilities_with_path(client, path_override);
+            let config_dir_found = home_override.is_some_and(|home| {
+                desc.home_config_dirs
+                    .iter()
+                    .any(|rel| home.join(rel).is_dir())
+            });
+            let app_bundle_found = cfg!(target_os = "macos")
+                && desc
+                    .macos_app_bundles
+                    .iter()
+                    .any(|bundle| Path::new(bundle).exists());
+            let detected = probe.binary_found || config_dir_found || app_bundle_found;
+            Some(HostDetectionHint {
+                client: desc.client.into(),
+                display_name: desc.display_name.into(),
+                detected,
+                binary_found: probe.binary_found,
+                config_dir_found,
+                app_bundle_found,
+                probe,
+            })
+        })
         .collect()
 }
 
@@ -351,7 +469,16 @@ mod tests {
     #[test]
     fn unknown_and_absent_hosts_default_all_capabilities_to_unsupported() {
         let empty_path = OsStr::new("");
-        for host in ["codex", "grok", "zcode", "claude", "kimi"] {
+        for host in [
+            "codex",
+            "grok",
+            "zcode",
+            "claude",
+            "kimi",
+            "cursor",
+            "trae",
+            "workbuddy",
+        ] {
             let probe = probe_host_capabilities_with_path(host, Some(empty_path));
             assert!(!probe.binary_found, "{host}");
             assert_eq!(probe.probe_status, "binary_absent");

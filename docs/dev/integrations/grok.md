@@ -216,6 +216,19 @@ session as the `close_out` instruction of the response says); never complete wor
 status in the source, which records no receipt and releases no claim. See
 [Finish the work and end the session](session-workflow.md#finish-the-work-and-end-the-session).
 
+## L2 lifecycle hooks and MCP helper
+
+AWR supports project-local Grok CLI lifecycle hooks in `.grok/hooks.json` (`SessionStart`, `PreCompact`, `PostCompact`, `Stop`, `SessionEnd`, `Interrupt`, and `PreToolUse` when write gates are active) plus TOML MCP snippet generation:
+
+```sh
+awr client install --client grok
+awr client install --client grok --accept --expected-preview <PREVIEW_SHA256>
+awr client mcp-config --client grok
+awr client status --client grok
+```
+
+Run `/hooks-trust` in Grok CLI inside the project folder so Grok activates project hooks.
+
 ## Hooks, web connectors and verification
 
 Grok Build documents session and compact events in its hook system. Project

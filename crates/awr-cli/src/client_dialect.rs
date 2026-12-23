@@ -100,6 +100,9 @@ pub struct GenericDialect;
 pub struct ClaudeDialect;
 pub struct GrokDialect;
 pub struct ZCodeDialect;
+pub struct CursorDialect;
+pub struct TraeDialect;
+pub struct WorkBuddyDialect;
 
 pub fn dialect(client: &str) -> Result<Box<dyn HookDialect>> {
     match client {
@@ -109,8 +112,12 @@ pub fn dialect(client: &str) -> Result<Box<dyn HookDialect>> {
         "claude" => Ok(Box::new(ClaudeDialect)),
         "grok" => Ok(Box::new(GrokDialect)),
         "zcode" => Ok(Box::new(ZCodeDialect)),
+        "cursor" => Ok(Box::new(CursorDialect)),
+        "trae" => Ok(Box::new(TraeDialect)),
+        "workbuddy" => Ok(Box::new(WorkBuddyDialect)),
         _ => Err(Error::InvalidInput(
-            "client must be generic, codex, kimi, claude, grok, or zcode".into(),
+            "client must be generic, codex, kimi, claude, grok, zcode, cursor, trae, or workbuddy"
+                .into(),
         )),
     }
 }
@@ -121,14 +128,22 @@ pub fn is_write_tool_use(tool: &ToolUse, dialect_write_tools: &[&str]) -> bool {
     if dialect_write_tools.contains(&tool.name.as_str())
         || matches!(
             tool.name.as_str(),
-            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "apply_patch"
+            "Edit"
+                | "Write"
+                | "MultiEdit"
+                | "NotebookEdit"
+                | "apply_patch"
+                | "write_to_file"
+                | "replace_file_content"
+                | "edit_file"
+                | "create_file"
         )
     {
         return true;
     }
     if matches!(
         tool.name.as_str(),
-        "Bash" | "bash" | "shell" | "Shell" | "run_command"
+        "Bash" | "bash" | "shell" | "Shell" | "run_command" | "execute_command"
     ) {
         return tool
             .command
@@ -200,20 +215,25 @@ fn parse(stdin: &[u8], claude: bool) -> Result<HookEvent> {
             .map(str::to_owned)
     };
     let external = field("session_id")
+        .or_else(|| field("conversation_id"))
         .ok_or_else(|| Error::InvalidInput("client event requires session_id".into()))?;
     if external.trim().is_empty() || external.len() > 512 {
         return Err(Error::InvalidInput("invalid native session ID".into()));
     }
-    let native_event = field("hook_event_name").unwrap_or_default();
+    let native_event = field("hook_event_name")
+        .or_else(|| field("event"))
+        .unwrap_or_default();
     let event = match native_event.as_str() {
-        "SessionStart" if claude && input["source"] == "compact" => LifecycleEvent::PostCompact,
-        "SessionStart" => LifecycleEvent::SessionStart,
-        "PreCompact" => LifecycleEvent::PreCompact,
-        "PostCompact" => LifecycleEvent::PostCompact,
-        "PreToolUse" => LifecycleEvent::PreToolUse,
-        "Stop" => LifecycleEvent::Stop,
-        "SessionEnd" => LifecycleEvent::SessionEnd,
-        "Interrupt" if !claude => LifecycleEvent::Interrupt,
+        "SessionStart" | "sessionStart" if claude && input["source"] == "compact" => {
+            LifecycleEvent::PostCompact
+        }
+        "SessionStart" | "sessionStart" => LifecycleEvent::SessionStart,
+        "PreCompact" | "preCompact" => LifecycleEvent::PreCompact,
+        "PostCompact" | "postCompact" => LifecycleEvent::PostCompact,
+        "PreToolUse" | "preToolUse" => LifecycleEvent::PreToolUse,
+        "Stop" | "stop" => LifecycleEvent::Stop,
+        "SessionEnd" | "sessionEnd" => LifecycleEvent::SessionEnd,
+        "Interrupt" | "interrupt" if !claude => LifecycleEvent::Interrupt,
         _ => {
             return Err(Error::Unsupported(
                 "unsupported client lifecycle event".into(),
@@ -241,6 +261,8 @@ fn parse(stdin: &[u8], claude: bool) -> Result<HookEvent> {
             &input["tool_input"]
         } else if input.get("tool").is_some_and(Value::is_object) {
             &input["tool"]
+        } else if input.get("arguments").is_some_and(Value::is_object) {
+            &input["arguments"]
         } else {
             &input["tool_input"]
         };
@@ -251,10 +273,11 @@ fn parse(stdin: &[u8], claude: bool) -> Result<HookEvent> {
                 .as_str()
                 .map(str::to_owned)
                 .or_else(|| field("tool_name"))
+                .or_else(|| field("tool"))
         };
         name.map(|name| {
             let mut paths = Vec::new();
-            for key in ["file_path", "notebook_path", "path"] {
+            for key in ["file_path", "notebook_path", "path", "target_file"] {
                 if let Some(path) = value[key].as_str().filter(|p| !p.is_empty()) {
                     paths.push(PathBuf::from(path));
                 }
@@ -283,14 +306,24 @@ fn parse(stdin: &[u8], claude: bool) -> Result<HookEvent> {
     } else {
         None
     };
+    let cwd = field("cwd")
+        .or_else(|| {
+            input
+                .get("workspace_roots")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .map(PathBuf::from)
+        .ok_or_else(|| Error::InvalidInput("client event requires cwd".into()))?;
     // Transcript paths and assistant/tool message bodies are never opened or retained.
     Ok(HookEvent {
         native_session: external,
         event,
         native_event,
-        cwd: field("cwd")
-            .map(PathBuf::from)
-            .ok_or_else(|| Error::InvalidInput("client event requires cwd".into()))?,
+        cwd,
         model: field("model"),
         turn_id: field("turn_id"),
         trigger: field("trigger"),
@@ -382,6 +415,108 @@ macro_rules! structured_cli_dialect {
 }
 structured_cli_dialect!(GrokDialect);
 structured_cli_dialect!(ZCodeDialect);
+
+impl HookDialect for CursorDialect {
+    fn parse(&self, stdin: &[u8]) -> Result<HookEvent> {
+        parse(stdin, false)
+    }
+    fn render(&self, decision: &HookDecision, event: &HookEvent) -> Rendered {
+        let mut rendered = render_structured_decision(decision, event);
+        match (event.event, decision) {
+            (
+                LifecycleEvent::SessionStart,
+                HookDecision::Continue {
+                    context: Some(context),
+                },
+            ) => {
+                rendered.stdout["additionalContext"] = json!(context);
+            }
+            (LifecycleEvent::PreToolUse, HookDecision::Ask { reason }) => {
+                rendered.stdout["permission"] = json!("ask");
+                rendered.stdout["agentMessage"] = json!(reason);
+            }
+            (LifecycleEvent::PreToolUse, HookDecision::Deny { reason }) => {
+                rendered.stdout["permission"] = json!("deny");
+                rendered.stdout["agentMessage"] = json!(reason);
+            }
+            (LifecycleEvent::PreToolUse, HookDecision::Continue { .. }) => {
+                rendered.stdout["permission"] = json!("allow");
+            }
+            (LifecycleEvent::Stop, HookDecision::BlockStop { reason }) => {
+                rendered.stdout["agentMessage"] = json!(reason);
+            }
+            _ => {}
+        }
+        rendered
+    }
+    fn write_tools(&self) -> &'static [&'static str] {
+        &[
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit",
+            "apply_patch",
+            "edit_file",
+            "write_to_file",
+        ]
+    }
+    fn supports(&self, _: &HookDecision) -> bool {
+        true
+    }
+}
+
+fn render_ide_compatible_decision(decision: &HookDecision, event: &HookEvent) -> Rendered {
+    let mut rendered = render_structured_decision(decision, event);
+    match (event.event, decision) {
+        (
+            LifecycleEvent::PreToolUse,
+            HookDecision::Ask { reason } | HookDecision::Deny { reason },
+        ) => {
+            rendered.stdout["hookSpecificOutput"] = json!({
+                "hookEventName": "PreToolUse",
+                "permissionDecision": decision.name(),
+                "permissionDecisionReason": reason,
+            });
+        }
+        (LifecycleEvent::Stop, HookDecision::BlockStop { reason }) => {
+            rendered.stdout["decision"] = json!("block");
+            rendered.stdout["reason"] = json!(reason);
+        }
+        _ => {}
+    }
+    rendered
+}
+
+macro_rules! ide_compatible_dialect {
+    ($name:ty) => {
+        impl HookDialect for $name {
+            fn parse(&self, stdin: &[u8]) -> Result<HookEvent> {
+                parse(stdin, false)
+            }
+            fn render(&self, decision: &HookDecision, event: &HookEvent) -> Rendered {
+                render_ide_compatible_decision(decision, event)
+            }
+            fn write_tools(&self) -> &'static [&'static str] {
+                &[
+                    "Edit",
+                    "Write",
+                    "MultiEdit",
+                    "NotebookEdit",
+                    "apply_patch",
+                    "write_to_file",
+                    "replace_file_content",
+                    "edit_file",
+                    "create_file",
+                ]
+            }
+            fn supports(&self, _: &HookDecision) -> bool {
+                true
+            }
+        }
+    };
+}
+ide_compatible_dialect!(TraeDialect);
+ide_compatible_dialect!(WorkBuddyDialect);
 impl HookDialect for ClaudeDialect {
     fn parse(&self, stdin: &[u8]) -> Result<HookEvent> {
         parse(stdin, true)

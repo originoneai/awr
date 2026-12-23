@@ -12,6 +12,16 @@ use std::{
 
 pub const ADAPTER_VERSION: u64 = 1;
 pub const CLAUDE_WRITE_MATCHER: &str = "Edit|Write|MultiEdit|NotebookEdit";
+pub const SUPPORTED_INSTALL_CLIENTS: &[&str] = &[
+    "codex",
+    "claude",
+    "grok",
+    "zcode",
+    "kimi",
+    "cursor",
+    "trae",
+    "workbuddy",
+];
 
 pub fn configuration_paths(client: &str) -> Result<&'static [&'static str]> {
     match client {
@@ -19,7 +29,13 @@ pub fn configuration_paths(client: &str) -> Result<&'static [&'static str]> {
         "claude" => Ok(&[".claude/settings.local.json", ".claude/settings.json"]),
         "grok" => Ok(&[".grok/hooks.json"]),
         "zcode" => Ok(&[".zcode/hooks.json"]),
-        _ => Err(Error::Unsupported("project lifecycle installation supports codex, claude, grok, and zcode; other hosts use the generic receiver and manual checkpoints".into())),
+        "kimi" => Ok(&[".kimi-code/hooks.json"]),
+        "cursor" => Ok(&[".cursor/hooks.json"]),
+        "trae" => Ok(&[".trae/hooks.json"]),
+        "workbuddy" => Ok(&[".workbuddy/hooks.json"]),
+        _ => Err(Error::Unsupported(
+            "project lifecycle installation supports codex, claude, grok, zcode, kimi, cursor, trae, and workbuddy; other hosts use the generic receiver and manual checkpoints".into(),
+        )),
     }
 }
 
@@ -193,7 +209,7 @@ pub fn inspect_host_adapters(
     let policy = GatePolicy::load(root)?.hooks;
     let write_on = policy.write_gate != WriteGate::Off;
     let mut statuses = vec![];
-    for client in ["codex", "claude", "grok", "zcode"] {
+    for client in SUPPORTED_INSTALL_CLIENTS.iter().copied() {
         if selected.is_some_and(|selected| selected != client) {
             continue;
         }
@@ -249,9 +265,12 @@ pub fn inspect_host_adapters(
         }
         status.installed = !status.paths.is_empty();
         status.program_exists &= status.installed;
+        let has_pre_tool =
+            status.events.contains("PreToolUse") || status.events.contains("preToolUse");
+        let has_stop = status.events.contains("Stop") || status.events.contains("stop");
         status.gates_consistent &= status.installed
-            && (status.events.contains("PreToolUse") == write_on)
-            && (!policy.completion_reminder || status.events.contains("Stop"));
+            && (has_pre_tool == write_on)
+            && (!policy.completion_reminder || has_stop);
         if let Some(bytes) = read_configuration(&observation_path(root, client))? {
             let observation: HookObservation = serde_json::from_slice(&bytes)
                 .map_err(|_| Error::InvalidInput("invalid hook receiver observation".into()))?;

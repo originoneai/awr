@@ -63,19 +63,21 @@ events unreadable by older binaries; the namespaced ID avoids that. Use
 | Host | Layer | Page | What it adds beyond L0 |
 | --- | --- | --- | --- |
 | Any CLI or MCP client | L0 | [Session workflow](session-workflow.md) | Shared commands and bind rules |
-| Grok Build | L1 | [Grok note](grok.md) | Project MCP add, native `--continue` / `--resume`, dated check |
-| Kimi Code | L1 | [Kimi note](kimi.md) | `.kimi-code/mcp.json`, native session flags, dated check |
-| Codex | L1 + L2 | [Codex note and adapter](codex.md) | `.codex` grouped MCP merge, manual identity, `client install` hooks, AGENTS snippet |
-| Claude Code | L2 | [Claude Code lifecycle hooks](claude-code.md) | Project settings, install/uninstall/status; simulated events verified; native verification awaiting approval |
-| Named adapters (WS-024) | controlled | [Named agent host](named-agent-host.md) | Capability negotiation, L0 report, Codex + Claude Code, subtask parallelism |
+| Grok Build | L1 + L2 | [Grok note](grok.md) | `.grok/hooks.json` installer, `client mcp-config` TOML snippet, native `--continue` / `--resume` |
+| ZCode CLI | L1 + L2 | [ZCode note](zcode.md) | `.zcode/hooks.json` installer, `.zcode/mcp.json` merge, structured hook dialect |
+| Kimi Code | L1 + L2 | [Kimi note](kimi.md) | `.kimi-code/hooks.json` installer, `.kimi-code/mcp.json` merge with Team `?catalog=compact` |
+| Codex | L1 + L2 | [Codex note and adapter](codex.md) | `.codex/hooks.json` installer, `.codex` grouped MCP merge, AGENTS snippet |
+| Claude Code | L2 | [Claude Code lifecycle hooks](claude-code.md) | `.claude/settings.local.json` / shared settings installer, `.mcp.json` merge; simulated events verified |
+| Cursor | L1 + L2 | [Cursor note](cursor.md) | `.cursor/hooks.json` camelCase dialect installer, `.cursor/mcp.json` merge, Cloud Agent HTTPS |
+| Trae | L1 + L2 | [Trae note](trae.md) | `.trae/hooks.json` installer, `.trae/mcp.json` merge, IDE-compatible hook dialect |
+| WorkBuddy | L1 + L2 | [WorkBuddy note](workbuddy.md) | `.workbuddy/hooks.json` installer, `~/.workbuddy/mcp.json` preview, connector trust step |
+| Named adapters (WS-024) | controlled | [Named agent host](named-agent-host.md) | Capability negotiation, L0 report, 8 mainstream host adapters, subtask parallelism |
 | Claude Code (WS-024) | named | [Claude Code adapter](claude-code-agent.md) | Status/forensics; not auto-startable |
 | Team MCP · Codex (TMCP-041) | remote Team | [team-mcp-codex-cli.md](team-mcp-codex-cli.md) | HTTPS Team MCP natural workflow for `codex_cli` |
 | Team MCP · Claude Code (TMCP-041) | remote Team | [team-mcp-claude-code.md](team-mcp-claude-code.md) | HTTPS Team MCP natural workflow for `claude_code` |
 | Team Web entry (WS-044) | browser / Observer | [team-web-entry.md](team-web-entry.md) | Cookie Web entry distinct from MCP bearer; Team collaboration loop |
 | DeepSeek Harness | L1 | [DeepSeek Harness note](deepseek-harness.md) | `dsh-mcp-client` entry in `cordis.patch.yml`, scrubbed environment, `tools/list` fields, fork identity, dated check |
-| Cursor | L1 | [Cursor note](cursor.md) | `.cursor/mcp.json`, `type: stdio`, source-built grouped MCP, Cloud Agent HTTPS |
-| WorkBuddy | L1 | [WorkBuddy note](workbuddy.md) | `~/.workbuddy/mcp.json`, connector trust step, grouped MCP catalog |
-| Windsurf, … | L0 | [Session workflow](session-workflow.md) | None needed: `--client generic` with a `host:`-prefixed conversation ID |
+| Windsurf, … | L0 | [Session workflow](session-workflow.md) | `--client generic` with a `host:`-prefixed conversation ID; `awr client detect` and `awr client install --detected` discover installed hosts |
 
 Application hosts that invoke `awr` over argv follow the
 [host application contract](../reference/host-contract.md) and

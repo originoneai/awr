@@ -239,6 +239,17 @@ status in the source, which records no receipt and releases no claim. `--end-ses
 **current source tree**, not in the published 0.6.0 package. See
 [Finish the work and end the session](session-workflow.md#finish-the-work-and-end-the-session).
 
+## L2 lifecycle hooks and MCP helper
+
+AWR supports project-local Kimi Code lifecycle hooks in `.kimi-code/hooks.json` (`SessionStart`, `PreCompact`, `PostCompact`, `Stop`, `SessionEnd`) and automated `.kimi-code/mcp.json` merging (automatically appending `?catalog=compact` for Team HTTP bindings):
+
+```sh
+awr client install --client kimi
+awr client install --client kimi --accept --expected-preview <PREVIEW_SHA256>
+awr client mcp-config --client kimi --accept
+awr client status --client kimi
+```
+
 ## Hook and verification boundary
 
 Current Kimi documentation includes `SessionStart`, `SessionEnd`, `PreCompact`

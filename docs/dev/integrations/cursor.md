@@ -20,8 +20,7 @@ transport mistakes that L0 cannot name:
 - default MCP `tools/list` is **grouped**; a host that only offers listed tools
   must call domain tools, not assume flat `awr_project_status`
 
-Do not copy the L0 tutorial here. Do not add `--client cursor`. Do not run
-`awr client install` for this host.
+Do not copy the L0 tutorial here. Use `awr client install --client cursor` for `.cursor/hooks.json` and `awr client mcp-config --client cursor` for `.cursor/mcp.json`.
 
 ## MCP merge paths
 
@@ -161,6 +160,19 @@ Cursor documents `sessionStart`, `sessionEnd` and `preCompact` in
 `.cursor/hooks.json`. [Official hook docs](https://cursor.com/docs/agent/hooks).
 There is no L2 installer for that dialect. Checkpoint with L0 until a live hook
 trigger and checkpoint receipt exist.
+
+## L2 lifecycle hooks and MCP helper
+
+AWR provides project-local lifecycle hook installation for Cursor in `.cursor/hooks.json` (camelCase events `sessionStart`, `preCompact`, `stop`, `sessionEnd`, plus `preToolUse` when write gates are enabled) and project MCP merge via `awr client mcp-config`:
+
+```sh
+awr client install --client cursor
+awr client install --client cursor --accept --expected-preview <PREVIEW_SHA256>
+awr client mcp-config --client cursor --accept
+awr client status --client cursor
+```
+
+`awr client hook --client cursor` accepts Cursor's native `conversation_id`, `workspace_roots`, camelCase event names, and renders Cursor `permission` / `agentMessage` responses. Live activation stays `activation_verified: false` until a real Cursor session triggers a hook receipt.
 
 ## Dated check
 

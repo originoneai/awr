@@ -15,7 +15,7 @@ use std::{
 
 #[derive(Debug, Args)]
 pub struct Identity {
-    /// Local hook dialect for the continuity record (`generic`, `codex`, `kimi`, `claude`, `grok`, or `zcode`). This is not an authenticated MCP client principal.
+    /// Local hook dialect for the continuity record (`generic`, `codex`, `kimi`, `claude`, `grok`, `zcode`, `cursor`, `trae`, or `workbuddy`). This is not an authenticated MCP client principal.
     #[arg(long)]
     client: String,
     /// Native host conversation/session ID stored as `ClientBinding.external_session`. Use `--session` on `client bind` to attach it to an existing AWR session.
@@ -66,10 +66,21 @@ pub enum ClientCommand {
         #[arg(long, hide = true)]
         adapter_version: Option<u64>,
     },
-    /// Preview or install project-local lifecycle hooks for Claude Code or Codex.
+    /// Preview or install project-local lifecycle hooks for supported coding agents (Claude Code, Codex, Grok, ZCode, Kimi, Cursor, Trae, WorkBuddy).
     Install {
+        /// Target client dialect (`claude`, `codex`, `grok`, `zcode`, `kimi`, `cursor`, `trae`, `workbuddy`). Omit when using `--all` or `--detected`.
+        #[arg(
+            long,
+            required_unless_present_any = ["all", "detected"],
+            conflicts_with_all = ["all", "detected"]
+        )]
+        client: Option<String>,
+        /// Preview or install lifecycle hooks for all 8 supported coding-agent hosts.
+        #[arg(long, conflicts_with = "detected")]
+        all: bool,
+        /// Auto-detect locally installed coding-agent hosts and preview or install hooks for them.
         #[arg(long)]
-        client: String,
+        detected: bool,
         /// Compatibility argument; ignored by project-wide installation.
         #[arg(long)]
         work: Option<String>,
@@ -84,13 +95,31 @@ pub enum ClientCommand {
     },
     /// Preview or remove this adapter's hooks while retaining other project settings.
     Uninstall {
+        /// Target client dialect. Omit when using `--all`.
+        #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+        client: Option<String>,
+        /// Preview or remove AWR hooks across all 8 supported hosts.
         #[arg(long)]
-        client: String,
+        all: bool,
         #[arg(long)]
         accept: bool,
         #[arg(long)]
         expected_preview: Option<String>,
     },
+    /// Preview or merge project-scoped MCP server configuration for a coding-agent host.
+    McpConfig {
+        #[arg(long)]
+        client: String,
+        /// Generate Team HTTP MCP configuration using `.awr/team-binding.json`.
+        #[arg(long)]
+        team: bool,
+        #[arg(long)]
+        accept: bool,
+        #[arg(long)]
+        expected_preview: Option<String>,
+    },
+    /// Detect coding-agent hosts installed on this machine (binaries, config dirs, desktop bundles).
+    Detect,
     /// Inspect project adapters and recorded receiver observations.
     Status {
         #[arg(long)]
@@ -109,12 +138,23 @@ pub enum ClientCommand {
 }
 
 pub(crate) fn validate_identity(client: &str, external: &str) -> Result<()> {
-    if !["codex", "kimi", "generic", "claude", "grok", "zcode"].contains(&client)
+    if ![
+        "codex",
+        "kimi",
+        "generic",
+        "claude",
+        "grok",
+        "zcode",
+        "cursor",
+        "trae",
+        "workbuddy",
+    ]
+    .contains(&client)
         || external.trim().is_empty()
         || external.len() > 512
     {
         return Err(Error::InvalidInput(
-            "client must be generic, or a documented native dialect (codex, kimi, claude, grok, or zcode). Other hosts: use --client generic and prefix the conversation ID, e.g. --external-session cursor:<native-id>".into(),
+            "client must be generic, or a documented native dialect (codex, kimi, claude, grok, zcode, cursor, trae, or workbuddy). Other hosts: use --client generic and prefix the conversation ID, e.g. --external-session windsurf:<native-id>".into(),
         ));
     }
     Ok(())
@@ -386,7 +426,7 @@ fn native_hook(
         } else {
             process_hook(root, client, work, &event, dialect.as_ref())?
         };
-    if ["codex", "claude", "grok", "zcode"].contains(&client) {
+    if awr_runtime::host_adapter::installation::SUPPORTED_INSTALL_CLIENTS.contains(&client) {
         if let Err(error) = awr_runtime::host_adapter::installation::record_hook_observation(
             root,
             client,
@@ -1328,6 +1368,36 @@ fn shell_quote(s: &str) -> String {
 }
 
 pub fn run(root: &Path, checkout: &Path, command: &ClientCommand, json_output: bool) -> Result<()> {
+    if let ClientCommand::Detect = command {
+        let hosts = awr_runtime::host_adapter::detect_local_hosts();
+        let detected_clients: Vec<&str> = hosts
+            .iter()
+            .filter(|h| h.detected)
+            .map(|h| h.client.as_str())
+            .collect();
+        let payload = json!({
+            "ok": true,
+            "detected_clients": detected_clients,
+            "hosts": hosts,
+        });
+        if json_output {
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            for host in &hosts {
+                println!(
+                    "{} ({}): detected={}; binary={}; config_dir={}; app_bundle={}; version={}",
+                    host.client,
+                    host.display_name,
+                    host.detected,
+                    host.binary_found,
+                    host.config_dir_found,
+                    host.app_bundle_found,
+                    host.probe.detected_version.as_deref().unwrap_or("none"),
+                );
+            }
+        }
+        return Ok(());
+    }
     if let ClientCommand::Probe { client } = command {
         let probes = match client.as_deref() {
             Some(c) => vec![awr_runtime::host_adapter::probe_host_capabilities(c)],
@@ -1382,32 +1452,109 @@ pub fn run(root: &Path, checkout: &Path, command: &ClientCommand, json_output: b
         )?,
         ClientCommand::Install {
             client,
+            all,
+            detected,
             work,
             shared,
             accept,
             expected_preview,
-        } => crate::client_install::change(
-            &root,
-            client,
-            *shared,
-            false,
-            *accept,
-            expected_preview.as_deref(),
-            work.is_some(),
-        )?,
+        } => {
+            if let Some(client) = client.as_deref() {
+                crate::client_install::change(
+                    &root,
+                    client,
+                    *shared,
+                    false,
+                    *accept,
+                    expected_preview.as_deref(),
+                    work.is_some(),
+                )?
+            } else if *all {
+                let targets: Vec<String> =
+                    awr_runtime::host_adapter::installation::SUPPORTED_INSTALL_CLIENTS
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect();
+                crate::client_install::change_many(
+                    &root,
+                    &targets,
+                    *shared,
+                    false,
+                    *accept,
+                    expected_preview.as_deref(),
+                    work.is_some(),
+                )?
+            } else if *detected {
+                let targets: Vec<String> = awr_runtime::host_adapter::detect_local_hosts()
+                    .into_iter()
+                    .filter(|h| h.detected)
+                    .map(|h| h.client)
+                    .collect();
+                crate::client_install::change_many(
+                    &root,
+                    &targets,
+                    *shared,
+                    false,
+                    *accept,
+                    expected_preview.as_deref(),
+                    work.is_some(),
+                )?
+            } else {
+                return Err(Error::InvalidInput(
+                    "specify --client <HOST>, --detected, or --all".into(),
+                ));
+            }
+        }
         ClientCommand::Uninstall {
             client,
+            all,
             accept,
             expected_preview,
-        } => crate::client_install::change(
+        } => {
+            if let Some(client) = client.as_deref() {
+                crate::client_install::change(
+                    &root,
+                    client,
+                    false,
+                    true,
+                    *accept,
+                    expected_preview.as_deref(),
+                    false,
+                )?
+            } else if *all {
+                let targets: Vec<String> =
+                    awr_runtime::host_adapter::installation::SUPPORTED_INSTALL_CLIENTS
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect();
+                crate::client_install::change_many(
+                    &root,
+                    &targets,
+                    false,
+                    true,
+                    *accept,
+                    expected_preview.as_deref(),
+                    false,
+                )?
+            } else {
+                return Err(Error::InvalidInput(
+                    "specify --client <HOST> or --all".into(),
+                ));
+            }
+        }
+        ClientCommand::McpConfig {
+            client,
+            team,
+            accept,
+            expected_preview,
+        } => crate::client_install::mcp_config(
             &root,
             client,
-            false,
-            true,
+            *team,
             *accept,
             expected_preview.as_deref(),
-            false,
         )?,
+        ClientCommand::Detect => unreachable!("handled before opening project"),
         ClientCommand::Status { client } => {
             return crate::client_install::status(&root, client.as_deref(), json_output);
         }

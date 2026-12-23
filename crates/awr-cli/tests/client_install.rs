@@ -368,7 +368,7 @@ fn shared_claude_settings_use_portable_project_and_program_and_track_write_gate_
 #[test]
 fn invalid_configuration_and_unsupported_clients_are_preserved_and_rejected() {
     let p = Project::new();
-    for client in ["generic", "kimi", "unknown"] {
+    for client in ["generic", "unknown"] {
         p.error(
             &["client", "install", "--client", client, "--accept"],
             "Unsupported",
@@ -538,4 +538,309 @@ fn criterion_1_supplied_fingerprint_is_checked_even_on_a_new_preview() {
         ],
         "SourceConflict",
     );
+}
+
+#[test]
+fn all_mainstream_hosts_install_observe_and_uninstall_cleanly() {
+    let p = Project::new();
+    p.gates("ask", true);
+    let cases = [
+        ("grok", ".grok/hooks.json", "SessionStart", "PreToolUse"),
+        ("zcode", ".zcode/hooks.json", "SessionStart", "PreToolUse"),
+        (
+            "kimi",
+            ".kimi-code/hooks.json",
+            "SessionStart",
+            "PreToolUse",
+        ),
+        ("cursor", ".cursor/hooks.json", "sessionStart", "preToolUse"),
+        ("trae", ".trae/hooks.json", "SessionStart", "PreToolUse"),
+        (
+            "workbuddy",
+            ".workbuddy/hooks.json",
+            "SessionStart",
+            "PreToolUse",
+        ),
+    ];
+    for (client, rel_path, start_event, tool_event) in cases {
+        let preview = p.ok(&["client", "install", "--client", client]);
+        assert_eq!(preview["installed"], false, "{client}");
+        assert!(!p.0.join(rel_path).exists(), "{client}");
+        let fp = preview["preview_fingerprint"].as_str().unwrap();
+        let installed = p.ok(&[
+            "client",
+            "install",
+            "--client",
+            client,
+            "--accept",
+            "--expected-preview",
+            fp,
+        ]);
+        assert_eq!(installed["installed"], true, "{client}");
+        let cfg = p.read(rel_path);
+        if client == "cursor" {
+            assert_eq!(cfg["version"], 1);
+        }
+        assert_eq!(commands(&cfg, start_event).len(), 1, "{client} start");
+        assert_eq!(commands(&cfg, tool_event).len(), 1, "{client} tool");
+
+        let status_before = p.status(client);
+        assert_eq!(status_before["installed"], true, "{client}");
+        assert_eq!(status_before["gates_consistent"], true, "{client}");
+        assert_eq!(status_before["activation"], "not observed", "{client}");
+
+        let payload = if client == "cursor" {
+            json!({
+                "conversation_id": "cursor-conv-1",
+                "hook_event_name": "sessionStart",
+                "workspace_roots": [p.0]
+            })
+        } else {
+            json!({
+                "session_id": format!("{client}-sess-1"),
+                "hook_event_name": "SessionStart",
+                "cwd": p.0
+            })
+        };
+        let out = decode(p.run(
+            &[
+                "client",
+                "hook",
+                "--client",
+                client,
+                "--adapter-version",
+                "1",
+            ],
+            Some(payload),
+        ));
+        assert!(
+            out["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .contains("client bind"),
+            "{client}: {out}"
+        );
+        if client == "cursor" {
+            assert!(
+                out["additionalContext"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("client bind")
+            );
+        }
+        let status_after = p.status(client);
+        assert_eq!(status_after["activation"], "observed", "{client}");
+
+        let pre_tool_payload = if client == "cursor" {
+            json!({
+                "conversation_id": "cursor-conv-1",
+                "hook_event_name": "preToolUse",
+                "workspace_roots": [p.0],
+                "tool": "Edit",
+                "arguments": {"file_path": p.0.join("src/lib.rs")}
+            })
+        } else {
+            json!({
+                "session_id": format!("{client}-sess-1"),
+                "hook_event_name": "PreToolUse",
+                "cwd": p.0,
+                "tool_name": "Write",
+                "tool_input": {"file_path": p.0.join("src/lib.rs")}
+            })
+        };
+        let gate_out = decode(p.run(
+            &[
+                "client",
+                "hook",
+                "--client",
+                client,
+                "--adapter-version",
+                "1",
+            ],
+            Some(pre_tool_payload),
+        ));
+        match client {
+            "cursor" => {
+                assert_eq!(gate_out["permission"], "ask");
+                assert!(gate_out["agentMessage"].as_str().is_some());
+            }
+            "trae" | "workbuddy" => {
+                assert_eq!(gate_out["hookSpecificOutput"]["permissionDecision"], "ask");
+                assert_eq!(gate_out["decision"], "ask");
+            }
+            "kimi" => {
+                assert_eq!(gate_out["continue"], true);
+                assert_eq!(gate_out["awr"]["unsupported_decision"], "ask");
+            }
+            _ => {
+                assert_eq!(gate_out["decision"], "ask");
+            }
+        }
+
+        let un_preview = p.ok(&["client", "uninstall", "--client", client]);
+        let un_fp = un_preview["preview_fingerprint"].as_str().unwrap();
+        p.ok(&[
+            "client",
+            "uninstall",
+            "--client",
+            client,
+            "--accept",
+            "--expected-preview",
+            un_fp,
+        ]);
+        assert_eq!(p.status(client)["installed"], false, "{client} uninstalled");
+    }
+}
+
+#[test]
+fn batch_install_all_detect_and_mcp_config_work_across_personal_and_team_projects() {
+    let p = Project::new();
+    let detect = p.ok(&["client", "detect"]);
+    assert_eq!(detect["ok"], true);
+    assert_eq!(detect["hosts"].as_array().unwrap().len(), 8);
+
+    let batch_preview = p.ok(&["client", "install", "--all"]);
+    assert_eq!(batch_preview["installed"], false);
+    assert_eq!(batch_preview["clients"].as_array().unwrap().len(), 8);
+    let batch_fp = batch_preview["preview_fingerprint"].as_str().unwrap();
+    let batch_applied = p.ok(&[
+        "client",
+        "install",
+        "--all",
+        "--accept",
+        "--expected-preview",
+        batch_fp,
+    ]);
+    assert_eq!(batch_applied["installed"], true);
+    for client in [
+        "codex",
+        "claude",
+        "grok",
+        "zcode",
+        "kimi",
+        "cursor",
+        "trae",
+        "workbuddy",
+    ] {
+        assert_eq!(p.status(client)["installed"], true, "{client}");
+    }
+
+    // Project-scoped JSON MCP config merge preserves existing entries.
+    p.write(
+        ".trae/mcp.json",
+        &json!({"mcpServers": {"other": {"type": "stdio", "command": "other-mcp"}}}),
+    );
+    let mcp_preview = p.ok(&["client", "mcp-config", "--client", "trae"]);
+    assert_eq!(mcp_preview["written"], false);
+    let mcp_fp = mcp_preview["preview_fingerprint"].as_str().unwrap();
+    let mcp_written = p.ok(&[
+        "client",
+        "mcp-config",
+        "--client",
+        "trae",
+        "--accept",
+        "--expected-preview",
+        mcp_fp,
+    ]);
+    assert_eq!(mcp_written["written"], true);
+    let trae_mcp = p.read(".trae/mcp.json");
+    assert_eq!(trae_mcp["mcpServers"]["other"]["command"], "other-mcp");
+    assert_eq!(trae_mcp["mcpServers"]["awr"]["type"], "stdio");
+
+    // Cursor omits cwd; WorkBuddy returns preview-only user-scope config; Grok returns TOML.
+    let cursor_mcp = p.ok(&["client", "mcp-config", "--client", "cursor"]);
+    assert!(
+        cursor_mcp["configuration"]["mcpServers"]["awr"]
+            .get("cwd")
+            .is_none()
+    );
+    let wb_mcp = p.ok(&["client", "mcp-config", "--client", "workbuddy"]);
+    assert_eq!(wb_mcp["writable"], false);
+    assert!(wb_mcp["note"].as_str().unwrap().contains("Trust"));
+    let grok_mcp = p.ok(&["client", "mcp-config", "--client", "grok"]);
+    assert!(
+        grok_mcp["toml_snippet"]
+            .as_str()
+            .unwrap()
+            .contains("[mcp_servers.awr]")
+    );
+
+    // Team-bound project: Kimi auto-appends ?catalog=compact and client install works without state.db.
+    let team_dir = std::env::temp_dir().join(format!("awr-team-client-{}", awr_core::Id::new()));
+    fs::create_dir_all(team_dir.join(".awr")).unwrap();
+    fs::write(
+        team_dir.join(".awr/team-binding.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "authority_mode": "team_server",
+            "tenant_id": "t-demo",
+            "project_id": "01DEMO00000000000000000000",
+            "project_key": "order-export",
+            "workstream_id": "01WS0000000000000000000000",
+            "mcp_url": "https://team.example.com/v1/projects/order-export/mcp",
+            "actor_id": "dev-a",
+            "client_id": "kimi_cli",
+            "credential_file": ".awr/team.cred"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let team_out = Command::new(env!("CARGO_BIN_EXE_awr"))
+        .args([
+            "--project",
+            team_dir.to_str().unwrap(),
+            "--json",
+            "client",
+            "mcp-config",
+            "--client",
+            "kimi",
+            "--team",
+            "--accept",
+        ])
+        .env("AWR_LOCAL_WEB", "0")
+        .output()
+        .unwrap();
+    let kimi_team = decode(team_out);
+    assert_eq!(kimi_team["mode"], "team");
+    assert_eq!(kimi_team["written"], true);
+    let kimi_url = kimi_team["configuration"]["mcpServers"]["awr_order_export"]["url"]
+        .as_str()
+        .unwrap();
+    assert!(kimi_url.ends_with("?catalog=compact"), "{kimi_url}");
+
+    let team_hook_install = Command::new(env!("CARGO_BIN_EXE_awr"))
+        .args([
+            "--project",
+            team_dir.to_str().unwrap(),
+            "--json",
+            "client",
+            "install",
+            "--client",
+            "workbuddy",
+            "--accept",
+        ])
+        .env("AWR_LOCAL_WEB", "0")
+        .output()
+        .unwrap();
+    assert_eq!(decode(team_hook_install)["installed"], true);
+    let _ = fs::remove_dir_all(&team_dir);
+
+    let un_all = p.ok(&["client", "uninstall", "--all", "--accept"]);
+    assert_eq!(un_all["uninstalled"], true);
+    for client in [
+        "codex",
+        "claude",
+        "grok",
+        "zcode",
+        "kimi",
+        "cursor",
+        "trae",
+        "workbuddy",
+    ] {
+        assert_eq!(
+            p.status(client)["installed"],
+            false,
+            "{client} after uninstall --all"
+        );
+    }
 }

@@ -103,7 +103,18 @@ impl Store {
         checkpointed: bool,
     ) -> Result<(ClientBinding, Event)> {
         awr_core::ensure_public_data(&binding)?;
-        if !["codex", "kimi", "generic", "claude"].contains(&binding.client.as_str())
+        if ![
+            "codex",
+            "kimi",
+            "generic",
+            "claude",
+            "grok",
+            "zcode",
+            "cursor",
+            "trae",
+            "workbuddy",
+        ]
+        .contains(&binding.client.as_str())
             || binding.external_session.trim().is_empty()
             || binding.external_session.len() > 512
             || binding.digest.len() > 8192
