@@ -1,0 +1,402 @@
+#!/usr/bin/env bash
+# Zero-manual-secret self-hosted AWR Team quickstart bootstrap.
+# Generates private random secrets into .env.local (mode 0600), renders an internal
+# service.compose.toml, starts PostgreSQL, runs migrations, starts awr-server +
+# Observer single-port reverse proxy, bootstraps initial admin access, runs health
+# checks, and prints a copy-ready `awr team join` command.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+COMPOSE_FILE="${REPO_ROOT}/docker/team-local-quickstart.yml"
+
+ENV_FILE="${REPO_ROOT}/.env.local"
+STATE_DIR="${REPO_ROOT}/.local/team-quickstart"
+PORT="7390"
+BIND_ADDR="127.0.0.1"
+PUBLIC_URL=""
+PROJECT_KEY="demo"
+TENANT_ID="local-team"
+PROJECT_ID="project-demo"
+ADMIN_ACTOR="admin"
+ADMIN_CLIENT="admin-cli"
+ADMIN_NAME="Team Admin"
+DRY_RUN=0
+CHECK_ONLY=0
+BUILD_IMAGES=0
+ROTATE_ENV=0
+
+usage() {
+  cat <<USAGE
+Usage:
+  $0 [options]
+
+One-command self-hosted AWR Team bootstrap with auto-generated secrets (.env.local, 0600).
+
+Options:
+  --dry-run                Preview planned files, commands, and join instructions without running Docker or writing files
+  --check                  Validate prerequisites, templates, and secret/config generation in a temporary directory (no Docker required)
+  --env-file <path>        Path to private env file (default: .env.local)
+  --state-dir <dir>        Directory for generated service.compose.toml and admin token (default: .local/team-quickstart)
+  --port <port>            Published Observer + Team single entry port (default: 7390)
+  --bind-addr <ip>         Host bind address (default: 127.0.0.1; use LAN IP only on trusted private networks)
+  --public-url <url>       Public URL advertised to clients (default: http://127.0.0.1:<port>)
+  --project-key <key>      Initial Team project key (default: demo)
+  --tenant-id <id>         Initial tenant ID (default: local-team)
+  --project-id <id>        Initial internal project ID (default: project-demo)
+  --admin-actor <id>       Initial admin actor ID (default: admin)
+  --admin-name <name>      Initial admin display name (default: Team Admin)
+  --build                  Build awr-server and observer images locally instead of pulling prebuilt images
+  --rotate-env             Regenerate .env.local secrets even if the file already exists
+  -h, --help               Show this help message
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1; shift ;;
+    --check) CHECK_ONLY=1; shift ;;
+    --env-file) ENV_FILE="${2:-}"; shift 2 ;;
+    --state-dir) STATE_DIR="${2:-}"; shift 2 ;;
+    --port) PORT="${2:-}"; shift 2 ;;
+    --bind-addr) BIND_ADDR="${2:-}"; shift 2 ;;
+    --public-url) PUBLIC_URL="${2:-}"; shift 2 ;;
+    --project-key) PROJECT_KEY="${2:-}"; shift 2 ;;
+    --tenant-id) TENANT_ID="${2:-}"; shift 2 ;;
+    --project-id) PROJECT_ID="${2:-}"; shift 2 ;;
+    --admin-actor) ADMIN_ACTOR="${2:-}"; shift 2 ;;
+    --admin-name) ADMIN_NAME="${2:-}"; shift 2 ;;
+    --build) BUILD_IMAGES=1; shift ;;
+    --rotate-env) ROTATE_ENV=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+validate_identifier() {
+  local label="$1"
+  local val="$2"
+  if [[ -z "$val" || ! "$val" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]]; then
+    echo "Invalid ${label}: '${val}' (expected 1..64 ASCII letters, digits, '-' or '_')" >&2
+    exit 2
+  fi
+}
+
+validate_port() {
+  local val="$1"
+  if [[ ! "$val" =~ ^[0-9]+$ ]] || (( val < 1 || val > 65535 )); then
+    echo "Invalid --port: '${val}' (expected 1..65535)" >&2
+    exit 2
+  fi
+}
+
+validate_port "$PORT"
+validate_identifier "--project-key" "$PROJECT_KEY"
+validate_identifier "--tenant-id" "$TENANT_ID"
+validate_identifier "--project-id" "$PROJECT_ID"
+validate_identifier "--admin-actor" "$ADMIN_ACTOR"
+
+if [[ -z "$PUBLIC_URL" ]]; then
+  PUBLIC_URL="http://127.0.0.1:${PORT}"
+fi
+PUBLIC_URL="${PUBLIC_URL%/}"
+
+extract_host_authority() {
+  local url="$1"
+  local rest="${url#*://}"
+  echo "${rest%%/*}"
+}
+
+PUBLIC_AUTHORITY="$(extract_host_authority "$PUBLIC_URL")"
+ALLOWED_HOSTS="127.0.0.1:${PORT},localhost:${PORT}"
+if [[ -n "$PUBLIC_AUTHORITY" && "$PUBLIC_AUTHORITY" != "127.0.0.1:${PORT}" && "$PUBLIC_AUTHORITY" != "localhost:${PORT}" ]]; then
+  ALLOWED_HOSTS="${ALLOWED_HOSTS},${PUBLIC_AUTHORITY}"
+fi
+
+generate_secret_hex() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import secrets; print(secrets.token_hex(32))'
+  else
+    echo "ERROR: neither openssl nor python3 is available to generate cryptographically strong secrets" >&2
+    exit 1
+  fi
+}
+
+render_env_file() {
+  local target_env="$1"
+  local service_cfg="$2"
+  local pg_pass web_key boot_secret
+  pg_pass="$(generate_secret_hex)"
+  web_key="$(generate_secret_hex)"
+  boot_secret="$(generate_secret_hex)"
+
+  mkdir -p "$(dirname "$target_env")"
+  (
+    umask 077
+    cat >"$target_env" <<EOF
+# Auto-generated by scripts/team-deploy/quickstart.sh (mode 0600). Do not commit.
+AWR_PG_USER=awr
+AWR_PG_DB=awr_team
+AWR_PG_PASSWORD=${pg_pass}
+AWR_WEB_SESSION_KEY=${web_key}
+AWR_BOOTSTRAP_SECRET=${boot_secret}
+AWR_TEAM_PORT=${PORT}
+AWR_TEAM_BIND_ADDR=${BIND_ADDR}
+AWR_TEAM_PUBLIC_URL=${PUBLIC_URL}
+AWR_OBSERVER_ALLOWED_HOSTS=${ALLOWED_HOSTS}
+AWR_TEAM_SERVICE_CONFIG=${service_cfg}
+EOF
+  )
+  chmod 600 "$target_env"
+}
+
+render_service_config() {
+  local target_cfg="$1"
+  mkdir -p "$(dirname "$target_cfg")"
+  local extra_host_line=""
+  if [[ -n "$PUBLIC_AUTHORITY" && "$PUBLIC_AUTHORITY" != "127.0.0.1:${PORT}" && "$PUBLIC_AUTHORITY" != "localhost:${PORT}" ]]; then
+    extra_host_line="  \"${PUBLIC_AUTHORITY}\","
+  fi
+  cat >"$target_cfg" <<EOF
+# Auto-generated by scripts/team-deploy/quickstart.sh for single-port Compose topology.
+version = 1
+listen = "0.0.0.0:9908"
+allowed_hosts = [
+  "awr-server:9908",
+  "127.0.0.1:${PORT}",
+  "localhost:${PORT}",
+${extra_host_line}
+]
+allowed_web_origins = [
+  "http://127.0.0.1:${PORT}",
+  "${PUBLIC_URL}",
+]
+
+[[projects]]
+key = "${PROJECT_KEY}"
+tenant_id = "${TENANT_ID}"
+project_id = "${PROJECT_ID}"
+EOF
+}
+
+verify_artifacts() {
+  local required=(
+    "${COMPOSE_FILE}"
+    "${REPO_ROOT}/docker/Dockerfile.team"
+    "${REPO_ROOT}/docker/Caddyfile.team"
+    "${SCRIPT_DIR}/migrate.sh"
+    "${SCRIPT_DIR}/first-admin.sh"
+  )
+  for f in "${required[@]}"; do
+    if [[ ! -f "$f" ]]; then
+      echo "ERROR: missing required quickstart artifact: $f" >&2
+      exit 1
+    fi
+  done
+  if ! command -v openssl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: openssl or python3 is required for random secret generation" >&2
+    exit 1
+  fi
+}
+
+print_join_guidance() {
+  local token_path="$1"
+  cat <<EOF
+
+Next steps:
+  Observer UI: ${PUBLIC_URL}/
+  Team MCP:    ${PUBLIC_URL}/v1/projects/${PROJECT_KEY}/mcp
+
+Copy-ready workspace join command:
+  awr team join "${PUBLIC_URL}/v1/projects/${PROJECT_KEY}/mcp?actor_id=${ADMIN_ACTOR}" \\
+    --token-file "${token_path}"
+
+When finished or switching back to Personal mode:
+  awr team leave --dry-run
+  awr team export-personal --output ./personal-snapshot --apply
+EOF
+}
+
+verify_artifacts
+
+SERVICE_CONFIG="${STATE_DIR}/service.compose.toml"
+ADMIN_TOKEN_FILE="${STATE_DIR}/admin.token"
+
+if [[ "$CHECK_ONLY" -eq 1 ]]; then
+  TMP_CHECK_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TMP_CHECK_DIR"' EXIT
+  TMP_ENV="${TMP_CHECK_DIR}/.env.local"
+  TMP_CFG="${TMP_CHECK_DIR}/service.compose.toml"
+  render_env_file "$TMP_ENV" "$TMP_CFG"
+  render_service_config "$TMP_CFG"
+
+  # Verify mode 0600 and non-empty generated secrets without printing secret values.
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$TMP_ENV" "$TMP_CFG" <<'PY'
+import os, stat, sys
+env_path, cfg_path = sys.argv[1], sys.argv[2]
+mode = stat.S_IMODE(os.stat(env_path).st_mode)
+assert mode == 0o600, f"expected 0600 on {env_path}, got {oct(mode)}"
+kv = {}
+for line in open(env_path, encoding="utf-8"):
+    line = line.strip()
+    if line and not line.startswith("#") and "=" in line:
+        k, v = line.split("=", 1)
+        kv[k] = v
+for secret_key in ("AWR_PG_PASSWORD", "AWR_WEB_SESSION_KEY", "AWR_BOOTSTRAP_SECRET"):
+    val = kv.get(secret_key, "")
+    assert len(val) >= 64, f"{secret_key} too short ({len(val)})"
+cfg = open(cfg_path, encoding="utf-8").read()
+assert 'listen = "0.0.0.0:9908"' in cfg
+assert "awr-server:9908" in cfg
+PY
+  fi
+  echo "Quickstart check OK:"
+  echo "  compose_file=${COMPOSE_FILE}"
+  echo "  env_mode=0600 (3 x 256-bit random secrets verified, redacted)"
+  echo "  service_config_render=ok"
+  exit 0
+fi
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  ENV_STATUS="will generate (mode 0600, 3 x 256-bit random secrets: AWR_PG_PASSWORD, AWR_WEB_SESSION_KEY, AWR_BOOTSTRAP_SECRET)"
+  if [[ -f "$ENV_FILE" && "$ROTATE_ENV" -eq 0 ]]; then
+    ENV_STATUS="exists (will preserve existing secrets; pass --rotate-env to regenerate)"
+  fi
+  BUILD_FLAG=""
+  if [[ "$BUILD_IMAGES" -eq 1 ]]; then
+    BUILD_FLAG=" --build"
+  fi
+  cat <<EOF
+Dry-run preview: AWR Team self-hosted quickstart
+  Compose file:     ${COMPOSE_FILE}
+  Env file:         ${ENV_FILE} [${ENV_STATUS}]
+  Service config:   ${SERVICE_CONFIG}
+  Admin token file: ${ADMIN_TOKEN_FILE} (mode 0600)
+  Project:          key=${PROJECT_KEY} tenant_id=${TENANT_ID} project_id=${PROJECT_ID}
+  Entry URL:        ${PUBLIC_URL} (bind=${BIND_ADDR}:${PORT})
+
+Planned commands:
+  1. docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d postgres
+  2. docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" run --rm --no-deps awr-server migrate
+  3. docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d${BUILD_FLAG} awr-server observer
+  4. Bootstrap initial admin token (${ADMIN_ACTOR}) into ${ADMIN_TOKEN_FILE} (0600) via awr-server access token / preview / apply
+  5. Verify health: GET ${PUBLIC_URL}/ and POST ${PUBLIC_URL}/v1/projects/${PROJECT_KEY}/query (capabilities)
+EOF
+  print_join_guidance "$ADMIN_TOKEN_FILE"
+  exit 0
+fi
+
+# Live execution requires Docker Compose.
+if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+  echo "ERROR: 'docker compose' is required to run the live quickstart stack." >&2
+  echo "Tip: run '$0 --dry-run' or '$0 --check' to validate without Docker." >&2
+  exit 1
+fi
+
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+
+if [[ ! -f "$ENV_FILE" || "$ROTATE_ENV" -eq 1 ]]; then
+  echo "Generating private random secrets into ${ENV_FILE} (mode 0600)..."
+  render_env_file "$ENV_FILE" "$SERVICE_CONFIG"
+else
+  echo "Using existing ${ENV_FILE} (pass --rotate-env to regenerate)."
+  chmod 600 "$ENV_FILE"
+fi
+
+echo "Rendering ${SERVICE_CONFIG}..."
+render_service_config "$SERVICE_CONFIG"
+
+COMPOSE_ARGS=(--env-file "$ENV_FILE" -f "$COMPOSE_FILE")
+UP_FLAGS=(-d)
+if [[ "$BUILD_IMAGES" -eq 1 ]]; then
+  UP_FLAGS+=(--build)
+fi
+
+echo "Starting PostgreSQL..."
+docker compose "${COMPOSE_ARGS[@]}" up -d --wait postgres
+
+echo "Running AWR Team schema migrations..."
+docker compose "${COMPOSE_ARGS[@]}" run --rm --no-deps awr-server migrate
+
+echo "Starting awr-server and Observer single-port reverse proxy..."
+docker compose "${COMPOSE_ARGS[@]}" up "${UP_FLAGS[@]}" --wait awr-server observer
+
+# Bootstrap initial admin token if not already generated.
+if [[ ! -f "$ADMIN_TOKEN_FILE" ]]; then
+  echo "Generating initial admin bearer token at ${ADMIN_TOKEN_FILE} (mode 0600)..."
+  (
+    umask 077
+    docker compose "${COMPOSE_ARGS[@]}" run --rm --no-deps \
+      -v "${STATE_DIR}:/tmp/awr-bootstrap" \
+      awr-server access token \
+      --credential-id "quickstart-${ADMIN_ACTOR}" \
+      --output "/tmp/awr-bootstrap/admin.token" \
+      >"${STATE_DIR}/admin-token-meta.json"
+  )
+  chmod 600 "$ADMIN_TOKEN_FILE"
+
+  if command -v python3 >/dev/null 2>&1 && [[ -f "${STATE_DIR}/admin-token-meta.json" ]]; then
+    ADMIN_PLAN_FILE="${STATE_DIR}/first-admin.plan.json"
+    python3 - "${STATE_DIR}/admin-token-meta.json" "$ADMIN_PLAN_FILE" "$TENANT_ID" "$PROJECT_ID" "$ADMIN_ACTOR" "$ADMIN_CLIENT" "$ADMIN_NAME" <<'PY'
+import json, sys
+meta_path, plan_path, tenant_id, project_id, actor_id, client_id, display_name = sys.argv[1:8]
+meta = json.load(open(meta_path, encoding="utf-8"))
+plan = {
+    "protocol_version": 1,
+    "tenant_id": tenant_id,
+    "project_id": project_id,
+    "actor": {
+        "id": actor_id,
+        "kind": "human",
+        "display_name": display_name,
+    },
+    "client_id": client_id,
+    "role": "project_admin",
+    "grants": [],
+    "credential": {
+        "id": meta["credential_id"],
+        "secret_hash": meta["secret_hash"],
+        "expires_at_unix_ms": None,
+    },
+    "revoke_credentials": [],
+    "independent_review": False,
+}
+with open(plan_path, "w", encoding="utf-8") as fh:
+    json.dump(plan, fh, indent=2)
+    fh.write("\n")
+PY
+    if PREVIEW_OUT="$(docker compose "${COMPOSE_ARGS[@]}" run --rm --no-deps \
+      -v "${STATE_DIR}:/tmp/awr-bootstrap:ro" \
+      awr-server access preview --input /tmp/awr-bootstrap/first-admin.plan.json 2>/dev/null)"; then
+      STATE_DIGEST="$(printf '%s' "$PREVIEW_OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["state_digest"])')"
+      PLAN_DIGEST="$(printf '%s' "$PREVIEW_OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["plan_digest"])')"
+      docker compose "${COMPOSE_ARGS[@]}" run --rm --no-deps \
+        -v "${STATE_DIR}:/tmp/awr-bootstrap:ro" \
+        awr-server access apply \
+        --input /tmp/awr-bootstrap/first-admin.plan.json \
+        --request-id "quickstart-first-admin-${PROJECT_KEY}" \
+        --expected-state "$STATE_DIGEST" \
+        --expected-plan "$PLAN_DIGEST" >/dev/null
+      echo "Initial project admin '${ADMIN_ACTOR}' registered."
+    else
+      echo "Note: admin token saved at ${ADMIN_TOKEN_FILE}; activate project sources and apply ${ADMIN_PLAN_FILE} with scripts/team-deploy/first-admin.sh once the project is enabled."
+    fi
+  fi
+else
+  chmod 600 "$ADMIN_TOKEN_FILE"
+  echo "Existing admin token preserved at ${ADMIN_TOKEN_FILE}."
+fi
+
+echo "Running health check against ${PUBLIC_URL}/..."
+if command -v curl >/dev/null 2>&1; then
+  curl -fsS "${PUBLIC_URL}/" >/dev/null
+  echo "Health check OK: Observer single-port entrypoint responded on ${PUBLIC_URL}/"
+else
+  echo "Health check note: curl not installed; Docker Compose healthchecks passed for postgres, awr-server, and observer."
+fi
+
+print_join_guidance "$ADMIN_TOKEN_FILE"

@@ -215,6 +215,20 @@ pub struct RevocationPurgeReport {
     pub preserved_notes_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamLeaveCompanionReport {
+    pub profile: String,
+    pub discarded_outbox_count: usize,
+    pub ended_bindings_count: usize,
+    pub deleted_bindings_count: usize,
+    pub deleted_receipt_count: usize,
+    pub deleted_hook_events_count: usize,
+    pub deleted_meta_count: usize,
+    pub migrated_notes_count: usize,
+    pub deleted_team_notes_count: usize,
+    pub preserved_notes_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompanionClientBinding {
     pub client: String,
@@ -1361,6 +1375,155 @@ impl LocalCompanionStore {
             profile: profile.to_owned(),
             revoked_outbox_count,
             deleted_receipt_count,
+            preserved_notes_count: preserved_notes_count.max(0) as usize,
+        })
+    }
+
+    pub fn count_unscoped_notes(&self) -> Result<usize> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM companion_notes", [], |r| r.get(0))
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Cleans up local companion records for the current Team profile during `awr team leave`.
+    /// Refuses to discard unsynced/unconfirmed outbox entries unless `discard_unsynced` is true.
+    /// When `keep_local_notes` is true, Team-scoped private notes are preserved by moving them
+    /// into unscoped `companion_notes` so they remain accessible via `awr personal list`.
+    pub fn leave_team_profile(
+        &self,
+        discard_unsynced: bool,
+        keep_local_notes: bool,
+        purge_cache: bool,
+    ) -> Result<TeamLeaveCompanionReport> {
+        let profile = self.profile().to_owned();
+        let now = now_millis()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(|e| Error::Storage(e.to_string()))?;
+
+        let unsynced_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM companion_team_outbox
+                 WHERE profile = ?1
+                   AND state IN ('pending', 'in_flight', 'manual_check', 'conflict', 'expired')",
+                [&profile],
+                |r| r.get(0),
+            )
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        let unsynced_count = unsynced_count.max(0) as usize;
+        if unsynced_count > 0 && !discard_unsynced {
+            return Err(Error::RuleViolation(format!(
+                "refusing to leave Team profile with {unsynced_count} unsynced local outbox command(s); sync first or pass --discard-unsynced"
+            )));
+        }
+
+        let discarded_outbox_count = if purge_cache {
+            tx.execute(
+                "DELETE FROM companion_team_outbox WHERE profile = ?1",
+                [&profile],
+            )
+            .map_err(|e| Error::Storage(e.to_string()))?;
+            unsynced_count
+        } else if discard_unsynced && unsynced_count > 0 {
+            tx.execute(
+                "DELETE FROM companion_team_outbox
+                 WHERE profile = ?1
+                   AND state IN ('pending', 'in_flight', 'manual_check', 'conflict', 'expired')",
+                [&profile],
+            )
+            .map_err(|e| Error::Storage(e.to_string()))?
+        } else {
+            0
+        };
+
+        let (ended_bindings_count, deleted_bindings_count) = if purge_cache {
+            let deleted = tx
+                .execute(
+                    "DELETE FROM companion_team_bindings WHERE profile = ?1",
+                    [&profile],
+                )
+                .map_err(|e| Error::Storage(e.to_string()))?;
+            (0, deleted)
+        } else {
+            let ended = tx
+                .execute(
+                    "UPDATE companion_team_bindings
+                     SET status = 'ended', updated_at = ?1
+                     WHERE profile = ?2 AND status = 'active'",
+                    params![now, &profile],
+                )
+                .map_err(|e| Error::Storage(e.to_string()))?;
+            (ended, 0)
+        };
+
+        let (deleted_receipt_count, deleted_hook_events_count, deleted_meta_count) = if purge_cache
+        {
+            let receipts = tx
+                .execute(
+                    "DELETE FROM companion_team_receipts WHERE profile = ?1",
+                    [&profile],
+                )
+                .map_err(|e| Error::Storage(e.to_string()))?;
+            let hooks = tx
+                .execute(
+                    "DELETE FROM companion_team_hook_events WHERE profile = ?1",
+                    [&profile],
+                )
+                .map_err(|e| Error::Storage(e.to_string()))?;
+            let meta = tx
+                .execute(
+                    "DELETE FROM companion_team_meta WHERE profile = ?1",
+                    [&profile],
+                )
+                .map_err(|e| Error::Storage(e.to_string()))?;
+            (receipts, hooks, meta)
+        } else {
+            (0, 0, 0)
+        };
+
+        let (migrated_notes_count, deleted_team_notes_count) = if keep_local_notes {
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO companion_notes
+                     (id, work_ref, kind, title, body, status, promoted_ref, created_at, updated_at)
+                     SELECT id, work_ref, kind, title, body, status, promoted_ref, created_at, updated_at
+                     FROM companion_team_notes
+                     WHERE note_scope = ?1",
+                    [&profile],
+                )
+                .map_err(|e| Error::Storage(e.to_string()))?;
+            tx.execute(
+                "DELETE FROM companion_team_notes WHERE note_scope = ?1",
+                [&profile],
+            )
+            .map_err(|e| Error::Storage(e.to_string()))?;
+            (inserted, 0)
+        } else {
+            let deleted = tx
+                .execute(
+                    "DELETE FROM companion_team_notes WHERE note_scope = ?1",
+                    [&profile],
+                )
+                .map_err(|e| Error::Storage(e.to_string()))?;
+            (0, deleted)
+        };
+
+        let preserved_notes_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM companion_notes", [], |r| r.get(0))
+            .map_err(|e| Error::Storage(e.to_string()))?;
+
+        tx.commit().map_err(|e| Error::Storage(e.to_string()))?;
+        Ok(TeamLeaveCompanionReport {
+            profile,
+            discarded_outbox_count,
+            ended_bindings_count,
+            deleted_bindings_count,
+            deleted_receipt_count,
+            deleted_hook_events_count,
+            deleted_meta_count,
+            migrated_notes_count,
+            deleted_team_notes_count,
             preserved_notes_count: preserved_notes_count.max(0) as usize,
         })
     }
