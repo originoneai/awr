@@ -98,10 +98,27 @@ and its assets in the native payload. `awr overview` opens the local workspace;
 you can also visit its address directly after the first CLI/MCP use.
 [Observer](tools/observer/README.md) provides the source Team observation workspace.
 
-**Development on `main`:** the Team service, versioned cross-workstream delivery
-adoption and Team collaboration/review are outside this release. The
-[release notes](https://github.com/originoneai/awr/releases/tag/v0.8.1) define the
-published package boundary.
+**Development on `main` (`1.0.0-rc.1` source tree):** published npm/PyPI packages stay at
+**0.8.1** ([release notes](https://github.com/originoneai/awr/releases/tag/v0.8.1)). Source
+builds on `1.0.0-rc.1` add four major capabilities verified by automated and PostgreSQL 17
+integration suites, with live human native-client acceptance tracked separately in the
+[1.0-rc capability and verification matrix](docs/dev/reference/v1-capability-matrix.md):
+
+- **Eight coding-agent hosts out of the box:** Claude Code, Codex, Grok, ZCode, Kimi, Cursor,
+  Trae, and WorkBuddy via `awr client detect`, `awr client install --detected` / `--all`, and
+  `awr client mcp-config`.
+- **Full Personal ↔ Team lifecycle:** `awr team push`, `awr team migrate`, `awr team join`,
+  `awr team leave` (dry-run preview, unsynced outbox safety gate, local note preservation),
+  `awr team export-personal` (audited anti-split-brain Personal export with SHA-256 provenance),
+  plus private local notes (`awr personal`) and explicit promotion (`awr team promote`).
+- **One-command self-hosted Team service:** [`scripts/team-deploy/quickstart.sh`](scripts/team-deploy/quickstart.sh)
+  and [`docker/team-local-quickstart.yml`](docker/team-local-quickstart.yml) generate private
+  `0600` `.env.local` secrets, start PostgreSQL, run migrations, launch `awr-server` behind
+  Observer's single-port proxy, and print a copy-ready `awr team join` command
+  ([self-hosted quickstart](docs/dev/reference/team-self-host-quickstart.md)).
+- **Multi-agent parallel coordination, five-fact delivery, and revocable lessons:** Local Git,
+  GitHub, GitLab, and Gitea (Forgejo) delivery adapters alongside the reproducible 20-pair
+  PostgreSQL 17 lesson reuse benchmark ([`lessons-ab.md`](docs/dev/benchmarks/lessons-ab.md)).
 
 ## Quickstart
 
@@ -177,8 +194,16 @@ and acceptance criteria before starting implementation. See the
 
 ### 3. Install your agent's lifecycle hooks
 
-Use a [current source build](CONTRIBUTING.md) for these installers. From your
-initialized project directory, preview the Codex configuration:
+Use a [current source build](CONTRIBUTING.md) (`1.0.0-rc.1`) for these installers. Detect
+locally installed coding agents, preview hook adapters, or generate MCP configuration:
+
+```sh
+awr client detect
+awr client install --detected
+awr client mcp-config --client claude
+```
+
+To target one host explicitly (for example Codex), preview its configuration first:
 
 ```sh
 awr client install --client codex
@@ -192,9 +217,11 @@ awr client install --client codex --accept --expected-preview PREVIEW_SHA256
 awr client status --client codex
 ```
 
-Use `--client claude` throughout for Claude Code. Start a fresh trusted host session,
-then inspect receiver observations with `awr client status`. For the 0.8.1 packages
-or another host, use the [manual working agreement](docs/series/agents.md#hosts-without-lifecycle-hooks).
+Supported `--client` dialects are `claude`, `codex`, `grok`, `zcode`, `kimi`, `cursor`, `trae`,
+and `workbuddy` (or batch via `--detected` / `--all`). Start a fresh trusted host session,
+then inspect receiver observations with `awr client status` and probe host binaries with
+`awr client probe`. For the 0.8.1 packages or another host, use the
+[manual working agreement](docs/series/agents.md#hosts-without-lifecycle-hooks).
 
 You can inspect progress at any time with `awr status`. For the explicit
 claim → context → checkpoint workflow, see the
@@ -273,13 +300,16 @@ optional lifecycle adapters provide deeper integration where supported.
 
 | Entry point | Documentation |
 | --- | --- |
-| Any CLI/MCP-capable agent, including Claude Code | [Generic session workflow](docs/dev/integrations/session-workflow.md) |
+| Claude Code | [Hook & MCP setup](docs/dev/integrations/claude-code.md) · [Session workflow](docs/dev/integrations/session-workflow.md) |
 | Codex | [L1 host note and optional L2 adapter](docs/dev/integrations/codex.md) |
-| Cursor | [Client configuration](docs/dev/integrations/cursor.md) |
+| Grok | [Host integration note](docs/dev/integrations/grok.md) |
+| ZCode | [Host integration note](docs/dev/integrations/zcode.md) |
 | Kimi Code | [Host integration note](docs/dev/integrations/kimi.md) |
-| Grok Build | [Host integration note](docs/dev/integrations/grok.md) |
+| Cursor | [Client configuration](docs/dev/integrations/cursor.md) |
+| Trae | [Host integration note](docs/dev/integrations/trae.md) |
+| WorkBuddy | [Host integration note](docs/dev/integrations/workbuddy.md) |
 | DeepSeek Harness | [Host integration note](docs/dev/integrations/deepseek-harness.md) |
-| Application or custom harness | [Host contract](docs/dev/reference/host-contract.md) |
+| Application or custom harness | [Host contract](docs/dev/reference/host-contract.md) · [1.0-rc capability matrix](docs/dev/reference/v1-capability-matrix.md) |
 
 Hook availability and activation depend on the host. A configuration file alone
 does not prove an automatic checkpoint or handoff occurred.

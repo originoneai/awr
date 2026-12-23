@@ -2,7 +2,7 @@
 
 The open-source project delivery platform for people and AI.
 
-AWR 1.0.0-rc.1 (`1.0.0rc1` on PyPI) includes the native Rust `awr` CLI and `awr-mcp` server for stdio, shared Streamable HTTP, and Team companion workflows (`awr team status`, `awr team migrate`).
+AWR 1.0.0-rc.1 (`1.0.0rc1` on PyPI) includes the native Rust `awr` CLI and `awr-mcp` server for stdio, shared Streamable HTTP, eight coding-agent host installers (`awr client detect`, `install`, `mcp-config`), and Team lifecycle workflows (`awr team push`, `migrate`, `join`, `leave`, `export-personal`, `status`).
 It provides command-line tools; context compilation runs locally.
 
 Project Hub and Project Progress Overview are bundled with the native payload.
@@ -21,7 +21,7 @@ awr --help
 awr-mcp --help
 ```
 
-Deploying the shared Team server (`PostgreSQL` + `awr-server` + `observer`)? Use the prebuilt multi-arch Docker Hub images `originoneai/awr-server:1.0.0-rc.1` and `originoneai/awr-observer:1.0.0-rc.1` with [Team Compose deployment](https://github.com/originoneai/awr/blob/main/docs/dev/reference/team-deploy-pack.md).
+Deploying the shared Team server (`PostgreSQL` + `awr-server` + `observer`)? Start with the one-command [self-hosted quickstart](https://github.com/originoneai/awr/blob/main/docs/dev/reference/team-self-host-quickstart.md) or use the prebuilt multi-arch Docker Hub images `originoneai/awr-server:1.0.0-rc.1` and `originoneai/awr-observer:1.0.0-rc.1` with [Team Compose deployment](https://github.com/originoneai/awr/blob/main/docs/dev/reference/team-deploy-pack.md). See the [1.0-rc capability matrix](https://github.com/originoneai/awr/blob/main/docs/dev/reference/v1-capability-matrix.md).
 
 Upgrading an existing installation? Uninstall `agent-work-runtime` with the same
 package manager before installing `originoneai-awr`. Do not install both in the

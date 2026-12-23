@@ -75,8 +75,15 @@ npm 和 PyPI 安装包均内置 [Project Hub](docs/dev/reference/local-project-h
 执行 `awr overview` 即可打开；首次 CLI/MCP 使用启动服务后，也可直接访问本地地址。
 面向团队的 [Observer 观测工作区](tools/observer/README.md)仍从源码启动。
 
-**`main` 中的后续能力：** Team 服务、跨工作线版本交付采用、Team 协作与复核不在本次发行范围内。
-安装包的能力以 [0.8.1 发布说明](https://github.com/originoneai/awr/releases/tag/v0.8.1)为准。
+**`main` 中的 `1.0.0-rc.1` 源码能力：** npm 与 PyPI 已发布安装包保持在 **0.8.1**
+（以 [0.8.1 发布说明](https://github.com/originoneai/awr/releases/tag/v0.8.1) 为准）。
+当前 `1.0.0-rc.1` 源码已实现以下开箱能力，由自动化与 PostgreSQL 17 集成测试验证，
+并与真实人类原生客户端盲测验收清晰分层（详见 [1.0-rc 能力与验证边界矩阵](docs/dev/reference/v1-capability-matrix.md)）：
+
+- **8 大主流宿主开箱接入：** 支持 `Claude Code`、`Codex`、`Grok`、`ZCode`、`Kimi`、`Cursor`、`Trae`、`WorkBuddy`，提供 `awr client detect`、`awr client install --detected` / `--all` 与 `awr client mcp-config`。
+- **个人 ↔ 团队全生命周期：** 提供 `awr team push`、`awr team migrate`、`awr team join`、`awr team leave`（默认预览、离线 outbox 安全门禁、默认保留私人笔记、远端数据保持原样）与 `awr team export-personal`（防脑裂审计导出，附 SHA-256 `provenance.json`），配套本地私人笔记 `awr personal` 与显式提议 `awr team promote`。
+- **一键自托管团队服务：** 通过 [`scripts/team-deploy/quickstart.sh`](scripts/team-deploy/quickstart.sh) 与 [`docker/team-local-quickstart.yml`](docker/team-local-quickstart.yml) 自动生成 `0600` 权限 `.env.local` 随机密钥，拉起 PostgreSQL、执行迁移、启动 `awr-server` 与 Observer 单端口代理并输出可直接复制的 `awr team join` 命令（见[自托管团队服务快速上手](docs/dev/reference/team-self-host-quickstart.md)）。
+- **多 Agent 并行协调、五事实交付与可撤销经验：** 涵盖 Local Git、GitHub、GitLab 与 Gitea（Forgejo）交付适配器，并附带可复跑的 20 对 PostgreSQL 17 经验复用对照基准（[`lessons-ab.md`](docs/dev/benchmarks/lessons-ab.md)）。
 
 <a id="quickstart"></a>
 
@@ -145,7 +152,16 @@ awr intake inspect
 
 ### 3. 安装 Agent 生命周期钩子
 
-这一步使用[当前源码构建](CONTRIBUTING.md)。在已初始化的项目目录中预览 Codex 配置：
+这一步使用[当前源码构建](CONTRIBUTING.md)（`1.0.0-rc.1`）。可先探测本机已安装的宿主，
+按需批量预览钩子或生成 MCP 配置：
+
+```sh
+awr client detect
+awr client install --detected
+awr client mcp-config --client claude
+```
+
+如需单独配置某个宿主（以 Codex 为例），在已初始化的项目目录中先预览：
 
 ```sh
 awr client install --client codex
@@ -159,9 +175,10 @@ awr client install --client codex --accept --expected-preview PREVIEW_SHA256
 awr client status --client codex
 ```
 
-Claude Code 用户将各处改为 `--client claude`。安装后打开新的受信任宿主会话，
-再用 `awr client status` 查看接收记录。使用 0.8.1 安装包或其他宿主时，
-采用[手动工作约定](docs/series/agents.md#hosts-without-lifecycle-hooks)。
+`--client` 支持 `claude`、`codex`、`grok`、`zcode`、`kimi`、`cursor`、`trae`、`workbuddy`
+（亦可用 `--detected` 或 `--all` 批量操作）。安装后打开新的受信任宿主会话，
+用 `awr client status` 查看接收记录，并用 `awr client probe` 核验宿主实际能力。
+使用 0.8.1 安装包或其他宿主时，采用[手动工作约定](docs/series/agents.md#hosts-without-lifecycle-hooks)。
 
 你可以随时用 `awr status` 查看进度。明确的“认领 → 获取上下文 → 保存检查点”步骤，
 见[会话工作流程](docs/dev/integrations/session-workflow.md)。
@@ -228,13 +245,16 @@ AWR 支持的是**在有限上下文窗口之间持续接续项目**。
 
 | 接入方式 | 文档入口 |
 | --- | --- |
-| 任意支持 CLI/MCP 的 Agent，包括 Claude Code | [通用会话流程](docs/dev/integrations/session-workflow.md) |
+| Claude Code | [Hook 与 MCP 接入](docs/dev/integrations/claude-code.md) · [通用会话流程](docs/dev/integrations/session-workflow.md) |
 | Codex | [L1 宿主说明和可选 L2 适配器](docs/dev/integrations/codex.md) |
-| Cursor | [客户端配置](docs/dev/integrations/cursor.md) |
+| Grok | [宿主接入说明](docs/dev/integrations/grok.md) |
+| ZCode | [宿主接入说明](docs/dev/integrations/zcode.md) |
 | Kimi Code | [宿主接入说明](docs/dev/integrations/kimi.md) |
-| Grok Build | [宿主接入说明](docs/dev/integrations/grok.md) |
+| Cursor | [客户端配置](docs/dev/integrations/cursor.md) |
+| Trae | [宿主接入说明](docs/dev/integrations/trae.md) |
+| WorkBuddy | [宿主接入说明](docs/dev/integrations/workbuddy.md) |
 | DeepSeek Harness | [宿主接入说明](docs/dev/integrations/deepseek-harness.md) |
-| 应用或自定义 Harness | [宿主接入合同](docs/dev/reference/host-contract.md) |
+| 应用或自定义 Harness | [宿主接入合同](docs/dev/reference/host-contract.md) · [1.0-rc 能力矩阵](docs/dev/reference/v1-capability-matrix.md) |
 
 Hook 能力与是否激活取决于宿主。配置文件存在，不代表自动检查点或交接已经发生。
 详见[接入层级与边界](docs/dev/integrations/README.md)。

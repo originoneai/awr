@@ -104,6 +104,8 @@ def copy_contract_docs(primary):
         "docs/integrations/session-workflow.md",
         "docs/reference/daily-work.md",
         "docs/reference/local-project-hub.md",
+        "docs/reference/team-self-host-quickstart.md",
+        "docs/reference/v1-capability-matrix.md",
     ]
     for rel in contract_docs:
         # Repository docs moved; keep installed npm documentation paths stable.
