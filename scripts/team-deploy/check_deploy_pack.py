@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 REQUIRED_DOCS = [
     "docs/dev/reference/team-deploy-pack.md",
+    "docs/dev/reference/team-self-host-quickstart.md",
     "docs/dev/reference/team-publish-entrypoint.md",
     "docs/dev/reference/team-member-handoff.md",
     "docs/dev/integrations/team-mcp-codex-cli.md",
@@ -34,12 +35,14 @@ REQUIRED_SCRIPTS = [
     "scripts/team-deploy/backup.sh",
     "scripts/team-deploy/version-check.sh",
     "scripts/team-deploy/build-team-release.sh",
+    "scripts/team-deploy/quickstart.sh",
     "scripts/team-deploy/check_deploy_pack.py",
 ]
 
 REQUIRED_DOCKER = [
     "docker/Dockerfile.team",
     "docker/team-single-topology.yml",
+    "docker/team-local-quickstart.yml",
     "docker/Caddyfile.team",
 ]
 
@@ -232,6 +235,37 @@ def main() -> int:
     if not (release_script.stat().st_mode & 0o111):
         fail("scripts/team-deploy/build-team-release.sh must be executable")
 
+    # Small-team self-hosted quickstart invariants
+    quickstart_script = ROOT / "scripts/team-deploy/quickstart.sh"
+    if not (quickstart_script.stat().st_mode & 0o111):
+        fail("scripts/team-deploy/quickstart.sh must be executable")
+
+    quickstart_compose = (ROOT / "docker/team-local-quickstart.yml").read_text()
+    for marker in (
+        "target: awr-server",
+        "target: observer",
+        "http://awr-server:9908",
+        "--proxy-team-api",
+        "AWR_PG_PASSWORD",
+        "AWR_WEB_SESSION_KEY",
+        "AWR_OBSERVER_ALLOWED_HOSTS",
+    ):
+        if marker not in quickstart_compose:
+            fail(f"docker/team-local-quickstart.yml missing required marker: {marker}")
+    if "AWR_WEB_DIST" in quickstart_compose or "--web-dist" in quickstart_compose:
+        fail("docker/team-local-quickstart.yml must route Observer through observer service")
+    qs_observer_section = quickstart_compose.split("\n  observer:", 1)[1].split("\n  caddy:", 1)[0]
+    if "AWR_TEAM_DATABASE_URL" in qs_observer_section or "AWR_WEB_SESSION_KEY" in qs_observer_section:
+        fail("docker/team-local-quickstart.yml observer service must not receive DB URL or session key")
+
+    quickstart_doc = (ROOT / "docs/dev/reference/team-self-host-quickstart.md").read_text()
+    for marker in ("quickstart.sh", ".env.local", "awr team join", "awr team leave", "awr team export-personal"):
+        if marker not in quickstart_doc:
+            fail(f"docs/dev/reference/team-self-host-quickstart.md missing required marker: {marker}")
+    for pat in FORBIDDEN_IN_MEMBER_DOCS:
+        if pat.search(quickstart_doc):
+            fail(f"team-self-host-quickstart.md must not contain DB connection credentials ({pat.pattern})")
+
     print("TMCP-041 deploy pack OK:")
     print(
         f"  docs={len(REQUIRED_DOCS)} examples={len(REQUIRED_EXAMPLES)} "
@@ -240,6 +274,7 @@ def main() -> int:
     print("  client_configs=2 (codex_cli, claude_code)")
     print("  member_docs_free_of_db_creds=true")
     print("  single_topology_bff=ok")
+    print("  self_host_quickstart=ok")
     print("  workflow_markers=ok")
     return 0
 
