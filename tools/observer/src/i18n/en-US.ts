@@ -1678,6 +1678,8 @@ const enUS: Messages = {
     hideLabel: 'Hide',
     emptyPassphrase: 'Enter an access passphrase to sign in',
     invalidPassphrase: 'That access passphrase was not accepted. Check it and try again',
+    projectNotReady: 'No team project is ready for sign-in yet. Ask an administrator to finish project setup and try again',
+    serviceUnavailable: 'Could not reach the team service right now. Try again in a moment',
     submitting: 'Signing in…',
     success: 'Signed in',
     goToLogin: 'Sign in',

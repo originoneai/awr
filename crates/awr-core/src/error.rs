@@ -346,13 +346,23 @@ impl Error {
                 Self::DependencyBlocked(message) => dependency_details(message),
                 Self::ClaimConflict(message) => claim_details(message),
                 Self::Unsupported(capability) => {
-                    let command = cli_next_action(&["awr", "capabilities", "--require", capability]);
-                    Some(serde_json::json!({
-                        "next_action": if command.len() <= 300 && !command.chars().any(char::is_control) {
+                    let is_capability_key = !capability.is_empty()
+                        && capability
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+                    let next_action = if is_capability_key {
+                        let command =
+                            cli_next_action(&["awr", "capabilities", "--require", capability]);
+                        if command.len() <= 300 && !command.chars().any(char::is_control) {
                             command
                         } else {
                             "awr capabilities".into()
                         }
+                    } else {
+                        "awr capabilities".into()
+                    };
+                    Some(serde_json::json!({
+                        "next_action": next_action
                     }))
                 },
                 Self::ProtocolUnsupported { requested, supported } => Some(serde_json::json!({
@@ -536,5 +546,21 @@ mod findings_rendering {
         let plain =
             json!({ "category": "credential", "location": { "locator": "README.md", "line": 4 } });
         assert!(render_diagnostic_details(Some(&plain)).contains("Source: README.md:4"));
+    }
+
+    #[test]
+    fn unsupported_next_action_only_passes_capability_keys_to_require() {
+        let key_err = super::Error::Unsupported("intake.takeover".into());
+        assert_eq!(
+            key_err.report().details.unwrap()["next_action"],
+            json!("awr capabilities --require intake.takeover")
+        );
+        let prose_err = super::Error::Unsupported(
+            "team features are disabled; enable them with `[team] enabled = true` in .awr/project.toml or AWR_TEAM_ENABLED=1".into(),
+        );
+        assert_eq!(
+            prose_err.report().details.unwrap()["next_action"],
+            json!("awr capabilities")
+        );
     }
 }

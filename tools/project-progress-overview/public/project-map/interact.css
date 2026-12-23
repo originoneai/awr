@@ -124,8 +124,8 @@
   padding: 18px 20px 30px; font-size: 13.5px; line-height: 1.5; animation: pm-slide .2s ease-out;
 }
 .pm-scope .pm-drawer-panel:focus { outline: none; }
-@keyframes pm-slide { from { transform: translateX(26px); opacity: 0; } to { transform: none; opacity: 1; } }
-@keyframes pm-rise { from { transform: translateY(26px); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes pm-slide { from { transform: translateX(26px); } to { transform: none; } }
+@keyframes pm-rise { from { transform: translateY(26px); } to { transform: none; } }
 .pm-scope .pm-drawer-close {
   position: absolute; top: 10px; right: 12px; width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--pm-line);
   background: var(--pm-surface); color: var(--pm-muted); font-size: 18px; line-height: 1; cursor: pointer;

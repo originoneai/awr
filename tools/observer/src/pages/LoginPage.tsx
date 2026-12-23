@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { useNavigate, useSearchParams } from 'react-router';
 import { useCraftTheme } from '../components/CraftThemeProvider';
 import { MoonIcon, SunIcon } from '../components/icons/prototype-icons';
-import { apiGet, apiPost } from '../lib/api';
+import { ApiError, apiGet, apiPost } from '../lib/api';
 import { safeReturnTo, useAuthSession } from '../lib/auth-session';
 import { useRevocation } from '../lib/revocation';
 import type { TeamAuthProvider, TeamAuthProvidersResponse } from '../lib/types';
@@ -83,8 +83,17 @@ export function LoginPage() {
       message.success(t('login.success'));
       navigate(returnTarget, { replace: true });
     },
-    onError: () => {
-      setFormError(t('login.invalidPassphrase'));
+    onError: (err: unknown) => {
+      if (err instanceof ApiError && (err.code === 'Unsupported' || err.code === 'InactiveCandidate')) {
+        setFormError(t('login.projectNotReady'));
+      } else if (
+        err instanceof ApiError
+        && (err.code === 'NetworkError' || err.code === 'ServiceUnavailable' || err.code === 'Busy')
+      ) {
+        setFormError(t('login.serviceUnavailable'));
+      } else {
+        setFormError(t('login.invalidPassphrase'));
+      }
       inputRef.current?.focus();
     },
   });

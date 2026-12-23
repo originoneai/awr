@@ -9,10 +9,12 @@ function liveAuthFetch({
   initialAuthenticated = false,
   providers = [],
   loginShouldFail = false,
+  loginErrorCode = 'Unauthenticated',
 }: {
   initialAuthenticated?: boolean;
   providers?: Array<{ id: string; kind: 'oidc' | 'github'; display_name: string; start_path: string }>;
   loginShouldFail?: boolean;
+  loginErrorCode?: string;
 }) {
   window.__AWR_AUTH_MODE__ = 'live';
   let authenticated = initialAuthenticated;
@@ -40,7 +42,7 @@ function liveAuthFetch({
       if (url.includes('/api/team/login') && method === 'POST') {
         if (loginShouldFail) {
           return new Response(
-            JSON.stringify({ ok: false, error: { code: 'Unauthenticated', message: 'bad token' } }),
+            JSON.stringify({ ok: false, error: { code: loginErrorCode, message: 'login rejected' } }),
             { status: 200, headers: { 'content-type': 'application/json' } },
           );
         }
@@ -222,6 +224,26 @@ describe('Dedicated standalone /login page and live auth gate', () => {
       await i18n.changeLanguage('en-US');
     });
     expect(await screen.findByRole('link', { name: 'Sign in with GitHub' })).toBeTruthy();
+    expect(findHumanLanguageViolations(document.body)).toEqual([]);
+  });
+
+  it('distinguishes project-not-ready errors from invalid passphrases cleanly', async () => {
+    liveAuthFetch({
+      initialAuthenticated: false,
+      providers: [],
+      loginShouldFail: true,
+      loginErrorCode: 'Unsupported',
+    });
+    const user = userEvent.setup();
+    renderApp('/login');
+
+    const input = await screen.findByLabelText('访问口令');
+    await user.type(input, 'valid-team-token');
+    await user.click(screen.getByTestId('login-submit-button'));
+
+    const errNode = await screen.findByTestId('login-form-error');
+    expect(errNode.textContent).toContain('尚未完成初始化');
+    expect(errNode.textContent).not.toContain('访问口令无效');
     expect(findHumanLanguageViolations(document.body)).toEqual([]);
   });
 });

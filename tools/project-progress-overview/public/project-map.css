@@ -9,7 +9,7 @@
 }
 
 #view-map .map-controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; }
-#view-map .map-project-select { font-weight: 600; min-width: 0; max-width: 280px; text-overflow: ellipsis; cursor: pointer; }
+#view-map .map-project-select { font-weight: 600; min-width: 0; max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
 #view-map .map-project-select:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
 #view-map .map-toggle { display: inline-flex; gap: 6px; align-items: center; color: var(--ink-2); font-size: 13px; }
 #view-map .map-status { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; color: var(--ink-2); font-size: 13px; border-top: 1px solid var(--line-soft); }

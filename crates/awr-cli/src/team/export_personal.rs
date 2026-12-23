@@ -699,6 +699,36 @@ fn fetch_live_snapshot(
         });
     }
 
+    // Hydrate contract acceptance & goals from work.prepare when graph/list summaries omitted them.
+    if supports("work.prepare") {
+        for item in raw_works.iter_mut().take(500) {
+            if !item.acceptance.is_empty() && !item.goals.is_empty() {
+                continue;
+            }
+            let Some(work_id) = item.work_id.as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let req = json!({
+                "protocol_version": 1,
+                "op": "work.prepare",
+                "work_id": work_id,
+            });
+            if let Ok(resp) = client.query_raw(&req) {
+                let contract = resp
+                    .pointer("/data/published_contract")
+                    .or_else(|| resp.pointer("/data/visible_contract"));
+                if let Some(contract) = contract {
+                    if item.acceptance.is_empty() {
+                        item.acceptance = string_vec(contract.get("acceptance"));
+                    }
+                    if item.goals.is_empty() {
+                        item.goals = string_vec(contract.get("goals"));
+                    }
+                }
+            }
+        }
+    }
+
     // Normalize internal Team work_ids in depends_on to exported external keys.
     for item in &mut raw_works {
         let mut normalized = Vec::new();

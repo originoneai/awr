@@ -942,7 +942,12 @@ async fn originating_journal_non_authorizing_envelope_and_same_revision_activati
         .await
         .unwrap();
     let (ev_id, ev_rev, orig_payload, seeded_prior) = match existing_prior {
-        Some(row) => (row.get::<_, String>(0), row.get::<_, i64>(1), row.get::<_, Value>(2), false),
+        Some(row) => (
+            row.get::<_, String>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, Value>(2),
+            false,
+        ),
         None => {
             let act_rev = 1i64;
             assert!(act_rev < committed_rev);
@@ -990,7 +995,10 @@ async fn originating_journal_non_authorizing_envelope_and_same_revision_activati
         Err(PgError::SourceDivergence)
     ));
     f.admin
-        .execute("DELETE FROM awr_team.events WHERE id='dup-same-rev-act'", &[])
+        .execute(
+            "DELETE FROM awr_team.events WHERE id='dup-same-rev-act'",
+            &[],
+        )
         .await
         .unwrap();
     if seeded_prior {

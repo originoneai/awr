@@ -1510,9 +1510,13 @@ async fn authorized_project_bindings(
             None => return Ok(Vec::new()),
         }
     } else {
+        for tenant in state.projects.known_tenants() {
+            state.projects.sync_tenant(&state.store, tenant).await;
+        }
         state.projects.values()
     };
     let mut out = Vec::new();
+    let mut last_unready: Option<PgError> = None;
     for project in candidates {
         match state
             .store
@@ -1521,7 +1525,18 @@ async fn authorized_project_bindings(
         {
             Ok(identity) => out.push((project, identity)),
             Err(PgError::Forbidden) => continue,
+            Err(err @ (PgError::Unsupported(_) | PgError::InactiveCandidate))
+                if only_key.is_none() =>
+            {
+                last_unready = Some(err);
+                continue;
+            }
             Err(error) => return Err(error),
+        }
+    }
+    if out.is_empty() {
+        if let Some(err) = last_unready {
+            return Err(err);
         }
     }
     Ok(out)

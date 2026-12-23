@@ -1673,6 +1673,8 @@ const zhCN = {
     hideLabel: '隐藏',
     emptyPassphrase: '请输入访问口令后再登录',
     invalidPassphrase: '访问口令无效或已失效，请核对后重试',
+    projectNotReady: '团队项目尚未完成初始化，暂时无法登录。请联系管理员完成项目初始化后重试',
+    serviceUnavailable: '暂时无法连接团队服务，请稍后重试',
     submitting: '正在登录…',
     success: '登录成功',
     goToLogin: '前往登录',

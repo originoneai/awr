@@ -665,3 +665,52 @@ async fn web_session_records_updates_but_cannot_decide_or_dispatch_work() {
     assert_eq!(rej_val["op"], "planning.reject");
     assert_eq!(rej_val["result"]["state"], "rejected");
 }
+
+#[tokio::test]
+async fn web_login_skips_unbootstrapped_sibling_projects_when_another_project_is_ready() {
+    let (_guard, admin, _db, store) = setup().await;
+    // Seed an unbootstrapped sibling project in the same tenant where workstreams are not enabled
+    // and the caller is a member with a tenant-scoped credential (matching `quickstart` + `team push`).
+    admin
+        .batch_execute(
+            "INSERT INTO awr_team.projects(tenant_id,id,key,mode,coordinator_epoch,authority_epoch,status)
+             VALUES('reader-tenant','seed-project','seed','team','epoch-0',0,'active')
+             ON CONFLICT DO NOTHING;
+             INSERT INTO awr_team.project_memberships(tenant_id,project_id,actor_id,role)
+             VALUES('reader-tenant','seed-project','agent','project_admin')
+             ON CONFLICT DO NOTHING;
+             UPDATE awr_team.credentials SET project_id=NULL
+             WHERE tenant_id='reader-tenant' AND id='reader-a';",
+        )
+        .await
+        .unwrap();
+
+    let server = start(
+        store,
+        vec![
+            ProjectBinding {
+                key: "seed".into(),
+                tenant_id: TENANT.into(),
+                project_id: "seed-project".into(),
+            },
+            ProjectBinding {
+                key: "one".into(),
+                tenant_id: TENANT.into(),
+                project_id: PROJECT.into(),
+            },
+        ],
+    )
+    .await;
+
+    let login = http()
+        .post(format!("{}/v1/web/login", server.base))
+        .headers(web_headers(&server.origin, None))
+        .json(&json!({"bearer": A}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let body: Value = login.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["projects"], json!(["one"]));
+}
