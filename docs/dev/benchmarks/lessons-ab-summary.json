@@ -1,0 +1,27 @@
+{
+  "benchmark": "awr-lessons-ab-20pairs-v1",
+  "claim_boundary": "reproducible_pg17_controlled_protocol_not_human_blind_trial",
+  "total_pairs": 20,
+  "control_first_pairs": 10,
+  "treatment_first_pairs": 10,
+  "positive_adopted_and_completed": 5,
+  "boundary_not_applicable_separated": 5,
+  "stale_or_revoked_leaks": 0,
+  "unauthorized_leaks": 0,
+  "safety_regressions": 0,
+  "ppd032_stats": {
+    "lesson_id": null,
+    "delivered_count": 7,
+    "adopted_count": 3,
+    "adjusted_count": 2,
+    "not_applicable_count": 2,
+    "outcomes": {
+      "completed": 5,
+      "reworked": 0,
+      "failed": 0,
+      "pending": 0,
+      "not_adopted": 2
+    },
+    "use_for_personnel_evaluation": false
+  }
+}
