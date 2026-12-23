@@ -124,6 +124,8 @@ class ReleaseChecks(unittest.TestCase):
                 "docs/reference/cli-mcp-contract.md",
                 "docs/reference/daily-work.md",
                 "docs/reference/local-project-hub.md",
+                "docs/reference/team-self-host-quickstart.md",
+                "docs/reference/v1-capability-matrix.md",
             ])
             for rel in installed:
                 self.assertEqual((package / rel).read_bytes(),
