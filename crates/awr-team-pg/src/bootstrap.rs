@@ -50,6 +50,17 @@ impl Bootstrap {
                  -- Durable webhook outbox and encrypted Team Web sessions (schema v71).
                  GRANT SELECT, INSERT, UPDATE, DELETE ON awr_team.webhook_outbox TO {ident};
                  GRANT SELECT, INSERT, UPDATE, DELETE ON awr_team.web_sessions TO {ident};
+                 -- Schema v73-v76 least-privilege grants for custom app roles (e.g. awr_beta_app).
+                 REVOKE DELETE ON awr_team.write_freezes FROM {ident};
+                 REVOKE DELETE ON awr_team.batch_manifests FROM {ident};
+                 REVOKE DELETE ON awr_team.batch_shards FROM {ident};
+                 REVOKE UPDATE, DELETE ON awr_team.batch_aggregations FROM {ident};
+                 REVOKE DELETE ON awr_team.rework_escalations FROM {ident};
+                 REVOKE DELETE ON awr_team.delivery_releases FROM {ident};
+                 REVOKE UPDATE, DELETE ON awr_team.delivery_webhook_receipts FROM {ident};
+                 REVOKE DELETE ON awr_team.lesson_engagements FROM {ident};
+                 REVOKE DELETE ON awr_team.lesson_cross_project_exports FROM {ident};
+                 GRANT EXECUTE ON FUNCTION awr_team.revoke_evidence_row(TEXT, TEXT, TEXT, TEXT, TEXT) TO {ident};
                  -- The app role must read the schema version (check_schema at
                  -- the command entry) but must never modify it (CR #36 P2-1).
                  GRANT SELECT ON awr_team.schema_state TO {ident};"
