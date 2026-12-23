@@ -1,10 +1,10 @@
 //! Unified provider-neutral `DeliveryAdapter` trait for observation, rewritten
 //! content-equivalence verification, and pull-only / on-demand refresh recovery.
 //!
-//! Implementations (`LocalGitAdapter`, `GitHubAdapter`) produce immutable
-//! observations and content proofs only; they never grant approval or completion.
+//! Implementations (`LocalGitAdapter`, `GitHubAdapter`, `GitLabAdapter`, `GiteaAdapter`)
+//! produce immutable observations and content proofs only; they never grant approval or completion.
 
-use super::{GitHubError, LocalGitError};
+use super::{GitHubError, GitLabError, GiteaError, LocalGitError};
 use awr_team::delivery::{
     AdapterCapabilities, ArtifactEntry, DeliveryCandidate, DeliveryEnvelope,
     IntegrationContentProof, IntegrationContentWitness, IntegrationOutcome, RevisionRef,
@@ -290,8 +290,57 @@ impl From<GitHubError> for DeliveryAdapterError {
     }
 }
 
-/// Provider-neutral delivery adapter interface implemented by both
-/// `LocalGitAdapter` and `GitHubAdapter`.
+impl From<GitLabError> for DeliveryAdapterError {
+    fn from(error: GitLabError) -> Self {
+        match error {
+            GitLabError::InvalidConfiguration => Self::InvalidConfiguration,
+            GitLabError::BindingMismatch => Self::BindingMismatch,
+            GitLabError::ProviderUnavailable | GitLabError::StoreUnavailable => {
+                Self::ProviderUnavailable
+            }
+            GitLabError::ProviderAuthorizationUnavailable
+            | GitLabError::AuthorizationUnavailable => Self::ProviderAuthorizationUnavailable,
+            GitLabError::RateLimited => Self::RateLimited,
+            GitLabError::InvalidResponse => Self::InvalidResponse,
+            GitLabError::TimedOut => Self::TimedOut,
+            GitLabError::OutputLimit => Self::OutputLimit,
+            GitLabError::ReportUnavailable => Self::ReportUnavailable,
+            GitLabError::ReportConflict => Self::ReportConflict,
+            GitLabError::PreconditionsChanged
+            | GitLabError::IdempotencyConflict
+            | GitLabError::Contention => Self::PreconditionsChanged,
+            GitLabError::DomainRejected => Self::DomainRejected,
+        }
+    }
+}
+
+impl From<GiteaError> for DeliveryAdapterError {
+    fn from(error: GiteaError) -> Self {
+        match error {
+            GiteaError::InvalidConfiguration => Self::InvalidConfiguration,
+            GiteaError::BindingMismatch => Self::BindingMismatch,
+            GiteaError::ProviderUnavailable | GiteaError::StoreUnavailable => {
+                Self::ProviderUnavailable
+            }
+            GiteaError::ProviderAuthorizationUnavailable | GiteaError::AuthorizationUnavailable => {
+                Self::ProviderAuthorizationUnavailable
+            }
+            GiteaError::RateLimited => Self::RateLimited,
+            GiteaError::InvalidResponse => Self::InvalidResponse,
+            GiteaError::TimedOut => Self::TimedOut,
+            GiteaError::OutputLimit => Self::OutputLimit,
+            GiteaError::ReportUnavailable => Self::ReportUnavailable,
+            GiteaError::ReportConflict => Self::ReportConflict,
+            GiteaError::PreconditionsChanged
+            | GiteaError::IdempotencyConflict
+            | GiteaError::Contention => Self::PreconditionsChanged,
+            GiteaError::DomainRejected => Self::DomainRejected,
+        }
+    }
+}
+
+/// Provider-neutral delivery adapter interface implemented by `LocalGitAdapter`,
+/// `GitHubAdapter`, `GitLabAdapter`, and `GiteaAdapter`.
 pub trait DeliveryAdapter: Send + Sync {
     fn provider_id(&self) -> &'static str;
 

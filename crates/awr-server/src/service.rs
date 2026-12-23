@@ -6,8 +6,10 @@ pub mod delivery_sync;
 pub mod delivery_workers;
 mod directory;
 pub mod event_outbox;
+pub mod gitea_webhook;
 pub mod github_webhook;
 pub mod github_worker;
+pub mod gitlab_webhook;
 pub(crate) mod live_events;
 pub mod local_git_worker;
 mod mcp;
@@ -1834,9 +1836,12 @@ pub async fn serve_with_options(
     let github_workers = crate::config::GitHubWorkerConfig::from_environment(&config)?;
     let github_hooks =
         github_webhook::GitHubWebhookConfig::from_environment(&config, github_workers.as_ref())?;
+    let gitlab_hooks_cfg = gitlab_webhook::GitLabWebhookConfig::from_environment(&config)?;
+    let gitea_hooks_cfg = gitea_webhook::GiteaWebhookConfig::from_environment(&config)?;
     let url = std::env::var("AWR_TEAM_DATABASE_URL")
         .map_err(|_| "AWR_TEAM_DATABASE_URL is required".to_string())?;
     let delivery = awr_team_pg::DeliverySyncStore::new(url.clone());
+    let dedup_store = Arc::new(awr_team_pg::DeliveryReleaseStore::new(url.clone()));
     let store = WorkstreamReadStore::new(url);
     store.check_schema().await.map_err(|error| match error {
         PgError::SchemaIncompatible(_) => {
@@ -1858,6 +1863,16 @@ pub async fn serve_with_options(
         github_workers.as_ref(),
         |name| std::env::var(name).ok(),
     )?;
+    let gitlab_hooks =
+        gitlab_webhook::GitLabWebhookRuntime::prepare(&config, actual, gitlab_hooks_cfg, |name| {
+            std::env::var(name).ok()
+        })?
+        .with_durable_dedup(dedup_store.clone());
+    let gitea_hooks =
+        gitea_webhook::GiteaWebhookRuntime::prepare(&config, actual, gitea_hooks_cfg, |name| {
+            std::env::var(name).ok()
+        })?
+        .with_durable_dedup(dedup_store);
     let event_webhooks = event_outbox::EventWebhooksConfig::from_environment(&config)?;
     let web_session_key = std::env::var(web::WEB_SESSION_KEY_ENV)
         .ok()
@@ -1875,7 +1890,9 @@ pub async fn serve_with_options(
         },
         |name| std::env::var(name).ok(),
     )?
-    .merge(hooks.router());
+    .merge(hooks.router())
+    .merge(gitlab_hooks.router())
+    .merge(gitea_hooks.router());
     let workers = delivery_workers::DeliveryWorkers::start_with_github(
         &config,
         workers,
