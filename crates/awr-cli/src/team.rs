@@ -11,7 +11,9 @@ use crate::remote::{load_profile, remote_name, team_err};
 
 pub mod binding;
 mod client;
+pub mod export_personal;
 pub mod join;
+pub mod leave;
 pub mod migrate;
 mod output;
 pub mod project;
@@ -22,6 +24,10 @@ pub mod workflow;
 pub enum TeamCommand {
     /// Join a remote Team project: verify access, write binding/credential, and init local companion.
     Join(join::JoinArgs),
+    /// Safely unbind this local workspace from its Team project without touching remote Team data.
+    Leave(leave::LeaveArgs),
+    /// Export an audited, non-split-brain Personal AWR source directory from Team state.
+    ExportPersonal(export_personal::ExportPersonalArgs),
     /// Manage dynamic Team projects on a Team coordinator.
     Project {
         #[command(subcommand)]
@@ -412,6 +418,8 @@ impl QueryRequest {
 pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
     let (remote, query) = match command {
         TeamCommand::Join(args) => return join::run(project, args, json),
+        TeamCommand::Leave(args) => return leave::run(project, args, json),
+        TeamCommand::ExportPersonal(args) => return export_personal::run(project, args, json),
         TeamCommand::Project { command } => return project::run(project, command, json),
         TeamCommand::Pickup(args) => return workflow::run_pickup(project, args, json),
         TeamCommand::SyncCheckpoint(args) => {
