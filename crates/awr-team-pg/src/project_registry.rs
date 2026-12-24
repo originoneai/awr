@@ -27,6 +27,7 @@ use crate::workstream_auth::{credential_reference, decode_business_roles, role_c
 
 const MAX_PROJECT_KEY_LEN: usize = 64;
 const MAX_TITLE_BYTES: usize = 120;
+const MAX_DELETE_REASON_BYTES: usize = 240;
 const MAX_TIME_ZONE_LEN: usize = 64;
 const DEFAULT_WORKSTREAM_KEY: &str = "main";
 const DEFAULT_WORKSTREAM_TITLE: &str = "Main";
@@ -72,6 +73,65 @@ pub struct NormalizedCreateProject {
     pub workstream_key: String,
     pub workstream_title: String,
     pub time_zone: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteProjectRequest {
+    pub protocol_version: u32,
+    pub confirm_key: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedDeleteProject {
+    pub confirm_key: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteProjectReceipt {
+    pub protocol_version: u32,
+    pub tenant_id: String,
+    pub project_id: String,
+    pub deleted_key: String,
+    pub tombstone_key: String,
+    pub deleted_at_unix_ms: i64,
+    pub deleted_by_actor_id: String,
+    pub revoked_claims_count: u64,
+    pub ended_sessions_count: u64,
+    pub project_revision: String,
+}
+
+impl DeleteProjectRequest {
+    pub fn validate(&self) -> PgResult<NormalizedDeleteProject> {
+        if self.protocol_version != 1 {
+            return Err(PgError::invalid_command_fields());
+        }
+        let confirm_key = self.confirm_key.trim();
+        if !is_valid_project_key(confirm_key) {
+            return Err(PgError::invalid_command_fields());
+        }
+        let reason = match self
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(r) => {
+                if r.len() > MAX_DELETE_REASON_BYTES || r.chars().any(char::is_control) {
+                    return Err(PgError::invalid_command_fields());
+                }
+                Some(r.to_string())
+            }
+            None => None,
+        };
+        Ok(NormalizedDeleteProject {
+            confirm_key: confirm_key.to_string(),
+            reason,
+        })
+    }
 }
 
 impl CreateProjectRequest {
@@ -601,6 +661,240 @@ impl ProjectRegistryStore {
             coordinator_epoch,
         })
     }
+
+    /// High-risk administrator project deletion with server-side `confirm_key`
+    /// verification, last-active-project lockout protection, claim/session
+    /// revocation, immutable audit event recording, tombstone key rename (freeing
+    /// the original key for future reuse), and best-effort managed source cleanup.
+    pub async fn delete_project_with_source_dir(
+        &self,
+        tenant_id: &str,
+        project_id: &str,
+        route_key: &str,
+        bearer: &str,
+        request: &DeleteProjectRequest,
+        managed_sources_dir: Option<&Path>,
+    ) -> PgResult<DeleteProjectReceipt> {
+        let normalized = request.validate()?;
+        let mut client = self.pool.get().await?;
+        crate::check_schema(&client).await?;
+
+        // Phase 1: verify administrator authority on the target project first.
+        let actor_id = {
+            let tx = client.transaction().await?;
+            let mut auth =
+                crate::workstream_auth::authenticate(&tx, tenant_id, project_id, bearer).await?;
+            if !matches!(auth.actor_kind.as_str(), "human" | "system")
+                || !matches!(auth.role.as_str(), "admin" | "project_admin")
+            {
+                return Err(PgError::Forbidden);
+            }
+            crate::delegation_auth::authorize_project_action(
+                &tx,
+                &mut auth,
+                project_id,
+                awr_team::Action::AccessManageProject,
+            )
+            .await?;
+            let actor = auth.actor_id.clone();
+            tx.commit().await?;
+            actor
+        };
+
+        // Phase 2: prevent deleting the sole remaining active admin project of the tenant
+        // so the administrator can never accidentally lock themselves out of the portal.
+        {
+            let tx = client.transaction().await?;
+            tx.execute(
+                "SELECT set_config('awr.tenant_id', $1, true),
+                        set_config('awr.portfolio_read', 'on', true)",
+                &[&tenant_id],
+            )
+            .await?;
+            let other_active_admin_projects: i64 = tx
+                .query_one(
+                    "SELECT count(*)
+                     FROM awr_team.project_memberships m
+                     JOIN awr_team.projects p
+                       ON p.tenant_id = m.tenant_id AND p.id = m.project_id
+                     WHERE m.tenant_id = $1 AND m.actor_id = $2
+                       AND p.id <> $3
+                       AND p.status = 'active'
+                       AND COALESCE(p.settings_json ? 'deleted_at_unix_ms', FALSE) = FALSE
+                       AND m.role IN ('admin', 'project_admin')",
+                    &[&tenant_id, &actor_id, &project_id],
+                )
+                .await?
+                .get(0);
+            tx.commit().await?;
+            if other_active_admin_projects == 0 {
+                return Err(PgError::WritebackRefused(
+                    "cannot delete the last remaining active project in this tenant".into(),
+                ));
+            }
+        }
+
+        // Phase 3: atomic deletion under single-project RLS pin.
+        let deleted_at_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+
+        let receipt = {
+            let tx = client.transaction().await?;
+            let mut auth =
+                crate::workstream_auth::authenticate(&tx, tenant_id, project_id, bearer).await?;
+            if !matches!(auth.actor_kind.as_str(), "human" | "system")
+                || !matches!(auth.role.as_str(), "admin" | "project_admin")
+            {
+                return Err(PgError::Forbidden);
+            }
+            crate::delegation_auth::authorize_project_action(
+                &tx,
+                &mut auth,
+                project_id,
+                awr_team::Action::AccessManageProject,
+            )
+            .await?;
+
+            let row = tx
+                .query_opt(
+                    "SELECT key, status, project_revision, settings_json
+                     FROM awr_team.projects
+                     WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+                    &[&tenant_id, &project_id],
+                )
+                .await?
+                .ok_or(PgError::ProjectNotAvailable)?;
+            let db_key: String = row.get(0);
+            let status: String = row.get(1);
+            let revision: i64 = row.get(2);
+            let mut settings_json: Value = row.get::<_, Option<Value>>(3).unwrap_or(json!({}));
+
+            if status != "active" || settings_json.get("deleted_at_unix_ms").is_some() {
+                return Err(PgError::ProjectNotAvailable);
+            }
+            if normalized.confirm_key != route_key && normalized.confirm_key != db_key {
+                return Err(PgError::invalid_command_fields());
+            }
+
+            let revoked_claims_count = tx
+                .execute(
+                    "UPDATE awr_team.claims
+                     SET state = 'revoked'
+                     WHERE tenant_id=$1 AND project_id=$2 AND state='active'",
+                    &[&tenant_id, &project_id],
+                )
+                .await?;
+            let ended_sessions_count = tx
+                .execute(
+                    "UPDATE awr_team.sessions
+                     SET state = 'ended'
+                     WHERE tenant_id=$1 AND project_id=$2 AND state='active'",
+                    &[&tenant_id, &project_id],
+                )
+                .await?;
+            tx.execute(
+                "UPDATE awr_team.work_scopes
+                 SET status = 'archived'
+                 WHERE tenant_id=$1 AND project_id=$2",
+                &[&tenant_id, &project_id],
+            )
+            .await?;
+
+            let tombstone_key = format!("__deleted__{project_id}");
+            let next_revision = revision + 1;
+            if !settings_json.is_object() {
+                settings_json = json!({});
+            }
+            if let Some(obj) = settings_json.as_object_mut() {
+                obj.insert("deleted_at_unix_ms".into(), json!(deleted_at_unix_ms));
+                obj.insert("deleted_by_actor_id".into(), json!(auth.actor_id));
+                obj.insert("deleted_original_key".into(), json!(db_key));
+                if let Some(reason) = &normalized.reason {
+                    obj.insert("deleted_reason".into(), json!(reason));
+                }
+            }
+
+            tx.execute(
+                "UPDATE awr_team.projects
+                 SET status='frozen', key=$3, project_revision=$4, settings_json=$5
+                 WHERE tenant_id=$1 AND id=$2 AND project_revision=$6",
+                &[
+                    &tenant_id,
+                    &project_id,
+                    &tombstone_key,
+                    &next_revision,
+                    &settings_json,
+                    &revision,
+                ],
+            )
+            .await?;
+
+            let event_id = crate::tx::new_id();
+            let event_payload = json!({
+                "deleted_key": db_key,
+                "route_key": route_key,
+                "tombstone_key": tombstone_key,
+                "deleted_at_unix_ms": deleted_at_unix_ms,
+                "deleted_by_actor_id": auth.actor_id,
+                "reason": normalized.reason,
+                "revoked_claims_count": revoked_claims_count,
+                "ended_sessions_count": ended_sessions_count,
+            });
+            tx.execute(
+                "INSERT INTO awr_team.events(
+                    tenant_id, project_id, id, project_revision, event_index,
+                    event_type, actor_id, work_id, payload_json)
+                 VALUES ($1,$2,$3,$4,0,'project.deleted',$5,NULL,$6)",
+                &[
+                    &tenant_id,
+                    &project_id,
+                    &event_id,
+                    &next_revision,
+                    &auth.actor_id,
+                    &event_payload,
+                ],
+            )
+            .await?;
+
+            tx.commit().await?;
+
+            DeleteProjectReceipt {
+                protocol_version: 1,
+                tenant_id: tenant_id.to_string(),
+                project_id: project_id.to_string(),
+                deleted_key: db_key,
+                tombstone_key,
+                deleted_at_unix_ms,
+                deleted_by_actor_id: auth.actor_id,
+                revoked_claims_count,
+                ended_sessions_count,
+                project_revision: next_revision.to_string(),
+            }
+        };
+
+        // Phase 4: best-effort cleanup of managed source directory strictly inside managed_sources_dir.
+        if let Some(root) = managed_sources_dir {
+            if validate_managed_sources_root(root).is_ok()
+                && validate_path_segment(tenant_id, "tenant_id").is_ok()
+                && validate_path_segment(project_id, "project_id").is_ok()
+            {
+                if let Ok(canonical_root) = std::fs::canonicalize(root) {
+                    let candidate = canonical_root.join(tenant_id).join(project_id);
+                    if let Ok(canonical_dir) = std::fs::canonicalize(&candidate) {
+                        if canonical_dir.starts_with(&canonical_root)
+                            && canonical_dir != canonical_root
+                        {
+                            let _ = std::fs::remove_dir_all(&canonical_dir);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(receipt)
+    }
 }
 
 pub fn build_initial_catalog(
@@ -1048,5 +1342,38 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].meta.external_key, "G-1");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validates_delete_project_requests_strictly() {
+        let valid = DeleteProjectRequest {
+            protocol_version: 1,
+            confirm_key: " originone-lumen-agent ".into(),
+            reason: Some(" Cleanup unused test project ".into()),
+        };
+        let norm = valid.validate().unwrap();
+        assert_eq!(norm.confirm_key, "originone-lumen-agent");
+        assert_eq!(norm.reason.as_deref(), Some("Cleanup unused test project"));
+
+        let bad_key = DeleteProjectRequest {
+            protocol_version: 1,
+            confirm_key: "__deleted__123".into(),
+            reason: None,
+        };
+        assert!(bad_key.validate().is_err());
+
+        let bad_proto = DeleteProjectRequest {
+            protocol_version: 2,
+            confirm_key: "valid-key".into(),
+            reason: None,
+        };
+        assert!(bad_proto.validate().is_err());
+
+        let bad_reason = DeleteProjectRequest {
+            protocol_version: 1,
+            confirm_key: "valid-key".into(),
+            reason: Some("x".repeat(241)),
+        };
+        assert!(bad_reason.validate().is_err());
     }
 }

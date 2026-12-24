@@ -640,6 +640,7 @@ impl WorkstreamQuery {
 pub struct ProjectEntryIdentity {
     pub actor_id: String,
     pub client_id: String,
+    pub can_manage_project: bool,
 }
 
 pub struct WorkstreamReadStore {
@@ -1370,10 +1371,16 @@ impl WorkstreamReadStore {
         let tx = client.transaction().await?;
         let auth = authenticate(&tx, tenant, project, bearer).await?;
         crate::delegation_auth::authorize_project_entry(&tx, &auth, project).await?;
+        let can_manage_project = matches!(auth.actor_kind.as_str(), "human" | "system")
+            && matches!(auth.role.as_str(), "admin" | "project_admin")
+            && auth
+                .membership_actions()
+                .contains(&awr_team::Action::AccessManageProject);
         tx.commit().await?;
         Ok(ProjectEntryIdentity {
             actor_id: auth.actor_id,
             client_id: auth.client_id,
+            can_manage_project,
         })
     }
 

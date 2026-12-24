@@ -232,6 +232,27 @@
   font-variant-numeric: tabular-nums;
 }
 
+.delete-project-confirm-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.delete-project-key-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--ant-border-radius-sm, 4px);
+  border: 1px solid var(--ant-color-error-border, #ffccc7);
+  background: var(--ant-color-error-bg, #fff2f0);
+  color: var(--ant-color-error, #cf1322);
+  font-family: var(--craft-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: var(--ant-font-size-sm);
+  font-weight: 600;
+  user-select: all;
+}
+
 .create-project-preview-more {
   font-size: 12px;
   color: var(--craft-color-muted);

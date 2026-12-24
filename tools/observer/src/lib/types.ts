@@ -22,6 +22,7 @@ export interface TeamProject {
   key: string;
   title?: string | null;
   role?: string | null;
+  can_manage_project?: boolean;
   leadPersonId?: string | null;
   groupName?: string | null;
   takeover?: {

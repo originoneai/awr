@@ -300,6 +300,7 @@ where
     });
     let mut router = Router::new()
         .route("/v1/projects", post(create_project))
+        .route("/v1/projects/{project}/delete", post(delete_project))
         .route("/v1/projects/{project}/query", post(query))
         .route("/v1/projects/{project}/command", post(command))
         .route(
@@ -519,6 +520,65 @@ async fn create_project(
                 serde_json::to_value(receipt).expect("create project receipt serializes"),
             )
         }
+        Ok(Err(error)) => error_response(error),
+        Err(_) => unavailable(),
+    }
+}
+
+async fn delete_project(
+    State(state): State<Arc<StateData>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !allowed_request(&state, &headers) {
+        return denied();
+    }
+    let Some(token) = bearer(&headers) else {
+        return denied();
+    };
+    let Some(project) = state.projects.resolve(&state.store, &key).await else {
+        return denied();
+    };
+    if let Ok(raw) = serde_json::from_slice::<Value>(&body) {
+        if reject_forged_authority_fields(&raw).is_err() {
+            return denied();
+        }
+    }
+    let parsed: awr_team_pg::DeleteProjectRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return error_response(PgError::invalid_command_fields()),
+    };
+    if parsed.validate().is_err() {
+        return error_response(PgError::invalid_command_fields());
+    }
+    let Ok(_permit) = state.permits.try_acquire() else {
+        return response(StatusCode::SERVICE_UNAVAILABLE, json!({"code":"Busy"}));
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        audited(&state, &project, token, "project.delete", None, async {
+            let receipt = state
+                .store
+                .project_registry()
+                .delete_project_with_source_dir(
+                    &project.tenant_id,
+                    &project.project_id,
+                    &project.key,
+                    token,
+                    &parsed,
+                    state.managed_sources_dir.as_deref(),
+                )
+                .await?;
+            state
+                .projects
+                .remove_project(&project.tenant_id, &project.project_id);
+            Ok(serde_json::to_value(receipt).expect("delete project receipt serializes"))
+        }),
+    )
+    .await;
+    match result {
+        Ok(Ok(value)) => response(StatusCode::OK, value),
         Ok(Err(error)) => error_response(error),
         Err(_) => unavailable(),
     }

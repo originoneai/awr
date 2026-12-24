@@ -4093,6 +4093,48 @@ function createTeamBridge(opts) {
       return { ok: true, ...proxied.json };
     },
 
+    'POST /api/team/projects/delete': async (_url, body, req, res) => {
+      const parsed = asObject(body);
+      const allowedKeys = new Set(['key', 'confirm_key', 'reason']);
+      if (!parsed || Object.keys(parsed).some((field) => !allowedKeys.has(field))) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Valid project deletion fields required' } };
+      }
+      const key = typeof parsed.key === 'string' ? parsed.key.trim() : '';
+      const confirmKey = typeof parsed.confirm_key === 'string' ? parsed.confirm_key.trim() : '';
+      const reason = typeof parsed.reason === 'string' ? parsed.reason.trim() : '';
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(key)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Invalid project key' } };
+      }
+      if (!confirmKey || confirmKey !== key) {
+        return { ok: false, error: { code: 'ConfirmKeyMismatch', message: 'Confirmation project key does not match' } };
+      }
+      if (reason && (Buffer.byteLength(reason, 'utf8') > 240 || /[\x00-\x1f\x7f]/.test(reason))) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Invalid deletion reason' } };
+      }
+      if (!TEAM.live || TEAM.teamBinding) {
+        return { ok: false, error: { code: 'Unsupported', message: 'Live Team web session required to delete projects' } };
+      }
+      const payload = {
+        protocol_version: 1,
+        confirm_key: confirmKey,
+        ...(reason ? { reason } : {}),
+      };
+      const proxied = await proxyTeam(
+        `/v1/web/projects/${encodeURIComponent(key)}/delete`,
+        req,
+        payload,
+        'POST',
+      );
+      if (!proxied) {
+        return { ok: false, error: { code: 'BadGateway', message: 'live proxy unavailable' } };
+      }
+      applyProxiedCookies(res, proxied.setCookie);
+      if (proxied.status >= 400) return liveError(proxied);
+      projectIdByKey.delete(key);
+      clearOverviewCache(req);
+      return { ok: true, ...proxied.json };
+    },
+
     'POST /api/team/projects/import/preview': async (_url, body, req, res) => {
       const parsed = asObject(body);
       const allowedKeys = new Set(['folder_hint', 'files']);

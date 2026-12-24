@@ -100,6 +100,26 @@ impl ProjectRegistry {
         }
     }
 
+    pub(crate) fn remove_project(&self, tenant_id: &str, project_id: &str) {
+        let mut removed_keys = Vec::new();
+        if let Ok(mut map) = self.bindings.write() {
+            map.retain(|key, binding| {
+                let drop = binding.tenant_id == tenant_id && binding.project_id == project_id;
+                if drop {
+                    removed_keys.push(key.clone());
+                }
+                !drop
+            });
+        }
+        if !removed_keys.is_empty() {
+            if let Ok(mut titles) = self.titles.write() {
+                for key in removed_keys {
+                    titles.remove(&key);
+                }
+            }
+        }
+    }
+
     fn contains_project_id(&self, tenant_id: &str, project_id: &str) -> bool {
         self.bindings.read().ok().is_some_and(|map| {
             map.values()
@@ -146,6 +166,28 @@ impl ProjectRegistry {
             .list_tenant_projects(tenant_id)
             .await
         {
+            let active_ids: BTreeSet<String> =
+                projects.iter().map(|p| p.project_id.clone()).collect();
+            if !active_ids.is_empty() {
+                let mut pruned_keys = Vec::new();
+                if let Ok(mut map) = self.bindings.write() {
+                    map.retain(|key, binding| {
+                        let keep = binding.tenant_id != tenant_id
+                            || active_ids.contains(&binding.project_id);
+                        if !keep {
+                            pruned_keys.push(key.clone());
+                        }
+                        keep
+                    });
+                }
+                if !pruned_keys.is_empty() {
+                    if let Ok(mut titles) = self.titles.write() {
+                        for key in pruned_keys {
+                            titles.remove(&key);
+                        }
+                    }
+                }
+            }
             for project in projects {
                 self.insert_registered(&project);
             }
@@ -214,5 +256,10 @@ mod tests {
         assert!(reg.contains_key("zzz"));
         assert!(!reg.contains_key("p"));
         assert_eq!(reg.title_for("zzz").as_deref(), Some("Reader Project"));
+
+        reg.remove_project("reader-tenant", "reader-project");
+        assert!(reg.values().is_empty());
+        assert!(!reg.contains_key("zzz"));
+        assert_eq!(reg.title_for("zzz"), None);
     }
 }

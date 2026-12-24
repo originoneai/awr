@@ -313,4 +313,90 @@ describe('ProjectsPage CreateProjectModal (M2-2)', () => {
       expect(body.works).toHaveLength(4);
     });
   });
+
+  it('requires typed double confirmation on the high-risk red delete button, uses zero forbidden jargon, and navigates to /projects', async () => {
+    const user = userEvent.setup();
+    const calls: Array<{ url: string; body?: string }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, body: typeof init?.body === 'string' ? init.body : undefined });
+      if (url.includes('/api/team/shell')) return json({ ok: true, source: 'live', perspective: null });
+      if (url.includes('/api/team/projects/delete')) {
+        return json({
+          ok: true,
+          deleted: { deleted_key: 'alpha', project_id: 'p-1' },
+        });
+      }
+      if (url.includes('/api/team/projects')) {
+        return json({
+          ...DEMO_PROJECTS,
+          projects: [
+            { key: 'alpha', title: 'Alpha Team Project', can_manage_project: true },
+            { key: 'beta', title: 'Beta Team Project', can_manage_project: true },
+          ],
+          can_create_project: true,
+        });
+      }
+      return json({ ok: false, error: { code: 'Unsupported' } });
+    }));
+
+    const { router } = renderApp('/projects/alpha');
+    const trigger = await screen.findByTestId('delete-project-trigger');
+    expect(trigger.className).toContain('ant-btn-dangerous');
+    await user.click(trigger);
+
+    const modal = await screen.findByTestId('delete-project-modal');
+    expect(findForbiddenVisibleText(defaultVisibleText(modal))).toEqual([]);
+    await act(async () => { await i18n.changeLanguage('en-US'); });
+    expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('delete-project-modal')))).toEqual([]);
+    await act(async () => { await i18n.changeLanguage('zh-CN'); });
+
+    const submitBtn = screen.getByRole('button', { name: '确认永久删除' }) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+
+    // Wrong key keeps submit button disabled
+    await user.type(screen.getByTestId('delete-project-confirm-input'), 'wrong-key');
+    expect(submitBtn.disabled).toBe(true);
+
+    // Exact key unlocks red danger submit button
+    await user.clear(screen.getByTestId('delete-project-confirm-input'));
+    await user.type(screen.getByTestId('delete-project-confirm-input'), 'alpha');
+    await user.type(screen.getByTestId('delete-project-reason-input'), '测试清理');
+    expect(submitBtn.disabled).toBe(false);
+
+    await user.click(submitBtn);
+
+    await waitFor(() => {
+      const delCall = calls.find((c) => c.url === '/api/team/projects/delete');
+      expect(delCall).toBeDefined();
+      expect(JSON.parse(delCall?.body ?? '{}')).toEqual({
+        key: 'alpha',
+        confirm_key: 'alpha',
+        reason: '测试清理',
+      });
+    });
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe('/projects');
+    });
+  });
+
+  it('hides delete and sync admin buttons for non-admin live users', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/team/shell')) return json({ ok: true, source: 'live', perspective: null });
+      if (url.includes('/api/team/projects')) {
+        return json({
+          ...DEMO_PROJECTS,
+          projects: [{ key: 'alpha', title: 'Alpha Team Project', role: 'member', can_manage_project: false }],
+          can_create_project: false,
+        });
+      }
+      return json({ ok: false, error: { code: 'Unsupported' } });
+    }));
+
+    renderApp('/projects/alpha');
+    await screen.findByTestId('page-project');
+    expect(screen.queryByTestId('delete-project-trigger')).toBeNull();
+    expect(screen.queryByTestId('sync-personal-trigger')).toBeNull();
+  });
 });

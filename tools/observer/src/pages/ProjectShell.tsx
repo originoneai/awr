@@ -29,6 +29,7 @@ import {
   projectsQueryOptions,
   shellQueryOptions,
 } from '../lib/queries';
+import { DeleteProjectModal } from '../components/projects/DeleteProjectModal';
 import { SyncPersonalModal } from '../components/projects/SyncPersonalModal';
 import { useRevocation } from '../lib/revocation';
 import { PERSON_ROUTE_BASE } from './MembersPage';
@@ -153,10 +154,11 @@ function ProjectViews({ project }: { project: string }) {
   const statusTag = headerFacts.health !== 'unknown' && headerFacts.health !== 'none'
     ? <HealthTag status={headerFacts.health} />
     : null;
-  const canSyncPersonal = shell.data?.source === 'live'
+  const canManageProject = shell.data?.source === 'live'
     && !revoked
     && Boolean(meta)
-    && (projects.data?.can_create_project === true
+    && (meta?.can_manage_project === true
+      || projects.data?.can_create_project === true
       || ['owner', 'admin', 'project_admin'].includes(String(meta?.role ?? '').toLowerCase()));
 
   return (
@@ -212,9 +214,10 @@ function ProjectViews({ project }: { project: string }) {
             {headerFacts.groupName ? <span data-testid="project-facts-meta">{headerFacts.groupName}</span> : null}
           </div>
         </div>
-        {canSyncPersonal ? (
+        {canManageProject ? (
           <div className="project-hero-actions">
             <SyncPersonalModal projectKey={project} projectTitle={title} />
+            <DeleteProjectModal projectKey={project} projectTitle={title} />
           </div>
         ) : null}
       </header>

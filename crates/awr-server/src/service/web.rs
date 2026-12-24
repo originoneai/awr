@@ -545,6 +545,10 @@ pub fn router(state: Arc<StateData>) -> Router {
             get(list_projects).post(web_create_project),
         )
         .route(
+            "/v1/web/projects/{project}/delete",
+            post(web_delete_project),
+        )
+        .route(
             "/v1/web/projects/{project}/directory/read",
             post(directory_read),
         )
@@ -1177,11 +1181,12 @@ async fn list_projects(State(state): State<Arc<StateData>>, headers: HeaderMap) 
     let projects = match authorized_project_bindings(&state, &session.bearer, None).await {
         Ok(list) => list
             .into_iter()
-            .map(|(p, _)| {
+            .map(|(p, identity)| {
                 let mut entry = json!({
                     "key": p.key,
                     "tenant_id": p.tenant_id,
                     "project_id": p.project_id,
+                    "can_manage_project": identity.can_manage_project,
                 });
                 if let Some(title) = state.projects.title_for(&p.key) {
                     if let Some(obj) = entry.as_object_mut() {
@@ -1283,6 +1288,89 @@ async fn web_create_project(
                 }),
             )
         }
+        Ok(Err(error)) => error_response(error),
+        Err(_) => super::unavailable(),
+    };
+    with_cors(out, &origin)
+}
+
+async fn web_delete_project(
+    State(state): State<Arc<StateData>>,
+    Path(project_key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    if session.tenant_id.is_empty() {
+        return with_cors(denied(), &origin);
+    }
+    let Some(project) = state.projects.resolve(&state.store, &project_key).await else {
+        return with_cors(denied(), &origin);
+    };
+    if project.tenant_id != session.tenant_id {
+        return with_cors(denied(), &origin);
+    }
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+        }
+    };
+    if super::reject_forged_authority_fields(&raw).is_err() {
+        return with_cors(denied(), &origin);
+    }
+    let req: awr_team_pg::DeleteProjectRequest = match serde_json::from_value(raw) {
+        Ok(v) => v,
+        Err(_) => {
+            return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+        }
+    };
+    if req.validate().is_err() {
+        return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+    }
+    let Ok(_permit) = state.permits.try_acquire() else {
+        return with_cors(
+            response(StatusCode::SERVICE_UNAVAILABLE, json!({"code":"Busy"})),
+            &origin,
+        );
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        super::audited(
+            &state,
+            &project,
+            &session.bearer,
+            "project.delete",
+            None,
+            async {
+                let receipt = state
+                    .store
+                    .project_registry()
+                    .delete_project_with_source_dir(
+                        &project.tenant_id,
+                        &project.project_id,
+                        &project.key,
+                        &session.bearer,
+                        &req,
+                        state.managed_sources_dir.as_deref(),
+                    )
+                    .await?;
+                state
+                    .projects
+                    .remove_project(&project.tenant_id, &project.project_id);
+                Ok(json!({
+                    "ok": true,
+                    "deleted": receipt,
+                }))
+            },
+        ),
+    )
+    .await;
+    let out = match result {
+        Ok(Ok(value)) => response(StatusCode::OK, value),
         Ok(Err(error)) => error_response(error),
         Err(_) => super::unavailable(),
     };

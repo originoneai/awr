@@ -489,16 +489,23 @@ async fn authenticate_reference(
     // task writers use Exclusive for a total audit order. Never upgrade a shared
     // lock inside the same transaction.
     let project_query = if write && lock == ProjectLockMode::Exclusive {
-        "SELECT active_snapshot_id,coordinator_epoch,project_revision,status FROM awr_team.projects
+        "SELECT active_snapshot_id,coordinator_epoch,project_revision,status,
+                COALESCE(settings_json ? 'deleted_at_unix_ms', FALSE)
+        FROM awr_team.projects
         WHERE tenant_id=$1 AND id=$2 FOR UPDATE"
     } else {
-        "SELECT active_snapshot_id,coordinator_epoch,project_revision,status FROM awr_team.projects
+        "SELECT active_snapshot_id,coordinator_epoch,project_revision,status,
+                COALESCE(settings_json ? 'deleted_at_unix_ms', FALSE)
+        FROM awr_team.projects
         WHERE tenant_id=$1 AND id=$2 FOR SHARE"
     };
     let p = tx
         .query_opt(project_query, &[&tenant, &project])
         .await?
         .ok_or(PgError::Forbidden)?;
+    if p.get::<_, bool>(4) {
+        return Err(PgError::Forbidden);
+    }
     let identity = tx.query_opt("SELECT c.actor_id,c.client_id,m.membership_version,m.role,a.kind,m.independent_review,m.agent_review,m.business_roles,m.assignment_grant
         FROM awr_team.credentials c
         JOIN awr_team.tenants t ON t.id=c.tenant_id
