@@ -201,7 +201,7 @@ describe('verified and unknown guards', () => {
     expect(draft.status).toBe('planned');
   });
 
-  it('derives recorded completion without review as claimed (never verified), draft work_inactive as planned, and inactive started work as stalled', () => {
+  it('derives recorded completion without review as claimed (never verified), draft work_inactive as planned, never-claimed migrated in_progress as ready, and paused Team work as stalled', () => {
     const recordedDone = one(startedTask('hist-done', {
       runtimeState: 'completed',
       report: null,
@@ -209,6 +209,15 @@ describe('verified and unknown guards', () => {
       agentActive: false,
       executionHealth: { state: 'completed', reason: 'recorded_completion', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
     }));
+    const simulatedOnlyDone = one(startedTask('sim-done', {
+      runtimeState: 'completed',
+      report: { completed: true, reportedAtUnixMs: NOW - 1000 },
+      submittedResultAtUnixMs: undefined,
+      agentActive: false,
+      executionHealth: { state: 'completed', reason: 'recorded_completion', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    }), {
+      reviewRounds: complete([reviewRound('sim-done', 'approved', { reviewerRole: 'simulated_member_reviewer', independent: undefined })]),
+    });
     const draftInactive = one(startedTask('draft-blocked', {
       definitionState: 'draft',
       runtimeState: 'blocked',
@@ -216,15 +225,28 @@ describe('verified and unknown guards', () => {
       agentActive: false,
       executionHealth: { state: 'inactive', reason: 'work_inactive', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
     }));
-    const idleStarted = one(startedTask('idle-work', {
+    const migratedUnclaimed = one(startedTask('migrated-in-prog', {
       definitionState: 'enabled',
       runtimeState: 'in_progress',
+      acceptance: undefined,
+      acceptanceCount: 3,
       report: null,
+      lastCheckpointAtUnixMs: null,
+      agentActive: false,
+      executionHealth: { state: 'inactive', reason: 'no_active_session', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    }));
+    const pausedTeamWork = one(startedTask('paused-team', {
+      definitionState: 'enabled',
+      runtimeState: 'claimed',
+      report: { completed: false, reportedAtUnixMs: NOW - 3 * DAY },
+      lastCheckpointAtUnixMs: NOW - 3 * DAY,
       agentActive: false,
       executionHealth: { state: 'inactive', reason: 'no_active_session', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
     }));
     expect(recordedDone.status).toBe('claimed');
+    expect(simulatedOnlyDone.status).toBe('claimed');
     expect(draftInactive.status).toBe('planned');
-    expect(idleStarted.status).toBe('stalled');
+    expect(migratedUnclaimed.status).toBe('ready');
+    expect(pausedTeamWork.status).toBe('stalled');
   });
 });

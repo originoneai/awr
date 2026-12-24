@@ -333,6 +333,10 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     const submitted = submissionState(task, round);
     if (task.report?.completed === true) {
       if (submitted === false) return result('claimed');
+      if (round?.value.current === true && round.value.state === 'approved'
+        && round.value.reviewerRole === 'simulated_member_reviewer') {
+        return result('claimed');
+      }
       return result('unknown', [submitted == null ? 'submission-unknown' : 'submitted-result-unclassified']);
     }
     if (round?.value.current == null && round != null) return result('unknown', ['review-current-unknown']);
@@ -383,7 +387,23 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     // A session can stay open after work stops. Missing execution facts
     // cannot establish progress or a disconnection.
     if (health === 'inactive' && ['no_active_session', 'execution_ended', 'claim_not_live'].includes(task.executionHealth?.reason ?? '')) {
-      return decision === true ? result('waiting') : result('stalled');
+      if (decision === true) return result('waiting');
+      // A legacy-migrated `in_progress` task with zero Team session, checkpoint, or report
+      // has never been started in Team yet — surface it as ready/planned rather than stalled.
+      const neverStartedInTeam = task.runtimeState === 'in_progress'
+        && task.executionHealth?.reason === 'no_active_session'
+        && task.agentActive === false
+        && task.report === null
+        && time(task.lastCheckpointAtUnixMs) == null;
+      if (neverStartedInTeam) {
+        if (Array.isArray(task.acceptance)) {
+          return task.acceptance.length === 0 ? result('planned') : result('ready');
+        }
+        if (typeof task.acceptanceCount === 'number' && Number.isSafeInteger(task.acceptanceCount) && task.acceptanceCount >= 0) {
+          return task.acceptanceCount === 0 ? result('planned') : result('ready');
+        }
+      }
+      return result('stalled');
     }
     if (health && health !== 'progressing' && decision !== true) return result('unknown', ['execution-unconfirmed']);
     const active = bool(task.agentActive);
