@@ -3190,7 +3190,7 @@ function createTeamBridge(opts) {
     const workReads = [];
     const listedTasks = [];
     for (const stream of streams.items) {
-      const page = await readList({ op: 'work.list', workstream_id: stream.id }, { workstream_id: stream.id });
+      const page = await readList({ op: 'work.list', workstream_id: stream.id, limit: 100 }, { workstream_id: stream.id });
       if (page.error && READ_AUTH_FAILURES.has(page.error.code)) return { authError: page.error };
       workReads.push(page);
       listedTasks.push(...page.items.map((item) => ({ item, workstreamId: stream.id })));
@@ -3212,14 +3212,14 @@ function createTeamBridge(opts) {
     const useProjectApprovals = !demoOrganization && supportedQueries.has('approvals.list');
 
     const [decisions, dependencies, handoffs, activity, members, pendingReviews, projectReviewRounds, projectApprovals] = await Promise.all([
-      readList({ op: 'decisions.list', decision_state: 'all', max_context_bytes: 262144 }),
-      readList({ op: 'dependencies.list', max_context_bytes: 262144 }),
-      readList({ op: 'handoff.list', handoff_state: 'all', max_context_bytes: 262144 }),
-      readList({ op: 'audit.development' }),
+      readList({ op: 'decisions.list', decision_state: 'all', limit: 100, max_context_bytes: 262144 }),
+      readList({ op: 'dependencies.list', limit: 100, max_context_bytes: 262144 }),
+      readList({ op: 'handoff.list', handoff_state: 'all', limit: 100, max_context_bytes: 262144 }),
+      readList({ op: 'audit.development', limit: 100 }),
       readDirectory(resolvedProjectId),
-      demoOrganization ? null : readList({ op: 'review.queue', max_context_bytes: 262144 }),
-      useProjectReviewRounds ? readList({ op: 'review.rounds.list', max_context_bytes: 262144 }) : null,
-      useProjectApprovals ? readList({ op: 'approvals.list', max_context_bytes: 262144 }) : null,
+      demoOrganization ? null : readList({ op: 'review.queue', limit: 100, max_context_bytes: 262144 }),
+      useProjectReviewRounds ? readList({ op: 'review.rounds.list', limit: 100, max_context_bytes: 262144 }) : null,
+      useProjectApprovals ? readList({ op: 'approvals.list', limit: 100, max_context_bytes: 262144 }) : null,
     ]);
     const activityRead = {
       ...activity,
@@ -3344,9 +3344,14 @@ function createTeamBridge(opts) {
     };
     const allReads = [streams, ...workReads, ...globalReads, ...reviewReads];
     const firstFailure = allReads.find((read) => read.error)?.error;
-    // The intentionally source-less approvals plane must not poison the other
-    // planes' shared authoritative measurement or their out-of-order comparison.
-    const complete = Object.entries(parts).filter(([part]) => part !== 'approvals' || projectApprovals)
+    // The intentionally source-less approvals plane and bounded un-enveloped
+    // live audit history window must not poison snapshot-bound authoritative
+    // measurements or out-of-order comparisons when all state planes agree.
+    const isBoundedLiveActivity = activityRead.as_of == null
+      && !activityRead.error && !activityRead.restricted && !activityRead.incomplete;
+    const complete = Object.entries(parts)
+      .filter(([part]) => (part !== 'approvals' || projectApprovals)
+        && !(part === 'activity' && isBoundedLiveActivity))
       .every(([, part]) => part.slice.coverage === 'complete');
     const measuredReads = allReads.filter((read) => !read.known_empty_reason
       && !['workstreams.list', 'directory.read'].includes(read.op)
@@ -4322,7 +4327,8 @@ function createTeamBridge(opts) {
           ? succeeded.reduce((sum, part) => sum + part.works_total, 0)
           : null;
         // One common revision only when every measured part agrees on it.
-        const triples = [streams.as_of, ...succeeded.map((part) => part.as_of)];
+        // Live workstreams.list is a flat catalog without an envelope as_of.
+        const triples = [...(streams.as_of ? [streams.as_of] : []), ...succeeded.map((part) => part.as_of)];
         const common = triples.length > 0 && triples.every((triple) => triple)
           && new Set(triples.map((triple) => JSON.stringify(triple))).size === 1
           ? triples[0]

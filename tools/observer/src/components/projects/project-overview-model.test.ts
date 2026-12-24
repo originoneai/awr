@@ -447,4 +447,43 @@ describe('deriveProjectOverview', () => {
     expect(readyResult.deliverability).toEqual({ status: 'ready', verifiedCount: 1, totalCount: 1 });
     expect(readyResult.topRisk).toBeNull();
   });
+
+  it('only omits bounded recent-activity truncation from modelPartialParts when zero tasks depend on older activity', () => {
+    const model = makeModel({
+      periodUpdates: { coverage: 'complete', items: [] },
+    });
+    model.input.activity = { coverage: 'partial', reason: 'truncated', items: [] };
+    model.coverage.activity = { status: 'partial', reason: 'truncated', missing: [{ op: 'audit.development', reason: 'truncated', next_cursor: 'older-5' }] };
+    // T-104 has an old report without executionHealth, so activity truncation leaves it activity-incomplete.
+    const affected = deriveProjectOverview({
+      projectKey: 'P-001',
+      projectEntry: { key: 'P-001', title: 'Portal' },
+      overview: makeOverview(),
+      model,
+      timeZone: 'UTC',
+      referenceUnixMs: NOW,
+    });
+    expect(affected.coverage.modelPartialParts).toEqual(['activity']);
+
+    // Once tasks carry authoritative executionHealth (as live Team work.list provides),
+    // zero tasks depend on older audit pages beyond the 400-event window.
+    const bounded = makeModel({
+      periodUpdates: { coverage: 'complete', items: [] },
+    });
+    bounded.input.tasks.items = bounded.input.tasks.items!.map((task) =>
+      task.id === 'T-104'
+        ? { ...task, executionHealth: { state: 'waiting', reason: 'open_wait', needs_attention: false, wait_review_due: false, wait_since_unix_ms: NOW - 2 * 86_400_000 } }
+        : task);
+    bounded.input.activity = { coverage: 'partial', reason: 'truncated', items: [] };
+    bounded.coverage.activity = { status: 'partial', reason: 'truncated', missing: [{ op: 'audit.development', reason: 'truncated', next_cursor: 'older-5' }] };
+    const clean = deriveProjectOverview({
+      projectKey: 'P-001',
+      projectEntry: { key: 'P-001', title: 'Portal' },
+      overview: makeOverview(),
+      model: bounded,
+      timeZone: 'UTC',
+      referenceUnixMs: NOW,
+    });
+    expect(clean.coverage.modelPartialParts).toEqual([]);
+  });
 });

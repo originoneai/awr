@@ -191,4 +191,40 @@ describe('verified and unknown guards', () => {
     expect(derived.tasks[0].status).toBe('claimed');
     expect(derived.coverage.complete).toBe(true);
   });
+
+  it('derives ready vs planned from acceptanceCount on unstarted live tasks and keeps draft planned', () => {
+    const ready = one(baseTask('lumen-ready', { acceptance: undefined, acceptanceCount: 3, definitionState: 'enabled' }));
+    const plannedZero = one(baseTask('lumen-zero', { acceptance: undefined, acceptanceCount: 0, definitionState: 'enabled' }));
+    const draft = one(baseTask('lumen-draft', { acceptance: undefined, acceptanceCount: 2, definitionState: 'draft' }));
+    expect(ready.status).toBe('ready');
+    expect(plannedZero.status).toBe('planned');
+    expect(draft.status).toBe('planned');
+  });
+
+  it('derives recorded completion without review as claimed (never verified), draft work_inactive as planned, and inactive started work as stalled', () => {
+    const recordedDone = one(startedTask('hist-done', {
+      runtimeState: 'completed',
+      report: null,
+      submittedResultAtUnixMs: undefined,
+      agentActive: false,
+      executionHealth: { state: 'completed', reason: 'recorded_completion', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    }));
+    const draftInactive = one(startedTask('draft-blocked', {
+      definitionState: 'draft',
+      runtimeState: 'blocked',
+      report: null,
+      agentActive: false,
+      executionHealth: { state: 'inactive', reason: 'work_inactive', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    }));
+    const idleStarted = one(startedTask('idle-work', {
+      definitionState: 'enabled',
+      runtimeState: 'in_progress',
+      report: null,
+      agentActive: false,
+      executionHealth: { state: 'inactive', reason: 'no_active_session', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    }));
+    expect(recordedDone.status).toBe('claimed');
+    expect(draftInactive.status).toBe('planned');
+    expect(idleStarted.status).toBe('stalled');
+  });
 });

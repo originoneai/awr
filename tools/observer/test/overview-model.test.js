@@ -1451,3 +1451,39 @@ test('overview-model accepts invalidation_reason on dependencies and never cache
   assert.equal(second.input.dependencies.coverage, 'complete');
   assert.equal(second.ordering, undefined);
 });
+
+test('overview-model uses limit:100 on list reads and stays measured when un-enveloped live audit.development hits its 4-page cap', async (t) => {
+  const { call, state } = await modelFixture(t, (query, st) => {
+    if (query.op === 'audit.development') {
+      const pageNum = Number(query.cursor?.split('-')[1]) || 1;
+      // Mirror live awr-server activity.rs: no top-level as_of envelope, newest-first cursor.
+      return {
+        body: {
+          data: {
+            scope: 'project',
+            items: REAL_ACTIVITY.data.items,
+            next_cursor: `older-${pageNum + 1}`,
+            request_retention_capacity: 10000,
+            request_retention: REAL_ACTIVITY.data.request_retention,
+            unknown_means: REAL_ACTIVITY.data.unknown_means,
+            development_source: REAL_ACTIVITY.data.development_source,
+            chat_text_collected: false,
+            tool_io_collected: false,
+          },
+        },
+      };
+    }
+    return undefined;
+  });
+
+  const result = await call();
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.input.activity.coverage, 'partial');
+  assert.equal(result.input.activity.reason, 'truncated');
+  assert.equal(result.freshness.authoritative.status, 'measured', JSON.stringify(result.freshness));
+  assert.equal(result.freshness.authoritative.project_revision, '42');
+  for (const op of ['work.list', 'dependencies.list', 'decisions.list', 'handoff.list', 'audit.development']) {
+    const req = state.calls.find((q) => q.op === op);
+    assert.equal(req?.limit, 100, `expected limit:100 on ${op}`);
+  }
+});

@@ -879,10 +879,20 @@ export function deriveProjectOverview({
     },
   };
 
-  // Approvals are intentionally unread on live bridges; avoid flagging them as an overview error.
+  // Approvals are intentionally unread on live bridges; bounded recent-activity
+  // windows (reason: 'truncated') that leave zero task statuses activity-incomplete
+  // do not mark project state counts as missing.
   const trackedParts = OVERVIEW_PARTS.filter((part) => part !== 'approvals');
+  const activityBoundedOnly = Boolean(
+    usableModel
+    && usableModel.input.activity.coverage === 'partial'
+    && usableModel.input.activity.reason === 'truncated'
+    && usableModel.coverage?.activity?.status !== 'unread'
+    && !derived?.tasks.some((task) => task.unknownReasons.includes('activity-incomplete')),
+  );
   const modelPartialParts = usableModel
-    ? trackedParts.filter((part) => usableModel.coverage?.[part]?.status === 'partial' || usableModel.input[part]?.coverage === 'partial')
+    ? trackedParts.filter((part) => !(part === 'activity' && activityBoundedOnly)
+      && (usableModel.coverage?.[part]?.status === 'partial' || usableModel.input[part]?.coverage === 'partial'))
     : [];
   const modelUnreadParts = usableModel
     ? trackedParts.filter((part) => usableModel.coverage?.[part]?.status === 'unread' || usableModel.input[part]?.coverage === 'unread')

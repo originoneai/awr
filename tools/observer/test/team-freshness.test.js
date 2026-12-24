@@ -310,6 +310,31 @@ test('a mixed-revision composition never claims a common authoritative revision'
   }
 });
 
+test('overview measures common authoritative revision when live workstreams.list is a flat catalog without as_of', async () => {
+  const upstream = await overviewUpstream({
+    'workstreams.list': (_q, r) => r.end(JSON.stringify({
+      items: [{ id: 'backend', external_key: 'backend', title: 'Backend' }],
+      total: 1,
+      next_cursor: null,
+    })),
+    'work.list:backend': (_q, r) => r.end(JSON.stringify({
+      ...ENVELOPE,
+      data: { items: [{ work_id: 'api-1' }], total: 1, next_cursor: null },
+    })),
+    'capabilities': (_q, r) => r.end(JSON.stringify({ identity: { actor_id: 'member' } })),
+  });
+  const bridge = await startLiveBridge(upstream.base);
+  try {
+    const overview = await req(bridge.base, 'GET', '/api/team/overview?project=demo');
+    assert.equal(overview.json.ok, true, JSON.stringify(overview.json));
+    assert.equal(overview.json.freshness.authoritative.status, 'measured');
+    assert.equal(overview.json.freshness.authoritative.project_revision, '20');
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
+});
+
 test('a non-auth partial failure retains the confirmed parts with their as-of', async () => {
   const upstream = await overviewUpstream({
     'workstreams.list': (_q, r) => r.end(JSON.stringify({ ...ENVELOPE, data: { items: [{ id: 'backend' }, { id: 'frontend' }], next_cursor: null } })),

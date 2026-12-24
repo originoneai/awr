@@ -341,6 +341,15 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     }
 
     const health = task.executionHealth?.state;
+    if (health === 'completed' && task.runtimeState === 'completed') {
+      if (reviewsComplete && (round == null || round.value.state === 'invalidated')) {
+        return result('claimed');
+      }
+      return result('unknown', [reviewsComplete ? 'submitted-result-unclassified' : 'submission-unknown']);
+    }
+    if (task.definitionState === 'draft' && health === 'inactive' && task.executionHealth?.reason === 'work_inactive') {
+      return result('planned');
+    }
     if (health === 'waiting') return result('waiting');
     if (health === 'silent' || health === 'activity_without_progress') return result('stalled');
     if (health === 'recovery') return result('unknown', ['outcome-unconfirmed']);
@@ -358,8 +367,14 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
       if (upstream === true) return result('planned');
       if (decision == null) return result('unknown', ['decisions-incomplete']);
       if (upstream == null) return result('unknown', ['dependencies-incomplete']);
-      if (!Array.isArray(task.acceptance)) return result('unknown', ['acceptance-unknown']);
-      return task.acceptance.length === 0 ? result('planned') : result('ready');
+      if (task.definitionState === 'draft') return result('planned');
+      if (Array.isArray(task.acceptance)) {
+        return task.acceptance.length === 0 ? result('planned') : result('ready');
+      }
+      if (typeof task.acceptanceCount === 'number' && Number.isSafeInteger(task.acceptanceCount) && task.acceptanceCount >= 0) {
+        return task.acceptanceCount === 0 ? result('planned') : result('ready');
+      }
+      return result('unknown', ['acceptance-unknown']);
     }
 
     if (upstream === true) return result('waiting');
@@ -367,6 +382,9 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     if (decision == null) return result('unknown', ['decisions-incomplete']);
     // A session can stay open after work stops. Missing execution facts
     // cannot establish progress or a disconnection.
+    if (health === 'inactive' && ['no_active_session', 'execution_ended', 'claim_not_live'].includes(task.executionHealth?.reason ?? '')) {
+      return decision === true ? result('waiting') : result('stalled');
+    }
     if (health && health !== 'progressing' && decision !== true) return result('unknown', ['execution-unconfirmed']);
     const active = bool(task.agentActive);
     const reportAt = time(task.report?.reportedAtUnixMs);
