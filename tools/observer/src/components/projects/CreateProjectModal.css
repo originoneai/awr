@@ -193,9 +193,43 @@
   padding-inline-start: 18px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 5px;
   font-size: var(--ant-font-size-sm);
   color: var(--craft-color-ink);
+}
+
+.create-project-preview-task-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.create-project-preview-task-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.create-project-status-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.create-project-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--craft-color-hairline);
+  background: var(--craft-color-surface);
+  color: var(--craft-color-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
 }
 
 .create-project-preview-more {

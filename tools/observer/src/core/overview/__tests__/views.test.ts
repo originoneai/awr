@@ -455,4 +455,32 @@ describe('me-view running Agents', () => {
     expect((agents.items[0] as ViewAgentSummary).tasks.map((task) => task.id).sort())
       .toEqual(['running-shared', 'waiting-shared']);
   });
+
+  it('does not count Personal-synced in_progress tasks without an active Team Agent as a missing-Agent gap', () => {
+    const result = deriveOverview(agentsInput([
+      providerTask,
+      startedTask('personal-wip', {
+        projectId: 'project-one',
+        groupId: 'group-one',
+        goalIds: ['goal-one'],
+        definitionState: 'enabled',
+        runtimeState: 'in_progress',
+        agentActive: false,
+        agentName: null,
+        report: null,
+        lastCheckpointAtUnixMs: null,
+        executionHealth: {
+          state: 'inactive',
+          reason: 'no_active_session',
+          needs_attention: false,
+          wait_review_due: false,
+          wait_since_unix_ms: null,
+        },
+      }),
+    ]));
+    expect(statusOf(result, 'personal-wip')).toBe('running');
+    const agents = result.views.me.metrics[1];
+    expectKnown(agents, 0);
+    expect(agents.unknownItems).toEqual([]);
+  });
 });

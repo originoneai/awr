@@ -587,6 +587,10 @@ pub fn router(state: Arc<StateData>) -> Router {
             Router::new()
                 .route("/v1/web/projects/import/preview", post(web_import_preview))
                 .route("/v1/web/projects/import/apply", post(web_import_apply))
+                .route(
+                    "/v1/web/projects/{project}/import/sync",
+                    post(web_import_sync),
+                )
                 .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .with_state(state)
@@ -1458,17 +1462,150 @@ async fn web_import_apply(
     .await;
 
     let out = match boot_result {
-        Ok(Ok(boot_receipt)) => response(
-            StatusCode::OK,
-            json!({
-                "ok": true,
-                "project": created.project,
-                "workstream_id": created.workstream_id,
-                "workstream_key": created.workstream_key,
-                "workstream_title": created.workstream_title,
-                "bootstrap": boot_receipt,
-            }),
+        Ok(Ok(boot_receipt)) => {
+            if let Some(binding) = state.projects.resolve(&state.store, &created.project.key).await
+            {
+                state.live_events.publish_with_revision(
+                    &binding,
+                    "source.activated",
+                    None,
+                    Some(&boot_receipt.project_revision),
+                    Some(&boot_receipt.snapshot_id),
+                );
+            }
+            response(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "project": created.project,
+                    "workstream_id": created.workstream_id,
+                    "workstream_key": created.workstream_key,
+                    "workstream_title": created.workstream_title,
+                    "bootstrap": boot_receipt,
+                }),
+            )
+        }
+        Ok(Err(error)) => error_response(error),
+        Err(_) => super::unavailable(),
+    };
+    with_cors(out, &origin)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebImportSyncRequest {
+    protocol_version: u32,
+    request_id: String,
+    #[serde(default)]
+    workstream_key: Option<String>,
+    #[serde(default)]
+    source_project_key: Option<String>,
+    #[serde(default)]
+    provenance_sha256: Option<String>,
+    #[serde(default)]
+    goals: Vec<awr_team_pg::BootstrapGoalSpec>,
+    works: Vec<awr_team_pg::BootstrapWorkSpec>,
+}
+
+async fn web_import_sync(
+    State(state): State<Arc<StateData>>,
+    Path(project_key): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (origin, session) = match require_session(&state, &headers).await {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    if session.tenant_id.is_empty() {
+        return with_cors(denied(), &origin);
+    }
+    let Some(project) = state.projects.resolve(&state.store, &project_key).await else {
+        return with_cors(denied(), &origin);
+    };
+    if project.tenant_id != session.tenant_id {
+        return with_cors(denied(), &origin);
+    }
+    let raw: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+        }
+    };
+    if super::reject_forged_authority_fields(&raw).is_err() {
+        return with_cors(denied(), &origin);
+    }
+    let req: WebImportSyncRequest = match serde_json::from_value(raw) {
+        Ok(v) => v,
+        Err(_) => {
+            return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+        }
+    };
+    if req.protocol_version != 1 {
+        return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+    }
+    let sync_req = awr_team_pg::SyncPersonalRequest {
+        protocol_version: 1,
+        request_id: req.request_id,
+        workstream_key: req.workstream_key,
+        source_project_key: req.source_project_key,
+        provenance_sha256: req.provenance_sha256,
+        goals: req.goals,
+        works: req.works,
+    };
+    if sync_req.validate().is_err() {
+        return with_cors(error_response(PgError::invalid_command_fields()), &origin);
+    }
+
+    let Ok(_permit) = state.permits.try_acquire() else {
+        return with_cors(
+            response(StatusCode::SERVICE_UNAVAILABLE, json!({"code":"Busy"})),
+            &origin,
+        );
+    };
+
+    let sync_result = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        super::audited(
+            &state,
+            &project,
+            &session.bearer,
+            "project.sync_personal",
+            None,
+            async {
+                let receipt = state
+                    .store
+                    .source()
+                    .sync_personal_ledger(
+                        &project.tenant_id,
+                        &project.project_id,
+                        &session.bearer,
+                        &sync_req,
+                        state.managed_sources_dir.as_deref(),
+                    )
+                    .await?;
+                state.live_events.publish_with_revision(
+                    &project,
+                    "source.activated",
+                    None,
+                    Some(&receipt.project_revision),
+                    Some(&receipt.snapshot_id),
+                );
+                Ok(json!({
+                    "ok": true,
+                    "project": {
+                        "key": project.key,
+                        "project_id": project.project_id,
+                    },
+                    "sync": receipt,
+                }))
+            },
         ),
+    )
+    .await;
+
+    let out = match sync_result {
+        Ok(Ok(value)) => response(StatusCode::OK, value),
         Ok(Err(error)) => error_response(error),
         Err(_) => super::unavailable(),
     };

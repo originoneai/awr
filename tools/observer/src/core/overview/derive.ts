@@ -357,6 +357,9 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     if (health === 'waiting') return result('waiting');
     if (health === 'silent' || health === 'activity_without_progress') return result('stalled');
     if (health === 'recovery') return result('unknown', ['outcome-unconfirmed']);
+    if (task.definitionState !== 'draft' && task.runtimeState === 'blocked') {
+      return result('waiting');
+    }
 
     const external = task.externalWait === null ? false : typeof task.externalWait === 'object' ? true : null;
     if (external === true) return result('waiting');
@@ -372,6 +375,7 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
       if (decision == null) return result('unknown', ['decisions-incomplete']);
       if (upstream == null) return result('unknown', ['dependencies-incomplete']);
       if (task.definitionState === 'draft') return result('planned');
+      if (task.runtimeState === 'planned') return result('planned');
       if (Array.isArray(task.acceptance)) {
         return task.acceptance.length === 0 ? result('planned') : result('ready');
       }
@@ -388,20 +392,16 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     // cannot establish progress or a disconnection.
     if (health === 'inactive' && ['no_active_session', 'execution_ended', 'claim_not_live'].includes(task.executionHealth?.reason ?? '')) {
       if (decision === true) return result('waiting');
-      // A legacy-migrated `in_progress` task with zero Team session, checkpoint, or report
-      // has never been started in Team yet — surface it as ready/planned rather than stalled.
-      const neverStartedInTeam = task.runtimeState === 'in_progress'
+      // Personal-synced or never-claimed `in_progress` work (zero Team session, checkpoint,
+      // or report) reflects active Personal progress (`running` with `agentActive: false`)
+      // rather than falsely reporting a disconnected Team session (`stalled`).
+      const personalSyncedInProgress = task.runtimeState === 'in_progress'
         && task.executionHealth?.reason === 'no_active_session'
         && task.agentActive === false
         && task.report === null
         && time(task.lastCheckpointAtUnixMs) == null;
-      if (neverStartedInTeam) {
-        if (Array.isArray(task.acceptance)) {
-          return task.acceptance.length === 0 ? result('planned') : result('ready');
-        }
-        if (typeof task.acceptanceCount === 'number' && Number.isSafeInteger(task.acceptanceCount) && task.acceptanceCount >= 0) {
-          return task.acceptanceCount === 0 ? result('planned') : result('ready');
-        }
+      if (personalSyncedInProgress) {
+        return result('running');
       }
       return result('stalled');
     }

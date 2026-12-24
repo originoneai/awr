@@ -53,6 +53,14 @@
   min-width: 0;
 }
 
+.project-hero-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--ant-padding-xs);
+  padding-top: var(--ant-padding-xxs);
+}
+
 .project-title.ant-typography {
   margin: 0;
   color: var(--craft-color-ink);

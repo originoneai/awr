@@ -166,7 +166,8 @@ pub use selective_invalidation::{
 };
 pub use source::bootstrap::{
     BootstrapProjectReceipt, BootstrapProjectRequest, PersonalImportFile, PersonalImportPreview,
-    parse_personal_import_bundle,
+    PersonalStatusBreakdown, PersonalTeamStatusMapping, SyncPersonalReceipt, SyncPersonalRequest,
+    map_personal_status_for_team, parse_personal_import_bundle,
 };
 pub use source::planning::{DraftCandidateCreate, PlanningCommandBind, SuggestionSubmit};
 pub use source::planning_ops::{

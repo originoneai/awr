@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    BootstrapGoalSpec, BootstrapWorkSpec, Manifest, ParseContext, ProjectionBatch, SourceSnapshot,
-    SourceSpec, fingerprint, render_bootstrap_workstream_ledger, source_adapter,
+    BootstrapGoalSpec, BootstrapWorkSpec, Manifest, ParseContext, PersonalStatusBreakdown,
+    ProjectionBatch, SourceSnapshot, SourceSpec, fingerprint, render_bootstrap_workstream_ledger,
+    source_adapter,
 };
 
 pub const MAX_PERSONAL_IMPORT_FILES: usize = 64;
@@ -39,6 +40,8 @@ pub struct PersonalImportStrategySummary {
     pub cancelled_works_count: usize,
     pub resolved_historical_dependencies: usize,
     pub goals_count: usize,
+    #[serde(default)]
+    pub status_breakdown: PersonalStatusBreakdown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -708,6 +711,13 @@ pub fn parse_personal_import_bundle(
                 }
                 "archived" => "archived".to_string(),
                 "cancelled" | "canceled" => "cancelled".to_string(),
+                "in-progress" | "in_progress" | "wip" | "doing" | "working" => {
+                    "in_progress".to_string()
+                }
+                "blocked" | "waiting" | "stuck" => "blocked".to_string(),
+                "planned" | "backlog" | "todo" => "planned".to_string(),
+                "ready" | "open" => "ready".to_string(),
+                "draft" => "draft".to_string(),
                 _ => item.status.label().to_string(),
             }
         } else {
@@ -776,6 +786,7 @@ pub fn parse_personal_import_bundle(
             cancelled_works_count: rendered.cancelled_works_count,
             resolved_historical_dependencies: rendered.resolved_historical_dependencies,
             goals_count: rendered.goals_count,
+            status_breakdown: rendered.status_breakdown,
         },
         goals,
         works,

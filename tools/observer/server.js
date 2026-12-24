@@ -503,6 +503,7 @@ const IMPORT_REQUEST_BYTES = 4 * 1024 * 1024;
 const IMPORT_BODY_PATHS = new Set([
   '/api/team/projects/import/preview',
   '/api/team/projects/import/apply',
+  '/api/team/projects/import/sync',
 ]);
 
 function readBody(req, maxBytes = REQUEST_BYTES) {

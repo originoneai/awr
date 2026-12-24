@@ -27,7 +27,9 @@ import {
   overviewQueryOptions,
   periodUpdatesQueryOptions,
   projectsQueryOptions,
+  shellQueryOptions,
 } from '../lib/queries';
+import { SyncPersonalModal } from '../components/projects/SyncPersonalModal';
 import { useRevocation } from '../lib/revocation';
 import { PERSON_ROUTE_BASE } from './MembersPage';
 import { ProjectAcceptance } from './ProjectAcceptance';
@@ -67,6 +69,7 @@ function ProjectViews({ project }: { project: string }) {
   const { revoked } = useRevocation();
   const displayTimeZone = useDisplayTimeZone();
 
+  const shell = useQuery(shellQueryOptions(revoked));
   const projects = useQuery(projectsQueryOptions(revoked));
   const overview = useQuery(overviewQueryOptions(project, revoked));
   const modelQuery = useQuery(overviewModelQueryOptions(project || null, revoked));
@@ -150,6 +153,11 @@ function ProjectViews({ project }: { project: string }) {
   const statusTag = headerFacts.health !== 'unknown' && headerFacts.health !== 'none'
     ? <HealthTag status={headerFacts.health} />
     : null;
+  const canSyncPersonal = shell.data?.source === 'live'
+    && !revoked
+    && Boolean(meta)
+    && (projects.data?.can_create_project === true
+      || ['owner', 'admin', 'project_admin'].includes(String(meta?.role ?? '').toLowerCase()));
 
   return (
     <div className="project-shell" data-testid="page-project">
@@ -204,6 +212,11 @@ function ProjectViews({ project }: { project: string }) {
             {headerFacts.groupName ? <span data-testid="project-facts-meta">{headerFacts.groupName}</span> : null}
           </div>
         </div>
+        {canSyncPersonal ? (
+          <div className="project-hero-actions">
+            <SyncPersonalModal projectKey={project} projectTitle={title} />
+          </div>
+        ) : null}
       </header>
 
       <Tabs

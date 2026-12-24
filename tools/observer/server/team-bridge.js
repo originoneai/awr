@@ -4195,6 +4195,68 @@ function createTeamBridge(opts) {
       return { ok: true, ...proxied.json };
     },
 
+    'POST /api/team/projects/import/sync': async (_url, body, req, res) => {
+      const parsed = asObject(body);
+      const allowedKeys = new Set([
+        'key',
+        'workstream_key',
+        'request_id',
+        'source_project_key',
+        'provenance_sha256',
+        'goals',
+        'works',
+      ]);
+      if (!parsed || Object.keys(parsed).some((field) => !allowedKeys.has(field))) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Valid project sync fields required' } };
+      }
+      const key = typeof parsed.key === 'string' ? parsed.key.trim() : '';
+      const workstreamKey = typeof parsed.workstream_key === 'string' ? parsed.workstream_key.trim() : '';
+      const requestId = typeof parsed.request_id === 'string' ? parsed.request_id.trim() : '';
+      const sourceProjectKey = typeof parsed.source_project_key === 'string' ? parsed.source_project_key.trim() : '';
+      const provenanceSha256 = typeof parsed.provenance_sha256 === 'string' ? parsed.provenance_sha256.trim() : '';
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(key)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Invalid project key' } };
+      }
+      if (workstreamKey && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(workstreamKey)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Invalid workstream key' } };
+      }
+      if (!requestId || !/^[A-Za-z0-9._-]{1,128}$/.test(requestId)) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Invalid request identifier' } };
+      }
+      if (!Array.isArray(parsed.works) || parsed.works.length === 0 || parsed.works.length > 2000) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Sync requires 1 to 2000 work items' } };
+      }
+      const goals = Array.isArray(parsed.goals) ? parsed.goals : [];
+      if (goals.length > 500) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Sync exceeds 500 goals limit' } };
+      }
+      if (!TEAM.live || TEAM.teamBinding) {
+        return { ok: false, error: { code: 'Unsupported', message: 'Live Team web session required to sync projects' } };
+      }
+      const payload = {
+        protocol_version: 1,
+        request_id: requestId,
+        ...(workstreamKey ? { workstream_key: workstreamKey } : {}),
+        ...(sourceProjectKey ? { source_project_key: sourceProjectKey } : {}),
+        ...(provenanceSha256 ? { provenance_sha256: provenanceSha256 } : {}),
+        goals,
+        works: parsed.works,
+      };
+      const proxied = await proxyTeam(
+        `/v1/web/projects/${encodeURIComponent(key)}/import/sync`,
+        req,
+        payload,
+        'POST',
+      );
+      if (!proxied) {
+        return { ok: false, error: { code: 'BadGateway', message: 'live proxy unavailable' } };
+      }
+      applyProxiedCookies(res, proxied.setCookie);
+      if (proxied.status >= 400) return liveError(proxied);
+      clearOverviewCache(req);
+      return { ok: true, ...proxied.json };
+    },
+
     'GET /api/team/overview': async (url, _body, req, res) => {
       if (TEAM.live || TEAM.demoOrganization) {
         const project = url.searchParams.get('project');

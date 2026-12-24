@@ -7,6 +7,8 @@ import { useNavigate } from 'react-router';
 import { ApiError, apiPost } from '../../lib/api';
 import { collectLocalProjectFiles } from '../../lib/local-project-files';
 import { projectPath } from '../../lib/project-path';
+import type { DerivedTaskStatus } from '../../core/overview/types';
+import { TaskStatusTag } from '../display/StatusTag';
 import './CreateProjectModal.css';
 
 interface CreateProjectResponse {
@@ -17,14 +19,24 @@ interface CreateProjectResponse {
   };
 }
 
-interface ImportGoalSpec {
+export interface ImportStatusBreakdown {
+  draft?: number;
+  planned?: number;
+  ready?: number;
+  in_progress?: number;
+  blocked?: number;
+  archived?: number;
+  cancelled?: number;
+}
+
+export interface ImportGoalSpec {
   key: string;
   title: string;
   status: string;
   success_criteria: string[];
 }
 
-interface ImportWorkSpec {
+export interface ImportWorkSpec {
   key: string;
   title: string;
   personal_status: string;
@@ -36,7 +48,7 @@ interface ImportWorkSpec {
   checkpoint_provenance_sha256s?: string[];
 }
 
-interface ImportPreviewData {
+export interface ImportPreviewData {
   suggested_key: string;
   suggested_title: string;
   source_project_key: string;
@@ -50,15 +62,61 @@ interface ImportPreviewData {
     cancelled_works_count: number;
     resolved_historical_dependencies: number;
     goals_count: number;
+    status_breakdown?: ImportStatusBreakdown;
   };
   goals: ImportGoalSpec[];
   works: ImportWorkSpec[];
   warnings: string[];
 }
 
-interface ImportPreviewResponse {
+export interface ImportPreviewResponse {
   ok: boolean;
   preview?: ImportPreviewData;
+}
+
+export function mapPersonalStatusToDerived(personalStatus: string): DerivedTaskStatus {
+  switch (personalStatus.trim().toLowerCase()) {
+    case 'claimed':
+    case 'in_progress':
+    case 'in-progress':
+    case 'wip':
+    case 'doing':
+    case 'working':
+      return 'running';
+    case 'blocked':
+    case 'waiting':
+    case 'stuck':
+      return 'waiting';
+    case 'draft':
+    case 'planned':
+    case 'backlog':
+    case 'todo':
+      return 'planned';
+    default:
+      return 'ready';
+  }
+}
+
+export function computeActiveStatusCounts(works: readonly ImportWorkSpec[], breakdown?: ImportStatusBreakdown) {
+  if (breakdown) {
+    return {
+      running: breakdown.in_progress ?? 0,
+      ready: breakdown.ready ?? 0,
+      planned: (breakdown.planned ?? 0) + (breakdown.draft ?? 0),
+      waiting: breakdown.blocked ?? 0,
+    };
+  }
+  const counts = { running: 0, ready: 0, planned: 0, waiting: 0 };
+  for (const work of works) {
+    const raw = work.personal_status.trim().toLowerCase();
+    if (HISTORICAL_STATUSES.has(raw)) continue;
+    const mapped = mapPersonalStatusToDerived(raw);
+    if (mapped === 'running') counts.running += 1;
+    else if (mapped === 'waiting') counts.waiting += 1;
+    else if (mapped === 'planned') counts.planned += 1;
+    else counts.ready += 1;
+  }
+  return counts;
 }
 
 interface ImportApplyResponse {
@@ -328,6 +386,9 @@ export function CreateProjectModal() {
   const activePreviewTasks = importPreview
     ? importPreview.works.filter((w) => !HISTORICAL_STATUSES.has(w.personal_status.toLowerCase()))
     : [];
+  const activeStatusCounts = importPreview
+    ? computeActiveStatusCounts(importPreview.works, importPreview.strategy_a.status_breakdown)
+    : null;
 
   return (
     <>
@@ -510,6 +571,31 @@ export function CreateProjectModal() {
                     ) : null}
                   </div>
 
+                  {activeStatusCounts && (activeStatusCounts.running + activeStatusCounts.ready + activeStatusCounts.planned + activeStatusCounts.waiting > 0) ? (
+                    <div className="create-project-status-strip" data-testid="import-status-breakdown">
+                      {activeStatusCounts.running > 0 ? (
+                        <span className="create-project-status-pill">
+                          {t('projects.create.previewStatusRunning', { count: activeStatusCounts.running })}
+                        </span>
+                      ) : null}
+                      {activeStatusCounts.ready > 0 ? (
+                        <span className="create-project-status-pill">
+                          {t('projects.create.previewStatusReady', { count: activeStatusCounts.ready })}
+                        </span>
+                      ) : null}
+                      {activeStatusCounts.planned > 0 ? (
+                        <span className="create-project-status-pill">
+                          {t('projects.create.previewStatusPlanned', { count: activeStatusCounts.planned })}
+                        </span>
+                      ) : null}
+                      {activeStatusCounts.waiting > 0 ? (
+                        <span className="create-project-status-pill">
+                          {t('projects.create.previewStatusWaiting', { count: activeStatusCounts.waiting })}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
+
                   <ul className="create-project-preview-notes">
                     {importPreview.strategy_a.resolved_historical_dependencies > 0 ? (
                       <li>
@@ -528,7 +614,10 @@ export function CreateProjectModal() {
                       </span>
                       <ul className="create-project-preview-task-list">
                         {activePreviewTasks.slice(0, 4).map((task) => (
-                          <li key={task.key}>{task.title}</li>
+                          <li key={task.key} className="create-project-preview-task-row">
+                            <span className="create-project-preview-task-title">{task.title}</span>
+                            <TaskStatusTag status={mapPersonalStatusToDerived(task.personal_status)} />
+                          </li>
                         ))}
                       </ul>
                       {activePreviewTasks.length > 4 ? (

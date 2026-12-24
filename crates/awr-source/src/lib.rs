@@ -82,13 +82,16 @@ pub use policy::{
 };
 pub use publish_prep::{
     BootstrapGoalSpec, BootstrapLedgerRender, BootstrapWorkSpec, DEFAULT_COMPLETION_POLICY,
-    FieldDiff, HistoricalLedgerWorkMeta, PARSER_VERSION, PublishPackageFile, PublishPrepOptions,
-    PublishPreview, ReferencedSpec, SOURCE_BINDING_FILE, SOURCE_PROVENANCE_FILE,
-    SUPPORTED_LEDGER_ADAPTER, SoleSourceKind, SoleSourceLocation, SourceProvenance,
-    SourceStatusNote, TeamPublishPackage, WORKSTREAMS_FILE, parse_workstream_ledger_history,
+    FieldDiff, HistoricalLedgerWorkMeta, PARSER_VERSION, PersonalStatusBreakdown,
+    PersonalSyncLedgerRender, PersonalSyncRuntimeTarget, PersonalTeamStatusMapping,
+    PublishPackageFile, PublishPrepOptions, PublishPreview, ReferencedSpec, SOURCE_BINDING_FILE,
+    SOURCE_PROVENANCE_FILE, SUPPORTED_LEDGER_ADAPTER, SoleSourceKind, SoleSourceLocation,
+    SourceProvenance, SourceStatusNote, TeamPublishPackage, WORKSTREAMS_FILE,
+    map_personal_status_for_team, parse_workstream_ledger_history,
     prepare_publish_from_ledger_bytes, prepare_publish_from_server_directory,
     render_bootstrap_workstream_ledger, render_initial_workstream_ledger,
-    source_status_notes_are_completion_receipts,
+    render_personal_sync_workstream_ledger, source_status_notes_are_completion_receipts,
+    summarize_personal_status_breakdown,
 };
 mod safe_fs;
 pub use manifest::{

@@ -208,4 +208,109 @@ describe('ProjectsPage CreateProjectModal (M2-2)', () => {
       await screen.findByText('所选内容中未找到可识别的本地项目任务清单，请确认选择了正确的项目文件夹或任务文件'),
     ).toBeTruthy();
   });
+
+  it('syncs a local personal project into an existing live project with status breakdown and zero forbidden jargon', async () => {
+    const user = userEvent.setup();
+    const calls: Array<{ url: string; body?: string }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, body: typeof init?.body === 'string' ? init.body : undefined });
+      if (url.includes('/api/team/shell')) return json({ ok: true, source: 'live', perspective: null });
+      if (url.includes('/api/team/projects/import/preview')) {
+        return json({
+          ok: true,
+          preview: {
+            suggested_key: 'checkout-local',
+            suggested_title: 'Checkout Local',
+            source_project_key: 'checkout-local',
+            matched_files: ['GOALS.md', 'work-ledger.yaml'],
+            request_id: 'web-import-abcdef1234567890',
+            provenance_sha256: 'b'.repeat(64),
+            strategy_a: {
+              strategy: 'A_active_clean_historical_baseline',
+              active_works_count: 3,
+              historical_baseline_count: 2,
+              cancelled_works_count: 0,
+              resolved_historical_dependencies: 1,
+              goals_count: 1,
+              status_breakdown: {
+                in_progress: 1,
+                blocked: 1,
+                planned: 1,
+                ready: 0,
+                draft: 0,
+                archived: 2,
+                cancelled: 0,
+              },
+            },
+            goals: [{ key: 'G-1', title: 'Launch checkout', status: 'active', success_criteria: [] }],
+            works: [
+              { key: 'W-1', title: 'Setup schema', personal_status: 'completed', acceptance: [], dependencies: [], goal_keys: ['G-1'] },
+              { key: 'W-2', title: 'Build checkout page', personal_status: 'in_progress', acceptance: [], dependencies: ['W-1'], goal_keys: ['G-1'] },
+              { key: 'W-3', title: 'Waiting payment vendor', personal_status: 'blocked', acceptance: [], dependencies: ['W-2'], goal_keys: ['G-1'] },
+              { key: 'W-4', title: 'Add receipt summary', personal_status: 'planned', acceptance: [], dependencies: ['W-3'], goal_keys: ['G-1'] },
+            ],
+            warnings: [],
+          },
+        });
+      }
+      if (url.includes('/api/team/projects/import/sync')) {
+        return json({
+          ok: true,
+          project: { key: 'alpha', project_id: 'p-1' },
+          sync: {
+            added_works_count: 1,
+            updated_works_count: 2,
+            status_updated_count: 3,
+            preserved_team_works_count: 1,
+            skipped_live_team_works: [],
+          },
+        });
+      }
+      if (url.includes('/api/team/projects')) {
+        return json({
+          ...DEMO_PROJECTS,
+          projects: [{ key: 'alpha', title: 'Alpha Team Project', role: 'owner' }],
+          can_create_project: true,
+        });
+      }
+      return json({ ok: false, error: { code: 'Unsupported' } });
+    }));
+
+    renderApp('/projects/alpha');
+    const trigger = await screen.findByTestId('sync-personal-trigger');
+    await user.click(trigger);
+
+    const modal = await screen.findByTestId('sync-personal-modal');
+    expect(findForbiddenVisibleText(defaultVisibleText(modal))).toEqual([]);
+    await act(async () => { await i18n.changeLanguage('en-US'); });
+    expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('sync-personal-modal')))).toEqual([]);
+    await act(async () => { await i18n.changeLanguage('zh-CN'); });
+
+    const ledgerFile = new File(['work_items: []\n'], 'work-ledger.yaml', { type: 'text/plain' });
+    Object.defineProperty(ledgerFile, 'webkitRelativePath', { value: 'checkout-local/work-ledger.yaml' });
+    await user.upload(screen.getByTestId('sync-folder-input') as HTMLInputElement, [ledgerFile]);
+
+    await screen.findByTestId('sync-preview-card');
+    const breakdown = screen.getByTestId('sync-status-breakdown').textContent ?? '';
+    expect(breakdown).toContain('在做 1');
+    expect(breakdown).toContain('在等 1');
+    expect(breakdown).toContain('没开始 1');
+
+    expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('sync-personal-modal')))).toEqual([]);
+    await act(async () => { await i18n.changeLanguage('en-US'); });
+    expect(findForbiddenVisibleText(defaultVisibleText(screen.getByTestId('sync-personal-modal')))).toEqual([]);
+    await act(async () => { await i18n.changeLanguage('zh-CN'); });
+
+    await user.click(screen.getByRole('button', { name: '确认同步' }));
+
+    await waitFor(() => {
+      const syncCall = calls.find((c) => c.url === '/api/team/projects/import/sync');
+      expect(syncCall).toBeDefined();
+      const body = JSON.parse(syncCall?.body ?? '{}');
+      expect(body.key).toBe('alpha');
+      expect(body.request_id).toBe('web-sync-abcdef1234567890');
+      expect(body.works).toHaveLength(4);
+    });
+  });
 });

@@ -201,7 +201,7 @@ describe('verified and unknown guards', () => {
     expect(draft.status).toBe('planned');
   });
 
-  it('derives recorded completion without review as claimed (never verified), draft work_inactive as planned, never-claimed migrated in_progress as ready, and paused Team work as stalled', () => {
+  it('derives recorded completion without review as claimed (never verified), Personal synced statuses truthfully, and paused Team work as stalled', () => {
     const recordedDone = one(startedTask('hist-done', {
       runtimeState: 'completed',
       report: null,
@@ -225,11 +225,39 @@ describe('verified and unknown guards', () => {
       agentActive: false,
       executionHealth: { state: 'inactive', reason: 'work_inactive', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
     }));
-    const migratedUnclaimed = one(startedTask('migrated-in-prog', {
+    const personalPlanned = one(baseTask('personal-planned', {
+      definitionState: 'enabled',
+      runtimeState: 'planned',
+      acceptance: undefined,
+      acceptanceCount: 3,
+      report: null,
+      agentActive: false,
+      executionHealth: { state: 'inactive', reason: 'no_active_session', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    }));
+    const personalReady = one(baseTask('personal-ready', {
+      definitionState: 'enabled',
+      runtimeState: 'ready',
+      acceptance: undefined,
+      acceptanceCount: 2,
+      report: null,
+      agentActive: false,
+      executionHealth: { state: 'inactive', reason: 'no_active_session', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    }));
+    const personalInProgress = one(startedTask('personal-in-prog', {
       definitionState: 'enabled',
       runtimeState: 'in_progress',
       acceptance: undefined,
       acceptanceCount: 3,
+      report: null,
+      lastCheckpointAtUnixMs: null,
+      agentActive: false,
+      executionHealth: { state: 'inactive', reason: 'no_active_session', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    }));
+    const personalBlocked = one(startedTask('personal-blocked', {
+      definitionState: 'enabled',
+      runtimeState: 'blocked',
+      acceptance: undefined,
+      acceptanceCount: 1,
       report: null,
       lastCheckpointAtUnixMs: null,
       agentActive: false,
@@ -246,7 +274,11 @@ describe('verified and unknown guards', () => {
     expect(recordedDone.status).toBe('claimed');
     expect(simulatedOnlyDone.status).toBe('claimed');
     expect(draftInactive.status).toBe('planned');
-    expect(migratedUnclaimed.status).toBe('ready');
+    expect(personalPlanned.status).toBe('planned');
+    expect(personalReady.status).toBe('ready');
+    expect(personalInProgress.status).toBe('running');
+    expect(personalInProgress.agentActive).toBe(false);
+    expect(personalBlocked.status).toBe('waiting');
     expect(pausedTeamWork.status).toBe('stalled');
   });
 });

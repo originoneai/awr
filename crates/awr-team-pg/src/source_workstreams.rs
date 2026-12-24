@@ -182,7 +182,7 @@ impl SourceProjection {
         Ok(Some(candidate))
     }
 
-    async fn validate_structure(
+    pub(super) async fn validate_structure(
         &self,
         tx: &Transaction<'_>,
         tenant: &str,

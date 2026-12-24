@@ -381,6 +381,101 @@ pub fn parse_workstream_ledger_history(
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersonalTeamStatusMapping {
+    pub definition_state: &'static str,
+    pub runtime_state: Option<&'static str>,
+    pub is_historical: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalStatusBreakdown {
+    #[serde(default)]
+    pub draft: usize,
+    #[serde(default)]
+    pub planned: usize,
+    #[serde(default)]
+    pub ready: usize,
+    #[serde(default)]
+    pub in_progress: usize,
+    #[serde(default)]
+    pub blocked: usize,
+    #[serde(default)]
+    pub archived: usize,
+    #[serde(default)]
+    pub cancelled: usize,
+}
+
+impl PersonalStatusBreakdown {
+    pub fn record(&mut self, mapping: PersonalTeamStatusMapping) {
+        match (mapping.definition_state, mapping.runtime_state) {
+            ("archived", _) => self.archived += 1,
+            ("cancelled", _) => self.cancelled += 1,
+            ("draft", _) => self.draft += 1,
+            (_, Some("planned")) => self.planned += 1,
+            (_, Some("in_progress")) => self.in_progress += 1,
+            (_, Some("blocked")) => self.blocked += 1,
+            _ => self.ready += 1,
+        }
+    }
+}
+
+/// Deterministic Strategy A status mapping from Personal AWR work status to Team
+/// `definition_state` and initial/synced `work_runtime.state`.
+///
+/// Never forges Team completion receipts, verification claims, or active Team leases.
+pub fn map_personal_status_for_team(personal_status: &str) -> PersonalTeamStatusMapping {
+    match personal_status.trim().to_ascii_lowercase().as_str() {
+        "done" | "completed" | "complete" | "finished" | "closed" | "archived" => {
+            PersonalTeamStatusMapping {
+                definition_state: "archived",
+                runtime_state: None,
+                is_historical: true,
+            }
+        }
+        "cancelled" | "canceled" => PersonalTeamStatusMapping {
+            definition_state: "cancelled",
+            runtime_state: None,
+            is_historical: true,
+        },
+        "draft" => PersonalTeamStatusMapping {
+            definition_state: "draft",
+            runtime_state: None,
+            is_historical: false,
+        },
+        "planned" | "backlog" | "todo" => PersonalTeamStatusMapping {
+            definition_state: "enabled",
+            runtime_state: Some("planned"),
+            is_historical: false,
+        },
+        "claimed" | "in_progress" | "in-progress" | "wip" | "doing" | "working" => {
+            PersonalTeamStatusMapping {
+                definition_state: "enabled",
+                runtime_state: Some("in_progress"),
+                is_historical: false,
+            }
+        }
+        "blocked" | "waiting" | "stuck" => PersonalTeamStatusMapping {
+            definition_state: "enabled",
+            runtime_state: Some("blocked"),
+            is_historical: false,
+        },
+        _ => PersonalTeamStatusMapping {
+            definition_state: "enabled",
+            runtime_state: Some("ready"),
+            is_historical: false,
+        },
+    }
+}
+
+pub fn summarize_personal_status_breakdown(works: &[BootstrapWorkSpec]) -> PersonalStatusBreakdown {
+    let mut breakdown = PersonalStatusBreakdown::default();
+    for work in works {
+        breakdown.record(map_personal_status_for_team(&work.personal_status));
+    }
+    breakdown
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapLedgerRender {
     pub ledger_bytes: Vec<u8>,
@@ -391,6 +486,32 @@ pub struct BootstrapLedgerRender {
     pub historical_baseline_count: usize,
     pub cancelled_works_count: usize,
     pub resolved_historical_dependencies: usize,
+    pub status_breakdown: PersonalStatusBreakdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonalSyncRuntimeTarget {
+    pub work_id: String,
+    pub definition_state: &'static str,
+    pub runtime_state: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonalSyncLedgerRender {
+    pub ledger_bytes: Vec<u8>,
+    pub workstream_id: String,
+    pub workstream_key: String,
+    pub goals_count: usize,
+    pub added_works_count: usize,
+    pub updated_works_count: usize,
+    pub preserved_team_works_count: usize,
+    pub active_works_count: usize,
+    pub historical_baseline_count: usize,
+    pub cancelled_works_count: usize,
+    pub resolved_historical_dependencies: usize,
+    pub skipped_live_team_works: Vec<String>,
+    pub status_breakdown: PersonalStatusBreakdown,
+    pub runtime_targets: Vec<PersonalSyncRuntimeTarget>,
 }
 
 fn is_valid_bootstrap_key(raw: &str) -> bool {
@@ -508,13 +629,10 @@ pub fn render_bootstrap_workstream_ledger(
         if !work_keys_seen.insert(key.to_string()) {
             return Err(Error::InvalidInput(format!("duplicate work key `{key}`")));
         }
-        match work.personal_status.trim().to_ascii_lowercase().as_str() {
-            "done" | "completed" | "archived" | "cancelled" => {
-                historical_keys.insert(key.to_string());
-            }
-            _ => {
-                active_keys.insert(key.to_string());
-            }
+        if map_personal_status_for_team(&work.personal_status).is_historical {
+            historical_keys.insert(key.to_string());
+        } else {
+            active_keys.insert(key.to_string());
         }
     }
 
@@ -522,30 +640,21 @@ pub fn render_bootstrap_workstream_ledger(
     let mut historical_baseline_count = 0usize;
     let mut cancelled_works_count = 0usize;
     let mut resolved_historical_dependencies = 0usize;
+    let mut status_breakdown = PersonalStatusBreakdown::default();
     let mut work_items = Vec::with_capacity(works.len());
 
     for work in works {
         let key = work.key.trim();
         let title = work.title.trim();
-        let raw_status = work.personal_status.trim().to_ascii_lowercase();
-        let (definition_state, is_historical) = match raw_status.as_str() {
-            "done" | "completed" | "archived" => {
-                historical_baseline_count += 1;
-                ("archived", true)
-            }
-            "cancelled" => {
-                cancelled_works_count += 1;
-                ("cancelled", true)
-            }
-            "draft" => {
-                active_works_count += 1;
-                ("draft", false)
-            }
-            _ => {
-                active_works_count += 1;
-                ("enabled", false)
-            }
-        };
+        let mapping = map_personal_status_for_team(&work.personal_status);
+        status_breakdown.record(mapping);
+        let definition_state = mapping.definition_state;
+        let is_historical = mapping.is_historical;
+        match definition_state {
+            "archived" => historical_baseline_count += 1,
+            "cancelled" => cancelled_works_count += 1,
+            _ => active_works_count += 1,
+        }
 
         let mut acceptance: Vec<String> = work
             .acceptance
@@ -715,6 +824,458 @@ pub fn render_bootstrap_workstream_ledger(
         historical_baseline_count,
         cancelled_works_count,
         resolved_historical_dependencies,
+        status_breakdown,
+    })
+}
+
+/// Merge an incoming Personal AWR goal/work bundle into an existing Team project's
+/// workstream ledger while preserving:
+/// - All Team-only goals and work items not mentioned in the Personal bundle;
+/// - Existing per-work workstream ownership (never triggering unauthorized moves);
+/// - Bit-for-bit definitions of live-Team-protected works (active claims, active
+///   sessions, unsettled executions, recovery-blocked items, selected completion
+///   receipts, or open/approved review rounds).
+#[allow(clippy::too_many_arguments)]
+pub fn render_personal_sync_workstream_ledger(
+    catalog: &WorkstreamCatalog,
+    workstream_key: Option<&str>,
+    previous_ledger_bytes: Option<&[u8]>,
+    existing_workstreams: &BTreeMap<String, String>,
+    existing_fallback_works: &[Value],
+    existing_fallback_goals: &BTreeMap<String, Value>,
+    live_protected_work_ids: &BTreeSet<String>,
+    goals: &[BootstrapGoalSpec],
+    works: &[BootstrapWorkSpec],
+) -> Result<PersonalSyncLedgerRender> {
+    catalog
+        .validate()
+        .map_err(|e| Error::InvalidInput(e.to_string()))?;
+    if works.is_empty() {
+        return Err(Error::InvalidInput(
+            "personal sync requires at least one work item".into(),
+        ));
+    }
+    if works.len() > 2_000 {
+        return Err(Error::InvalidInput(
+            "personal sync exceeds the 2000 work item limit".into(),
+        ));
+    }
+    if goals.len() > 500 {
+        return Err(Error::InvalidInput(
+            "personal sync exceeds the 500 goal limit".into(),
+        ));
+    }
+
+    let target_ws = match workstream_key.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(key) => catalog
+            .workstreams
+            .iter()
+            .find(|ws| ws.external_key == key || ws.id.to_string() == key)
+            .ok_or_else(|| {
+                Error::InvalidInput(format!("unknown target workstream `{key}` in catalog"))
+            })?,
+        None => catalog
+            .workstreams
+            .first()
+            .ok_or_else(|| Error::InvalidInput("workstream catalog has no workstreams".into()))?,
+    };
+    let target_ws_key = target_ws.external_key.clone();
+    let target_ws_id = target_ws.id.to_string();
+
+    // Load previous goals & work items verbatim from prior ledger.yaml when available.
+    let mut goals_map = serde_json::Map::new();
+    let mut prev_work_order: Vec<String> = Vec::new();
+    let mut prev_works_by_id: BTreeMap<String, Value> = BTreeMap::new();
+
+    if let Some(bytes) = previous_ledger_bytes {
+        if let Ok(doc) = serde_yaml_ng::from_slice::<Value>(bytes) {
+            if let Some(prev_goals) = doc.get("goals").and_then(Value::as_object) {
+                for (k, v) in prev_goals {
+                    let key = k.trim();
+                    if !key.is_empty() {
+                        goals_map.insert(key.to_string(), v.clone());
+                    }
+                }
+            }
+            if let Some(prev_items) = doc.get("work_items").and_then(Value::as_array) {
+                for entry in prev_items {
+                    if let Some(id) = entry
+                        .get("id")
+                        .or_else(|| entry.get("key"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !prev_works_by_id.contains_key(id) {
+                            prev_work_order.push(id.to_string());
+                            prev_works_by_id.insert(id.to_string(), entry.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (k, v) in existing_fallback_goals {
+        let key = k.trim();
+        if !key.is_empty() && !goals_map.contains_key(key) {
+            goals_map.insert(key.to_string(), v.clone());
+        }
+    }
+    for entry in existing_fallback_works {
+        if let Some(id) = entry
+            .get("id")
+            .or_else(|| entry.get("key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !prev_works_by_id.contains_key(id) {
+                prev_work_order.push(id.to_string());
+                prev_works_by_id.insert(id.to_string(), entry.clone());
+            }
+        }
+    }
+
+    // Merge incoming Personal goals onto existing goals (preserving Team-only goals).
+    let mut incoming_goal_keys = BTreeSet::new();
+    for goal in goals {
+        let key = goal.key.trim();
+        let title = goal.title.trim();
+        if !is_valid_bootstrap_key(key) {
+            return Err(Error::InvalidInput(format!("invalid goal key `{key}`")));
+        }
+        if title.is_empty() || title.chars().any(char::is_control) {
+            return Err(Error::InvalidInput(format!(
+                "invalid goal title for `{key}`"
+            )));
+        }
+        if !incoming_goal_keys.insert(key.to_string()) {
+            return Err(Error::InvalidInput(format!("duplicate goal key `{key}`")));
+        }
+        let status = goal.status.trim();
+        let normalized_status = if status.is_empty()
+            || status.eq_ignore_ascii_case("unknown")
+            || status.chars().any(char::is_control)
+        {
+            "active"
+        } else {
+            status
+        };
+        let criteria: Vec<Value> = goal
+            .success_criteria
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty() && !c.chars().any(char::is_control))
+            .map(|c| Value::String(c.to_string()))
+            .collect();
+        goals_map.insert(
+            key.to_string(),
+            serde_json::json!({
+                "title": title,
+                "status": normalized_status,
+                "acceptance": criteria,
+            }),
+        );
+    }
+
+    // Validate all incoming works and build the full active vs historical key partition.
+    let mut incoming_keys = BTreeSet::new();
+    let mut incoming_by_key: BTreeMap<String, &BootstrapWorkSpec> = BTreeMap::new();
+    for work in works {
+        let key = work.key.trim();
+        let title = work.title.trim();
+        if !is_valid_bootstrap_key(key) {
+            return Err(Error::InvalidInput(format!("invalid work key `{key}`")));
+        }
+        WorkId::new(key.to_string())
+            .map_err(|e| Error::InvalidInput(format!("invalid work key `{key}`: {e}")))?;
+        if title.is_empty() || title.chars().any(char::is_control) {
+            return Err(Error::InvalidInput(format!(
+                "invalid work title for `{key}`"
+            )));
+        }
+        if !incoming_keys.insert(key.to_string()) {
+            return Err(Error::InvalidInput(format!("duplicate work key `{key}`")));
+        }
+        incoming_by_key.insert(key.to_string(), work);
+    }
+
+    let mut active_keys = BTreeSet::new();
+    let mut historical_keys = BTreeSet::new();
+
+    for (prev_id, prev_item) in &prev_works_by_id {
+        let keep_preserved =
+            !incoming_by_key.contains_key(prev_id) || live_protected_work_ids.contains(prev_id);
+        if keep_preserved {
+            let def_state = prev_item
+                .get("definition_state")
+                .and_then(Value::as_str)
+                .unwrap_or("enabled");
+            if matches!(def_state, "archived" | "cancelled") {
+                historical_keys.insert(prev_id.clone());
+            } else {
+                active_keys.insert(prev_id.clone());
+            }
+        }
+    }
+    for work in works {
+        let key = work.key.trim();
+        if live_protected_work_ids.contains(key) && prev_works_by_id.contains_key(key) {
+            continue;
+        }
+        if map_personal_status_for_team(&work.personal_status).is_historical {
+            historical_keys.insert(key.to_string());
+        } else {
+            active_keys.insert(key.to_string());
+        }
+    }
+
+    let mut work_items: Vec<Value> = Vec::with_capacity(prev_works_by_id.len() + works.len());
+    let mut added_works_count = 0usize;
+    let mut updated_works_count = 0usize;
+    let mut preserved_team_works_count = 0usize;
+    let mut active_works_count = 0usize;
+    let mut historical_baseline_count = 0usize;
+    let mut cancelled_works_count = 0usize;
+    let mut resolved_historical_dependencies = 0usize;
+    let mut skipped_live_team_works: Vec<String> = Vec::new();
+    let mut status_breakdown = PersonalStatusBreakdown::default();
+    let mut runtime_targets: Vec<PersonalSyncRuntimeTarget> = Vec::new();
+
+    // 1. Preserve existing Team-only works and live-Team-protected works verbatim.
+    for prev_id in &prev_work_order {
+        let Some(prev_item) = prev_works_by_id.get(prev_id) else {
+            continue;
+        };
+        let in_incoming = incoming_by_key.contains_key(prev_id);
+        let is_protected = live_protected_work_ids.contains(prev_id);
+        if !in_incoming || is_protected {
+            if in_incoming && is_protected {
+                skipped_live_team_works.push(prev_id.clone());
+            } else {
+                preserved_team_works_count += 1;
+            }
+            let mut preserved = prev_item.clone();
+            if let Some(obj) = preserved.as_object_mut() {
+                if !obj.contains_key("workstream") {
+                    let ws = existing_workstreams
+                        .get(prev_id)
+                        .cloned()
+                        .unwrap_or_else(|| target_ws_key.clone());
+                    obj.insert("workstream".into(), Value::String(ws));
+                }
+            }
+            work_items.push(preserved);
+        }
+    }
+
+    // 2. Render incoming Personal works that are not live-Team-protected.
+    for work in works {
+        let key = work.key.trim();
+        if live_protected_work_ids.contains(key) && prev_works_by_id.contains_key(key) {
+            continue;
+        }
+        let title = work.title.trim();
+        if prev_works_by_id.contains_key(key) {
+            updated_works_count += 1;
+        } else {
+            added_works_count += 1;
+        }
+        let mapping = map_personal_status_for_team(&work.personal_status);
+        status_breakdown.record(mapping);
+        let definition_state = mapping.definition_state;
+        let is_historical = mapping.is_historical;
+        match definition_state {
+            "archived" => historical_baseline_count += 1,
+            "cancelled" => cancelled_works_count += 1,
+            _ => active_works_count += 1,
+        }
+        runtime_targets.push(PersonalSyncRuntimeTarget {
+            work_id: key.to_string(),
+            definition_state,
+            runtime_state: mapping.runtime_state,
+        });
+
+        let mut acceptance: Vec<String> = work
+            .acceptance
+            .iter()
+            .map(|a| a.trim())
+            .filter(|a| !a.is_empty() && !a.chars().any(char::is_control))
+            .map(ToOwned::to_owned)
+            .collect();
+        if acceptance.is_empty() {
+            acceptance.push(DEFAULT_BOOTSTRAP_ACCEPTANCE.to_string());
+        }
+
+        let mut depends_on = Vec::new();
+        let mut resolved_deps = Vec::new();
+        let mut historical_deps = Vec::new();
+        let mut seen_deps = BTreeSet::new();
+        for dep in &work.dependencies {
+            let dep_key = dep.trim();
+            if dep_key.is_empty() || dep_key == key || !seen_deps.insert(dep_key.to_string()) {
+                continue;
+            }
+            if !is_historical {
+                if active_keys.contains(dep_key) {
+                    depends_on.push(dep_key.to_string());
+                } else if historical_keys.contains(dep_key) {
+                    resolved_deps.push(dep_key.to_string());
+                    resolved_historical_dependencies += 1;
+                } else {
+                    return Err(Error::InvalidInput(format!(
+                        "work `{key}` depends on unknown work `{dep_key}`"
+                    )));
+                }
+            } else if active_keys.contains(dep_key) || historical_keys.contains(dep_key) {
+                historical_deps.push(dep_key.to_string());
+            }
+        }
+
+        let mut goal_refs = Vec::new();
+        let mut seen_goals = BTreeSet::new();
+        for g in &work.goal_keys {
+            let gk = g.trim();
+            if !gk.is_empty()
+                && !gk.chars().any(char::is_control)
+                && seen_goals.insert(gk.to_string())
+            {
+                goal_refs.push(gk.to_string());
+            }
+        }
+
+        let mut paths = Vec::new();
+        let mut seen_paths = BTreeSet::new();
+        for p in &work.scope_paths {
+            let clean = p.trim();
+            if !clean.is_empty()
+                && !clean.chars().any(char::is_control)
+                && seen_paths.insert(clean.to_string())
+            {
+                paths.push(clean.to_string());
+            }
+        }
+
+        let ws_key = existing_workstreams
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| target_ws_key.clone());
+
+        let mut item = serde_json::Map::new();
+        item.insert("id".into(), Value::String(key.to_string()));
+        item.insert("title".into(), Value::String(title.to_string()));
+        item.insert("workstream".into(), Value::String(ws_key));
+        item.insert(
+            "definition_state".into(),
+            Value::String(definition_state.to_string()),
+        );
+        item.insert(
+            "acceptance".into(),
+            Value::Array(acceptance.into_iter().map(Value::String).collect()),
+        );
+        if !goal_refs.is_empty() {
+            item.insert(
+                "goals".into(),
+                Value::Array(goal_refs.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !depends_on.is_empty() {
+            item.insert(
+                "depends_on".into(),
+                Value::Array(depends_on.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !paths.is_empty() {
+            item.insert(
+                "paths".into(),
+                Value::Array(paths.into_iter().map(Value::String).collect()),
+            );
+        }
+        if is_historical {
+            item.insert(
+                "historical_origin".into(),
+                Value::String(if definition_state == "archived" {
+                    "personal_done_baseline".into()
+                } else {
+                    "personal_cancelled_baseline".into()
+                }),
+            );
+        }
+        if !resolved_deps.is_empty() {
+            item.insert(
+                "resolved_historical_dependencies".into(),
+                Value::Array(resolved_deps.into_iter().map(Value::String).collect()),
+            );
+        }
+        if !historical_deps.is_empty() {
+            item.insert(
+                "historical_dependencies".into(),
+                Value::Array(historical_deps.into_iter().map(Value::String).collect()),
+            );
+        }
+        work_items.push(Value::Object(item));
+    }
+
+    let all_goal_keys: Vec<String> = goals_map.keys().cloned().collect();
+    let definitions: Vec<Value> = catalog
+        .workstreams
+        .iter()
+        .map(|ws| {
+            let mut ws_goal_keys: Vec<String> = ws.goal_keys.clone();
+            if ws.id == target_ws.id {
+                let mut existing: BTreeSet<String> = ws_goal_keys.iter().cloned().collect();
+                for key in &all_goal_keys {
+                    if existing.insert(key.clone()) {
+                        ws_goal_keys.push(key.clone());
+                    }
+                }
+            }
+            serde_json::json!({
+                "id": ws.id.to_string(),
+                "external_key": ws.external_key,
+                "title": ws.title,
+                "state": match ws.state {
+                    WorkstreamState::Active => "active",
+                    WorkstreamState::Paused => "paused",
+                    WorkstreamState::Archived => "archived",
+                },
+                "authority_version": ws.authority_version,
+                "goal_keys": ws_goal_keys,
+                "acceptance_contracts": ws.acceptance_contracts,
+            })
+        })
+        .collect();
+
+    let mut ws_obj = serde_json::Map::new();
+    ws_obj.insert("version".into(), Value::from(catalog.version));
+    if let Some(legacy) = catalog.legacy_default {
+        ws_obj.insert("legacy_default".into(), Value::String(legacy.to_string()));
+    }
+    ws_obj.insert("definitions".into(), Value::Array(definitions));
+
+    let doc = serde_json::json!({
+        "workstreams": Value::Object(ws_obj),
+        "goals": Value::Object(goals_map),
+        "work_items": Value::Array(work_items),
+    });
+    let yaml = serde_yaml_ng::to_string(&doc)
+        .map_err(|e| Error::InvalidInput(format!("failed to render personal sync ledger: {e}")))?;
+
+    Ok(PersonalSyncLedgerRender {
+        ledger_bytes: yaml.into_bytes(),
+        workstream_id: target_ws_id,
+        workstream_key: target_ws_key,
+        goals_count: all_goal_keys.len(),
+        added_works_count,
+        updated_works_count,
+        preserved_team_works_count,
+        active_works_count,
+        historical_baseline_count,
+        cancelled_works_count,
+        resolved_historical_dependencies,
+        skipped_live_team_works,
+        status_breakdown,
+        runtime_targets,
     })
 }
 
@@ -2664,6 +3225,234 @@ mod tests {
         assert_eq!(
             defs.works["W-DROP"].definition_state,
             awr_team::DraftDefinitionState::Cancelled
+        );
+    }
+
+    #[test]
+    fn personal_status_mapping_covers_every_lifecycle_state() {
+        let draft = map_personal_status_for_team("draft");
+        assert_eq!(draft.definition_state, "draft");
+        assert_eq!(draft.runtime_state, None);
+        assert!(!draft.is_historical);
+
+        let planned = map_personal_status_for_team("planned");
+        assert_eq!(planned.definition_state, "enabled");
+        assert_eq!(planned.runtime_state, Some("planned"));
+
+        let ready = map_personal_status_for_team("ready");
+        assert_eq!(ready.definition_state, "enabled");
+        assert_eq!(ready.runtime_state, Some("ready"));
+
+        for st in ["claimed", "in_progress", "in-progress", "wip"] {
+            let active = map_personal_status_for_team(st);
+            assert_eq!(active.definition_state, "enabled");
+            assert_eq!(active.runtime_state, Some("in_progress"));
+        }
+
+        let blocked = map_personal_status_for_team("blocked");
+        assert_eq!(blocked.definition_state, "enabled");
+        assert_eq!(blocked.runtime_state, Some("blocked"));
+
+        let done = map_personal_status_for_team("completed");
+        assert_eq!(done.definition_state, "archived");
+        assert_eq!(done.runtime_state, None);
+        assert!(done.is_historical);
+
+        let cancelled = map_personal_status_for_team("cancelled");
+        assert_eq!(cancelled.definition_state, "cancelled");
+        assert_eq!(cancelled.runtime_state, None);
+        assert!(cancelled.is_historical);
+    }
+
+    #[test]
+    fn personal_sync_merges_statuses_preserves_team_only_and_protects_live_works() {
+        let ws_id = awr_core::Id::new();
+        let catalog = WorkstreamCatalog {
+            version: awr_core::WORKSTREAM_CATALOG_VERSION,
+            project_id: "proj-sync".into(),
+            legacy_default: Some(ws_id),
+            workstreams: vec![Workstream {
+                id: ws_id,
+                project_id: "proj-sync".into(),
+                external_key: "main".into(),
+                title: "Main".into(),
+                state: WorkstreamState::Active,
+                authority_version: 1,
+                goal_keys: vec![],
+                acceptance_contracts: vec![],
+            }],
+        };
+
+        let initial_goals = vec![
+            BootstrapGoalSpec {
+                key: "G-1".into(),
+                title: "Initial Goal".into(),
+                status: "active".into(),
+                success_criteria: vec![],
+            },
+            BootstrapGoalSpec {
+                key: "G-TEAM".into(),
+                title: "Team Only Goal".into(),
+                status: "active".into(),
+                success_criteria: vec![],
+            },
+        ];
+        let initial_works = vec![
+            BootstrapWorkSpec {
+                key: "W-1".into(),
+                title: "Task 1".into(),
+                personal_status: "ready".into(),
+                acceptance: vec!["ok".into()],
+                dependencies: vec![],
+                goal_keys: vec!["G-1".into()],
+                scope_paths: vec![],
+                evidence_provenance_sha256s: vec![],
+                checkpoint_provenance_sha256s: vec![],
+            },
+            BootstrapWorkSpec {
+                key: "W-LIVE".into(),
+                title: "Claimed In Team".into(),
+                personal_status: "ready".into(),
+                acceptance: vec!["team acceptance".into()],
+                dependencies: vec![],
+                goal_keys: vec!["G-1".into()],
+                scope_paths: vec!["src/live.rs".into()],
+                evidence_provenance_sha256s: vec![],
+                checkpoint_provenance_sha256s: vec![],
+            },
+            BootstrapWorkSpec {
+                key: "W-TEAM-ONLY".into(),
+                title: "Created Only In Team".into(),
+                personal_status: "planned".into(),
+                acceptance: vec!["stay intact".into()],
+                dependencies: vec![],
+                goal_keys: vec!["G-TEAM".into()],
+                scope_paths: vec![],
+                evidence_provenance_sha256s: vec![],
+                checkpoint_provenance_sha256s: vec![],
+            },
+        ];
+        let initial = render_bootstrap_workstream_ledger(
+            &catalog,
+            Some("main"),
+            &initial_goals,
+            &initial_works,
+        )
+        .unwrap();
+        assert_eq!(initial.status_breakdown.ready, 2);
+        assert_eq!(initial.status_breakdown.planned, 1);
+
+        let updated_works = vec![
+            BootstrapWorkSpec {
+                key: "W-1".into(),
+                title: "Task 1 Completed".into(),
+                personal_status: "completed".into(),
+                acceptance: vec!["ok".into()],
+                dependencies: vec![],
+                goal_keys: vec!["G-1".into()],
+                scope_paths: vec![],
+                evidence_provenance_sha256s: vec![],
+                checkpoint_provenance_sha256s: vec![],
+            },
+            BootstrapWorkSpec {
+                key: "W-LIVE".into(),
+                title: "Should Be Protected".into(),
+                personal_status: "cancelled".into(),
+                acceptance: vec!["overwrite attempt".into()],
+                dependencies: vec![],
+                goal_keys: vec!["G-1".into()],
+                scope_paths: vec![],
+                evidence_provenance_sha256s: vec![],
+                checkpoint_provenance_sha256s: vec![],
+            },
+            BootstrapWorkSpec {
+                key: "W-2".into(),
+                title: "Task 2 In Progress".into(),
+                personal_status: "in_progress".into(),
+                acceptance: vec!["api ready".into()],
+                dependencies: vec!["W-1".into()],
+                goal_keys: vec!["G-1".into()],
+                scope_paths: vec![],
+                evidence_provenance_sha256s: vec![],
+                checkpoint_provenance_sha256s: vec![],
+            },
+            BootstrapWorkSpec {
+                key: "W-3".into(),
+                title: "Task 3 Blocked".into(),
+                personal_status: "blocked".into(),
+                acceptance: vec!["unblocked".into()],
+                dependencies: vec!["W-2".into()],
+                goal_keys: vec!["G-1".into()],
+                scope_paths: vec![],
+                evidence_provenance_sha256s: vec![],
+                checkpoint_provenance_sha256s: vec![],
+            },
+        ];
+
+        let protected = BTreeSet::from(["W-LIVE".to_string()]);
+        let synced = render_personal_sync_workstream_ledger(
+            &catalog,
+            Some("main"),
+            Some(&initial.ledger_bytes),
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+            &protected,
+            &[BootstrapGoalSpec {
+                key: "G-1".into(),
+                title: "Initial Goal Updated".into(),
+                status: "active".into(),
+                success_criteria: vec!["ship".into()],
+            }],
+            &updated_works,
+        )
+        .unwrap();
+
+        assert_eq!(synced.added_works_count, 2); // W-2, W-3
+        assert_eq!(synced.updated_works_count, 1); // W-1
+        assert_eq!(synced.preserved_team_works_count, 1); // W-TEAM-ONLY
+        assert_eq!(synced.skipped_live_team_works, vec!["W-LIVE"]);
+        assert_eq!(synced.resolved_historical_dependencies, 1); // W-2 -> W-1 (now archived)
+        assert_eq!(synced.goals_count, 2); // G-1 + preserved G-TEAM
+        assert_eq!(synced.status_breakdown.in_progress, 1);
+        assert_eq!(synced.status_breakdown.blocked, 1);
+        assert_eq!(synced.status_breakdown.archived, 1);
+
+        let loc = SoleSourceLocation::server_directory(Path::new("/sync-test"), "ledger.yaml")
+            .unwrap();
+        let pkg = prepare_publish_from_ledger_bytes(
+            &loc,
+            Path::new("/sync-test"),
+            &synced.ledger_bytes,
+            "proj-sync",
+            &PublishPrepOptions::default(),
+        )
+        .unwrap();
+        let defs_bytes = pkg
+            .files
+            .iter()
+            .find(|f| f.path == TASK_DEFINITIONS_FILE)
+            .unwrap()
+            .bytes
+            .as_slice();
+        let defs: TaskDefinitions = serde_json::from_slice(defs_bytes).unwrap();
+        assert_eq!(defs.works["W-LIVE"].title, "Claimed In Team");
+        assert_eq!(
+            defs.works["W-LIVE"].definition_state,
+            awr_team::DraftDefinitionState::Enabled
+        );
+        assert_eq!(defs.works["W-TEAM-ONLY"].title, "Created Only In Team");
+        assert_eq!(
+            defs.works["W-1"].definition_state,
+            awr_team::DraftDefinitionState::Archived
+        );
+        assert_eq!(
+            defs.works["W-2"].definition_state,
+            awr_team::DraftDefinitionState::Enabled
+        );
+        assert_eq!(
+            defs.works["W-3"].definition_state,
+            awr_team::DraftDefinitionState::Enabled
         );
     }
 }

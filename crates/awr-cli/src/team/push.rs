@@ -84,6 +84,10 @@ pub struct PushArgs {
     /// Execute push: create project if needed, bootstrap initial Team snapshot, and bind locally.
     #[arg(long, conflicts_with = "dry_run")]
     pub apply: bool,
+    /// Synchronize Personal tasks and statuses into an existing Team project (preserves Team-only
+    /// tasks and protects tasks with active Team execution/reviews). Use with `--apply`.
+    #[arg(long)]
+    pub sync: bool,
     /// Skip automatic `POST /v1/projects` creation (require the target empty project to already exist).
     #[arg(long)]
     pub no_create: bool,
@@ -109,6 +113,7 @@ struct StrategyASummary {
     cancelled_works_count: usize,
     resolved_historical_dependencies: usize,
     goals_count: usize,
+    status_breakdown: awr_source::PersonalStatusBreakdown,
 }
 
 fn validate_slug(raw: &str, label: &str) -> Result<String, Error> {
@@ -171,10 +176,7 @@ fn derive_service_base_url(url_str: &str) -> Result<Url, Error> {
 }
 
 fn is_historical_personal_status(status: &str) -> bool {
-    matches!(
-        status.trim().to_ascii_lowercase().as_str(),
-        "done" | "completed" | "archived" | "cancelled"
-    )
+    awr_source::map_personal_status_for_team(status).is_historical
 }
 
 fn summarize_strategy_a(plan: &MigrationPlan) -> StrategyASummary {
@@ -182,10 +184,13 @@ fn summarize_strategy_a(plan: &MigrationPlan) -> StrategyASummary {
     let mut historical_baseline_count = 0usize;
     let mut cancelled_works_count = 0usize;
     let mut historical_keys = BTreeSet::new();
+    let mut status_breakdown = awr_source::PersonalStatusBreakdown::default();
 
     for work in &plan.selected_works {
-        match work.personal_status.trim().to_ascii_lowercase().as_str() {
-            "done" | "completed" | "archived" => {
+        let mapping = awr_source::map_personal_status_for_team(&work.personal_status);
+        status_breakdown.record(mapping);
+        match mapping.definition_state {
+            "archived" => {
                 historical_baseline_count += 1;
                 historical_keys.insert(work.key.as_str());
             }
@@ -222,6 +227,7 @@ fn summarize_strategy_a(plan: &MigrationPlan) -> StrategyASummary {
         cancelled_works_count,
         resolved_historical_dependencies,
         goals_count: plan.goals.len(),
+        status_breakdown,
     }
 }
 
@@ -480,13 +486,18 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
         .to_string();
     let request_id = match args.request_id.as_deref() {
         Some(raw) => validate_request_id(raw)?,
-        None => format!("bootstrap-{}", &plan.provenance_sha256[..16]),
+        None => format!(
+            "{}-{}",
+            if args.sync { "sync" } else { "bootstrap" },
+            &plan.provenance_sha256[..16]
+        ),
     };
 
     if !args.apply {
         let output = json!({
             "ok": plan.blockers.is_empty() && !plan.selected_works.is_empty(),
-            "mode": "dry_run",
+            "mode": if args.sync { "dry_run_sync" } else { "dry_run" },
+            "sync": args.sync,
             "applied": false,
             "target_project_key": suggested_key,
             "target_project_title": project_title,
@@ -500,7 +511,8 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
             println!("{output}");
         } else {
             println!(
-                "Team push dry-run preview (Strategy A; read-only, pass --apply to initialize Team)"
+                "Team push dry-run preview (Strategy A{}; read-only, pass --apply to execute)",
+                if args.sync { " incremental sync" } else { "" }
             );
             println!(
                 "  Target project   : {} (key: {})",
@@ -510,8 +522,13 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
             println!("  Request ID       : {}", request_id);
             println!("  Provenance SHA256: {}", plan.provenance_sha256);
             println!(
-                "  Strategy A map   : {} active task(s) -> enabled (clean Team start, owned by you), {} historical done -> archived baseline, {} cancelled, {} goal(s)",
+                "  Strategy A map   : {} active (planned={}, ready={}, in_progress={}, blocked={}, draft={}), {} historical done -> archived, {} cancelled, {} goal(s)",
                 summary.active_works_count,
+                summary.status_breakdown.planned,
+                summary.status_breakdown.ready,
+                summary.status_breakdown.in_progress,
+                summary.status_breakdown.blocked,
+                summary.status_breakdown.draft,
                 summary.historical_baseline_count,
                 summary.cancelled_works_count,
                 summary.goals_count,
@@ -619,12 +636,30 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
         }
     }
 
-    // Step 2: Atomic Strategy A bootstrap activation.
-    let bootstrap_url = build_project_url(&target.base_url, &target.project_key, "bootstrap")?;
-    let bootstrap_payload = build_bootstrap_payload(&plan, &request_id, &target_workstream);
-    let receipt = target
-        .client
-        .post_raw_url(&bootstrap_url, &bootstrap_payload)?;
+    // Step 2: Atomic Strategy A bootstrap (initial) or incremental personal sync (--sync).
+    let endpoint = if args.sync {
+        "sync-personal"
+    } else {
+        "bootstrap"
+    };
+    let apply_url = build_project_url(&target.base_url, &target.project_key, endpoint)?;
+    let apply_payload = build_bootstrap_payload(&plan, &request_id, &target_workstream);
+    let receipt = match target.client.post_raw_url(&apply_url, &apply_payload) {
+        Ok(receipt) => receipt,
+        Err(CliFailure::TeamRemote {
+            ref report,
+            status: Some(409),
+        }) if !args.sync
+            && report.get("code").and_then(Value::as_str) == Some("WritebackRefused") =>
+        {
+            return Err(Error::RuleViolation(
+                "target Team project already has active work items; re-run with `--sync --apply` to update tasks and statuses incrementally while protecting active Team work"
+                    .into(),
+            )
+            .into());
+        }
+        Err(other) => return Err(other),
+    };
 
     let workstream_id = receipt
         .get("workstream_id")
@@ -671,7 +706,8 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
     let workbench_url = format!("{base_trimmed}/workbench?scope={}", target.project_key);
     let output = json!({
         "ok": true,
-        "mode": "apply",
+        "mode": if args.sync { "sync" } else { "apply" },
+        "sync": args.sync,
         "applied": true,
         "project_created": project_created,
         "binding_written": binding_written,
@@ -685,13 +721,20 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
         println!("{output}");
     } else {
         println!(
-            "Pushed & initialized Team project '{}' (Strategy A)",
+            "{} Team project '{}' (Strategy A)",
+            if args.sync {
+                "Synchronized Personal status & tasks into"
+            } else {
+                "Pushed & initialized"
+            },
             target.project_key
         );
         println!(
             "  Project created  : {}",
             if project_created {
                 "yes"
+            } else if args.sync {
+                "existing project (incremental sync)"
             } else {
                 "existing empty project"
             }
@@ -703,9 +746,28 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
             receipt["authority_epoch"].as_str().unwrap_or("-"),
             receipt["replayed"].as_bool().unwrap_or(false),
         );
+        if args.sync {
+            let skipped = receipt["skipped_live_team_works"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0);
+            println!(
+                "  Sync summary     : {} added, {} updated, {} status updated, {} Team-only preserved, {} live-Team protected",
+                receipt["added_works_count"].as_u64().unwrap_or(0),
+                receipt["updated_works_count"].as_u64().unwrap_or(0),
+                receipt["status_updated_count"].as_u64().unwrap_or(0),
+                receipt["preserved_team_works_count"].as_u64().unwrap_or(0),
+                skipped,
+            );
+        }
         println!(
-            "  Tasks mapped     : {} active, {} historical baseline (archived), {} cancelled, {} goal(s)",
+            "  Tasks mapped     : {} active (planned={}, ready={}, in_progress={}, blocked={}, draft={}), {} historical baseline (archived), {} cancelled, {} goal(s)",
             receipt["active_works_count"].as_u64().unwrap_or(0),
+            summary.status_breakdown.planned,
+            summary.status_breakdown.ready,
+            summary.status_breakdown.in_progress,
+            summary.status_breakdown.blocked,
+            summary.status_breakdown.draft,
             receipt["historical_baseline_count"].as_u64().unwrap_or(0),
             receipt["cancelled_works_count"].as_u64().unwrap_or(0),
             receipt["goals_count"].as_u64().unwrap_or(0),
@@ -926,6 +988,7 @@ adapter = "yaml-ledger-v1"
             status: MigrateStatusFilter::All,
             dry_run: false,
             apply: true,
+            sync: false,
             no_create: false,
             no_bind: false,
             force_bind: false,
@@ -983,6 +1046,7 @@ adapter = "yaml-ledger-v1"
             status: MigrateStatusFilter::All,
             dry_run: false,
             apply: true,
+            sync: false,
             no_create: false,
             no_bind: true,
             force_bind: false,
@@ -1022,6 +1086,7 @@ adapter = "yaml-ledger-v1"
             status: MigrateStatusFilter::All,
             dry_run: true,
             apply: false,
+            sync: false,
             no_create: false,
             no_bind: false,
             force_bind: false,
@@ -1031,6 +1096,57 @@ adapter = "yaml-ledger-v1"
         run(&dir, &args, true).unwrap();
         assert!(!dir.join(".awr/team-binding.json").exists());
         assert!(!dir.join(".awr/state.db").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_sync_apply_posts_to_sync_personal_endpoint() {
+        let dir =
+            std::env::temp_dir().join(format!("awr-team-push-sync-{}", awr_core::Id::new()));
+        write_personal_fixture(&dir);
+        let (base_url, handle) = spawn_mock_team_server(true);
+
+        let env_name = format!("AWR_TEST_PUSH_SYNC_TOKEN_{}", awr_core::Id::new());
+        // SAFETY: unique env var name used strictly by this test.
+        unsafe {
+            std::env::set_var(
+                &env_name,
+                "awr1.owner.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            );
+        }
+
+        let args = PushArgs {
+            key: Some("local-demo".into()),
+            title: None,
+            workstream: Some("main".into()),
+            workstream_title: None,
+            time_zone: None,
+            tenant_id: None,
+            team_url: Some(base_url),
+            remote: None,
+            token_env: env_name.clone(),
+            works: vec![],
+            status: MigrateStatusFilter::All,
+            dry_run: false,
+            apply: true,
+            sync: true,
+            no_create: false,
+            no_bind: true,
+            force_bind: false,
+            request_id: Some("sync-req-1".into()),
+            export_bundle: None,
+        };
+        run(&dir, &args, true).unwrap();
+
+        unsafe {
+            std::env::remove_var(&env_name);
+        }
+
+        let captured = handle.join().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].0, "/v1/projects");
+        assert_eq!(captured[1].0, "/v1/projects/local-demo/sync-personal");
+        assert_eq!(captured[1].1["works"].as_array().unwrap().len(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
 }
