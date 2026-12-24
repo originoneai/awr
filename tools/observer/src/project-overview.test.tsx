@@ -559,6 +559,6 @@ describe('ProjectOverview prototype structure and interactions', () => {
     });
     await screen.findByTestId('project-progress-table');
     expect(screen.queryByTestId('project-delivery-goals')).toBeNull();
-    expect(screen.getByTestId('project-goal-summary').textContent).toContain('尚未登记交付目标');
+    expect(screen.getByTestId('project-goal-summary').textContent).toContain('暂无可见目标');
   });
 });
