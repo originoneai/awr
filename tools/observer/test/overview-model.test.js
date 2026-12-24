@@ -1381,3 +1381,73 @@ test('overview keeps historical works out of active works while exposing them vi
     ],
   );
 });
+
+test('overview-model accepts invalidation_reason on dependencies and never caches unmeasured reads into incomparable ordering', async (t) => {
+  const { bridge } = await modelFixture(t, (query, st) => {
+    if (query.op === 'dependencies.list') {
+      const { body } = defaultReply(query, st);
+      if (body.data.items.length > 0) {
+        body.data.items[0].invalidation_reason = null;
+      } else {
+        body.data.items = [{
+          work_id: 'issue-filter-api',
+          provider_work_id: 'provider-work-1',
+          provider_title: 'Provider Work',
+          work_title: 'Issue Filter API',
+          dependency_position: 1,
+          version_policy: 'current_contract',
+          review_assurance: null,
+          required_version: {
+            receipt_id: null,
+            contract_hash: 'a'.repeat(64),
+            source_snapshot_id: 'snap-1',
+          },
+          available_version: {
+            receipt_id: 'rcpt-1',
+            contract_hash: 'a'.repeat(64),
+            source_snapshot_id: 'snap-1',
+          },
+          adopted_version: null,
+          consumed_version: null,
+          adoption_valid: null,
+          validity: 'valid',
+          reason: null,
+          invalidation_reason: null,
+          missing: {
+            provider_title: null,
+            required_version: null,
+            available_version: null,
+            adopted_version: 'not_recorded',
+            consumed_version: 'not_recorded',
+          },
+        }];
+        body.data.total = 1;
+      }
+      return { body };
+    }
+    if (query.op === 'audit.development') {
+      return { body: activityReply(st, { scope: REAL_ACTIVITY.data.scope }) };
+    }
+    return undefined;
+  });
+
+  const callModel = (search = '?project=portal') => bridge.routes['GET /api/team/overview-model'](
+    new URL(`http://localhost/api/team/overview-model${search}`),
+    null,
+    { headers: { cookie: COOKIE } },
+    { setHeader() {} },
+  );
+
+  const first = await callModel('?project=portal');
+  assert.equal(first.ok, true);
+  assert.equal(first.input.dependencies.coverage, 'complete');
+  assert.equal(first.input.dependencies.items.length, 1);
+  assert.equal(first.freshness.authoritative.status, 'not_measured');
+  assert.equal(first.ordering, undefined);
+
+  // Follow-up ?fresh=1 read must NOT self-poison into ordering:'incomparable'.
+  const second = await callModel('?project=portal&fresh=1');
+  assert.equal(second.ok, true);
+  assert.equal(second.input.dependencies.coverage, 'complete');
+  assert.equal(second.ordering, undefined);
+});

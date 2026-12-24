@@ -870,7 +870,7 @@ function validDocumentHistory(reply) {
 function validDependency(item, work) {
   const fields = new Set(['work_id', 'provider_work_id', 'provider_title', 'version_policy', 'review_assurance',
     'required_version', 'available_version', 'adopted_version', 'consumed_version', 'adoption_valid',
-    'validity', 'reason', 'missing', 'work_title', 'dependency_position']);
+    'validity', 'reason', 'invalidation_reason', 'missing', 'work_title', 'dependency_position']);
   const versionFields = ['required_version', 'available_version', 'adopted_version', 'consumed_version'];
   const missingFields = ['provider_title', ...versionFields];
   const version = (value) => value === null || asObject(value)
@@ -885,6 +885,7 @@ function validDependency(item, work) {
     || !['current_contract', 'fixed_delivery'].includes(item.version_policy)
     || !['valid', 'upstream_changed', 'unavailable'].includes(item.validity)
     || !(item.reason === null || isBoundedId(item.reason))
+    || !(item.invalidation_reason === undefined || item.invalidation_reason === null || isBoundedId(item.invalidation_reason))
     || !(item.adoption_valid === null || typeof item.adoption_valid === 'boolean')
     || !versionFields.every((key) => version(item[key])) || !asObject(item.missing)
     || Object.keys(item.missing).length !== missingFields.length
@@ -2819,6 +2820,17 @@ function createTeamBridge(opts) {
         held.value?.freshness?.authoritative, value?.freshness?.authoritative);
       if (comparison === 'keep') return { comparison, value: structuredClone(held.value) };
       if (comparison === 'incomparable') return { comparison, value: null };
+    }
+    const incomingAuth = value?.freshness?.authoritative;
+    const incomingMeasured = Boolean(
+      incomingAuth
+      && (incomingAuth.status === 'measured' || incomingAuth.status === 'stale')
+      && typeof incomingAuth.project_revision === 'string' && incomingAuth.project_revision.length > 0
+      && typeof incomingAuth.source_snapshot_id === 'string' && incomingAuth.source_snapshot_id.length > 0
+      && typeof incomingAuth.coordinator_epoch === 'string' && incomingAuth.coordinator_epoch.length > 0
+    );
+    if (!incomingMeasured) {
+      return { comparison: 'not-cached', value };
     }
     return storeOverviewValue(req, 'overview-model', project, value, expectedGeneration)
       ? { comparison: 'stored', value }

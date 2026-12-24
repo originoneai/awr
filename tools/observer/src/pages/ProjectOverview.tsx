@@ -214,12 +214,17 @@ export function ProjectOverview({ project }: { project: string }) {
   const goalCursors: string[] = location.state?.goalCursors ?? [];
   const goals = useQuery(projectGoalsQueryOptions(project, revoked, goalCursors.at(-1)));
   const goalPage = goals.isSuccess ? goals.data.result?.data : undefined;
-  const namedGoals = (goalPage?.items ?? []).filter((goal) => goal.kind !== 'orphan_work' && goal.goal_id && goal.title);
+  const goalPageItems = goalPage?.items ?? [];
+  const namedGoals = goalPageItems.filter((goal) => goal.kind !== 'orphan_work' && goal.goal_id && goal.title);
+  // Server emits all kind="goal" entries before kind="orphan_work", so once any
+  // orphan_work appears on a page, later cursor pages contain no further named goals.
+  const pageHasOrphan = goalPageItems.some((item) => item.kind === 'orphan_work');
+  const hasMoreNamedGoals = Boolean(goalPage?.next_cursor) && !pageHasOrphan;
   const visibleGoals = namedGoals.filter((goal) => !historicalState(goal.status));
   const pastGoals = namedGoals.filter((goal) => historicalState(goal.status));
   const singleGoalInHeader = visibleGoals.length === 1 && visibleGoals[0].goal_id !== visibleGoals[0].title
-    && !goalPage?.next_cursor && !goalPage?.truncated && !goalCursors.length;
-  const hasGoalPage = visibleGoals.length > 0 || Boolean(goalPage?.next_cursor) || goalCursors.length > 0;
+    && !hasMoreNamedGoals && !(goalPage?.truncated && !pageHasOrphan) && !goalCursors.length;
+  const hasGoalPage = visibleGoals.length > 0 || hasMoreNamedGoals || goalCursors.length > 0;
   function pageGoals(next: string[]) {
     setSearchParams(searchParams, { replace: true, preventScrollReset: true, state: { ...location.state, goalCursors: next } });
   }
@@ -1023,7 +1028,7 @@ export function ProjectOverview({ project }: { project: string }) {
               {goalCursors.length > 0 ? (
                 <Button onClick={() => pageGoals(goalCursors.slice(0, -1))}>{t('projectViews.goalPrevious')}</Button>
               ) : null}
-              {goalPage?.next_cursor && !goalCursors.includes(goalPage.next_cursor) ? (
+              {hasMoreNamedGoals && goalPage?.next_cursor && !goalCursors.includes(goalPage.next_cursor) ? (
                 <Button onClick={() => pageGoals([...goalCursors, goalPage.next_cursor!])}>{t('projectViews.goalMore')}</Button>
               ) : null}
             </div>

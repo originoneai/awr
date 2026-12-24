@@ -79,8 +79,11 @@ function ProjectViews({ project }: { project: string }) {
   const drilldown = view === 'plan' || view === 'deps';
   const goals = useQuery(projectGoalsQueryOptions(project, revoked));
   const goalPage = goals.isSuccess ? goals.data.result?.data : undefined;
-  const namedGoals = (goalPage?.items ?? []).filter((item) => item.kind !== 'orphan_work' && !historicalState(item.status) && item.goal_id && item.title);
-  const singleGoal = namedGoals.length === 1 && !goalPage?.next_cursor && !goalPage?.truncated ? namedGoals[0] : null;
+  const goalPageItems = goalPage?.items ?? [];
+  const namedGoals = goalPageItems.filter((item) => item.kind !== 'orphan_work' && !historicalState(item.status) && item.goal_id && item.title);
+  const pageHasOrphan = goalPageItems.some((item) => item.kind === 'orphan_work');
+  const hasMoreNamedGoals = Boolean(goalPage?.next_cursor || goalPage?.truncated) && !pageHasOrphan;
+  const singleGoal = namedGoals.length === 1 && !hasMoreNamedGoals ? namedGoals[0] : null;
   const listState = location.state?.projectList;
   const fromList = listState?.first === true && !location.search;
   const listSearch = typeof listState?.search === 'string' ? listState.search : '';
@@ -181,7 +184,7 @@ function ProjectViews({ project }: { project: string }) {
               </button>
             ) : (
               <span data-testid="project-goal-summary">{goals.isPending ? t('common.loading')
-                : goals.isError || !goalPage || goalPage.truncated || goalPage.next_cursor ? t('projectViews.goalUnknown')
+                : goals.isError || !goalPage || hasMoreNamedGoals ? t('projectViews.goalUnknown')
                   : namedGoals.length ? t('projectViews.goalCount', { count: namedGoals.length }) : t('projectViews.goalMissing')}</span>
             )}
             {leadName ? (

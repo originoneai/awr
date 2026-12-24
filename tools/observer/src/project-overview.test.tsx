@@ -546,4 +546,19 @@ describe('ProjectOverview prototype structure and interactions', () => {
     const results = await axe(container);
     expect(results).toHaveNoViolations();
   });
+
+  it('falls back to workstreams progress table when goals.list returns only orphan_work pages', async () => {
+    setupOverview({
+      goals: {
+        items: [
+          { kind: 'orphan_work', goal_id: 'G-UNREGISTERED', title: 'Orphan task' },
+        ],
+        next_cursor: 'cursor-page-2',
+        truncated: true,
+      },
+    });
+    await screen.findByTestId('project-progress-table');
+    expect(screen.queryByTestId('project-delivery-goals')).toBeNull();
+    expect(screen.getByTestId('project-goal-summary').textContent).toContain('尚未登记交付目标');
+  });
 });
