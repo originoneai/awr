@@ -412,10 +412,11 @@ function validGoals(reply, op) {
     }
     return false;
   });
-  const outcome = (v) => keys(v, ['completion_status', 'receipt_id', 'independently_verified', 'return_count', 'rework_count'])
+  const outcome = (v) => keys(v, ['completion_status', 'receipt_id', 'independently_verified', 'personal_verified', 'return_count', 'rework_count'])
     && ['current', 'stale', 'not_completed', 'cancelled'].includes(v.completion_status)
     && (v.completion_status === 'current' ? isBoundedId(v.receipt_id) : v.receipt_id === null)
     && typeof v.independently_verified === 'boolean' && (!v.independently_verified || v.completion_status === 'current')
+    && (!('personal_verified' in v) || typeof v.personal_verified === 'boolean' && (!v.personal_verified || v.completion_status === 'current'))
     && (v.completion_status === 'cancelled' ? v.return_count === null && v.rework_count === null
       : count(v.return_count) && count(v.rework_count) && v.rework_count <= v.return_count);
   const task = (v) => keys(v, ['work_id', 'key', 'title', 'status', 'shared', 'outcome'])
@@ -424,7 +425,9 @@ function validGoals(reply, op) {
     && (!('outcome' in v) || outcome(v.outcome) && (v.status === 'cancelled') === (v.outcome.completion_status === 'cancelled'));
   const progressFields = ['visible_tasks', 'active_tasks', 'cancelled', 'shared_tasks', 'completed', 'independently_verified',
     'open', 'stale_completions', 'returned_tasks', 'rework_tasks', 'return_count', 'rework_count'];
-  const progress = (v, total) => keys(v, progressFields) && progressFields.every((field) => count(v[field]))
+  const progressAllowed = [...progressFields, 'personal_verified'];
+  const progress = (v, total) => keys(v, progressAllowed) && progressFields.every((field) => count(v[field]))
+    && (!('personal_verified' in v) || count(v.personal_verified) && v.independently_verified + v.personal_verified <= v.completed)
     && v.visible_tasks === total && v.active_tasks + v.cancelled === total
     && v.completed + v.open === v.active_tasks && v.independently_verified <= v.completed
     && v.stale_completions <= v.open && v.shared_tasks <= v.active_tasks && v.returned_tasks <= v.active_tasks

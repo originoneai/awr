@@ -207,3 +207,72 @@ test('goal progress covers visible tasks across pages without admitting unbounde
   s.response(body);
   assert.equal((await readGoal()).ok, true);
 });
+
+test('goal progress accepts personal_verified counts and rejects inflated or uncompleted personal_verified values', async (t) => {
+  const s = await setup(t);
+  const body = structuredClone(inspect);
+  const goal = body.data.goal;
+  goal.tasks = goal.tasks.map((task, idx) => ({
+    ...task,
+    shared: false,
+    outcome: idx === 0
+      ? {
+          completion_status: 'current',
+          receipt_id: 'rcpt-personal-1',
+          independently_verified: false,
+          personal_verified: true,
+          return_count: 0,
+          rework_count: 0,
+        }
+      : {
+          completion_status: 'not_completed',
+          receipt_id: null,
+          independently_verified: false,
+          personal_verified: false,
+          return_count: 0,
+          rework_count: 0,
+        },
+  }));
+  goal.progress = {
+    visible_tasks: 2,
+    active_tasks: 2,
+    completed: 1,
+    independently_verified: 0,
+    personal_verified: 1,
+    open: 1,
+    cancelled: 0,
+    shared_tasks: 0,
+    stale_completions: 0,
+    returned_tasks: 0,
+    rework_tasks: 0,
+    return_count: 0,
+    rework_count: 0,
+  };
+  goal.effort = {
+    session_count: 0,
+    active_session_count: 0,
+    duration: { status: 'not_collected', summed_ms: null, wall_clock_ms: null, sessions_with_duration: 0, sessions_without_duration: 0 },
+    tokens: { status: 'not_collected', input_tokens: null, output_tokens: null, cached_input_tokens: null, sessions_with_usage: 0, sessions_without_usage: 0 },
+    cost: { status: 'not_collected', currency: null, amount_micros: null },
+    coverage: { duration_status: 'not_collected', usage_status: 'not_collected', tasks_without_sessions: 2 },
+    additive_across_goals: false,
+    usage_provenance: 'caller_declared_host_session',
+    duration_basis: 'recorded_session_events',
+  };
+  s.response(body);
+  const okRes = await s.read('goal', '&goal_id=ship');
+  assert.equal(okRes.ok, true, JSON.stringify(okRes));
+  assert.equal(okRes.result.data.goal.progress.personal_verified, 1);
+
+  for (const mutate of [
+    (g) => { g.progress.personal_verified = 2; },
+    (g) => { g.progress.personal_verified = -1; },
+    (g) => { g.progress.independently_verified = 1; g.progress.personal_verified = 1; },
+    (g) => { g.tasks[1].outcome.personal_verified = true; },
+  ]) {
+    const bad = structuredClone(body);
+    mutate(bad.data.goal);
+    s.response(bad);
+    assert.equal((await s.read('goal', '&goal_id=ship')).error.code, 'BadGateway');
+  }
+});
