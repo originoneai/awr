@@ -276,3 +276,15 @@ test('goal progress accepts personal_verified counts and rejects inflated or unc
     assert.equal((await s.read('goal', '&goal_id=ship')).error.code, 'BadGateway');
   }
 });
+
+test('goals.list accepts legacy orphan_work records with descriptive sentence goal_id up to 512 chars', async (t) => {
+  const s = await setup(t);
+  const body = structuredClone(list);
+  const orphan = body.data.items.find((v) => v.kind === 'orphan_work');
+  assert.ok(orphan);
+  orphan.goal_id = 'Let Agent clients submit exact evidence bytes with accurate minimal binding guidance, preserving existing review and execution requirements.';
+  assert.ok(orphan.goal_id.length > 128);
+  s.response(body);
+  const res = await s.read();
+  assert.equal(res.ok, true, JSON.stringify(res));
+});

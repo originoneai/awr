@@ -445,8 +445,10 @@ function validGoals(reply, op) {
     && coverage(v.coverage.duration_status) && coverage(v.coverage.usage_status) && count(v.coverage.tasks_without_sessions)
     && v.additive_across_goals === false && v.usage_provenance === 'caller_declared_host_session'
     && v.duration_basis === 'recorded_session_events';
+  const boundedOrphanGoalId = (v) => typeof v === 'string' && v.length > 0 && v.length <= 512
+    && !/[\x00-\x1f\x7f]/.test(v);
   const orphan = (v) => keys(v, ['kind', 'goal_id', 'task', 'reason'])
-    && v.kind === 'orphan_work' && isBoundedId(v.goal_id) && task(v.task)
+    && v.kind === 'orphan_work' && boundedOrphanGoalId(v.goal_id) && task(v.task)
     && ['unknown_goal', 'cancelled_goal', 'archived_goal'].includes(v.reason);
   const goal = (v, preview) => keys(v, ['kind', 'goal_id', 'key', 'title', 'status',
     'success_criteria', 'departments', 'department_reason', 'tasks', 'hidden_task_count',
