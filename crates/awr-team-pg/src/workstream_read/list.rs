@@ -27,7 +27,7 @@ const LIST_PAGE_QUERY: &str = "WITH page AS MATERIALIZED (
         c.acceptance_count,c.definition_state,c.deprecation_decision_id,c.superseded_by_work_id,
         cr.id,cr.policy,cr.independence_kind,cr.approved_by_json->'team_independent_acceptance',
         (extract(epoch FROM cr.accepted_at)*1000)::bigint,
-        (cr.policy='personal_history_import' AND EXISTS(
+        COALESCE((cr.policy='personal_history_import' AND EXISTS(
           SELECT 1 FROM awr_team.evidence ev
           JOIN awr_team.artifacts a
             ON a.tenant_id=ev.tenant_id AND a.project_id=ev.project_id AND a.id=ev.artifact_id
@@ -38,7 +38,7 @@ const LIST_PAGE_QUERY: &str = "WITH page AS MATERIALIZED (
             AND ev.payload_json->>'origin'='personal_history_import'
             AND ev.payload_json->'original_evidence'->>'level' IN ('locally_verified','real_environment_validated','release_candidate','released')
             AND a.state='finalized' AND ev.digest=a.sha256
-        )) AS personal_verified_ev
+        )), FALSE) AS personal_verified_ev
         FROM page c
         LEFT JOIN awr_team.work_runtime r USING(tenant_id,project_id,scope_id,work_id)
         LEFT JOIN awr_team.completion_receipts cr
@@ -365,7 +365,7 @@ pub(super) async fn read_with_history(
             .get::<_, Option<Value>>(20)
             .and_then(|v| v.as_bool());
         let completion_accepted_at: Option<i64> = r.get(21);
-        let personal_verified_ev: bool = r.get(22);
+        let personal_verified_ev: bool = r.get::<_, Option<bool>>(22).unwrap_or(false);
         let completion_summary = completion_receipt_id
             .map(|receipt_id| {
                 let independently_verified = crate::completion_independence::independently_accepted(
@@ -472,5 +472,15 @@ mod tests {
         );
         // The checkpoint pointer is read for its timestamp only.
         assert!(normalized.contains("s.latest_checkpoint_id"));
+    }
+
+    #[test]
+    fn personal_verified_ev_coalesces_left_join_null_to_false() {
+        let normalized = LIST_PAGE_QUERY
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(normalized.contains("COALESCE((cr.policy='personal_history_import' AND EXISTS("));
+        assert!(normalized.contains(")), FALSE) AS personal_verified_ev"));
     }
 }

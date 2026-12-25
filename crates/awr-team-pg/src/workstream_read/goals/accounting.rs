@@ -12,6 +12,66 @@ struct Outcome {
     rework_count: i64,
 }
 
+const OUTCOMES_QUERY: &str = "WITH rework AS (
+            SELECT r.work_id, r.contract_hash, count(DISTINCT r.id) AS returns,
+                   count(DISTINCT e.payload_json->>'round_id') AS acknowledgements
+            FROM awr_team.review_rounds r
+            LEFT JOIN awr_team.events e ON e.tenant_id=r.tenant_id AND e.project_id=r.project_id
+              AND e.work_id=r.work_id AND e.event_type='work.rework' AND e.payload_json->>'round_id'=r.id
+            WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.work_id=ANY($4) AND r.state='rejected'
+            GROUP BY r.work_id, r.contract_hash
+        )
+        SELECT c.work_id, r.state, cr.id, cr.independence_kind, cr.policy,
+               cr.approved_by_json->'team_independent_acceptance',
+               COALESCE(rw.returns,0), COALESCE(rw.acknowledgements,0),
+               COALESCE((cr.policy='personal_history_import' AND EXISTS(
+                 SELECT 1 FROM awr_team.evidence ev
+                 JOIN awr_team.artifacts a
+                   ON a.tenant_id=ev.tenant_id AND a.project_id=ev.project_id AND a.id=ev.artifact_id
+                 WHERE ev.tenant_id=c.tenant_id AND ev.project_id=c.project_id
+                   AND ev.work_id=c.work_id AND ev.contract_hash=c.contract_hash
+                   AND ev.status='active' AND ev.revoked_at IS NULL
+                   AND ev.created_by='awr-migration-operator'
+                   AND ev.payload_json->>'origin'='personal_history_import'
+                   AND ev.payload_json->'original_evidence'->>'level' IN ('locally_verified','real_environment_validated','release_candidate','released')
+                   AND a.state='finalized' AND ev.digest=a.sha256
+               )), FALSE) AS personal_verified_ev
+        FROM awr_team.work_contracts c
+        LEFT JOIN awr_team.work_runtime r USING(tenant_id,project_id,scope_id,work_id)
+        LEFT JOIN awr_team.completion_receipts cr
+          ON cr.tenant_id=c.tenant_id AND cr.project_id=c.project_id AND cr.scope_id=c.scope_id
+         AND cr.work_id=c.work_id AND cr.contract_hash=c.contract_hash
+         AND r.state='completed' AND cr.id=r.selected_completion_id
+         AND (
+             EXISTS (
+                 SELECT 1 FROM awr_team.completion_evidence link
+                 JOIN awr_team.evidence ev ON ev.tenant_id=link.tenant_id AND ev.project_id=link.project_id
+                   AND ev.id=link.evidence_id
+                 WHERE link.tenant_id=cr.tenant_id AND link.project_id=cr.project_id AND link.completion_id=cr.id
+                   AND ev.work_id=cr.work_id AND ev.contract_hash=cr.contract_hash AND ev.digest=cr.evidence_bundle_hash
+                   AND (cr.evidence_id IS NULL OR cr.evidence_id=ev.id))
+             OR (
+                 cr.policy='personal_history_import'
+                 AND cr.evidence_id IS NOT NULL
+                 AND EXISTS (
+                     SELECT 1 FROM awr_team.evidence ev
+                     JOIN awr_team.artifacts a
+                       ON a.tenant_id=ev.tenant_id AND a.project_id=ev.project_id AND a.id=ev.artifact_id
+                     WHERE ev.tenant_id=cr.tenant_id AND ev.project_id=cr.project_id
+                       AND ev.id=cr.evidence_id
+                       AND ev.work_id=cr.work_id AND ev.contract_hash=cr.contract_hash
+                       AND ev.digest=cr.evidence_bundle_hash
+                       AND ev.status='active' AND ev.revoked_at IS NULL
+                       AND ev.created_by='awr-migration-operator'
+                       AND ev.payload_json->>'origin'='personal_history_import'
+                       AND a.state='finalized' AND ev.digest=a.sha256
+                 )
+             )
+         )
+        LEFT JOIN rework rw ON rw.work_id=c.work_id AND rw.contract_hash=c.contract_hash
+        WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.snapshot_id=$3 AND c.scope_id='main'
+          AND c.work_id=ANY($4)";
+
 async fn outcomes(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -24,49 +84,9 @@ async fn outcomes(
     }
     // A round can be acknowledged repeatedly. Count the round once, and
     // distinguish a return from evidence that its owner acknowledged rework.
-    let rows = tx.query(
-        "WITH rework AS (
-            SELECT r.work_id, r.contract_hash, count(DISTINCT r.id) AS returns,
-                   count(DISTINCT e.payload_json->>'round_id') AS acknowledgements
-            FROM awr_team.review_rounds r
-            LEFT JOIN awr_team.events e ON e.tenant_id=r.tenant_id AND e.project_id=r.project_id
-              AND e.work_id=r.work_id AND e.event_type='work.rework' AND e.payload_json->>'round_id'=r.id
-            WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.work_id=ANY($4) AND r.state='rejected'
-            GROUP BY r.work_id, r.contract_hash
-        )
-        SELECT c.work_id, r.state, cr.id, cr.independence_kind, cr.policy,
-               cr.approved_by_json->'team_independent_acceptance',
-               COALESCE(rw.returns,0), COALESCE(rw.acknowledgements,0),
-               (cr.policy='personal_history_import' AND EXISTS(
-                 SELECT 1 FROM awr_team.evidence ev
-                 JOIN awr_team.artifacts a
-                   ON a.tenant_id=ev.tenant_id AND a.project_id=ev.project_id AND a.id=ev.artifact_id
-                 WHERE ev.tenant_id=c.tenant_id AND ev.project_id=c.project_id
-                   AND ev.work_id=c.work_id AND ev.contract_hash=c.contract_hash
-                   AND ev.status='active' AND ev.revoked_at IS NULL
-                   AND ev.created_by='awr-migration-operator'
-                   AND ev.payload_json->>'origin'='personal_history_import'
-                   AND ev.payload_json->'original_evidence'->>'level' IN ('locally_verified','real_environment_validated','release_candidate','released')
-                   AND a.state='finalized' AND ev.digest=a.sha256
-               )) AS personal_verified_ev
-        FROM awr_team.work_contracts c
-        LEFT JOIN awr_team.work_runtime r USING(tenant_id,project_id,scope_id,work_id)
-        LEFT JOIN awr_team.completion_receipts cr
-          ON cr.tenant_id=c.tenant_id AND cr.project_id=c.project_id AND cr.scope_id=c.scope_id
-         AND cr.work_id=c.work_id AND cr.contract_hash=c.contract_hash
-         AND r.state='completed' AND cr.id=r.selected_completion_id
-         AND EXISTS (
-             SELECT 1 FROM awr_team.completion_evidence link
-             JOIN awr_team.evidence ev ON ev.tenant_id=link.tenant_id AND ev.project_id=link.project_id
-               AND ev.id=link.evidence_id
-             WHERE link.tenant_id=cr.tenant_id AND link.project_id=cr.project_id AND link.completion_id=cr.id
-               AND ev.work_id=cr.work_id AND ev.contract_hash=cr.contract_hash AND ev.digest=cr.evidence_bundle_hash
-               AND (cr.evidence_id IS NULL OR cr.evidence_id=ev.id))
-        LEFT JOIN rework rw ON rw.work_id=c.work_id AND rw.contract_hash=c.contract_hash
-        WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.snapshot_id=$3 AND c.scope_id='main'
-          AND c.work_id=ANY($4)",
-        &[&tenant, &project, &snapshot, &work_ids],
-    ).await?;
+    let rows = tx
+        .query(OUTCOMES_QUERY, &[&tenant, &project, &snapshot, &work_ids])
+        .await?;
     let mut facts = BTreeMap::new();
     for row in rows {
         let receipt: Option<String> = row.get(2);
@@ -83,7 +103,8 @@ async fn outcomes(
                 row.get::<_, Option<Value>>(5).and_then(|v| v.as_bool()),
                 row.get::<_, Option<String>>(4).as_deref(),
             );
-        let personal_verified = receipt.is_some() && row.get::<_, bool>(8);
+        let personal_verified =
+            receipt.is_some() && row.get::<_, Option<bool>>(8).unwrap_or(false);
         facts.insert(
             row.get(0),
             Outcome {
@@ -192,4 +213,25 @@ pub(super) async fn attach(
         goal["effort"]["duration_basis"] = json!("recorded_session_events");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OUTCOMES_QUERY;
+
+    #[test]
+    fn outcomes_query_coalesces_personal_verified_and_keeps_team_evidence_strict() {
+        let normalized = OUTCOMES_QUERY
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(normalized.contains("COALESCE((cr.policy='personal_history_import' AND EXISTS("));
+        assert!(normalized.contains(")), FALSE) AS personal_verified_ev"));
+        // Team completions still strictly require completion_evidence link rows.
+        assert!(normalized.contains("FROM awr_team.completion_evidence link"));
+        // Legacy personal_history_import fallback checks cryptographic evidence + artifact sha256 binding.
+        assert!(normalized.contains("cr.policy='personal_history_import' AND cr.evidence_id IS NOT NULL"));
+        assert!(normalized.contains("AND ev.digest=cr.evidence_bundle_hash"));
+        assert!(normalized.contains("AND a.state='finalized' AND ev.digest=a.sha256"));
+    }
 }
