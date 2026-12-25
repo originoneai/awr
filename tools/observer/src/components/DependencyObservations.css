@@ -1,0 +1,73 @@
+.dep-obs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 640px;
+  overflow-y: auto;
+  padding: 2px 4px 2px 2px;
+}
+
+.dep-obs-card {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  text-align: start;
+  font: inherit;
+  color: inherit;
+  background: var(--craft-surface, #fff);
+  border: 1px solid var(--craft-border, rgba(0, 0, 0, 0.1));
+  border-radius: 10px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.dep-obs-card:hover {
+  border-color: var(--craft-border-strong, rgba(0, 0, 0, 0.22));
+  background: var(--craft-surface-hover, rgba(0, 0, 0, 0.02));
+}
+
+.dep-obs-card:focus-visible {
+  outline: 2px solid var(--craft-accent, #1677ff);
+  outline-offset: 1px;
+}
+
+.dep-obs-card.is-selected {
+  border-color: var(--craft-accent, #1677ff);
+  background: color-mix(in srgb, var(--craft-accent, #1677ff) 6%, var(--craft-surface, #fff));
+  box-shadow: inset 3px 0 0 var(--craft-accent, #1677ff);
+}
+
+.dep-obs-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dep-obs-card-title {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--craft-ink, inherit);
+  overflow-wrap: anywhere;
+}
+
+.dep-obs-card-sub {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--craft-muted, rgba(0, 0, 0, 0.55));
+  overflow-wrap: anywhere;
+}
+
+.dep-obs-card-tag {
+  flex: none;
+  margin-inline-end: 0;
+}
+
+.dep-obs-detail-sticky {
+  position: sticky;
+  top: 16px;
+}

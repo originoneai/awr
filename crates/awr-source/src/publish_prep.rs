@@ -296,10 +296,21 @@ fn default_bootstrap_goal_status() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct BootstrapWorkstreamSpec {
+    pub key: String,
+    pub title: String,
+    #[serde(default)]
+    pub goal_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BootstrapWorkSpec {
     pub key: String,
     pub title: String,
     pub personal_status: String,
+    #[serde(default)]
+    pub workstream_key: Option<String>,
     #[serde(default)]
     pub acceptance: Vec<String>,
     #[serde(default)]
@@ -312,6 +323,172 @@ pub struct BootstrapWorkSpec {
     pub evidence_provenance_sha256s: Vec<String>,
     #[serde(default)]
     pub checkpoint_provenance_sha256s: Vec<String>,
+}
+
+const MAX_DERIVED_BOOTSTRAP_WORKSTREAMS: usize = 11;
+
+fn sanitize_derived_workstream_key(raw: &str, used: &mut BTreeSet<String>) -> String {
+    let mut slug = String::new();
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            slug.push(lower);
+        } else if matches!(lower, '-' | '_' | ' ' | '/' | '.' | ':')
+            && !slug.is_empty()
+            && !slug.ends_with('-')
+        {
+            slug.push('-');
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches(|c| c == '-' || c == '_').to_string();
+    let base = if trimmed.is_empty()
+        || trimmed == "main"
+        || !trimmed.as_bytes()[0].is_ascii_alphanumeric()
+    {
+        format!("track-{}", used.len() + 1)
+    } else {
+        trimmed
+    };
+    let mut candidate = base.clone();
+    let mut suffix = 2usize;
+    while candidate == "main" || !used.insert(candidate.clone()) {
+        candidate = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    candidate
+}
+
+fn truncate_workstream_title(raw: &str, max_chars: usize) -> String {
+    let cleaned = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    if cleaned.chars().count() <= max_chars {
+        return cleaned;
+    }
+    let truncated: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", truncated.trim_end())
+}
+
+/// Automatically partition a Personal project's works into multiple meaningful
+/// Team workstreams when the Personal ledger declares >= 2 distinct milestones
+/// or >= 2 distinct top-level goals. Small single-track projects stay on `main`.
+pub fn derive_bootstrap_workstreams(
+    goals: &[BootstrapGoalSpec],
+    works: &mut [BootstrapWorkSpec],
+    milestones_by_work: &BTreeMap<String, String>,
+) -> Vec<BootstrapWorkstreamSpec> {
+    if works.len() < 2 {
+        return Vec::new();
+    }
+
+    let goal_titles: BTreeMap<&str, &str> = goals
+        .iter()
+        .map(|g| (g.key.trim(), g.title.trim()))
+        .filter(|(k, t)| !k.is_empty() && !t.is_empty())
+        .collect();
+
+    let mut milestone_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for work in works.iter() {
+        if let Some(ms) = milestones_by_work
+            .get(work.key.trim())
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        {
+            *milestone_counts.entry(ms.to_owned()).or_default() += 1;
+        }
+    }
+
+    let use_milestones = milestone_counts.len() >= 2;
+    let mut track_counts: BTreeMap<String, usize> = BTreeMap::new();
+    if use_milestones {
+        track_counts = milestone_counts;
+    } else {
+        for work in works.iter() {
+            if let Some(primary_goal) = work
+                .goal_keys
+                .first()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            {
+                *track_counts.entry(primary_goal.to_owned()).or_default() += 1;
+            }
+        }
+    }
+
+    if track_counts.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut ranked: Vec<(String, usize)> = track_counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(MAX_DERIVED_BOOTSTRAP_WORKSTREAMS);
+
+    let mut used_keys = BTreeSet::new();
+    let mut raw_to_ws_key: BTreeMap<String, String> = BTreeMap::new();
+    let mut ws_specs: Vec<BootstrapWorkstreamSpec> = Vec::with_capacity(ranked.len());
+    let mut goals_per_ws: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (raw_track, _) in &ranked {
+        let ws_key = sanitize_derived_workstream_key(raw_track, &mut used_keys);
+        let raw_title = if use_milestones {
+            raw_track.as_str()
+        } else {
+            goal_titles
+                .get(raw_track.as_str())
+                .copied()
+                .unwrap_or(raw_track.as_str())
+        };
+        let title = truncate_workstream_title(raw_title, 64);
+        let title = if title.is_empty() {
+            ws_key.clone()
+        } else {
+            title
+        };
+        raw_to_ws_key.insert(raw_track.clone(), ws_key.clone());
+        ws_specs.push(BootstrapWorkstreamSpec {
+            key: ws_key,
+            title,
+            goal_keys: Vec::new(),
+        });
+    }
+
+    for work in works.iter_mut() {
+        let raw_track = if use_milestones {
+            milestones_by_work
+                .get(work.key.trim())
+                .map(String::as_str)
+                .map(str::trim)
+        } else {
+            work.goal_keys.first().map(String::as_str).map(str::trim)
+        };
+        if let Some(ws_key) = raw_track.and_then(|t| raw_to_ws_key.get(t)) {
+            work.workstream_key = Some(ws_key.clone());
+            let entry = goals_per_ws.entry(ws_key.clone()).or_default();
+            for gk in &work.goal_keys {
+                let clean = gk.trim();
+                if !clean.is_empty() {
+                    entry.insert(clean.to_owned());
+                }
+            }
+        } else {
+            work.workstream_key = Some("main".to_string());
+        }
+    }
+
+    for spec in &mut ws_specs {
+        if let Some(gset) = goals_per_ws.remove(&spec.key) {
+            spec.goal_keys = gset.into_iter().collect();
+        }
+    }
+
+    ws_specs
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -567,6 +744,11 @@ pub fn render_bootstrap_workstream_ledger(
     };
     let target_ws_key = target_ws.external_key.clone();
     let target_ws_id = target_ws.id.to_string();
+    let mut catalog_ws_by_key: BTreeMap<String, String> = BTreeMap::new();
+    for ws in &catalog.workstreams {
+        catalog_ws_by_key.insert(ws.external_key.clone(), ws.external_key.clone());
+        catalog_ws_by_key.insert(ws.id.to_string(), ws.external_key.clone());
+    }
 
     let mut goal_keys_seen = BTreeSet::new();
     let mut goals_map = serde_json::Map::new();
@@ -642,6 +824,8 @@ pub fn render_bootstrap_workstream_ledger(
     let mut resolved_historical_dependencies = 0usize;
     let mut status_breakdown = PersonalStatusBreakdown::default();
     let mut work_items = Vec::with_capacity(works.len());
+    let mut goals_assigned_to_ws: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut goals_placed_anywhere: BTreeSet<String> = BTreeSet::new();
 
     for work in works {
         let key = work.key.trim();
@@ -716,10 +900,26 @@ pub fn render_bootstrap_workstream_ledger(
             }
         }
 
+        let item_ws_key = work
+            .workstream_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|k| catalog_ws_by_key.get(k))
+            .cloned()
+            .unwrap_or_else(|| target_ws_key.clone());
+        for gk in &goal_refs {
+            goals_assigned_to_ws
+                .entry(item_ws_key.clone())
+                .or_default()
+                .insert(gk.clone());
+            goals_placed_anywhere.insert(gk.clone());
+        }
+
         let mut item = serde_json::Map::new();
         item.insert("id".into(), Value::String(key.to_string()));
         item.insert("title".into(), Value::String(title.to_string()));
-        item.insert("workstream".into(), Value::String(target_ws_key.clone()));
+        item.insert("workstream".into(), Value::String(item_ws_key));
         item.insert(
             "definition_state".into(),
             Value::String(definition_state.to_string()),
@@ -776,10 +976,19 @@ pub fn render_bootstrap_workstream_ledger(
         .iter()
         .map(|ws| {
             let mut ws_goal_keys: Vec<String> = ws.goal_keys.clone();
-            if ws.id == target_ws.id {
-                let mut existing: BTreeSet<String> = ws_goal_keys.iter().cloned().collect();
-                for key in &goal_keys_seen {
+            let mut existing: BTreeSet<String> = ws_goal_keys.iter().cloned().collect();
+            if let Some(assigned) = goals_assigned_to_ws.get(&ws.external_key) {
+                for key in assigned {
                     if existing.insert(key.clone()) {
+                        ws_goal_keys.push(key.clone());
+                    }
+                }
+            }
+            if ws.id == target_ws.id {
+                for key in &goal_keys_seen {
+                    if (catalog.workstreams.len() == 1 || !goals_placed_anywhere.contains(key))
+                        && existing.insert(key.clone())
+                    {
                         ws_goal_keys.push(key.clone());
                     }
                 }
@@ -881,6 +1090,12 @@ pub fn render_personal_sync_workstream_ledger(
     };
     let target_ws_key = target_ws.external_key.clone();
     let target_ws_id = target_ws.id.to_string();
+    let mut catalog_ws_by_key: BTreeMap<String, String> = BTreeMap::new();
+    for ws in &catalog.workstreams {
+        catalog_ws_by_key.insert(ws.external_key.clone(), ws.external_key.clone());
+        catalog_ws_by_key.insert(ws.id.to_string(), ws.external_key.clone());
+    }
+    let mut sync_goals_by_ws: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     // Load previous goals & work items verbatim from prior ledger.yaml when available.
     let mut goals_map = serde_json::Map::new();
@@ -1156,10 +1371,25 @@ pub fn render_personal_sync_workstream_ledger(
             }
         }
 
-        let ws_key = existing_workstreams
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| target_ws_key.clone());
+        let requested_ws = work
+            .workstream_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|k| catalog_ws_by_key.get(k))
+            .cloned();
+        let ws_key = match (existing_workstreams.get(key), requested_ws) {
+            (Some(existing), Some(req)) if existing == &target_ws_key && catalog.workstreams.len() > 1 => req,
+            (Some(existing), _) => existing.clone(),
+            (None, Some(req)) => req,
+            (None, None) => target_ws_key.clone(),
+        };
+        for gk in &goal_refs {
+            sync_goals_by_ws
+                .entry(ws_key.clone())
+                .or_default()
+                .insert(gk.clone());
+        }
 
         let mut item = serde_json::Map::new();
         item.insert("id".into(), Value::String(key.to_string()));
@@ -1222,10 +1452,17 @@ pub fn render_personal_sync_workstream_ledger(
         .iter()
         .map(|ws| {
             let mut ws_goal_keys: Vec<String> = ws.goal_keys.clone();
-            if ws.id == target_ws.id {
-                let mut existing: BTreeSet<String> = ws_goal_keys.iter().cloned().collect();
-                for key in &all_goal_keys {
+            let mut existing: BTreeSet<String> = ws_goal_keys.iter().cloned().collect();
+            if let Some(assigned) = sync_goals_by_ws.get(&ws.external_key) {
+                for key in assigned {
                     if existing.insert(key.clone()) {
+                        ws_goal_keys.push(key.clone());
+                    }
+                }
+            }
+            if ws.id == target_ws.id {
+                for key in &all_goal_keys {
+                    if catalog.workstreams.len() == 1 && existing.insert(key.clone()) {
                         ws_goal_keys.push(key.clone());
                     }
                 }
@@ -3131,6 +3368,7 @@ mod tests {
                 scope_paths: vec![],
                 evidence_provenance_sha256s: vec![],
                 checkpoint_provenance_sha256s: vec![],
+                workstream_key: None,
             },
             BootstrapWorkSpec {
                 key: "W-ACTIVE".into(),
@@ -3142,6 +3380,7 @@ mod tests {
                 scope_paths: vec!["src/".into()],
                 evidence_provenance_sha256s: vec![],
                 checkpoint_provenance_sha256s: vec![],
+                workstream_key: None,
             },
             BootstrapWorkSpec {
                 key: "W-NEXT".into(),
@@ -3153,6 +3392,7 @@ mod tests {
                 scope_paths: vec![],
                 evidence_provenance_sha256s: vec![],
                 checkpoint_provenance_sha256s: vec![],
+                workstream_key: None,
             },
             BootstrapWorkSpec {
                 key: "W-DROP".into(),
@@ -3164,6 +3404,7 @@ mod tests {
                 scope_paths: vec![],
                 evidence_provenance_sha256s: vec![],
                 checkpoint_provenance_sha256s: vec![],
+                workstream_key: None,
             },
         ];
 
@@ -3308,6 +3549,7 @@ mod tests {
                 scope_paths: vec![],
                 evidence_provenance_sha256s: vec![],
                 checkpoint_provenance_sha256s: vec![],
+                workstream_key: None,
             },
             BootstrapWorkSpec {
                 key: "W-LIVE".into(),
@@ -3319,6 +3561,7 @@ mod tests {
                 scope_paths: vec!["src/live.rs".into()],
                 evidence_provenance_sha256s: vec![],
                 checkpoint_provenance_sha256s: vec![],
+                workstream_key: None,
             },
             BootstrapWorkSpec {
                 key: "W-TEAM-ONLY".into(),
@@ -3330,6 +3573,7 @@ mod tests {
                 scope_paths: vec![],
                 evidence_provenance_sha256s: vec![],
                 checkpoint_provenance_sha256s: vec![],
+                workstream_key: None,
             },
         ];
         let initial = render_bootstrap_workstream_ledger(
@@ -3353,6 +3597,7 @@ mod tests {
                 scope_paths: vec![],
                 evidence_provenance_sha256s: vec![],
                 checkpoint_provenance_sha256s: vec![],
+                workstream_key: None,
             },
             BootstrapWorkSpec {
                 key: "W-LIVE".into(),
@@ -3364,6 +3609,7 @@ mod tests {
                 scope_paths: vec![],
                 evidence_provenance_sha256s: vec![],
                 checkpoint_provenance_sha256s: vec![],
+                workstream_key: None,
             },
             BootstrapWorkSpec {
                 key: "W-2".into(),
@@ -3375,6 +3621,7 @@ mod tests {
                 scope_paths: vec![],
                 evidence_provenance_sha256s: vec![],
                 checkpoint_provenance_sha256s: vec![],
+                workstream_key: None,
             },
             BootstrapWorkSpec {
                 key: "W-3".into(),
@@ -3386,6 +3633,7 @@ mod tests {
                 scope_paths: vec![],
                 evidence_provenance_sha256s: vec![],
                 checkpoint_provenance_sha256s: vec![],
+                workstream_key: None,
             },
         ];
 

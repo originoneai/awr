@@ -111,6 +111,9 @@ export function SyncPersonalModal({
         request_id: syncRequestId,
         source_project_key: preview.source_project_key,
         provenance_sha256: preview.provenance_sha256,
+        ...(preview.workstreams && preview.workstreams.length > 0
+          ? { workstreams: preview.workstreams }
+          : {}),
         goals: preview.goals,
         works: preview.works,
       });
@@ -301,6 +304,16 @@ export function SyncPersonalModal({
                       {t('projects.create.previewGoals')}
                     </span>
                   </div>
+                  {preview.workstreams && preview.workstreams.length > 0 ? (
+                    <div className="create-project-metric">
+                      <span className="create-project-metric-value" data-testid="sync-preview-workstreams-count">
+                        {preview.workstreams.length}
+                      </span>
+                      <span className="create-project-metric-label">
+                        {t('projects.create.previewWorkstreams')}
+                      </span>
+                    </div>
+                  ) : null}
                   {preview.strategy_a.cancelled_works_count > 0 ? (
                     <div className="create-project-metric">
                       <span className="create-project-metric-value">

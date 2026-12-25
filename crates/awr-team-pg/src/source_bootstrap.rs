@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 
 use awr_core::{WORKSTREAM_CATALOG_VERSION, Workstream, WorkstreamCatalog, WorkstreamState};
 pub use awr_source::{
-    BootstrapGoalSpec, BootstrapWorkSpec, PersonalImportFile, PersonalImportPreview,
-    PersonalStatusBreakdown, PersonalTeamStatusMapping, map_personal_status_for_team,
-    parse_personal_import_bundle,
+    BootstrapGoalSpec, BootstrapWorkSpec, BootstrapWorkstreamSpec, PersonalImportFile,
+    PersonalImportPreview, PersonalStatusBreakdown, PersonalTeamStatusMapping,
+    map_personal_status_for_team, parse_personal_import_bundle,
 };
 use awr_source::{
     PublishPrepOptions, SoleSourceLocation, prepare_publish_from_ledger_bytes,
@@ -57,6 +57,8 @@ pub struct BootstrapProjectRequest {
     #[serde(default)]
     pub provenance_sha256: Option<String>,
     #[serde(default)]
+    pub workstreams: Vec<BootstrapWorkstreamSpec>,
+    #[serde(default)]
     pub goals: Vec<BootstrapGoalSpec>,
     pub works: Vec<BootstrapWorkSpec>,
 }
@@ -71,6 +73,8 @@ pub struct BootstrapProjectReceipt {
     pub project_revision: String,
     pub workstream_id: String,
     pub workstream_key: String,
+    #[serde(default)]
+    pub workstreams_count: usize,
     pub goals_count: usize,
     pub active_works_count: usize,
     pub historical_baseline_count: usize,
@@ -94,6 +98,8 @@ pub struct SyncPersonalRequest {
     #[serde(default)]
     pub provenance_sha256: Option<String>,
     #[serde(default)]
+    pub workstreams: Vec<BootstrapWorkstreamSpec>,
+    #[serde(default)]
     pub goals: Vec<BootstrapGoalSpec>,
     pub works: Vec<BootstrapWorkSpec>,
 }
@@ -108,6 +114,8 @@ pub struct SyncPersonalReceipt {
     pub project_revision: String,
     pub workstream_id: String,
     pub workstream_key: String,
+    #[serde(default)]
+    pub workstreams_count: usize,
     pub goals_count: usize,
     pub added_works_count: usize,
     pub updated_works_count: usize,
@@ -139,7 +147,11 @@ impl SyncPersonalRequest {
         {
             return Err(PgError::invalid_command_fields());
         }
-        if self.works.is_empty() || self.works.len() > 2_000 || self.goals.len() > 500 {
+        if self.works.is_empty()
+            || self.works.len() > 2_000
+            || self.goals.len() > 500
+            || self.workstreams.len() > 24
+        {
             return Err(PgError::invalid_command_fields());
         }
         if let Some(key) = self.source_project_key.as_deref() {
@@ -175,7 +187,11 @@ impl BootstrapProjectRequest {
         {
             return Err(PgError::invalid_command_fields());
         }
-        if self.works.is_empty() || self.works.len() > 2_000 || self.goals.len() > 500 {
+        if self.works.is_empty()
+            || self.works.len() > 2_000
+            || self.goals.len() > 500
+            || self.workstreams.len() > 24
+        {
             return Err(PgError::invalid_command_fields());
         }
         if let Some(key) = self.source_project_key.as_deref() {
@@ -207,7 +223,7 @@ impl BootstrapProjectRequest {
             .filter(|s| !s.is_empty())
             .unwrap_or("main");
         let ws_id = awr_core::Id::new();
-        let catalog = WorkstreamCatalog {
+        let base_catalog = WorkstreamCatalog {
             version: WORKSTREAM_CATALOG_VERSION,
             project_id: "preflight".into(),
             legacy_default: Some(ws_id),
@@ -222,10 +238,92 @@ impl BootstrapProjectRequest {
                 acceptance_contracts: Vec::new(),
             }],
         };
+        let (catalog, _) = expand_workstream_catalog(&base_catalog, &self.workstreams)?;
         render_bootstrap_workstream_ledger(&catalog, Some(ws_key), &self.goals, &self.works)
             .map_err(|e| PgError::Protocol(e.to_string()))?;
         Ok(())
     }
+}
+
+fn expand_workstream_catalog(
+    base: &WorkstreamCatalog,
+    requested: &[BootstrapWorkstreamSpec],
+) -> PgResult<(WorkstreamCatalog, Vec<String>)> {
+    if requested.is_empty() {
+        return Ok((base.clone(), Vec::new()));
+    }
+    let mut catalog = base.clone();
+    let mut existing_keys: BTreeSet<String> = catalog
+        .workstreams
+        .iter()
+        .map(|ws| ws.external_key.to_ascii_lowercase())
+        .collect();
+    let mut created_ids = Vec::new();
+    for spec in requested {
+        let key = spec.key.trim();
+        let title = spec.title.trim();
+        if key.is_empty()
+            || key.len() > 64
+            || !key.as_bytes()[0].is_ascii_alphanumeric()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(PgError::invalid_command_fields());
+        }
+        if title.is_empty() || title.len() > 160 || title.chars().any(char::is_control) {
+            return Err(PgError::invalid_command_fields());
+        }
+        if !existing_keys.insert(key.to_ascii_lowercase()) {
+            continue;
+        }
+        let ws_id = awr_core::Id::new();
+        created_ids.push(ws_id.to_string());
+        catalog.workstreams.push(Workstream {
+            id: ws_id,
+            project_id: catalog.project_id.clone(),
+            external_key: key.to_owned(),
+            title: title.to_owned(),
+            state: WorkstreamState::Active,
+            authority_version: 1,
+            goal_keys: spec
+                .goal_keys
+                .iter()
+                .map(|g| g.trim())
+                .filter(|g| !g.is_empty() && !g.chars().any(char::is_control))
+                .map(ToOwned::to_owned)
+                .collect(),
+            acceptance_contracts: Vec::new(),
+        });
+    }
+    Ok((catalog, created_ids))
+}
+
+async fn inherit_workstream_grants(
+    tx: &tokio_postgres::Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    source_workstream_id: &str,
+    new_workstream_ids: &[String],
+) -> PgResult<()> {
+    for ws_id in new_workstream_ids {
+        tx.execute(
+            "INSERT INTO awr_team.workstream_grants(
+                tenant_id, project_id, actor_id, client_id, workstream_id,
+                authority_version, can_read, can_write, can_manage,
+                can_attest_execution, can_reconcile_execution
+             )
+             SELECT tenant_id, project_id, actor_id, client_id, $4,
+                    1, can_read, can_write, can_manage,
+                    can_attest_execution, can_reconcile_execution
+             FROM awr_team.workstream_grants
+             WHERE tenant_id=$1 AND project_id=$2 AND workstream_id=$3
+             ON CONFLICT DO NOTHING",
+            &[&tenant_id, &project_id, &source_workstream_id, ws_id],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 impl SourceStore {
@@ -339,8 +437,15 @@ impl SourceStore {
             .await?
             .ok_or_else(|| PgError::Protocol("active workstream catalog not found".into()))?;
         let catalog_json: Value = catalog_row.get(0);
-        let catalog: WorkstreamCatalog = serde_json::from_value(catalog_json)
+        let base_catalog: WorkstreamCatalog = serde_json::from_value(catalog_json)
             .map_err(|e| PgError::Protocol(format!("invalid active workstream catalog: {e}")))?;
+        let base_default_ws_id = base_catalog
+            .legacy_default
+            .or_else(|| base_catalog.workstreams.first().map(|w| w.id))
+            .map(|id| id.to_string())
+            .ok_or_else(|| PgError::Protocol("active workstream catalog has no default".into()))?;
+        let (catalog, created_ws_ids) =
+            expand_workstream_catalog(&base_catalog, &request.workstreams)?;
 
         let rendered = render_bootstrap_workstream_ledger(
             &catalog,
@@ -452,6 +557,7 @@ impl SourceStore {
             project_revision: next_revision.to_string(),
             workstream_id: rendered.workstream_id.clone(),
             workstream_key: rendered.workstream_key.clone(),
+            workstreams_count: catalog.workstreams.len(),
             goals_count: rendered.goals_count,
             active_works_count: rendered.active_works_count,
             historical_baseline_count: rendered.historical_baseline_count,
@@ -512,6 +618,8 @@ impl SourceStore {
 
         projection
             .install(&tx, tenant_id, project_id, &snapshot_id)
+            .await?;
+        inherit_workstream_grants(&tx, tenant_id, project_id, &base_default_ws_id, &created_ws_ids)
             .await?;
 
         // Seed truthful initial Team runtime states (`planned`/`ready`/`in_progress`/`blocked`)
@@ -702,8 +810,15 @@ impl SourceStore {
             .await?
             .ok_or_else(|| PgError::Protocol("active workstream catalog not found".into()))?;
         let catalog_json: Value = catalog_row.get(0);
-        let catalog: WorkstreamCatalog = serde_json::from_value(catalog_json)
+        let base_catalog: WorkstreamCatalog = serde_json::from_value(catalog_json)
             .map_err(|e| PgError::Protocol(format!("invalid active workstream catalog: {e}")))?;
+        let base_default_ws_id = base_catalog
+            .legacy_default
+            .or_else(|| base_catalog.workstreams.first().map(|w| w.id))
+            .map(|id| id.to_string())
+            .ok_or_else(|| PgError::Protocol("active workstream catalog has no default".into()))?;
+        let (catalog, created_ws_ids) =
+            expand_workstream_catalog(&base_catalog, &request.workstreams)?;
 
         let ws_key_by_id: BTreeMap<String, String> = catalog
             .workstreams
@@ -1002,6 +1117,7 @@ impl SourceStore {
             project_revision: next_revision.to_string(),
             workstream_id: rendered.workstream_id.clone(),
             workstream_key: rendered.workstream_key.clone(),
+            workstreams_count: catalog.workstreams.len(),
             goals_count: rendered.goals_count,
             added_works_count: rendered.added_works_count,
             updated_works_count: rendered.updated_works_count,
@@ -1067,6 +1183,8 @@ impl SourceStore {
 
         projection
             .install(&tx, tenant_id, project_id, &snapshot_id)
+            .await?;
+        inherit_workstream_grants(&tx, tenant_id, project_id, &base_default_ws_id, &created_ws_ids)
             .await?;
 
         // Synchronize work_runtime states for all non-live Personal works.
@@ -1203,11 +1321,13 @@ mod tests {
             workstream_key: Some("main".into()),
             source_project_key: Some("my-local".into()),
             provenance_sha256: Some("a".repeat(64)),
+            workstreams: vec![],
             goals: vec![],
             works: vec![BootstrapWorkSpec {
                 key: "W-1".into(),
                 title: "First".into(),
                 personal_status: "ready".into(),
+                workstream_key: None,
                 acceptance: vec!["ok".into()],
                 dependencies: vec![],
                 goal_keys: vec![],
@@ -1239,11 +1359,13 @@ mod tests {
             workstream_key: Some("main".into()),
             source_project_key: Some("my-local".into()),
             provenance_sha256: Some("b".repeat(64)),
+            workstreams: vec![],
             goals: vec![],
             works: vec![BootstrapWorkSpec {
                 key: "W-1".into(),
                 title: "First".into(),
                 personal_status: "in_progress".into(),
+                workstream_key: None,
                 acceptance: vec!["ok".into()],
                 dependencies: vec![],
                 goal_keys: vec![],

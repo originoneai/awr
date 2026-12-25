@@ -239,6 +239,20 @@ describe('Team projection into the shared project maps', () => {
       { dependent: 'H-2', prerequisite: 'H-1', required: false },
     ]);
   });
+
+  it('humanizes raw markdown anchor and file URI goal labels without leaking paths', () => {
+    const response = graph();
+    response.items[0].goals = ['docs/GOALS.md#awr-v1-目标', 'file:///Users/dev/repo/docs/GOALS.md#成功条件'];
+    response.items[0].goal_titles = [
+      { id: 'docs/GOALS.md#awr-v1-目标', title: 'docs/GOALS.md#awr-v1-目标' },
+      { id: 'file:///Users/dev/repo/docs/GOALS.md#成功条件', title: 'file:///Users/dev/repo/docs/GOALS.md#成功条件' },
+    ];
+    const snapshot = teamProjectSnapshot(response, 'zh-CN', 'AWR');
+    const goalTitles = (snapshot.goals as Array<{ id: string; title: string }>).map((g) => g.title);
+    expect(goalTitles).toContain('AWR V1 目标');
+    expect(goalTitles).toContain('成功条件');
+    expect(goalTitles.join(' ')).not.toMatch(/docs\/GOALS\.md|file:\/\/\//);
+  });
 });
 
 

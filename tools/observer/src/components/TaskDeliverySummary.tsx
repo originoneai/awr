@@ -242,6 +242,9 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
 
   // Fact 1: Implemented
   const implementedStep: Pick<DeliveryStep, 'text' | 'tone'> = (() => {
+    if (facts.personalHistoryCompletion && (fiveFacts.implementedStatus === 'satisfied' || fiveFacts.implementedStatus === 'reported_only' || !fiveFacts.implementedStatus)) {
+      return { text: t('acceptance.fiveFacts.statusPersonalCompleted'), tone: 'positive' };
+    }
     if (fiveFacts.implementedStatus === 'satisfied') {
       return { text: t('acceptance.fiveFacts.statusImplemented'), tone: 'positive' };
     }
@@ -274,7 +277,12 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
   // Fact 2: Verified
   const verifiedStep: Pick<DeliveryStep, 'text' | 'tone'> = (() => {
     if (fiveFacts.verifiedStatus === 'satisfied') {
-      return { text: t('acceptance.fiveFacts.statusVerified'), tone: 'positive' };
+      return {
+        text: facts.personalHistoryCompletion
+          ? t('acceptance.fiveFacts.statusPersonalVerified')
+          : t('acceptance.fiveFacts.statusVerified'),
+        tone: 'positive',
+      };
     }
     if (fiveFacts.verifiedStatus === 'failed') {
       return { text: t('acceptance.fiveFacts.statusVerificationFailed'), tone: 'negative' };
@@ -286,6 +294,9 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
       return { text: t('acceptance.fiveFacts.statusVerificationStale'), tone: 'warning' };
     }
     if (fiveFacts.verifiedStatus === 'not_executed' || fiveFacts.verifiedStatus === 'missing') {
+      if (facts.personalHistoryCompletion) {
+        return { text: t('acceptance.fiveFacts.statusPersonalRecordOnly'), tone: 'neutral' };
+      }
       return { text: t('acceptance.fiveFacts.statusVerificationNotRun'), tone: 'warning' };
     }
     const evidence = snapshot.acceptance_evidence;
@@ -350,7 +361,9 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
         ? t('projectAcceptance.reviewBy', { method: t('acceptance.simulatedReview') })
         : fiveFacts.approvedStatus === 'invalidated'
           ? t('acceptance.fiveFacts.statusApprovalInvalidated')
-          : t('acceptance.fiveFacts.statusNotReviewed');
+          : facts.personalHistoryCompletion
+            ? t('acceptance.fiveFacts.statusPersonalBaselinePendingReview')
+            : t('acceptance.fiveFacts.statusNotReviewed');
     const approvedTone: DeliveryStep['tone'] = fiveFacts.approvedStatus === 'satisfied'
       && fiveFacts.approvedIndependenceKind !== 'simulated_member_independent'
       ? 'positive'
@@ -421,6 +434,10 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
 
   const conclusion = facts.completionConflict ? t('acceptance.statusConflict')
     : loading ? t('common.loading') : failed ? t('acceptance.statusUnknown')
+      : facts.personalHistoryCompletion
+        ? (fiveFacts.verifiedStatus === 'satisfied'
+          ? t('acceptance.statusPersonalVerifiedBaseline')
+          : t('acceptance.statusPersonalCompletedBaseline'))
       : fiveFacts.release.status === 'rolled_back'
         ? t('acceptance.fiveFacts.statusRolledBack')
         : facts.completionConfirmed && fiveFacts.goalClosable !== false
@@ -432,7 +449,9 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
               : facts.deliveryComplete || facts.completionKnown ? t('acceptance.statusCompletionUnconfirmed') : t('acceptance.noCompletionReceipt');
   const confirmed = !loading && !failed && !facts.completionConflict
     && fiveFacts.release.status !== 'rolled_back'
-    && ((facts.completionConfirmed && fiveFacts.goalClosable !== false) || fiveFacts.goalClosable === true);
+    && ((facts.completionConfirmed && fiveFacts.goalClosable !== false)
+      || fiveFacts.goalClosable === true
+      || (facts.personalHistoryCompletion && fiveFacts.verifiedStatus === 'satisfied'));
   const Icon = confirmed ? CircleCheckIcon : InfoIcon;
   const releaseHistoryNote = fiveFacts.release.historyCount > 0
     ? (fiveFacts.release.rollbackCount > 0

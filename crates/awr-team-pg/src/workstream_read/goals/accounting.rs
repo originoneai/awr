@@ -7,6 +7,7 @@ struct Outcome {
     completion_status: &'static str,
     receipt_id: Option<String>,
     independently_verified: bool,
+    personal_verified: bool,
     return_count: i64,
     rework_count: i64,
 }
@@ -35,7 +36,19 @@ async fn outcomes(
         )
         SELECT c.work_id, r.state, cr.id, cr.independence_kind, cr.policy,
                cr.approved_by_json->'team_independent_acceptance',
-               COALESCE(rw.returns,0), COALESCE(rw.acknowledgements,0)
+               COALESCE(rw.returns,0), COALESCE(rw.acknowledgements,0),
+               (cr.policy='personal_history_import' AND EXISTS(
+                 SELECT 1 FROM awr_team.evidence ev
+                 JOIN awr_team.artifacts a
+                   ON a.tenant_id=ev.tenant_id AND a.project_id=ev.project_id AND a.id=ev.artifact_id
+                 WHERE ev.tenant_id=c.tenant_id AND ev.project_id=c.project_id
+                   AND ev.work_id=c.work_id AND ev.contract_hash=c.contract_hash
+                   AND ev.status='active' AND ev.revoked_at IS NULL
+                   AND ev.created_by='awr-migration-operator'
+                   AND ev.payload_json->>'origin'='personal_history_import'
+                   AND ev.payload_json->'original_evidence'->>'level' IN ('locally_verified','real_environment_validated','release_candidate','released')
+                   AND a.state='finalized' AND ev.digest=a.sha256
+               )) AS personal_verified_ev
         FROM awr_team.work_contracts c
         LEFT JOIN awr_team.work_runtime r USING(tenant_id,project_id,scope_id,work_id)
         LEFT JOIN awr_team.completion_receipts cr
@@ -70,12 +83,14 @@ async fn outcomes(
                 row.get::<_, Option<Value>>(5).and_then(|v| v.as_bool()),
                 row.get::<_, Option<String>>(4).as_deref(),
             );
+        let personal_verified = receipt.is_some() && row.get::<_, bool>(8);
         facts.insert(
             row.get(0),
             Outcome {
                 completion_status,
                 receipt_id: receipt,
                 independently_verified: verified,
+                personal_verified,
                 return_count: row.get(6),
                 rework_count: row.get(7),
             },
@@ -121,6 +136,7 @@ pub(super) async fn attach(
         let mut shared = 0;
         let mut completed = 0;
         let mut verified = 0;
+        let mut personal_verified = 0;
         let mut stale = 0;
         let mut returned_tasks = 0;
         let mut rework_tasks = 0;
@@ -130,7 +146,7 @@ pub(super) async fn attach(
             if task["status"] == "cancelled" {
                 cancelled += 1;
                 task["outcome"] = json!({"completion_status":"cancelled","receipt_id":null,
-                    "independently_verified":false,"return_count":null,"rework_count":null});
+                    "independently_verified":false,"personal_verified":false,"return_count":null,"rework_count":null});
                 continue;
             }
             let id = task["work_id"].as_str().ok_or(PgError::SourceDivergence)?;
@@ -145,6 +161,7 @@ pub(super) async fn attach(
             shared += usize::from(task["shared"] == true);
             completed += usize::from(fact.receipt_id.is_some());
             verified += usize::from(fact.independently_verified);
+            personal_verified += usize::from(fact.personal_verified && !fact.independently_verified);
             stale += usize::from(fact.completion_status == "stale");
             returned_tasks += usize::from(fact.return_count > 0);
             rework_tasks += usize::from(fact.rework_count > 0);
@@ -156,7 +173,7 @@ pub(super) async fn attach(
         let active = total - cancelled;
         goal["progress"] = json!({
             "visible_tasks":total,"active_tasks":active,"cancelled":cancelled,"shared_tasks":shared,
-            "completed":completed,"independently_verified":verified,"open":active-completed,
+            "completed":completed,"independently_verified":verified,"personal_verified":personal_verified,"open":active-completed,
             "stale_completions":stale,"returned_tasks":returned_tasks,"rework_tasks":rework_tasks,
             "return_count":returns,"rework_count":rework
         });

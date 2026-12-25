@@ -90,6 +90,10 @@ export interface OverviewTask {
   submittedResultAtUnixMs?: number | null;
   /** The reviewed result is integrated; approval alone is not integration. */
   integrated?: boolean | null;
+  /** Server-verified authoritative Team independent completion receipt on the current contract. */
+  completionVerified?: boolean | null;
+  /** Migrated Personal-phase completion backed by intact locally-verified Personal evidence. */
+  personalVerified?: boolean | null;
   started?: boolean | null;
   definitionState?: string | null;
   runtimeState?: string | null;
@@ -279,6 +283,8 @@ export interface DerivedTask {
     everyCriterionSupported: boolean | null;
     independentReviewApproved: boolean | null;
     integrated: boolean | null;
+    /** True when verified via intact Personal-phase evidence migrated into Team baseline. */
+    personalBaseline?: boolean;
   };
 }
 

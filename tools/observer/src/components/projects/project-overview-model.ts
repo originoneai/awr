@@ -108,6 +108,7 @@ export interface ProjectDeliverability {
   status: DeliverabilityStatus;
   verifiedCount: number | null;
   totalCount: number | null;
+  personalBaselineVerifiedCount: number;
 }
 
 export type ProjectTopRiskKind =
@@ -703,8 +704,9 @@ function deriveDeliverability({
 }): ProjectDeliverability {
   const totalCount = taskCount.count;
   const verifiedCount = verified.count;
+  const personalBaselineVerifiedCount = verified.items.filter((task) => task.verification.personalBaseline === true).length;
   if (!derived || orderingIncomparable || totalCount === null || verifiedCount === null || totalCount === 0) {
-    return { status: 'unknown', verifiedCount, totalCount };
+    return { status: 'unknown', verifiedCount, totalCount, personalBaselineVerifiedCount };
   }
   const hasBlocker = topRisk !== null
     || health === 'off'
@@ -712,12 +714,12 @@ function deriveDeliverability({
     || (review.count !== null && review.count > 0)
     || (decisions.count !== null && decisions.count > 0);
   if (hasBlocker) {
-    return { status: 'blocked', verifiedCount, totalCount };
+    return { status: 'blocked', verifiedCount, totalCount, personalBaselineVerifiedCount };
   }
   if (verifiedCount >= totalCount) {
-    return { status: 'ready', verifiedCount, totalCount };
+    return { status: 'ready', verifiedCount, totalCount, personalBaselineVerifiedCount };
   }
-  return { status: 'in_progress', verifiedCount, totalCount };
+  return { status: 'in_progress', verifiedCount, totalCount, personalBaselineVerifiedCount };
 }
 
 const PLANE_KEYS = ['report_received', 'authoritative', 'page_read'] as const;

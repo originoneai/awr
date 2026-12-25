@@ -24,9 +24,28 @@ const LIST_PAGE_QUERY: &str = "WITH page AS MATERIALIZED (
         r.state,t.owner_person_id,p.display_name,s.id,s.client_info_json,
         s.session_state,s.last_checkpoint_at_unix_ms,
         (extract(epoch FROM statement_timestamp())*1000)::bigint,t.work_id,
-        c.acceptance_count,c.definition_state,c.deprecation_decision_id,c.superseded_by_work_id
+        c.acceptance_count,c.definition_state,c.deprecation_decision_id,c.superseded_by_work_id,
+        cr.id,cr.policy,cr.independence_kind,cr.approved_by_json->'team_independent_acceptance',
+        (extract(epoch FROM cr.accepted_at)*1000)::bigint,
+        (cr.policy='personal_history_import' AND EXISTS(
+          SELECT 1 FROM awr_team.evidence ev
+          JOIN awr_team.artifacts a
+            ON a.tenant_id=ev.tenant_id AND a.project_id=ev.project_id AND a.id=ev.artifact_id
+          WHERE ev.tenant_id=c.tenant_id AND ev.project_id=c.project_id
+            AND ev.work_id=c.work_id AND ev.contract_hash=c.contract_hash
+            AND ev.status='active' AND ev.revoked_at IS NULL
+            AND ev.created_by='awr-migration-operator'
+            AND ev.payload_json->>'origin'='personal_history_import'
+            AND ev.payload_json->'original_evidence'->>'level' IN ('locally_verified','real_environment_validated','release_candidate','released')
+            AND a.state='finalized' AND ev.digest=a.sha256
+        )) AS personal_verified_ev
         FROM page c
         LEFT JOIN awr_team.work_runtime r USING(tenant_id,project_id,scope_id,work_id)
+        LEFT JOIN awr_team.completion_receipts cr
+          ON cr.tenant_id=c.tenant_id AND cr.project_id=c.project_id
+         AND cr.scope_id=c.scope_id AND cr.work_id=c.work_id
+         AND cr.contract_hash=c.contract_hash
+         AND r.state='completed' AND cr.id=r.selected_completion_id
         LEFT JOIN awr_team.task_responsibilities t
           ON (t.tenant_id,t.project_id,t.work_id)=(c.tenant_id,c.project_id,c.work_id)
         LEFT JOIN awr_team.persons p
@@ -339,6 +358,33 @@ pub(super) async fn read_with_history(
         let definition_state: String = r.get(14);
         let deprecation_decision_id: Option<String> = r.get(15);
         let superseded_by_work_id: Option<String> = r.get(16);
+        let completion_receipt_id: Option<String> = r.get(17);
+        let completion_policy: Option<String> = r.get(18);
+        let completion_independence: Option<String> = r.get(19);
+        let completion_team_ind: Option<bool> = r
+            .get::<_, Option<Value>>(20)
+            .and_then(|v| v.as_bool());
+        let completion_accepted_at: Option<i64> = r.get(21);
+        let personal_verified_ev: bool = r.get(22);
+        let completion_summary = completion_receipt_id
+            .map(|receipt_id| {
+                let independently_verified = crate::completion_independence::independently_accepted(
+                    completion_independence.as_deref(),
+                    completion_team_ind,
+                    completion_policy.as_deref(),
+                );
+                let personal_verified =
+                    completion_policy.as_deref() == Some("personal_history_import") && personal_verified_ev;
+                json!({
+                    "receipt_id": receipt_id,
+                    "policy": completion_policy,
+                    "independence_kind": completion_independence,
+                    "independently_verified": independently_verified,
+                    "personal_verified": personal_verified,
+                    "accepted_at_unix_ms": completion_accepted_at,
+                })
+            })
+            .unwrap_or(Value::Null);
         let mut entry = json!({"work_id":work,"title":r.get::<_,String>(1),"contract_hash":contract,
             "definition_state":definition_state,
             "execution_health":signals.get(&work).map(|s|s.summary(observed, &definition_state)),
@@ -349,6 +395,7 @@ pub(super) async fn read_with_history(
                 "runtime":field(json!(r.get::<_,Option<String>>(4)),observed,"no_runtime"),
                 "execution":execution,
                 "outcome":field(outcome,if integration.is_null(){reported}else{observed},"no_reported_outcome"),
+                "completion":field(completion_summary,observed,"no_completion"),
                 "blocker":field(blocker,if has_reported_blocker{reported}else{observed},blocker_missing),
                 "next_action":field(report["next_action"].clone(),reported,missing),
                 "report":field(report_origin,reported,missing),

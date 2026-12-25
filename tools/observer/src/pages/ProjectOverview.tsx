@@ -978,11 +978,25 @@ export function ProjectOverview({ project }: { project: string }) {
                         className="project-deliverability-progress"
                         data-testid="project-deliverability-progress"
                       >
-                        {t('projectOverview.deliverability.progressSummary', {
-                          verified: derived.deliverability.verifiedCount,
-                          total: derived.deliverability.totalCount,
-                        })}
+                        {derived.deliverability.personalBaselineVerifiedCount > 0
+                          ? t('projectOverview.deliverability.progressSummaryWithPersonal', {
+                            verified: derived.deliverability.verifiedCount,
+                            total: derived.deliverability.totalCount,
+                            personal: derived.deliverability.personalBaselineVerifiedCount,
+                          })
+                          : t('projectOverview.deliverability.progressSummary', {
+                            verified: derived.deliverability.verifiedCount,
+                            total: derived.deliverability.totalCount,
+                          })}
                       </span>
+                    ) : null}
+                    {derived.historicalWorks.length > 0
+                      && derived.historicalWorks.every((entry) => entry.state === 'archived') ? (
+                      <Tag color="default" data-testid="project-personal-baseline-badge">
+                        {t('projectOverview.deliverability.personalBaselineCount', {
+                          count: derived.historicalWorks.length,
+                        })}
+                      </Tag>
                     ) : null}
                   </div>
                   {topRisk ? (
@@ -1032,7 +1046,8 @@ export function ProjectOverview({ project }: { project: string }) {
                 <Button onClick={() => pageGoals([...goalCursors, goalPage.next_cursor!])}>{t('projectViews.goalMore')}</Button>
               ) : null}
             </div>
-          ) : workstreamRows.length ? (
+          ) : null}
+          {(!hasGoalPage || workstreamRows.length > 1) && workstreamRows.length > 0 ? (
             <>
               <div className="project-why-head">
                 <h2 data-testid="project-workstreams-title">
@@ -1084,7 +1099,10 @@ export function ProjectOverview({ project }: { project: string }) {
             >
               {showHistorical
                 ? t('projectOverview.historical.toggleHide')
-                : t('projectOverview.historical.toggleShow', { count: derived.historicalWorks.length })}
+                : derived.historicalWorks.length > 0
+                  && derived.historicalWorks.every((entry) => entry.state === 'archived')
+                  ? t('projectOverview.historical.toggleShowBaseline', { count: derived.historicalWorks.length })
+                  : t('projectOverview.historical.toggleShow', { count: derived.historicalWorks.length })}
             </button>
           </div>
         </div>

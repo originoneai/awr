@@ -111,7 +111,7 @@ pub use lock_order::{
 };
 mod feedback;
 
-pub use awr_source::{BootstrapGoalSpec, BootstrapWorkSpec};
+pub use awr_source::{BootstrapGoalSpec, BootstrapWorkSpec, BootstrapWorkstreamSpec};
 pub use migrate::{EXPECTED_SCHEMA_VERSION, check_schema, migrate};
 pub use operator_access::{
     AccessActor, AccessCredential, AccessGrant, AccessPlan, AdminAccessPlan, OperatorAccess,

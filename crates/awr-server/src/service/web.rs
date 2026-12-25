@@ -1450,6 +1450,8 @@ struct WebImportApplyRequest {
     #[serde(default)]
     provenance_sha256: Option<String>,
     #[serde(default)]
+    workstreams: Vec<awr_team_pg::BootstrapWorkstreamSpec>,
+    #[serde(default)]
     goals: Vec<awr_team_pg::BootstrapGoalSpec>,
     works: Vec<awr_team_pg::BootstrapWorkSpec>,
 }
@@ -1501,6 +1503,7 @@ async fn web_import_apply(
         workstream_key: Some("main".into()),
         source_project_key: req.source_project_key.clone(),
         provenance_sha256: req.provenance_sha256.clone(),
+        workstreams: req.workstreams,
         goals: req.goals,
         works: req.works,
     };
@@ -1591,6 +1594,8 @@ struct WebImportSyncRequest {
     #[serde(default)]
     provenance_sha256: Option<String>,
     #[serde(default)]
+    workstreams: Vec<awr_team_pg::BootstrapWorkstreamSpec>,
+    #[serde(default)]
     goals: Vec<awr_team_pg::BootstrapGoalSpec>,
     works: Vec<awr_team_pg::BootstrapWorkSpec>,
 }
@@ -1638,6 +1643,7 @@ async fn web_import_sync(
         workstream_key: req.workstream_key,
         source_project_key: req.source_project_key,
         provenance_sha256: req.provenance_sha256,
+        workstreams: req.workstreams,
         goals: req.goals,
         works: req.works,
     };

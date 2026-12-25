@@ -445,10 +445,22 @@
         const title = (id) => (model.meta.goals[id] && model.meta.goals[id].title) || id;
         return title(a).localeCompare(title(b)) || a.localeCompare(b);
       });
-      const goalChips = goalIds.map((id) => {
+      const goalChipHtml = (id, extraClass = '') => {
         const title = (model.meta.goals[id] && model.meta.goals[id].title) || id;
-        return `<button type="button" class="pm-chip" data-pm-goal="${esc(id)}" aria-pressed="false">${esc(title)}</button>`;
-      }).join('');
+        const cls = extraClass ? `pm-chip ${extraClass}` : 'pm-chip';
+        return `<button type="button" class="${cls}" data-pm-goal="${esc(id)}" title="${esc(title)}" aria-pressed="false">${esc(title)}</button>`;
+      };
+      const goalControl = goalIds.length === 0
+        ? ''
+        : goalIds.length <= 4
+          ? `<span class="pm-group" role="group" aria-label="${esc(t('map.ui.goal_filter'))}">${goalIds.map((id) => goalChipHtml(id)).join('')}</span>`
+          : `<details class="pm-goal-picker" data-pm-goal-picker data-goal-total="${goalIds.length}">`
+            + `<summary class="pm-goal-summary" data-pm-goal-summary data-active="false">${esc(t('map.ui.goal_picker', { count: goalIds.length }))}</summary>`
+            + `<div class="pm-goal-popover" role="group" aria-label="${esc(t('map.ui.goal_filter'))}">`
+            + `<div class="pm-goal-head"><input type="search" class="pm-goal-search" data-pm-goal-search placeholder="${esc(t('map.ui.goal_picker_search'))}" aria-label="${esc(t('map.ui.goal_picker_search'))}" autocomplete="off" spellcheck="false">`
+            + `<button type="button" class="pm-goal-clear" data-pm-action="clear-goals" hidden>${esc(t('map.ui.goal_picker_clear'))}</button></div>`
+            + `<div class="pm-goal-list">${goalIds.map((id) => goalChipHtml(id, 'pm-goal-option')).join('')}</div>`
+            + `</div></details>`;
       const priorityKnown = !model.snapshot.unavailable.some((u) => u.field === 'node.priority');
       const priorityValues = priorityKnown
         ? [...new Set(visible.map((n) => n.priority).filter((value) => value != null && value !== ''))].sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }))
@@ -459,7 +471,7 @@
         + `<label class="pm-search"><span class="pm-sr">${esc(t('map.ui.search'))}</span><input type="search" data-pm-search placeholder="${esc(t('map.ui.search_placeholder'))}" autocomplete="off" spellcheck="false"></label>`
         + '<span class="pm-count" data-pm-count role="status" aria-live="polite"></span>'
         + `<span class="pm-group" role="group" aria-label="${esc(t('map.ui.filter'))}">${chips}</span>`
-        + (goalChips ? `<span class="pm-group" role="group" aria-label="${esc(t('map.ui.goal_filter'))}">${goalChips}</span>` : '')
+        + goalControl
         + (priorityChips ? `<span class="pm-group" role="group" aria-label="${esc(t('map.ui.priority_filter'))}">${priorityChips}</span>` : '')
         + `<span class="pm-group pm-zoom-group" role="group" aria-label="${esc(t('map.ui.zoom'))}">${act('zoom-out', '\u2212', ` aria-label="${esc(t('map.ui.zoom_out'))}"`)}${act('zoom-fit', t('map.ui.zoom_fit'))}${act('zoom-100', t('map.ui.zoom_100'))}${act('zoom-in', '+', ` aria-label="${esc(t('map.ui.zoom_in'))}"`)}</span>`
         + `<span class="pm-group" role="group" aria-label="${esc(t('map.ui.layout'))}">${act('collapse-all', t('map.ui.collapse_all'))}${act('expand-all', t('map.ui.expand_all'))}${act('toggle-done', t('map.ui.show_done'), ' aria-pressed="false" data-pm-done-toggle')}</span>`
@@ -493,6 +505,20 @@
       if (!bar) return;
       for (const chip of bar.querySelectorAll('[data-pm-status]')) chip.setAttribute('aria-pressed', String(state.filters.has(attr(chip, 'data-pm-status'))));
       for (const chip of bar.querySelectorAll('[data-pm-goal]')) chip.setAttribute('aria-pressed', String(state.goalFilters.has(attr(chip, 'data-pm-goal'))));
+      const picker = bar.querySelector('[data-pm-goal-picker]');
+      if (picker) {
+        const total = Number(attr(picker, 'data-goal-total') || 0);
+        const selectedCount = state.goalFilters.size;
+        const summary = picker.querySelector('[data-pm-goal-summary]');
+        if (summary) {
+          summary.textContent = selectedCount > 0
+            ? t('map.ui.goal_picker_selected', { selected: selectedCount, count: total })
+            : t('map.ui.goal_picker', { count: total });
+          summary.setAttribute('data-active', String(selectedCount > 0));
+        }
+        const clearGoals = picker.querySelector('[data-pm-action="clear-goals"]');
+        if (clearGoals) clearGoals.hidden = selectedCount === 0;
+      }
       for (const chip of bar.querySelectorAll('[data-pm-priority-filter]')) chip.setAttribute('aria-pressed', String(state.priorityFilters.has(attr(chip, 'data-pm-priority-filter'))));
       const count = bar.querySelector('[data-pm-count]');
       if (count) count.textContent = query ? (found.size ? t('map.ui.matches', { count: found.size }) : t('map.ui.no_matches')) : '';
@@ -635,6 +661,12 @@
       applyEmphasis();
     }
 
+    function resetGoalSearch() {
+      const search = container.querySelector('[data-pm-goal-search]');
+      if (search) search.value = '';
+      for (const option of container.querySelectorAll('.pm-goal-option')) option.hidden = false;
+    }
+
     function clearAll() {
       state.selected = null;
       state.hover = null;
@@ -644,6 +676,9 @@
       state.priorityFilters = new Set();
       const input = container.querySelector('[data-pm-search]');
       if (input) input.value = '';
+      resetGoalSearch();
+      const picker = container.querySelector('[data-pm-goal-picker]');
+      if (picker) picker.removeAttribute('open');
       applyEmphasis();
     }
 
@@ -701,6 +736,11 @@
           return;
         }
         case 'clear': clearAll(); return;
+        case 'clear-goals':
+          state.goalFilters = new Set();
+          resetGoalSearch();
+          applyEmphasis();
+          return;
         case 'reveal': if (state.drawer) reveal(state.drawer); return;
         case 'copy-key': if (state.drawer) copyText(state.drawer); return;
         case 'copy-command': if (state.drawer) copyText(commandFor(state.drawer)); return;
@@ -980,11 +1020,29 @@
     // Esc works wherever the focus is, as long as this map is on screen.
     on(doc, 'keydown', (event) => {
       if (event.key !== 'Escape' || (container.closest && container.closest('[hidden]'))) return;
+      const openPicker = container.querySelector('[data-pm-goal-picker][open]');
+      if (openPicker) { openPicker.removeAttribute('open'); event.preventDefault(); return; }
       if (closeDetails()) { event.preventDefault(); return; }
-      if (state.search || state.selected || state.filters.size) { clearAll(); event.preventDefault(); }
+      if (state.search || state.selected || state.filters.size || state.goalFilters.size || state.priorityFilters.size) { clearAll(); event.preventDefault(); }
+    });
+
+    on(doc, 'click', (event) => {
+      const openPicker = container.querySelector('[data-pm-goal-picker][open]');
+      if (openPicker && event.target && !openPicker.contains(event.target)) {
+        openPicker.removeAttribute('open');
+      }
     });
 
     on(container, 'input', (event) => {
+      if (event.target.closest && event.target.closest('[data-pm-goal-search]')) {
+        const needle = String(event.target.value || '').trim().toLowerCase();
+        for (const option of container.querySelectorAll('.pm-goal-option')) {
+          const text = String(option.textContent || '').toLowerCase();
+          const goalId = String(attr(option, 'data-pm-goal') || '').toLowerCase();
+          option.hidden = Boolean(needle) && !text.includes(needle) && !goalId.includes(needle);
+        }
+        return;
+      }
       if (event.target.closest && event.target.closest('[data-pm-table-filter]')) { filterTable(event.target); return; }
       if (event.target.closest && event.target.closest('[data-pm-search]')) {
         state.search = event.target.value || '';

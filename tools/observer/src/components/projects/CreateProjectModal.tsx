@@ -36,10 +36,17 @@ export interface ImportGoalSpec {
   success_criteria: string[];
 }
 
+export interface ImportWorkstreamSpec {
+  key: string;
+  title: string;
+  goal_keys?: string[];
+}
+
 export interface ImportWorkSpec {
   key: string;
   title: string;
   personal_status: string;
+  workstream_key?: string | null;
   acceptance: string[];
   dependencies: string[];
   goal_keys: string[];
@@ -64,6 +71,7 @@ export interface ImportPreviewData {
     goals_count: number;
     status_breakdown?: ImportStatusBreakdown;
   };
+  workstreams?: ImportWorkstreamSpec[];
   goals: ImportGoalSpec[];
   works: ImportWorkSpec[];
   warnings: string[];
@@ -290,6 +298,9 @@ export function CreateProjectModal() {
         request_id: importPreview.request_id,
         source_project_key: importPreview.source_project_key,
         provenance_sha256: importPreview.provenance_sha256,
+        ...(importPreview.workstreams && importPreview.workstreams.length > 0
+          ? { workstreams: importPreview.workstreams }
+          : {}),
         goals: importPreview.goals,
         works: importPreview.works,
       });
@@ -559,6 +570,16 @@ export function CreateProjectModal() {
                         {t('projects.create.previewGoals')}
                       </span>
                     </div>
+                    {importPreview.workstreams && importPreview.workstreams.length > 0 ? (
+                      <div className="create-project-metric">
+                        <span className="create-project-metric-value" data-testid="preview-workstreams-count">
+                          {importPreview.workstreams.length}
+                        </span>
+                        <span className="create-project-metric-label">
+                          {t('projects.create.previewWorkstreams')}
+                        </span>
+                      </div>
+                    ) : null}
                     {importPreview.strategy_a.cancelled_works_count > 0 ? (
                       <div className="create-project-metric">
                         <span className="create-project-metric-value">

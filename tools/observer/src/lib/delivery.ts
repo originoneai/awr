@@ -83,8 +83,21 @@ export function deriveDeliveryFacts({ snapshot, currentReview, completion, deliv
     && review?.contract_hash === snapshot?.contract_hash && receipt?.evidence_id === review?.evidence_id
     && receipt?.execution_id === review?.execution_id && receiptRound === currentRound && review?.round_id === currentRound
     && (receipt?.review_round_id == null || receipt.review_round_id === receiptRound);
+  const personalHistoryCompletion = Boolean(
+    selected
+    && receipt
+    && (receipt.policy === 'personal_history_import'
+      || approval?.approval_basis === 'imported_personal_record')
+    && receipt.receipt_id === selected
+    && completion?.selected_completion_id === selected
+    && (!closure?.selected_completion_id || closure.selected_completion_id === selected)
+    && present(snapshot?.contract_hash)
+    && receipt.contract_hash === snapshot?.contract_hash
+    && (!record?.work_id || record.work_id === snapshot?.work_id)
+    && !present(currentRound),
+  );
   const completionConflict = Boolean(selected && completion && bindingsPresent && !bindingsMatch);
-  const completionBindingMissing = Boolean(selected && completion && !bindingsPresent);
+  const completionBindingMissing = Boolean(selected && completion && !bindingsPresent && !personalHistoryCompletion);
   const completionKnown = bindingsPresent && bindingsMatch;
   const completionConfirmed = completionKnown && deliveryComplete && runtime?.state === 'completed'
     && completion?.runtime_state === 'completed' && reviewApproved && (integrationConfirmed || reportOnly);
@@ -109,5 +122,6 @@ export function deriveDeliveryFacts({ snapshot, currentReview, completion, deliv
     reportOnly, reviewState, reviewApproved, simulatedReview, humanApproval, humanIndependentReview,
     integrationConfirmed, integrationRejected, integrationUnknown, integrationIsHistorical, integrationPrepared,
     deliveryComplete, completionConfirmed, completionKnown, completionConflict, completionBindingMissing, completionReviewKind,
+    personalHistoryCompletion,
   };
 }

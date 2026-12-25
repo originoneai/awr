@@ -5,6 +5,7 @@ export interface GoalProgress {
   active_tasks: number;
   completed: number;
   independently_verified: number;
+  personal_verified?: number;
   stale_completions: number;
   return_count: number;
   rework_count: number;
@@ -20,10 +21,21 @@ export interface GoalEffort extends UsageRollupSummary {
 }
 
 export function goalProgressText(progress: GoalProgress, hidden: number, t: TFunction) {
+  const personalVerified = progress.personal_verified ?? 0;
+  const totalVerified = progress.independently_verified + personalVerified;
   return [
-    progress.active_tasks ? t('goals.completed', {
-      done: progress.completed, total: progress.active_tasks, verified: progress.independently_verified,
-    }) : t('goals.noCurrentTasks'),
+    progress.active_tasks
+      ? personalVerified > 0
+        ? t('goals.completedWithPersonal', {
+          done: progress.completed,
+          total: progress.active_tasks,
+          verified: totalVerified,
+          personal: personalVerified,
+        })
+        : t('goals.completed', {
+          done: progress.completed, total: progress.active_tasks, verified: progress.independently_verified,
+        })
+      : t('goals.noCurrentTasks'),
     hidden > 0 ? t('goals.visibleOnly') : null,
     progress.stale_completions ? t('goals.stale', { count: progress.stale_completions }) : null,
     progress.return_count ? t('goals.returns', { returned: progress.return_count, rework: progress.rework_count }) : null,

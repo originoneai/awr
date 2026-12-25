@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Alert, Button, Card, Col, Descriptions, Flex, List, Row, Space, Spin, Tag, Typography } from 'antd';
+import { Alert, Button, Card, Col, Descriptions, Flex, Row, Space, Spin, Tag, Typography } from 'antd';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
@@ -14,6 +14,7 @@ import type { DependencyObservation, DependencyVersion } from '../lib/types';
 import { RecordedTime } from './RecordedTime';
 import { FreshnessBadge } from './FreshnessBadge';
 import { ObservationForbidden } from './states';
+import './DependencyObservations.css';
 
 export function sameDelivery(left: DependencyVersion | null, right: DependencyVersion | null) {
   if (!left?.receipt_id || !right?.receipt_id || !left.contract_hash || !right.contract_hash) return null;
@@ -107,25 +108,42 @@ export function DependencyObservations({ project, workId = null }: { project: st
       {selected && !current ? <Typography.Text type="warning">{t('collaboration.selectionChanged')}</Typography.Text> : null}
       {data.total === 0 && !data.next_cursor ? <Typography.Text>{t('collaboration.noDependencies')}</Typography.Text> : <Row gutter={[16, 16]}>
         <Col xs={24} xl={12}>
-          <List dataSource={data.items} rowKey={keyOf} renderItem={(item) => <List.Item>
-            <Flex vertical gap={4} style={{ width: '100%', minWidth: 0 }}>
-              <Button type={current === item ? 'default' : 'text'} block aria-pressed={current === item}
-                aria-label={`${workLabel(item.work_title, { language: i18n.language, recordedTitle: true }).text} · ${t('collaboration.dependsOn', {
-                  name: item.provider_title ? workLabel(item.provider_title, { language: i18n.language, recordedTitle: true }).text : t('collaboration.restrictedWork'),
-                })}`} onClick={() => setSelected(keyOf(item))}
-                style={{ height: 'auto', minHeight: 44, whiteSpace: 'normal', textAlign: 'start', justifyContent: 'start' }}>
-                {workLabel(item.work_title, { language: i18n.language, recordedTitle: true }).text}
-              </Button>
-              <Typography.Text type="secondary">{t('collaboration.dependsOn', {
-                name: item.provider_title ? workLabel(item.provider_title, { language: i18n.language, recordedTitle: true }).text : t('collaboration.restrictedWork'),
-              })}</Typography.Text>
-              <Tag style={{ alignSelf: 'start' }} color={item.validity === 'valid' ? 'success' : 'warning'}>
-                {t(item.validity === 'valid' ? 'collaboration.deliveryAvailable' : 'collaboration.needsAttention')}
-              </Tag>
-            </Flex>
-          </List.Item>} />
+          <div className="dep-obs-list" role="list">
+            {data.items.map((item) => {
+              const isSelected = current === item;
+              const workTitle = workLabel(item.work_title, { language: i18n.language, recordedTitle: true }).text;
+              const providerText = t('collaboration.dependsOn', {
+                name: item.provider_title
+                  ? workLabel(item.provider_title, { language: i18n.language, recordedTitle: true }).text
+                  : t('collaboration.restrictedWork'),
+              });
+              return (
+                <div key={keyOf(item)} role="listitem">
+                  <button
+                    type="button"
+                    className={`dep-obs-card${isSelected ? ' is-selected' : ''}`}
+                    aria-pressed={isSelected}
+                    aria-label={`${workTitle} · ${providerText}`}
+                    onClick={() => setSelected(keyOf(item))}
+                  >
+                    <div className="dep-obs-card-head">
+                      <span className="dep-obs-card-title">{workTitle}</span>
+                      <Tag className="dep-obs-card-tag" color={item.validity === 'valid' ? 'success' : 'warning'}>
+                        {t(item.validity === 'valid' ? 'collaboration.deliveryAvailable' : 'collaboration.needsAttention')}
+                      </Tag>
+                    </div>
+                    <span className="dep-obs-card-sub">{providerText}</span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
         </Col>
-        <Col xs={24} xl={12}>{current ? <DependencyDetails item={current} project={project} /> : null}</Col>
+        <Col xs={24} xl={12}>
+          <div className="dep-obs-detail-sticky">
+            {current ? <DependencyDetails item={current} project={project} /> : null}
+          </div>
+        </Col>
       </Row>}
       <Typography.Text type="secondary">{t('collaboration.readAt')} <RecordedTime value={data.as_of.at_unix_ms} /></Typography.Text>
       {query.data?.freshness ? <FreshnessBadge freshness={query.data.freshness} /> : null}

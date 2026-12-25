@@ -1724,6 +1724,40 @@ fn effective_required_stages(
     stages
 }
 
+fn is_intact_personal_history_import_evidence(
+    created_by: &str,
+    payload: &Value,
+    execution_id: Option<&str>,
+    ev_digest: &str,
+    art_intact_sha: Option<&str>,
+) -> bool {
+    created_by == "awr-migration-operator"
+        && execution_id.is_none()
+        && payload.get("origin").and_then(Value::as_str) == Some("personal_history_import")
+        && art_intact_sha.is_some_and(|sha| sha == ev_digest)
+}
+
+fn personal_history_evidence_is_verified(payload: &Value) -> bool {
+    matches!(
+        payload
+            .get("original_evidence")
+            .and_then(|oe| oe.get("level"))
+            .and_then(Value::as_str),
+        Some("locally_verified" | "real_environment_validated" | "release_candidate" | "released")
+    )
+}
+
+fn personal_history_evidence_check_name(payload: &Value) -> String {
+    payload
+        .get("original_evidence")
+        .and_then(|oe| oe.get("evidence_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| "personal.verification".to_owned())
+}
+
 async fn project_implemented(
     tx: &Transaction<'_>,
     tenant_id: &str,
@@ -1810,6 +1844,26 @@ async fn project_implemented(
         if ev_artifact_id.is_none() && output_digest.is_none() {
             continue;
         }
+        let art_intact_sha: Option<String> =
+            if ev_artifact_id.is_some()
+                && matches!(artifact_state.as_deref(), Some("finalized" | "retained"))
+            {
+                artifact_content.as_deref().and_then(|bytes| {
+                    let actual_sha = crate::source::sha256_hex(bytes);
+                    (artifact_byte_length == Some(bytes.len() as i64)
+                        && artifact_sha256.as_deref() == Some(actual_sha.as_str()))
+                    .then_some(actual_sha)
+                })
+            } else {
+                None
+            };
+        let personal_history_intact = is_intact_personal_history_import_evidence(
+            &created_by,
+            &payload,
+            execution_id.as_deref(),
+            &ev_digest,
+            art_intact_sha.as_deref(),
+        );
         let expected_ev_digest = crate::review::evidence_digest(
             work_id,
             contract_hash,
@@ -1818,16 +1872,10 @@ async fn project_implemented(
             execution_result_digest.as_deref(),
             &payload,
         )?;
-        let artifact_intact = ev_digest == expected_ev_digest
-            && ev_artifact_id.is_some()
-            && output_digest.is_some()
-            && matches!(artifact_state.as_deref(), Some("finalized" | "retained"))
-            && artifact_content.as_deref().is_some_and(|bytes| {
-                let actual_sha = crate::source::sha256_hex(bytes);
-                artifact_byte_length == Some(bytes.len() as i64)
-                    && artifact_sha256.as_deref() == Some(actual_sha.as_str())
-                    && output_digest.as_deref() == Some(actual_sha.as_str())
-            });
+        let artifact_intact = personal_history_intact
+            || (ev_digest == expected_ev_digest
+                && output_digest.is_some()
+                && art_intact_sha.as_deref() == output_digest.as_deref());
         let status = if artifact_intact {
             ImplementedFactStatus::Satisfied
         } else {
@@ -1835,7 +1883,11 @@ async fn project_implemented(
         };
         return Ok(ImplementedFact {
             status,
-            artifact_digest: if artifact_intact { output_digest } else { None },
+            artifact_digest: if artifact_intact {
+                output_digest.or(art_intact_sha)
+            } else {
+                None
+            },
             execution_id,
             implementer_actor_id: Some(created_by),
         });
@@ -2822,7 +2874,7 @@ async fn project_verified_detailed(
                     (extract(epoch FROM e.created_at) * 1000000)::bigint,
                     ex.coordinator_epoch, ex.result_digest, ex.state,
                     e.digest, ex.work_id, ex.scope_id, ex.contract_hash, ex.input_digest,
-                    a.state, a.sha256, a.content, a.byte_length
+                    a.state, a.sha256, a.content, a.byte_length, e.created_by
              FROM awr_team.evidence e
              LEFT JOIN awr_team.executions ex
                ON ex.tenant_id = e.tenant_id AND ex.project_id = e.project_id
@@ -2870,8 +2922,55 @@ async fn project_verified_detailed(
         let art_sha256: Option<String> = row.get(19);
         let art_content: Option<Vec<u8>> = row.get(20);
         let art_byte_length: Option<i64> = row.get(21);
+        let ev_created_by: String = row.get(22);
         if ev_hash != contract_hash {
             any_stale = true;
+            continue;
+        }
+        let art_intact_sha_early: Option<String> =
+            if ev_artifact_id.is_some() && art_state.as_deref() == Some("finalized") {
+                art_content.as_deref().and_then(|bytes| {
+                    let actual_sha = crate::source::sha256_hex(bytes);
+                    (art_byte_length == Some(bytes.len() as i64)
+                        && art_sha256.as_deref() == Some(actual_sha.as_str()))
+                    .then_some(actual_sha)
+                })
+            } else {
+                None
+            };
+        // Legacy personal-history migrations stored finalized artifact SHA-256
+        // directly in `evidence.digest` (with `output_digest = NULL`). Validate
+        // integrity against the finalized artifact bytes instead of falsely
+        // flagging intact migrated records as tampered failures.
+        if selected.is_none()
+            && is_intact_personal_history_import_evidence(
+                &ev_created_by,
+                &payload,
+                ev_execution_id.as_deref(),
+                &ev_digest,
+                art_intact_sha_early.as_deref(),
+            )
+        {
+            if personal_history_evidence_is_verified(&payload) {
+                let pass_candidate = ObservedCheckOutcome {
+                    recorded_at_us,
+                    generation: 0,
+                    record_id: ev_id.clone(),
+                    outcome: "passed",
+                };
+                if latest_unscoped_evidence.as_ref().is_none_or(|existing| {
+                    existing.recency_key() < pass_candidate.recency_key()
+                }) {
+                    latest_unscoped_evidence = Some(pass_candidate);
+                }
+                runs.push(VerificationRunSummary {
+                    check: personal_history_evidence_check_name(&payload),
+                    run_id: ev_id,
+                    outcome: "passed".into(),
+                    input_digest,
+                    source: "personal_locally_verified".into(),
+                });
+            }
             continue;
         }
         let origin_epoch = exec_epoch

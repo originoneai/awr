@@ -92,15 +92,47 @@ pub(super) async fn read(
         v.get("files").is_none()
             && v.get("kind").and_then(Value::as_str) == Some("dynamic_project_bootstrap")
     });
-    let goals = if is_unpopulated_bootstrap {
+    let mut goals = if is_unpopulated_bootstrap {
         Vec::new()
     } else {
         crate::source::registered_goal_ledger(&files)?
     };
+    if goals.is_empty() && !is_unpopulated_bootstrap {
+        goals = retained::legacy_personal_goals(tx, tenant, project, auth).await?;
+    }
     let by_key: BTreeMap<_, _> = goals
         .iter()
         .map(|goal| (goal.meta.external_key.as_str(), goal))
         .collect();
+    let resolve_goal_key = |raw: &str| -> String {
+        if by_key.contains_key(raw) {
+            return raw.to_owned();
+        }
+        if let Some(rest) = raw.strip_prefix("file://") {
+            if let Some(idx) = rest.find("/docs/") {
+                let rel = &rest[idx + 1..];
+                if by_key.contains_key(rel) {
+                    return rel.to_owned();
+                }
+            }
+            if let Some((path_part, frag)) = rest.split_once('#') {
+                if let Some(file_name) = path_part.rsplit('/').next().filter(|s| !s.is_empty()) {
+                    let candidate = format!("{file_name}#{frag}");
+                    if by_key.contains_key(candidate.as_str()) {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        for registered_key in by_key.keys() {
+            if raw.ends_with(&format!("/{registered_key}"))
+                || registered_key.ends_with(&format!("/{raw}"))
+            {
+                return (*registered_key).to_owned();
+            }
+        }
+        raw.to_owned()
+    };
     // Hidden rows contribute only counts/coverage. Their keys, titles and status
     // are never included in a public record or a continuation cursor.
     let rows = tx.query("SELECT c.work_id,c.title,c.contract_json,c.definition_state,
@@ -132,7 +164,11 @@ pub(super) async fn read(
         let contract: WorkContract =
             serde_json::from_value(row.get(2)).map_err(|_| PgError::SourceDivergence)?;
         let visible: bool = row.get(5);
-        let goal_keys = contract.goals.iter().collect::<BTreeSet<_>>();
+        let goal_keys = contract
+            .goals
+            .iter()
+            .map(|raw| resolve_goal_key(raw))
+            .collect::<BTreeSet<_>>();
         let shared = goal_keys.len() > 1;
         for goal in goal_keys {
             if status != "cancelled" {

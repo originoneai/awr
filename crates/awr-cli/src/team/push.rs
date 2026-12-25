@@ -304,7 +304,7 @@ fn build_bootstrap_payload(plan: &MigrationPlan, request_id: &str, workstream_ke
         .flat_map(|w| w.goal_keys.iter().cloned())
         .collect();
     let mut used_goal_keys = BTreeSet::new();
-    let goals: Vec<Value> = plan
+    let goal_specs: Vec<awr_source::BootstrapGoalSpec> = plan
         .goals
         .iter()
         .map(|g| {
@@ -314,31 +314,39 @@ fn build_bootstrap_payload(plan: &MigrationPlan, request_id: &str, workstream_ke
                 &referenced_goal_keys,
                 &mut used_goal_keys,
             );
-            json!({
-                "key": key,
-                "title": g.title,
-                "status": g.status,
-                "success_criteria": g.success_criteria,
-            })
+            awr_source::BootstrapGoalSpec {
+                key,
+                title: g.title.clone(),
+                status: g.status.clone(),
+                success_criteria: g.success_criteria.clone(),
+            }
         })
         .collect();
-    let works: Vec<Value> = plan
+    let mut work_specs: Vec<awr_source::BootstrapWorkSpec> = plan
         .selected_works
         .iter()
-        .map(|w| {
-            json!({
-                "key": w.key,
-                "title": w.title,
-                "personal_status": w.personal_status,
-                "acceptance": w.acceptance,
-                "dependencies": w.dependencies,
-                "goal_keys": w.goal_keys,
-                "scope_paths": [],
-                "evidence_provenance_sha256s": w.evidence_provenance_sha256s,
-                "checkpoint_provenance_sha256s": w.checkpoint_provenance_sha256s,
-            })
+        .map(|w| awr_source::BootstrapWorkSpec {
+            key: w.key.clone(),
+            title: w.title.clone(),
+            personal_status: w.personal_status.clone(),
+            workstream_key: None,
+            acceptance: w.acceptance.clone(),
+            dependencies: w.dependencies.clone(),
+            goal_keys: w.goal_keys.clone(),
+            scope_paths: Vec::new(),
+            evidence_provenance_sha256s: w.evidence_provenance_sha256s.clone(),
+            checkpoint_provenance_sha256s: w.checkpoint_provenance_sha256s.clone(),
         })
         .collect();
+    let workstreams = if workstream_key == "main" {
+        awr_source::derive_bootstrap_workstreams(
+            &goal_specs,
+            &mut work_specs,
+            &std::collections::BTreeMap::new(),
+        )
+    } else {
+        Vec::new()
+    };
 
     json!({
         "protocol_version": 1,
@@ -346,8 +354,9 @@ fn build_bootstrap_payload(plan: &MigrationPlan, request_id: &str, workstream_ke
         "workstream_key": workstream_key,
         "source_project_key": plan.source_project_key,
         "provenance_sha256": plan.provenance_sha256,
-        "goals": goals,
-        "works": works,
+        "workstreams": workstreams,
+        "goals": goal_specs,
+        "works": work_specs,
     })
 }
 

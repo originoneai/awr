@@ -1841,6 +1841,21 @@ function overviewTaskFromList(item, project, workstreamId) {
     else if (integration != null && typeof integration === 'object' && integration.current_binding === true
       && typeof integration.state === 'string') task.integrated = integration.state === 'confirmed';
   }
+  const completion = asObject(summary.completion);
+  if (hasField(completion, 'value') && completion.value != null && typeof completion.value === 'object') {
+    if (completion.value.independently_verified === true
+      && completion.value.independence_kind !== 'simulated_member_independent') {
+      task.completionVerified = true;
+      if (Number.isSafeInteger(completion.value.accepted_at_unix_ms) && completion.value.accepted_at_unix_ms >= 0) {
+        task.verifiedAtUnixMs = completion.value.accepted_at_unix_ms;
+      }
+    } else if (completion.value.personal_verified === true) {
+      task.personalVerified = true;
+      if (Number.isSafeInteger(completion.value.accepted_at_unix_ms) && completion.value.accepted_at_unix_ms >= 0) {
+        task.verifiedAtUnixMs = completion.value.accepted_at_unix_ms;
+      }
+    }
+  }
   const externalWait = asObject(summary.external_wait);
   if (hasField(externalWait, 'value')) {
     if (externalWait.value === null && externalWait.reason === 'none') {
@@ -4182,6 +4197,7 @@ function createTeamBridge(opts) {
         'request_id',
         'source_project_key',
         'provenance_sha256',
+        'workstreams',
         'goals',
         'works',
       ]);
@@ -4216,6 +4232,10 @@ function createTeamBridge(opts) {
       if (!TEAM.live || TEAM.teamBinding) {
         return { ok: false, error: { code: 'Unsupported', message: 'Live Team web session required to import projects' } };
       }
+      const workstreams = Array.isArray(parsed.workstreams) ? parsed.workstreams : [];
+      if (workstreams.length > 24) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Import exceeds 24 workstreams limit' } };
+      }
       const payload = {
         protocol_version: 1,
         key,
@@ -4224,6 +4244,7 @@ function createTeamBridge(opts) {
         request_id: requestId,
         ...(sourceProjectKey ? { source_project_key: sourceProjectKey } : {}),
         ...(provenanceSha256 ? { provenance_sha256: provenanceSha256 } : {}),
+        ...(workstreams.length > 0 ? { workstreams } : {}),
         goals,
         works: parsed.works,
       };
@@ -4245,6 +4266,7 @@ function createTeamBridge(opts) {
         'request_id',
         'source_project_key',
         'provenance_sha256',
+        'workstreams',
         'goals',
         'works',
       ]);
@@ -4275,12 +4297,17 @@ function createTeamBridge(opts) {
       if (!TEAM.live || TEAM.teamBinding) {
         return { ok: false, error: { code: 'Unsupported', message: 'Live Team web session required to sync projects' } };
       }
+      const workstreams = Array.isArray(parsed.workstreams) ? parsed.workstreams : [];
+      if (workstreams.length > 24) {
+        return { ok: false, error: { code: 'InvalidInput', message: 'Sync exceeds 24 workstreams limit' } };
+      }
       const payload = {
         protocol_version: 1,
         request_id: requestId,
         ...(workstreamKey ? { workstream_key: workstreamKey } : {}),
         ...(sourceProjectKey ? { source_project_key: sourceProjectKey } : {}),
         ...(provenanceSha256 ? { provenance_sha256: provenanceSha256 } : {}),
+        ...(workstreams.length > 0 ? { workstreams } : {}),
         goals,
         works: parsed.works,
       };

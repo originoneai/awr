@@ -513,6 +513,44 @@ test('goal chips keep tasks of the selected goals, and search matches a goal tit
   assert.equal(has(ctx.card('DEMO-A-008'), 'pm-dim'), true);
 });
 
+test('many goals collapse into a searchable goal picker popover instead of overflowing the toolbar', () => {
+  const built = demo.buildDemo(h.tFor('en'));
+  const extraGoals = [
+    { id: 'G-1', title: 'Platform foundation' },
+    { id: 'G-2', title: 'Team review workflow' },
+    { id: 'G-3', title: 'Observer dashboard' },
+    { id: 'G-4', title: 'MCP continuity' },
+    { id: 'G-5', title: 'Release verification' },
+    { id: 'G-6', title: 'Multi-workstream isolation' },
+  ];
+  const snapshotLib = require('../public/project-map/snapshot.js');
+  const snap = structuredClone(built.snapshot);
+  snap.goals = extraGoals;
+  snap.nodes.forEach((node, idx) => {
+    node.goals = [extraGoals[idx % extraGoals.length].id];
+  });
+  delete snap.fingerprint;
+  const sealed = snapshotLib.seal(snap, snap.generated_at);
+  const ctx = boot({ snapshot: sealed, cfg: built.config });
+  const picker = ctx.container.querySelector('[data-pm-goal-picker]');
+  assert.ok(picker, 'renders collapsible goal picker when > 4 goals exist');
+  const summary = picker.querySelector('[data-pm-goal-summary]');
+  assert.equal(summary.textContent, 'Goals (6)');
+  assert.equal(summary.getAttribute('data-active'), 'false');
+  const search = picker.querySelector('[data-pm-goal-search]');
+  search.value = 'Observer';
+  dom.fire(search, 'input');
+  assert.equal(picker.querySelector('[data-pm-goal="G-3"]').hidden, false);
+  assert.equal(picker.querySelector('[data-pm-goal="G-1"]').hidden, true);
+  click(picker.querySelector('[data-pm-goal="G-3"]'));
+  assert.equal(summary.textContent, '1 / 6 goals');
+  assert.equal(summary.getAttribute('data-active'), 'true');
+  assert.equal(picker.querySelector('[data-pm-action="clear-goals"]').hidden, false);
+  click(picker.querySelector('[data-pm-action="clear-goals"]'));
+  assert.equal(summary.textContent, 'Goals (6)');
+  assert.equal(summary.getAttribute('data-active'), 'false');
+});
+
 test('priority chips keep tasks of the selected priorities, and cards name the value', () => {
   const built = demo.buildDemo(h.tFor('en'));
   const ctx = boot({ snapshot: built.snapshot, cfg: built.config });

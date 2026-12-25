@@ -16,9 +16,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    BootstrapGoalSpec, BootstrapWorkSpec, Manifest, ParseContext, PersonalStatusBreakdown,
-    ProjectionBatch, SourceSnapshot, SourceSpec, fingerprint, render_bootstrap_workstream_ledger,
-    source_adapter,
+    BootstrapGoalSpec, BootstrapWorkSpec, BootstrapWorkstreamSpec, Manifest, ParseContext,
+    PersonalStatusBreakdown, ProjectionBatch, SourceSnapshot, SourceSpec,
+    derive_bootstrap_workstreams, fingerprint, render_bootstrap_workstream_ledger, source_adapter,
 };
 
 pub const MAX_PERSONAL_IMPORT_FILES: usize = 64;
@@ -53,6 +53,8 @@ pub struct PersonalImportPreview {
     pub request_id: String,
     pub provenance_sha256: String,
     pub strategy_a: PersonalImportStrategySummary,
+    #[serde(default)]
+    pub workstreams: Vec<BootstrapWorkstreamSpec>,
     pub goals: Vec<BootstrapGoalSpec>,
     pub works: Vec<BootstrapWorkSpec>,
     pub warnings: Vec<String>,
@@ -316,12 +318,34 @@ fn ingest_batch(
     raw_works: &mut BTreeMap<String, awr_core::WorkItem>,
     deps_by_work: &mut BTreeMap<String, BTreeSet<String>>,
     goals_by_work: &mut BTreeMap<String, BTreeSet<String>>,
+    evidence_by_work: &mut BTreeMap<String, Vec<String>>,
 ) {
     for goal in batch.goals {
         raw_goals.push(goal);
     }
     for work in batch.work_items {
         raw_works.insert(work.meta.external_key.clone(), work);
+    }
+    for ev in batch.evidence {
+        let digest = ev
+            .sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                let material = format!("{}|{}|{}", ev.locator, ev.summary, ev.evidence_type);
+                sha256_hex(material.as_bytes())
+            });
+        for scope_key in &ev.scope {
+            let trimmed = scope_key.trim();
+            if !trimmed.is_empty() {
+                let list = evidence_by_work.entry(trimmed.to_owned()).or_default();
+                if !list.contains(&digest) {
+                    list.push(digest.clone());
+                }
+            }
+        }
     }
     for edge in batch.edges {
         if edge.from_kind == EntityKind::WorkItem
@@ -386,6 +410,7 @@ pub fn parse_personal_import_bundle(
     let mut raw_works: BTreeMap<String, awr_core::WorkItem> = BTreeMap::new();
     let mut deps_by_work: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut goals_by_work: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut evidence_by_work: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     let mut suggested_title = folder_hint
         .map(str::trim)
@@ -446,6 +471,7 @@ pub fn parse_personal_import_bundle(
                             &mut raw_works,
                             &mut deps_by_work,
                             &mut goals_by_work,
+                            &mut evidence_by_work,
                         );
                     } else {
                         warnings.push(format!(
@@ -487,6 +513,7 @@ pub fn parse_personal_import_bundle(
                             &mut raw_works,
                             &mut deps_by_work,
                             &mut goals_by_work,
+                            &mut evidence_by_work,
                         );
                         count += 1;
                     }
@@ -578,6 +605,7 @@ pub fn parse_personal_import_bundle(
                         &mut raw_works,
                         &mut deps_by_work,
                         &mut goals_by_work,
+                        &mut evidence_by_work,
                     );
                 }
             }
@@ -598,6 +626,7 @@ pub fn parse_personal_import_bundle(
                     &mut raw_works,
                     &mut deps_by_work,
                     &mut goals_by_work,
+                    &mut evidence_by_work,
                 );
             }
         }
@@ -626,6 +655,7 @@ pub fn parse_personal_import_bundle(
                                     &mut raw_works,
                                     &mut deps_by_work,
                                     &mut goals_by_work,
+                                    &mut evidence_by_work,
                                 );
                             }
                         }
@@ -684,7 +714,16 @@ pub fn parse_personal_import_bundle(
 
     let all_work_keys: BTreeSet<String> = raw_works.keys().cloned().collect();
     let mut works: Vec<BootstrapWorkSpec> = Vec::with_capacity(raw_works.len());
+    let mut milestones_by_work: BTreeMap<String, String> = BTreeMap::new();
     for (key, item) in &raw_works {
+        if let Some(ms) = item
+            .milestone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            milestones_by_work.insert(key.clone(), ms.to_owned());
+        }
         let mut dependencies = Vec::new();
         if let Some(deps) = deps_by_work.get(key) {
             for dep in deps {
@@ -727,31 +766,47 @@ pub fn parse_personal_import_bundle(
             key: key.clone(),
             title: item.title.clone(),
             personal_status,
+            workstream_key: None,
             acceptance: item.acceptance.clone(),
             dependencies,
             goal_keys,
             scope_paths: item.paths.clone(),
-            evidence_provenance_sha256s: Vec::new(),
+            evidence_provenance_sha256s: evidence_by_work.remove(key).unwrap_or_default(),
             checkpoint_provenance_sha256s: Vec::new(),
         });
     }
 
+    let workstreams = derive_bootstrap_workstreams(&goals, &mut works, &milestones_by_work);
+
     // Dry-run through the exact Strategy A compiler to guarantee bootstrap validity.
     let preview_ws_id = Id::new();
+    let mut catalog_streams = vec![Workstream {
+        id: preview_ws_id,
+        project_id: "preview".into(),
+        external_key: "main".into(),
+        title: "Main".into(),
+        state: WorkstreamState::Active,
+        authority_version: 1,
+        goal_keys: Vec::new(),
+        acceptance_contracts: Vec::new(),
+    }];
+    for ws in &workstreams {
+        catalog_streams.push(Workstream {
+            id: Id::new(),
+            project_id: "preview".into(),
+            external_key: ws.key.clone(),
+            title: ws.title.clone(),
+            state: WorkstreamState::Active,
+            authority_version: 1,
+            goal_keys: ws.goal_keys.clone(),
+            acceptance_contracts: Vec::new(),
+        });
+    }
     let synthetic_catalog = WorkstreamCatalog {
         version: WORKSTREAM_CATALOG_VERSION,
         project_id: "preview".into(),
         legacy_default: Some(preview_ws_id),
-        workstreams: vec![Workstream {
-            id: preview_ws_id,
-            project_id: "preview".into(),
-            external_key: "main".into(),
-            title: "Main".into(),
-            state: WorkstreamState::Active,
-            authority_version: 1,
-            goal_keys: Vec::new(),
-            acceptance_contracts: Vec::new(),
-        }],
+        workstreams: catalog_streams,
     };
     let rendered =
         render_bootstrap_workstream_ledger(&synthetic_catalog, Some("main"), &goals, &works)?;
@@ -788,6 +843,7 @@ pub fn parse_personal_import_bundle(
             goals_count: rendered.goals_count,
             status_breakdown: rendered.status_breakdown,
         },
+        workstreams,
         goals,
         works,
         warnings,
@@ -986,22 +1042,48 @@ work_items:
         assert_eq!(preview.goals[0].title, "Pure-Rust Lumen Backend");
         assert_eq!(preview.goals[1].title, "Dual-Engine Architecture");
         assert_eq!(preview.goals[1].status, "completed");
+        assert_eq!(preview.workstreams.len(), 2);
+        let ws_keys: Vec<&str> = preview.workstreams.iter().map(|w| w.key.as_str()).collect();
+        assert_eq!(ws_keys, vec!["g-07", "g-01"]);
+        assert_eq!(preview.workstreams[0].title, "Dual-Engine Architecture");
+        assert_eq!(preview.workstreams[1].title, "Pure-Rust Lumen Backend");
+        let work_ws: BTreeMap<&str, Option<&str>> = preview
+            .works
+            .iter()
+            .map(|w| (w.key.as_str(), w.workstream_key.as_deref()))
+            .collect();
+        assert_eq!(work_ws["H-1"], Some("g-01"));
+        assert_eq!(work_ws["H-2"], Some("g-07"));
+        assert_eq!(work_ws["A-1"], Some("g-07"));
 
         let ws_id = Id::new();
+        let mut streams = vec![Workstream {
+            id: ws_id,
+            project_id: "test".into(),
+            external_key: "main".into(),
+            title: "Main".into(),
+            state: WorkstreamState::Active,
+            authority_version: 1,
+            goal_keys: Vec::new(),
+            acceptance_contracts: Vec::new(),
+        }];
+        for ws in &preview.workstreams {
+            streams.push(Workstream {
+                id: Id::new(),
+                project_id: "test".into(),
+                external_key: ws.key.clone(),
+                title: ws.title.clone(),
+                state: WorkstreamState::Active,
+                authority_version: 1,
+                goal_keys: ws.goal_keys.clone(),
+                acceptance_contracts: Vec::new(),
+            });
+        }
         let catalog = WorkstreamCatalog {
             version: WORKSTREAM_CATALOG_VERSION,
             project_id: "test".into(),
             legacy_default: Some(ws_id),
-            workstreams: vec![Workstream {
-                id: ws_id,
-                project_id: "test".into(),
-                external_key: "main".into(),
-                title: "Main".into(),
-                state: WorkstreamState::Active,
-                authority_version: 1,
-                goal_keys: preview.goals.iter().map(|g| g.key.clone()).collect(),
-                acceptance_contracts: Vec::new(),
-            }],
+            workstreams: streams,
         };
         let rendered = render_bootstrap_workstream_ledger(
             &catalog,

@@ -329,6 +329,32 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     }
     if (round?.value.current === true && round.value.state === 'rejected') return result('returned');
     if (round?.value.current === true && round.value.state === 'open') return result('review');
+    if (task.runtimeState === 'completed'
+      && !(round?.value.current === true && round.value.state === 'invalidated')) {
+      if (task.completionVerified === true) {
+        return {
+          status: 'verified',
+          unknownReasons: [],
+          verification: {
+            everyCriterionSupported: true,
+            independentReviewApproved: true,
+            integrated: integrated ?? true,
+          },
+        };
+      }
+      if (task.personalVerified === true && reviewsComplete && round == null) {
+        return {
+          status: 'verified',
+          unknownReasons: [],
+          verification: {
+            everyCriterionSupported,
+            independentReviewApproved: false,
+            integrated,
+            personalBaseline: true,
+          },
+        };
+      }
+    }
 
     const submitted = submissionState(task, round);
     if (task.report?.completed === true) {

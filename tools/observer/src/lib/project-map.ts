@@ -43,6 +43,28 @@ export function isHistoricalWork(item: GraphWork): boolean {
   return Boolean(historicalState(item.definition_state) || historicalState(item.state));
 }
 
+function cleanGoalDisplayTitle(raw: string, language: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return workLabel(trimmed, { language, recordedTitle: true }).text;
+  const hashIndex = trimmed.indexOf('#');
+  const looksLikeDocRef = /^(?:file:\/\/|[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_./-]*\.(?:md|markdown|yaml|yml|txt))/i.test(trimmed);
+  if (looksLikeDocRef && hashIndex >= 0 && hashIndex < trimmed.length - 1) {
+    let frag = trimmed.slice(hashIndex + 1).trim();
+    try {
+      frag = decodeURIComponent(frag);
+    } catch {
+      // Keep original fragment when not percent-encoded.
+    }
+    const humanized = frag
+      .replace(/[-_]+/g, ' ')
+      .replace(/\b(awr|v\d+|mcp|cli|ui|api|pg|ci)\b/gi, (token) => token.toUpperCase())
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (humanized) return workLabel(humanized, { language, recordedTitle: true }).text;
+  }
+  return workLabel(trimmed, { language, recordedTitle: true }).text;
+}
+
 /** Adapt current Team facts to the same snapshot consumed by the personal views. */
 export function teamProjectSnapshot(
   graph: TeamGraphResponse,
@@ -65,7 +87,7 @@ export function teamProjectSnapshot(
   const groupFor = (item: GraphWork) => {
     const goal = (item.goals ?? []).map(id => item.goal_titles?.find(goal => goal.id === id)).find(Boolean);
     const stream = graph.workstreams.find(stream => stream.id === item.workstream_id);
-    const group = goal ? { id: `goal:${goal.id}`, name: goal.title }
+    const group = goal ? { id: `goal:${goal.id}`, name: cleanGoalDisplayTitle(goal.title, language) }
       : stream ? { id: `stream:${stream.id}`, name: stream.title } : null;
     const name = workLabel(group?.name, { language, recordedTitle: true });
     return name.kind === 'named' ? { ...group!, name: name.text }
@@ -142,7 +164,7 @@ export function teamProjectSnapshot(
       team: graph.as_of, sessions: { count: sessions.length, truncated: false },
     },
     nodes, edges, sessions, goals: [...new Map(visibleItems.flatMap(item => (item.goal_titles ?? []).map(goal =>
-      [goal.id, { ...goal, title: workLabel(goal.title, { language, recordedTitle: true }).text }] as const))).values()],
+      [goal.id, { ...goal, title: cleanGoalDisplayTitle(goal.title, language) }] as const))).values()],
     doctor: { ok: null, findings: [] },
     unavailable: [
       { field: 'node.milestone', reason: 'Team graph has no milestone membership; swimlanes use the recorded work groups.' },
