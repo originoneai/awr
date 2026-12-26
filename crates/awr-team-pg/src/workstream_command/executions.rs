@@ -838,6 +838,7 @@ pub(crate) async fn inspect(
         "settlement_scope":if workspace_settled {Some("admitted_workspace_paths")} else if confirmed_settled {Some("authorized_bound_resources")} else {None},
         "settlement_basis":if workspace_settled {Some("caller_asserted")} else if confirmed_settled {latest.as_ref().and_then(|v|v["receipt_kind"].as_str())} else {None},
         "controlled_confirmation_available":controlled_confirmation_available,
+        "declared_scope":terminal_reporting.as_ref().map(|_| r.get::<_,Value>("declared_scope_json")),
         "terminal_reporting":terminal_reporting,
         "recovery_cause":if !r.get::<_,bool>("recovery_blocked") {"none"} else if r.get::<_,Option<String>>("recovery_execution_id").as_deref()==Some(id) {"attributed_execution_report"} else {"unattributed_or_other_execution"},
         "recovery_blocked":r.get::<_,bool>("recovery_blocked"),

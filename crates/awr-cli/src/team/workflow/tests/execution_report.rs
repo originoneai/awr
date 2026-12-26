@@ -444,7 +444,7 @@ fn flags_read_only_dependencies_before_writing_but_preserves_real_violations() {
         r[1]["data"]["published_contract"]["scope_paths"] =
             json!([if use_admitted { "src" } else { "src/service" }]);
         if use_admitted {
-            r[0]["data"]["terminal_reporting"]["action"]["declared_scope"] = json!(["src/service"]);
+            r[0]["data"]["declared_scope"] = json!(["src/service"]);
         }
         let mut flags = vec![
             "--work",

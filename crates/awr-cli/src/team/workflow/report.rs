@@ -227,7 +227,7 @@ impl ExecutionReportArgs {
         // callers correct read-only test inputs before the first write. Never
         // silently discard a path, even when it falls outside this contract.
         let contract_scope = &data["published_contract"]["scope_paths"];
-        let admitted_scope = &run["terminal_reporting"]["action"]["declared_scope"];
+        let admitted_scope = &run["declared_scope"];
         let outside: Vec<usize> = self
             .observed_path
             .iter()

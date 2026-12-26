@@ -212,6 +212,10 @@ pub(super) async fn read_for_prepare(
             data["missing"]["execution_receipt"] = json!("permission_restricted");
         }
     }
+    // Only a direct inspection for reporting needs the full list of admitted paths.
+    if let Some(execution) = data["execution"].as_object_mut() {
+        execution.remove("declared_scope");
+    }
     if data["runtime"]["recovery_blocked"] == true || data["execution"]["state"] == "unknown" {
         data["reconciliation_coverage"] = if data["execution"]["reconciliation_coverage"]
             .is_object()

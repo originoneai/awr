@@ -474,12 +474,15 @@ mod workspace_settlement_tests {
             let before = snapshot(&admin).await;
             let observed = inspect(&store, &e).await;
             let hint = &started["terminal_reporting"];
-            assert_eq!(hint["action"]["declared_scope"], started["declared_scope"]);
+            assert!(hint["action"].get("declared_scope").is_none());
+            assert_eq!(observed["declared_scope"], started["declared_scope"]);
+            assert!(!observed["declared_scope"].as_array().unwrap().is_empty());
             assert_eq!(observed["terminal_reporting"], *hint);
             let mut q = query("work.observe");
             q.work_id = Some("a".into());
             let work = store.query(TENANT, PROJECT, A, q).await.unwrap();
             assert_eq!(work["data"]["execution"]["terminal_reporting"], *hint);
+            assert!(work["data"]["execution"].get("declared_scope").is_none());
             assert!(started["next_action"].as_str().unwrap().contains(
                 "Stop and report workspace execution before repository push/publication, external review, shared-target merge or deployment"
             ));
@@ -745,6 +748,7 @@ mod workspace_settlement_tests {
                 .await
                 .unwrap();
             assert!(observed["data"]["terminal_reporting"].is_null(), "{case}");
+            assert!(observed["data"]["declared_scope"].is_null(), "{case}");
             assert_eq!(observed["data"]["execution_authorized"], false, "{case}");
             assert_eq!(snapshot(&admin).await, before, "{case}");
         }

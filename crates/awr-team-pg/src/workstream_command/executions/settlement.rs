@@ -186,7 +186,6 @@ pub(super) fn reporting_hint(run: &Row, policy: &ExecutionSettlementPolicy) -> V
         "because":"caller_managed workspace settlement requires an explicit terminal declaration",
         "action":{
             "op":"execution.report",
-            "declared_scope":run.get::<_,Value>("declared_scope_json"),
             "workspace_settlement":{
                 "workspace_id":policy.workspace_id,
                 "input_digest":run.get::<_,Option<String>>("input_digest"),
