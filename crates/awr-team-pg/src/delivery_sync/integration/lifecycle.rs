@@ -162,7 +162,7 @@ async fn revalidate(
     tenant: &str,
     project: &str,
     intent: &Intent,
-) -> PgResult<Eligibility> {
+) -> PgResult<Option<Eligibility>> {
     let set = &intent.prepare.read_set;
     let issuer = auth::admit_reference(
         tx,
@@ -177,7 +177,7 @@ async fn revalidate(
     if authority_binding(tx, tenant, project, &issuer, set).await? != intent.issuer_binding {
         return Err(PgError::Forbidden);
     }
-    let eligibility = Box::pin(eligibility::resolve(
+    let Some(eligibility) = Box::pin(eligibility::resolve(
         tx,
         tenant,
         project,
@@ -185,7 +185,10 @@ async fn revalidate(
         &intent.prepare,
         crate::BindingStage::Revalidate,
     ))
-    .await?;
+    .await?
+    else {
+        return Ok(None);
+    };
     if hash(&eligibility.binding)? != intent.eligibility_digest {
         return Err(PgError::PreconditionsChanged);
     }
@@ -200,7 +203,7 @@ async fn revalidate(
     if expected_request != intent.request {
         return Err(PgError::SourceDivergence);
     }
-    Ok(eligibility)
+    Ok(Some(eligibility))
 }
 
 async fn worker(
@@ -457,7 +460,8 @@ impl DeliverySyncStore {
             &request,
             crate::BindingStage::Prepare,
         ))
-        .await?;
+        .await?
+        .ok_or(PgError::EvidenceInvalid)?;
         let mut prepare_resources = eligibility.scope_paths.clone();
         prepare_resources.extend(candidate_manifest_paths(&eligibility.candidate));
         check_integration_freeze_in_tx(
@@ -581,7 +585,9 @@ impl DeliverySyncStore {
             return Err(PgError::ClaimHeld);
         }
         check_intent_freeze_in_tx(&tx, tenant, project, &auth, set, &intent, &[]).await?;
-        let eligibility = revalidate(&tx, tenant, project, &intent).await?;
+        let eligibility = revalidate(&tx, tenant, project, &intent)
+            .await?
+            .ok_or(PgError::EvidenceInvalid)?;
         let lease_id = crate::tx::new_id();
         let row = tx.query_opt("UPDATE awr_team.delivery_integration_intents SET state='leased',lease_id=$4,
             lease_actor_id=$5,lease_client_id=$6,lease_authority_binding=$7,lease_expires_at=clock_timestamp()+make_interval(secs=>$8::integer)
@@ -706,7 +712,9 @@ impl DeliverySyncStore {
             return Err(PgError::Forbidden);
         }
         check_intent_freeze_in_tx(&tx, tenant, project, &auth, set, &intent, &[]).await?;
-        let eligibility = revalidate(&tx, tenant, project, &intent).await?;
+        let eligibility = revalidate(&tx, tenant, project, &intent)
+            .await?
+            .ok_or(PgError::EvidenceInvalid)?;
         let receipt = auth::finish(&tx,tenant,project,&auth,set,op,&request.request_id,&request_hash,
             json!({"integration_id":request.integration_id,"state":"dispatched","lease_id":request.lease_id,
                 "candidate_digest":intent.prepare.candidate_digest,"eligibility_digest":intent.eligibility_digest,
@@ -822,7 +830,9 @@ impl DeliverySyncStore {
             permit.scope_paths(),
         )
         .await?;
-        let eligible = revalidate(&tx, tenant, project, &intent).await?;
+        let eligible = revalidate(&tx, tenant, project, &intent)
+            .await?
+            .ok_or(PgError::EvidenceInvalid)?;
         if eligible.candidate != permit.candidate || eligible.scope_paths != permit.scope_paths {
             return Err(PgError::PreconditionsChanged);
         }
@@ -1441,7 +1451,7 @@ impl DeliverySyncStore {
             && row.get::<_, i64>(3) == connector.version;
         let eligible = if inspection_matches_intent && (inbox_state == "applied" || terminal) {
             match revalidate(&tx, tenant, project, &intent).await {
-                Ok(_) => true,
+                Ok(eligibility) => eligibility.is_some(),
                 // An old issuer, selection or approval binding can settle as
                 // history. A temporary gate or unverifiable evidence cannot.
                 Err(

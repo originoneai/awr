@@ -34,7 +34,9 @@ echo $$ > launcher.pid
     done
     : > written
 ) >/dev/null {redir} &
-echo $! > worker.pid
+# Publish the PID only after the whole value is visible to the Rust reader.
+worker=$!
+printf '%s\n' "$worker" > worker.pid.tmp && mv worker.pid.tmp worker.pid || exit 2
 while ! test -f ready; do /bin/sleep 0.01; done
 {writer}
 exit 37
