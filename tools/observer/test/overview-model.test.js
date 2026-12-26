@@ -1232,6 +1232,37 @@ test('a task owner name stays attached to its work list entry when the directory
   assert.deepEqual(task.ownerLabel, { id: 'owner-a', displayName: 'Jamie' });
 });
 
+test('a current rejection survives a reported blocker without treating pending or old requests as rejected', () => {
+  function read(integration, reason = null) {
+    return overviewTaskFromList({
+      work_id: WORK,
+      summary: {
+        version: 1, blocker: field({ kind: 'reported', text: 'Waiting for corrections' }),
+        outcome: { ...field({ integration }), reason },
+      },
+    }, 'portal', STREAM);
+  }
+  const rejected = { current_binding: true, state: 'rejected', target_changed: false };
+  assert.equal(read(rejected).integrationRejected, true);
+  assert.equal(read(rejected).integrated, false);
+  assert.equal(read({ ...rejected, target_changed: true }).integrationRejected, true);
+  assert.equal(read(rejected, 'permission_restricted').integrationRejected, undefined);
+  for (const integration of [null, { state: 'rejected' }, { ...rejected, current_binding: false },
+    { ...rejected, state: 'prepared' }, { ...rejected, state: 'confirmed' }]) {
+    assert.equal(read(integration).integrationRejected, undefined);
+  }
+  assert.equal(read({ ...rejected, state: 'confirmed' }).integrated, true);
+});
+
+test('preserves a stale report marker independently from the work-wide wait', () => {
+  const item = realWorkListItem();
+  item.summary.report = field({ stale: true, contract_matches_current: true });
+  item.summary.phase = field('blocked');
+  const task = overviewTaskFromList(item, 'portal', STREAM);
+  assert.equal(task.report.stale, true);
+  assert.equal(task.phase, 'blocked');
+});
+
 test('owner labels require a readable name and a recorded owner on the same task', () => {
   for (const owner of [
     field({ display_name: 'Jamie' }),

@@ -185,6 +185,45 @@ function makePlanningCandidates(): PlanningCandidatesData {
 }
 
 describe('deriveWorkPlan', () => {
+  it.each(['integrating', 'blocked'])('shows a current rejection over prior approval during %s', (phase) => {
+    const { model, task, work, plan } = reviewPlanFixture();
+    work.status = 'unclaimed';
+    Object.assign(task, {
+      runtimeState: 'unclaimed', started: false, integrated: false, integrationRejected: true, phase,
+      report: { completed: false, reportedAtUnixMs: NOW - 100, nextAction: 'Wait for review' },
+    });
+    Object.assign(task.executionHealth, phase === 'blocked'
+      ? { state: 'waiting', reason: 'structured_wait' }
+      : { state: 'progressing', reason: 'recent_progress_report' });
+    const row = () => plan().allTasks[0];
+    expect(row()).toMatchObject({
+      status: 'waiting', outcome: 'integration-rejected', highlighted: true, nextStep: null, awaitingProgress: false,
+    });
+    expect(plan().filters.open.items).toHaveLength(1);
+    expect(plan().filters.done.count).toBe(0);
+    work.status = 'completed';
+    expect(row().outcome).toBeNull();
+    work.status = 'unclaimed';
+    const integration = { current_binding: true, state: 'confirmed' };
+    Object.assign(work, { observation_summary: { outcome: { value: { integration } } } });
+    expect(row().outcome).toBeNull();
+    integration.state = 'rejected';
+    expect(row().outcome).toBe('integration-rejected');
+    work.contract_hash = 'other';
+    expect(row().outcome).toBeNull();
+    work.contract_hash = 'c1';
+    model.freshness.authoritative.status = 'stale';
+    expect(row().outcome).toBeNull();
+    model.freshness.authoritative.status = 'measured';
+    Object.assign(task.executionHealth, { state: 'recovery', needs_attention: true });
+    expect(row()).toMatchObject({ outcome: null, attention: 'recovery' });
+    task.runtimeState = work.status = 'completed';
+    Object.assign(task.executionHealth, { state: 'completed', reason: 'recorded_completion' });
+    expect(row().outcome).toBe('recorded');
+    Object.assign(task, { completionVerified: true });
+    expect(row()).toMatchObject({ status: 'verified', outcome: null });
+  });
+
   it.each([true, false])('shows a recorded completion without changing verification or counts (grouped: %s)', (grouped) => {
     const { plan, task } = reviewPlanFixture();
     const result = plan(grouped);

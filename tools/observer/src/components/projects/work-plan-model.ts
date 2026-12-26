@@ -1,6 +1,6 @@
 import type { UseQueryOptions } from '@tanstack/react-query';
 import type { CompletionCounts } from '../display/CompletionBar';
-import { awaitingProgressReport, followUp, pickedUpWithoutProgress } from '../../core/overview/execution';
+import { awaitingIntegrationRepair, awaitingProgressReport, followUp, pickedUpWithoutProgress } from '../../core/overview/execution';
 import { groupWorks } from '../../core/observation';
 import { readsAsName } from '../../core/observation/owner';
 import { statementText } from '../../core/observation/values';
@@ -68,7 +68,7 @@ export interface WorkPlanTaskRow {
   workstreamId: string;
   status: DerivedTaskStatus;
   /** Display-only facts. Only the derivation can establish verified completion. */
-  outcome: 'recorded' | 'approved' | null;
+  outcome: 'recorded' | 'approved' | 'integration-rejected' | null;
   awaitingProgress: boolean;
   agentActive: boolean | null;
   ownerName: string | null;
@@ -278,6 +278,7 @@ function approvalByTask(model?: ProjectListModel) {
 function rowOutcome(
   status: DerivedTaskStatus, source: OverviewTask | undefined, approved: boolean | undefined,
 ): WorkPlanTaskRow['outcome'] {
+  if (status === 'waiting' && source && awaitingIntegrationRepair(source)) return 'integration-rejected';
   if (!source || (status !== 'unknown' && status !== 'claimed') || approved === false) return null;
   const health = source.executionHealth;
   if (source.runtimeState === 'completed') {
@@ -381,7 +382,15 @@ export function deriveWorkPlan({
 
   function buildRow(id: string, work?: TeamWork): WorkPlanTaskRow {
     const raw = sources.get(id);
-    const matches = !work || ((!raw?.contractHash || raw.contractHash === work.contract_hash)
+    // A partial model has no shared revision. Do not carry a rejection across
+    // a grouped read that already records completion or a replacement request.
+    const groupedOutcome = at(work, ['observation_summary', 'outcome']);
+    const conflict = raw && awaitingIntegrationRepair(raw) && !modelNewer && work
+      && (work.status !== raw.runtimeState || (groupedOutcome !== undefined
+        && (at(groupedOutcome, ['reason']) != null
+          || at(groupedOutcome, ['value', 'integration', 'current_binding']) !== true
+          || at(groupedOutcome, ['value', 'integration', 'state']) !== 'rejected')));
+    const matches = !work || (!conflict && (!raw?.contractHash || raw.contractHash === work.contract_hash)
       && (!raw?.workstreamId || raw.workstreamId === work.workstream_id));
     const source = useFacts && matches ? raw : undefined;
     // Older project-scoped responses can omit the row's project id. Their
@@ -407,7 +416,7 @@ export function deriveWorkPlan({
       outcome,
       awaitingProgress: pickedUpWithoutProgress(task),
       attention: settled ? null : followUp(task?.executionHealth),
-      highlighted: status === 'returned',
+      highlighted: status === 'returned' || outcome === 'integration-rejected',
       agentActive: task?.agentActive ?? null,
       ...(restricted && !task ? { ownerId: null, ownerName: null } : rowOwner(task, source, modelNewer, work)),
       nextStep: !task || settled || reviewed || source?.runtimeState === 'completed'

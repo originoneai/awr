@@ -219,6 +219,40 @@ describe('verified and unknown guards', () => {
     expect(one({ ...task, report: null }).status).toBe('unknown');
   });
 
+  it('keeps rejected integration separate from a review return and gives completion and recovery priority', () => {
+    const task = baseTask('sync', {
+      runtimeState: 'unclaimed', started: false, integrationRejected: true, integrated: false,
+      phase: 'integrating', report: { completed: false, reportedAtUnixMs: NOW - 1000 },
+      executionHealth: { state: 'progressing', reason: 'recent_progress_report', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    });
+    const rounds = { reviewRounds: complete([reviewRound('sync', 'approved')]) };
+    const result = deriveOverview(makeInput({ tasks: complete([task]), ...rounds }));
+    expect(result.tasks[0]).toMatchObject({ status: 'waiting', verification: { integrated: false } });
+    expect(result.waits).toEqual([]);
+    expect(result.taskCounts.byStatus.verified.count).toBe(0);
+    expect(one({ ...task, integrationRejected: undefined }, rounds).status).toBe('unknown');
+    expect(one({ ...task, executionHealth: { ...task.executionHealth!, state: 'recovery' } }, rounds).status).toBe('unknown');
+    expect(one({ ...task, runtimeState: 'completed', completionVerified: true }, rounds).status).toBe('verified');
+    expect(one(task, { reviewRounds: complete([reviewRound('sync', 'rejected')]) }).status).toBe('returned');
+    expect(one(task, { reviewRounds: complete([reviewRound('sync', 'open')]) }).status).toBe('review');
+  });
+
+  it('honors a current structured block after release without reclassifying a completed review wait', () => {
+    const task = baseTask('sync', {
+      runtimeState: 'unclaimed', started: false, phase: 'blocked', integrated: false,
+      report: { completed: false, reportedAtUnixMs: NOW - 1000 },
+      executionHealth: { state: 'waiting', reason: 'structured_wait', needs_attention: false, wait_review_due: false, wait_since_unix_ms: NOW - 1000 },
+    });
+    const rounds = { reviewRounds: complete([reviewRound('sync', 'approved')]) };
+    expect(one(task, rounds).status).toBe('waiting');
+    expect(one({ ...task, executionHealth: { ...task.executionHealth!, reason: 'reported_blocker' } }, rounds).status).toBe('waiting');
+    expect(one({ ...task, report: { ...task.report, stale: true } }, rounds).status).toBe('unknown');
+    expect(one({ ...task, phase: 'ready_for_review' }, rounds).status).toBe('unknown');
+    expect(one({ ...task, report: null }, rounds).status).toBe('unknown');
+    expect(one({ ...task, report: { completed: false, reportedAtUnixMs: NOW - 4 * DAY } }, rounds).status).toBe('unknown');
+    expect(one({ ...task, report: { completed: false, reportedAtUnixMs: NOW + 100 } }, rounds).status).toBe('unknown');
+  });
+
   it('ignores valid project-level audit events with null taskId instead of marking activity unknown', () => {
     const derived = deriveOverview(makeInput({
       tasks: complete([startedTask('running-task')]),

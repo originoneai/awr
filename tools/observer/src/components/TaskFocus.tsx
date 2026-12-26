@@ -13,6 +13,7 @@ import { CircleHelpIcon, ClockIcon, InfoIcon } from './icons/prototype-icons';
 export interface TaskFocusFacts {
   status: DerivedTaskStatus;
   awaitingProgress: boolean;
+  integrationRejection?: string | null;
   waits: DerivedWait[];
   unavailable: boolean;
   loading: boolean;
@@ -186,7 +187,9 @@ export function TaskFocus({ facts, input, snapshot, project }: {
   const primary = items[0];
   const attention = closed || unavailable ? null : followUp(snapshot.observation?.execution_health);
   const pickedUp = facts.awaitingProgress && !unavailable && !closed && !primary && status === 'unknown';
+  const rejection = closed || unavailable ? null : facts.integrationRejection;
   const label = unavailable || closed ? t('plan.detail.focus.unavailable')
+    : rejection ? rejection
     : attention && !primary && !returned ? t(`followUp.${attention}`)
     : pickedUp ? t('display.pickup.meaning')
     : status === 'unknown' ? t('plan.detail.focus.unknown')
@@ -200,7 +203,7 @@ export function TaskFocus({ facts, input, snapshot, project }: {
 
   return (
     <section className="obs-focus task-focus" data-testid="task-focus"
-      data-tone={primary?.mine ? 'personal' : returned || unavailable || attention ? 'attention' : 'normal'}>
+      data-tone={primary?.mine ? 'personal' : returned || rejection || unavailable || attention ? 'attention' : 'normal'}>
       <div className="obs-focus-label task-focus-context">
         <Icon size={18} strokeWidth={1.5} aria-hidden="true" />
         <span>
@@ -226,6 +229,7 @@ export function TaskFocus({ facts, input, snapshot, project }: {
       {primary?.title && hoistedReturnHeadline ? (
         <p className="task-focus-instruction" data-testid="task-focus-return-reason">{hoistedReturnHeadline}</p>
       ) : null}
+      {primary && rejection ? <p className="task-focus-instruction">{rejection}</p> : null}
       {attention && (primary || returned) ? <p className="task-focus-instruction">{t(`followUp.${attention}`)}</p> : null}
       {primary?.impact ? <p>{primary.impact}</p> : null}
       {items.length > 1 ? (

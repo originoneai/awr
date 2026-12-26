@@ -10,11 +10,11 @@ import { ObservationErrorBoundary } from '../components/ObservationErrorBoundary
 import { projectGoalsQueryOptions, type ProjectGoalEntry } from '../components/projects/work-plan-model';
 import { ObservationForbidden } from '../components/states';
 import { WorkDetailPanel } from '../components/WorkDetailPanel';
-import { workLabel } from '../core/observation';
+import { deriveTrouble, workLabel } from '../core/observation';
 import { extractFeedbackDimensions } from '../core/observation/feedback-diagnostic';
 import { readsAsName } from '../core/observation/owner';
 import { deriveOverview, OVERVIEW_PARTS, type DerivedTask, type DerivedTaskStatus } from '../core/overview';
-import { awaitingProgressReport, pickedUpWithoutProgress } from '../core/overview/execution';
+import { awaitingIntegrationRepair, awaitingProgressReport, pickedUpWithoutProgress, waitingAfterRelease } from '../core/overview/execution';
 import { isAuthError } from '../lib/api';
 import { isUsableInboxModel } from '../lib/inbox-model';
 import { asObject } from '../lib/json';
@@ -268,22 +268,22 @@ function readTrustedTimestamp(response: unknown): number | null {
 
 const SOURCE_KEYS = ['project_revision', 'source_snapshot_id', 'coordinator_epoch'] as const;
 
-/** A restricted activity feed cannot confirm a project-wide view. The scoped
- * list and snapshot can still agree on the current claim and its own report.
- * Never use this path to infer a personal decision, a review or delivery. */
-function confirmedClaimStatus(
+/** Match the scoped list and snapshot even if project activity is restricted.
+ * These reads alone cannot establish a personal decision or completion. */
+function matchingTaskRead(
   project: string,
   work: TeamWork,
   list: TeamOverviewResponse,
   model: TeamOverviewModelResponse,
   snapshot: TeamReadResponse<WorkSnapshotData>,
-): 'pickup' | 'running' | 'waiting' | null {
+) {
   if (!isUsableInboxModel(model) || model.project !== project || list.project !== project
-    || model.freshness.authoritative.status !== 'not_measured'
     || model.freshness.authoritative.comparison === 'incomparable'
-    || model.input.activity.coverage === 'complete' || model.input.activity.reason !== 'permission-restricted'
-    || OVERVIEW_PARTS.some((part) => part !== 'activity' && model.input[part].coverage !== 'complete')
     || model.input.tasks.coverage !== 'complete') return null;
+  if (model.freshness.authoritative.status !== 'measured'
+    && (model.freshness.authoritative.status !== 'not_measured'
+      || model.input.activity.coverage === 'complete' || model.input.activity.reason !== 'permission-restricted'
+      || OVERVIEW_PARTS.some((part) => part !== 'activity' && model.input[part].coverage !== 'complete'))) return null;
 
   const source = list.freshness.authoritative;
   const current = snapshot.freshness.authoritative;
@@ -298,25 +298,35 @@ function confirmedClaimStatus(
   const data = snapshot.result.data;
   const obs = data.observation;
   const health = obs?.execution_health;
-  const session = obs?.session;
   if (rows.length !== 1 || task.projectId !== project || task.workstreamId !== work.workstream_id
     || !work.contract_hash || task.contractHash !== work.contract_hash || data.contract_hash !== work.contract_hash
     || data.work_id !== work.key || obs?.work_id !== work.key || obs.workstream_id !== work.workstream_id
-    || obs.contract_hash !== work.contract_hash || work.status !== 'claimed' || task.runtimeState !== 'claimed'
-    || data.runtime?.state !== 'claimed' || obs.runtime?.state !== 'claimed'
-    || obs.claim?.state !== 'active' || obs.claim.lease_live !== true || obs.claim.epoch_matches_current !== true
-    || session?.state !== 'active' || !session.id || !health || health.state !== task.executionHealth?.state
-    || health.reason !== task.executionHealth.reason || health.state === 'recovery'
-    || health.lease_live === false || health.report_stale === true) return null;
+    || obs.contract_hash !== work.contract_hash || !work.status || task.runtimeState !== work.status
+    || data.runtime?.state !== work.status || obs.runtime?.state !== work.status
+    || !health || health.state !== task.executionHealth?.state || health.reason !== task.executionHealth.reason
+    || health.state === 'recovery') return null;
+  return { task, obs, health, current, snapshot };
+}
 
+function confirmedScopedStatus(
+  { task, obs, health, current, snapshot }: NonNullable<ReturnType<typeof matchingTaskRead>>,
+): 'pickup' | 'running' | 'waiting' | null {
   const report = obs.progress;
-  if (['failed', 'stale'].includes(snapshot.freshness.report_received.status)) return null;
+  if (health.report_stale === true || ['failed', 'stale'].includes(snapshot.freshness.report_received.status)) return null;
+  if (waitingAfterRelease(task) && report?.phase === task.phase && report?.contract_matches_current === true
+    && report.stale === false && typeof report.reported_at_unix_ms === 'number' && report.reported_at_unix_ms >= 0
+    && report.reported_at_unix_ms === task.report?.reportedAtUnixMs
+    && current.at_unix_ms != null && report.reported_at_unix_ms <= current.at_unix_ms) return 'waiting';
+  const session = obs.session;
+  if (task.runtimeState !== 'claimed'
+    || obs.claim?.state !== 'active' || obs.claim.lease_live !== true || obs.claim.epoch_matches_current !== true
+    || session?.state !== 'active' || !session.id || health.lease_live === false) return null;
   if (report === null && task.report === null) {
     if (awaitingProgressReport(health)) return 'pickup';
     // An open question is recorded independently of the first progress report.
     const since = health.wait_since_unix_ms;
     if (health.state === 'waiting' && health.reason === 'open_wait' && asObject(obs)?.waiting_user === true
-      && since != null && Number.isSafeInteger(since) && since >= 0 && since === task.executionHealth.wait_since_unix_ms
+      && since != null && Number.isSafeInteger(since) && since >= 0 && since === task.executionHealth?.wait_since_unix_ms
       && current.at_unix_ms != null && since <= current.at_unix_ms) return 'waiting';
     return null;
   }
@@ -446,12 +456,24 @@ export function TaskDetailPage() {
     stalledAfterDays: overviewModel.data?.input?.options?.stalledAfterDays ?? 1,
   });
   const abnormalLock = hasAbnormalLock(snapshotData, derivedStatus);
-  const claimStatus = !aligned && !conflict && !abnormalLock && matchedWork && overview.isSuccess
-    && overviewModel.isSuccess && snapshot.isSuccess && sessionActive && dimensions.callerVisibility === 'visible'
-    && dimensions.clientCapability !== 'unsupported'
-    ? confirmedClaimStatus(project, matchedWork, overview.data, overviewModel.data, snapshot.data)
+  const scoped = !conflict && !abnormalLock && matchedWork && overview.isSuccess
+    && overviewModel.isSuccess && snapshot.isSuccess && dimensions.callerVisibility === 'visible'
+    ? matchingTaskRead(project, matchedWork, overview.data, overviewModel.data, snapshot.data)
     : null;
-  const awaitingProgress = claimStatus === 'pickup' || (derivedStatus === 'unknown' && pickedUpWithoutProgress(derivedTask)
+  const scopedStatus = !aligned && scoped && current?.status === 'not_measured'
+    && (sessionActive || scoped.task.runtimeState === 'unclaimed')
+    && dimensions.clientCapability !== 'unsupported' ? confirmedScopedStatus(scoped) : null;
+  const review = observation?.collaboration?.review;
+  // The latest report may still ask for a review which has already passed.
+  const pendingReview = ['review', 'returned'].includes(derivedStatus)
+    && (aligned || review?.state !== 'approved' || review.current_candidate !== true);
+  const integrationRejection = scoped && awaitingIntegrationRepair(scoped.task)
+    && derivedStatus !== 'verified' && !pendingReview
+    && scoped.obs.five_facts?.merged?.status !== 'satisfied' && !scoped.obs.runtime?.selected_completion_id
+    ? deriveTrouble({ snapshot: snapshotData, readState: 'ready', options: { language: i18n.language } })
+      .find((fact) => fact.kind === 'integration-rejected')?.text
+    : null;
+  const awaitingProgress = scopedStatus === 'pickup' || (derivedStatus === 'unknown' && pickedUpWithoutProgress(derivedTask)
     && overview.isSuccess && overviewSource?.status === 'measured' && snapshotSource?.status === 'measured'
     && !abnormalLock && sessionActive && dimensions.callerVisibility === 'visible'
     && dimensions.clientCapability !== 'unsupported' && observation?.progress === null
@@ -620,10 +642,11 @@ export function TaskDetailPage() {
               work={matchedWork}
               overview={aligned && overviewModel.isSuccess ? overviewModel.data.input : undefined}
               focus={{
-                status: claimStatus === 'pickup' ? 'unknown' : claimStatus ?? derivedStatus,
-                awaitingProgress,
+                status: scopedStatus === 'pickup' ? 'unknown' : scopedStatus ?? derivedStatus,
+                awaitingProgress: !integrationRejection && awaitingProgress,
+                integrationRejection,
                 waits: aligned?.waits.filter((wait) => wait.task === derivedTask) ?? [],
-                unavailable: !overviewModel.isPending && !aligned && !claimStatus,
+                unavailable: !overviewModel.isPending && !aligned && !scopedStatus && !integrationRejection,
                 loading: overviewModel.isPending,
               }}
               references={references.length ? references : undefined}

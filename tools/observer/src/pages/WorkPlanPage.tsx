@@ -311,7 +311,9 @@ export function WorkPlanPage({ project }: { project: string }) {
           : t('workPlan.taskUnnamed');
         const pending = task.awaitingProgress && modelQuery.isSuccess ? t('display.pickup.meaning') : undefined;
         const outcome = task.outcome && modelQuery.isSuccess
-          ? t(task.outcome === 'recorded' ? 'goals.recorded' : 'acceptance.currentApproval') : undefined;
+          ? t(task.outcome === 'recorded' ? 'goals.recorded'
+            : task.outcome === 'integration-rejected' ? 'acceptance.statusIntegrationRejected' : 'acceptance.currentApproval')
+          : undefined;
         const nextText = pending ?? (task.attention ? t(`followUp.${task.attention}`) : task.nextStep
           ? readableNarrative(task.nextStep, language) ?? t('workPlan.nextStepUnavailable')
           : null);

@@ -1816,6 +1816,7 @@ function overviewTaskFromList(item, project, workstreamId, namedMembers) {
       task.report = {};
       if (report.value.contract_matches_current === true) {
         copyOverviewField(task, 'phase', phase, 'value');
+        if (report.value.stale === true) task.report.stale = true;
         if (typeof phase.value === 'string') task.report.completed = phase.value === 'delivered';
         const next = summary.next_action?.value;
         if (typeof next === 'string' && next.trim()) task.report.nextAction = next;
@@ -1846,12 +1847,16 @@ function overviewTaskFromList(item, project, workstreamId, namedMembers) {
     }
   }
   const outcome = asObject(summary.outcome);
-  if (hasField(outcome, 'value') && outcome.value != null && typeof outcome.value === 'object'
+  if (outcome?.reason == null && hasField(outcome, 'value') && outcome.value != null && typeof outcome.value === 'object'
     && hasField(outcome.value, 'integration')) {
     const integration = outcome.value.integration;
     if (integration === null) task.integrated = null;
     else if (integration != null && typeof integration === 'object' && integration.current_binding === true
-      && typeof integration.state === 'string') task.integrated = integration.state === 'confirmed';
+      && typeof integration.state === 'string') {
+      task.integrated = integration.state === 'confirmed';
+      // A reported blocker can replace the blocker summary, but not this decision.
+      if (integration.state === 'rejected') task.integrationRejected = true;
+    }
   }
   const completion = asObject(summary.completion);
   if (hasField(completion, 'value') && completion.value != null && typeof completion.value === 'object') {

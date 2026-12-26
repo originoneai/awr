@@ -21,7 +21,7 @@ function json(payload: unknown) {
   });
 }
 
-function stubWorkPlanWithHistorical(runtimeState = 'in_progress', approved = false) {
+function stubWorkPlanWithHistorical(runtimeState = 'in_progress', approved = false, integrationRejected = false) {
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes('/api/team/projects')) {
@@ -50,6 +50,7 @@ function stubWorkPlanWithHistorical(runtimeState = 'in_progress', approved = fal
                   phase: 'ready_for_review',
                   executionHealth: { state: 'waiting', reason: 'structured_wait', needs_attention: true, wait_review_due: true, wait_since_unix_ms: null },
                 } : {}),
+                ...(integrationRejected ? { started: false, integrated: false, integrationRejected, phase: 'blocked' } : {}),
                 ...(runtimeState === 'completed' ? {
                   integrated: true, phase: 'ready_for_review',
                   executionHealth: { state: 'completed', reason: 'recorded_completion', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
@@ -105,6 +106,15 @@ afterEach(async () => {
 });
 
 describe('WorkPlanPage recorded outcomes', () => {
+  it.each([['zh-CN', '并入被拒'], ['en-US', 'Integration rejected']])('identifies a rejected merge in %s', async (language, label) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    stubWorkPlanWithHistorical('unclaimed', true, true);
+    renderApp('/projects/P-001?tab=plan');
+    await waitFor(() => expect(screen.getByTestId('plan-status-T-101').textContent).toBe(label));
+    expect(screen.getByTestId('plan-status-T-101').querySelector('[title]')?.getAttribute('title')).toBe(label);
+    expect(screen.queryByTestId('plan-next-T-101')).toBeNull();
+  });
+
   it.each([
     ['zh-CN', 'completed', '已记录完成'], ['en-US', 'completed', 'Completion recorded'],
     ['zh-CN', 'claimed', '这次检查已通过'], ['en-US', 'claimed', 'This review passed'],
