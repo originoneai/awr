@@ -1399,7 +1399,11 @@ pub fn render_personal_sync_workstream_ledger(
             .and_then(|k| catalog_ws_by_key.get(k))
             .cloned();
         let ws_key = match (existing_workstreams.get(key), requested_ws) {
-            (Some(existing), Some(req)) if existing == &target_ws_key && catalog.workstreams.len() > 1 => req,
+            (Some(existing), Some(req))
+                if existing == &target_ws_key && catalog.workstreams.len() > 1 =>
+            {
+                req
+            }
             (Some(existing), _) => existing.clone(),
             (None, Some(req)) => req,
             (None, None) => target_ws_key.clone(),
@@ -3691,8 +3695,8 @@ mod tests {
         assert_eq!(synced.status_breakdown.blocked, 1);
         assert_eq!(synced.status_breakdown.archived, 1);
 
-        let loc = SoleSourceLocation::server_directory(Path::new("/sync-test"), "ledger.yaml")
-            .unwrap();
+        let loc =
+            SoleSourceLocation::server_directory(Path::new("/sync-test"), "ledger.yaml").unwrap();
         let pkg = prepare_publish_from_ledger_bytes(
             &loc,
             Path::new("/sync-test"),

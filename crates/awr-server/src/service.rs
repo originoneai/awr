@@ -678,27 +678,34 @@ async fn sync_personal_project(
     };
     let result = tokio::time::timeout(
         Duration::from_secs(60),
-        audited(&state, &project, token, "project.sync_personal", None, async {
-            let receipt = state
-                .store
-                .source()
-                .sync_personal_ledger(
-                    &project.tenant_id,
-                    &project.project_id,
-                    token,
-                    &parsed,
-                    state.managed_sources_dir.as_deref(),
-                )
-                .await?;
-            state.live_events.publish_with_revision(
-                &project,
-                "source.activated",
-                None,
-                Some(&receipt.project_revision),
-                Some(&receipt.snapshot_id),
-            );
-            Ok(serde_json::to_value(receipt).expect("sync personal receipt serializes"))
-        }),
+        audited(
+            &state,
+            &project,
+            token,
+            "project.sync_personal",
+            None,
+            async {
+                let receipt = state
+                    .store
+                    .source()
+                    .sync_personal_ledger(
+                        &project.tenant_id,
+                        &project.project_id,
+                        token,
+                        &parsed,
+                        state.managed_sources_dir.as_deref(),
+                    )
+                    .await?;
+                state.live_events.publish_with_revision(
+                    &project,
+                    "source.activated",
+                    None,
+                    Some(&receipt.project_revision),
+                    Some(&receipt.snapshot_id),
+                );
+                Ok(serde_json::to_value(receipt).expect("sync personal receipt serializes"))
+            },
+        ),
     )
     .await;
     match result {

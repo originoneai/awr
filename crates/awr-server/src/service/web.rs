@@ -1554,7 +1554,10 @@ async fn web_import_apply(
 
     let out = match boot_result {
         Ok(Ok(boot_receipt)) => {
-            if let Some(binding) = state.projects.resolve(&state.store, &created.project.key).await
+            if let Some(binding) = state
+                .projects
+                .resolve(&state.store, &created.project.key)
+                .await
             {
                 state.live_events.publish_with_revision(
                     &binding,

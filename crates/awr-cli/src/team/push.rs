@@ -1110,8 +1110,7 @@ adapter = "yaml-ledger-v1"
 
     #[test]
     fn push_sync_apply_posts_to_sync_personal_endpoint() {
-        let dir =
-            std::env::temp_dir().join(format!("awr-team-push-sync-{}", awr_core::Id::new()));
+        let dir = std::env::temp_dir().join(format!("awr-team-push-sync-{}", awr_core::Id::new()));
         write_personal_fixture(&dir);
         let (base_url, handle) = spawn_mock_team_server(true);
 
