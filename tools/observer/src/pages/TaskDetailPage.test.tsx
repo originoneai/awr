@@ -454,6 +454,81 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     expect(screen.getByTestId('task-detail-agent').textContent).toContain('Claude Code');
   });
 
+  function withIntakeNote(changes: Record<string, unknown> = {}, note: Record<string, unknown> = {}) {
+    const stamp = { checkpoint_id: 'assignment-note', reported_at_unix_ms: NOW - 100, contract_matches_current: true };
+    const model = beforePickup({
+      observationOverrides: {
+        missing: { progress: null }, session: { id: 'briefing', state: 'ended' },
+        responsibility: { relation: 'pool', current_executor: null, pending: null },
+        progress: {
+          ...stamp, stale: false, phase: 'starting', origin: { session_id: 'briefing' },
+          summary: '请仓库同事先试用', reported_contract_hash: 'c1', blockers: [], ...note,
+        },
+        structured_waits: { ...stamp, status: 'provided', items: [] },
+        ...changes,
+      },
+    });
+    Object.assign(model.input.tasks.items[0], {
+      phase: 'starting', report: { completed: false, reportedAtUnixMs: stamp.reported_at_unix_ms },
+    });
+    return model;
+  }
+
+  it.each(['zh-CN', 'en-US'])('retains a closed briefing before anyone starts work in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    withIntakeNote();
+    const { queryClient } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain(language === 'zh-CN' ? '可以开始' : 'Ready to start');
+    expect(screen.getByText('请仓库同事先试用')).toBeTruthy();
+    expect(screen.queryByTestId('task-detail-agent')).toBeNull();
+    expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
+    restrictedActivity(false);
+    await act(async () => { await queryClient.invalidateQueries(); });
+    await waitFor(() => expect(screen.getByTestId('task-focus').textContent)
+      .toContain(language === 'zh-CN' ? '已接手' : 'Picked up'));
+  });
+
+  it.each([
+    { session: { id: 'briefing', state: 'active' } },
+    { session: { id: 'other', state: 'ended' } },
+    { claim: { state: 'active' } }, { execution: { execution_id: 'started' } },
+    { waiting_user: true }, { dependencies_ready_advisory: false },
+    { structured_waits: undefined },
+    { structured_waits: { status: 'provided', contract_matches_current: true, checkpoint_id: 'previous-note',
+      reported_at_unix_ms: NOW - 100, items: [] } },
+  ])('requires an idle task and a confirmed absence of waits after a briefing %o', async (change) => {
+    withIntakeNote(change);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('task-focus')).textContent).not.toContain('可以开始');
+  });
+
+  it('shows a real wait instead of offering a start after a briefing', async () => {
+    withIntakeNote({
+      structured_waits: {
+        status: 'provided', contract_matches_current: true, checkpoint_id: 'assignment-note',
+        reported_at_unix_ms: NOW - 100, items: [{
+          what: '核对数量', waiting_on: { kind: 'person', name: '采购' },
+          since_unix_ms: NOW - 100, release_condition: '采购确认',
+        }],
+      },
+    });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('work-structured-waits')).textContent).toContain('核对数量');
+    expect(screen.queryByTestId('task-focus')).toBeNull();
+    expect(screen.queryByText(/可以开始/)).toBeNull();
+  });
+
+  it.each([
+    { phase: 'testing' }, { reported_contract_hash: 'previous' }, { contract_matches_current: false },
+    { stale: true }, { reported_at_unix_ms: NOW - 200 }, { origin: { session_id: 'other' } },
+    { checkpoint_id: 'earlier' }, { blockers: ['缺少数量'] },
+  ])('does not use an inconsistent or blocked report as an intake note %o', async (note) => {
+    withIntakeNote({}, note);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('task-focus')).textContent).not.toContain('可以开始');
+  });
+
   it('keeps the owner without attributing a prior report to a pending assignee', async () => {
     restrictedActivity(true, {
       runtimeState: null, listRuntime: { value: null, reason: 'no_runtime' },
