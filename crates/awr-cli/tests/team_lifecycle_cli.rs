@@ -180,7 +180,7 @@ fn team_leave_cli_dry_run_outbox_gate_and_notes_preservation() {
     assert_eq!(applied_json["companion"]["preserved_notes_count"], 1);
     assert!(!dir.0.join(".awr/team-binding.json").exists());
     assert!(!dir.0.join(".awr/team/join-life.token").exists());
-    assert!(!dir.0.join(".awr/team/extra-cache.json").exists());
+    assert!(dir.0.join(".awr/team/extra-cache.json").exists());
 
     // 4. `awr team status --offline --json` now reports personal mode.
     let status = awr(&dir.0)

@@ -181,8 +181,7 @@ pub(super) async fn read(
         let contract_hash: String = row.get(3);
         let definition: String = row.get(4);
         let state = row.get::<_,Option<String>>(5).unwrap_or_else(|| match definition.as_str() {
-            "draft" => "draft".into(),
-            "cancelled" | "archived" => "cancelled".into(),
+            "draft" | "cancelled" | "archived" => definition.clone(),
             _ => "planned".into(),
         });
         let dependencies: Vec<_> = contract.required_dependencies.iter()

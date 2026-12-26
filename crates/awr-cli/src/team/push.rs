@@ -531,7 +531,7 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
             println!("  Request ID       : {}", request_id);
             println!("  Provenance SHA256: {}", plan.provenance_sha256);
             println!(
-                "  Strategy A map   : {} active (planned={}, ready={}, in_progress={}, blocked={}, draft={}), {} historical done -> archived, {} cancelled, {} goal(s)",
+                "  Strategy A map   : {} active (planned={}, ready={}, in_progress={}, blocked={}, draft={}), {} historical baseline (archived), {} cancelled, {} goal(s)",
                 summary.active_works_count,
                 summary.status_breakdown.planned,
                 summary.status_breakdown.ready,

@@ -10,7 +10,7 @@
 //! - Private local notes (`awr personal`) are preserved by default
 //!   (`--keep-local-notes`, true by default) and migrated to unscoped personal
 //!   notes on leave so they remain readable after unbinding.
-//! - Only managed credential/cache files verified inside `<project>/.awr/team/`
+//! - Only unshared managed credentials verified inside `<project>/.awr/team/`
 //!   are removed; external credential paths are never deleted.
 
 use std::fs;
@@ -56,7 +56,7 @@ pub struct LeaveArgs {
         num_args = 0..=1
     )]
     pub keep_local_notes: bool,
-    /// Also purge managed local cache files under `.awr/team/` and cached Team receipts/metadata in `.awr/local-companion.db`.
+    /// Also purge this profile’s cached Team receipts and metadata in `.awr/local-companion.db`.
     #[arg(long)]
     pub purge_cache: bool,
 }
@@ -115,12 +115,6 @@ pub fn run(project: &Path, args: &LeaveArgs, json_output: bool) -> CliResult<()>
     let blocked_by_unsynced = companion_plan.unsynced_outbox_count > 0 && !args.discard_unsynced;
 
     let credential = classify_credential_file(&root, &binding.credential_file);
-    let cache_files = if args.purge_cache {
-        collect_managed_team_dir_files(&root)?
-    } else {
-        Vec::new()
-    };
-
     let mut files_to_remove = vec![PathDisposition {
         path: display_rel(&root, &binding_path),
         kind: "team_binding",
@@ -131,6 +125,16 @@ pub fn run(project: &Path, args: &LeaveArgs, json_output: bool) -> CliResult<()>
     let mut managed_cred_path: Option<PathBuf> = None;
 
     match &credential {
+        CredentialDisposition::ManagedPresent(path)
+            if credential_may_be_shared(&root, &binding_path, path) =>
+        {
+            preserved_paths.push(PathDisposition {
+                path: display_rel(&root, path),
+                kind: "managed_credential",
+                action: "preserve",
+                reason: "another Team binding may still need this credential",
+            });
+        }
         CredentialDisposition::ManagedPresent(path) => {
             managed_cred_path = Some(path.clone());
             files_to_remove.push(PathDisposition {
@@ -153,21 +157,9 @@ pub fn run(project: &Path, args: &LeaveArgs, json_output: bool) -> CliResult<()>
                 path: path.display().to_string(),
                 kind: "external_credential",
                 action: "preserve",
-                reason: "credential file is outside .awr/team/ and is never deleted automatically",
+                reason: "credential is not a managed local token and will not be removed",
             });
         }
-    }
-
-    for extra in &cache_files {
-        if managed_cred_path.as_ref().is_some_and(|p| p == extra) {
-            continue;
-        }
-        files_to_remove.push(PathDisposition {
-            path: display_rel(&root, extra),
-            kind: "managed_team_cache",
-            action: "remove",
-            reason: "purge managed local cache file under .awr/team/ (--purge-cache)",
-        });
     }
 
     if !args.accept {
@@ -225,25 +217,14 @@ pub fn run(project: &Path, args: &LeaveArgs, json_output: bool) -> CliResult<()>
         None
     };
 
-    // 2. Remove managed credential file and optional managed cache inside .awr/team/.
+    // 2. Only the companion cache has a profile key. Directory membership
+    // establishes no ownership of other files, including other Team bindings.
     let mut removed_paths = Vec::new();
     if let Some(cred_path) = &managed_cred_path {
         if remove_regular_file_no_follow(cred_path)? {
             removed_paths.push(display_rel(&root, cred_path));
         }
     }
-    if args.purge_cache {
-        for extra in &cache_files {
-            if managed_cred_path.as_ref().is_some_and(|p| p == extra) {
-                continue;
-            }
-            if remove_regular_file_no_follow(extra)? {
-                removed_paths.push(display_rel(&root, extra));
-            }
-        }
-    }
-    remove_dir_if_empty(&root.join(".awr/team"));
-
     // 3. Remove the Team binding file last so companion cleanup always matches the profile key.
     if binding_path.exists() {
         fs::remove_file(&binding_path).map_err(|e| {
@@ -255,6 +236,7 @@ pub fn run(project: &Path, args: &LeaveArgs, json_output: bool) -> CliResult<()>
         removed_paths.push(display_rel(&root, &binding_path));
     }
 
+    remove_dir_if_empty(&root.join(".awr/team"));
     let next_steps = build_applied_next_steps(&root, &binding, companion_report.as_ref());
     let payload = json!({
         "ok": true,
@@ -360,8 +342,9 @@ fn classify_credential_file(root: &Path, raw: &str) -> CredentialDisposition {
     let team_dir = awr_dir.join("team");
     let normalized_team_dir = normalize_lexical(&team_dir);
 
-    let inside_team_dir = candidate.starts_with(&normalized_team_dir)
-        && candidate != normalized_team_dir
+    let inside_team_dir = candidate.parent() == Some(normalized_team_dir.as_path())
+        && candidate.extension().is_some_and(|ext| ext == "token")
+        && !raw_path.components().any(|c| c == Component::ParentDir)
         && !is_symlink(&awr_dir)
         && !is_symlink(&team_dir);
 
@@ -379,32 +362,52 @@ fn classify_credential_file(root: &Path, raw: &str) -> CredentialDisposition {
     }
 }
 
-fn collect_managed_team_dir_files(root: &Path) -> CliResult<Vec<PathBuf>> {
-    let awr_dir = root.join(".awr");
-    let team_dir = awr_dir.join("team");
-    if is_symlink(&awr_dir) || is_symlink(&team_dir) || !team_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut files = Vec::new();
-    let entries = fs::read_dir(&team_dir).map_err(|e| {
-        Error::Storage(format!(
-            "failed to read managed Team cache directory {}: {e}",
-            team_dir.display()
-        ))
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|e| Error::Storage(e.to_string()))?;
-        let path = entry.path();
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if meta.file_type().is_file() {
-            files.push(path);
+/// Older joins could share a token. Check the default binding and local
+/// profile files without following links or reading other token files.
+fn credential_may_be_shared(root: &Path, selected: &Path, token: &Path) -> bool {
+    let selected = selected
+        .canonicalize()
+        .unwrap_or_else(|_| selected.to_owned());
+    let may_use = |path: &Path| {
+        if path == selected {
+            return false;
         }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return true;
+        };
+        if !meta.is_file() || meta.len() > 1024 * 1024 {
+            return true;
+        }
+        let Ok(bytes) = fs::read(path) else {
+            return true;
+        };
+        // Only the path is needed, even when this is an older binding format.
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return true;
+        };
+        value["credential_file"].as_str().is_some_and(|raw| {
+            let path = root.join(raw);
+            path.canonicalize()
+                .unwrap_or_else(|_| normalize_lexical(&path))
+                == token
+        })
+    };
+    let default = root.join(binding::DEFAULT_BINDING_REL_PATH);
+    if default.try_exists().unwrap_or(true) && may_use(&default) {
+        return true;
     }
-    files.sort();
-    Ok(files)
+    let Ok(mut entries) = fs::read_dir(root.join(".awr/team")) else {
+        return true;
+    };
+    entries.any(|entry| match entry {
+        Ok(entry) => {
+            let path = entry.path();
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                && may_use(&path)
+        }
+        Err(_) => true,
+    })
 }
 
 fn remove_regular_file_no_follow(path: &Path) -> CliResult<bool> {
@@ -751,6 +754,11 @@ mod tests {
         fs::write(&extra_cache, "{}\n").unwrap();
 
         let store = binding::open_companion(&dir.0, Some(&binding)).unwrap();
+        enqueue_pending(&dir.0, &binding, "cached");
+        store
+            .mark_outbox_committed("cached", Some("receipt-1"), Some("1"), &json!({"ok":true}))
+            .unwrap();
+        assert_eq!(store.list_cached_receipts().unwrap().len(), 1);
         store
             .add_note("My private idea", "Keep this safe", Some("W-1"), "note")
             .unwrap();
@@ -777,10 +785,11 @@ mod tests {
             "external credential must never be deleted"
         );
         assert!(
-            !extra_cache.exists(),
-            "managed cache under .awr/team/ must be purged"
+            extra_cache.exists(),
+            "an unowned file cannot be identified as a profile cache by name"
         );
 
+        assert!(store.list_cached_receipts().unwrap().is_empty());
         // After unbinding, personal mode opens unscoped companion and sees preserved note.
         let personal_store = LocalCompanionStore::open(&dir.0).unwrap();
         let notes = personal_store.list_notes(None, None).unwrap();
