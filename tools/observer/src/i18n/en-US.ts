@@ -920,6 +920,7 @@ const enUS: Messages = {
       lessons: 'Lessons',
       tabProgress: 'Overview',
       focus: {
+        awaitingPickup: 'Ready to start, awaiting pickup by {{who}}',
         mine: 'Your decision is needed', answerBy: 'Waiting for {{who}} to answer', decision: 'Awaiting an answer',
         reviewBy: 'Waiting for {{who}} to review', review: 'Waiting for review',
         dependencyBy: 'Waiting for work from {{who}}', dependency: 'Waiting for another task',

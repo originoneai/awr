@@ -17,7 +17,7 @@ import { deriveOverview, OVERVIEW_PARTS, type DerivedTask, type DerivedTaskStatu
 import { awaitingIntegrationRepair, awaitingProgressReport, pickedUpWithoutProgress, waitingAfterRelease } from '../core/overview/execution';
 import { isAuthError } from '../lib/api';
 import { isUsableInboxModel } from '../lib/inbox-model';
-import { asObject } from '../lib/json';
+import { asObject, at } from '../lib/json';
 import { projectLabel } from '../lib/project-label';
 import { projectPath } from '../lib/project-path';
 import {
@@ -301,18 +301,41 @@ function matchingTaskRead(
   if (rows.length !== 1 || task.projectId !== project || task.workstreamId !== work.workstream_id
     || !work.contract_hash || task.contractHash !== work.contract_hash || data.contract_hash !== work.contract_hash
     || data.work_id !== work.key || obs?.work_id !== work.key || obs.workstream_id !== work.workstream_id
-    || obs.contract_hash !== work.contract_hash || !work.status || task.runtimeState !== work.status
-    || data.runtime?.state !== work.status || obs.runtime?.state !== work.status
+    || obs.contract_hash !== work.contract_hash || !work.status
     || !health || health.state !== task.executionHealth?.state || health.reason !== task.executionHealth.reason
     || health.state === 'recovery') return null;
-  return { task, obs, health, current, snapshot };
+  // The grouped list maps an explicit absence of runtime to "unknown".
+  // Missing or restricted runtime fields are not evidence of an unstarted task.
+  const runtime = asObject(at(work, ['observation_summary', 'runtime']));
+  const unstarted = work.status === 'unknown' && runtime?.value === null && runtime.reason === 'no_runtime'
+    && task.runtimeState === null && task.started === false && task.agentActive === false
+    && data.runtime === null && obs.runtime === null;
+  if (!unstarted && (task.runtimeState !== work.status || data.runtime?.state !== work.status
+    || obs.runtime?.state !== work.status)) return null;
+  return { task, obs, health, current, snapshot, unstarted, model };
 }
 
 function confirmedScopedStatus(
-  { task, obs, health, current, snapshot }: NonNullable<ReturnType<typeof matchingTaskRead>>,
-): 'pickup' | 'running' | 'waiting' | null {
+  { task, obs, health, current, snapshot, unstarted, model }: NonNullable<ReturnType<typeof matchingTaskRead>>,
+  derivedTask: DerivedTask | null,
+): 'pickup' | 'running' | 'waiting' | 'ready' | 'planned' | null {
   const report = obs.progress;
   if (health.report_stale === true || ['failed', 'stale'].includes(snapshot.freshness.report_received.status)) return null;
+  if (unstarted) {
+    const recovery = asObject(at(obs, ['collaboration', 'recovery']));
+    if (health.state !== 'inactive' || health.reason !== 'no_active_session' || health.needs_attention
+      || obs.claim !== null || obs.session !== null || obs.execution !== null || report !== null || task.report !== null
+      || at(obs, ['missing', 'progress']) !== 'no_session' || at(obs, ['waiting_user']) !== false
+      || (recovery && Object.values(recovery).some((flag) => flag === true))
+      || obs.collaboration?.review || obs.collaboration?.candidate || obs.collaboration?.integration
+      || obs.collaboration?.publication || snapshot.result.data.acceptance_evidence?.candidate_current
+      || obs.structured_waits?.status === 'provided' || obs.responsibility?.current_executor != null) return null;
+    // Use the same dependency and decision rules as the plan, without granting
+    // the rest of this restricted overview the status of a measured read.
+    const status = derivedTask?.status ?? deriveOverview(model.input).tasks.find((row) => row.id === task.id)?.status;
+    if (status === 'planned') return status;
+    return status === 'ready' && at(obs, ['dependencies_ready_advisory']) === true ? status : null;
+  }
   if (waitingAfterRelease(task) && report?.phase === task.phase && report?.contract_matches_current === true
     && report.stale === false && typeof report.reported_at_unix_ms === 'number' && report.reported_at_unix_ms >= 0
     && report.reported_at_unix_ms === task.report?.reportedAtUnixMs
@@ -460,9 +483,11 @@ export function TaskDetailPage() {
     && overviewModel.isSuccess && snapshot.isSuccess && dimensions.callerVisibility === 'visible'
     ? matchingTaskRead(project, matchedWork, overview.data, overviewModel.data, snapshot.data)
     : null;
-  const scopedStatus = !aligned && scoped && current?.status === 'not_measured'
-    && (sessionActive || scoped.task.runtimeState === 'unclaimed')
-    && dimensions.clientCapability !== 'unsupported' ? confirmedScopedStatus(scoped) : null;
+  const restricted = !aligned && current?.status === 'not_measured';
+  const confirmed = scoped && dimensions.clientCapability !== 'unsupported'
+    && (scoped.unstarted || (restricted && (sessionActive || scoped.task.runtimeState === 'unclaimed')))
+    ? confirmedScopedStatus(scoped, derivedTask) : null;
+  const scopedStatus = restricted ? confirmed : null;
   const review = observation?.collaboration?.review;
   // The latest report may still ask for a review which has already passed.
   const pendingReview = ['review', 'returned'].includes(derivedStatus)
@@ -643,6 +668,7 @@ export function TaskDetailPage() {
               overview={aligned && overviewModel.isSuccess ? overviewModel.data.input : undefined}
               focus={{
                 status: scopedStatus === 'pickup' ? 'unknown' : scopedStatus ?? derivedStatus,
+                unstarted: confirmed === 'ready',
                 awaitingProgress: !integrationRejection && awaitingProgress,
                 integrationRejection,
                 waits: aligned?.waits.filter((wait) => wait.task === derivedTask) ?? [],

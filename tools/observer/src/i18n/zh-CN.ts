@@ -915,6 +915,7 @@ const zhCN = {
       lessons: '经验',
       tabProgress: '任务概览',
       focus: {
+        awaitingPickup: '可以开始，等{{who}}接手',
         mine: '等你决定', answerBy: '等{{who}}回答', decision: '等待答复',
         reviewBy: '等{{who}}复核', review: '等待复核',
         dependencyBy: '等{{who}}交付', dependency: '等待前置工作完成',

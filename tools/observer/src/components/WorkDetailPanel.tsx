@@ -13,6 +13,9 @@ import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { absoluteTimeText, deriveWorkState, describeProgressReport, documentTitle, readsAsName, workLabel } from '../core/observation';
 import { classifyFeedbackState, FEEDBACK_STATE_I18N_KEY } from '../core/observation/feedback-diagnostic';
+import { readableReportLabel } from '../core/observation/readable';
+import { statementText } from '../core/observation/values';
+import { humanText } from '../i18n/human-language';
 import { formatObservationValue } from '../i18n/craft';
 import type { OverviewInput } from '../core/overview';
 import { awaitingProgressReport } from '../core/overview/execution';
@@ -388,15 +391,22 @@ function ProgressTab({
     .filter((item) => item.kind === 'named');
   const showSpecs = requiredSpecs.length > 0 || data.context_complete === false;
   const showGoals = !hideGoals && Boolean(contract?.goals?.length);
-  const summary = report.summary || report.completed.shown[0] || report.blockers.shown[0];
+  const unavailable = humanText('reportedContentUnavailable', i18n.language);
+  const sentences = [report.summary, ...report.completed.shown, ...report.blockers.shown];
+  const summary = sentences.find((text) => text && text !== unavailable) ?? sentences.find(Boolean);
+  const waitShown = currentWaits?.length && waits?.checkpoint_id && waits.checkpoint_id === progress?.checkpoint_id;
+  const action = statementText(progress?.next_action);
+  // A wait can coexist with independent work in the same update.
+  const nextText = waitShown && action ? readableReportLabel(action, i18n.language) : state.next.fullText;
+  const repeatsWait = waitShown && currentWaits?.some((item) => item.what === action || item.release_condition === action);
   const authoritativeStatus = query.data?.freshness?.authoritative?.status;
-  const next = !finished && !outdated && !focus?.loading && !focus?.unavailable && !focus?.integrationRejection
+  const next = !finished && !outdated && !repeatsWait && !focus?.loading && !focus?.unavailable && !focus?.integrationRejection
     && progress?.contract_matches_current === true
     && authoritativeStatus !== 'failed' && authoritativeStatus !== 'stale'
     && !awaitingProgressReport(data.observation?.execution_health)
     && progress.phase !== 'waiting_for_answer' && progress.phase !== 'waiting_user'
     && !focus?.waits.some((wait) => wait.kind === 'decision' || (wait.kind === 'review' && !wait.waitingOnUnknown))
-    && state.next.fullText !== summary ? state.next.fullText : null;
+    && nextText !== summary ? nextText : null;
   const showReport = report.kind === 'reported' || state.lastReport.atUnixMs != null || Boolean(next);
   const effectiveTrustedAt = resolveSnapshotTrustedAt(query, lastTrustedAtUnixMs);
   const feedbackDiagnostic = classifyFeedbackState({

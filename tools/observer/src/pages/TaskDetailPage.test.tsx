@@ -164,6 +164,7 @@ function stubTaskMocks({
   snapshotFreshness = 'measured',
   snapshotContract,
   runtimeState,
+  listRuntime,
   executionHealth,
   observationOverrides,
 }: {
@@ -179,12 +180,13 @@ function stubTaskMocks({
   versions?: { project_revision: string; source_snapshot_id: string; coordinator_epoch: string };
   snapshotFreshness?: string;
   snapshotContract?: string;
-  runtimeState?: string;
+  runtimeState?: string | null;
+  listRuntime?: Record<string, unknown>;
   executionHealth?: Record<string, unknown>;
   observationOverrides?: Record<string, unknown>;
 }) {
   const model = buildOverviewModel({ workId, title, status, viewerId, decisionForViewer, reviewerId });
-  const runtime = { state: runtimeState ?? (status === 'verified' ? 'completed' : leaseLive == null ? status : 'claimed') };
+  const runtime = runtimeState === null ? null : { state: runtimeState ?? (status === 'verified' ? 'completed' : leaseLive == null ? status : 'claimed') };
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes('/api/team/projects')) {
@@ -207,7 +209,8 @@ function stubTaskMocks({
           key: workId,
           title,
           workstream_id: 'WS-1',
-          status: versions ? runtime.state : status,
+          status: versions ? runtime?.state ?? 'unknown' : status,
+          observation_summary: listRuntime ? { version: 1, runtime: listRuntime } : undefined,
           owner_person: '林悦',
           agent: 'Claude Code',
           next_step: null,
@@ -241,7 +244,7 @@ function stubTaskMocks({
                 goals: ['订单闭环上线'],
                 acceptance: ['接口耗时稳定在 200 毫秒内'],
               },
-              acceptance_evidence: {
+              acceptance_evidence: runtime === null ? null : {
                 status: 'provided',
                 basis: 'contract_examples_and_current_candidate',
                 candidate_digest: 'a'.repeat(64),
@@ -410,6 +413,81 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     model.freshness.authoritative = { ...model.freshness.authoritative, status: 'not_measured' };
     return model;
   }
+
+  function beforePickup(overrides: Partial<Parameters<typeof stubTaskMocks>[0]> = {}) {
+    const executionHealth = { state: 'inactive', reason: 'no_active_session', needs_attention: false };
+    const model = restrictedActivity(false, {
+      runtimeState: null, listRuntime: { value: null, reason: 'no_runtime' }, executionHealth, ...overrides,
+      observationOverrides: {
+        claim: null, session: null, execution: null, progress: null, missing: { progress: 'no_session' },
+        waiting_user: false, dependencies_ready_advisory: true,
+        responsibility: { current_executor: null, relation: 'assigned_to_other', pending: { person_id: 'M-002', kind: 'no_acceptor', detail: 'awaiting_task_assignment_acceptance' }, pending_name: '林悦' },
+        ...overrides.observationOverrides,
+      },
+    });
+    Object.assign(model.input.tasks.items[0], {
+      runtimeState: null, started: false, agentActive: false, executionHealth, acceptanceCount: 1, acceptance: undefined,
+    });
+    return model;
+  }
+
+  it.each(['zh-CN', 'en-US'])('distinguishes a pending assignment from a missing report in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    beforePickup();
+    const { queryClient } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain(language === 'zh-CN' ? '可以开始，等林悦接手' : 'Ready to start, awaiting pickup by 林悦');
+    expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
+    expect(screen.queryByTestId('work-feedback-diagnostic')).toBeNull();
+    restrictedActivity(false);
+    await act(async () => { await queryClient.invalidateQueries(); });
+    await waitFor(() => expect(screen.getByTestId('task-focus').textContent)
+      .toContain(language === 'zh-CN' ? '已接手' : 'Picked up'));
+    expect(screen.getByTestId('task-focus').textContent).not.toContain('林悦');
+  });
+
+  it.each([null, { person_id: 'M-002', kind: 'no_acceptor', detail: 'awaiting_task_assignment_acceptance' }])('does not present an absent or internal assignee as a name %o', async (pending) => {
+    beforePickup({ observationOverrides: { responsibility: { current_executor: null, pending, pending_name: 'M-002' } } });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain('可以开始');
+    expect(focus.textContent).not.toMatch(/M-002|林悦|已接手/);
+  });
+
+  it.each([
+    { listRuntime: { value: null, reason: 'permission_restricted' } },
+    { snapshotRevision: '15' }, { snapshotContract: 'other' }, { snapshotFreshness: 'stale' },
+    { observationOverrides: { runtime: undefined } }, { observationOverrides: { claim: {} } },
+    { observationOverrides: { missing: { progress: 'permission_restricted' } } },
+    { observationOverrides: { session: { state: 'active' } } },
+    { observationOverrides: { waiting_user: true } },
+    { observationOverrides: { dependencies_ready_advisory: false } },
+    { observationOverrides: { collaboration: { recovery: { expired_claim: true } } } },
+    { observationOverrides: { collaboration: { review: { state: 'open' } } } },
+  ])('does not infer readiness from missing or conflicting task facts %o', async (overrides) => {
+    beforePickup(overrides);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('task-focus')).textContent).not.toMatch(/可以开始|等林悦接手/);
+  });
+
+  it('retains a real decision ahead of readiness when only activity is restricted', async () => {
+    beforePickup({ decisionForViewer: true });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('task-focus')).textContent).not.toContain('可以开始');
+  });
+
+  it.each([
+    { dependencies_ready_advisory: false },
+    { claim: { state: 'active' } },
+    { responsibility: { current_executor: null, pending_name: '林悦', relation: 'assigned_to_other',
+      pending: { person_id: 'M-002', detail: 'awaiting_task_assignment_acceptance', kind: 'handoff' } } },
+  ])('withholds a pending assignee on conflicting measured reads %o', async (observationOverrides) => {
+    const model = beforePickup({ observationOverrides });
+    Object.assign(model.input.activity, { coverage: 'complete', items: [], reason: undefined });
+    model.freshness.authoritative.status = 'measured';
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('task-focus')).textContent).not.toContain('等林悦接手');
+  });
 
   function rejectedMerge({
     blocked = false, targetChanged = false, active = true, ...overrides
