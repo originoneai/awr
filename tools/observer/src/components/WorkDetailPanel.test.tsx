@@ -5,6 +5,8 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { deriveOverview } from '../core/overview';
+import { complete, makeInput, startedTask } from '../core/overview/__tests__/factories';
 import i18n from '../i18n';
 import { humanText } from '../i18n/human-language';
 import { defaultVisibleText, findForbiddenVisibleText } from '../lib/human-language-guard';
@@ -215,6 +217,51 @@ describe('task delivery evidence', () => {
 });
 
 describe('WorkDetailPanel structured waits, acceptance evidence, and lessons', () => {
+  it.each(['zh-CN', 'en-US'])('shows declared wait labels in the summary and history without exposing identifiers in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const person = '值班调度（Dispatch lead）';
+    const carrier = 'Freight desk (承运组)';
+    const unsafe = 'Warehouse (actor-221)';
+    const externalWait = { party: carrier, what: 'Confirm the pickup date' };
+    const overview = makeInput({ tasks: complete([startedTask(WORK.key, { projectId: 'P-001', externalWait })]) });
+    const focus = {
+      status: 'waiting' as const, waits: deriveOverview(overview).waits,
+      loading: false, unavailable: false, awaitingProgress: false,
+    };
+    const observation = {
+      structured_waits: {
+        status: 'provided', contract_matches_current: true, provenance: 'caller_declared', grants_authority: false,
+        items: [
+          { waiting_on: { kind: 'person', name: person }, what: 'Assign the route' },
+          { waiting_on: { kind: 'group', name: unsafe }, what: 'Confirm the loading time' },
+          { waiting_on: { kind: 'external_party', name: carrier }, what: externalWait.what },
+        ].map(item => ({ ...item, since_unix_ms: 1793530000000, release_condition: 'Dispatch confirmed' })),
+      },
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('/api/team/activity')) return json({ ok: true, data: { items: [] } });
+      const { query } = JSON.parse(String(init?.body));
+      const data = query.op === 'work.snapshot' ? { work_id: WORK.key, observation } : { items: [] };
+      return json({ ok: true, result: { data }, freshness: FRESHNESS });
+    }));
+    const { container } = render(
+      <QueryClientProvider client={createAppQueryClient({ retry: false })}><RevocationProvider><MemoryRouter>
+        <WorkDetailPanel project="P-001" work={WORK} reviewRoundId={null} overview={overview} focus={focus} />
+      </MemoryRouter></RevocationProvider></QueryClientProvider>,
+    );
+    expect((await screen.findByTestId('task-focus')).textContent).toContain(carrier);
+    const current = screen.getByTestId('work-structured-waits');
+    expect(current.textContent).toContain(person);
+    expect(current.textContent).toContain(humanText('nameUnavailable', language));
+    expect(current.textContent).not.toContain(carrier);
+    expect(container.innerHTML).not.toMatch(/Warehouse|actor-221/);
+    await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
+    const history = await screen.findByTestId('work-structured-waits');
+    expect(history.textContent).toContain(person);
+    expect(history.textContent).toContain(carrier);
+    expect(container.innerHTML).not.toMatch(/Warehouse|actor-221/);
+  });
+
   it.each([
     { language: 'zh-CN', action: 'Check http://localhost:4601/stock for the delivery dates', show: false },
     { language: 'en-US', action: 'Check http://localhost:4601/stock for the delivery dates', show: false },

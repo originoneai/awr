@@ -428,25 +428,27 @@ export function deriveWorkPlan({
     const legacyAction = report && !Object.hasOwn(report, 'nextAction') && !modelNewer
       && at(work, ['observation_summary']) === undefined
       && groupedPlane?.status !== 'failed' && groupedPlane?.status !== 'stale';
-    const next = legacyAction ? work?.next_step : report?.nextAction;
+    const next = report?.stale ? null : legacyAction ? work?.next_step : report?.nextAction;
     const health = task?.executionHealth;
     const structuredWait = status === 'waiting' && health?.state === 'waiting'
       && health.reason === 'structured_wait' && !legacyAction && report?.completed === false && !report.stale;
+    // Both phases use the same report and decision clocks. Restricted activity
+    // can remove the model clock even when the grouped read has this report.
+    const observedAt = modelPlane?.at_unix_ms
+      ?? (restrictedActivity && approval && source ? groupedReportReadAt(source, work) : null);
+    const decidedAt = approval ? approval.decidedAtUnixMs : null;
+    const beforeReview = reportPrecedesEvent(report?.reportedAtUnixMs, decidedAt, observedAt);
     // The list has the executor's report, but only the detail read names the
     // current waiting party. Retire old advice without clearing the wait.
-    const previousInstruction = structuredWait && approval && source?.phase === 'waiting_dependency'
+    const previousInstruction = structuredWait && beforeReview && source?.phase === 'waiting_dependency'
       && source.externalWait === null && !otherWaits.has(id)
       && usableModel?.input.dependencies.coverage === 'complete' && usableModel.input.decisions.coverage === 'complete'
-      && approval.decidedAtUnixMs != null
-      && (health.wait_since_unix_ms == null || health.wait_since_unix_ms < approval.decidedAtUnixMs)
-      && reportPrecedesEvent(report.reportedAtUnixMs, approval.decidedAtUnixMs,
-        restrictedActivity ? groupedReportReadAt(source, work) : modelPlane?.at_unix_ms);
+      && decidedAt != null && (health.wait_since_unix_ms == null || health.wait_since_unix_ms < decidedAt);
     // A legacy grouped instruction is not attributable to a particular report.
     // Only keep an active instruction from the current task read after approval.
     const reviewed = approval && source?.phase === 'ready_for_review';
-    const keepHandoff = reviewed && outcome === 'approved' && !legacyAction
-      && report?.completed === false && !report.stale
-      && !reportPrecedesEvent(report.reportedAtUnixMs, approval.decidedAtUnixMs, modelPlane?.at_unix_ms);
+    const keepHandoff = reviewed && (outcome === 'approved' || structuredWait) && !legacyAction
+      && report?.completed === false && !beforeReview;
     return {
       id,
       title: cleanText(work?.title) ?? cleanText(task?.title),

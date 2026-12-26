@@ -153,10 +153,10 @@ function reviewPlanFixture() {
   return { model, task, work, overview, round, plan };
 }
 
-function structuredWaitFixture() {
+function structuredWaitFixture(phase = 'waiting_dependency') {
   const fixture = reviewPlanFixture();
   const { task, work, overview, round } = fixture;
-  task.phase = 'waiting_dependency';
+  task.phase = phase;
   task.runtimeState = work.status = 'claimed';
   task.integrated = false;
   const report = { completed: false, reportedAtUnixMs: NOW - 100, nextAction: 'Check the proposed refund policy' };
@@ -385,6 +385,8 @@ describe('deriveWorkPlan', () => {
     model.input.reviewRounds = { coverage: 'complete', items: [] };
     task.runtimeState = work.status = 'claimed';
     expect(plan().allTasks[0].nextStep).toBe(work.next_step);
+    task.report = { stale: true };
+    expect(plan().allTasks[0].nextStep).toBeNull();
     task.report = { nextAction: null };
     expect(plan().allTasks[0].nextStep).toBeNull();
     task.report = null;
@@ -423,7 +425,8 @@ describe('deriveWorkPlan', () => {
     task.runtimeState = work.status = 'claimed';
     task.integrated = false;
     Object.assign(task.executionHealth, { state: 'waiting', reason: 'reported_ready' });
-    model.freshness.authoritative.at_unix_ms = NOW;
+    model.input.activity = { coverage: 'complete', items: [] };
+    model.freshness.authoritative = { status: 'measured', at_unix_ms: NOW };
     const nextAction = 'Arrange the rollout with support';
     task.report = { completed: false, nextAction, reportedAtUnixMs: NOW - 100 };
     for (const decidedAtUnixMs of [null, NOW - 200, NOW - 100, NOW + 1]) {
@@ -434,6 +437,49 @@ describe('deriveWorkPlan', () => {
     expect(plan().allTasks[0]).toMatchObject({ outcome: 'approved', nextStep: null });
     Object.assign(task.report, { stale: true, reportedAtUnixMs: NOW });
     expect(plan().allTasks[0].nextStep).toBeNull();
+  });
+
+  it.each(['reported_ready', 'structured_wait'])('orders an approved handoff with restricted activity (%s)', (reason) => {
+    const { plan, task, summary, report } = structuredWaitFixture('ready_for_review');
+    task.executionHealth.reason = reason;
+    expect(plan().allTasks[0]).toMatchObject({ outcome: 'approved', nextStep: null });
+    report.nextAction = summary.next_action.value = 'Arrange delivery with the service desk';
+    for (const receivedAt of [NOW - 50, NOW - 10]) {
+      report.reportedAtUnixMs = summary.report.as_of_unix_ms = receivedAt;
+      expect(plan().allTasks[0]).toMatchObject({ outcome: 'approved', nextStep: report.nextAction });
+    }
+  });
+
+  it.each(['new wait', 'decision', 'dependency', 'external'])('preserves a separate %s after approval', (kind) => {
+    const { task, plan, model, summary, report } = structuredWaitFixture('ready_for_review');
+    Object.assign(task.executionHealth, { needs_attention: true, wait_review_due: true });
+    if (kind === 'new wait') Object.assign(task.executionHealth, { wait_since_unix_ms: NOW - 20 });
+    if (kind === 'decision') model.input.decisions = { coverage: 'complete', items: [
+      { taskId: task.id, state: 'open', current: true },
+    ] };
+    if (kind === 'dependency') model.input.dependencies = { coverage: 'complete', items: [
+      { consumerTaskId: task.id, providerTaskId: 'pricing', satisfied: false },
+    ] };
+    if (kind === 'external') task.externalWait = { party: 'Warehouse' };
+    expect(plan().allTasks[0]).toMatchObject({
+      status: 'waiting', outcome: null, attention: 'wait_review_due', nextStep: null,
+    });
+    Object.assign(task.executionHealth, { needs_attention: false, wait_review_due: false });
+    report.reportedAtUnixMs = summary.report.as_of_unix_ms = NOW - 5;
+    report.nextAction = summary.next_action.value = 'Verify the new delivery date';
+    expect(plan().allTasks[0]).toMatchObject({
+      status: 'waiting', outcome: null, attention: null, nextStep: report.nextAction,
+    });
+  });
+
+  it('withholds stale instructions even when a decision is absent and the blocker is still active', () => {
+    const { plan, model, task, report } = structuredWaitFixture();
+    model.input.reviewRounds = { coverage: 'complete', items: [] };
+    Object.assign(task.executionHealth, { needs_attention: true, wait_review_due: true });
+    Object.assign(report, { stale: true });
+    expect(plan().allTasks[0]).toMatchObject({ status: 'waiting', nextStep: null, attention: 'wait_review_due' });
+    Object.assign(report, { stale: false });
+    expect(plan().allTasks[0].nextStep).toBe(report.nextAction);
   });
 
   it.each([true, false])('retires a pre-review instruction but keeps the wait and counts (repository: %s)', (repository) => {
@@ -455,8 +501,8 @@ describe('deriveWorkPlan', () => {
     }
   });
 
-  it('keeps the current instruction when the decision order or the grouped report is uncertain', () => {
-    const { model, round, plan, summary, report } = structuredWaitFixture();
+  it.each(['waiting_dependency', 'ready_for_review'])('keeps the instruction if ordering is uncertain (%s)', (phase) => {
+    const { model, round, plan, summary, report } = structuredWaitFixture(phase);
     const next = () => plan().allTasks[0].nextStep;
     for (const decidedAtUnixMs of [null, NOW - 200, NOW - 100, NOW + 1]) {
       Object.assign(round, { decidedAtUnixMs });
@@ -472,7 +518,7 @@ describe('deriveWorkPlan', () => {
     summary.runtime.as_of_unix_ms = NOW;
     summary.phase.value = 'integrating';
     expect(next()).toBe(report.nextAction);
-    summary.phase.value = 'waiting_dependency';
+    summary.phase.value = phase;
     summary.report.value.stale = true;
     expect(next()).toBe(report.nextAction);
     summary.report.value.stale = false;

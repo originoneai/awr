@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { readableNarrative, readsAsName } from '../core/observation';
+import { waitPartyLabel } from '../core/observation/wait-party';
 import { followUp } from '../core/overview/execution';
 import type { DerivedTaskStatus, DerivedWait, OverviewInput } from '../core/overview';
 import { asArray, asObject } from '../lib/json';
@@ -176,7 +177,7 @@ export function TaskFocus({ facts, input, snapshot, project }: {
       displayName && displayName !== id && readsAsName(displayName) ? displayName : null);
     const who = !wait.waitingOnUnknown && names.every(Boolean) ? names.join(t('common.listSeparator')) : '';
     const what = clean(wait.what);
-    const party = wait.externalParty && readsAsName(wait.externalParty) ? wait.externalParty : null;
+    const party = waitPartyLabel(wait.externalParty);
     const label = wait.kind === 'decision'
       ? mine ? t('plan.detail.focus.mine') : who ? t('plan.detail.focus.answerBy', { who }) : t('plan.detail.focus.decision')
       : wait.kind === 'review'

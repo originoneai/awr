@@ -275,7 +275,7 @@ describe('WorkPlanPage (AWR-PPO-042)', () => {
       { nextAction: 'Check http://localhost:4601/stock before delivery', expected: details },
       { nextAction: long, expected: details },
       { nextAction: brief, expected: brief },
-      { nextAction: invalid, stale: true, expected: hidden },
+      { nextAction: invalid, stale: true, expected: null },
       { nextAction: invalid, reason: 'reported_dependency', expected: hidden },
       { nextAction: invalid, due: true, expected: i18n.t('followUp.wait_review_due') },
     ];
@@ -291,6 +291,14 @@ describe('WorkPlanPage (AWR-PPO-042)', () => {
     model.input.tasks.items = tasks;
     setupPlan({ model });
     for (const [index, task] of tasks.entries()) {
+      if (cases[index].stale) {
+        // A stale instruction is historical. Even a generic fallback would
+        // imply that this task still had a current next step.
+        await screen.findByTestId(`plan-status-${task.id}`);
+        expect(screen.queryByTestId(`plan-next-${task.id}`)).toBeNull();
+        expect(document.body.textContent).not.toContain(invalid);
+        continue;
+      }
       const next = await screen.findByTestId(`plan-next-${task.id}`);
       expect(next.textContent).toBe(cases[index].expected);
       expect(next.outerHTML).not.toMatch(/localhost|PORT|4601|structured_wait/);
