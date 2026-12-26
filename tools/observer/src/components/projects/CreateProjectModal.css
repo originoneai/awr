@@ -223,7 +223,7 @@
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
-  border-radius: 999px;
+  border-radius: var(--craft-radius-card);
   border: 1px solid var(--craft-color-hairline);
   background: var(--craft-color-surface);
   color: var(--craft-color-secondary);
@@ -244,9 +244,9 @@
   align-items: center;
   padding: 2px 8px;
   border-radius: var(--ant-border-radius-sm, 4px);
-  border: 1px solid var(--ant-color-error-border, #ffccc7);
-  background: var(--ant-color-error-bg, #fff2f0);
-  color: var(--ant-color-error, #cf1322);
+  border: 1px solid var(--ant-color-error-border, var(--craft-color-negative));
+  background: var(--ant-color-error-bg, var(--craft-color-negative-soft));
+  color: var(--ant-color-error, var(--craft-color-negative));
   font-family: var(--craft-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: var(--ant-font-size-sm);
   font-weight: 600;

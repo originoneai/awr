@@ -65,6 +65,11 @@
     return { revision, source, epoch };
   }
 
+  /** A composite with no authoritative measurement cannot anchor later reads. */
+  function hasAuthoritativeMeasurement(plane) {
+    return (plane?.status === 'measured' || plane?.status === 'stale') && measurementOf(plane) !== null;
+  }
+
   /**
    * May `incoming` replace `held`? Returns REPLACE (same snapshot and epoch,
    * numerically higher or equal revision), KEEP (same snapshot and epoch,
@@ -104,6 +109,7 @@
     OBSERVATION_STALE_AFTER_MS,
     READ_TIMEOUT_MS,
     OVERVIEW_DEADLINE_MS,
+    hasAuthoritativeMeasurement,
     compareAuthoritative,
     resolveCurrency,
   };

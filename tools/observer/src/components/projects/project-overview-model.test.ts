@@ -418,7 +418,7 @@ describe('deriveProjectOverview', () => {
       referenceUnixMs: NOW,
     });
     // Even without period updates, deliverability and top risk are derived directly from task facts.
-    expect(result.deliverability).toEqual({ status: 'blocked', verifiedCount: 1, totalCount: 6 });
+    expect(result.deliverability).toEqual({ status: 'blocked', verifiedCount: 1, totalCount: 6, personalBaselineVerifiedCount: 0 });
     expect(result.topRisk).not.toBeNull();
     expect(result.topRisk?.kind).toBe('review');
     expect(result.topRisk?.taskId).toBe('T-102');
@@ -444,7 +444,7 @@ describe('deriveProjectOverview', () => {
       timeZone: 'UTC',
       referenceUnixMs: NOW,
     });
-    expect(readyResult.deliverability).toEqual({ status: 'ready', verifiedCount: 1, totalCount: 1 });
+    expect(readyResult.deliverability).toEqual({ status: 'ready', verifiedCount: 1, totalCount: 1, personalBaselineVerifiedCount: 0 });
     expect(readyResult.topRisk).toBeNull();
   });
 

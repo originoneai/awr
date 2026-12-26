@@ -210,6 +210,22 @@ afterEach(async () => {
 });
 
 describe('ProjectOverview prototype structure and interactions', () => {
+  it.each(['zh-CN', 'en-US'] as const)('keeps tasks visible and explains limited directory access in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const model = makeRichModel();
+    model.input.members = { coverage: 'unread', reason: 'permission-restricted' };
+    model.coverage.members = { status: 'unread', reason: 'permission-restricted', missing: [] };
+    model.freshness.authoritative = { status: 'not_measured' };
+    const activity = makeRichActivity(0);
+    activity.data.scope = 'self';
+    setupOverview({ model, activity });
+    const notice = await screen.findByTestId('project-coverage-model-restricted');
+    expect(notice.textContent).toContain(language === 'zh-CN' ? '成员名单' : 'member directory');
+    expect((await screen.findByTestId('activity-restricted')).textContent).toContain(language === 'zh-CN' ? '可见动态' : 'visible to you');
+    expect(screen.getByTestId('workstream-row-WS-FE').textContent).toContain('前端');
+    expect(screen.queryByTestId('project-coverage-model-unread')).toBeNull();
+  });
+
   it('renders verdict band, 4 KPIs, workstream bars, waiting answers rail, recent 6 activity, recent 3 updates and empty reconciliation', async () => {
     const { fetchMock } = setupOverview({ audit: true });
     await waitFor(() => expect(screen.getByTestId('project-verdict-sentence').textContent).toBe('接口第 3 版的复核拖了两天，页面联调在等。'));

@@ -169,6 +169,25 @@ describe('verified and unknown guards', () => {
     expect(one(old, { activity: { coverage: 'unread', reason: 'read-failed' } }).status).toBe('unknown');
   });
 
+  it('keeps recent rework in progress after the execution ends without counting a live agent', () => {
+    const task = startedTask('revision', {
+      runtimeState: 'claimed',
+      phase: 'reworking',
+      report: { completed: false, reportedAtUnixMs: NOW - 75_000 },
+      lastCheckpointAtUnixMs: NOW - 75_000,
+      executionHealth: { state: 'inactive', reason: 'execution_ended', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    });
+    const limited = { activity: { coverage: 'unread', reason: 'permission-restricted' } } as const;
+    expect(one(task, limited)).toMatchObject({ status: 'running', agentActive: false });
+    expect(one(task, { decisions: complete([decision('revision')]) }).status).toBe('waiting');
+    expect(one({ ...task, report: null, lastCheckpointAtUnixMs: null }).status).toBe('unknown');
+    const old = { ...task, lastCheckpointAtUnixMs: NOW - 3 * DAY, report: { completed: false, reportedAtUnixMs: NOW - 3 * DAY } };
+    expect(one(old).status).toBe('stalled');
+    expect(one(old, limited).status).toBe('unknown');
+    expect(one({ ...old, lastCheckpointAtUnixMs: NOW - 1000 }).status).not.toBe('stalled');
+    expect(one({ ...task, report: { completed: false, reportedAtUnixMs: NOW + 1 } }).status).toBe('unknown');
+  });
+
   it('ignores valid project-level audit events with null taskId instead of marking activity unknown', () => {
     const derived = deriveOverview(makeInput({
       tasks: complete([startedTask('running-task')]),
