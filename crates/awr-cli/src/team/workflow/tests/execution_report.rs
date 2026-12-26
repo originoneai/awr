@@ -354,6 +354,7 @@ fn mismatched_receipt_keeps_draft_and_blocks_duplicate_report() {
             .count(),
         1
     );
+    drop(store);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -398,6 +399,7 @@ fn delayed_receipt_must_match_the_original_execution_before_caching() {
             valid
         );
         assert_eq!(handle.join().unwrap()[4]["op"], "command.inspect");
+        drop(store);
         fs::remove_dir_all(root).unwrap();
     }
 }
@@ -433,6 +435,7 @@ fn sync_never_counts_a_negative_receipt_as_committed() {
         assert_eq!(result["committed"], 0);
         assert_eq!(result["manual_check"], 1);
         assert_eq!(handle.join().unwrap()[1]["op"], "command.inspect");
+        drop(store);
         fs::remove_dir_all(root).unwrap();
     }
 }

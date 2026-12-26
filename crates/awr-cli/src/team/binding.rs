@@ -138,14 +138,20 @@ pub fn validate_bearer_token(token: &str) -> Result<()> {
 }
 
 pub fn binding_file_path(project: &Path) -> PathBuf {
-    if let Ok(override_path) = std::env::var(BINDING_ENV_VAR) {
-        let trimmed = override_path.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            return if p.is_absolute() { p } else { project.join(p) };
-        }
+    let selected = std::env::var(BINDING_ENV_VAR).ok();
+    let path = selected
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_BINDING_REL_PATH);
+    if Path::new(path).is_absolute() {
+        return PathBuf::from(path);
     }
-    project.join(DEFAULT_BINDING_REL_PATH)
+    // A canonical Windows root already converts joined separators to backslashes.
+    // Match that spelling on ordinary roots too: the serialized path scopes local data.
+    #[cfg(windows)]
+    let path = path.replace('/', "\\");
+    project.join(path)
 }
 
 pub fn load_project_binding(project: &Path) -> Result<Option<TeamBinding>> {

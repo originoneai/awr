@@ -528,7 +528,8 @@ mod tests {
         };
         let first = join("offline-first");
         let second = join("offline-second");
-        let profile = credential_profile_hash(Path::new(".awr/team-binding.json"), &first).unwrap();
+        let profile =
+            credential_profile_hash(&Path::new(".awr").join("team-binding.json"), &first).unwrap();
         for binding in [&first, &second] {
             let id = binding
                 .credential_file
