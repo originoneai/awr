@@ -359,22 +359,65 @@ async fn r4_persisted_permit_scope_shapes() {
             .inspect_integration(TENANT, PROJECT, WORKER, "a", id)
     };
     assert_eq!(inspect().await.unwrap()["scope_paths"], json!(["src"]));
-    for (v, want) in [
-        (json!(["src/z", "src/api"]), json!(["src/z", "src/api"])),
-        (json!([]), json!([])),
-        (Value::Null, json!(["src"])),
-        (json!([false]), Value::Null),
+    let original: Value = f
+        .admin
+        .query_one(
+            "SELECT eligibility_json FROM awr_team.delivery_integration_intents
+             WHERE id=$1 AND state='prepared'",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let update = "UPDATE awr_team.delivery_integration_intents
+                  SET eligibility_json=$2, eligibility_digest=$3
+                  WHERE id=$1 AND state='prepared'";
+
+    // A valid scope list still fails inspection with the previous digest.
+    let mut stale = original.clone();
+    stale["scope_paths"] = json!([]);
+    let previous_digest = prepared["eligibility_digest"].as_str().unwrap();
+    assert_eq!(
+        f.admin
+            .execute(update, &[&id, &stale, &previous_digest])
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(matches!(inspect().await, Err(PgError::SourceDivergence)));
+
+    // Give each historical shape a matching digest so inspection reaches scope decoding.
+    for (scope, expected) in [
+        (
+            Some(json!(["src/z", "src/api"])),
+            Some(json!(["src/z", "src/api"])),
+        ),
+        (Some(json!([])), Some(json!([]))),
+        (Some(Value::Null), Some(json!(["src"]))),
+        (None, Some(json!(["src"]))),
+        (Some(json!([false])), None),
     ] {
-        assert_eq!(f.admin.execute("UPDATE awr_team.delivery_integration_intents SET eligibility_json=jsonb_set(eligibility_json,'{scope_paths}',$2) WHERE id=$1",&[&id,&v]).await.unwrap(),1);
-        let response = inspect().await;
-        if want.is_null() {
-            assert!(matches!(response, Err(PgError::SourceDivergence)));
+        let mut eligibility = original.clone();
+        if let Some(paths) = scope {
+            eligibility["scope_paths"] = paths;
         } else {
-            assert_eq!(response.unwrap()["scope_paths"], want);
+            eligibility.as_object_mut().unwrap().remove("scope_paths");
+        }
+        let digest = awr_team::request_hash(&eligibility).unwrap();
+        assert_eq!(
+            f.admin
+                .execute(update, &[&id, &eligibility, &digest])
+                .await
+                .unwrap(),
+            1
+        );
+        let response = inspect().await;
+        if let Some(paths) = expected {
+            assert_eq!(response.unwrap()["scope_paths"], paths);
+        } else {
+            assert!(matches!(response, Err(PgError::SourceDivergence)));
         }
     }
-    f.admin.execute("UPDATE awr_team.delivery_integration_intents SET eligibility_json=eligibility_json-'scope_paths' WHERE id=$1",&[&id]).await.unwrap();
-    assert_eq!(inspect().await.unwrap()["scope_paths"], json!(["src"]));
 }
 
 #[tokio::test]

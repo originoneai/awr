@@ -1375,6 +1375,67 @@ async fn changed_selection_connector_source_and_epoch_fence_prepared_approval() 
 }
 
 #[tokio::test]
+async fn only_authenticated_failed_checks_can_settle_a_dispatched_effect_as_history() {
+    let f = setup_integration().await;
+    let prepared = f.prepared().await;
+    let id = prepared["integration_id"].as_str().unwrap();
+    let lease = f.leased(id).await;
+    f.dispatched(id, lease["lease_id"].as_str().unwrap()).await;
+    let fact = f
+        .ingest_record("effect", f.observation(id, IntegrationOutcome::Applied))
+        .await;
+    let confirm = || {
+        f.store.confirm_integration(
+            TENANT,
+            PROJECT,
+            WORKER,
+            f.confirm_request("confirm-effect", id, &fact),
+        )
+    };
+    for (key, outcome) in [
+        ("started", VerificationOutcome::Running),
+        ("unavailable", VerificationOutcome::Unknown),
+    ] {
+        f.check(key, outcome).await;
+        assert!(matches!(confirm().await, Err(PgError::EvidenceInvalid)));
+        assert_eq!(f.guards().await, 1);
+    }
+
+    let failed = f.check("failed", VerificationOutcome::Failed).await;
+    // Damage only the failed check's inspection. Its outcome cannot be
+    // trusted until the original connector binding is restored.
+    let set_version = "UPDATE awr_team.delivery_inspections SET connector_version=$2
+        WHERE id=(SELECT i.inspection_id FROM awr_team.delivery_inbox i
+        JOIN awr_team.delivery_facts f ON f.inbox_id=i.id WHERE f.id=$1)";
+    assert_eq!(
+        f.admin
+            .execute(set_version, &[&failed, &2_i64])
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(matches!(confirm().await, Err(PgError::EvidenceInvalid)));
+    assert_eq!(f.guards().await, 1);
+    assert_eq!(
+        f.admin
+            .execute(set_version, &[&failed, &1_i64])
+            .await
+            .unwrap(),
+        1
+    );
+
+    let historical = confirm().await.unwrap();
+    assert_eq!(historical["data"]["state"], "confirmed");
+    assert_eq!(historical["data"]["current"], false);
+    assert_eq!(historical["data"]["fact_id"], fact);
+    assert_eq!(f.guards().await, 0);
+    f.check("recovered", VerificationOutcome::Passed).await;
+    let replay = confirm().await.unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["data"], historical["data"]);
+}
+
+#[tokio::test]
 async fn stale_issuer_after_effect_preserves_historical_repository_fact() {
     let f = setup_integration().await;
     let p = f.prepared().await;
