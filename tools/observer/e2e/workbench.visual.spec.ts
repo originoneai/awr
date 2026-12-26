@@ -41,8 +41,8 @@ for (const language of ['zh-CN', 'en-US']) {
     expect(measurements.contentWidth).toBeLessThanOrEqual(measurements.viewport[0]);
     expect(measurements.clipped).toEqual([]);
     expect(measurements.groups).toEqual(language === 'zh-CN'
-      ? ['等我决定', '可以继续', '还在等待']
-      : ['Needs my decision', 'Work I can continue', 'Still waiting']);
+      ? ['最优先处理', '等我决定', '可以继续', '还在等待']
+      : ['Top priority now', 'Needs my decision', 'Work I can continue', 'Still waiting']);
     expect(measurements.text).not.toMatch(/protocol_version|workstream_id|contract_hash|undefined|NaN|后面压着|我的 Agent|My Agents/);
     if (measurements.viewport[0] < 900) expect(Math.min(...measurements.targets)).toBeGreaterThanOrEqual(44);
   });

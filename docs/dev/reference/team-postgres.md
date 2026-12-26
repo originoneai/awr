@@ -23,8 +23,11 @@ no longer poisons the shared fixture lock, so the first failure in the output is
 the real one. Each test process leaves its `awr_team_gate_*` database behind (a
 full run of both packages adds a few GB), so remove the server when you are done.
 
-CI runs the same two commands in `.github/workflows/team-postgres.yml` against a
-PostgreSQL 17 service container, for every change under `crates/`.
+For changes under `crates/`, `.github/workflows/team-postgres.yml` runs the
+server suite on one PostgreSQL 17 instance and splits the store integration
+targets across four more isolated instances. Each instance runs one test
+thread. The first store job also checks the library, examples and documentation.
+The combined check requires every job to pass.
 
 To run the service itself against that database:
 

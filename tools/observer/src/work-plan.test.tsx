@@ -260,6 +260,33 @@ afterEach(async () => {
 });
 
 describe('WorkPlanPage (AWR-PPO-042)', () => {
+  it.each(['zh-CN', 'en-US'] as const)('shows recent rework and limited access after a refresh in %s', async (language) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    const model = makeRichModel();
+    model.input.dependencies = { coverage: 'complete', items: [] };
+    model.input.tasks.items = model.input.tasks.items!.map((task) => task.id === 'T-103' ? {
+      ...task,
+      runtimeState: 'claimed',
+      phase: 'reworking',
+      executionHealth: { state: 'inactive', reason: 'execution_ended', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    } : task);
+    model.freshness.authoritative = { status: 'not_measured' };
+    for (const part of ['members', 'activity'] as const) {
+      model.input[part] = { coverage: 'unread', reason: 'permission-restricted' };
+      model.coverage[part] = { status: 'unread', reason: 'permission-restricted', missing: [] };
+    }
+    const { queryClient } = setupPlan({ model });
+    const notice = await screen.findByTestId('work-plan-coverage-model-restricted');
+    expect(notice.textContent).toContain(language === 'zh-CN' ? '成员名单' : 'member directory');
+    expect(notice.textContent).toContain(language === 'zh-CN' ? '活动记录' : 'activity');
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ['team', 'overview-model', 'demo'] }); });
+    expect(screen.getByTestId('plan-status-T-103').textContent).toBe(language === 'zh-CN' ? '在做' : 'In progress');
+    expect(screen.getByTestId('work-plan-filter-all').getAttribute('data-count')).toBe('7');
+    expect(screen.queryByTestId('work-plan-unknown')).toBeNull();
+    expect(screen.queryByTestId('work-plan-partial')).toBeNull();
+    expect(isObservationReadRevoked(queryClient)).toBe(false);
+  });
+
   it('renders pending breakdown callout with exact copy, inbox link, and no approve button (AC #1)', async () => {
     const user = userEvent.setup();
     const { router } = setupPlan();

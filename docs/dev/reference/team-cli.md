@@ -18,6 +18,19 @@ The verified connection stores the member and client returned by the service.
 The credential stays in a separate local file. When sharing a directory, use
 a distinct `AWR_TEAM_BINDING_FILE` per assistant outside version control and
 select the same file when returning. Keep credentials out of URLs.
+Do not copy bindings or share token files between profiles. When leaving,
+check the preview for retained files. Older credentials with unclear ownership
+are preserved. Leaving does not revoke access on the server.
+
+A repeated push can return the original receipt without applying a new change.
+For a replay, check whether the original snapshot is still active. If the team
+has moved on, compare the versions before intentionally applying earlier
+content with a new `--request-id` and `--sync --apply`. Keep the original
+request ID when retrying the same operation.
+
+An archived item may have been retired before completion. Only an explicit
+outcome or an unambiguous completion record restores it as completed when
+exporting to Personal. Imported history does not establish Team approval.
 
 For individual remote reads without joining the checkout, a named remote
 stores only the environment variable's name in its profile.
@@ -92,6 +105,94 @@ to a Team member automatically. Inspect historical personal notes with
 `AWR_MODE=personal awr personal list`. A new verified binding can resume
 from the last shared checkpoint. Local separation does not protect files
 against other users who can read the same database.
+
+## Start and report a local execution
+
+From a bound checkout, pick up the task, read its current contract and measure
+the inputs you actually used. Include every intended workspace effect in
+the scope, repeating `--scope` for separate paths.
+
+```sh
+awr team execution start --work "$WORK" --input-digest "$INPUT_SHA256" --scope src
+```
+
+Start work only on the original successful admission and within the live
+lease. The CLI checks the current caller, session, claim and contract. It
+prepares and starts one caller-managed execution. An optional `--session`
+confirms the session. A dry run previews the next request without sending it.
+If the result is uncertain, inspect the original request and the execution
+before proceeding. A replay cannot authorize another run.
+
+Stop the executor and check its effects before publishing. For example, for
+a successful workspace run that changed one file and had no external effects:
+
+```sh
+awr team execution report "$EXECUTION_ID" --work "$WORK" \
+  --outcome succeeded --output-file src/filter.js --observed-path src/filter.js \
+  --executor-stopped true --no-external-effects true --note "Filter tests passed"
+```
+
+Repeat `--observed-path` for every affected path, including removals and
+imports, or explicitly state `--no-changes`. The CLI hashes the exact file
+locally and measures the reporting system, architecture and CLI version.
+The file contents stay local until a separate evidence submission.
+Use `--observed-path` for each change, including files deleted or imported.
+Do not include a dependency merely because your tests read it. If a reported
+path exceeds the known scope, the CLI stops before sending anything. For a
+real out-of-scope change, keep the path and use `--confirm-out-of-scope` to
+request recovery. This flag never expands the scope or authorizes acceptance.
+
+Use both declarations only for a workspace settlement and state each
+truthfully. If the outcome is unknown, report `unknown` and follow the
+recovery instructions. An execution report does not approve or merge work.
+See [execution settlement](team-execution-settlement.md) for the full policy.
+
+If inputs changed while an earlier run was only prepared, use the reported
+execution ID with `execution start --replace-prepared EXECUTION_ID` and the
+newly measured input and scope. The preview shows the cancellation first.
+The client requires the current session, live claim, exact preparation and a
+confirmed stop before it requests fresh admission. Never reuse an old digest
+to make a new workspace match. An uncertain cancellation or start needs
+inspection before further work.
+
+## Review a submission
+
+After checking the actual submission and the requested behavior, use
+`awr team review --work WORK --review-id ROUND --decision approve --note "…"`
+or use `--decision return` with the required corrections. Specify the round
+you inspected. The CLI can start a reviewer session without claiming the
+author’s work. If you already have a session, supply its ID with `--session`.
+The decision receipt includes the session ID for follow-up. Preview with
+`--dry-run` to see the next request without writing. Approval does not merge code.
+
+## Submit a published branch without a pull request
+
+For a Team task with a single active local Git connector, finish and report
+your local execution first. Publish the development branch to the project's
+authorized `origin` separately. From a clean checkout, name the agreed target
+branch and the primary file from that execution.
+
+```sh
+awr team submit-git --work WORK --target main --file src/result.txt --dry-run
+awr team submit-git --work WORK --target main --file src/result.txt
+```
+
+The preview reads Team and Git references. It prints the proposed binding and
+manifest without sending file contents. The second command selects the exact
+commit, sends the named UTF-8 file as evidence and requests independent review.
+Use a nonempty file up to 64 KiB whose SHA-256 matches the reported output.
+Use the full delivery protocol for multiple manifest entries or binary content.
+The command checks that the published tip matches HEAD and contains the
+current target. It never pushes, merges or grants approval. The independent
+connector must still verify the commit. After an interruption, inspect the
+current submission before retrying. After a return, read the feedback, report
+a new execution, publish a new commit and use the same command. It replaces
+only the current returned version and requests a fresh decision. An open or
+approved review, or a concurrent change to that selection, blocks replacement.
+
+Use `submit-delivery` only for a real hosted pull request. A local branch is
+not a pull request. A registered URL is a reported observation and cannot
+establish successful verification, approval, or integration.
 
 ## Individual reads
 

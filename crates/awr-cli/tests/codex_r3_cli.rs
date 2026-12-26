@@ -7,7 +7,6 @@
 //! - Team PreToolUse claim gate (unclaimed deny, advisory ask, live-claim allow, Bash write heuristic, symlink escape deny)
 //! - Same-machine vs cross-machine provenance + dynamic --phase & client_info population
 use awr_core::Id;
-use awr_store::LocalCompanionStore;
 use awr_store::companion::{OutboxEntryDraft, OutboxState};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -18,6 +17,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+#[path = "support/team_companion.rs"]
+mod team_companion;
+use team_companion::open_team_companion;
 
 const WS_ID: &str = "01J00000000000000000000001";
 const CONTRACT_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -108,32 +111,6 @@ fn write_team_binding(root: &Path, base_url: &str, token: &str) {
         serde_json::to_string_pretty(&binding).unwrap(),
     )
     .unwrap();
-}
-
-fn profile_hash_for_binding(root: &Path) -> String {
-    let raw = fs::read_to_string(root.join(".awr/team-binding.json")).unwrap();
-    let b: Value = serde_json::from_str(&raw).unwrap();
-    let mcp = b["mcp_url"].as_str().unwrap().trim_end_matches('/');
-    let profile_bytes = serde_json::to_vec(&(
-        mcp,
-        b["tenant_id"].as_str(),
-        b["project_id"].as_str(),
-        b["project_key"].as_str().unwrap(),
-        b["actor_id"].as_str(),
-        b["client_id"].as_str(),
-        Path::new(".awr/team-binding.json"),
-        b["credential_file"].as_str().unwrap(),
-    ))
-    .unwrap();
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(profile_bytes))
-}
-
-fn open_profile_companion(root: &Path) -> LocalCompanionStore {
-    let scope = profile_hash_for_binding(root);
-    LocalCompanionStore::open(root)
-        .unwrap()
-        .with_team_scope(scope)
 }
 
 fn init_git(root: &Path) -> String {
@@ -334,7 +311,7 @@ fn recover_case(kind: &str) -> Value {
     let (base, _, srv) =
         spawn_scripted_server(vec![MockAction::Json(200, rec), MockAction::Json(200, obs)]);
     write_team_binding(dir.path(), &base, "local-fixture");
-    open_profile_companion(dir.path())
+    open_team_companion(dir.path())
         .upsert_binding("codex", "cx-review", "W-1", Some("SES-R2"), "codex")
         .unwrap();
     let out = run_awr(dir.path(), &["team", "recover", "W-1", "--json"], &[]);

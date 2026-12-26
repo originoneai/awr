@@ -138,6 +138,13 @@
   "command_status_query": "command.inspect",
   "commands": [
     "admission.decide",
+    "lesson.propose",
+    "lesson.confirm",
+    "lesson.revoke",
+    "lesson.mark_not_applicable",
+    "lesson.adopt",
+    "lesson.adjust",
+    "lesson.promote",
     "decision.request",
     "decision.respond",
     "decision.cancel",
@@ -174,6 +181,8 @@
     "delivery.register_pr",
     "delivery.observe_pr",
     "delivery.finalize",
+    "delivery.release.record",
+    "delivery.release.rollback",
     "delivery.export.publish",
     "delivery.export.revoke",
     "delivery.adopt",
@@ -192,6 +201,12 @@
     "delivery.integration.reject_prepared"
   ],
   "controlled_content_reads": true,
+  "cross_workstream_boundaries": [
+    "discover",
+    "read_content",
+    "adopt",
+    "run_execution"
+  ],
   "delegation_action_intersection": "tmcp_030_ws016_intersect",
   "delivery_routes": {
     "configure": "delivery.route.configure",
@@ -250,11 +265,32 @@
     ],
     "person_display_name": "MCP member",
     "person_id": "mcp-human",
-    "role": "developer"
+    "project_actions": [
+      "work.read"
+    ],
+    "project_id": "reader-project",
+    "role": "developer",
+    "tenant_id": "reader-tenant"
   },
   "lease_ttl_seconds": {
     "max": 3600,
     "min": 1
+  },
+  "lessons": {
+    "candidate_visibility": "author_person_only",
+    "commands": [
+      "lesson.propose",
+      "lesson.confirm",
+      "lesson.revoke",
+      "lesson.mark_not_applicable",
+      "lesson.promote"
+    ],
+    "confirmation_inbox_type": "confirm_lesson",
+    "original_words_provenance": "recorded_by_authors_agent",
+    "query": "lessons.list",
+    "use_for_personnel_evaluation": false,
+    "version": 1,
+    "work_id_required": true
   },
   "local_file_access": "not_server_acl_or_confidentiality_sandbox",
   "neutral_delivery": {
@@ -378,7 +414,8 @@
       "awr-team-planning-v3",
       "awr-team-planning-v4",
       "awr-team-planning-v5",
-      "awr-team-planning-v6"
+      "awr-team-planning-v6",
+      "awr-team-planning-v7"
     ]
   },
   "planning_mcp": {
@@ -456,6 +493,10 @@
     "evidence.inspect",
     "review.inspect",
     "review.rounds",
+    "review.rounds.list",
+    "review.queue",
+    "team.reviewers",
+    "approvals.list",
     "completion.inspect",
     "delivery.inspect",
     "delivery.neutral.inspect",
@@ -472,15 +513,28 @@
     "planning.candidates",
     "sources.inspect",
     "documents.list",
+    "document.history",
     "decisions.list",
+    "lessons.list",
+    "goals.list",
+    "goal.inspect",
     "updates.list",
     "update.inspect",
+    "usage.summary",
     "audit.history",
     "audit.export",
     "audit.count",
     "audit.requests",
     "audit.development"
   ],
+  "receipt_contract": {
+    "command_status_query": "command.inspect",
+    "historical_receipt_inspection": true,
+    "retention_seconds": 604800,
+    "same_member_cross_client_minimal_inspect": true,
+    "version": 2,
+    "workless_project_command_inspect": true
+  },
   "reference_runner": {
     "effects": "bounded_file_writes",
     "fencing_class": "uncontrolled",
@@ -629,6 +683,25 @@
     "start_optional_fields": [
       "client_info"
     ],
+    "structured_waits": {
+      "external_party_requires_membership": false,
+      "field": "progress.waits",
+      "grants_authority": false,
+      "legacy_status": "not_provided",
+      "max_items": 8,
+      "max_name_chars": 80,
+      "max_text_chars": 200,
+      "party_kinds": [
+        "person",
+        "group",
+        "external_party"
+      ],
+      "reads": [
+        "work.snapshot",
+        "work.observe",
+        "work.graph"
+      ]
+    },
     "usage_aggregation": "none",
     "usage_scope": "host_session",
     "version": 1,
@@ -683,6 +756,22 @@
   "trusted_executor_upgrade": "never_from_product_roles",
   "unattributed_history_adoption": false,
   "unsupported_capabilities": "refused",
+  "usage_summary": {
+    "billing_collected": false,
+    "cost_status": "not_collected",
+    "duration_basis": "recorded_session_events",
+    "is_historical_observation": true,
+    "is_not_estimated_remaining_time": true,
+    "member_ordering": "identifier_asc",
+    "member_visibility": "self_or_audit_read_project",
+    "missing_value": "not_collected",
+    "personal_comparison_ranking": false,
+    "personal_ledger_collected": false,
+    "query": "usage.summary",
+    "usage_provenance": "caller_declared",
+    "usage_scope": "host_session",
+    "version": 1
+  },
   "work_guidance": {
     "action_permissions": "one_current_covering_grant",
     "basis": "shared_current_collaboration_facts",

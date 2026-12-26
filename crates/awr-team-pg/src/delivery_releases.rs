@@ -1844,19 +1844,18 @@ async fn project_implemented(
         if ev_artifact_id.is_none() && output_digest.is_none() {
             continue;
         }
-        let art_intact_sha: Option<String> =
-            if ev_artifact_id.is_some()
-                && matches!(artifact_state.as_deref(), Some("finalized" | "retained"))
-            {
-                artifact_content.as_deref().and_then(|bytes| {
-                    let actual_sha = crate::source::sha256_hex(bytes);
-                    (artifact_byte_length == Some(bytes.len() as i64)
-                        && artifact_sha256.as_deref() == Some(actual_sha.as_str()))
-                    .then_some(actual_sha)
-                })
-            } else {
-                None
-            };
+        let art_intact_sha: Option<String> = if ev_artifact_id.is_some()
+            && matches!(artifact_state.as_deref(), Some("finalized" | "retained"))
+        {
+            artifact_content.as_deref().and_then(|bytes| {
+                let actual_sha = crate::source::sha256_hex(bytes);
+                (artifact_byte_length == Some(bytes.len() as i64)
+                    && artifact_sha256.as_deref() == Some(actual_sha.as_str()))
+                .then_some(actual_sha)
+            })
+        } else {
+            None
+        };
         let personal_history_intact = is_intact_personal_history_import_evidence(
             &created_by,
             &payload,
@@ -2958,9 +2957,10 @@ async fn project_verified_detailed(
                     record_id: ev_id.clone(),
                     outcome: "passed",
                 };
-                if latest_unscoped_evidence.as_ref().is_none_or(|existing| {
-                    existing.recency_key() < pass_candidate.recency_key()
-                }) {
+                if latest_unscoped_evidence
+                    .as_ref()
+                    .is_none_or(|existing| existing.recency_key() < pass_candidate.recency_key())
+                {
                     latest_unscoped_evidence = Some(pass_candidate);
                 }
                 runs.push(VerificationRunSummary {

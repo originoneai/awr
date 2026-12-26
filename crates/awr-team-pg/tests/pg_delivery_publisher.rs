@@ -259,10 +259,7 @@ async fn external_drift_is_retained_and_confirmed_history_is_not_present_current
 #[tokio::test]
 async fn independent_work_publications_preserve_each_others_current_notes() {
     let f = setup_publisher().await;
-    f.admin.execute("INSERT INTO awr_team.sessions(tenant_id,project_id,id,scope_id,work_id,actor_id,client_id,conversation_id,state,workstream_id,ownership_version)
-        VALUES($1,$2,'session-d','main','d','agent','cli-a','conversation-d','active',$3,1)",
-        &[&TENANT,&PROJECT,&f.set.workstream_id.to_string()]).await.unwrap();
-    let other = select(&f.reads, &f.store, "d", "session-d").await;
+    let other = f.select_parallel("d", "conversation-d").await;
     f.observe(&other, "other-initial").await;
     let a = f.publish("publish-a", &f.selection).await;
     let b = f.publish("publish-d", &other).await;
@@ -301,9 +298,11 @@ async fn changed_observations_refuse_stale_intents_and_allow_safe_unwritten_with
     // historical head rollback explicitly to retain the stale-note safeguard.
     // Both facts were admitted normally before preparation; no prerequisite is
     // synthesized and the fixture never bypasses a production API for delivery.
-    f.admin.batch_execute("UPDATE awr_team.delivery_fact_heads h SET fact_id=(
-        SELECT f.id FROM awr_team.delivery_facts f JOIN awr_team.delivery_inbox i
+    f.admin.batch_execute("UPDATE awr_team.delivery_fact_heads h SET (fact_id,generation)=(
+        SELECT f.id,x.generation FROM awr_team.delivery_facts f JOIN awr_team.delivery_inbox i
         ON (i.tenant_id,i.project_id,i.id)=(f.tenant_id,f.project_id,f.inbox_id)
+        JOIN awr_team.delivery_inspections x
+        ON (x.tenant_id,x.project_id,x.id)=(i.tenant_id,i.project_id,i.inspection_id)
         WHERE i.tenant_id=h.tenant_id AND i.project_id=h.project_id AND i.connector_id=h.connector_id
         AND i.event_id='initial' AND f.slot=h.slot) WHERE h.work_id='a'").await.unwrap();
     assert!(matches!(

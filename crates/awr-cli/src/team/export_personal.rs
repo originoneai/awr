@@ -125,6 +125,8 @@ pub struct SnapshotWorkItem {
     #[serde(default)]
     pub definition_state: Option<String>,
     #[serde(default)]
+    pub historical_origin: Option<String>,
+    #[serde(default)]
     pub workstream: Option<String>,
     #[serde(default)]
     pub owner: Option<String>,
@@ -279,6 +281,8 @@ struct LedgerWorkItem {
     status: String,
     #[serde(skip_serializing_if = "is_false")]
     archived: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    historical_origin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     owner: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1134,10 +1138,14 @@ fn parse_work_item_json(item: &Value, workstream_label: &str) -> Option<Snapshot
         .or_else(|| extract_str(item, "id"))
         .or_else(|| work_id.clone())?;
     let title = extract_str(item, "title").unwrap_or_else(|| id.clone());
+    let definition_state = extract_str(item, "definition_state");
     let status = extract_str(item, "state")
         .or_else(|| extract_str(item, "status"))
-        .unwrap_or_else(|| "planned".into());
-    let definition_state = extract_str(item, "definition_state");
+        .or_else(|| extract_str(&item["summary"]["runtime"], "value"))
+        .unwrap_or_else(|| match definition_state.as_deref() {
+            Some(state @ ("draft" | "cancelled" | "archived")) => state.into(),
+            _ => "planned".into(),
+        });
     let owner = extract_str(item, "owner").or_else(|| extract_str(item, "owner_display_name"));
     let priority = extract_str(item, "priority");
     let milestone = extract_str(item, "milestone");
@@ -1163,6 +1171,7 @@ fn parse_work_item_json(item: &Value, workstream_label: &str) -> Option<Snapshot
         title,
         status,
         definition_state,
+        historical_origin: extract_str(item, "historical_origin"),
         workstream: Some(workstream_label.to_owned()),
         owner,
         priority,
@@ -1354,10 +1363,13 @@ fn sanitize_attr(raw: &str) -> String {
     }
 }
 
-fn normalize_personal_status(raw: &str, def_state: Option<&str>) -> (&'static str, bool, bool) {
-    let archived = def_state.is_some_and(|s| s.eq_ignore_ascii_case("archived"))
-        || raw.trim().eq_ignore_ascii_case("archived");
-    let lower = raw.trim().to_ascii_lowercase();
+fn normalize_personal_status(item: &SnapshotWorkItem) -> (&'static str, bool, bool) {
+    let archived_definition = item
+        .definition_state
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("archived"));
+    let lower = item.status.trim().to_ascii_lowercase();
+    let archived = archived_definition || lower == "archived";
     match lower.as_str() {
         "planned" | "todo" => ("planned", archived, false),
         "draft" => ("draft", archived, false),
@@ -1368,7 +1380,15 @@ fn normalize_personal_status(raw: &str, def_state: Option<&str>) -> (&'static st
         "waiting" => ("waiting", archived, false),
         "completed" | "done" => ("completed", archived, false),
         "cancelled" | "canceled" => ("cancelled", archived, false),
-        "archived" => ("completed", true, true),
+        // A retired definition alone says nothing about completion. Only restore
+        // the Personal outcome when its original baseline is present.
+        "archived"
+            if archived_definition
+                && item.historical_origin.as_deref()
+                    == Some(awr_source::PERSONAL_COMPLETED_ORIGIN) =>
+        {
+            ("completed", true, true)
+        }
         _ => ("planned", archived, true),
     }
 }
@@ -1455,8 +1475,7 @@ fn render_bundle(
     let mut ledger_items = Vec::with_capacity(works.len());
 
     for w in &works {
-        let (personal_status, archived, team_state_mapped) =
-            normalize_personal_status(&w.status, w.definition_state.as_deref());
+        let (personal_status, archived, team_state_mapped) = normalize_personal_status(w);
         let mut mapped_goals = Vec::new();
         for g in &w.goals {
             let resolved = goal_key_map.get(g).cloned().unwrap_or_else(|| g.clone());
@@ -1518,6 +1537,7 @@ fn render_bundle(
             title: w.title.trim().to_owned(),
             status: personal_status.to_owned(),
             archived,
+            historical_origin: w.historical_origin.clone(),
             owner: w.owner.clone(),
             priority: w.priority.clone(),
             milestone: w.milestone.clone(),
@@ -1804,6 +1824,7 @@ mod tests {
                     title: "Foundation API".into(),
                     status: "completed".into(),
                     definition_state: Some("active".into()),
+                    historical_origin: None,
                     workstream: Some("main".into()),
                     owner: Some("alice".into()),
                     priority: Some("P0".into()),
@@ -1825,6 +1846,7 @@ mod tests {
                     title: "Export CLI".into(),
                     status: "in_review".into(),
                     definition_state: Some("active".into()),
+                    historical_origin: None,
                     workstream: Some("main".into()),
                     owner: Some("bob".into()),
                     priority: Some("P1".into()),
@@ -1852,6 +1874,48 @@ mod tests {
             }],
             partial_sections: vec![],
         }
+    }
+
+    #[test]
+    fn export_restores_only_recorded_personal_outcomes() {
+        let mut snapshot = sample_snapshot();
+        snapshot.work_items = [
+            json!({"work_id":"A","state":"archived","definition_state":"archived",
+                "historical_origin":"personal_completed_baseline_v2"}),
+            json!({"work_id":"B","state":"cancelled","definition_state":"cancelled",
+                "historical_origin":"personal_cancelled_baseline"}),
+            json!({"work_id":"C","state":"archived","definition_state":"archived"}),
+            json!({"work_id":"D","state":"cancelled","definition_state":"archived",
+                "historical_origin":"personal_completed_baseline_v2"}),
+            json!({"work_id":"E","definition_state":"archived",
+                "historical_origin":"personal_archived_baseline"}),
+            json!({"work_id":"F","definition_state":"enabled",
+                "summary":{"runtime":{"value":"blocked"}}}),
+            json!({"work_id":"G","state":"archived","definition_state":"archived",
+                "historical_origin":"personal_done_baseline"}),
+        ]
+        .iter()
+        .map(|item| parse_work_item_json(item, "main").unwrap())
+        .collect();
+        let bundle = render_bundle(&snapshot, "live", None, 1).unwrap();
+        let doc: Value = serde_yaml_ng::from_str(&bundle.work_ledger_yaml).unwrap();
+        let items = &doc["work_items"];
+        assert_eq!(items[0]["status"], "completed");
+        assert_eq!(items[0]["archived"], true);
+        assert_eq!(
+            items[0]["historical_origin"],
+            "personal_completed_baseline_v2"
+        );
+        assert!(items[0].get("evidence").is_none());
+        assert_eq!(items[1]["status"], "cancelled");
+        assert_eq!(items[1]["historical_origin"], "personal_cancelled_baseline");
+        for index in [2, 4, 6] {
+            assert_eq!(items[index]["archived"], true);
+            assert_ne!(items[index]["status"], "completed");
+            assert_ne!(items[index]["status"], "cancelled");
+        }
+        assert_eq!(items[3]["status"], "cancelled");
+        assert_eq!(items[5]["status"], "blocked");
     }
 
     #[test]

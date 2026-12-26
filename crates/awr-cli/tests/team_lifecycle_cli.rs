@@ -1,13 +1,15 @@
-use awr_store::LocalCompanionStore;
 use awr_store::companion::OutboxEntryDraft;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
+
+#[path = "support/team_companion.rs"]
+mod team_companion;
+use team_companion::open_team_companion;
 
 struct TempDir(PathBuf);
 impl Drop for TempDir {
@@ -31,6 +33,8 @@ fn awr(project: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_awr"));
     cmd.env("AWR_LOCAL_WEB", "0")
         .env("AWR_TEAM_ENABLED", "1")
+        .env_remove("AWR_MODE")
+        .env_remove("AWR_TEAM_BINDING_FILE")
         .arg("--project")
         .arg(project);
     cmd
@@ -63,22 +67,56 @@ fn write_team_binding(root: &Path, mcp_url: &str, cred_rel: &str, token: &str) {
     .unwrap();
 }
 
-fn profile_key(root: &Path) -> String {
-    let canonical = root.canonicalize().unwrap();
-    let raw = fs::read_to_string(canonical.join(".awr/team-binding.json")).unwrap();
-    let val: Value = serde_json::from_str(&raw).unwrap();
-    let profile = serde_json::to_vec(&(
-        val["mcp_url"].as_str().unwrap().trim_end_matches('/'),
-        val["tenant_id"].as_str(),
-        val["project_id"].as_str(),
-        val["project_key"].as_str().unwrap(),
-        val["actor_id"].as_str(),
-        val["client_id"].as_str(),
-        Path::new(".awr/team-binding.json"),
-        val["credential_file"].as_str().unwrap(),
-    ))
-    .unwrap();
-    format!("{:x}", Sha256::digest(profile))
+#[test]
+fn default_profile_matches_the_existing_cli_key_and_isolates_other_bindings_and_projects() {
+    let dir = unique_temp("awr-team-profile");
+    write_team_binding(
+        &dir.0,
+        "https://team.example/v1/projects/life-demo/mcp",
+        ".awr/team/join-life.token",
+        "tok-life-123",
+    );
+    // Pin the key already used by the CLI with a canonical root on each platform.
+    let expected = if cfg!(windows) {
+        "12ae87e303007a7a9fdb8ae1261dd3e6097adb54cb8be7457081734828c8f73b"
+    } else {
+        "fca245a4c8c0ba54e61417554df8f18d6a6363165a3aedaf1bf9319a990e7a85"
+    };
+    let ordinary = open_team_companion(&dir.0);
+    assert_eq!(ordinary.profile_name(), expected);
+    ordinary
+        .add_note("Private", "One project only", None, "note")
+        .unwrap();
+    drop(ordinary);
+    let canonical = dir.0.canonicalize().unwrap();
+    assert_eq!(open_team_companion(&canonical).profile_name(), expected);
+
+    let note_count = |path: &str| {
+        let output = awr(&dir.0)
+            .env("AWR_TEAM_BINDING_FILE", path)
+            .args(["team", "leave", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let preview: Value = serde_json::from_slice(&output.stdout).unwrap();
+        preview["companion"]["team_scoped_notes_count"]
+            .as_u64()
+            .unwrap()
+    };
+    let default = ".awr/team-binding.json";
+    let other = ".awr/second-binding.json";
+    fs::copy(dir.0.join(default), dir.0.join(other)).unwrap();
+    assert_eq!(note_count(default), 1);
+    assert_eq!(note_count(other), 0);
+    let mut project: Value =
+        serde_json::from_slice(&fs::read(dir.0.join(default)).unwrap()).unwrap();
+    project["project_id"] = json!("PRJ-OTHER");
+    fs::write(dir.0.join(default), project.to_string()).unwrap();
+    assert_eq!(note_count(default), 0);
 }
 
 #[test]
@@ -93,10 +131,7 @@ fn team_leave_cli_dry_run_outbox_gate_and_notes_preservation() {
     fs::write(dir.0.join(".awr/team/extra-cache.json"), "{}\n").unwrap();
 
     // Seed a private Team-scoped note and a pending outbox command.
-    let key = profile_key(&dir.0);
-    let store = LocalCompanionStore::open(&dir.0)
-        .unwrap()
-        .with_team_scope(key);
+    let store = open_team_companion(&dir.0);
     store
         .add_note(
             "Private retro note",
@@ -125,6 +160,7 @@ fn team_leave_cli_dry_run_outbox_gate_and_notes_preservation() {
             ttl_ms: None,
         })
         .unwrap();
+    drop(store);
 
     // 1. Default preview reports blocked_by_unsynced and touches nothing.
     let preview = awr(&dir.0)
@@ -179,8 +215,9 @@ fn team_leave_cli_dry_run_outbox_gate_and_notes_preservation() {
     assert_eq!(applied_json["companion"]["migrated_notes_count"], 1);
     assert_eq!(applied_json["companion"]["preserved_notes_count"], 1);
     assert!(!dir.0.join(".awr/team-binding.json").exists());
-    assert!(!dir.0.join(".awr/team/join-life.token").exists());
-    assert!(!dir.0.join(".awr/team/extra-cache.json").exists());
+    // This legacy path has no profile binding. An external profile can still use it.
+    assert!(dir.0.join(".awr/team/join-life.token").exists());
+    assert!(dir.0.join(".awr/team/extra-cache.json").exists());
 
     // 4. `awr team status --offline --json` now reports personal mode.
     let status = awr(&dir.0)

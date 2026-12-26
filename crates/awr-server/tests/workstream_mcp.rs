@@ -2746,6 +2746,7 @@ async fn admission_observation_and_authorized_recovery_share_transport_identity(
 
 #[tokio::test]
 async fn previous_epoch_recovery_requires_explicit_review_over_http_and_replays_over_mcp() {
+    recovery_over_transports(false, "caller_managed", true).await;
     recovery_over_transports(true, "reference_write_v1", true).await;
 }
 
@@ -3241,12 +3242,12 @@ async fn recovery_over_transports(trusted: bool, mode: &str, previous_epoch: boo
         "reviewed_receipt_id":inspected["data"]["latest_receipt"]["receipt_id"],"clear_recovery_block":true,"facts":facts}))).unwrap();
     call(&a, "awr_team_command", denied, true).await;
     if previous_epoch {
-        // Synthetic recovery boundary; this does not exercise physical database restore.
+        // Simulate restore fencing only. Both unknown and settled executions
+        // retain their versions and receipts across this boundary.
         admin.batch_execute("UPDATE awr_team.projects SET coordinator_epoch='restored-generation',project_revision=project_revision+1
             WHERE tenant_id='reader-tenant' AND id='reader-project';
             UPDATE awr_team.sessions SET state='interrupted',session_version=session_version+1 WHERE state='active';
             UPDATE awr_team.claims SET state='revoked',lease_version=lease_version+1 WHERE state='active';
-            UPDATE awr_team.executions SET state='unknown',cancel_requested=true,execution_version=execution_version+1;
             UPDATE awr_team.work_runtime SET recovery_blocked=true,last_fence=last_fence+1,work_version=work_version+1;
             UPDATE awr_team.resource_reservations SET state='unknown' WHERE state='reserved'").await.unwrap();
     }
@@ -3330,6 +3331,20 @@ async fn recovery_over_transports(trusted: bool, mode: &str, previous_epoch: boo
         previous_epoch
     );
     assert_eq!(viewed["data"]["execution_coordinator_epoch"], "epoch-a");
+    if previous_epoch {
+        assert_eq!(
+            viewed["data"]["state"],
+            if trusted { "succeeded" } else { "unknown" }
+        );
+        assert_eq!(
+            viewed["data"]["execution_version"],
+            inspected["data"]["execution_version"]
+        );
+        assert_eq!(
+            viewed["data"]["latest_receipt"]["receipt_id"],
+            inspected["data"]["latest_receipt"]["receipt_id"]
+        );
+    }
     let p = prepared(&op).await;
     let mut request = serde_json::to_value(command(&p,"operator-recovery","execution.reconcile",
         json!({"session_id":session["receipt"]["data"]["session_id"],"expected_session_version":"1","execution_id":e["execution_id"],

@@ -1554,14 +1554,17 @@ async fn web_import_apply(
 
     let out = match boot_result {
         Ok(Ok(boot_receipt)) => {
-            if let Some(binding) = state.projects.resolve(&state.store, &created.project.key).await
+            if let Some(binding) = state
+                .projects
+                .resolve(&state.store, &created.project.key)
+                .await
             {
-                state.live_events.publish_with_revision(
+                super::publish_personal_activation(
+                    &state.live_events,
                     &binding,
-                    "source.activated",
-                    None,
-                    Some(&boot_receipt.project_revision),
-                    Some(&boot_receipt.snapshot_id),
+                    boot_receipt.replayed,
+                    &boot_receipt.project_revision,
+                    &boot_receipt.snapshot_id,
                 );
             }
             response(
@@ -1678,12 +1681,12 @@ async fn web_import_sync(
                         state.managed_sources_dir.as_deref(),
                     )
                     .await?;
-                state.live_events.publish_with_revision(
+                super::publish_personal_activation(
+                    &state.live_events,
                     &project,
-                    "source.activated",
-                    None,
-                    Some(&receipt.project_revision),
-                    Some(&receipt.snapshot_id),
+                    receipt.replayed,
+                    &receipt.project_revision,
+                    &receipt.snapshot_id,
                 );
                 Ok(json!({
                     "ok": true,

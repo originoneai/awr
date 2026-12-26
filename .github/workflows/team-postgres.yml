@@ -34,11 +34,16 @@ concurrency:
 
 jobs:
   postgres:
-    name: ${{ matrix.package }} (PostgreSQL 17)
+    name: ${{ matrix.package }} (PostgreSQL 17)${{ matrix.suffix }}
     strategy:
       fail-fast: false
       matrix:
-        package: [awr-team-pg, awr-server]
+        include:
+          - { package: awr-server, suffix: '' }
+          - { package: awr-team-pg, suffix: ' 1/4', shard: 0 }
+          - { package: awr-team-pg, suffix: ' 2/4', shard: 1 }
+          - { package: awr-team-pg, suffix: ' 3/4', shard: 2 }
+          - { package: awr-team-pg, suffix: ' 4/4', shard: 3 }
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     defaults:
@@ -82,10 +87,44 @@ jobs:
           df -h
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install 1.93.1 --profile minimal --component rustfmt --component clippy
-      - name: Run the PostgreSQL-backed tests
-        # One test thread: the suites share one PostgreSQL server and lock-order
-        # sensitive tests must not race each other for it.
-        run: cargo test -p '${{ matrix.package }}' --features pg-tests --locked --no-fail-fast -- --test-threads=1
+      # Each job has its own database server. Keep tests within it serial.
+      - name: Run the server tests
+        if: matrix.package == 'awr-server'
+        run: cargo test -p awr-server --features pg-tests --locked --no-fail-fast -- --test-threads=1
+      - name: Run the store tests
+        if: matrix.package == 'awr-team-pg'
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          # Ask Cargo for all integration targets, including newly added suites.
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -er --argjson shard "$SHARD" '
+              [.packages[] | select(.name == "awr-team-pg") | .targets[]
+               | select(.kind == ["test"]) | .name] | sort | to_entries[]
+              | select(.key % 4 == $shard) | .value' > "$RUNNER_TEMP/suites"
+          targets=()
+          while IFS= read -r suite; do
+            targets+=(--test "$suite")
+          done < "$RUNNER_TEMP/suites"
+          (( ${#targets[@]} > 0 ))
+          if [[ "$SHARD" == 0 ]]; then
+            targets+=(--lib --bins --examples)
+          fi
+          cargo test -p awr-team-pg --features pg-tests --locked --no-fail-fast "${targets[@]}" -- --test-threads=1
+      - name: Run store documentation tests
+        if: ${{ !cancelled() && matrix.package == 'awr-team-pg' && matrix.shard == 0 }}
+        run: cargo test -p awr-team-pg --features pg-tests --locked --doc -- --test-threads=1
       - name: Show the PostgreSQL log tail
         if: failure()
         run: docker logs --tail 300 '${{ job.services.postgres.id }}'
+
+  store-verification:
+    # Preserve the required check name, including when a shard fails or is skipped.
+    name: awr-team-pg (PostgreSQL 17)
+    needs: postgres
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require the complete PostgreSQL matrix
+        run: test '${{ needs.postgres.result }}' = success

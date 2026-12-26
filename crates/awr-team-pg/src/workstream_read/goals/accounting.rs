@@ -103,8 +103,7 @@ async fn outcomes(
                 row.get::<_, Option<Value>>(5).and_then(|v| v.as_bool()),
                 row.get::<_, Option<String>>(4).as_deref(),
             );
-        let personal_verified =
-            receipt.is_some() && row.get::<_, Option<bool>>(8).unwrap_or(false);
+        let personal_verified = receipt.is_some() && row.get::<_, Option<bool>>(8).unwrap_or(false);
         facts.insert(
             row.get(0),
             Outcome {
@@ -182,7 +181,8 @@ pub(super) async fn attach(
             shared += usize::from(task["shared"] == true);
             completed += usize::from(fact.receipt_id.is_some());
             verified += usize::from(fact.independently_verified);
-            personal_verified += usize::from(fact.personal_verified && !fact.independently_verified);
+            personal_verified +=
+                usize::from(fact.personal_verified && !fact.independently_verified);
             stale += usize::from(fact.completion_status == "stale");
             returned_tasks += usize::from(fact.return_count > 0);
             rework_tasks += usize::from(fact.rework_count > 0);
@@ -230,7 +230,10 @@ mod tests {
         // Team completions still strictly require completion_evidence link rows.
         assert!(normalized.contains("FROM awr_team.completion_evidence link"));
         // Legacy personal_history_import fallback checks cryptographic evidence + artifact sha256 binding.
-        assert!(normalized.contains("cr.policy='personal_history_import' AND cr.evidence_id IS NOT NULL"));
+        assert!(
+            normalized
+                .contains("cr.policy='personal_history_import' AND cr.evidence_id IS NOT NULL")
+        );
         assert!(normalized.contains("AND ev.digest=cr.evidence_bundle_hash"));
         assert!(normalized.contains("AND a.state='finalized' AND ev.digest=a.sha256"));
     }

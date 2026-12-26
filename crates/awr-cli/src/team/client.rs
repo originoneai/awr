@@ -285,6 +285,9 @@ impl TeamClient {
             entry = store.mark_outbox_in_flight(req_id)?;
             match self.command_raw(&wire_payload) {
                 Ok(response) => {
+                    if entry.op == "execution.report" {
+                        super::workflow::confirm_execution_report(store, &wire_payload, &response)?;
+                    }
                     let receipt = response.get("receipt").unwrap_or(&response);
                     if response.get("ok") == Some(&Value::Bool(false))
                         || receipt.get("ok") == Some(&Value::Bool(false))
@@ -321,8 +324,9 @@ impl TeamClient {
                             continue;
                         }
                         // Final check: the last timed-out attempt may have committed on the server.
-                        if let Ok(InspectOutcome::Committed(reconciled)) =
-                            self.inspect_before_replay(store, &entry, workstream_id)
+                        // Preserve a final manual-check or revocation decision.
+                        if let InspectOutcome::Committed(reconciled) =
+                            self.inspect_before_replay(store, &entry, workstream_id)?
                         {
                             return Ok(reconciled);
                         }
@@ -465,6 +469,16 @@ impl TeamClient {
                     effective_project,
                 ) {
                     Ok(receipt) => {
+                        if entry.op == "execution.report" {
+                            let command = payload_val.as_ref().ok_or_else(|| {
+                                Error::Storage("Invalid queued execution report".into())
+                            })?;
+                            super::workflow::confirm_execution_report(
+                                store,
+                                command,
+                                &inspected["data"],
+                            )?;
+                        }
                         let rev = extract_revision_value(&receipt)
                             .or_else(|| extract_revision_value(&inspected));
                         let _ = store.mark_outbox_committed(

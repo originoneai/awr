@@ -6,7 +6,6 @@ import { readsAsName } from '../../core/observation/owner';
 import { statementText } from '../../core/observation/values';
 import {
   deriveOverview,
-  OVERVIEW_PARTS,
   type CountDetails,
   type CoverageIssue,
   type DerivedTask,
@@ -25,7 +24,7 @@ import type {
 } from '../../lib/types';
 import type { GoalProgress } from './goal-progress';
 import type { ProjectListModel } from './project-list-model';
-import { extractHistoricalWorks, type HistoricalWorkEntry } from './project-overview-model';
+import { extractHistoricalWorks, projectModelCoverage, type HistoricalWorkEntry } from './project-overview-model';
 
 export const WORK_PLAN_FILTERS = ['all', 'open', 'review', 'claimed', 'done'] as const;
 export type WorkPlanFilterId = (typeof WORK_PLAN_FILTERS)[number];
@@ -97,6 +96,7 @@ export interface WorkPlanModel {
     overviewScopeFailed: boolean;
     modelPartialParts: OverviewPart[];
     modelUnreadParts: OverviewPart[];
+    modelRestrictedParts: OverviewPart[];
     orderingIncomparable: boolean;
     hasUnknownStatus: boolean;
     hasUnknownFacts: boolean;
@@ -447,28 +447,13 @@ export function deriveWorkPlan({
     nowUnixMs,
   });
 
-  const trackedParts = OVERVIEW_PARTS.filter((part) => part !== 'approvals');
-  const activityBoundedOnly = Boolean(
-    usableModel
-    && usableModel.input.activity.coverage === 'partial'
-    && usableModel.input.activity.reason === 'truncated'
-    && usableModel.coverage?.activity?.status !== 'unread'
-    && !derived?.tasks.some((task) => task.unknownReasons.includes('activity-incomplete')),
-  );
-  const modelPartialParts = usableModel
-    ? trackedParts.filter((part) => !(part === 'activity' && activityBoundedOnly)
-      && (usableModel.coverage?.[part]?.status === 'partial' || usableModel.input[part]?.coverage === 'partial'))
-    : [];
-  const modelUnreadParts = usableModel
-    ? trackedParts.filter((part) =>
-      usableModel.coverage?.[part]?.status === 'unread' || usableModel.input[part]?.coverage === 'unread')
-    : [];
+  const coverage = projectModelCoverage(usableModel, derived);
 
   const hasUnknownFacts = orderingIncomparable
     || hasUnknownStatus
     || !statusesComplete
     || (usableModel
-      ? usableModel.freshness.authoritative.status === 'not_measured'
+      ? usableModel.freshness.authoritative.status === 'not_measured' && coverage.modelRestrictedParts.length === 0
       : overview?.freshness.authoritative.status === 'not_measured');
 
   const allHistorical = extractHistoricalWorks(overview, usableModel);
@@ -488,8 +473,7 @@ export function deriveWorkPlan({
     activeStreamTitle,
     coverage: {
       overviewScopeFailed,
-      modelPartialParts,
-      modelUnreadParts,
+      ...coverage,
       orderingIncomparable,
       hasUnknownStatus,
       hasUnknownFacts,

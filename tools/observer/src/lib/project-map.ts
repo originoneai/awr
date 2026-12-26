@@ -94,13 +94,11 @@ export function teamProjectSnapshot(
       : { id: 'project', name: workLabel(projectName, { language, recordedTitle: true }).text };
   };
   const nodes = visibleItems.map((item) => {
-    // Strategy A imports completed personal history as `definition_state: "archived"`
-    // without forging Team completion receipts; work.graph previously mapped null
-    // runtime archived rows to `"cancelled"`. Render completed historical baselines
-    // as archived-done rather than falsely marking them cancelled.
+    // Older imports used the same marker for completed and merely archived work.
+    // Never promote an ambiguous baseline or override a live outcome.
     const isArchivedDoneBaseline = item.definition_state === 'archived'
-      && (item.historical_origin === 'personal_done_baseline'
-        || (item.historical_origin !== 'personal_cancelled_baseline' && item.state === 'cancelled'));
+      && item.state === 'archived'
+      && item.historical_origin === 'personal_completed_baseline_v2';
     const status = isArchivedDoneBaseline
       ? 'completed'
       : item.state === 'unclaimed'

@@ -535,6 +535,190 @@ async fn concurrent_original_queries_converge_without_duplicate_confirmation() {
 }
 
 #[tokio::test]
+async fn superseded_original_for_the_current_candidate_requires_fresh_observation() {
+    let (repo, f, integrator) = setup_github().await;
+    let (id, lease) = ready(&f).await;
+    integrator
+        .execute(&f.store, WORKER, f.dispatch_request("send", &id, &lease))
+        .await
+        .unwrap();
+
+    // Pause the same scheduled call at its two committed reservation boundaries.
+    // The API delay leaves the observer time to see each reservation before ingest.
+    repo.api.overrides.set(
+        "",
+        json!({"id":7,"full_name":"acme/demo","archived":false,"permissions":{"push":true}}),
+    );
+    repo.api.overrides.0.lock().unwrap().delay_ms = 30;
+    let before = delivery_audit(&f).await;
+    async fn reservation(f: &integration_fixture::Fixture, pattern: &str) -> (String, Value) {
+        let query = "SELECT request_id,result_json->'data' FROM awr_team.delivery_sync_requests
+                     WHERE result_json->>'op'='delivery.integration.inspection.reserve'
+                       AND request_id LIKE $1";
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(row) = f.admin.query_opt(query, &[&pattern]).await.unwrap() {
+                    return (row.get(0), row.get(1));
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+    let scheduled = integrator.reconcile_original_current(&f.store, WORKER, &id);
+    tokio::pin!(scheduled);
+    let (request_id, original) = tokio::select! {
+        ticket = reservation(&f, "original:%:reserve") => ticket,
+        _ = &mut scheduled => panic!("missing initial observation reservation"),
+    };
+    let ticket = ReserveDeliveryInspection {
+        request_id,
+        read_set: f.set.clone(),
+        connector_id: f.request.connector_id.clone(),
+        connector_version: f.request.connector_version.clone(),
+        candidate_digest: f.request.candidate_digest.clone(),
+        lease_seconds: 120,
+    };
+    f.store
+        .reserve_inspection(
+            TENANT,
+            PROJECT,
+            WORKER,
+            ReserveDeliveryInspection {
+                request_id: "observe-current".into(),
+                ..ticket.clone()
+            },
+        )
+        .await
+        .unwrap();
+    let (_, renewed) = tokio::select! {
+        ticket = reservation(&f, "renew:%:reserve") => ticket,
+        _ = &mut scheduled => panic!("superseded observation was not renewed"),
+    };
+    let pending = f
+        .store
+        .inspect_integration(TENANT, PROJECT, WORKER, "a", &id)
+        .await
+        .unwrap();
+    assert_eq!(pending["state"], "dispatched");
+    assert!(pending["confirmation_fact_id"].is_null());
+    assert_eq!(f.guards().await, 1);
+    let replay = f
+        .store
+        .reserve_integration_inspection(TENANT, PROJECT, WORKER, &id, ticket)
+        .await
+        .unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["data"], original);
+    assert_eq!(replay["inspection_lease"]["live"], false);
+
+    let fresh = scheduled.await.unwrap();
+    assert_eq!(fresh["integration"]["data"]["state"], "confirmed");
+    assert_eq!(fresh["integration"]["data"]["current"], true);
+    let receipt = &fresh["observation"]["data"]["observation_receipt"];
+    assert_eq!(receipt["state"], "applied");
+    assert_eq!(receipt["inspection_id"], renewed["inspection_id"]);
+    assert_ne!(receipt["inspection_id"], original["inspection_id"]);
+    let after = delivery_audit(&f).await;
+    assert_eq!(
+        after["inspections"],
+        before["inspections"].as_i64().unwrap() + 3
+    );
+    assert_eq!(after["inbox"], before["inbox"].as_i64().unwrap() + 2);
+    assert_eq!(f.guards().await, 0);
+    assert_eq!(repo.receive.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        repo.repo.bare(&["rev-parse", "refs/heads/main"]),
+        repo.repo.source
+    );
+    no_completion(&f).await;
+}
+
+#[tokio::test]
+async fn original_confirmation_keeps_guard_until_wait_and_evidence_errors_clear() {
+    let (repo, f, integrator) = setup_github().await;
+    let (id, lease) = ready(&f).await;
+    integrator
+        .execute(&f.store, WORKER, f.dispatch_request("send", &id, &lease))
+        .await
+        .unwrap();
+    f.admin.execute(
+        "INSERT INTO awr_team.wait_items(tenant_id,project_id,id,session_id,work_id,question,state)
+         VALUES($1,$2,'pending-review',$3,$4,'Confirm deployment window','open')",
+        &[&TENANT, &PROJECT, &f.selection.session_id, &f.set.work_id],
+    ).await.unwrap();
+
+    assert!(
+        integrator
+            .reconcile_original_current(&f.store, WORKER, &id)
+            .await
+            .is_err()
+    );
+    let fact: String = f
+        .admin
+        .query_one(
+            "SELECT receipt_json#>>'{fact_ids,0}' FROM awr_team.delivery_inbox
+         WHERE event_id LIKE 'original:%:observation' AND state='applied'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let confirm = || {
+        f.store.confirm_integration(
+            TENANT,
+            PROJECT,
+            WORKER,
+            f.confirm_request("check-observation", &id, &fact),
+        )
+    };
+    assert!(matches!(confirm().await, Err(PgError::WaitOpen)));
+    assert_eq!(f.guards().await, 1);
+    f.admin.batch_execute(
+        "UPDATE awr_team.wait_items SET state='replied',reply='Window confirmed' WHERE id='pending-review'",
+    ).await.unwrap();
+
+    // Fail closed on a damaged evidence binding, then recover the same observation.
+    let evidence = &f.request.evidence_id;
+    let digest: String = f
+        .admin
+        .query_one(
+            "SELECT digest FROM awr_team.evidence WHERE id=$1",
+            &[evidence],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    f.admin
+        .execute(
+            "UPDATE awr_team.evidence SET digest=repeat('f',64) WHERE id=$1",
+            &[evidence],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(confirm().await, Err(PgError::EvidenceInvalid)));
+    assert_eq!(f.guards().await, 1);
+    f.admin
+        .execute(
+            "UPDATE awr_team.evidence SET digest=$2 WHERE id=$1",
+            &[evidence, &digest],
+        )
+        .await
+        .unwrap();
+    let result = integrator
+        .reconcile_original_current(&f.store, WORKER, &id)
+        .await
+        .unwrap();
+    assert_eq!(result["integration"]["data"]["state"], "confirmed");
+    assert_eq!(result["integration"]["data"]["current"], true);
+    assert_eq!(result["integration"]["data"]["fact_id"], fact);
+    assert_eq!(f.guards().await, 0);
+    assert_eq!(repo.receive.posts.load(Ordering::SeqCst), 1);
+    no_completion(&f).await;
+}
+
+#[tokio::test]
 async fn failed_original_admission_recovers_only_expired_observation_and_never_reposts() {
     let (repo, f, integrator) = setup_github().await;
     let (id, lease) = ready(&f).await;
@@ -787,33 +971,70 @@ async fn scheduled_original_rejects_corrupt_proof_without_overwriting_or_redispa
             }
             _ => unreachable!(),
         }
+        let calls = repo.api.calls.lock().unwrap().len();
+        let audit = delivery_audit(&f).await;
         let result = repo
             .integrator()
             .reconcile_original_current(&f.store, WORKER, &id)
-            .await
-            .unwrap();
-        assert_eq!(
-            result["unchanged"], false,
-            "corrupt proof accepted: {damage}"
-        );
-        let refreshed = f
-            .store
-            .inspect_integration(TENANT, PROJECT, WORKER, "a", &id)
-            .await
-            .unwrap();
-        assert_ne!(
-            refreshed["confirmation_fact_id"],
-            view["confirmation_fact_id"]
-        );
-        if damage == "report" {
+            .await;
+        if matches!(damage, "envelope" | "content-envelope") {
+            // The stored reference determines the fact slot. A mismatched slot
+            // invalidates the original observation before any provider query.
             assert_eq!(
-                std::fs::read(report).unwrap(),
-                b"synthetic corrupted original proof"
+                result.unwrap_err(),
+                GitHubError::PreconditionsChanged,
+                "{damage}"
             );
+            assert!(
+                matches!(
+                    f.store
+                        .inspect_integration(TENANT, PROJECT, WORKER, "a", &id)
+                        .await,
+                    Err(PgError::SourceDivergence)
+                ),
+                "{damage}"
+            );
+            let stored = f
+                .admin
+                .query_one(
+                    "SELECT confirmation_fact_id, state, confirmation_current
+                     FROM awr_team.delivery_integration_intents
+                     WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                    &[&TENANT, &PROJECT, &id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(view["confirmation_fact_id"], stored.get::<_, String>(0));
+            assert_eq!(view["state"], stored.get::<_, String>(1));
+            assert_eq!(view["confirmation_current"], stored.get::<_, bool>(2));
+            assert_eq!(delivery_audit(&f).await, audit);
+            assert_eq!(repo.api.calls.lock().unwrap().len(), calls);
+        } else {
+            let result = result.unwrap_or_else(|error| panic!("{damage}: {error:?}"));
+            assert_eq!(
+                result["unchanged"], false,
+                "corrupt proof accepted: {damage}"
+            );
+            assert!(repo.api.calls.lock().unwrap().len() > calls);
+            let refreshed = f
+                .store
+                .inspect_integration(TENANT, PROJECT, WORKER, "a", &id)
+                .await
+                .unwrap();
+            assert_ne!(
+                refreshed["confirmation_fact_id"],
+                view["confirmation_fact_id"]
+            );
+            if damage == "report" {
+                assert_eq!(
+                    std::fs::read(report).unwrap(),
+                    b"synthetic corrupted original proof"
+                );
+            } else {
+                assert!(!index.exists());
+            }
         }
-        if damage == "index" {
-            assert!(!index.exists());
-        }
+        assert_eq!(f.guards().await, 1);
         assert_eq!(repo.receive.posts.load(Ordering::SeqCst), 0);
         no_completion(&f).await;
     }

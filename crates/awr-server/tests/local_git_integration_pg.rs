@@ -11,8 +11,8 @@ mod integration_fixture;
 
 use access::*;
 use awr_server::delivery_adapter::{
-    LocalGitError, LocalGitIntegrationConfig, LocalGitIntegrationPollRequest, LocalGitIntegrator,
-    local_git_integration::LocalGitAttemptOutcome,
+    LocalGitError, LocalGitIntegrationConfig, LocalGitIntegrationPollRequest,
+    LocalGitIntegrationReport, LocalGitIntegrator, local_git_integration::LocalGitAttemptOutcome,
 };
 use awr_team::delivery::*;
 use awr_team_pg::*;
@@ -466,9 +466,9 @@ async fn sha1_fast_forward_is_real_version_bound_and_distinct_from_task_acceptan
     no_completion(&f).await;
 }
 
-#[tokio::test]
-async fn sha256_missing_target_uses_zero_revision_cas_and_exact_bytes() {
-    let repo = git::GitFixture::integration(true);
+async fn integrate_missing_target(
+    repo: git::GitFixture,
+) -> (git::GitFixture, LocalGitIntegrationReport) {
     repo.bare(&["update-ref", "-d", "refs/heads/main"]);
     let mut candidate = repo.integration_candidate();
     candidate.binding.target.precondition = TargetPrecondition::Missing;
@@ -478,10 +478,55 @@ async fn sha256_missing_target_uses_zero_revision_cas_and_exact_bytes() {
         .execute(&f.store, WORKER, f.dispatch_request("effect", &id, &lease))
         .await
         .unwrap();
-    assert_eq!(snapshot.report.outcome, IntegrationOutcome::Applied);
+    no_completion(&f).await;
+    (repo, snapshot.report)
+}
+
+#[tokio::test]
+async fn sha256_missing_target_uses_zero_revision_cas_and_exact_bytes() {
+    let mut repo = git::GitFixture::integration(true);
+    // Creating a branch delivers the whole tree, including files inherited from the base.
+    repo.git(&["rm", "--", "README.md"]);
+    repo.git(&[
+        "commit",
+        "-m",
+        "Keep the initial branch within the delivery scope",
+    ]);
+    repo.source = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&[
+        "push",
+        repo.config.repository.to_str().unwrap(),
+        "HEAD:refs/heads/candidate",
+    ]);
+    let (repo, report) = integrate_missing_target(repo).await;
+    assert_eq!(report.outcome, IntegrationOutcome::Applied);
+    assert!(matches!(
+        report.command_outcome,
+        Some(LocalGitAttemptOutcome::Exited { code: 0 })
+    ));
     assert_eq!(repo.bare(&["rev-parse", "refs/heads/main"]), repo.source);
     assert_eq!(repo.source.len(), 64);
-    no_completion(&f).await;
+    assert_eq!(
+        repo.bare(&["show", "refs/heads/main:src/api/result.json"]),
+        integration_fixture::CONTENT
+    );
+}
+
+#[tokio::test]
+async fn sha256_missing_target_rejects_an_inherited_file_outside_scope() {
+    let (repo, report) = integrate_missing_target(git::GitFixture::integration(true)).await;
+    assert_eq!(report.outcome, IntegrationOutcome::Rejected);
+    assert!(matches!(
+        report.command_outcome,
+        Some(LocalGitAttemptOutcome::NotStarted {
+            diagnostic: LocalGitError::DomainRejected
+        })
+    ));
+    assert_eq!(report.out_of_scope_paths, ["README.md"]);
+    assert_eq!(
+        repo.bare(&["for-each-ref", "--format=%(refname)", "refs/heads/main"]),
+        ""
+    );
 }
 
 #[tokio::test]
@@ -1308,11 +1353,11 @@ fn delayed_git(repo: &mut git::GitFixture, apply_first: bool) -> std::path::Path
     } else {
         String::new()
     };
+    // Stall only the write past the normal deadline. Read-only probes keep their full budget.
     let wrapper = repo.root.join("fixed-test-git");
-    std::fs::write(&wrapper, format!("#!/bin/sh\ncase \"$*\" in *'update-ref --no-deref'*)\nprintf x >> {}\n{command}exec sleep 2;; esac\nexec {real} \"$@\"\n", quote(&marker))).unwrap();
+    std::fs::write(&wrapper, format!("#!/bin/sh\ncase \"$*\" in *'update-ref --no-deref'*)\nprintf x >> {}\n{command}exec sleep 10;; esac\nexec {real} \"$@\"\n", quote(&marker))).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     repo.config.git_executable = wrapper;
-    repo.config.command_timeout_ms = 1000;
     marker
 }
 
@@ -1407,7 +1452,6 @@ async fn timeout_after_real_effect_and_restart_recovers_by_query_without_another
 async fn cancelled_future_loses_result_but_durable_attempt_blocks_a_second_launch() {
     let mut repo = git::GitFixture::integration(false);
     let marker = delayed_git(&mut repo, false);
-    repo.config.command_timeout_ms = 3000;
     let candidate = repo.integration_candidate();
     let (repo, f, integrator) = setup_local(repo, candidate).await;
     let (id, lease) = ready(&f).await;

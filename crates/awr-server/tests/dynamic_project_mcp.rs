@@ -939,7 +939,7 @@ async fn dynamic_project_strategy_a_bootstrap_end_to_end() {
     assert_eq!(by_id("W-NEXT")["definition_state"], "enabled");
     assert_eq!(
         by_id("W-ACTIVE")["summary"]["runtime"]["value"],
-        Value::Null
+        "in_progress"
     );
     assert_eq!(by_id("W-HIST")["summary"]["runtime"]["value"], Value::Null);
     assert_eq!(
@@ -983,6 +983,51 @@ async fn dynamic_project_strategy_a_bootstrap_end_to_end() {
         "waiting_dependency",
         "W-NEXT must still wait on active dependency W-ACTIVE"
     );
+
+    assert_eq!(next_by_id("W-ACTIVE")["suggested_action"], "resume");
+    let prepared = mcp_call(
+        &client,
+        "awr_team_query",
+        json!({"protocol_version": 1, "op": "work.prepare", "work_id": "W-ACTIVE"}),
+    )
+    .await;
+    assert_eq!(prepared["data"]["context_complete"], true);
+    assert!(
+        !prepared["data"]["published_contract"]["hard_rules"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let graph = mcp_call(
+        &client,
+        "awr_team_query",
+        json!({"protocol_version": 1, "op": "work.graph", "workstream_id": prepared["workstream_id"]}),
+    )
+    .await;
+    let node = |id: &str| {
+        graph["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["work_id"] == id)
+            .unwrap()
+    };
+    assert_eq!(node("W-HIST")["state"], "archived");
+    assert_eq!(
+        node("W-HIST")["historical_origin"],
+        "personal_completed_baseline_v2"
+    );
+    assert_eq!(node("W-CANCEL")["state"], "cancelled");
+    assert_eq!(
+        node("W-CANCEL")["historical_origin"],
+        "personal_cancelled_baseline"
+    );
+    assert_eq!(
+        node("W-ACTIVE")["historical_dependencies"],
+        json!(["W-HIST"])
+    );
+    assert_eq!(node("W-ACTIVE")["required_dependencies"], json!([]));
 
     let goals = mcp_call(
         &client,
@@ -1049,7 +1094,42 @@ async fn dynamic_project_strategy_a_bootstrap_end_to_end() {
     )
     .unwrap();
     assert!(ledger_text.contains("W-ACTIVE"));
-    assert!(ledger_text.contains("personal_done_baseline"));
+    assert!(ledger_text.contains("personal_completed_baseline_v2"));
+
+    // Acquire actual responsibility using the imported contract before any later sync.
+    let session = mcp_call(
+        &client,
+        "awr_team_command",
+        command_envelope(
+            &prepared,
+            "import-start",
+            "session.start",
+            json!({"conversation_id":"checkout"}),
+        ),
+    )
+    .await;
+    let session = &session["receipt"]["data"];
+    let prepared = mcp_call(
+        &client, "awr_team_query",
+        json!({"protocol_version": 1, "op": "work.prepare", "work_id": "W-ACTIVE", "session_id": session["session_id"]}),
+    ).await;
+    let claim = mcp_call(
+        &client,
+        "awr_team_command",
+        command_envelope(
+            &prepared,
+            "import-claim",
+            "claim.acquire",
+            json!({
+                "session_id": session["session_id"],
+                "expected_session_version": session["session_version"],
+                "expected_work_version": prepared["data"]["runtime"]["work_version"],
+                "ttl_seconds": 300
+            }),
+        ),
+    )
+    .await;
+    assert!(claim["receipt"]["data"]["claim_id"].is_string());
 
     client.cancel().await.unwrap();
     server.abort();

@@ -16,27 +16,27 @@
   text-align: start;
   font: inherit;
   color: inherit;
-  background: var(--craft-surface, #fff);
-  border: 1px solid var(--craft-border, rgba(0, 0, 0, 0.1));
+  background: var(--craft-color-surface);
+  border: 1px solid var(--craft-color-hairline);
   border-radius: 10px;
   cursor: pointer;
   transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
 }
 
 .dep-obs-card:hover {
-  border-color: var(--craft-border-strong, rgba(0, 0, 0, 0.22));
-  background: var(--craft-surface-hover, rgba(0, 0, 0, 0.02));
+  border-color: var(--craft-color-hairline-strong);
+  background: var(--craft-color-raised);
 }
 
 .dep-obs-card:focus-visible {
-  outline: 2px solid var(--craft-accent, #1677ff);
+  outline: 2px solid var(--craft-color-accent);
   outline-offset: 1px;
 }
 
 .dep-obs-card.is-selected {
-  border-color: var(--craft-accent, #1677ff);
-  background: color-mix(in srgb, var(--craft-accent, #1677ff) 6%, var(--craft-surface, #fff));
-  box-shadow: inset 3px 0 0 var(--craft-accent, #1677ff);
+  border-color: var(--craft-color-accent);
+  background: color-mix(in srgb, var(--craft-color-accent) 6%, var(--craft-color-surface));
+  box-shadow: inset 3px 0 0 var(--craft-color-accent);
 }
 
 .dep-obs-card-head {
@@ -51,14 +51,14 @@
   font-size: 14px;
   font-weight: 500;
   line-height: 1.4;
-  color: var(--craft-ink, inherit);
+  color: inherit;
   overflow-wrap: anywhere;
 }
 
 .dep-obs-card-sub {
   font-size: 12.5px;
   line-height: 1.4;
-  color: var(--craft-muted, rgba(0, 0, 0, 0.55));
+  color: var(--craft-color-muted);
   overflow-wrap: anywhere;
 }
 

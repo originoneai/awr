@@ -34,7 +34,7 @@ use url::Url;
 use super::binding::{TeamBinding, binding_file_path, validate_bearer_token};
 use super::client::TeamClient;
 use super::join::{
-    ensure_gitignore_entries, safe_token_stem, write_binding_file, write_credential_file,
+    credential_location, ensure_gitignore_entries, write_binding_file, write_credential_file,
 };
 use super::migrate::{
     MigrateArgs, MigrateStatusFilter, MigrationPlan, build_migration_plan, build_project_url,
@@ -97,7 +97,7 @@ pub struct PushArgs {
     /// Overwrite an existing `.awr/team-binding.json` when auto-binding.
     #[arg(long)]
     pub force_bind: bool,
-    /// Optional deterministic request ID for idempotent bootstrap replay.
+    /// Reuse this ID for retries. Use a new ID for a new sync of previously submitted content.
     #[arg(long)]
     pub request_id: Option<String>,
     /// Write a deterministic read-only provenance bundle to a new or empty directory.
@@ -531,7 +531,7 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
             println!("  Request ID       : {}", request_id);
             println!("  Provenance SHA256: {}", plan.provenance_sha256);
             println!(
-                "  Strategy A map   : {} active (planned={}, ready={}, in_progress={}, blocked={}, draft={}), {} historical done -> archived, {} cancelled, {} goal(s)",
+                "  Strategy A map   : {} active (planned={}, ready={}, in_progress={}, blocked={}, draft={}), {} historical baseline (archived), {} cancelled, {} goal(s)",
                 summary.active_works_count,
                 summary.status_breakdown.planned,
                 summary.status_breakdown.ready,
@@ -670,6 +670,40 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
         Err(other) => return Err(other),
     };
 
+    if receipt["request_id"].as_str() != Some(&request_id) {
+        return Err(CliFailure::invalid_team_response(
+            "Team push receipt does not match the submitted request",
+            200,
+        ));
+    }
+    let replayed = receipt["replayed"]
+        .as_bool()
+        .ok_or_else(|| CliFailure::invalid_team_response("missing Team push replay status", 200))?;
+    let snapshot_id = receipt["snapshot_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| CliFailure::invalid_team_response("missing Team push snapshot", 200))?;
+    // Restoring earlier source content reuses its default request ID. Verify
+    // the active snapshot without resubmitting a write under a new ID.
+    let snapshot_current = if replayed {
+        target
+            .client
+            .query_raw(&json!({
+                "protocol_version": 1, "op": "sources.inspect", "limit": 1
+            }))
+            .ok()
+            .and_then(|response| {
+                response["source_snapshot_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(|id| id == snapshot_id)
+            })
+    } else {
+        None
+    };
+    let next_action = (replayed && snapshot_current != Some(true)).then_some(
+        "To apply your local version again, repeat the push with --sync --apply and a new --request-id. Keep the original ID for retries.",
+    );
     let workstream_id = receipt
         .get("workstream_id")
         .and_then(Value::as_str)
@@ -683,14 +717,9 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
     let mut binding_written = false;
     let binding_path = binding_file_path(&root);
     if !args.no_bind && (!binding_path.is_file() || args.force_bind) {
-        let credential_rel = format!(
-            ".awr/team/{}.token",
-            safe_token_stem(owner_person_id.as_deref().unwrap_or("owner"))
-        );
-        let credential_path = root.join(&credential_rel);
         let mcp_url = format!("{base_trimmed}/v1/projects/{}/mcp", target.project_key);
         let web_url = format!("{base_trimmed}/workbench?scope={}", target.project_key);
-        let binding = TeamBinding {
+        let mut binding = TeamBinding {
             version: Some(1),
             authority_mode: "team_server".into(),
             project_id: created_project_id.clone(),
@@ -700,12 +729,14 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
             web_url: Some(web_url),
             actor_id: owner_person_id.clone(),
             client_id: None,
-            credential_file: credential_rel,
+            credential_file: String::new(),
             workstream_id: workstream_id.clone(),
             personal_history_revision: None,
         };
+        let local_path = binding_path.strip_prefix(&root).unwrap_or(&binding_path);
+        binding.credential_file = credential_location(local_path, &binding)?;
         binding.validate()?;
-        write_credential_file(&credential_path, &target.token)?;
+        write_credential_file(&root.join(&binding.credential_file), &target.token)?;
         write_binding_file(&binding_path, &binding)?;
         let _ = awr_store::LocalCompanionStore::open(&root)?;
         let _ = ensure_gitignore_entries(&root)?;
@@ -717,7 +748,10 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
         "ok": true,
         "mode": if args.sync { "sync" } else { "apply" },
         "sync": args.sync,
-        "applied": true,
+        "applied": !replayed,
+        "replayed": replayed,
+        "snapshot_current": snapshot_current,
+        "next_action": next_action,
         "project_created": project_created,
         "binding_written": binding_written,
         "target_project_key": target.project_key,
@@ -728,6 +762,22 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
 
     if json_output {
         println!("{output}");
+    } else if replayed {
+        println!(
+            "Replayed the previous receipt for Team project '{}'. No new changes were applied to Team.",
+            target.project_key
+        );
+        println!(
+            "  Original snapshot: {snapshot_id} ({})",
+            match snapshot_current {
+                Some(true) => "still active",
+                Some(false) => "Team now uses a different snapshot",
+                None => "could not verify the current Team snapshot",
+            }
+        );
+        if let Some(action) = next_action {
+            println!("  Next: {action}");
+        }
     } else {
         println!(
             "{} Team project '{}' (Strategy A)",
@@ -750,10 +800,10 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
         );
         println!(
             "  Snapshot         : {} (rev {}, epoch {}, replayed={})",
-            receipt["snapshot_id"].as_str().unwrap_or("-"),
+            snapshot_id,
             receipt["project_revision"].as_str().unwrap_or("-"),
             receipt["authority_epoch"].as_str().unwrap_or("-"),
-            receipt["replayed"].as_bool().unwrap_or(false),
+            replayed,
         );
         if args.sync {
             let skipped = receipt["skipped_live_team_works"]
@@ -784,6 +834,8 @@ pub fn run(project_root: &Path, args: &PushArgs, json_output: bool) -> CliResult
         if let Some(owner) = owner_person_id.as_deref() {
             println!("  Default owner    : {}", owner);
         }
+    }
+    if !json_output {
         println!(
             "  Local binding    : {}",
             if binding_written {
@@ -937,7 +989,7 @@ adapter = "yaml-ledger-v1"
                         "200 OK",
                         json!({
                             "protocol_version": 1,
-                            "request_id": "req-1",
+                            "request_id": captured.last().unwrap().1["request_id"],
                             "replayed": false,
                             "snapshot_id": "snap-1",
                             "authority_epoch": "2",
@@ -972,6 +1024,9 @@ adapter = "yaml-ledger-v1"
     fn push_apply_creates_project_bootstraps_strategy_a_and_binds_workspace() {
         let dir = std::env::temp_dir().join(format!("awr-team-push-{}", awr_core::Id::new()));
         write_personal_fixture(&dir);
+        let existing = dir.join(".awr/team/owner-human.token");
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, "other-project").unwrap();
         let (base_url, handle) = spawn_mock_team_server(false);
 
         let env_name = format!("AWR_TEST_PUSH_TOKEN_{}", awr_core::Id::new());
@@ -1019,7 +1074,22 @@ adapter = "yaml-ledger-v1"
         assert_eq!(captured[1].1["goals"].as_array().unwrap().len(), 1);
         assert_eq!(captured[1].1["goals"][0]["key"], "G-1");
         assert!(dir.join(".awr/team-binding.json").is_file());
-        assert!(dir.join(".awr/team/owner-human.token").is_file());
+        let binding = super::super::binding::load_project_binding(&dir)
+            .unwrap()
+            .unwrap();
+        let path = Path::new(".awr").join("team-binding.json");
+        assert_eq!(
+            binding.credential_file,
+            credential_location(&path, &binding).unwrap()
+        );
+        assert!(dir.join(&binding.credential_file).is_file());
+        assert_eq!(fs::read_to_string(existing).unwrap(), "other-project");
+        let mut other = binding.clone();
+        other.mcp_url = other.mcp_url.replace("/local-demo/", "/other-project/");
+        assert_ne!(
+            binding.credential_file,
+            credential_location(&path, &other).unwrap()
+        );
         let gitignore = fs::read_to_string(dir.join(".gitignore")).unwrap();
         assert!(gitignore.contains(".awr/team-binding.json"));
         let _ = fs::remove_dir_all(&dir);
@@ -1110,8 +1180,7 @@ adapter = "yaml-ledger-v1"
 
     #[test]
     fn push_sync_apply_posts_to_sync_personal_endpoint() {
-        let dir =
-            std::env::temp_dir().join(format!("awr-team-push-sync-{}", awr_core::Id::new()));
+        let dir = std::env::temp_dir().join(format!("awr-team-push-sync-{}", awr_core::Id::new()));
         write_personal_fixture(&dir);
         let (base_url, handle) = spawn_mock_team_server(true);
 

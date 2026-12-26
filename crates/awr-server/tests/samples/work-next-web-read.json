@@ -1,5 +1,9 @@
 {
   "data": {
+    "coverage": {
+      "items_complete": true,
+      "resume_complete": true
+    },
     "execution_authorized": false,
     "identity": {
       "actor_id": "mcp-human",
@@ -14,11 +18,17 @@
       ],
       "person_display_name": "MCP member",
       "person_id": "mcp-human",
-      "role": "developer"
+      "project_actions": [
+        "work.read"
+      ],
+      "project_id": "reader-project",
+      "role": "developer",
+      "tenant_id": "reader-tenant"
     },
     "items": [
       {
         "definition_state": "enabled",
+        "dependency_blocked": false,
         "navigation": "observe",
         "next_query": {
           "op": "work.observe",
@@ -43,12 +53,14 @@
           "work_item_id": "a"
         },
         "state": null,
+        "suggested_action": "observe",
         "title": "a",
         "work_id": "a",
         "workstream_id": "00000000000000000000000001"
       },
       {
         "definition_state": "enabled",
+        "dependency_blocked": true,
         "navigation": "waiting_dependency",
         "next_query": {
           "op": "work.prepare",
@@ -73,13 +85,15 @@
           "work_item_id": "c"
         },
         "state": null,
+        "suggested_action": "waiting_dependency",
         "title": "c",
         "work_id": "c",
         "workstream_id": "00000000000000000000000001"
       }
     ],
-    "next_action": "Follow current guidance for the listed own sessions first; otherwise follow the selected item's next_query. Stop automatic navigation on inspect_only until recheck_on changes. Candidates have enabled definitions; consume work.prepare before session/claim/execution admission. Navigation is advisory, not a reservation or dependency acceptance.",
+    "next_action": "Check work.inbox and observe your listed sessions first. Compare pages before choosing work or concluding none is available. Prefer resume, then accept_assignment, then try_claim. Follow next_query for current guidance. Only try_claim suggests an open task. A prepare result never reserves it. Consume complete work.prepare and recheck admission before any authorized write. Stop automatic navigation on inspect_only until recheck_on changes.",
     "next_cursor": null,
+    "page_recommendation": null,
     "recheck_on": [
       "progress",
       "wait_resolved",

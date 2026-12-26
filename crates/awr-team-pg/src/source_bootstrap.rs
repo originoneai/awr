@@ -41,7 +41,7 @@ use crate::project_registry::{
     validate_managed_sources_root, validate_path_segment, write_ledger_file_atomic,
 };
 use crate::tx::{bind_workstream_scope, lock_active_project, new_id};
-use crate::workstream_auth::authenticate;
+use crate::workstream_auth::{ReaderAuthority, authenticate_writer};
 
 const MAX_REQUEST_ID_LEN: usize = 128;
 
@@ -326,6 +326,86 @@ async fn inherit_workstream_grants(
     Ok(())
 }
 
+async fn personal_writer(
+    tx: &tokio_postgres::Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    bearer: &str,
+) -> PgResult<ReaderAuthority> {
+    bind_workstream_scope(tx, tenant_id, project_id).await?;
+    // Projection installation updates the mode row. Lock it before the project
+    // so concurrent writers cannot deadlock upgrading a shared admission lock.
+    tx.query_opt(
+        "SELECT enabled FROM awr_team.workstream_modes
+         WHERE tenant_id=$1 AND project_id=$2 FOR UPDATE",
+        &[&tenant_id, &project_id],
+    )
+    .await?
+    .ok_or(PgError::Forbidden)?;
+    let mut auth = authenticate_writer(tx, tenant_id, project_id, bearer).await?;
+    if !matches!(auth.actor_kind.as_str(), "human" | "system") {
+        return Err(PgError::Forbidden);
+    }
+    crate::delegation_auth::authorize_project_action(
+        tx,
+        &mut auth,
+        project_id,
+        awr_team::Action::AccessManageProject,
+    )
+    .await?;
+    lock_active_project(tx, tenant_id, project_id).await?;
+    Ok(auth)
+}
+
+// Called under the project writer lock. The activation event and snapshot are
+// committed together. Use the first activation even if older servers accepted
+// the same request again after another sync. Only fetch that snapshot's receipt.
+async fn personal_replay<T: serde::de::DeserializeOwned>(
+    tx: &tokio_postgres::Transaction<'_>,
+    tenant_id: &str,
+    project_id: &str,
+    operation: &str,
+    request_id: &str,
+    payload_digest: &str,
+) -> PgResult<Option<T>> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT s.source_ref_json->>($3::text || '_payload_digest'),
+                    s.source_ref_json->($3::text || '_receipt'),
+                    s.id, e.project_revision::text
+             FROM (
+                 SELECT project_revision, payload_json->>'snapshot_id' AS snapshot_id
+                 FROM awr_team.events
+                 WHERE tenant_id=$1 AND project_id=$2 AND event_type='source.activated'
+                   AND payload_json->>($3::text || '_request_id')=$4
+                 ORDER BY project_revision, event_index LIMIT 1
+             ) e
+             LEFT JOIN awr_team.source_snapshots s
+               ON s.tenant_id=$1 AND s.project_id=$2 AND s.id=e.snapshot_id
+              AND s.source_ref_json->>($3::text || '_request_id')=$4",
+            &[&tenant_id, &project_id, &operation, &request_id],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let saved = row
+        .get::<_, Option<Value>>(1)
+        .ok_or_else(|| PgError::Protocol(format!("stored {operation} receipt missing")))?;
+    if row.get::<_, Option<String>>(0).as_deref() != Some(payload_digest) {
+        return Err(PgError::IdempotencyConflict);
+    }
+    if saved["request_id"] != request_id
+        || saved["snapshot_id"] != row.get::<_, &str>(2)
+        || saved["project_revision"] != row.get::<_, &str>(3)
+    {
+        return Err(PgError::SourceDivergence);
+    }
+    serde_json::from_value(saved)
+        .map(Some)
+        .map_err(|e| PgError::Protocol(e.to_string()))
+}
+
 impl SourceStore {
     /// Atomically populate and activate an initial Team snapshot from Personal AWR
     /// goals and works under Strategy A. Refuses non-empty projects unless replaying
@@ -346,20 +426,22 @@ impl SourceStore {
         crate::check_schema(&client).await?;
         let tx = client.transaction().await?;
 
-        let mut auth = authenticate(&tx, tenant_id, project_id, bearer).await?;
-        if !matches!(auth.actor_kind.as_str(), "human" | "system") {
-            return Err(PgError::Forbidden);
-        }
-        crate::delegation_auth::authorize_project_action(
-            &tx,
-            &mut auth,
-            project_id,
-            awr_team::Action::AccessManageProject,
-        )
-        .await?;
+        let auth = personal_writer(&tx, tenant_id, project_id, bearer).await?;
 
-        bind_workstream_scope(&tx, tenant_id, project_id).await?;
-        lock_active_project(&tx, tenant_id, project_id).await?;
+        if let Some(mut receipt) = personal_replay::<BootstrapProjectReceipt>(
+            &tx,
+            tenant_id,
+            project_id,
+            "bootstrap",
+            &request_id,
+            &payload_digest,
+        )
+        .await?
+        {
+            receipt.replayed = true;
+            tx.commit().await?;
+            return Ok(receipt);
+        }
 
         let project_row = tx
             .query_opt(
@@ -387,30 +469,6 @@ impl SourceStore {
             .await?
             .ok_or_else(|| PgError::Protocol("active snapshot record not found".into()))?;
         let prev_source_ref: Value = snap_row.get(0);
-
-        // Idempotent replay check before the empty-project gate.
-        if let Some(prev_req_id) = prev_source_ref
-            .get("bootstrap_request_id")
-            .and_then(Value::as_str)
-        {
-            if prev_req_id == request_id {
-                let prev_digest = prev_source_ref
-                    .get("bootstrap_payload_digest")
-                    .and_then(Value::as_str);
-                if prev_digest != Some(payload_digest.as_str()) {
-                    return Err(PgError::IdempotencyConflict);
-                }
-                let saved = prev_source_ref
-                    .get("bootstrap_receipt")
-                    .cloned()
-                    .ok_or_else(|| PgError::Protocol("stored bootstrap receipt missing".into()))?;
-                let mut receipt: BootstrapProjectReceipt =
-                    serde_json::from_value(saved).map_err(|e| PgError::Protocol(e.to_string()))?;
-                receipt.replayed = true;
-                tx.commit().await?;
-                return Ok(receipt);
-            }
-        }
 
         // Fail-closed: bootstrap only applies to a fresh empty project (0 active contracts).
         let existing_contracts: i64 = tx
@@ -619,8 +677,14 @@ impl SourceStore {
         projection
             .install(&tx, tenant_id, project_id, &snapshot_id)
             .await?;
-        inherit_workstream_grants(&tx, tenant_id, project_id, &base_default_ws_id, &created_ws_ids)
-            .await?;
+        inherit_workstream_grants(
+            &tx,
+            tenant_id,
+            project_id,
+            &base_default_ws_id,
+            &created_ws_ids,
+        )
+        .await?;
 
         // Seed truthful initial Team runtime states (`planned`/`ready`/`in_progress`/`blocked`)
         // from Personal status without forging active claims, sessions, or completion receipts.
@@ -735,20 +799,22 @@ impl SourceStore {
         crate::check_schema(&client).await?;
         let tx = client.transaction().await?;
 
-        let mut auth = authenticate(&tx, tenant_id, project_id, bearer).await?;
-        if !matches!(auth.actor_kind.as_str(), "human" | "system") {
-            return Err(PgError::Forbidden);
-        }
-        crate::delegation_auth::authorize_project_action(
-            &tx,
-            &mut auth,
-            project_id,
-            awr_team::Action::AccessManageProject,
-        )
-        .await?;
+        let auth = personal_writer(&tx, tenant_id, project_id, bearer).await?;
 
-        bind_workstream_scope(&tx, tenant_id, project_id).await?;
-        lock_active_project(&tx, tenant_id, project_id).await?;
+        if let Some(mut receipt) = personal_replay::<SyncPersonalReceipt>(
+            &tx,
+            tenant_id,
+            project_id,
+            "sync",
+            &request_id,
+            &payload_digest,
+        )
+        .await?
+        {
+            receipt.replayed = true;
+            tx.commit().await?;
+            return Ok(receipt);
+        }
 
         let project_row = tx
             .query_opt(
@@ -776,30 +842,6 @@ impl SourceStore {
             .await?
             .ok_or_else(|| PgError::Protocol("active snapshot record not found".into()))?;
         let prev_source_ref: Value = snap_row.get(0);
-
-        // Idempotent replay check.
-        if let Some(prev_req_id) = prev_source_ref
-            .get("sync_request_id")
-            .and_then(Value::as_str)
-        {
-            if prev_req_id == request_id {
-                let prev_digest = prev_source_ref
-                    .get("sync_payload_digest")
-                    .and_then(Value::as_str);
-                if prev_digest != Some(payload_digest.as_str()) {
-                    return Err(PgError::IdempotencyConflict);
-                }
-                let saved = prev_source_ref
-                    .get("sync_receipt")
-                    .cloned()
-                    .ok_or_else(|| PgError::Protocol("stored sync receipt missing".into()))?;
-                let mut receipt: SyncPersonalReceipt =
-                    serde_json::from_value(saved).map_err(|e| PgError::Protocol(e.to_string()))?;
-                receipt.replayed = true;
-                tx.commit().await?;
-                return Ok(receipt);
-            }
-        }
 
         let catalog_row = tx
             .query_opt(
@@ -913,6 +955,9 @@ impl SourceStore {
             item.insert("definition_state".into(), Value::String(def_state));
             if let Some(acc) = contract_json.get("acceptance").and_then(Value::as_array) {
                 item.insert("acceptance".into(), Value::Array(acc.clone()));
+            }
+            if let Some(rules) = contract_json.get("hard_rules").and_then(Value::as_array) {
+                item.insert("hard_rules".into(), Value::Array(rules.clone()));
             }
             if let Some(deps) = contract_json
                 .get("required_dependencies")
@@ -1184,8 +1229,14 @@ impl SourceStore {
         projection
             .install(&tx, tenant_id, project_id, &snapshot_id)
             .await?;
-        inherit_workstream_grants(&tx, tenant_id, project_id, &base_default_ws_id, &created_ws_ids)
-            .await?;
+        inherit_workstream_grants(
+            &tx,
+            tenant_id,
+            project_id,
+            &base_default_ws_id,
+            &created_ws_ids,
+        )
+        .await?;
 
         // Synchronize work_runtime states for all non-live Personal works.
         for target in &rendered.runtime_targets {

@@ -421,10 +421,12 @@ Missing or mismatched original proof cannot become an unchanged equality result.
 
 An unchanged unknown query publishes no inspection, fact or confirmation, even
 after reconstruction. Missing/corrupt proof requires a fresh reserved observation
-without overwriting its archive. If PG confirms an abandoned observation lease
-expired, at most one fresh observation reservation is attempted per call. This
-never renews an execution permit. A superseded fact can settle only its original
-historical intent and cannot accept a current replacement candidate.
+without overwriting its archive. A call may reserve one fresh observation when
+PostgreSQL confirms that the lease expired or a concurrent inspection superseded
+the recorded observation for the same current selection. This never renews an
+execution permit. An open wait or invalid evidence prevents confirmation and
+keeps the write guard in place. A historical result cannot accept a replacement
+candidate.
 
 ## Validation boundary
 

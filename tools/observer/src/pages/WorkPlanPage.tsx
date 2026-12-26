@@ -665,6 +665,11 @@ export function WorkPlanPage({ project }: { project: string }) {
             {t('projectOverview.modelCoverageUnread', { parts: partNames(derived.coverage.modelUnreadParts, t) })}
           </div>
         ) : null}
+        {derived.coverage.modelRestrictedParts.length > 0 ? (
+          <div data-testid="work-plan-coverage-model-restricted">
+            {t('projectOverview.modelCoverageRestricted', { parts: partNames(derived.coverage.modelRestrictedParts, t) })}
+          </div>
+        ) : null}
       </footer>
     </div>
   );

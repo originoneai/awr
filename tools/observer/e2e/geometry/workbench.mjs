@@ -48,7 +48,10 @@ export async function workbenchQueue(page) {
   checkWorkbenchGeometry(await workbenchGeometry(page), page.viewportSize().width);
   assert.equal(await page.locator('.obs-kpi, .obs-todo-rail, .obs-workbench-instrument').count(), 0);
   assert.deepEqual(await page.locator('.obs-today-group .obs-section-title').allInnerTexts(),
-    ['等我决定', '可以继续', '还在等待']);
+    ['最优先处理', '等我决定', '可以继续', '还在等待']);
+  const priority = page.getByTestId('workbench-top-priority');
+  assert.equal(await priority.getAttribute('data-priority-reason'), 'urgent_decision');
+  assert.equal(await priority.getByTestId('workbench-top-priority-reason').innerText(), '需立即决定');
   assert.deepEqual(await page.locator('.obs-today-row h3').allInnerTexts(), [
     '空状态要不要显示引导文案', '读多写少的查询接口先加缓存层', '导出按钮的权限判断', '订单页面联调', '导出功能',
   ], 'decisions come first, with one row for each deliverable');
@@ -89,13 +92,14 @@ export async function recordCanonicalWorkbench(page) {
   assert.deepEqual(switcherHeights, page.viewportSize().width < 900 ? [44, 44] : [28, 28]);
   const sectionCounts = await page.locator('.obs-today-group').evaluateAll((groups) =>
     groups.map((group) => group.querySelectorAll('.obs-today-row').length));
-  assert.deepEqual(sectionCounts, [2, 1, 2], 'decision, continuation and waiting counts');
+  assert.deepEqual(sectionCounts, [1, 1, 1, 2], 'top priority, remaining decision, continuation and waiting counts');
   assert.deepEqual(await page.locator('.obs-today-gaps li').evaluateAll((rows) => rows.map((row) => {
     const copy = row.cloneNode(true);
     copy.querySelector('.obs-today-age')?.remove();
     return copy.textContent;
   })), [
-    '接口第 3 版：提交与错误反馈 · 通过复核的版本 · 由陈宇提供', '确认导出字段 · 等甲方答复',
+    '接口第 3 版：提交与错误反馈 · 通过复核的版本 · 由陈宇提供 · 完成后会提醒你',
+    '确认导出字段 · 等甲方答复 · 对方回复后会提醒你',
   ]);
   const response = await page.request
     .get(new URL('/api/team/overview-model?project=P-001', page.url()).href);

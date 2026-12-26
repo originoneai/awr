@@ -109,12 +109,14 @@ test('the work and the question stack at narrow widths and never clip or scroll 
 
 test('the keyboard opens the exact question and returns to the scoped list with its original destinations', async ({ page }) => {
   const frame = page.getByTestId('workbench-frame');
-  await expect(frame.locator('h2')).toHaveText(['等我决定', '可以继续', '还在等待']);
+  await expect(frame.locator('h2')).toHaveText(['最优先处理', '等我决定', '可以继续', '还在等待']);
   await expect(frame.locator('h3')).toHaveText(['空状态要不要显示引导文案', '读多写少的查询接口先加缓存层', '导出按钮的权限判断', '订单页面联调', '导出功能']);
   await expect(frame.locator('table, .obs-kpis, .obs-todo-rail, textarea')).toHaveCount(0);
   await expect(frame.locator('.obs-today-scope a[href="/projects/P-001"]')).toHaveCount(1);
   await expect(frame.getByRole('link', { name: '所有项目' })).toHaveAttribute('href', '/workbench');
-  const decision = frame.locator('.obs-today-decide .obs-today-action a').first();
+  const priority = frame.getByTestId('workbench-top-priority');
+  await expect(priority.getByTestId('workbench-top-priority-reason')).toHaveText('需立即决定');
+  const decision = priority.locator('.obs-today-action a');
   await expect(decision).toHaveAccessibleName(/空状态检查.*空状态要不要显示引导文案/);
   await expect(decision).toHaveAttribute('href', '/inbox?scope=P-001&item=Q-001&kind=decision');
   await decision.focus();
@@ -154,7 +156,8 @@ test('only complete reads can announce that the selected project has no work for
   await page.goto('/workbench');
   await expect(frame.getByTestId('workbench-partial')).toContainText('部分项目已无法查看');
   await expect(frame).toHaveAttribute('data-state', 'partial');
-  await expect(frame.locator('.obs-today-decide h3').first()).toHaveText('空状态要不要显示引导文案');
+  await expect(frame.getByTestId('workbench-top-priority').locator('h3')).toHaveText('空状态要不要显示引导文案');
+  await expect(frame.locator('.obs-today-decide h3')).toHaveText(['读多写少的查询接口先加缓存层']);
   await expect(frame.getByTestId('obs-empty-state')).toHaveCount(0);
 });
 

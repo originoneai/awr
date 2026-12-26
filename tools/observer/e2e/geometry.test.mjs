@@ -88,7 +88,7 @@ function validProjectsMetric(compact = false) {
     search: true,
     count: '3',
     rows: 3,
-    headers: compact ? ['项目'] : ['项目', '进展摘要', '上次报告'],
+    headers: compact ? ['项目'] : ['项目', '进展摘要', '任务进度', '上次报告'],
     freshness: true,
   };
 }
@@ -371,6 +371,10 @@ test('projects geometry check passes on valid metrics and catches 1-unit mutatio
   assert.deepEqual(checkProjectsGeometry({ variant: 'restricted', forbidden: true, rows: 0 }, false), []);
   assert.match(checkProjectsGeometry({ variant: 'restricted', forbidden: true, rows: 1 }, false)[0], /restricted projects/);
   assert.match(checkProjectsGeometry({ ...validProjectsMetric(), lead: null }, false)[0], /got undefined/);
+
+  const missingProgress = validProjectsMetric(false);
+  missingProgress.headers = ['项目', '进展摘要', '上次报告'];
+  assert.match(checkProjectsGeometry(missingProgress, false)[0], /project table headings differ/);
 
   const badTableHead = validProjectsMetric(false);
   badTableHead.tableHead.height = 41;

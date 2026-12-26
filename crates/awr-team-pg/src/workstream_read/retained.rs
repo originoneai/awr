@@ -106,7 +106,10 @@ fn legacy_goal_matches_ref(entry_key: &str, goal_ref: &str) -> bool {
     false
 }
 
-fn extract_markdown_goal_titles(files: &[Value], goals: &BTreeSet<String>) -> BTreeMap<String, String> {
+fn extract_markdown_goal_titles(
+    files: &[Value],
+    goals: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
     let Ok(restored) = crate::source::files_from_ref(&json!({"files": files})) else {
         return result;
@@ -202,13 +205,11 @@ pub(super) async fn legacy_personal_goals(
         if entry.get("active").and_then(Value::as_i64) == Some(0) {
             continue;
         }
-        let payload_obj: Option<Value> = entry
-            .get("payload_json")
-            .and_then(|v| match v {
-                Value::String(s) => serde_json::from_str(s).ok(),
-                Value::Object(_) => Some(v.clone()),
-                _ => None,
-            });
+        let payload_obj: Option<Value> = entry.get("payload_json").and_then(|v| match v {
+            Value::String(s) => serde_json::from_str(s).ok(),
+            Value::Object(_) => Some(v.clone()),
+            _ => None,
+        });
         let raw_key = entry
             .get("external_key")
             .and_then(Value::as_str)
@@ -357,7 +358,9 @@ pub(super) async fn goal_titles(
                     continue;
                 };
                 for key in ["id", "external_key"] {
-                    if let Some(entry_key) = entry[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(entry_key) =
+                        entry[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+                    {
                         for requested in goals {
                             if legacy_goal_matches_ref(entry_key, requested) {
                                 result

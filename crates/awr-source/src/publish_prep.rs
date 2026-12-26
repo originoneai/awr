@@ -279,6 +279,39 @@ pub fn render_initial_workstream_ledger(catalog: &WorkstreamCatalog) -> Result<V
 const DEFAULT_BOOTSTRAP_ACCEPTANCE: &str =
     "Confirm deliverable satisfies the task scope and passes verification.";
 
+const PERSONAL_TRANSFER_RULE: &str = "Verify the published acceptance criteria before claiming Team completion. Imported Personal records alone cannot establish Team acceptance.";
+
+/// Earlier imports also tagged unfinished archived work as personal_done_baseline.
+/// Only this unambiguous marker can restore an archived Personal completion.
+pub const PERSONAL_COMPLETED_ORIGIN: &str = "personal_completed_baseline_v2";
+
+fn set_personal_transfer_policy(
+    item: &mut serde_json::Map<String, Value>,
+    work: &BootstrapWorkSpec,
+    mapping: PersonalTeamStatusMapping,
+    previous: Option<&Value>,
+) {
+    // Respect Team edits, including an explicit empty list that blocks preparation.
+    if let Some(rules) = previous.and_then(|prior| prior.get("hard_rules")) {
+        item.insert("hard_rules".into(), rules.clone());
+    } else if !mapping.is_historical {
+        item.insert(
+            "hard_rules".into(),
+            serde_json::json!([PERSONAL_TRANSFER_RULE]),
+        );
+    }
+    if mapping.is_historical {
+        let origin = if mapping.definition_state == "cancelled" {
+            "personal_cancelled_baseline"
+        } else if work.personal_status.trim().eq_ignore_ascii_case("archived") {
+            "personal_archived_baseline"
+        } else {
+            PERSONAL_COMPLETED_ORIGIN
+        };
+        item.insert("historical_origin".into(), Value::String(origin.into()));
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BootstrapGoalSpec {
@@ -946,16 +979,7 @@ pub fn render_bootstrap_workstream_ledger(
                 Value::Array(paths.into_iter().map(Value::String).collect()),
             );
         }
-        if is_historical {
-            item.insert(
-                "historical_origin".into(),
-                Value::String(if definition_state == "archived" {
-                    "personal_done_baseline".into()
-                } else {
-                    "personal_cancelled_baseline".into()
-                }),
-            );
-        }
+        set_personal_transfer_policy(&mut item, work, mapping, None);
         if !resolved_deps.is_empty() {
             item.insert(
                 "resolved_historical_dependencies".into(),
@@ -1379,7 +1403,11 @@ pub fn render_personal_sync_workstream_ledger(
             .and_then(|k| catalog_ws_by_key.get(k))
             .cloned();
         let ws_key = match (existing_workstreams.get(key), requested_ws) {
-            (Some(existing), Some(req)) if existing == &target_ws_key && catalog.workstreams.len() > 1 => req,
+            (Some(existing), Some(req))
+                if existing == &target_ws_key && catalog.workstreams.len() > 1 =>
+            {
+                req
+            }
             (Some(existing), _) => existing.clone(),
             (None, Some(req)) => req,
             (None, None) => target_ws_key.clone(),
@@ -1421,16 +1449,7 @@ pub fn render_personal_sync_workstream_ledger(
                 Value::Array(paths.into_iter().map(Value::String).collect()),
             );
         }
-        if is_historical {
-            item.insert(
-                "historical_origin".into(),
-                Value::String(if definition_state == "archived" {
-                    "personal_done_baseline".into()
-                } else {
-                    "personal_cancelled_baseline".into()
-                }),
-            );
-        }
+        set_personal_transfer_policy(&mut item, work, mapping, prev_works_by_id.get(key));
         if !resolved_deps.is_empty() {
             item.insert(
                 "resolved_historical_dependencies".into(),
@@ -3439,6 +3458,7 @@ mod tests {
             .unwrap();
         assert!(active.contract.required_dependencies.is_empty());
         assert_eq!(active.contract.acceptance.len(), 1);
+        assert_eq!(active.contract.hard_rules, [PERSONAL_TRANSFER_RULE]);
 
         let next = bundle
             .contracts
@@ -3446,6 +3466,16 @@ mod tests {
             .find(|c| c.contract.external_key == "W-NEXT")
             .unwrap();
         assert_eq!(next.contract.required_dependencies, vec!["W-ACTIVE"]);
+
+        let mut retired = works[0].clone();
+        retired.personal_status = "archived".into();
+        let retired =
+            render_bootstrap_workstream_ledger(&catalog, Some("main"), &goals, &[retired]).unwrap();
+        let history = parse_workstream_ledger_history(&retired.ledger_bytes).unwrap();
+        assert_eq!(
+            history["W-DONE"].historical_origin.as_deref(),
+            Some("personal_archived_baseline")
+        );
 
         let defs_bytes = pkg
             .files
@@ -3638,12 +3668,15 @@ mod tests {
         ];
 
         let protected = BTreeSet::from(["W-LIVE".to_string()]);
+        let mut previous: Value = serde_yaml_ng::from_slice(&initial.ledger_bytes).unwrap();
+        previous["work_items"][0]["hard_rules"] = serde_json::json!(["Preserve audit records"]);
+        let previous = serde_yaml_ng::to_string(&previous).unwrap();
         let synced = render_personal_sync_workstream_ledger(
             &catalog,
             Some("main"),
-            Some(&initial.ledger_bytes),
+            Some(previous.as_bytes()),
             &BTreeMap::new(),
-            &[],
+            &[json!({"id":"W-3","hard_rules":[]})],
             &BTreeMap::new(),
             &protected,
             &[BootstrapGoalSpec {
@@ -3656,8 +3689,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(synced.added_works_count, 2); // W-2, W-3
-        assert_eq!(synced.updated_works_count, 1); // W-1
+        assert_eq!(synced.added_works_count, 1); // W-2
+        assert_eq!(synced.updated_works_count, 2); // W-1, W-3
         assert_eq!(synced.preserved_team_works_count, 1); // W-TEAM-ONLY
         assert_eq!(synced.skipped_live_team_works, vec!["W-LIVE"]);
         assert_eq!(synced.resolved_historical_dependencies, 1); // W-2 -> W-1 (now archived)
@@ -3666,16 +3699,31 @@ mod tests {
         assert_eq!(synced.status_breakdown.blocked, 1);
         assert_eq!(synced.status_breakdown.archived, 1);
 
-        let loc = SoleSourceLocation::server_directory(Path::new("/sync-test"), "ledger.yaml")
-            .unwrap();
+        let root = std::env::temp_dir().join(format!("awr-sync-test-{}", Id::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        let loc = SoleSourceLocation::server_directory(&root, "ledger.yaml").unwrap();
         let pkg = prepare_publish_from_ledger_bytes(
             &loc,
-            Path::new("/sync-test"),
+            &root,
             &synced.ledger_bytes,
             "proj-sync",
             &PublishPrepOptions::default(),
         )
         .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let bundle = pkg.bundle().unwrap();
+        let rules = |id: &str| {
+            &bundle
+                .contracts
+                .iter()
+                .find(|c| c.contract.external_key == id)
+                .unwrap()
+                .contract
+                .hard_rules
+        };
+        assert_eq!(rules("W-1"), &["Preserve audit records"]);
+        assert_eq!(rules("W-2"), &[PERSONAL_TRANSFER_RULE]);
+        assert!(rules("W-3").is_empty());
         let defs_bytes = pkg
             .files
             .iter()

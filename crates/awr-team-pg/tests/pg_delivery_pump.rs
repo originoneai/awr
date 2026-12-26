@@ -113,10 +113,7 @@ fn observation(f: &Fixture, reserved: &Value, event: &str) -> IngestDeliveryFact
 #[tokio::test]
 async fn pending_publication_defers_new_observations_but_preserves_replays_and_other_work() {
     let f = setup_publisher().await;
-    f.admin.execute("INSERT INTO awr_team.sessions(tenant_id,project_id,id,scope_id,work_id,actor_id,client_id,conversation_id,state,workstream_id,ownership_version)
-        VALUES($1,$2,'session-d','main','d','agent','cli-a','conversation-d','active',$3,1)",
-        &[&TENANT,&PROJECT,&f.set.workstream_id.to_string()]).await.unwrap();
-    let other = select(&f.reads, &f.store, "d", "session-d").await;
+    let other = f.select_parallel("d", "conversation-d").await;
     let source = take(&f, &intent(&f, "source").await, "claim", "worker-a").await;
     f.store
         .prepare_sync_source(TENANT, PROJECT, A, &source, 60)

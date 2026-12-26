@@ -1608,6 +1608,42 @@ async fn changed_selection_preserves_original_review_content_but_blocks_approval
 }
 
 #[tokio::test]
+async fn evidence_inspection_checks_the_requested_report_even_when_a_newer_one_is_current() {
+    let (_guard, admin, db, reads) = setup().await;
+    seed_review_actors(&admin).await;
+    let delivery = connector(&admin, &db, &reads, "configure", "0", true).await;
+    let mut selection = select(&admin, &reads, &delivery).await;
+    let original = selection.candidate.binding.digest().unwrap();
+    evidence(&reads, "original-code", CODE, Some(&original)).await;
+    let old = evidence(&reads, "original-report", REPORT, Some(&original)).await;
+    selection.request_id = "replace".into();
+    selection.expected_selected_digest = Some(original);
+    selection.candidate.binding.candidate_version = "2".into();
+    selection.read_set = read_set(&prepare(&reads, A, "a").await);
+    let current = selection.candidate.binding.digest().unwrap();
+    delivery
+        .select_candidate(TENANT, PROJECT, A, selection)
+        .await
+        .unwrap();
+    evidence(&reads, "new-code", CODE, Some(&current)).await;
+    let latest = evidence(&reads, "new-report", REPORT, Some(&current)).await;
+    let before = rework_business_snapshot(&admin).await;
+    for (report, is_current) in [(&old, false), (&latest, true)] {
+        let mut q = query("evidence.inspect");
+        q.work_id = Some("a".into());
+        q.evidence_id = Some(report["evidence_id"].as_str().unwrap().into());
+        let inspection = reads.query(TENANT, PROJECT, A, q).await.unwrap();
+        let evidence = &inspection["data"]["evidence"];
+        assert_eq!(evidence["evidence_id"], report["evidence_id"]);
+        assert_eq!(
+            evidence["submission"],
+            json!({"candidate_current": is_current, "inspectable": true})
+        );
+    }
+    assert_eq!(rework_business_snapshot(&admin).await, before);
+}
+
+#[tokio::test]
 async fn persisted_content_drift_cannot_open_or_approve_a_neutral_review() {
     let (_guard, admin, db, reads) = setup().await;
     seed_review_actors(&admin).await;

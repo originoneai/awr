@@ -5,6 +5,7 @@ import {
   PLANE_STATES,
   READ_TIMEOUT_MS,
   compareAuthoritative,
+  hasAuthoritativeMeasurement,
   resolveCurrency,
 } from './contract';
 
@@ -18,6 +19,12 @@ describe('observation-contract alias (single source: tools/observer/server)', ()
 
   it('compareAuthoritative and resolveCurrency behave per contract', () => {
     const base = { project_revision: '9', source_snapshot_id: 's1', coordinator_epoch: 'e1' };
+    expect(hasAuthoritativeMeasurement({ ...base, status: 'measured' })).toBe(true);
+    expect(hasAuthoritativeMeasurement({ ...base, status: 'stale' })).toBe(true);
+    expect(hasAuthoritativeMeasurement({ ...base, status: 'not_measured' })).toBe(false);
+    expect(hasAuthoritativeMeasurement({ ...base, status: 'failed' })).toBe(false);
+    expect(hasAuthoritativeMeasurement({ ...base, status: 'measured', source_snapshot_id: '' })).toBe(false);
+    expect(hasAuthoritativeMeasurement({ ...base, status: 'measured', project_revision: '9007199254740992' })).toBe(false);
     expect(compareAuthoritative(base, { ...base, project_revision: '10' })).toBe('replace');
     expect(compareAuthoritative(base, { ...base, project_revision: '8' })).toBe('keep');
     expect(compareAuthoritative(base, { ...base, source_snapshot_id: 's2' })).toBe('incomparable');

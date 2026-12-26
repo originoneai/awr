@@ -120,13 +120,6 @@ async fn source_lease(f: &Fixture, seconds: i32) -> DeliverySyncLease {
         .unwrap()
 }
 
-async fn select_c(f: &Fixture, session: &str) -> awr_team_pg::SelectDeliveryCandidate {
-    f.admin.execute("INSERT INTO awr_team.sessions(tenant_id,project_id,id,scope_id,work_id,actor_id,client_id,conversation_id,state,workstream_id,ownership_version)
-        VALUES($1,$2,$3,'main','c','agent','cli-a',$3,'active','00000000000000000000000001',1)",
-        &[&TENANT, &PROJECT, &session]).await.unwrap();
-    select(&f.reads, &f.store, "c", session).await
-}
-
 fn no_secret(value: impl serde::Serialize) {
     let text = serde_json::to_string(&value).unwrap();
     for secret in [A, B, "SYNTHETIC_WORKER_CREDENTIAL"] {
@@ -352,7 +345,7 @@ async fn bounded_pages_advance_past_succeeded_history_and_visit_every_configured
     let runtime = start(&f, cfg).await;
     let monitor = runtime.monitor();
     wait(&monitor, |s| s.synchronized == 2).await;
-    let selected = select_c(&f, "session-c-backlog").await;
+    let selected = f.select_parallel("c", "session-c-backlog").await;
     f.observe(&selected, "backlog").await;
     wait(&monitor, |s| s.synchronized == 4).await;
     runtime.shutdown().await;
@@ -649,7 +642,7 @@ async fn dropping_runtime_stops_polling_and_does_not_settle_future_intents() {
     wait(&monitor, |s| s.synchronized == 2).await;
     drop(runtime);
     wait(&monitor, |s| s.state == WorkerState::Stopped).await;
-    let selected = select_c(&f, "session-c-after-drop").await;
+    let selected = f.select_parallel("c", "session-c-after-drop").await;
     f.observe(&selected, "after-drop").await;
     let polls = monitor.snapshots()[0].polls;
     tokio::time::sleep(Duration::from_millis(300)).await;

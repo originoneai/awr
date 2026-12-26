@@ -175,6 +175,103 @@ async fn independent_review_grant_required_for_decide() {
 }
 
 #[tokio::test]
+async fn both_registration_paths_require_a_web_url_and_preserve_the_active_delivery_on_error() {
+    let (_g, admin, db, store) = setup().await;
+    grant_independent_reviewer(&admin).await;
+    let rejected = [
+        "file:///workspace/repo/pull/42",
+        "branch://local/topic",
+        "refs/heads/topic",
+        "https:git.internal/review/42",
+        "https:///review/42",
+        "https://git.internal/",
+        "https://git.internal/pull/4\n2",
+        "https://git.internal\\pull\\42",
+        "https://user:private-value@git.internal/pull/42",
+    ];
+    let args = |url: &str| {
+        json!({
+            "session_id":"session-a","expected_session_version":"1",
+            "repository":"team/repo","pr_number":42,"pr_url":url,"head_sha":HEAD,
+            "fact_source":"operator_recorded_observation","observed_at":"2026-09-23T02:00:00Z",
+            "gh_submitted":true
+        })
+    };
+    let valid = "http://git.internal:8080/group/team/repo/-/merge_requests/42";
+    let active = run(
+        &store,
+        A,
+        "register-web",
+        "delivery.register_pr",
+        args(valid),
+    )
+    .await;
+    assert_eq!(active["pr_url"], valid);
+    for (i, url) in rejected.iter().enumerate() {
+        let err = run_err(
+            &store,
+            A,
+            &format!("refuse-url-{i}"),
+            "delivery.register_pr",
+            args(url),
+        )
+        .await;
+        assert!(err.is_invalid_command_fields());
+        assert!(!err.to_string().contains("private-value"));
+    }
+
+    let p = prepare(&store, A, "a").await;
+    let contract = p["data"]["contract_hash"].as_str().unwrap();
+    let review =
+        awr_team_pg::ReviewStore::from_config(common::with_db(&common::test_config(), &db));
+    let register = async |url: &str| {
+        review
+            .register_pr_delivery(
+                TENANT,
+                PROJECT,
+                "agent",
+                "a",
+                contract,
+                "team/repo",
+                42,
+                url,
+                HEAD,
+                None,
+                None,
+                "operator_recorded_observation",
+                "2026-09-23T02:00:00Z",
+                None,
+                None,
+                None,
+                true,
+                false,
+                false,
+            )
+            .await
+    };
+    admin.execute(
+        "UPDATE awr_team.workstream_modes SET enabled=false WHERE tenant_id=$1 AND project_id=$2",
+        &[&TENANT, &PROJECT],
+    ).await.unwrap();
+    for url in rejected {
+        let err = register(url).await.unwrap_err();
+        assert!(matches!(err, PgError::Protocol(_)));
+        assert!(!err.to_string().contains("private-value"));
+    }
+    let row = admin
+        .query_one(
+            "SELECT id,state FROM awr_team.pr_deliveries WHERE work_id='a'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), active["delivery_id"]);
+    assert_eq!(row.get::<_, String>(1), "active");
+    let valid = "https://code.example.test/team/repo/pull/42/files";
+    assert_eq!(register(valid).await.unwrap().pr_url, valid);
+}
+
+#[tokio::test]
 async fn pr_register_observe_and_status_separate_from_acceptance() {
     let (_g, admin, _, store) = setup().await;
     grant_independent_reviewer(&admin).await;
@@ -327,10 +424,22 @@ async fn both_delivery_reads_preserve_legacy_facts_and_explicit_missing_proof() 
     q.work_id = Some("a".into());
     let empty = store.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
     let empty_legacy = legacy_fixture_read(&admin, &review).await;
+    // Manual PR observations cannot advance the workstream's delivery stages.
+    let baseline = &empty["data"]["delivery"]["five_facts"];
+    assert_eq!(baseline["goal_closable"], false);
     assert_eq!(
-        empty["data"]["delivery"],
-        with_empty_dependencies(&empty_legacy)
+        baseline["missing_required_stages"],
+        json!(["implemented", "verified", "approved"])
     );
+    let expected_delivery = |legacy: &Value| {
+        assert!(legacy.get("dependencies").is_none());
+        assert!(legacy.get("five_facts").is_none());
+        let mut expected = legacy.clone();
+        expected["dependencies"] = json!([]);
+        expected["five_facts"] = baseline.clone();
+        expected
+    };
+    assert_eq!(empty["data"]["delivery"], expected_delivery(&empty_legacy));
     assert!(empty_legacy["pr"].is_null());
     assert!(empty_legacy["neutral_observation"].is_null());
 
@@ -357,7 +466,7 @@ async fn both_delivery_reads_preserve_legacy_facts_and_explicit_missing_proof() 
     .await;
     let read = store.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
     let legacy = legacy_fixture_read(&admin, &review).await;
-    assert_eq!(read["data"]["delivery"], with_empty_dependencies(&legacy));
+    assert_eq!(read["data"]["delivery"], expected_delivery(&legacy));
     assert_eq!(legacy["pr"]["delivery_id"], registered["delivery_id"]);
     assert_eq!(legacy["pr"]["pr_number"], 42);
     assert_eq!(legacy["pr"]["head_sha"], HEAD);
@@ -428,15 +537,8 @@ async fn both_delivery_reads_preserve_legacy_facts_and_explicit_missing_proof() 
     let cleared_legacy = legacy_fixture_read(&admin, &review).await;
     assert_eq!(
         cleared["data"]["delivery"],
-        with_empty_dependencies(&cleared_legacy)
+        expected_delivery(&cleared_legacy)
     );
     assert!(cleared_legacy["pr"].is_null());
     assert!(cleared_legacy["neutral_observation"].is_null());
-}
-
-fn with_empty_dependencies(legacy: &serde_json::Value) -> serde_json::Value {
-    assert!(legacy.get("dependencies").is_none());
-    let mut expected = legacy.clone();
-    expected["dependencies"] = json!([]);
-    expected
 }

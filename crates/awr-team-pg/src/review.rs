@@ -1500,8 +1500,7 @@ impl ReviewStore {
         if pr_number <= 0
             || repository.trim().is_empty()
             || repository.len() > 256
-            || pr_url.trim().is_empty()
-            || pr_url.len() > 512
+            || !valid_pr_url(pr_url)
             || !is_git_sha(head_sha)
             || merge_sha.is_some_and(|s| !is_git_sha(s))
             || !matches!(
@@ -2987,6 +2986,27 @@ pub(crate) fn self_review_permitted(completion_policy: &str) -> bool {
         completion_policy,
         "trusted_execution_and_author_self_review"
     )
+}
+
+/// The locator must identify a web resource. Its existence and submission
+/// status still depend on the authorized observation.
+pub(crate) fn valid_pr_url(raw: &str) -> bool {
+    if raw.len() > 512
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    // URL parsing alone repairs missing slashes and empty authorities.
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && url::Url::parse(raw)
+            .is_ok_and(|url| url.has_host() && !url.path().trim_matches('/').is_empty())
 }
 
 fn is_git_sha(s: &str) -> bool {
