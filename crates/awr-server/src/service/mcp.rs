@@ -2056,7 +2056,7 @@ fn catalog() -> Vec<Tool> {
             planning_approve.as_object().unwrap().clone())
             .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true).open_world(false)),
         Tool::new("awr_team_planning_publish",
-            "Publish an approved candidate (planning.publish). Optional activate uses the registered sole source only — no client path/URL/SQL. A fresh activation generates and validates the package before publication or request reservation, so a deterministic size refusal leaves the approved candidate unchanged and no half-committed activation. Size limits are fixed by code path, never by request fields: server-generated packages allow 256 files, 16 MiB per file and 64 MiB total; client uploads retain 64 files, 1 MiB per file and 4 MiB total. SourcePackageTooLarge (HTTP 413) reports limit_kind, a relative file when applicable, actual, limit, package_bytes and files; reduce plan content or ask a service operator to review the fixed limits. On disconnect, query outcome with the same request_id.",
+            "Publish an approved candidate by candidate_id and candidate_digest (planning.publish). Approval is checked on the server. To activate the registered source, inspect current impact first and explicitly confirm impact_proven. No client path/URL/SQL. A fresh activation generates and validates the package before publication or request reservation, so a deterministic size refusal leaves the approved candidate unchanged and no half-committed activation. Size limits are fixed by code path, never by request fields: server-generated packages allow 256 files, 16 MiB per file and 64 MiB total; client uploads retain 64 files, 1 MiB per file and 4 MiB total. SourcePackageTooLarge (HTTP 413) reports limit_kind, a relative file when applicable, actual, limit, package_bytes and files; reduce plan content or ask a service operator to review the fixed limits. On disconnect, query outcome with the same request_id.",
             planning_publish.as_object().unwrap().clone())
             .with_annotations(ToolAnnotations::new().read_only(false).destructive(true).idempotent(true).open_world(false)),
         Tool::new("awr_team_planning_reject",
@@ -2260,6 +2260,7 @@ impl ServerHandler for Endpoint {
             request.name.as_ref(),
             "awr_team_command" | "awr_team_update_record"
         );
+        let mut rejected_publish = None;
         let segmented = request.name == "awr_team_query" && args["op"] == "artifact.segment";
         let result = tokio::time::timeout_at(access.deadline, super::audited(&self.state, &self.project, &access.bearer, &action, work.as_deref(), async {
             match request.name.as_ref() {
@@ -2453,8 +2454,11 @@ impl ServerHandler for Endpoint {
                     ).await
                 }
                 "awr_team_planning_publish" => {
-                    let req: awr_team_pg::PlanningPublishRequest = serde_json::from_value(args)
-                        .map_err(awr_team_pg::PlanningPublishRequest::decode_error)?;
+                    let req = awr_team_pg::PlanningPublishRequest::deserialize(&args)
+                        .map_err(|error| {
+                            rejected_publish = Some(args);
+                            awr_team_pg::PlanningPublishRequest::decode_error(error)
+                        })?;
                     self.state
                         .store
                         .source()
@@ -2592,6 +2596,9 @@ impl ServerHandler for Endpoint {
                 };
                 if let Some(input) = diagnostic_input {
                     add_input_diagnostic(&mut value, &input, write);
+                }
+                if let Some(input) = rejected_publish {
+                    input_diagnostics::add_publish_decode_diagnostic(&mut value, &input);
                 }
                 CallToolResult::structured_error(value)
             }
