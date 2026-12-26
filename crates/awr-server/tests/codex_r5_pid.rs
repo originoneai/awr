@@ -1,9 +1,11 @@
 #![cfg(unix)]
 use awr_server::delivery_adapter::LocalGitError;
+#[path = "fixtures/executable.rs"]
+mod executable;
 #[allow(dead_code)]
 mod process {
     include!("../src/delivery_adapter/git_process.rs");
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
     use tokio::time::{sleep, timeout};
     async fn probe(mode: &'static str, plain: bool) {
         let root = std::env::temp_dir().join(format!("r5-stderr-{}", awr_core::Id::new()));
@@ -15,10 +17,11 @@ mod process {
         } else {
             "printf 'stdout'"
         };
-        fs::write(
+        super::executable::write_executable(
             &exe,
-            format!(
+            &format!(
                 r#"#!/bin/sh
+[ "$1" = --version ] && exit 0
 echo $$ > launcher.pid
 (
     printf 'stderr only' >&2
@@ -37,9 +40,7 @@ while ! test -f ready; do /bin/sleep 0.01; done
 exit 37
 "#
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let proc = GitProcess {
             executable: exe,
             repository: root.clone(),
