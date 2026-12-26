@@ -442,6 +442,8 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     const { queryClient } = renderTaskDetail('/tasks/T-200?scope=P-001');
     const focus = await screen.findByTestId('task-focus');
     expect(focus.textContent).toContain(language === 'zh-CN' ? '可以开始，等林悦接手' : 'Ready to start, awaiting pickup by 林悦');
+    expect(screen.queryByTestId('task-detail-agent')).toBeNull();
+    expect(screen.getByTestId('task-detail-owner').textContent).toContain('林悦');
     expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
     expect(screen.queryByTestId('work-feedback-diagnostic')).toBeNull();
     restrictedActivity(false);
@@ -449,6 +451,23 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     await waitFor(() => expect(screen.getByTestId('task-focus').textContent)
       .toContain(language === 'zh-CN' ? '已接手' : 'Picked up'));
     expect(screen.getByTestId('task-focus').textContent).not.toContain('林悦');
+    expect(screen.getByTestId('task-detail-agent').textContent).toContain('Claude Code');
+  });
+
+  it('keeps the owner without attributing a prior report to a pending assignee', async () => {
+    restrictedActivity(true, {
+      runtimeState: null, listRuntime: { value: null, reason: 'no_runtime' },
+      executionHealth: { state: 'waiting', reason: 'structured_wait', needs_attention: false },
+      observationOverrides: {
+        session: { state: 'ended' }, claim: null,
+        responsibility: { current_executor: null, relation: 'assigned_to_other', pending: { kind: 'no_acceptor' } },
+        progress: { phase: 'waiting_dependency', summary: '请核对发货范围', contract_matches_current: true },
+      },
+    });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect(await screen.findByText('请核对发货范围')).toBeTruthy();
+    expect(screen.queryByTestId('task-detail-agent')).toBeNull();
+    expect(screen.getByTestId('task-detail-owner').textContent).toContain('林悦');
   });
 
   it.each([null, { person_id: 'M-002', kind: 'no_acceptor', detail: 'awaiting_task_assignment_acceptance' }])('does not present an absent or internal assignee as a name %o', async (pending) => {
@@ -546,6 +565,72 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     }
     return model;
   }
+
+  const nextWait = {
+    status: 'provided', contract_matches_current: true, checkpoint_id: 'handoff', reported_at_unix_ms: NOW - 25,
+    items: [{
+      waiting_on: { kind: 'person', name: 'Finance lead' }, what: 'Confirm the settlement date',
+      since_unix_ms: NOW - 1000, release_condition: 'The bank confirms the transfer',
+    }],
+  };
+
+  function waitingHandoff(withCandidate: boolean, wait = {}, phase = 'waiting_dependency') {
+    const model = reviewedTask({
+      measured: withCandidate,
+      ...(!withCandidate ? {
+        acceptanceEvidence: {
+          status: 'not_provided', basis: 'contract_examples_absent', candidate_digest: null,
+          candidate_current: false, review_current_candidate: false, review_state: 'approved', items: null,
+        },
+        facts: { missing_required_stages: ['approved'], merged: { status: 'not_applicable' } },
+      } : {}),
+      observationOverrides: {
+        progress: {
+          phase, origin: { session_id: 's1' }, checkpoint_id: 'submission', summary: '已整理退款记录',
+          next_action: oldRequest, contract_matches_current: true, stale: false, reported_at_unix_ms: NOW - 100,
+        },
+        structured_waits: { ...nextWait, ...wait },
+        ...(!withCandidate ? { collaboration: {
+          delivery_required: false, candidate: null, review: { id: 'round-2', state: 'approved' },
+        } } : {}),
+      },
+    });
+    Object.assign(model.input.tasks.items[0], { phase });
+  }
+
+  it.each([true, false])('shows a later work-wide wait without repeating the earlier request (candidate=%s)', async (candidate) => {
+    await i18n.changeLanguage(candidate ? 'zh-CN' : 'en-US');
+    waitingHandoff(candidate);
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const wait = await screen.findByTestId('work-structured-waits');
+    expect(wait.textContent).toContain(nextWait.items[0].what);
+    expect(wait.textContent).toContain(nextWait.items[0].release_condition);
+    expect(container.textContent).not.toContain(oldRequest);
+    expect(container.textContent).toContain(i18n.t('plan.detail.focus.earlier'));
+    expect(container.textContent).toContain('已整理退款记录');
+    expect(screen.queryByTestId('task-focus')).toBeNull();
+    await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
+    expect(await screen.findByText(oldRequest)).toBeTruthy();
+  });
+
+  it.each([
+    { reported_at_unix_ms: NOW - 100 }, { reported_at_unix_ms: NOW - 101 },
+    { reported_at_unix_ms: null }, { reported_at_unix_ms: NOW + 1 },
+    { checkpoint_id: 'submission' }, { checkpoint_id: null },
+    { contract_matches_current: false }, { items: [] },
+  ])('keeps the original instruction when a newer dependency wait is not established %o', async (wait) => {
+    waitingHandoff(true, wait);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect(await screen.findByText(oldRequest)).toBeTruthy();
+    expect(screen.getByText(i18n.t('plan.detail.focus.update'))).toBeTruthy();
+  });
+
+  it('keeps independent progress instructions alongside a newer dependency wait', async () => {
+    waitingHandoff(false, {}, 'testing');
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect(await screen.findByTestId('work-structured-waits')).toBeTruthy();
+    expect(screen.getByText(oldRequest)).toBeTruthy();
+  });
 
   it.each(['zh-CN', 'en-US'])('retires a simulated review request only in the current view in %s', async (language) => {
     await i18n.changeLanguage(language);
@@ -859,6 +944,23 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     renderTaskDetail('/tasks/T-200?scope=P-001');
     await screen.findByTestId('task-focus');
     expect(screen.queryByText(previous)).toBeNull();
+  });
+
+  it('labels a pre-delivery report as historical when work has finished', async () => {
+    stubTaskMocks({
+      workId: 'T-107', title: '订单核对', status: 'verified',
+      observationOverrides: { progress: {
+        phase: 'waiting_dependency', contract_matches_current: true, reported_at_unix_ms: NOW - 100,
+        summary: '尚未收到对账单', next_action: '等待财务确认',
+      } },
+    });
+    const { container } = renderTaskDetail('/tasks/T-107?scope=P-001');
+    await screen.findByTestId('delivery-step-acceptance');
+    expect(container.querySelector('.work-detail-update h2')?.textContent).toBe(i18n.t('plan.detail.focus.earlier'));
+    expect(screen.getByText('尚未收到对账单')).toBeTruthy();
+    expect(screen.queryByText('等待财务确认')).toBeNull();
+    await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
+    expect(await screen.findByText('等待财务确认')).toBeTruthy();
   });
 
   it('renders zero human action buttons on a verified task and exposes 3 cohesive tabs with PageHeader meta', async () => {

@@ -153,6 +153,30 @@ function reviewPlanFixture() {
   return { model, task, work, overview, round, plan };
 }
 
+function structuredWaitFixture() {
+  const fixture = reviewPlanFixture();
+  const { task, work, overview, round } = fixture;
+  task.phase = 'waiting_dependency';
+  task.runtimeState = work.status = 'claimed';
+  task.integrated = false;
+  const report = { completed: false, reportedAtUnixMs: NOW - 100, nextAction: 'Check the proposed refund policy' };
+  task.report = report;
+  Object.assign(task.executionHealth, { state: 'waiting', reason: 'structured_wait', wait_since_unix_ms: NOW - 120 });
+  Object.assign(round, { id: 'refund-review', decidedAtUnixMs: NOW - 50 });
+  overview.freshness.authoritative = {
+    status: 'measured', coordinator_epoch: 'epoch', project_revision: '18', source_snapshot_id: 'scope',
+  };
+  const summary = {
+    version: 1,
+    runtime: { value: work.status, as_of_unix_ms: NOW },
+    phase: { value: task.phase },
+    report: { value: { contract_matches_current: true, stale: false }, as_of_unix_ms: report.reportedAtUnixMs },
+    next_action: { value: report.nextAction },
+  };
+  Object.assign(work, { observation_summary: summary });
+  return { ...fixture, summary, report };
+}
+
 function makePlanningCandidates(): PlanningCandidatesData {
   return {
     items: [
@@ -222,6 +246,16 @@ describe('deriveWorkPlan', () => {
     expect(row().outcome).toBe('recorded');
     Object.assign(task, { completionVerified: true });
     expect(row()).toMatchObject({ status: 'verified', outcome: null });
+  });
+
+  it.each([true, false])('keeps group counts for a recorded simulated completion (grouped: %s)', (grouped) => {
+    const { plan, task } = reviewPlanFixture();
+    Object.assign(task, { simulatedCompletion: true, phase: 'waiting_dependency', report: { completed: false } });
+    const result = plan(grouped);
+    expect(result.allTasks[0]).toMatchObject({ status: 'claimed', outcome: 'recorded', nextStep: null, attention: null });
+    expect(result.visibleGroups[0].counts).toEqual({ reported: 1, verified: 0, notStarted: 0, inProgress: 0 });
+    expect(result.filters.claimed.items).toHaveLength(1);
+    expect(result.filters.done.items).toEqual([]);
   });
 
   it.each([true, false])('shows a recorded completion without changing verification or counts (grouped: %s)', (grouped) => {
@@ -400,6 +434,74 @@ describe('deriveWorkPlan', () => {
     expect(plan().allTasks[0]).toMatchObject({ outcome: 'approved', nextStep: null });
     Object.assign(task.report, { stale: true, reportedAtUnixMs: NOW });
     expect(plan().allTasks[0].nextStep).toBeNull();
+  });
+
+  it.each([true, false])('retires a pre-review instruction but keeps the wait and counts (repository: %s)', (repository) => {
+    const { task, model, plan, overview } = structuredWaitFixture();
+    Object.assign(task, {
+      integrated: repository ? false : null,
+      acceptance: repository ? [{ evidence: [{ current: true, passed: true }] }] : [],
+    });
+    for (const restricted of [true, false]) {
+      if (!restricted) {
+        model.input.activity = { coverage: 'complete', items: [] };
+        model.freshness.authoritative = { ...overview.freshness.authoritative, at_unix_ms: NOW };
+      }
+      const result = plan();
+      expect(result.allTasks[0]).toMatchObject({ status: 'waiting', structuredWait: true, outcome: null, nextStep: null });
+      expect(result.filters.open.count).toBe(1);
+      expect(result.filters.review.count).toBe(0);
+      expect(result.filters.done.count).toBe(0);
+    }
+  });
+
+  it('keeps the current instruction when the decision order or the grouped report is uncertain', () => {
+    const { model, round, plan, summary, report } = structuredWaitFixture();
+    const next = () => plan().allTasks[0].nextStep;
+    for (const decidedAtUnixMs of [null, NOW - 200, NOW - 100, NOW + 1]) {
+      Object.assign(round, { decidedAtUnixMs });
+      expect(next()).toBe(report.nextAction);
+    }
+    Object.assign(round, { decidedAtUnixMs: NOW - 50 });
+    expect(plan(false).allTasks[0].nextStep).toBe(report.nextAction);
+    summary.report.as_of_unix_ms++;
+    expect(next()).toBe(report.nextAction);
+    summary.report.as_of_unix_ms--;
+    summary.runtime.as_of_unix_ms = NOW - 75;
+    expect(next()).toBe(report.nextAction);
+    summary.runtime.as_of_unix_ms = NOW;
+    summary.phase.value = 'integrating';
+    expect(next()).toBe(report.nextAction);
+    summary.phase.value = 'waiting_dependency';
+    summary.report.value.stale = true;
+    expect(next()).toBe(report.nextAction);
+    summary.report.value.stale = false;
+    for (const rounds of [
+      [round, { ...round }], [{ ...round, current: false }], [round, { ...round, roundIndex: 3, state: 'open' }],
+    ]) {
+      model.input.reviewRounds = { coverage: 'complete', items: rounds };
+      expect(next()).toBe(report.nextAction);
+    }
+    model.input.reviewRounds = { coverage: 'partial', items: [round], reason: 'truncated' };
+    expect(next()).toBe(report.nextAction);
+  });
+
+  it('keeps independent blockers and waits that began after the review', () => {
+    const { model, task, plan, report } = structuredWaitFixture();
+    const next = () => plan().allTasks[0].nextStep;
+    model.input.dependencies = { coverage: 'complete', items: [
+      { consumerTaskId: task.id, providerTaskId: 'pricing', satisfied: false },
+    ] };
+    expect(next()).toBe(report.nextAction);
+    model.input.dependencies = { coverage: 'complete', items: [] };
+    model.input.decisions = { coverage: 'complete', items: [{ taskId: task.id, state: 'open', current: true }] };
+    expect(next()).toBe(report.nextAction);
+    model.input.decisions = { coverage: 'complete', items: [] };
+    task.externalWait = { party: 'Warehouse' };
+    expect(next()).toBe(report.nextAction);
+    task.externalWait = null;
+    Object.assign(task.executionHealth, { wait_since_unix_ms: NOW - 20 });
+    expect(next()).toBe(report.nextAction);
   });
 
   it('shows a pending decision after review without asking for the same review again', () => {

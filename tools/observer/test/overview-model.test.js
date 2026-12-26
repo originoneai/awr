@@ -1256,6 +1256,32 @@ test('a current rejection survives a reported blocker without treating pending o
   assert.equal(read({ ...rejected, state: 'confirmed' }).integrated, true);
 });
 
+test('projects a current simulated receipt without exposing the receipt or claiming verification', () => {
+  const receipt = {
+    independently_verified: true, independence_kind: 'simulated_member_independent',
+    personal_verified: false, accepted_at_unix_ms: AT - 100, receipt_id: 'example-receipt',
+  };
+  const read = (value = receipt, runtime = field('completed'), reason = null) => overviewTaskFromList({
+    work_id: WORK, summary: { version: 1, runtime, completion: { ...field(value), reason } },
+  }, 'portal', STREAM);
+  const task = read();
+  assert.equal(task.simulatedCompletion, true);
+  assert.equal(task.completionVerified, undefined);
+  assert.equal(task.personalVerified, undefined);
+  assert.equal(task.verifiedAtUnixMs, undefined);
+  assert.equal(JSON.stringify(task).includes(receipt.receipt_id), false);
+  for (const invalid of [
+    read(receipt, field('claimed')), read(receipt, { ...field('completed'), reason: 'stale' }),
+    read(receipt, field('completed'), 'permission_restricted'), read({ ...receipt, receipt_id: '   ' }),
+    read({ ...receipt, accepted_at_unix_ms: -1 }), read({ ...receipt, accepted_at_unix_ms: AT + 10 }),
+    read({ ...receipt, independently_verified: false }), read({ ...receipt, personal_verified: true }),
+  ]) {
+    assert.equal(invalid.simulatedCompletion, undefined);
+    assert.equal(invalid.personalVerified, undefined);
+    assert.equal(invalid.completionVerified, undefined);
+  }
+});
+
 test('preserves a stale report marker independently from the work-wide wait', () => {
   const item = realWorkListItem();
   item.summary.report = field({ stale: true, contract_matches_current: true });

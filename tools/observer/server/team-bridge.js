@@ -1861,8 +1861,17 @@ function overviewTaskFromList(item, project, workstreamId, namedMembers) {
   }
   const completion = asObject(summary.completion);
   if (hasField(completion, 'value') && completion.value != null && typeof completion.value === 'object') {
-    if (completion.value.independently_verified === true
-      && completion.value.independence_kind !== 'simulated_member_independent') {
+    const receipt = completion.value;
+    if (receipt.independence_kind === 'simulated_member_independent') {
+      // Preserve the recorded outcome without exposing the receipt or granting verification.
+      if (runtime.value === 'completed' && runtime.reason == null && completion.reason == null
+        && receipt.independently_verified === true && receipt.personal_verified !== true
+        && isBoundedId(receipt.receipt_id) && receipt.receipt_id.trim()
+        && Number.isSafeInteger(receipt.accepted_at_unix_ms) && receipt.accepted_at_unix_ms >= 0
+        && Number.isSafeInteger(completion.as_of_unix_ms) && receipt.accepted_at_unix_ms <= completion.as_of_unix_ms) {
+        task.simulatedCompletion = true;
+      }
+    } else if (receipt.independently_verified === true) {
       task.completionVerified = true;
       if (Number.isSafeInteger(completion.value.accepted_at_unix_ms) && completion.value.accepted_at_unix_ms >= 0) {
         task.verifiedAtUnixMs = completion.value.accepted_at_unix_ms;

@@ -385,7 +385,7 @@ describe('WorkPlanPage (AWR-PPO-042)', () => {
 
     const expectedCounts: Record<(typeof WORK_PLAN_FILTERS)[number], { label: string; count: number }> = {
       all: { label: '全部 7', count: 7 },
-      open: { label: '没做完 5', count: 5 },
+      open: { label: '未核验 5', count: 5 },
       review: { label: '等复核 1', count: 1 },
       claimed: { label: '标了完成 1', count: 1 },
       done: { label: '已核验 2', count: 2 },

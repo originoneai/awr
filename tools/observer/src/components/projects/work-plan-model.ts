@@ -1,6 +1,6 @@
 import type { UseQueryOptions } from '@tanstack/react-query';
 import type { CompletionCounts } from '../display/CompletionBar';
-import { awaitingIntegrationRepair, awaitingProgressReport, followUp, pickedUpWithoutProgress, reportPrecedesReview } from '../../core/overview/execution';
+import { awaitingIntegrationRepair, awaitingProgressReport, followUp, pickedUpWithoutProgress, reportPrecedesEvent } from '../../core/overview/execution';
 import { groupWorks } from '../../core/observation';
 import { readsAsName } from '../../core/observation/owner';
 import { statementText } from '../../core/observation/values';
@@ -294,6 +294,22 @@ function rowOutcome(
   return 'approved';
 }
 
+// A restricted activity feed can leave the composite without a clock. The
+// runtime query time bounds this report only when both reads identify it.
+function groupedReportReadAt(source: OverviewTask, work?: TeamWork): number | null {
+  const summary = at(work, ['observation_summary']);
+  const runtime = at(summary, ['runtime']);
+  const report = at(summary, ['report']);
+  const observedAt = at(runtime, ['as_of_unix_ms']);
+  if (!work || !source.contractHash || source.contractHash !== work.contract_hash
+    || !source.workstreamId || source.workstreamId !== work.workstream_id
+    || source.runtimeState !== work.status || at(runtime, ['value']) !== work.status
+    || at(summary, ['phase', 'value']) !== source.phase
+    || at(report, ['value', 'contract_matches_current']) !== true || at(report, ['value', 'stale']) !== false
+    || at(report, ['as_of_unix_ms']) !== source.report?.reportedAtUnixMs) return null;
+  return typeof observedAt === 'number' ? observedAt : null;
+}
+
 function rowOwner(task: DerivedTask | undefined, source: OverviewTask | undefined, modelNewer: boolean, work?: TeamWork) {
   const reportedOwner = at(work, ['observation_summary', 'owner']);
   const reason = at(reportedOwner, ['reason']);
@@ -370,6 +386,11 @@ export function deriveWorkPlan({
   const useFacts = current && modelTasksComplete
     && (!measured || compareAuthoritative(groupedPlane, modelPlane) === 'replace');
   const approvalsByTask = approvalByTask(useFacts ? usableModel : undefined);
+  const otherWaits = new Set(derived?.waits.map((wait) => wait.task.id));
+  const activity = usableModel?.input.activity;
+  const restrictedActivity = modelPlane?.status === 'not_measured' && modelPlane.comparison !== 'incomparable'
+    && activity && activity.coverage !== 'complete' && activity.reason === 'permission-restricted'
+    && !overviewScopeFailed && groupedPlane?.status === 'measured' && hasAuthoritativeMeasurement(groupedPlane);
   const tasks = usableModel?.input.tasks;
   const restricted = tasks && tasks.coverage !== 'complete' && tasks.reason === 'permission-restricted';
   const derivedById = new Map<string, DerivedTask>();
@@ -408,12 +429,24 @@ export function deriveWorkPlan({
       && at(work, ['observation_summary']) === undefined
       && groupedPlane?.status !== 'failed' && groupedPlane?.status !== 'stale';
     const next = legacyAction ? work?.next_step : report?.nextAction;
+    const health = task?.executionHealth;
+    const structuredWait = status === 'waiting' && health?.state === 'waiting'
+      && health.reason === 'structured_wait' && !legacyAction && report?.completed === false && !report.stale;
+    // The list has the executor's report, but only the detail read names the
+    // current waiting party. Retire old advice without clearing the wait.
+    const previousInstruction = structuredWait && approval && source?.phase === 'waiting_dependency'
+      && source.externalWait === null && !otherWaits.has(id)
+      && usableModel?.input.dependencies.coverage === 'complete' && usableModel.input.decisions.coverage === 'complete'
+      && approval.decidedAtUnixMs != null
+      && (health.wait_since_unix_ms == null || health.wait_since_unix_ms < approval.decidedAtUnixMs)
+      && reportPrecedesEvent(report.reportedAtUnixMs, approval.decidedAtUnixMs,
+        restrictedActivity ? groupedReportReadAt(source, work) : modelPlane?.at_unix_ms);
     // A legacy grouped instruction is not attributable to a particular report.
     // Only keep an active instruction from the current task read after approval.
     const reviewed = approval && source?.phase === 'ready_for_review';
     const keepHandoff = reviewed && outcome === 'approved' && !legacyAction
       && report?.completed === false && !report.stale
-      && !reportPrecedesReview(report.reportedAtUnixMs, approval.decidedAtUnixMs, modelPlane?.at_unix_ms);
+      && !reportPrecedesEvent(report.reportedAtUnixMs, approval.decidedAtUnixMs, modelPlane?.at_unix_ms);
     return {
       id,
       title: cleanText(work?.title) ?? cleanText(task?.title),
@@ -421,15 +454,13 @@ export function deriveWorkPlan({
       status,
       outcome,
       awaitingProgress: pickedUpWithoutProgress(task),
-      attention: settled ? null : followUp(task?.executionHealth),
+      attention: settled ? null : followUp(health),
       highlighted: status === 'returned' || outcome === 'integration-rejected',
       agentActive: task?.agentActive ?? null,
       ...(restricted && !task ? { ownerId: null, ownerName: null } : rowOwner(task, source, modelNewer, work)),
-      nextStep: !task || ((settled || reviewed) && !keepHandoff) || source?.runtimeState === 'completed'
-        || awaitingProgressReport(task.executionHealth) ? null : cleanText(next),
-      structuredWait: status === 'waiting' && task?.executionHealth?.state === 'waiting'
-        && task.executionHealth.reason === 'structured_wait' && !legacyAction
-        && report?.completed === false && !report.stale,
+      nextStep: !task || previousInstruction || ((settled || reviewed) && !keepHandoff) || source?.runtimeState === 'completed'
+        || awaitingProgressReport(health) ? null : cleanText(next),
+      structuredWait,
     };
   }
 

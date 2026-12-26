@@ -119,9 +119,9 @@ describe('Dedicated standalone /login page and live auth gate', () => {
     await user.click(retry);
     await waitFor(() => expect(router.state.location.pathname).toBe('/login'));
     await screen.findByTestId('page-login');
-    expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
+    await waitFor(() => expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
       '/api/team/auth/session', '/api/team/auth/session', '/api/team/auth/session', '/api/team/auth/providers',
-    ]);
+    ]));
     expect(new URLSearchParams(router.state.location.search).get('return_to')).toBe('/workbench?scope=demo');
   });
 
