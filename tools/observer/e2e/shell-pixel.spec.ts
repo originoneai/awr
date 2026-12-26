@@ -592,7 +592,7 @@ test('my work puts each decision in one place and returns to the original list',
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto(`${baseUrl}/workbench?scope=P-001`);
   const work = page.getByTestId('workbench-frame');
-  await expect(work.getByRole('heading', { level: 2 })).toHaveText(['等我决定', '可以继续', '还在等待']);
+  await expect(work.getByRole('heading', { level: 2 })).toHaveText(['最优先处理', '等我决定', '可以继续', '还在等待']);
   const question = '空状态要不要显示引导文案';
   const open = work.getByRole('link', { name: new RegExp(question) });
   await expect(open).toHaveCount(1);
