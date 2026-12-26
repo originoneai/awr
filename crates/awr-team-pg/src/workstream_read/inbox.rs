@@ -620,7 +620,22 @@ fn select(
             "the current review was returned or invalidated",
             "the recorded round is no longer approved",
             "review.inspect",
-            "Inspect the current return reason and arrange revised evidence and independent review.",
+            if developer
+                && relation == "owned_by_me"
+                && data["responsibility"]["current_executor_matches_client"] == true
+                && c["review"]["state"] == "rejected"
+                && c["review"]["current_candidate"] == true
+                && c["review"]["repeated_return"] == false
+                && data["claim"]["lease_live"] == true
+            {
+                if super::guidance::session_execution(data)["state"] == "running" {
+                    "Keep the running revision. When the work has stopped, use awr team execution report before publishing. Do not start it again."
+                } else {
+                    "Inspect the return reason and keep the current claim. If the revision still needs work use awr team execution start. Report before publishing. For a settled revision with a single local Git artifact publish the new commit and use awr team submit-git for fresh review."
+                }
+            } else {
+                "Inspect the current return reason and arrange revised evidence and independent review."
+            },
         )
     } else if involved && !closed && !c["candidate"].is_null() && c["candidate"]["current"] != true
     {
@@ -645,7 +660,7 @@ fn select(
             "your settled result has no selected neutral delivery",
             "this task has a configured delivery chain",
             "delivery.neutral.inspect",
-            "Inspect submission context; publish actual code and report through the authorized project channel, then bind a candidate and readable manifest evidence before review.",
+            "Inspect the delivery channel. For a single local Git artifact, publish your branch and use awr team submit-git. Otherwise bind a candidate and readable manifest evidence through the authorized channel before review.",
         )
     } else if involved
         && !closed
@@ -691,7 +706,7 @@ fn select(
             "a current AWR review is open",
             "the round is bound to this contract",
             "review.inspect",
-            "Inspect the exact round; use a currently authorized independent reviewer for its decision.",
+            "Inspect the exact round and verify its artifacts. Only an authorized independent reviewer may decide. For a simple decision use awr team review --review-id with the inspected round. Do not claim the author's task.",
         )
     } else if involved
         && !closed
@@ -1010,6 +1025,42 @@ mod tests {
         assert!(
             !note.contains("route.reuse") && !note.contains("discover"),
             "{note}"
+        );
+    }
+
+    #[test]
+    fn only_the_current_executor_gets_a_revision_path_on_a_single_return() {
+        let mut data = route_available();
+        data["responsibility"] =
+            json!({"relation":"owned_by_me","current_executor_matches_client":true});
+        data["collaboration"]["review"] =
+            json!({"state":"rejected","current_candidate":true,"repeated_return":false});
+        let revision = |v: &Value| {
+            let hint = select(v, false, true, false, false, true).unwrap();
+            assert_eq!(hint["action"]["op"], "review.inspect");
+            hint["action"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("awr team execution start")
+        };
+        assert!(!revision(&data));
+        data["claim"] = json!({"lease_live":true});
+        assert!(revision(&data));
+        data["execution"] = json!({"state":"running"});
+        assert!(!revision(&data));
+        data["execution"] = json!({"state":"succeeded"});
+        data["collaboration"]["review"]["repeated_return"] = json!(true);
+        assert!(!revision(&data));
+        data["collaboration"]["review"]["repeated_return"] = json!(false);
+        data["responsibility"]["current_executor_matches_client"] = json!(false);
+        assert!(!revision(&data));
+        data["collaboration"]["review"]["state"] = json!("open");
+        let hint = select(&data, false, false, true, false, true).unwrap();
+        assert!(
+            hint["action"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("awr team review --review-id")
         );
     }
 
