@@ -668,6 +668,7 @@ test('production queue samples feed review chains and the same per-person queue 
   const named = result.input.reviewRounds.items.find((r) => r.id === 'named');
   const shared = result.input.reviewRounds.items.find((r) => r.id === 'old-role');
   assert.equal(named.reviewerPersonId, 'reviewer');
+  assert.equal(named.decidedAtUnixMs, null);
   assert.equal(shared.reviewerPersonId, null, 'a shared role is not a personal assignment, even with one visible member');
   assert.equal(named.openedAtUnixMs, queue.data.items.find((r) => r.round_id === 'named').opened_at_unix_ms);
   assert.equal(state.calls.some((call) => call.op === 'team.reviewers'), false);
@@ -880,6 +881,7 @@ test('overview-model uses single project-wide review.rounds.list and approvals.l
   assert.equal(result.input.reviewRounds.coverage, 'complete');
   assert.equal(result.input.reviewRounds.items.length, 1);
   assert.equal(result.input.reviewRounds.items[0].taskId, 'W-001');
+  assert.equal(result.input.reviewRounds.items[0].decidedAtUnixMs, AT);
   assert.equal(result.input.approvals.coverage, 'complete');
   assert.equal(result.input.approvals.items.length, 1);
   assert.equal(result.input.approvals.items[0].kind, 'lesson-confirmation');
@@ -1496,6 +1498,7 @@ test('completed work keeps a simulated review separate from an independent human
   assert.equal(task.integrated, undefined);
   assert.equal(task.acceptance, undefined);
   assert.equal(round.reviewerRole, 'simulated_member_reviewer');
+  assert.equal(round.decidedAtUnixMs, AT);
   assert.equal(round.independent, undefined);
   assert.equal(round.authorPersonId, undefined);
   assert.equal(round.authorActorId, undefined);

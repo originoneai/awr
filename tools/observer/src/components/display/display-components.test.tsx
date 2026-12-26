@@ -634,7 +634,7 @@ describe('CompletionBar', () => {
     renderDisplay(<CompletionBar counts={{ verified: 6, reported: 0, inProgress: 2, notStarted: 1 }} />);
     const bar = document.querySelector('.obs-seg4')!;
     expect(bar).toHaveAttribute('role', 'img');
-    expect(bar.getAttribute('aria-label')).toBe('核验过 6，标了完成 0，在做 2，没开始 1');
+    expect(bar.getAttribute('aria-label')).toBe('核验过 6，标了完成 0，已开始（含等待）2，没开始 1');
     const segments = bar.querySelectorAll('.obs-seg4-part');
     expect(segments).toHaveLength(3);
     expect(segments[0]).toHaveAttribute('data-seg', 'verified');
@@ -663,6 +663,18 @@ describe('CompletionBar', () => {
     expect(summary).toContain('10');
   });
 
+  it('includes waiting tasks in the started segment without labelling them actively working', async () => {
+    await i18n.changeLanguage('en-US');
+    renderDisplay(
+      <>
+        <CompletionLegend />
+        <CompletionBar counts={{ verified: 0, reported: 0, inProgress: 2, notStarted: 0 }} />
+      </>,
+    );
+    expect(screen.getByText('Started (includes waiting)')).toBeInTheDocument();
+    expect(screen.getByRole('img').getAttribute('aria-label')).toContain('started (includes waiting) 2');
+  });
+
   it('renders the four-word legend beside the bar', () => {
     renderDisplay(
       <>
@@ -670,7 +682,7 @@ describe('CompletionBar', () => {
         <CompletionLegend variant="wrapped" />
       </>,
     );
-    for (const word of ['核验过', '标了完成，没核验', '在做', '没开始']) {
+    for (const word of ['核验过', '标了完成，没核验', '已开始（含等待）', '没开始']) {
       expect(screen.getAllByText(word).length).toBe(2);
     }
     const swatches = document.querySelectorAll('.obs-legend-swatch');

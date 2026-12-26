@@ -165,6 +165,7 @@ function stubTaskMocks({
   snapshotContract,
   runtimeState,
   listRuntime,
+  acceptanceEvidence,
   executionHealth,
   observationOverrides,
 }: {
@@ -182,6 +183,7 @@ function stubTaskMocks({
   snapshotContract?: string;
   runtimeState?: string | null;
   listRuntime?: Record<string, unknown>;
+  acceptanceEvidence?: Record<string, unknown>;
   executionHealth?: Record<string, unknown>;
   observationOverrides?: Record<string, unknown>;
 }) {
@@ -244,7 +246,7 @@ function stubTaskMocks({
                 goals: ['订单闭环上线'],
                 acceptance: ['接口耗时稳定在 200 毫秒内'],
               },
-              acceptance_evidence: runtime === null ? null : {
+              acceptance_evidence: runtime === null ? null : acceptanceEvidence ?? {
                 status: 'provided',
                 basis: 'contract_examples_and_current_candidate',
                 candidate_digest: 'a'.repeat(64),
@@ -278,6 +280,9 @@ function stubTaskMocks({
       }
       if (body.query.op === 'review.inspect') {
         return json({ ok: true, result: { protocol_version: 1, data: { review: null } }, freshness: FRESHNESS });
+      }
+      if (body.query.op === 'delivery.inspect') {
+        return json({ ok: true, result: { protocol_version: 1, data: { delivery: null } }, freshness: FRESHNESS });
       }
       if (body.query.op === 'lessons.list') {
         return json({ ok: true, result: { protocol_version: 1, data: { work_id: workId, items: [], next_cursor: null, truncated: false } }, freshness: FRESHNESS });
@@ -487,6 +492,149 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     model.freshness.authoritative.status = 'measured';
     renderTaskDetail('/tasks/T-200?scope=P-001');
     expect((await screen.findByTestId('task-focus')).textContent).not.toContain('等林悦接手');
+  });
+
+  const oldRequest = '请同事复核本版的退款计算';
+  function reviewedTask({
+    simulated = true, measured = false, approval = {}, review = {}, facts = {}, nextAction = oldRequest, ...overrides
+  }: Partial<Parameters<typeof stubTaskMocks>[0]> & {
+    simulated?: boolean; measured?: boolean; nextAction?: string; approval?: Record<string, unknown>;
+    review?: Record<string, unknown>; facts?: Record<string, unknown>;
+  } = {}) {
+    const digest = 'a'.repeat(64);
+    const phase = 'ready_for_review';
+    const executionHealth = { state: 'waiting', reason: 'structured_wait', needs_attention: false, wait_review_due: false };
+    const model = restrictedActivity(true, {
+      executionHealth,
+      acceptanceEvidence: {
+        status: 'not_provided', basis: 'contract_examples_absent', candidate_digest: digest,
+        candidate_current: true, review_current_candidate: true, review_state: 'approved', items: null,
+      },
+      ...overrides,
+      observationOverrides: {
+        waiting_user: false, dependencies_ready_advisory: true,
+        progress: {
+          phase, origin: { session_id: 's1' }, checkpoint_id: 'submission', summary: '已核对退款金额',
+          next_action: nextAction, contract_matches_current: true, stale: false, reported_at_unix_ms: NOW - 100,
+        },
+        structured_waits: { status: 'provided', contract_matches_current: true, checkpoint_id: 'decision', items: [] },
+        collaboration: {
+          review: { id: 'round-2', current_candidate: true, state: 'approved', candidate_digest: digest, ...review },
+          candidate: { current: true, digest }, facts_truncated: false, publication: { phase: 'confirmed' },
+        },
+        five_facts: {
+          work_id: 'T-200', contract_hash: 'c1', verified: { status: 'satisfied' },
+          approved: {
+            status: simulated ? 'simulated_only' : 'satisfied', round_id: 'round-2', round_index: 2,
+            independence_kind: simulated ? 'simulated_member_independent' : 'agent_review',
+            approval_basis: simulated ? 'simulated_member_independent_review' : 'agent_review', ...approval,
+          },
+          merged: { status: 'pending' }, released_or_delivered: { status: 'not_applicable' },
+          missing_required_stages: simulated ? ['approved', 'merged'] : ['merged'], ...facts,
+        },
+        ...overrides.observationOverrides,
+      },
+    });
+    Object.assign(model.input.tasks.items[0], { phase, executionHealth });
+    Object.assign(model.input.reviewRounds, { items: [{
+      taskId: 'T-200', id: 'round-2', roundIndex: 2, state: 'approved', current: true, decidedAtUnixMs: NOW - 50,
+      reviewerRole: simulated ? 'simulated_member_reviewer' : 'agent_reviewer',
+    }] });
+    if (measured) {
+      Object.assign(model.input.activity, { coverage: 'complete', items: [], reason: undefined });
+      model.freshness.authoritative.status = 'measured';
+    }
+    return model;
+  }
+
+  it.each(['zh-CN', 'en-US'])('retires a simulated review request only in the current view in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    reviewedTask();
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.querySelector('h2')?.textContent).toBe(language === 'zh-CN' ? '本轮模拟复核已通过' : 'This version passed simulated review');
+    expect(focus.textContent).toContain(i18n.t('plan.detail.focus.afterReview.approvalAndMerge'));
+    expect(focus.textContent).not.toMatch(/人工|human|已交付|delivered|已完成|completed/i);
+    expect(container.textContent).toContain(i18n.t('plan.detail.focus.earlier'));
+    expect(container.textContent).not.toContain(oldRequest);
+    await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
+    expect(await screen.findByText(oldRequest)).toBeTruthy();
+    expect(container.textContent).toContain(i18n.t('plan.detail.focus.reportedNext'));
+  });
+
+  it.each([NOW - 101, NOW - 100, null, undefined, NOW + 1, NOW - 0.5])(
+    'keeps the executor’s next step unless the decision demonstrably came later (decision=%s)', async (decidedAtUnixMs) => {
+      const nextAction = '核对本周到账的退款金额';
+      const model = reviewedTask({ nextAction });
+      Object.assign(model.input.reviewRounds.items[0], { decidedAtUnixMs });
+      const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+      expect((await screen.findByTestId('task-focus')).textContent).toContain('本轮模拟复核已通过');
+      expect(container.querySelector('.work-detail-update')?.textContent).toContain(nextAction);
+      expect(container.textContent).toContain(i18n.t('plan.detail.focus.update'));
+    },
+  );
+
+  it('keeps the next step when the report receipt time is unknown on a measured read', async () => {
+    const nextAction = '更新对账说明';
+    reviewedTask({ measured: true, observationOverrides: { progress: {
+      phase: 'ready_for_review', origin: { session_id: 's1' }, contract_matches_current: true, stale: false,
+      next_action: nextAction, summary: '已收到退款凭证',
+    } } });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect(await screen.findByText(nextAction)).toBeTruthy();
+  });
+
+  it.each([false, true])('shows only the outstanding stage for an approved version (delivery=%s)', async (delivery) => {
+    reviewedTask({ measured: true, simulated: false, facts: delivery ? {
+      merged: { status: 'satisfied' }, released_or_delivered: { status: 'pending' },
+      missing_required_stages: ['released_or_delivered'],
+    } : {} });
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const [focus] = await screen.findAllByTestId('task-focus');
+    expect(focus.querySelector('h2')?.textContent).toBe('本轮复核已通过');
+    expect(focus.textContent).toContain(delivery ? '等待交付' : '等待合并');
+    expect(container.textContent).not.toContain(oldRequest);
+  });
+
+  it.each([
+    { approval: { round_id: 'previous' } }, { approval: { status: 'invalidated' } },
+    { approval: { approval_basis: 'agent_review' } }, { approval: { round_index: 1 } },
+    { approval: { status: 'satisfied' } }, { review: { current_candidate: false } },
+    { review: { candidate_digest: 'other' } }, { review: { state: 'rejected' } },
+    { acceptanceEvidence: { candidate_current: false, review_current_candidate: false } },
+    { facts: { contract_hash: 'other' } }, { facts: { verified: { status: 'revoked' } } },
+    { facts: { post_delivery_risk: { invalidated_review_round_ids: ['round-2'] } } },
+    { snapshotFreshness: 'stale' }, { snapshotRevision: '15' }, { snapshotContract: 'other' },
+    { observationOverrides: { missing: { progress: 'permission_restricted' } } },
+    { observationOverrides: { waiting_user: true } },
+  ])('withholds the current review result on conflicting evidence %o', async (change) => {
+    reviewedTask(change);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findAllByTestId('task-focus'))[0].textContent).not.toContain('复核已通过');
+  });
+
+  it('does not equate a simulated review with approval when no merge is required', async () => {
+    reviewedTask({ facts: { merged: { status: 'not_applicable' }, missing_required_stages: ['approved'] } });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain('本轮模拟复核已通过');
+    expect(focus.textContent).toContain('仍待批准');
+    expect(focus.textContent).not.toMatch(/合并|交付|人工/);
+  });
+
+  it('does not let a past approval override a newer round or a real wait', async () => {
+    const model = reviewedTask();
+    model.input.reviewRounds.items.push({ ...model.input.reviewRounds.items[0], id: 'round-3', roundIndex: 3, state: 'open' });
+    const { queryClient } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('task-focus')).textContent).not.toContain('复核已通过');
+    reviewedTask({ observationOverrides: { structured_waits: {
+      status: 'provided', contract_matches_current: true, items: [{
+        waiting_on: { kind: 'group', name: '财务部' }, what: '核对汇率', since_unix_ms: NOW - 100, release_condition: '汇率已确认',
+      }],
+    } } });
+    await act(async () => { await queryClient.invalidateQueries(); });
+    expect((await screen.findByTestId('work-structured-waits')).textContent).toContain('核对汇率');
+    expect(screen.queryByText('本轮模拟复核已通过')).toBeNull();
   });
 
   function rejectedMerge({

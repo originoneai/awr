@@ -916,6 +916,11 @@ const zhCN = {
       tabProgress: '任务概览',
       focus: {
         awaitingPickup: '可以开始，等{{who}}接手',
+        reviewPassed: '本轮复核已通过',
+        simulatedReviewPassed: '本轮模拟复核已通过',
+        afterReview: {
+          approvalAndMerge: '仍待批准和合并', approval: '仍待批准', merge: '等待合并', delivery: '等待交付',
+        },
         mine: '等你决定', answerBy: '等{{who}}回答', decision: '等待答复',
         reviewBy: '等{{who}}复核', review: '等待复核',
         dependencyBy: '等{{who}}交付', dependency: '等待前置工作完成',
@@ -1770,9 +1775,9 @@ const zhCN = {
       verified: '核验过',
       reported: '标了完成，没核验',
       reportedShort: '标了完成',
-      inProgress: '在做',
+      inProgress: '已开始（含等待）',
       notStarted: '没开始',
-      barLabel: '核验过 {{verified}}，标了完成 {{reported}}，在做 {{inProgress}}，没开始 {{notStarted}}',
+      barLabel: '核验过 {{verified}}，标了完成 {{reported}}，已开始（含等待）{{inProgress}}，没开始 {{notStarted}}',
       summary: '核验过 {{verified}} · 标了完成 {{reported}} · 共 {{total}}',
     },
     chain: {

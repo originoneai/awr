@@ -384,6 +384,24 @@ describe('deriveWorkPlan', () => {
     expect(next()).toBeNull();
   });
 
+  it('keeps active handoff instructions unless a later review superseded the report', () => {
+    const { model, task, work, round, plan } = reviewPlanFixture();
+    task.runtimeState = work.status = 'claimed';
+    task.integrated = false;
+    Object.assign(task.executionHealth, { state: 'waiting', reason: 'reported_ready' });
+    model.freshness.authoritative.at_unix_ms = NOW;
+    const nextAction = 'Arrange the rollout with support';
+    task.report = { completed: false, nextAction, reportedAtUnixMs: NOW - 100 };
+    for (const decidedAtUnixMs of [null, NOW - 200, NOW - 100, NOW + 1]) {
+      Object.assign(round, { decidedAtUnixMs });
+      expect(plan().allTasks[0]).toMatchObject({ outcome: 'approved', nextStep: nextAction });
+    }
+    Object.assign(round, { decidedAtUnixMs: NOW - 50 });
+    expect(plan().allTasks[0]).toMatchObject({ outcome: 'approved', nextStep: null });
+    Object.assign(task.report, { stale: true, reportedAtUnixMs: NOW });
+    expect(plan().allTasks[0].nextStep).toBeNull();
+  });
+
   it('shows a pending decision after review without asking for the same review again', () => {
     const { task, work, plan } = reviewPlanFixture();
     task.runtimeState = work.status = 'claimed';

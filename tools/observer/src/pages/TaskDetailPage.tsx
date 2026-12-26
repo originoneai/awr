@@ -9,6 +9,7 @@ import { BotIcon } from '../components/icons/prototype-icons';
 import { ObservationErrorBoundary } from '../components/ObservationErrorBoundary';
 import { projectGoalsQueryOptions, type ProjectGoalEntry } from '../components/projects/work-plan-model';
 import { ObservationForbidden } from '../components/states';
+import type { TaskFocusFacts } from '../components/TaskFocus';
 import { WorkDetailPanel } from '../components/WorkDetailPanel';
 import { deriveTrouble, workLabel } from '../core/observation';
 import { extractFeedbackDimensions } from '../core/observation/feedback-diagnostic';
@@ -363,6 +364,61 @@ function confirmedScopedStatus(
   return status === 'running' || status === 'waiting' ? status : null;
 }
 
+// A ready-for-review checkpoint belongs to the executor. Only a decision on
+// that version can supersede its request, never a newer participant's prose.
+function reviewedVersion(
+  { task, obs, health, model, snapshot }: NonNullable<ReturnType<typeof matchingTaskRead>>,
+): TaskFocusFacts['reviewed'] {
+  const collaboration = obs.collaboration;
+  const review = collaboration?.review;
+  const candidate = collaboration?.candidate;
+  const facts = obs.five_facts;
+  const approval = facts?.approved;
+  const index = approval?.round_index;
+  const evidence = snapshot.result.data.acceptance_evidence;
+  if (task.phase !== 'ready_for_review' || obs.progress?.phase !== task.phase
+    || (obs.progress.reported_contract_hash != null && obs.progress.reported_contract_hash !== task.contractHash)
+    || task.report?.completed !== false || task.report.stale || task.runtimeState !== 'claimed'
+    || !['structured_wait', 'reported_ready'].includes(health.reason ?? '') || health.needs_attention
+    || task.externalWait !== null || obs.structured_waits?.items?.length || at(obs, ['waiting_user']) !== false
+    || at(obs, ['dependencies_ready_advisory']) === false || obs.runtime?.selected_completion_id
+    || task.integrationRejected || collaboration?.integration?.state === 'rejected'
+    || collaboration?.integration?.target_changed) return null;
+
+  if (collaboration?.facts_truncated !== false || candidate?.current !== true || !candidate.digest
+    || review?.state !== 'approved' || !review.id
+    || review.current_candidate !== true || review.candidate_digest !== candidate.digest
+    || !facts || facts.work_id !== task.id || facts.contract_hash !== task.contractHash
+    || facts.verified?.status !== 'satisfied' || facts.post_delivery_risk?.has_risk
+    || facts.post_delivery_risk?.invalidated_review_round_ids?.includes(review.id)
+    || !approval || approval.round_id !== review.id || index == null || !Number.isSafeInteger(index) || index < 1
+    || (evidence && (evidence.facts_truncated || !evidence.candidate_current || !evidence.review_current_candidate
+      || evidence.review_state !== 'approved' || evidence.candidate_digest !== candidate.digest))) return null;
+
+  const rounds = model.input.reviewRounds;
+  if (rounds.coverage !== 'complete') return null;
+  const latest = rounds.items.filter((round) => round.taskId === task.id
+    && (round.roundIndex == null || !Number.isSafeInteger(round.roundIndex) || round.roundIndex >= index));
+  const round = latest[0];
+  if (latest.length !== 1 || round.id !== review.id || round.roundIndex !== index
+    || round.current !== true || round.state !== 'approved') return null;
+
+  const simulated = approval.status === 'simulated_only';
+  if (!round.reviewerRole || !approval.independence_kind || !approval.approval_basis
+    || (!simulated && approval.status !== 'satisfied')
+    || simulated !== (approval.independence_kind === 'simulated_member_independent')
+    || simulated !== (approval.approval_basis === 'simulated_member_independent_review')
+    || simulated !== (round.reviewerRole === 'simulated_member_reviewer')) return null;
+  const missing = facts.missing_required_stages;
+  if (!Array.isArray(missing) || missing.some((stage) => !['approved', 'merged', 'released_or_delivered'].includes(stage))) return null;
+  const result = { simulated, decidedAtUnixMs: round.decidedAtUnixMs ?? null };
+  const merge = facts.merged?.status === 'pending' && missing.includes('merged');
+  if (missing.includes('approved')) return simulated ? { ...result, next: merge ? 'approvalAndMerge' : 'approval' } : null;
+  if (merge) return { ...result, next: 'merge' };
+  return facts.released_or_delivered?.status === 'pending' && missing.includes('released_or_delivered')
+    ? { ...result, next: 'delivery' } : null;
+}
+
 export function TaskDetailPage() {
   const { t, i18n } = useTranslation();
   const { task } = useParams();
@@ -485,9 +541,11 @@ export function TaskDetailPage() {
     : null;
   const restricted = !aligned && current?.status === 'not_measured';
   const confirmed = scoped && dimensions.clientCapability !== 'unsupported'
-    && (scoped.unstarted || (restricted && (sessionActive || scoped.task.runtimeState === 'unclaimed')))
+    && (scoped.unstarted || scoped.task.phase === 'ready_for_review'
+      || (restricted && (sessionActive || scoped.task.runtimeState === 'unclaimed')))
     ? confirmedScopedStatus(scoped, derivedTask) : null;
   const scopedStatus = restricted ? confirmed : null;
+  const reviewed = scoped && confirmed === 'waiting' ? reviewedVersion(scoped) : null;
   const review = observation?.collaboration?.review;
   // The latest report may still ask for a review which has already passed.
   const pendingReview = ['review', 'returned'].includes(derivedStatus)
@@ -668,6 +726,7 @@ export function TaskDetailPage() {
               overview={aligned && overviewModel.isSuccess ? overviewModel.data.input : undefined}
               focus={{
                 status: scopedStatus === 'pickup' ? 'unknown' : scopedStatus ?? derivedStatus,
+                reviewed,
                 unstarted: confirmed === 'ready',
                 awaitingProgress: !integrationRejection && awaitingProgress,
                 integrationRejection,

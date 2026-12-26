@@ -921,6 +921,11 @@ const enUS: Messages = {
       tabProgress: 'Overview',
       focus: {
         awaitingPickup: 'Ready to start, awaiting pickup by {{who}}',
+        reviewPassed: 'This version passed review',
+        simulatedReviewPassed: 'This version passed simulated review',
+        afterReview: {
+          approvalAndMerge: 'Awaiting approval and merge', approval: 'Awaiting approval', merge: 'Awaiting merge', delivery: 'Awaiting delivery',
+        },
         mine: 'Your decision is needed', answerBy: 'Waiting for {{who}} to answer', decision: 'Awaiting an answer',
         reviewBy: 'Waiting for {{who}} to review', review: 'Waiting for review',
         dependencyBy: 'Waiting for work from {{who}}', dependency: 'Waiting for another task',
@@ -1775,9 +1780,9 @@ const enUS: Messages = {
       verified: 'Verified complete',
       reported: 'Reported complete, not verified',
       reportedShort: 'Reported complete',
-      inProgress: 'In progress',
+      inProgress: 'Started (includes waiting)',
       notStarted: 'Not started',
-      barLabel: 'Verified {{verified}}, reported complete {{reported}}, in progress {{inProgress}}, not started {{notStarted}}',
+      barLabel: 'Verified {{verified}}, reported complete {{reported}}, started (includes waiting) {{inProgress}}, not started {{notStarted}}',
       summary: 'Verified {{verified}} · Reported complete {{reported}} · {{total}} in total',
     },
     chain: {

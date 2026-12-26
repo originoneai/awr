@@ -708,6 +708,7 @@ export interface WorkCollaboration {
     id?: string;
     state?: string;
     current_candidate?: boolean;
+    candidate_digest?: string | null;
     bundle_hash?: string;
     author_actor_id?: string;
   } | null;

@@ -14,6 +14,11 @@ export interface TaskFocusFacts {
   status: DerivedTaskStatus;
   awaitingProgress: boolean;
   unstarted?: boolean;
+  reviewed?: {
+    simulated: boolean;
+    decidedAtUnixMs: number | null;
+    next: 'approvalAndMerge' | 'approval' | 'merge' | 'delivery';
+  } | null;
   integrationRejection?: string | null;
   waits: DerivedWait[];
   unavailable: boolean;
@@ -197,9 +202,11 @@ export function TaskFocus({ facts, input, snapshot, project }: {
     && typeof pending.person_id === 'string'
     && pending.person_id.trim() !== '' && name !== pending.person_id && readsAsName(name);
   const rejection = closed || unavailable ? null : facts.integrationRejection;
+  const reviewed = closed || unavailable || rejection || returned || primary || attention ? null : facts.reviewed;
   const label = unavailable || closed ? t('plan.detail.focus.unavailable')
     : rejection ? rejection
     : attention && !primary && !returned ? t(`followUp.${attention}`)
+    : reviewed ? t(reviewed.simulated ? 'plan.detail.focus.simulatedReviewPassed' : 'plan.detail.focus.reviewPassed')
     : awaiting ? t('plan.detail.focus.awaitingPickup', { who: name })
     : pickedUp ? t('display.pickup.meaning')
     : status === 'unknown' ? t('plan.detail.focus.unknown')
@@ -236,6 +243,7 @@ export function TaskFocus({ facts, input, snapshot, project }: {
       >
         {primary?.title ?? hoistedReturnHeadline ?? primary?.label ?? label}
       </h2>
+      {reviewed ? <p className="task-focus-instruction">{t(`plan.detail.focus.afterReview.${reviewed.next}`)}</p> : null}
       {primary?.title && hoistedReturnHeadline ? (
         <p className="task-focus-instruction" data-testid="task-focus-return-reason">{hoistedReturnHeadline}</p>
       ) : null}
