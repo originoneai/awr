@@ -1,3 +1,5 @@
+import type { DerivedTask } from './types';
+
 /** A follow-up is advisory. It grants no control over the work. */
 export interface ExecutionHealth {
   state: string;
@@ -5,6 +7,17 @@ export interface ExecutionHealth {
   needs_attention: boolean;
   wait_review_due: boolean;
   wait_since_unix_ms: number | null;
+}
+
+export function awaitingProgressReport(health?: ExecutionHealth | null) {
+  return health?.state === 'unknown' && health.reason === 'awaiting_progress_report';
+}
+
+/** Pickup is a display fact. It does not establish progress or a reported completion. */
+export function pickedUpWithoutProgress(task?: DerivedTask | null) {
+  return task?.status === 'unknown'
+    && task.unknownReasons.length === 1 && task.unknownReasons[0] === 'execution-unconfirmed'
+    && awaitingProgressReport(task.executionHealth);
 }
 
 export function followUp(health?: ExecutionHealth | null) {

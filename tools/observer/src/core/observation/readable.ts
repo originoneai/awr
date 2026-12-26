@@ -186,6 +186,21 @@ export function containsNameDiagnostics(text: string): boolean {
         .some(([path]) => /^(?:[A-Za-z]:\\|\/|~\/)/.test(path)));
 }
 
+// Reports sometimes include local setup instructions alongside a plain-language
+// update. Keep whole business sentences, without presenting a test command as
+// a step for the reader. Never use this filter to salvage a rejected payload.
+const SETUP_ONLY = /^\s*(?:(?:start with|run|use)\s+(?:npm|pnpm|yarn)\s+(?:run\s+\S+|start)|open via computer-use|(?:本地)?预览(?:需要)?监听\s*\d{2,5}\s*端口)[。.!]?\s*$/iu;
+const SETUP_REFERENCE = /\b(?:npm|pnpm|yarn)\s+(?:(?:run|exec)\s+[\w-]+|start)\b|\bcomputer-use\b|\blocalhost:\d{2,5}\b|监听\s*\d{2,5}\s*端口/giu;
+
+function withoutSetup(text: string, zh: boolean): string {
+  return text.split(/(?<=[。！？\n])|(?<=[.!?])(?=\s)/u)
+    .filter((sentence) => !SETUP_ONLY.test(sentence))
+    .join('')
+    .replace(SETUP_REFERENCE, zh ? '本地操作' : 'the local operation')
+    .replace(/(?<=[\p{L}\p{N}]) *[（(](\w+(?:\.\w+)+)[)）]/gu,
+      (match, name: string) => Object.hasOwn(OPERATION_VOCABULARY, name) ? '' : match);
+}
+
 /** Preserve business prose and public references while removing internal diagnostic values. */
 export function readableNarrative(text: string, language: string): string | null {
   // Diagnostic payloads stay in protected service history. A partial scrub of
@@ -206,7 +221,7 @@ export function readableNarrative(text: string, language: string): string | null
       .replace(new RegExp(INTERNAL_TOKEN.source, 'gi'), record)
       .replace(new RegExp(NUMBERED_ROLE.source, 'gi'), record)
       .replace(new RegExp(ERROR_CODE.source, 'gi'), zh ? '处理问题' : 'a processing issue');
-    return readableSentence(redacted, language);
+    return readableSentence(withoutSetup(redacted, zh), language);
   }).join('').trim();
   const content = result.replaceAll(record, '').replaceAll(file, '').replace(/[^\p{L}\p{N}]+/gu, '');
   return content ? result : null;

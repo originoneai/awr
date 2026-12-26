@@ -1,6 +1,6 @@
 import type { UseQueryOptions } from '@tanstack/react-query';
 import type { CompletionCounts } from '../display/CompletionBar';
-import { followUp } from '../../core/overview/execution';
+import { awaitingProgressReport, followUp, pickedUpWithoutProgress } from '../../core/overview/execution';
 import { groupWorks } from '../../core/observation';
 import { readsAsName } from '../../core/observation/owner';
 import { statementText } from '../../core/observation/values';
@@ -63,6 +63,7 @@ export interface WorkPlanTaskRow {
   title: string | null;
   workstreamId: string;
   status: DerivedTaskStatus;
+  awaitingProgress: boolean;
   agentActive: boolean | null;
   ownerName: string | null;
   ownerId: string | null;
@@ -243,48 +244,55 @@ function derivePendingBreakdown({
   };
 }
 
+function rowStatus(
+  task: DerivedTask | undefined, model: ProjectListModel | undefined,
+): Pick<WorkPlanTaskRow, 'status' | 'awaitingProgress' | 'attention' | 'highlighted'> {
+  const comparable = model?.ordering !== 'incomparable';
+  const freshness = model?.freshness.authoritative.status;
+  const status: DerivedTaskStatus = comparable ? task?.status ?? 'unknown' : 'unknown';
+  return {
+    status,
+    awaitingProgress: comparable && freshness !== 'failed' && freshness !== 'stale'
+      && task?.projectId === model?.project && pickedUpWithoutProgress(task),
+    attention: comparable ? followUp(task?.executionHealth) : null,
+    highlighted: status === 'returned',
+  };
+}
+
 function buildRowFromWork(
   work: TeamWork,
   derivedTask: DerivedTask | undefined,
-  orderingIncomparable: boolean,
+  model: ProjectListModel | undefined,
 ): WorkPlanTaskRow {
-  const status: DerivedTaskStatus = orderingIncomparable
-    ? 'unknown'
-    : (derivedTask?.status ?? 'unknown');
   const ownerName = cleanName(derivedTask?.owner?.displayName)
     ?? cleanName(statementText(work.owner_person));
   return {
     id: work.key,
     title: cleanText(work.title) ?? cleanText(derivedTask?.title),
     workstreamId: work.workstream_id,
-    status,
+    ...rowStatus(derivedTask, model),
     agentActive: derivedTask?.agentActive ?? null,
     ownerName,
     ownerId: derivedTask?.owner?.id ?? null,
-    nextStep: cleanText(work.next_step),
-    attention: orderingIncomparable ? null : followUp(derivedTask?.executionHealth),
-    highlighted: status === 'returned',
+    nextStep: awaitingProgressReport(derivedTask?.executionHealth) ? null : cleanText(work.next_step),
   };
 }
 
 function buildRowFromDerived(
   derivedTask: DerivedTask,
-  orderingIncomparable: boolean,
+  model: ProjectListModel | undefined,
 ): WorkPlanTaskRow | null {
   const id = cleanText(derivedTask.id);
   if (!id) return null;
-  const status: DerivedTaskStatus = orderingIncomparable ? 'unknown' : derivedTask.status;
   return {
     id,
     title: cleanText(derivedTask.title),
     workstreamId: '__ungrouped__',
-    status,
+    ...rowStatus(derivedTask, model),
     agentActive: derivedTask.agentActive ?? null,
     ownerName: cleanName(derivedTask.owner?.displayName),
     ownerId: derivedTask.owner?.id ?? null,
     nextStep: null,
-    attention: orderingIncomparable ? null : followUp(derivedTask.executionHealth),
-    highlighted: status === 'returned',
   };
 }
 
@@ -358,11 +366,11 @@ export function deriveWorkPlan({
         streamTitleById.set(wsId, cleanText(grouped.titles[wsId]));
         streamRowsById.set(wsId, []);
       }
-      streamRowsById.get(wsId)!.push(buildRowFromWork(work, derivedById.get(work.key), orderingIncomparable));
+      streamRowsById.get(wsId)!.push(buildRowFromWork(work, derivedById.get(work.key), usableModel));
     }
   } else if (derived) {
     const fallbackRows = derived.tasks
-      .map((task) => buildRowFromDerived(task, orderingIncomparable))
+      .map((task) => buildRowFromDerived(task, usableModel))
       .filter((row): row is WorkPlanTaskRow => row !== null);
     if (fallbackRows.length > 0) {
       streamOrder.push('__ungrouped__');

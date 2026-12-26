@@ -11,8 +11,10 @@ import { projectGoalsQueryOptions, type ProjectGoalEntry } from '../components/p
 import { ObservationForbidden } from '../components/states';
 import { WorkDetailPanel } from '../components/WorkDetailPanel';
 import { workLabel } from '../core/observation';
+import { extractFeedbackDimensions } from '../core/observation/feedback-diagnostic';
 import { readsAsName } from '../core/observation/owner';
 import { deriveOverview, type DerivedTask, type DerivedTaskStatus } from '../core/overview';
+import { awaitingProgressReport, pickedUpWithoutProgress } from '../core/overview/execution';
 import { isAuthError } from '../lib/api';
 import { isUsableInboxModel } from '../lib/inbox-model';
 import { projectLabel } from '../lib/project-label';
@@ -180,6 +182,8 @@ export function resolveTaskStatus({
   if (progressPhase === 'planned') return 'planned';
   if (progressPhase === 'delivered' || progressPhase === 'completed') return 'claimed';
 
+  // Starting an execution can change the runtime before its first report arrives.
+  if (!progress && awaitingProgressReport(snapshot?.observation?.execution_health)) return 'unknown';
   return mapRawTaskStatus(runtimeState || fallbackStatus);
 }
 
@@ -329,6 +333,7 @@ export function TaskDetailPage() {
   const backHref = project ? `/projects/${encodeURIComponent(project)}?tab=plan` : '/projects';
   const snapshotData = snapshot.isSuccess && snapshot.data.result.data.work_id === workId ? snapshot.data.result.data : undefined;
   const current = overviewModel.data?.freshness?.authoritative;
+  const overviewSource = overview.data?.freshness?.authoritative;
   const snapshotSource = snapshot.data?.freshness?.authoritative;
   const modelViewer = overviewModel.data?.input?.options?.views?.me?.personId;
   const person = overview.data?.identity?.person_id;
@@ -336,7 +341,7 @@ export function TaskDetailPage() {
   const conflict = (person != null && modelViewer != null && person !== modelViewer)
     || (snapshotData?.contract_hash && matchedWork?.contract_hash && snapshotData.contract_hash !== matchedWork.contract_hash)
     || (['project_revision', 'source_snapshot_id', 'coordinator_epoch'] as const).some((key) =>
-      [snapshot.data?.result[key], snapshotSource?.[key]].some((other) =>
+      [overviewSource?.[key], snapshot.data?.result[key], snapshotSource?.[key]].some((other) =>
         current?.[key] != null && other != null && current[key] !== other));
   const lastTrustedAtUnixMs = readTrustedTimestamp(snapshot.data)
     ?? readTrustedTimestamp(overviewModel.data)
@@ -352,6 +357,14 @@ export function TaskDetailPage() {
     nowUnixMs: overviewModel.data?.input?.options?.nowUnixMs ?? null,
     stalledAfterDays: overviewModel.data?.input?.options?.stalledAfterDays ?? 1,
   });
+  const abnormalLock = hasAbnormalLock(snapshotData, derivedStatus);
+  const observation = snapshotData?.observation;
+  const { dimensions, sessionActive } = extractFeedbackDimensions({ observation });
+  const awaitingProgress = derivedStatus === 'unknown' && pickedUpWithoutProgress(derivedTask)
+    && overview.isSuccess && overviewSource?.status === 'measured' && snapshotSource?.status === 'measured'
+    && !abnormalLock && sessionActive && dimensions.callerVisibility === 'visible'
+    && dimensions.clientCapability !== 'unsupported' && observation?.progress === null
+    && awaitingProgressReport(observation.execution_health);
 
   const resolvedTitle = derivedTask?.title ?? matchedWork?.title ?? null;
   const pageTitle = resolvedTitle
@@ -498,7 +511,7 @@ export function TaskDetailPage() {
               </Notice>
             </div>
           ) : null}
-          {!overviewModel.isPending && hasAbnormalLock(snapshotData, derivedStatus) ? (
+          {!overviewModel.isPending && abnormalLock ? (
             <Notice tone="warning">{t('inbox.page.recovery')}</Notice>
           ) : null}
 
@@ -516,6 +529,7 @@ export function TaskDetailPage() {
               overview={aligned && overviewModel.isSuccess ? overviewModel.data.input : undefined}
               focus={{
                 status: derivedStatus,
+                awaitingProgress,
                 waits: aligned?.waits.filter((wait) => wait.task === derivedTask) ?? [],
                 unavailable: !overviewModel.isPending && !aligned,
                 loading: overviewModel.isPending,

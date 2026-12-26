@@ -5,6 +5,20 @@ import { abbreviateIds, readableNarrative, readableSentence } from '../index';
 import { containsDiagnosticContent } from '../readable';
 
 describe('readableNarrative', () => {
+  it.each(['zh-CN', 'en-US'])('keeps the business update without local launch steps or redundant operation names in %s', (language) => {
+    expect(readableNarrative('等待样品确认。预览需要监听 4201 端口。尚未交付。', language)).toBe('等待样品确认。尚未交付。');
+    expect(readableNarrative('Send results (execution.report). Start with npm run preview. Pending approval.', language))
+      .toBe('Send results. Pending approval.');
+    expect(readableNarrative('提交依据（evidence.submit），等待核对。', language)).toBe('提交依据，等待核对。');
+    expect(readableNarrative('Open via computer-use.', language)).toBeNull();
+    expect(readableNarrative('Plan for 2027. Confirm 400 shipments.', language)).toBe('Plan for 2027. Confirm 400 shipments.');
+    expect(readableNarrative('Update. Run npm start with token=synthetic.', language)).toBeNull();
+    expect(readableNarrative('Can’t approve until npm start succeeds.', language)).toMatch(/^Can’t approve until .* succeeds\.$/);
+    expect(readableNarrative('预览需要监听 4201 端口，但尚未通过审核。', language)).toContain('尚未通过审核');
+    expect(readableNarrative('Port 150 accounts tomorrow.', language)).toBe('Port 150 accounts tomorrow.');
+    expect(readableNarrative('Online. http://localhost:4201/preview', language)).not.toContain('localhost');
+  });
+
   it.each(['zh-CN', 'en-US'])('withholds diagnostic payloads and sensitive assignments in %s', (language) => {
     for (const text of [
       'payload={"token":"synthetic-session-value","reason":"clarify scope"}',

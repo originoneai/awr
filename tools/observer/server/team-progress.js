@@ -17,7 +17,28 @@ function pullRequestReference(observation) {
     registration: registered ? 'registered' : 'checkpoint_mention', expected_head: registered?.head_sha || null };
 }
 
-function mapObservation(data) {
+// A work-level report can come from a previous assignee or an earlier
+// claim in the same session. Only the service can identify the claim boundary.
+function forCurrentClaim(observation) {
+  if (!observation || !Object.hasOwn(observation, 'current_progress')) return observation;
+  const { current_progress: report, claim, session } = observation;
+  // Never label a mismatched or malformed payload as this assignee's report.
+  const matches = claim?.state === 'active' && claim.lease_live === true
+    && typeof session?.id === 'string' && session.id.length > 0 && session.state === 'active'
+    && report?.origin?.session_id === session.id && report.contract_matches_current === true;
+  const progress = matches ? report : null;
+  const missing = { ...observation.missing };
+  if (progress === null && missing.progress == null) {
+    const capability = observation.client?.capabilities?.progress;
+    missing.progress = report !== null ? 'client_capability_unknown'
+      : capability === 'supported' ? 'not_reported_by_client'
+      : capability === 'unsupported' ? 'client_collection_unsupported' : 'client_capability_unknown';
+  }
+  return { ...observation, current_progress: progress, progress, missing };
+}
+
+function mapObservation(observation) {
+  const data = forCurrentClaim(observation);
   const session = data.session || {}, owner = data.responsibility || {};
   const participant = 'last_participation' in data ? data.last_participation || {} : session;
   const execution = data.execution, checkpoint = data.checkpoint, claim = data.claim;
@@ -261,4 +282,4 @@ function createGithubObserver(fetchImpl = fetch, now = Date.now) {
   return observe;
 }
 
-module.exports = { mapObservation, mapStructuredWaits, validStructuredWaits, pullRequestReference, createGithubObserver };
+module.exports = { forCurrentClaim, mapObservation, mapStructuredWaits, validStructuredWaits, pullRequestReference, createGithubObserver };

@@ -260,6 +260,25 @@ afterEach(async () => {
 });
 
 describe('WorkPlanPage (AWR-PPO-042)', () => {
+  it.each(['zh-CN', 'en-US'] as const)('replaces the previous next step with a pending progress report in %s', async (language) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    const model = makeRichModel();
+    model.input.dependencies = { coverage: 'complete', items: [] };
+    model.input.tasks.items = model.input.tasks.items!.map((task) => task.id === 'T-103' ? {
+      ...task, runtimeState: 'claimed', report: null,
+      executionHealth: { state: 'unknown', reason: 'awaiting_progress_report', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    } : task);
+    setupPlan({ model });
+    const row = await screen.findByTestId('work-plan-row-T-103');
+    const label = language === 'zh-CN' ? '已接手' : 'Picked up';
+    const meaning = language === 'zh-CN' ? '等待首次进度汇报' : 'Awaiting the first progress report';
+    await waitFor(() => expect(screen.getByTestId('plan-status-T-103').textContent).toBe(label));
+    expect(screen.getByTestId('plan-next-T-103').textContent).toBe(meaning);
+    expect(row.querySelector('.obs-tag')?.getAttribute('title')).toBe(meaning);
+    expect(row.querySelector('[data-live]')).toBeNull();
+    expect(row.textContent).not.toMatch(/重新联调提交流程|awaiting_progress_report/);
+  });
+
   it.each(['zh-CN', 'en-US'] as const)('shows recent rework and limited access after a refresh in %s', async (language) => {
     await act(async () => { await i18n.changeLanguage(language); });
     const model = makeRichModel();

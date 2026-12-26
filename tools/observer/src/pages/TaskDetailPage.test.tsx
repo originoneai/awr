@@ -160,6 +160,7 @@ function stubTaskMocks({
   leaseLive,
   viewerOnOverview = viewerId,
   snapshotRevision,
+  snapshotFreshness = 'measured',
   snapshotContract,
   executionHealth,
   observationOverrides,
@@ -173,6 +174,7 @@ function stubTaskMocks({
   leaseLive?: boolean;
   viewerOnOverview?: string;
   snapshotRevision?: string;
+  snapshotFreshness?: string;
   snapshotContract?: string;
   executionHealth?: Record<string, unknown>;
   observationOverrides?: Record<string, unknown>;
@@ -263,7 +265,7 @@ function stubTaskMocks({
               required_specs: [],
             },
           },
-          freshness: FRESHNESS,
+          freshness: { ...FRESHNESS, authoritative: { ...FRESHNESS.authoritative, status: snapshotFreshness } },
         });
       }
       if (body.query.op === 'review.inspect') {
@@ -324,6 +326,64 @@ afterEach(async () => {
 });
 
 describe('TaskDetailPage read-only progress and recovery', () => {
+  function stubPickup(overrides: Partial<Parameters<typeof stubTaskMocks>[0]> = {}) {
+    const executionHealth = {
+      state: 'unknown', reason: 'awaiting_progress_report', needs_attention: false,
+      wait_review_due: false, wait_since_unix_ms: null,
+    };
+    const model = stubTaskMocks({
+      workId: 'T-200', title: 'Reconcile orders', status: 'running', leaseLive: true,
+      executionHealth, snapshotRevision: '14',
+      ...overrides,
+      observationOverrides: {
+        progress: null, session: { state: 'active' }, client: { capabilities: { progress: 'unknown' } },
+        ...overrides.observationOverrides,
+      },
+    });
+    Object.assign(model.input.tasks.items[0], { report: null, executionHealth });
+    return model;
+  }
+
+  it.each(['zh-CN', 'en-US'])('distinguishes pickup from reported progress in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    stubPickup();
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain(language === 'zh-CN' ? '已接手' : 'Picked up');
+    expect(focus.textContent).toContain(language === 'zh-CN' ? '等待首次进度汇报' : 'Awaiting the first progress report');
+    expect(focus.textContent).not.toMatch(/awaiting_progress_report|在做|In progress/);
+    expect(focus.querySelector('button')).toBeNull();
+    expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
+    expect(screen.queryByTestId('work-feedback-diagnostic')).toBeNull();
+  });
+
+  it.each([
+    { snapshotRevision: '15' },
+    { viewerOnOverview: 'M-004' },
+    { snapshotContract: 'other' },
+    { snapshotFreshness: 'failed' },
+    { snapshotFreshness: 'stale' },
+    { leaseLive: false },
+    { observationOverrides: { session: { state: 'ended' } } },
+    { executionHealth: { state: 'unknown', reason: 'no_live_claim' } },
+    { observationOverrides: { missing: { progress: 'permission_restricted' } } },
+    { observationOverrides: { missing: { progress: 'client_collection_unsupported' } } },
+    { observationOverrides: { progress: { phase: 'testing', contract_matches_current: true } } },
+  ])('withholds pickup when the snapshot does not confirm it %o', async (overrides) => {
+    stubPickup(overrides);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).not.toMatch(/已接手|等待首次进度汇报/);
+  });
+
+  it('does not carry forward a previous instruction when the current run awaits a report', async () => {
+    const previous = 'Ask the manager to pick this up';
+    stubPickup({ observationOverrides: { progress: { next_action: previous, contract_matches_current: true } } });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    await screen.findByTestId('task-focus');
+    expect(screen.queryByText(previous)).toBeNull();
+  });
+
   it('renders zero human action buttons on a verified task and exposes 3 cohesive tabs with PageHeader meta', async () => {
     stubTaskMocks({ workId: 'T-107', title: '订单列表分页', status: 'verified' });
     const { container } = renderTaskDetail('/tasks/T-107?scope=P-001');

@@ -309,9 +309,10 @@ export function WorkPlanPage({ project }: { project: string }) {
         const titleText = task.title
           ? workLabel(task.title, { language, recordedTitle: true }).text
           : t('workPlan.taskUnnamed');
-        const nextText = task.attention ? t(`followUp.${task.attention}`) : task.nextStep
+        const pending = task.awaitingProgress && modelQuery.isSuccess ? t('display.pickup.meaning') : undefined;
+        const nextText = pending ?? (task.attention ? t(`followUp.${task.attention}`) : task.nextStep
           ? readableNarrative(task.nextStep, language) ?? t('workPlan.nextStepUnavailable')
-          : null;
+          : null);
 
         const cells = [
           <div className="work-plan-task">
@@ -326,7 +327,8 @@ export function WorkPlanPage({ project }: { project: string }) {
             ) : null}
           </div>,
           <span data-testid={`plan-status-${task.id}`}>
-            <TaskStatusTag status={task.status} live={task.agentActive === true} />
+            <TaskStatusTag status={task.status} live={task.agentActive === true}
+              label={pending ? t('display.pickup.label') : undefined} meaning={pending} />
           </span>,
         ];
         return {

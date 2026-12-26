@@ -160,6 +160,44 @@ function makePlanningCandidates(): PlanningCandidatesData {
 }
 
 describe('deriveWorkPlan', () => {
+  it.each([true, false])('keeps pickup separate from progress and completion counts (grouped: %s)', (grouped) => {
+    const model = makeModel();
+    const task = {
+      ...model.input.tasks.items![0], runtimeState: 'claimed', report: null,
+      executionHealth: {
+        state: 'unknown', reason: 'awaiting_progress_report', needs_attention: false,
+        wait_review_due: false, wait_since_unix_ms: null,
+      },
+    };
+    model.input.tasks = { coverage: 'complete', items: [task] };
+    model.input.dependencies = { coverage: 'complete', items: [] };
+    const overview = grouped ? makeOverview({ works: [makeOverview().works[0]] }) : undefined;
+    const plan = () => deriveWorkPlan({ projectKey: 'P-001', overview, model });
+    const confirmed = plan();
+    expect(confirmed.allTasks[0]).toMatchObject({ status: 'unknown', awaitingProgress: true, nextStep: null });
+    expect(confirmed.filters.all.count).toBe(1);
+    expect(confirmed.filters.claimed.items).toEqual([]);
+    expect(confirmed.filters.done.items).toEqual([]);
+    expect(confirmed.visibleGroups[0].counts).toBeNull();
+
+    model.ordering = 'incomparable';
+    expect(plan().allTasks[0].awaitingProgress).toBe(false);
+    delete model.ordering;
+    for (const status of ['stale', 'failed'] as const) {
+      model.freshness.authoritative.status = status;
+      expect(plan().allTasks[0].awaitingProgress).toBe(false);
+    }
+    model.freshness.authoritative.status = 'measured';
+    task.executionHealth.reason = 'no_live_claim';
+    expect(plan().allTasks[0].awaitingProgress).toBe(false);
+    task.executionHealth.reason = 'awaiting_progress_report';
+    task.executionHealth.state = 'recovery';
+    expect(plan().allTasks[0].awaitingProgress).toBe(false);
+    task.executionHealth.state = 'unknown';
+    model.input.dependencies = { coverage: 'unread', reason: 'permission-restricted' };
+    expect(plan().allTasks[0].awaitingProgress).toBe(false);
+  });
+
   it('derives exact filter counts, grouped workstreams, returned highlight, pending breakdown, and goal', () => {
     const result = deriveWorkPlan({
       projectKey: 'P-001',
