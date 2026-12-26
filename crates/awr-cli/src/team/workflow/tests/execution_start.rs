@@ -221,3 +221,43 @@ fn changed_input_or_another_preparation_never_cancels_implicitly() {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn rework_requires_a_current_return_and_fresh_admission() {
+    for case in ["returned", "stale", "open", "escalated"] {
+        let mut replies = reads(false);
+        replies[0]["data"]["observation"]["execution"] =
+            json!({"state":"succeeded","effects_settled":true,"recovery_blocked":false});
+        replies.push(receipt(false));
+        replies.extend(reads(true));
+        replies.push(receipt(true));
+        for n in [0, 5] {
+            replies[n]["data"]["observation"]["collaboration"] = json!({"review":{
+                "id":"round","current_candidate":case!="stale","repeated_return":case=="escalated",
+                "state":if case=="open" {"open"} else {"rejected"}
+            }});
+            replies[n + 1]["data"]["guidance"] =
+                json!({"code":"rework","action":{"op":"review.inspect"}});
+        }
+        if case != "returned" {
+            replies.truncate(2);
+        }
+        let (root, handle) = serve(replies);
+        assert_eq!(
+            run_execution_start(&root, &args(), true).is_ok(),
+            case == "returned"
+        );
+        let sent = handle.join().unwrap();
+        let writes: Vec<_> = sent
+            .iter()
+            .filter(|r| r.get("request_id").is_some())
+            .map(|r| r["op"].as_str().unwrap())
+            .collect();
+        if case == "returned" {
+            assert_eq!(writes, ["execution.prepare", "execution.start"]);
+        } else {
+            assert!(writes.is_empty());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}

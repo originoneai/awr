@@ -195,7 +195,18 @@ fn plan(
     let prior_pr = (prepared || retired)
         && guidance["code"] == "inspect_delivery"
         && guidance["action"]["op"] == "delivery.inspect";
+    // Review feedback remains visible while the owner starts a revision.
+    // It is advisory. Admission still needs the live claim and exact versions.
+    let review = &obs["collaboration"]["review"];
+    let returned = (settled || prepared || retired)
+        && guidance["code"] == "rework"
+        && guidance["action"]["op"] == "review.inspect"
+        && review["state"] == "rejected"
+        && review["current_candidate"] == true
+        && review["repeated_return"] == false
+        && string_at(review, "/id").is_some();
     if guidance["action"]["op"] != op
+        && !returned
         && !prior_pr
         && !((settled || retired)
             && ((guidance["code"] == "report_at_boundary"
