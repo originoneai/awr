@@ -13,6 +13,12 @@ const REAL_SNAPSHOTS = require('../src/test-fixtures/work-state/snapshots-run09.
 const REAL_ACTIVITY = require('../src/test-fixtures/activity/service-audit-development-run09.json');
 const QUEUE_SAMPLES = Object.fromEntries(['review.queue', 'team.reviewers'].map((op) => [op, require(`./fixtures/review-queue/${op}.json`)]));
 const CAPABILITIES_SAMPLE = require('./fixtures/capabilities-web-read.json');
+// The default upstream implements per-work review reads. Tests providing
+// project-wide list replies advertise the current server's capabilities.
+const LEGACY_CAPABILITIES = {
+  ...CAPABILITIES_SAMPLE,
+  queries: CAPABILITIES_SAMPLE.queries.filter((op) => !['review.rounds.list', 'approvals.list'].includes(op)),
+};
 const COOKIE = 'awr_web_session=synthetic-overview-reader';
 const AT = Date.now();
 const STREAM = REAL_OVERVIEW.workstreams[0].id;
@@ -98,7 +104,7 @@ function defaultReply(query, state) {
     plan: { organization: null, departments: [], project_department_ids: [], members: [] }, members: [],
   } } };
   if (query.op === 'capabilities') {
-    const body = { ...CAPABILITIES_SAMPLE, identity: { ...CAPABILITIES_SAMPLE.identity } };
+    const body = { ...LEGACY_CAPABILITIES, identity: { ...LEGACY_CAPABILITIES.identity } };
     delete body.identity.person_id;
     delete body.identity.person_display_name;
     return { body };
@@ -243,7 +249,7 @@ test('overview-model composes canonical facts from real extracts without inventi
 
 test('overview-model takes views.me only from the capabilities person identity', async (t) => {
   const { call, state } = await modelFixture(t, (query) => query.op === 'capabilities'
-    ? { body: CAPABILITIES_SAMPLE } : undefined);
+    ? { body: LEGACY_CAPABILITIES } : undefined);
   const result = await call();
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.deepEqual(result.input.options.views, {
@@ -254,7 +260,7 @@ test('overview-model takes views.me only from the capabilities person identity',
 });
 
 test('overview-model leaves views.me unknown when capabilities returns null person fields', async (t) => {
-  const body = structuredClone(CAPABILITIES_SAMPLE);
+  const body = structuredClone(LEGACY_CAPABILITIES);
   body.identity.person_id = null;
   body.identity.person_display_name = null;
   const { call } = await modelFixture(t, (query) => query.op === 'capabilities' ? { body } : undefined);
@@ -914,12 +920,7 @@ test('overview-model keeps missing reports absent across runtime states and chec
 
   const { call } = await modelFixture(t, (query, st) => {
     if (query.op === 'capabilities') {
-      return {
-        body: {
-          ...CAPABILITIES_SAMPLE,
-          queries: [...CAPABILITIES_SAMPLE.queries, 'review.rounds.list', 'approvals.list'],
-        },
-      };
+      return { body: CAPABILITIES_SAMPLE };
     }
     if (query.op === 'work.list') {
       return {
@@ -1048,12 +1049,7 @@ test('overview-model excludes Strategy A archived and cancelled historical basel
 
   const { call } = await modelFixture(t, (query, st) => {
     if (query.op === 'capabilities') {
-      return {
-        body: {
-          ...CAPABILITIES_SAMPLE,
-          queries: [...CAPABILITIES_SAMPLE.queries, 'review.rounds.list', 'approvals.list'],
-        },
-      };
+      return { body: CAPABILITIES_SAMPLE };
     }
     if (query.op === 'work.list') {
       return {
@@ -1123,7 +1119,7 @@ test('overview-model excludes Strategy A archived and cancelled historical basel
 });
 
 test('a bound reader has only the current service identity, never a browser session or assigned ownership by default', async (t) => {
-  const capabilities = structuredClone(CAPABILITIES_SAMPLE);
+  const capabilities = structuredClone(LEGACY_CAPABILITIES);
   capabilities.identity.role = 'project_admin';
   const { call, bridge, bind, state } = await modelFixture(t, (query, st) => {
     if (query.op === 'capabilities') return { body: capabilities };
