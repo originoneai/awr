@@ -162,8 +162,10 @@ Use the full delivery protocol for multiple manifest entries or binary content.
 The command checks that the published tip matches HEAD and contains the
 current target. It never pushes, merges or grants approval. The independent
 connector must still verify the commit. After an interruption, inspect the
-current submission before retrying. A different selection or existing review
-requires a deliberate decision.
+current submission before retrying. After a return, read the feedback, report
+a new execution, publish a new commit and use the same command. It replaces
+only the current returned version and requests a fresh decision. An open or
+approved review, or a concurrent change to that selection, blocks replacement.
 
 Use `submit-delivery` only for a real hosted pull request. A local branch is
 not a pull request. A registered URL is a reported observation and cannot

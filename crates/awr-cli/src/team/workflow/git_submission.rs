@@ -209,6 +209,37 @@ fn submit(client: &TeamClient, work: &mut PreparedWork, op: &str, args: Value) -
     Ok(receipt["data"].clone())
 }
 
+// A returned submission can be superseded by a different settled run and
+// commit. Never infer permission to overwrite an unrelated or accepted one.
+fn replacement_digest(
+    review: &Value,
+    inspected: &Value,
+    prior: &Value,
+    run: &Value,
+    head: &str,
+) -> awr_core::Result<String> {
+    let expected = string_at(prior, "/binding_digest").ok_or_else(invalid)?;
+    let old = &inspected["submission"];
+    if review["state"] != "rejected"
+        || review["current_candidate"] != true
+        || review["candidate_digest"] != expected
+        || prior["current"] != true
+        || inspected["state"] != "rejected"
+        || string_at(inspected, "/round_id").is_none()
+        || inspected["round_id"] != review["id"]
+        || inspected["contract_hash"] != run["contract_hash"]
+        || string_at(inspected, "/execution_id").is_none()
+        || inspected["execution_id"] == run["execution_id"]
+        || old["candidate_current"] != true
+        || old["candidate_digest"] != expected
+        || string_at(old, "/source_revision/value").is_none()
+        || old["source_revision"]["value"] == head
+    {
+        return Err(Error::SourceConflict("Check the returned review and report a new execution with a new published commit before resubmitting.".into()));
+    }
+    Ok(expected)
+}
+
 pub fn run_submit_git(project: &Path, args: &SubmitGitArgs, json_output: bool) -> CliResult<()> {
     let root = canonical_root(project);
     let (client, _) = resolve_team_client(&root, None)?;
@@ -224,7 +255,8 @@ pub fn run_submit_git(project: &Path, args: &SubmitGitArgs, json_output: bool) -
     if run["state"] == "prepared" || run["state"] == "running" {
         return Err(Error::RuleViolation("Your latest execution is still open. Inspect it and finish the authorized work and its report before submitting a branch.".into()).into());
     }
-    if !obs["collaboration"]["review"].is_null() {
+    let review = &obs["collaboration"]["review"];
+    if !review.is_null() && review["state"] != "rejected" {
         return Err(Error::RuleViolation(
             "A review is already recorded. Inspect that review before submitting another version."
                 .into(),
@@ -284,9 +316,25 @@ pub fn run_submit_git(project: &Path, args: &SubmitGitArgs, json_output: bool) -
     let git = published(&root, args)?;
     let (candidate, digest) = measured(args, &git, &desc["data"], run)?;
     let prior = &desc["data"]["stored_selection"];
-    if !prior.is_null() && (prior["binding_digest"] != digest || prior["current"] != true) {
-        return Err(Error::SourceConflict("A different version is already selected. Review the existing selection before replacing it.".into()).into());
-    }
+    let replacement = if !review.is_null() {
+        let round = string_at(review, "/id").ok_or_else(invalid)?;
+        let response = client.query_raw(&json!({"protocol_version":1, "op":"review.inspect",
+            "work_id":args.work,"workstream_id":work.workstream_id,"review_round_id":round}))?;
+        let inspected = &response["data"]["review"];
+        if response["project_revision"] != current["project_revision"]
+            || inspected["work_id"] != args.work
+        {
+            return Err(invalid().into());
+        }
+        Some(replacement_digest(
+            review, inspected, prior, run, &git.head,
+        )?)
+    } else {
+        if !prior.is_null() && (prior["binding_digest"] != digest || prior["current"] != true) {
+            return Err(Error::SourceConflict("A different version is already selected. Review the existing selection before replacing it.".into()).into());
+        }
+        None
+    };
     if args.dry_run {
         print_value(
             &json!({"dry_run":true,"work":args.work,"candidate_digest":digest,"candidate":candidate}),
@@ -294,7 +342,7 @@ pub fn run_submit_git(project: &Path, args: &SubmitGitArgs, json_output: bool) -
         );
         return Ok(());
     }
-    if prior.is_null() {
+    if prior.is_null() || replacement.is_some() {
         let selected = submit(
             &client,
             &mut work,
@@ -302,7 +350,7 @@ pub fn run_submit_git(project: &Path, args: &SubmitGitArgs, json_output: bool) -
             json!({
                 "source_snapshot_id":current["source_snapshot_id"],"session_id":sid,
                 "claim_id":claim_id,"fence":claim["fence"],"lease_version":claim["lease_version"],
-                "expected_selected_digest":null,"candidate":candidate
+                "expected_selected_digest":replacement,"candidate":candidate
             }),
         )?;
         if selected["candidate_digest"] != digest {
@@ -351,6 +399,37 @@ pub fn run_submit_git(project: &Path, args: &SubmitGitArgs, json_output: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_new_commit_and_run_can_replace_the_exact_returned_candidate() {
+        let review =
+            json!({"state":"rejected","current_candidate":true,"id":"r","candidate_digest":"old"});
+        let inspected = json!({"round_id":"r","contract_hash":"c","state":"rejected","execution_id":"e1",
+            "submission":{"candidate_current":true,"candidate_digest":"old","source_revision":{"value":"abc"}}});
+        let prior = json!({"binding_digest":"old","current":true});
+        let run = json!({"contract_hash":"c","execution_id":"e2"});
+        let check = |r: &Value, i: &Value, p: &Value, h: &str| replacement_digest(r, i, p, &run, h);
+        assert_eq!(check(&review, &inspected, &prior, "def").unwrap(), "old");
+        assert!(check(&review, &inspected, &prior, "abc").is_err());
+        for (field, value) in [
+            ("state", "approved"),
+            ("state", "open"),
+            ("execution_id", "e2"),
+            ("contract_hash", "other"),
+            ("round_id", "other"),
+        ] {
+            let mut changed = inspected.clone();
+            changed[field] = json!(value);
+            assert!(check(&review, &changed, &prior, "def").is_err());
+        }
+        for changed in [
+            json!({"current":false,"binding_digest":"old"}),
+            json!({"current":true,"binding_digest":"other"}),
+            Value::Null,
+        ] {
+            assert!(check(&review, &inspected, &changed, "def").is_err());
+        }
+    }
 
     #[test]
     fn remote_tip_must_be_unique_and_exact() {
