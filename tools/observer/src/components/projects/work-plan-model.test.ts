@@ -273,6 +273,102 @@ describe('deriveWorkPlan', () => {
     expect(plan().allTasks[0]).toMatchObject({ ownerId: null, ownerName: null });
   });
 
+  it('keeps the current report with its status while independent reads refresh', () => {
+    const { model, task, work, overview, plan } = reviewPlanFixture();
+    model.input.reviewRounds = { coverage: 'complete', items: [] };
+    task.runtimeState = work.status = 'claimed';
+    task.integrated = false;
+    task.phase = 'implementing';
+    Object.assign(task.executionHealth, { state: 'progressing', reason: 'recent_progress_report' });
+    work.next_step = 'Wait for the price list';
+    Object.assign(work, { observation_summary: { version: 1 } });
+    const report = { completed: false, reportedAtUnixMs: NOW - 1_000, nextAction: 'Check the invoice total' };
+    task.report = report;
+    const row = () => plan().allTasks[0];
+    expect(row()).toMatchObject({ status: 'running', nextStep: report.nextAction });
+    expect(plan(false).allTasks[0].nextStep).toBe(report.nextAction);
+
+    // No replacement instruction must not resurrect a wait, even with limited activity access.
+    task.report = { completed: false, reportedAtUnixMs: NOW };
+    expect(row().nextStep).toBeNull();
+    task.report = null;
+    expect(row().nextStep).toBeNull();
+    task.report = report;
+    task.phase = 'waiting_dependency';
+    Object.assign(task.executionHealth, { state: 'waiting', reason: 'structured_wait' });
+    const measurement = { status: 'measured' as const, coordinator_epoch: 'epoch', source_snapshot_id: 'scope' };
+    model.freshness.authoritative = { ...measurement, project_revision: '17' };
+    overview.freshness.authoritative = { ...measurement, project_revision: '18' };
+    expect(row()).toMatchObject({ status: 'unknown', nextStep: null, agentActive: null });
+    report.nextAction = 'Wait for the delivery date';
+    model.freshness.authoritative.project_revision = '18';
+    expect(row()).toMatchObject({ status: 'waiting', nextStep: report.nextAction });
+    overview.freshness.authoritative.source_snapshot_id = 'other';
+    expect(row()).toMatchObject({ status: 'unknown', nextStep: null });
+  });
+
+  it('uses a legacy action only when the old format omits the field', () => {
+    const { model, task, work, overview, plan } = reviewPlanFixture();
+    model.input.reviewRounds = { coverage: 'complete', items: [] };
+    task.runtimeState = work.status = 'claimed';
+    expect(plan().allTasks[0].nextStep).toBe(work.next_step);
+    task.report = { nextAction: null };
+    expect(plan().allTasks[0].nextStep).toBeNull();
+    task.report = null;
+    expect(plan().allTasks[0].nextStep).toBeNull();
+    task.report = { nextAction: 'Review the mockup' };
+    work.workstream_id = 'WS-002';
+    expect(plan().allTasks[0]).toMatchObject({ status: 'unknown', nextStep: null });
+    overview.project = 'P-002';
+    expect(plan().allTasks[0]).toMatchObject({ workstreamId: '__ungrouped__', nextStep: task.report.nextAction });
+  });
+
+  it('does not carry next steps across stale, restricted or mismatched reads', () => {
+    const { model, task, work, plan } = reviewPlanFixture();
+    task.runtimeState = work.status = 'claimed';
+    model.input.reviewRounds = { coverage: 'complete', items: [] };
+    task.report = { nextAction: 'Compare the invoices' };
+    work.next_step = 'Wait for a quote';
+    const next = () => plan().allTasks[0].nextStep;
+    model.ordering = 'incomparable';
+    expect(next()).toBeNull();
+    delete model.ordering;
+    model.freshness.authoritative.status = 'failed';
+    expect(next()).toBeNull();
+    model.freshness.authoritative.status = 'not_measured';
+    work.contract_hash = 'other';
+    expect(next()).toBeNull();
+    work.contract_hash = 'c1';
+    model.input.tasks = { coverage: 'partial', reason: 'permission-restricted', items: [task] };
+    expect(next()).toBeNull();
+    model.input.tasks = { coverage: 'unread', reason: 'permission-restricted' };
+    expect(next()).toBeNull();
+  });
+
+  it('shows a pending decision after review without asking for the same review again', () => {
+    const { task, work, plan } = reviewPlanFixture();
+    task.runtimeState = work.status = 'claimed';
+    task.report = { completed: false, nextAction: 'Wait for design review' };
+    Object.assign(task.executionHealth, { state: 'waiting', reason: 'open_wait' });
+    expect(plan().allTasks[0]).toMatchObject({ status: 'waiting', nextStep: null, outcome: null });
+    expect(plan().filters.done.items).toEqual([]);
+  });
+
+  it('keeps an unresolved question out of done even after the reviewed change was integrated', () => {
+    const { task, work, round, plan } = reviewPlanFixture();
+    task.runtimeState = work.status = 'claimed';
+    task.report = { completed: true, nextAction: 'Wait for review' };
+    task.acceptance = [{ evidence: [{ passed: true, current: true }] }];
+    Object.assign(round, {
+      independent: true, authorPersonId: 'M-002', reviewerPersonId: 'M-004', reviewerRole: 'independent_reviewer',
+    });
+    Object.assign(task.executionHealth, { state: 'waiting', reason: 'open_wait' });
+    expect(plan().allTasks[0]).toMatchObject({ status: 'waiting', outcome: null, nextStep: null });
+    expect(plan().filters.done.items).toEqual([]);
+    Object.assign(task.executionHealth, { state: 'progressing', reason: 'recent_progress_report' });
+    expect(plan().allTasks[0].status).toBe('verified');
+  });
+
   it('orders measured handoffs by the source revision and never carries the previous next action', () => {
     const { model, task, work, overview, plan } = reviewPlanFixture();
     const measurement = { status: 'measured' as const, coordinator_epoch: 'epoch', source_snapshot_id: 'scope' };

@@ -319,7 +319,7 @@ function rowOwner(task: DerivedTask | undefined, source: OverviewTask | undefine
  */
 export function deriveWorkPlan({
   projectKey,
-  overview,
+  overview: groupedOverview,
   model,
   planningCandidates,
   streamFilter = null,
@@ -334,6 +334,7 @@ export function deriveWorkPlan({
   activeFilter?: WorkPlanFilterId;
   referenceUnixMs?: number | null;
 }): WorkPlanModel {
+  const overview = groupedOverview?.project === projectKey ? groupedOverview : undefined;
   const usableModel = model?.project === projectKey && model.input && model.input.options ? model : undefined;
   const orderingIncomparable = usableModel?.ordering === 'incomparable';
   const nowUnixMs = typeof referenceUnixMs === 'number' && Number.isFinite(referenceUnixMs)
@@ -382,24 +383,35 @@ export function deriveWorkPlan({
     const raw = sources.get(id);
     const matches = !work || ((!raw?.contractHash || raw.contractHash === work.contract_hash)
       && (!raw?.workstreamId || raw.workstreamId === work.workstream_id));
-    const task = matches ? derivedById.get(id) : undefined;
     const source = useFacts && matches ? raw : undefined;
-    const status = orderingIncomparable ? 'unknown' : task?.status ?? 'unknown';
-    const outcome = rowOutcome(status, source, approvalsByTask.get(id));
+    // Older project-scoped responses can omit the row's project id. Their
+    // status is usable on its own, but cannot be joined to a second read.
+    const task = useFacts && (source || !work) ? derivedById.get(id) : undefined;
+    const status = task?.status ?? 'unknown';
+    const approved = approvalsByTask.get(id);
+    const outcome = rowOutcome(status, source, approved);
     const settled = outcome !== null || status === 'verified';
-    const next = modelNewer && source ? source.report?.nextAction : work?.next_step;
+    // The task read supplies both status and instruction. Only the legacy
+    // grouped format can hold a next step absent from the report schema.
+    const report = source?.report;
+    const legacyAction = report && !Object.hasOwn(report, 'nextAction') && !modelNewer
+      && at(work, ['observation_summary']) === undefined
+      && groupedPlane?.status !== 'failed' && groupedPlane?.status !== 'stale';
+    const next = legacyAction ? work?.next_step : report?.nextAction;
+    const reviewed = approved && source?.phase === 'ready_for_review';
     return {
       id,
       title: cleanText(work?.title) ?? cleanText(task?.title),
       workstreamId: work?.workstream_id ?? '__ungrouped__',
       status,
       outcome,
-      awaitingProgress: current && task?.projectId === projectKey && pickedUpWithoutProgress(task),
-      attention: orderingIncomparable || settled ? null : followUp(task?.executionHealth),
+      awaitingProgress: pickedUpWithoutProgress(task),
+      attention: settled ? null : followUp(task?.executionHealth),
       highlighted: status === 'returned',
       agentActive: task?.agentActive ?? null,
       ...(restricted && !task ? { ownerId: null, ownerName: null } : rowOwner(task, source, modelNewer, work)),
-      nextStep: settled || awaitingProgressReport(task?.executionHealth) ? null : cleanText(next),
+      nextStep: !task || settled || reviewed || source?.runtimeState === 'completed'
+        || awaitingProgressReport(task.executionHealth) ? null : cleanText(next),
     };
   }
 
