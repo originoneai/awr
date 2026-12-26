@@ -1,9 +1,11 @@
 #![cfg(unix)]
 use awr_server::delivery_adapter::LocalGitError;
+#[path = "fixtures/executable.rs"]
+mod executable;
 #[allow(dead_code)]
 mod actual {
     include!("../src/delivery_adapter/git_process.rs");
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
     use tokio::time::{sleep, timeout};
 
     async fn exercise(action: &str, parent_exits: bool) {
@@ -11,10 +13,11 @@ mod actual {
         fs::create_dir(&root).unwrap();
         let bin = root.join("launcher");
         let ending = if parent_exits { "exit 0" } else { "wait $!" };
-        fs::write(
+        super::executable::write_executable(
             &bin,
-            format!(
+            &format!(
                 r#"#!/bin/sh
+[ "$1" = --version ] && exit 0
 echo $$ > leader
 (
   (
@@ -32,9 +35,7 @@ echo $$ > leader
 {ending}
 "#
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let proc = GitProcess {
             executable: bin,
             repository: root.clone(),
@@ -49,6 +50,10 @@ echo $$ > leader
         });
         timeout(Duration::from_secs(8), async {
             while !root.join("ready").exists() || !root.join("leader").exists() {
+                assert!(
+                    !owner.is_finished(),
+                    "launcher stopped before the descendant was ready"
+                );
                 sleep(Duration::from_millis(5)).await
             }
             if parent_exits {

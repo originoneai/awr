@@ -787,33 +787,70 @@ async fn scheduled_original_rejects_corrupt_proof_without_overwriting_or_redispa
             }
             _ => unreachable!(),
         }
+        let calls = repo.api.calls.lock().unwrap().len();
+        let audit = delivery_audit(&f).await;
         let result = repo
             .integrator()
             .reconcile_original_current(&f.store, WORKER, &id)
-            .await
-            .unwrap();
-        assert_eq!(
-            result["unchanged"], false,
-            "corrupt proof accepted: {damage}"
-        );
-        let refreshed = f
-            .store
-            .inspect_integration(TENANT, PROJECT, WORKER, "a", &id)
-            .await
-            .unwrap();
-        assert_ne!(
-            refreshed["confirmation_fact_id"],
-            view["confirmation_fact_id"]
-        );
-        if damage == "report" {
+            .await;
+        if matches!(damage, "envelope" | "content-envelope") {
+            // The stored reference determines the fact slot. A mismatched slot
+            // invalidates the original observation before any provider query.
             assert_eq!(
-                std::fs::read(report).unwrap(),
-                b"synthetic corrupted original proof"
+                result.unwrap_err(),
+                GitHubError::PreconditionsChanged,
+                "{damage}"
             );
+            assert!(
+                matches!(
+                    f.store
+                        .inspect_integration(TENANT, PROJECT, WORKER, "a", &id)
+                        .await,
+                    Err(PgError::SourceDivergence)
+                ),
+                "{damage}"
+            );
+            let stored = f
+                .admin
+                .query_one(
+                    "SELECT confirmation_fact_id, state, confirmation_current
+                     FROM awr_team.delivery_integration_intents
+                     WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+                    &[&TENANT, &PROJECT, &id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(view["confirmation_fact_id"], stored.get::<_, String>(0));
+            assert_eq!(view["state"], stored.get::<_, String>(1));
+            assert_eq!(view["confirmation_current"], stored.get::<_, bool>(2));
+            assert_eq!(delivery_audit(&f).await, audit);
+            assert_eq!(repo.api.calls.lock().unwrap().len(), calls);
+        } else {
+            let result = result.unwrap_or_else(|error| panic!("{damage}: {error:?}"));
+            assert_eq!(
+                result["unchanged"], false,
+                "corrupt proof accepted: {damage}"
+            );
+            assert!(repo.api.calls.lock().unwrap().len() > calls);
+            let refreshed = f
+                .store
+                .inspect_integration(TENANT, PROJECT, WORKER, "a", &id)
+                .await
+                .unwrap();
+            assert_ne!(
+                refreshed["confirmation_fact_id"],
+                view["confirmation_fact_id"]
+            );
+            if damage == "report" {
+                assert_eq!(
+                    std::fs::read(report).unwrap(),
+                    b"synthetic corrupted original proof"
+                );
+            } else {
+                assert!(!index.exists());
+            }
         }
-        if damage == "index" {
-            assert!(!index.exists());
-        }
+        assert_eq!(f.guards().await, 1);
         assert_eq!(repo.receive.posts.load(Ordering::SeqCst), 0);
         no_completion(&f).await;
     }

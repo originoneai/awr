@@ -213,6 +213,14 @@ fn verification_envelope(
     }
 }
 
+fn normalize_generated_id(id: &mut Value, marker: &str) {
+    id.as_str()
+        .unwrap()
+        .parse::<awr_core::Id>()
+        .expect("generated ULID");
+    *id = json!(marker);
+}
+
 fn normalize_snapshot(body: &Value) -> Value {
     let mut normalized = body.clone();
     assert!(
@@ -230,7 +238,32 @@ fn normalize_snapshot(body: &Value) -> Value {
     assert!(normalized["data"]["snapshot"]["queried_at_unix_ms"].is_i64());
     normalized["data"]["snapshot"]["queried_at_unix_ms"] = json!(0);
 
-    if let Some(obs) = normalized["data"]["observation"].as_object_mut() {
+    let observation = &mut normalized["data"]["observation"];
+    let activity = &mut observation["execution_health"]["last_activity_at_unix_ms"];
+    assert!(activity.as_i64().is_some_and(|ms| ms > 0));
+    *activity = json!(0);
+
+    // Keep the same round across projections and preserve all fixed check IDs.
+    let review_id = &body["data"]["observation"]["collaboration"]["review"]["id"];
+    let facts = &mut observation["five_facts"];
+    assert_eq!(&facts["approved"]["round_id"], review_id);
+    if !review_id.is_null() {
+        normalize_generated_id(&mut facts["approved"]["round_id"], "<review_id>");
+    }
+    for id in facts["post_delivery_risk"]["invalidated_review_round_ids"]
+        .as_array_mut()
+        .unwrap()
+    {
+        assert_ne!(id, review_id);
+        normalize_generated_id(id, "<prior_review_id>");
+    }
+    for run in facts["verified"]["runs"].as_array_mut().unwrap() {
+        if run["check"] == "evidence.report" {
+            normalize_generated_id(&mut run["run_id"], "<evidence_id>");
+        }
+    }
+
+    if let Some(obs) = observation.as_object_mut() {
         assert!(obs.get("observed_at_unix_ms").is_some_and(Value::is_i64));
         obs.insert("observed_at_unix_ms".into(), json!(0));
         if obs
@@ -1146,6 +1179,25 @@ async fn criteria_examples_planning_publish_and_snapshot_evidence_lifecycle() {
     assert_eq!(
         snap_returned["data"]["acceptance_evidence"]["items"][0]["reason"],
         "review_returned"
+    );
+    // Verify generated IDs against their command receipts before comparing samples.
+    for (snapshot, round, evidence) in [
+        (&snap_supported, &round_v1, &ev_v1),
+        (&snap_returned, &round_v2, &ev_v2),
+    ] {
+        let facts = &snapshot["data"]["observation"]["five_facts"];
+        assert_eq!(facts["approved"]["round_id"], *round);
+        let report = facts["verified"]["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|run| run["check"] == "evidence.report")
+            .unwrap();
+        assert_eq!(report["run_id"], evidence["receipt"]["data"]["evidence_id"]);
+    }
+    assert_eq!(
+        snap_returned["data"]["observation"]["five_facts"]["post_delivery_risk"]["invalidated_review_round_ids"],
+        json!([round_v1])
     );
     verify_or_save_verbatim("work-snapshot-review-returned.json", &snap_returned);
 
