@@ -97,6 +97,8 @@ export interface OverviewTask {
   integrationRejected?: boolean;
   /** Server-verified authoritative Team independent completion receipt on the current contract. */
   completionVerified?: boolean | null;
+  /** A completion receipt under simulated member review, separate from verified work. */
+  simulatedCompletion?: boolean;
   /** Migrated Personal-phase completion backed by intact locally-verified Personal evidence. */
   personalVerified?: boolean | null;
   started?: boolean | null;

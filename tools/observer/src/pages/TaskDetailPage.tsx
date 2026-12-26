@@ -575,7 +575,14 @@ export function TaskDetailPage() {
   const ownerName = ownerRef
     ? (displayName && displayName !== ownerRef.id && readsAsName(displayName) ? displayName : null)
     : ownerFallbackName;
-  const agentLabel = derivedTask?.agentName ?? matchedWork?.agent;
+  // The list names the last reporter, which may be the person arranging a handoff.
+  const responsibility = observation?.responsibility;
+  const listedRuntime = asObject(at(matchedWork, ['observation_summary', 'runtime']));
+  const awaitingExecutor = responsibility?.current_executor == null
+    && (responsibility?.pending != null || observation?.runtime === null
+      || (listedRuntime?.value === null && listedRuntime.reason === 'no_runtime')
+      || derivedStatus === 'ready' || derivedStatus === 'planned');
+  const agentLabel = awaitingExecutor ? null : derivedTask?.agentName ?? matchedWork?.agent;
   const agentName = typeof agentLabel === 'string' && readsAsName(agentLabel.trim()) ? agentLabel.trim() : null;
   const projectList = projects.data?.projects ?? [];
   const matchedProjectIndex = projectList.findIndex((item) => item.key === project);

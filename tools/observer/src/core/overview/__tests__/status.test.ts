@@ -47,6 +47,36 @@ describe('nine task states', () => {
     });
   });
 
+  it.each([true, null])('counts a recorded simulated completion over an earlier wait (integrated: %s)', (integrated) => {
+    const task = startedTask('handoff', {
+      runtimeState: 'completed', phase: 'waiting_dependency', integrated, agentActive: false,
+      acceptance: undefined, simulatedCompletion: true,
+      executionHealth: { state: 'completed', reason: 'recorded_completion', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    });
+    const round = reviewRound('handoff', 'approved', { reviewerRole: 'simulated_member_reviewer', independent: undefined });
+    const rounds = { reviewRounds: complete([round]) };
+    expect(one(task, rounds)).toMatchObject({ status: 'claimed', verification: { independentReviewApproved: null, integrated } });
+    expect(one({ ...task, report: null }, rounds).status).toBe('claimed');
+    for (const change of [
+      { simulatedCompletion: false }, { runtimeState: 'claimed' }, { executionHealth: undefined },
+      { integrated: false }, { integrationRejected: true },
+    ]) expect(one({ ...task, ...change }, rounds).status).toBe('unknown');
+    expect(one(task, { reviewRounds: { coverage: 'partial', reason: 'permission-restricted', items: [round] } }).status).toBe('unknown');
+    for (const [state, expected] of [['rejected', 'returned'], ['open', 'review'], ['invalidated', 'unknown']] as const) {
+      expect(one(task, { reviewRounds: complete([{ ...round, state }]) }).status).toBe(expected);
+    }
+  });
+
+  it('does not upgrade a simulated receipt to independent approval even with full evidence and conflicting flags', () => {
+    const round = reviewRound('verified', 'approved', { reviewerRole: 'simulated_member_reviewer', independent: true });
+    const derived = one({
+      ...verifiedTask(), runtimeState: 'completed', simulatedCompletion: true,
+      executionHealth: { state: 'completed', reason: 'recorded_completion', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    }, verifiedInput([round]));
+    expect(derived.status).toBe('claimed');
+    expect(derived.verification.independentReviewApproved).not.toBe(true);
+  });
+
   it('derives reported complete without a submitted result as claimed', () => {
     const task = one(startedTask('claimed', {
       report: { completed: true, reportedAtUnixMs: NOW - DAY },

@@ -318,7 +318,7 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
   function deriveStatus(task: OverviewTask, taskId: string | null): StatusDerivation {
     const round = latestRoundByTask.get(taskId ?? '');
     const everyCriterionSupported = criterionSupport(task);
-    const independentReviewApproved = reviewApproval(round);
+    const independentReviewApproved = task.simulatedCompletion ? null : reviewApproval(round);
     const integrated = bool(task.integrated);
     const verification = { everyCriterionSupported, independentReviewApproved, integrated };
     const result = (status: DerivedTaskStatus, unknownReasons: string[] = []): StatusDerivation => ({
@@ -333,6 +333,17 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
 
     if (everyCriterionSupported === true && independentReviewApproved === true && integrated === true) {
       return result('verified');
+    }
+    // The executor's last report can predate closure. A simulated receipt
+    // needs a matching review and cannot stand in for human verification.
+    if (task.runtimeState === 'completed' && task.simulatedCompletion === true) {
+      if (reviewsComplete && round?.value.current === true && round.value.state === 'approved'
+        && round.value.reviewerRole === 'simulated_member_reviewer'
+        && task.executionHealth?.state === 'completed' && task.executionHealth.reason === 'recorded_completion'
+        && task.integrationRejected !== true && integrated !== false) {
+        return result('claimed');
+      }
+      return result('unknown', ['verification-incomplete']);
     }
     if (task.runtimeState === 'completed'
       && !(round?.value.current === true && round.value.state === 'invalidated')) {

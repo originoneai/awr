@@ -1757,7 +1757,7 @@ const enUS: Messages = {
     pickup: { label: 'Picked up', meaning: 'Awaiting the first progress report' },
     taskStatus: {
       verified: { label: 'Verified complete', meaning: 'Every acceptance criterion has supporting evidence, an independent review approved it, and the result is integrated' },
-      claimed: { label: 'Reported complete', meaning: 'The report says the work is done, but nothing was submitted for review, so it does not count as finished' },
+      claimed: { label: 'Reported complete', meaning: 'Completion was recorded, but verification requirements have not been met' },
       returned: { label: 'Returned by review', meaning: 'The latest review round reported problems that must be fixed' },
       review: { label: 'Waiting for review', meaning: 'A result was submitted and is waiting for someone who did not submit it to review' },
       running: { label: 'In progress', meaning: 'Work has started and remains in progress according to the latest records' },
@@ -1924,7 +1924,7 @@ const enUS: Messages = {
     filterLabel: 'Filter',
     filters: {
       all: 'All',
-      open: 'Open',
+      open: 'Unverified',
       review: 'Awaiting review',
       claimed: 'Reported done',
       done: 'Verified',

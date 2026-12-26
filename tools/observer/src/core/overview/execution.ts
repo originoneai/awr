@@ -9,15 +9,15 @@ export interface ExecutionHealth {
   wait_since_unix_ms: number | null;
 }
 
-/** A decision supersedes an instruction only when the service timestamps establish that order. */
-export function reportPrecedesReview(
+/** A review or wait supersedes an instruction only when the service timestamps establish that order. */
+export function reportPrecedesEvent(
   reportedAt: unknown,
-  decidedAt: number | null | undefined,
+  eventAt: number | null | undefined,
   observedAt: number | null | undefined,
 ): boolean {
   return typeof reportedAt === 'number' && Number.isSafeInteger(reportedAt) && reportedAt >= 0
-    && decidedAt != null && Number.isSafeInteger(decidedAt) && reportedAt < decidedAt
-    && observedAt != null && Number.isSafeInteger(observedAt) && decidedAt <= observedAt;
+    && eventAt != null && Number.isSafeInteger(eventAt) && reportedAt < eventAt
+    && observedAt != null && Number.isSafeInteger(observedAt) && eventAt <= observedAt;
 }
 
 export function awaitingProgressReport(health?: ExecutionHealth | null) {

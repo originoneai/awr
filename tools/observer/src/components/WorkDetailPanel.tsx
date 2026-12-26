@@ -18,7 +18,7 @@ import { statementText } from '../core/observation/values';
 import { humanText } from '../i18n/human-language';
 import { formatObservationValue } from '../i18n/craft';
 import type { OverviewInput } from '../core/overview';
-import { awaitingProgressReport, reportPrecedesReview } from '../core/overview/execution';
+import { awaitingProgressReport, reportPrecedesEvent } from '../core/overview/execution';
 import { isAuthError } from '../lib/api';
 import { criterionCheckOutcome, humanApprovalForDecision, requirementSupport } from '../lib/delivery';
 import { asArray, asObject, at } from '../lib/json';
@@ -400,13 +400,22 @@ function ProgressTab({
   const nextText = waitShown && action ? readableReportLabel(action, i18n.language) : state.next.fullText;
   const repeatsWait = waitShown && currentWaits?.some((item) => item.what === action || item.release_condition === action);
   const authoritativeStatus = query.data?.freshness?.authoritative?.status;
+  const observedAt = query.data?.freshness?.authoritative?.at_unix_ms;
   // The executor can post new instructions in the same phase after review.
   // Compare the two service timestamps, never the client or page-read clock.
-  const beforeReview = progress?.phase === 'ready_for_review' && reportPrecedesReview(
-    progress.reported_at_unix_ms, focus?.reviewed?.decidedAtUnixMs, query.data?.freshness?.authoritative?.at_unix_ms,
+  const beforeReview = progress?.phase === 'ready_for_review' && reportPrecedesEvent(
+    progress.reported_at_unix_ms, focus?.reviewed?.decidedAtUnixMs, observedAt,
   );
-  const next = !finished && !outdated && !repeatsWait && !focus?.loading && !focus?.unavailable
-    && !focus?.integrationRejection && !beforeReview
+  // A work-wide wait can move on while the executor's own last report stays
+  // unchanged. Only a later, visible checkpoint can replace its dependency guidance.
+  const beforeWait = !revisionConflict && authoritativeStatus === 'measured' && Boolean(currentWaits?.length)
+    && progress?.phase === 'waiting_dependency' && progress.contract_matches_current === true
+    && typeof progress.checkpoint_id === 'string' && progress.checkpoint_id.trim() !== ''
+    && typeof waits?.checkpoint_id === 'string' && waits.checkpoint_id.trim() !== '' && waits.checkpoint_id !== progress.checkpoint_id
+    && reportPrecedesEvent(progress.reported_at_unix_ms, waits.reported_at_unix_ms, observedAt);
+  const earlierReport = finished || outdated || beforeReview || beforeWait;
+  const next = !earlierReport && !repeatsWait && !focus?.loading && !focus?.unavailable
+    && !focus?.integrationRejection
     && progress?.contract_matches_current === true
     && authoritativeStatus !== 'failed' && authoritativeStatus !== 'stale'
     && !awaitingProgressReport(data.observation?.execution_health)
@@ -459,7 +468,7 @@ function ProgressTab({
             <section className="work-detail-section work-detail-update">
               <div className="work-detail-section-head">
                 <h2 className="work-detail-section-title">
-                  {t(outdated || beforeReview ? 'plan.detail.focus.earlier' : 'plan.detail.focus.update')}
+                  {t(earlierReport ? 'plan.detail.focus.earlier' : 'plan.detail.focus.update')}
                 </h2>
                 {state.lastReport.atUnixMs != null ? (
                   <span className="work-detail-section-note" data-testid="last-report">
