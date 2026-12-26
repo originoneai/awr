@@ -118,6 +118,28 @@ pub struct Signals {
     pub result: Option<i64>,
 }
 
+pub(in crate::workstream_read) struct Reading {
+    pub(in crate::workstream_read) signals: Signals,
+    row: tokio_postgres::Row,
+}
+
+impl Reading {
+    /// Use the last report, including repeats, rather than the last change of content.
+    pub(in crate::workstream_read) fn current_progress(
+        &self,
+        contract: &str,
+        observed: i64,
+    ) -> Option<Value> {
+        (self.signals.lease_live == Some(true)).then(|| {
+            if self.signals.report.is_some() {
+                crate::feedback::report_value(&self.row, "progress", contract, observed)
+            } else {
+                Value::Null
+            }
+        })
+    }
+}
+
 /// Callers supply the already authorized page (without its look-ahead row)
 /// or the explicitly selected observation. Never borrow a newer participant's
 /// feedback to assess the selected session. Open questions are work-wide.
@@ -128,7 +150,7 @@ pub(in crate::workstream_read) async fn read(
     auth: &ReaderAuthority,
     stream: &str,
     scopes: &[Scope<'_>],
-) -> PgResult<BTreeMap<String, Signals>> {
+) -> PgResult<BTreeMap<String, Reading>> {
     if scopes.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -136,7 +158,7 @@ pub(in crate::workstream_read) async fn read(
     // usage, lease renewals and changes to wait metadata do not reset progress.
     let rows = tx.query(
         "WITH selected AS MATERIALIZED (
-          SELECT b.work_id,b.contract_hash,s.id AS session_id,s.actor_id,s.state AS session_state,
+          SELECT b.work_id,b.contract_hash,s.id AS session_id,s.actor_id,s.client_id,s.state AS session_state,
             cp.created_at AS checkpoint_at,r.state AS runtime,r.recovery_blocked,
             cl.id AS claim_id,cl.acquired_at,
             cl.expires_at>statement_timestamp() AND cl.coordinator_epoch IS NOT DISTINCT FROM $5
@@ -192,6 +214,8 @@ pub(in crate::workstream_read) async fn read(
           (extract(epoch FROM w.created_at)*1000)::bigint AS open_wait,
           (extract(epoch FROM rev.created_at)*1000)::bigint AS review,
           (extract(epoch FROM p.created_at)*1000)::bigint AS report,p.id,p.waits,p.blocker,
+          cp.progress_json AS report_body,cp.next_action,cp.observed_revision,s.contract_hash,
+          s.session_id,s.actor_id,s.client_id,actor.display_name,
           (extract(epoch FROM progress.created_at)*1000)::bigint AS progress,
           (extract(epoch FROM blocked.created_at)*1000)::bigint AS blocked
         FROM selected s LEFT JOIN activity a USING(work_id)
@@ -201,13 +225,16 @@ pub(in crate::workstream_read) async fn read(
           ORDER BY round_index DESC LIMIT 1) rev ON rev.state='open'
         LEFT JOIN (SELECT DISTINCT ON (work_id) work_id,id,waits,blocker,created_at FROM changes
           ORDER BY work_id,observed_revision DESC,created_at DESC,id DESC) p ON p.work_id=s.work_id
+        LEFT JOIN awr_team.checkpoints cp ON s.lease_live AND cp.tenant_id=$1 AND cp.project_id=$2
+          AND cp.session_id=s.session_id AND cp.id=p.id
+        LEFT JOIN awr_team.actors actor ON actor.tenant_id=$1 AND actor.id=s.actor_id AND cp.id IS NOT NULL
         LEFT JOIN (SELECT DISTINCT ON (work_id) work_id,created_at FROM changes WHERE changed
           ORDER BY work_id,observed_revision DESC,created_at DESC,id DESC) progress ON progress.work_id=s.work_id
         LEFT JOIN (SELECT DISTINCT ON (work_id) work_id,created_at FROM changes WHERE wait_changed
           ORDER BY work_id,observed_revision DESC,created_at DESC,id DESC) blocked ON blocked.work_id=s.work_id",
         &[&tenant,&project,&stream,&json!(scopes),&auth.epoch]).await?;
     Ok(rows
-        .iter()
+        .into_iter()
         .map(|row| {
             let execution: Option<&str> = row.get("execution_state");
             let lease_live: Option<bool> = row.get("lease_live");
@@ -235,29 +262,27 @@ pub(in crate::workstream_read) async fn read(
                     };
                     Some((kind, row.get::<_, Option<i64>>("blocked")?))
                 });
-            (
-                row.get("work_id"),
-                Signals {
-                    work_activity: row.get("work_activity"),
-                    open_wait: row.get("open_wait"),
-                    review: row.get("review"),
-                    reported_wait,
-                    runtime: row.get("runtime"),
-                    session: row.get("session_state"),
-                    recovery: row.get::<_, Option<bool>>("recovery_blocked") == Some(true)
-                        || execution == Some("unknown")
-                        || (matches!(execution, Some("prepared" | "running"))
-                            && lease_live != Some(true)),
-                    terminal: matches!(execution, Some("succeeded" | "cancelled" | "failed")),
-                    lease_live,
-                    claimed: row.get("claimed"),
-                    started: row.get("started"),
-                    activity: row.get("activity"),
-                    report,
-                    progress: row.get("progress"),
-                    result: row.get("result"),
-                },
-            )
+            let signals = Signals {
+                work_activity: row.get("work_activity"),
+                open_wait: row.get("open_wait"),
+                review: row.get("review"),
+                reported_wait,
+                runtime: row.get("runtime"),
+                session: row.get("session_state"),
+                recovery: row.get::<_, Option<bool>>("recovery_blocked") == Some(true)
+                    || execution == Some("unknown")
+                    || (matches!(execution, Some("prepared" | "running"))
+                        && lease_live != Some(true)),
+                terminal: matches!(execution, Some("succeeded" | "cancelled" | "failed")),
+                lease_live,
+                claimed: row.get("claimed"),
+                started: row.get("started"),
+                activity: row.get("activity"),
+                report,
+                progress: row.get("progress"),
+                result: row.get("result"),
+            };
+            (row.get("work_id"), Reading { signals, row })
         })
         .collect())
 }

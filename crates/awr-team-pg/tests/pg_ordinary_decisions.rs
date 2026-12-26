@@ -7,7 +7,11 @@ use fixture::*;
 use serde_json::{Value, json};
 
 async fn start(store: &WorkstreamReadStore, token: &str, name: &str) -> String {
-    let prepared = prepare(store, token, "a").await;
+    start_on(store, token, "a", name).await
+}
+
+async fn start_on(store: &WorkstreamReadStore, token: &str, work: &str, name: &str) -> String {
+    let prepared = prepare(store, token, work).await;
     let result = store
         .commands()
         .execute(
@@ -30,16 +34,35 @@ async fn start(store: &WorkstreamReadStore, token: &str, name: &str) -> String {
 }
 
 async fn claim(store: &WorkstreamReadStore) -> Value {
-    let session = start(store, A, "question-author").await;
-    let p = prepare(store, A, "a").await;
+    claim_on(store, A, "a", "question-author", None).await
+}
+
+async fn claim_on(
+    store: &WorkstreamReadStore,
+    token: &str,
+    work: &str,
+    name: &str,
+    scope: Option<&str>,
+) -> Value {
+    let session = start_on(store, token, work, name).await;
+    let p = prepare(store, token, work).await;
     let work_version = if p["data"]["runtime"].is_null() {
         "0"
     } else {
         p["data"]["runtime"]["work_version"].as_str().unwrap()
     };
-    store.commands().execute(TENANT,PROJECT,A,command(&p,"take-question-work","task.claim_available",
-        json!({"session_id":session,"expected_session_version":"1","expected_responsibility_version":p["data"]["responsibility"]["version"],
-            "expected_work_version":work_version,"ttl_seconds":3600}))).await.unwrap()
+    let mut args = json!({"session_id":session,"expected_session_version":"1",
+        "expected_responsibility_version":p["data"]["responsibility"]["version"],
+        "expected_work_version":work_version,"ttl_seconds":3600});
+    if let Some(scope) = scope {
+        args["parallel_intent"] = json!({"channel_id":name,"declared_scope":[scope]});
+    }
+    let take = command(&p, &format!("take-{work}"), "task.claim_available", args);
+    store
+        .commands()
+        .execute(TENANT, PROJECT, token, take)
+        .await
+        .unwrap()
 }
 
 async fn request(
@@ -329,6 +352,17 @@ async fn ordinary_question_survives_sessions_and_records_one_attributed_answer()
         before["data"]["guidance"]["action"]["query"]["decision_id"],
         id
     );
+    let note = before["data"]["guidance"]["action"]["note"]
+        .as_str()
+        .unwrap();
+    for fragment in [
+        "requester",
+        "response_session",
+        "work_id",
+        "No claim is required",
+    ] {
+        assert!(note.contains(fragment), "{fragment}: {note}");
+    }
     let new_session = start(&store, B, "reviewer-new-session").await;
     let continued = prepare(&store, A, "a").await;
     assert_eq!(
@@ -368,6 +402,294 @@ async fn ordinary_question_survives_sessions_and_records_one_attributed_answer()
         store.query(TENANT, PROJECT, A, q).await.unwrap()["data"]["waiting_user"],
         false
     );
+}
+
+#[tokio::test]
+async fn responder_follows_the_question_to_its_work_without_disturbing_either_claim() {
+    let (_guard, admin, _, store) = setup_with_assigned_tasks().await;
+    enable_writes(&admin).await;
+    enable_reviewer(&admin).await;
+    admin
+        .batch_execute(
+            "UPDATE awr_team.project_memberships SET role='developer',
+        membership_version=membership_version+1 WHERE actor_id='reviewer'",
+        )
+        .await
+        .unwrap();
+    // Both fixture contracts cover src. Reserve disjoint paths for the two live claims.
+    let other = claim_on(&store, B, "aa-assigned", "own-work", Some("src/billing")).await;
+    let author = claim_on(&store, A, "a", "question-author", Some("src/import")).await;
+    let commands = store.commands();
+    let opened = commands
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            request(&store, &author, "import-timing", &["reviewer"]).await,
+        )
+        .await
+        .unwrap();
+    let id = opened["receipt"]["data"]["decision_id"].as_str().unwrap();
+    let wrong_session = other["receipt"]["data"]["session_id"].as_str().unwrap();
+    let wrong = answer(&store, B, wrong_session, id, "reply-from-another-work").await;
+    assert!(matches!(
+        commands.execute(TENANT, PROJECT, B, wrong).await,
+        Err(PgError::Forbidden)
+    ));
+
+    let list = store
+        .query(TENANT, PROJECT, B, query("decisions.list"))
+        .await
+        .unwrap();
+    let item = &list["data"]["items"][0];
+    assert_eq!(item["decision_id"], id);
+    assert_eq!(item["state"], "open");
+    assert_eq!(item["session_id_role"], "requester");
+    assert_eq!(item["session_id"], author["receipt"]["data"]["session_id"]);
+    assert!(!item.to_string().contains(wrong_session));
+    assert_eq!(
+        item["response_session"],
+        json!({
+            "next_command":"session.start","claim_required":false,
+            "next_query":{"op":"work.prepare","protocol_version":1,"work_id":"a"}
+        })
+    );
+    let before = store
+        .query(
+            TENANT,
+            PROJECT,
+            B,
+            serde_json::from_value(item["response_session"]["next_query"].clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(before["data"]["guidance"]["action"]["op"], "session.start");
+    let start = command(
+        &before,
+        "reply-session",
+        "session.start",
+        json!({"conversation_id":"own-work"}),
+    );
+    let started = commands.execute(TENANT, PROJECT, B, start).await.unwrap();
+    let own = &started["receipt"]["data"];
+    let listed = catalog(&store, B).await;
+    let question = &listed["data"]["items"][0];
+    let route = &question["response_session"];
+    assert_eq!(route["session_id"], own["session_id"]);
+    assert_eq!(route["session_version"], own["session_version"]);
+    assert_eq!(route["next_command"], "decision.respond");
+    assert_eq!(route["claim_required"], false);
+    assert_eq!(route["next_query"]["session_id"], own["session_id"]);
+    assert_eq!(route["next_query"]["work_id"], question["work_id"]);
+    let prepared = store
+        .query(
+            TENANT,
+            PROJECT,
+            B,
+            serde_json::from_value(route["next_query"].clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        prepared["data"]["guidance"]["action"]["op"],
+        "decision.respond"
+    );
+    assert_eq!(
+        prepared["data"]["context_hash"],
+        before["data"]["context_hash"]
+    );
+    assert!(
+        prepared["data"]["ordinary_decisions"]["items"][0]
+            .get("response_session")
+            .is_none()
+    );
+    let reply = command(
+        &prepared,
+        "reply-on-question-work",
+        "decision.respond",
+        json!({
+            "session_id":route["session_id"],"expected_session_version":route["session_version"],
+            "decision_id":question["decision_id"],"expected_decision_version":question["decision_version"],
+            "reply":"Schedule the import for the next release."
+        }),
+    );
+    let resolved = commands.execute(TENANT, PROJECT, B, reply).await.unwrap();
+    let result = &resolved["receipt"]["data"];
+    assert_eq!(result["applied"], true);
+    assert_eq!(
+        result["decision"]["resolution"]["session_id"],
+        own["session_id"]
+    );
+    assert_eq!(result["execution_authorized"], false);
+    assert!(
+        catalog(&store, B).await["data"]["items"][0]
+            .get("response_session")
+            .is_none()
+    );
+    for (token, claimed) in [(A, &author), (B, &other)] {
+        let receipt = &claimed["receipt"];
+        let work = receipt["work_id"].as_str().unwrap();
+        let current = prepare(&store, token, work).await;
+        assert_eq!(
+            current["data"]["responsibility"]["owner"],
+            claimed["current_responsibility"]["owner"]
+        );
+        assert_eq!(
+            current["data"]["responsibility"]["version"],
+            claimed["current_responsibility"]["version"]
+        );
+        let mut inspect = query("claim.inspect");
+        inspect.work_id = Some(work.into());
+        inspect.claim_id = Some(receipt["data"]["claim_id"].as_str().unwrap().into());
+        let checked = store.query(TENANT, PROJECT, token, inspect).await.unwrap();
+        let active = &checked["data"];
+        assert_eq!(active["lease_live"], true);
+        assert_eq!(active["owned_by_client"], true);
+        for field in ["session_id", "lease_version", "fence"] {
+            assert_eq!(active[field], receipt["data"][field]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn agent_response_navigation_honors_separate_read_and_session_grants_for_all_selectors() {
+    use awr_core::{
+        AgentAuthorization, AuthorizationScope, AuthorizationStatus, AuthorizedAction,
+        ExecutionSubjectKind, Id, IssueAuthorizationRequest, PersonId, RevokeAuthorizationRequest,
+    };
+    use awr_team_pg::AuthorizationStore;
+
+    let (_guard, admin, db, store) = setup().await;
+    enable_writes(&admin).await;
+    enable_reviewer(&admin).await;
+    admin.batch_execute(
+        "UPDATE awr_team.actors SET kind='agent' WHERE id='reviewer';
+         UPDATE awr_team.project_memberships SET role='developer',
+            membership_version=membership_version+1 WHERE actor_id='reviewer';
+         INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status)
+            VALUES('reader-tenant','reader-project','planner','Planner','active');
+         INSERT INTO awr_team.person_agent_bindings(tenant_id,project_id,id,person_id,agent_id,status)
+            VALUES('reader-tenant','reader-project','planner-agent','planner','reviewer','active');"
+    ).await.unwrap();
+    let grants =
+        AuthorizationStore::from_config(common::with_app_role(&common::test_config(), &db));
+    let planner = PersonId::new("planner").unwrap();
+    let grant = |id: &str, scope, action| IssueAuthorizationRequest {
+        request_key: format!("issue-{id}"),
+        authorization: AgentAuthorization {
+            id: id.into(),
+            authorizer_person_id: planner.clone(),
+            responsible_person_id: planner.clone(),
+            subject_kind: ExecutionSubjectKind::Agent,
+            subject_id: "reviewer".into(),
+            client_id: "cli-b".into(),
+            binding_id: Some("planner-agent".into()),
+            session_id: None,
+            model_id: None,
+            scope,
+            actions: [action].into(),
+            status: AuthorizationStatus::Active,
+            created_at_ms: 1000,
+            expires_at_ms: None,
+            revoked_at_ms: None,
+            revoked_by: None,
+            parent_authorization_id: None,
+            maintainer_person_id: None,
+            verifiable_capabilities: vec![],
+            self_reported_skill_hints: vec![],
+        },
+    };
+    let stream = Id::from(1);
+    let read = grant(
+        "read-stream",
+        AuthorizationScope::Workstream {
+            project_id: PROJECT.into(),
+            workstream_id: stream.to_string(),
+        },
+        AuthorizedAction::Inspect,
+    );
+    grants.issue(TENANT, PROJECT, &read).await.unwrap();
+    let author = claim(&store).await;
+    let ask = request(&store, &author, "release-planning", &["planner"]).await;
+    let opened = store
+        .commands()
+        .execute(TENANT, PROJECT, A, ask)
+        .await
+        .unwrap();
+    let id = opened["receipt"]["data"]["decision_id"].as_str().unwrap();
+    let mut by_work = query("decisions.list");
+    by_work.work_id = Some("a".into());
+    let mut by_stream = query("decisions.list");
+    by_stream.workstream_id = Some(stream);
+    let selectors = [query("decisions.list"), by_work, by_stream];
+    for selector in &selectors {
+        let list = store
+            .query(TENANT, PROJECT, B, selector.clone())
+            .await
+            .unwrap();
+        let item = &list["data"]["items"][0];
+        assert_eq!(item["decision_id"], id);
+        assert!(item.get("response_session").is_none());
+    }
+    let session = grant(
+        "maintain-task-session",
+        AuthorizationScope::Task {
+            project_id: PROJECT.into(),
+            work_item_id: "a".into(),
+        },
+        AuthorizedAction::StartWork,
+    );
+    grants.issue(TENANT, PROJECT, &session).await.unwrap();
+    let mut own = None;
+    for next in ["session.start", "decision.respond"] {
+        for selector in &selectors {
+            let list = store
+                .query(TENANT, PROJECT, B, selector.clone())
+                .await
+                .unwrap();
+            let item = &list["data"]["items"][0];
+            assert_eq!(item["decision_id"], id);
+            let route = &item["response_session"];
+            assert_eq!(route["next_command"], next, "{selector:?}");
+            assert_eq!(route["session_id"].as_str(), own.as_deref());
+            assert_eq!(route["next_query"]["work_id"], "a");
+        }
+        if own.is_none() {
+            own = Some(start(&store, B, "respond-as-planner").await);
+        }
+    }
+    let reply = answer(&store, B, own.as_deref().unwrap(), id, "planner-reply").await;
+    let resolved = store
+        .commands()
+        .execute(TENANT, PROJECT, B, reply)
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved["receipt"]["data"]["decision"]["resolution"]["person_id"],
+        "planner"
+    );
+
+    // The surviving session grant cannot substitute for a revoked read grant.
+    grants
+        .revoke(
+            TENANT,
+            PROJECT,
+            &RevokeAuthorizationRequest {
+                request_key: "withdraw-stream-access".into(),
+                authorization_id: read.authorization.id,
+                revoked_by: planner,
+                revoked_at_ms: 2000,
+                reason: "The planning review has ended.".into(),
+            },
+        )
+        .await
+        .unwrap();
+    for selector in selectors {
+        assert!(matches!(
+            store.query(TENANT, PROJECT, B, selector).await,
+            Err(PgError::Forbidden)
+        ));
+    }
 }
 
 #[tokio::test]
@@ -475,6 +797,11 @@ async fn a_member_cannot_answer_another_members_question_without_explicit_respon
     let id = opened["receipt"]["data"]["decision_id"].as_str().unwrap();
     let session = c["receipt"]["data"]["session_id"].as_str().unwrap();
     let wrong = answer(&store, A, session, id, "wrong-responder").await;
+    assert!(
+        catalog(&store, A).await["data"]["items"][0]
+            .get("response_session")
+            .is_none()
+    );
     assert!(matches!(
         store.commands().execute(TENANT, PROJECT, A, wrong).await,
         Err(PgError::Forbidden)

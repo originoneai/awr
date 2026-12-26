@@ -472,10 +472,14 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
   const tasks: DerivedTask[] = taskInputs.map((task, index) => {
     const taskId = taskIds[index];
     const derived = deriveStatus(task, taskId);
+    const owner = person(task.ownerPersonId);
+    const label = taskId && owner && task.ownerLabel?.id === owner.id
+      ? text(task.ownerLabel.displayName)?.trim() : null;
     return {
       id: taskId,
       title: text(task.title),
-      owner: person(task.ownerPersonId),
+      owner,
+      ...(label && label !== owner?.id ? { ownerDisplayName: label } : {}),
       agentName: text(task.agentName),
       agentActive: task.executionHealth?.state === 'inactive' ? false : bool(task.agentActive),
       projectId: id(task.projectId),

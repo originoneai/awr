@@ -160,6 +160,8 @@ function stubTaskMocks({
   leaseLive,
   viewerOnOverview = viewerId,
   snapshotRevision,
+  versions,
+  snapshotFreshness = 'measured',
   snapshotContract,
   executionHealth,
   observationOverrides,
@@ -173,6 +175,8 @@ function stubTaskMocks({
   leaseLive?: boolean;
   viewerOnOverview?: string;
   snapshotRevision?: string;
+  versions?: { project_revision: string; source_snapshot_id: string; coordinator_epoch: string };
+  snapshotFreshness?: string;
   snapshotContract?: string;
   executionHealth?: Record<string, unknown>;
   observationOverrides?: Record<string, unknown>;
@@ -201,14 +205,14 @@ function stubTaskMocks({
           key: workId,
           title,
           workstream_id: 'WS-1',
-          status,
+          status: versions ? runtime.state : status,
           owner_person: '林悦',
           agent: 'Claude Code',
           next_step: null,
           detail_loaded: true,
           contract_hash: 'c1',
         }],
-        freshness: FRESHNESS,
+        freshness: { ...FRESHNESS, authoritative: { ...FRESHNESS.authoritative, ...versions } },
       });
     }
     if (url.includes('/api/team/activity')) {
@@ -224,6 +228,7 @@ function stubTaskMocks({
           ok: true,
           result: {
             protocol_version: 1,
+            ...versions,
             project_revision: snapshotRevision,
             data: {
               work_id: workId,
@@ -263,7 +268,7 @@ function stubTaskMocks({
               required_specs: [],
             },
           },
-          freshness: FRESHNESS,
+          freshness: { ...FRESHNESS, authoritative: { ...FRESHNESS.authoritative, ...versions, status: snapshotFreshness } },
         });
       }
       if (body.query.op === 'review.inspect') {
@@ -324,6 +329,194 @@ afterEach(async () => {
 });
 
 describe('TaskDetailPage read-only progress and recovery', () => {
+  function stubPickup(overrides: Partial<Parameters<typeof stubTaskMocks>[0]> = {}) {
+    const executionHealth = {
+      state: 'unknown', reason: 'awaiting_progress_report', needs_attention: false,
+      wait_review_due: false, wait_since_unix_ms: null,
+    };
+    const model = stubTaskMocks({
+      workId: 'T-200', title: 'Reconcile orders', status: 'running', leaseLive: true,
+      executionHealth, snapshotRevision: '14',
+      ...overrides,
+      observationOverrides: {
+        progress: null, session: { state: 'active' }, client: { capabilities: { progress: 'unknown' } },
+        ...overrides.observationOverrides,
+      },
+    });
+    Object.assign(model.input.tasks.items[0], { report: null, executionHealth });
+    return model;
+  }
+
+  it.each(['zh-CN', 'en-US'])('distinguishes pickup from reported progress in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    stubPickup();
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain(language === 'zh-CN' ? '已接手' : 'Picked up');
+    expect(focus.textContent).toContain(language === 'zh-CN' ? '等待首次进度汇报' : 'Awaiting the first progress report');
+    expect(focus.textContent).not.toMatch(/awaiting_progress_report|在做|In progress/);
+    expect(focus.querySelector('button')).toBeNull();
+    expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
+    expect(screen.queryByTestId('work-feedback-diagnostic')).toBeNull();
+  });
+
+  it.each([
+    { snapshotRevision: '15' },
+    { viewerOnOverview: 'M-004' },
+    { snapshotContract: 'other' },
+    { snapshotFreshness: 'failed' },
+    { snapshotFreshness: 'stale' },
+    { leaseLive: false },
+    { observationOverrides: { session: { state: 'ended' } } },
+    { executionHealth: { state: 'unknown', reason: 'no_live_claim' } },
+    { observationOverrides: { missing: { progress: 'permission_restricted' } } },
+    { observationOverrides: { missing: { progress: 'client_collection_unsupported' } } },
+    { observationOverrides: { progress: { phase: 'testing', contract_matches_current: true } } },
+  ])('withholds pickup when the snapshot does not confirm it %o', async (overrides) => {
+    stubPickup(overrides);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).not.toMatch(/已接手|等待首次进度汇报/);
+  });
+
+  function restrictedActivity(reported: boolean, overrides: Partial<Parameters<typeof stubTaskMocks>[0]> = {}) {
+    const progress = reported ? {
+      phase: 'implementing', summary: '订单核对中', contract_matches_current: true,
+      reported_at_unix_ms: NOW - 100, stale: false, origin: { session_id: 's1' },
+    } : null;
+    const executionHealth = {
+      state: reported ? 'progressing' : 'unknown',
+      reason: reported ? 'recent_progress_report' : 'awaiting_progress_report',
+      needs_attention: false, wait_review_due: false, wait_since_unix_ms: null, lease_live: true,
+    };
+    const model = stubTaskMocks({
+      workId: 'T-200', title: '订单核对', status: 'running', leaseLive: true,
+      versions: { project_revision: '14', source_snapshot_id: 'source-1', coordinator_epoch: 'epoch-1' },
+      snapshotRevision: '14', snapshotContract: 'c1', executionHealth, ...overrides,
+      observationOverrides: {
+        work_id: 'T-200', workstream_id: 'WS-1', contract_hash: 'c1',
+        claim: { state: 'active', lease_live: true, epoch_matches_current: true },
+        session: { id: 's1', state: 'active' }, progress,
+        ...overrides.observationOverrides,
+      },
+    });
+    Object.assign(model.input.activity, { coverage: 'partial', reason: 'permission-restricted' });
+    Object.assign(model.input.tasks.items[0], {
+      report: reported ? { completed: false, reportedAtUnixMs: NOW - 100 } : null,
+      workstreamId: 'WS-1', contractHash: 'c1', executionHealth,
+    });
+    model.freshness.authoritative = { ...model.freshness.authoritative, status: 'not_measured' };
+    return model;
+  }
+
+  it.each([false, true])('shows confirmed task facts without relying on restricted activity (reported=%s)', async (reported) => {
+    const model = restrictedActivity(reported, { decisionForViewer: true });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain(reported ? '在做' : '等待首次进度汇报');
+    expect(focus.textContent).not.toContain('暂时无法确认最新进展');
+    expect(focus.textContent).not.toContain('等你决定');
+    expect(focus.textContent).not.toContain(model.input.decisions.items[0].question);
+  });
+
+  it('shows an active wait without promoting a personal decision from a partial model', async () => {
+    const health = { state: 'waiting', reason: 'open_wait' };
+    const model = restrictedActivity(true, { executionHealth: health, decisionForViewer: true });
+    Object.assign(model.input.tasks.items[0], { executionHealth: health });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain('在等');
+    expect(focus.textContent).not.toContain('等你决定');
+  });
+
+  function waitBeforeReport(change: Partial<Parameters<typeof stubTaskMocks>[0]> = {}) {
+    const health = {
+      state: 'waiting', reason: 'open_wait', needs_attention: false, wait_review_due: false,
+      wait_since_unix_ms: NOW - 1000, lease_live: true,
+    };
+    const model = restrictedActivity(false, {
+      executionHealth: health, decisionForViewer: true, ...change,
+      observationOverrides: {
+        waiting_user: true, missing: { progress: 'not_reported_by_client' }, ...change.observationOverrides,
+      },
+    });
+    Object.assign(model.input.tasks.items[0], { executionHealth: health });
+    return model;
+  }
+
+  it.each(['zh-CN', 'en-US'])('shows a confirmed wait before the first report without assigning a decision in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const model = waitBeforeReport();
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain(i18n.t('display.taskStatus.waiting.label'));
+    expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.mine'));
+    expect(focus.textContent).not.toContain(model.input.decisions.items[0].question);
+    expect(focus.textContent).not.toContain(i18n.t('display.pickup.meaning'));
+    expect(container.textContent).not.toMatch(/open_wait|waiting_user|not_reported_by_client/);
+    expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
+  });
+
+  it('clears the wait on the same page when the reply arrives before a report', async () => {
+    waitBeforeReport();
+    const { queryClient } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain(i18n.t('display.taskStatus.waiting.label'));
+    const model = restrictedActivity(false, {
+      decisionForViewer: true, observationOverrides: { waiting_user: false },
+      versions: { project_revision: '15', source_snapshot_id: 'source-1', coordinator_epoch: 'epoch-1' },
+      snapshotRevision: '15',
+    });
+    model.input.decisions.items[0].state = 'replied';
+    model.freshness.authoritative.project_revision = '15';
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ['team'] }); });
+    await waitFor(() => expect(screen.getByTestId('task-focus').textContent).toContain(i18n.t('display.pickup.meaning')));
+    expect(screen.getByTestId('task-focus').textContent).not.toContain(i18n.t('display.taskStatus.waiting.label'));
+    expect(screen.queryByTestId('task-version-conflict')).toBeNull();
+  });
+
+  it.each([
+    { observationOverrides: { waiting_user: false } },
+    { observationOverrides: { missing: { progress: 'permission_restricted' } } },
+    { observationOverrides: { claim: { state: 'active', lease_live: false } } },
+    { snapshotFreshness: 'stale' },
+    { snapshotContract: 'other' },
+    { executionHealth: { state: 'waiting', reason: 'open_wait', wait_since_unix_ms: NOW - 2000 } },
+    { executionHealth: { state: 'unknown', reason: 'awaiting_progress_report' } },
+  ])('withholds an unconfirmed wait without a report %o', async (change) => {
+    waitBeforeReport(change);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('task-focus')).textContent).toContain(i18n.t('plan.detail.focus.unavailable'));
+    expect(screen.queryByText(i18n.t('plan.detail.focus.mine'))).toBeNull();
+  });
+
+  it.each([
+    { snapshotRevision: '15' },
+    { versions: undefined },
+    { executionHealth: { state: 'progressing', reason: 'recent_progress_report', lease_live: false } },
+    { executionHealth: { state: 'progressing', reason: 'recent_progress_report', report_stale: true } },
+    { snapshotContract: 'other' },
+    { snapshotFreshness: 'stale' },
+    { viewerOnOverview: 'another' },
+    { observationOverrides: { workstream_id: 'another' } },
+    { observationOverrides: { claim: { state: 'active', lease_live: false } } },
+    { observationOverrides: { session: { id: 'another', state: 'active' } } },
+    { observationOverrides: { runtime: { state: 'claimed', recovery_blocked: true } } },
+    { observationOverrides: { missing: { progress: 'permission_restricted' } } },
+  ])('does not infer current progress from an unconfirmed task read %o', async (change) => {
+    restrictedActivity(true, change);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('task-focus')).textContent).toContain('暂时无法确认最新进展');
+  });
+
+  it('does not carry forward a previous instruction when the current run awaits a report', async () => {
+    const previous = 'Ask the manager to pick this up';
+    stubPickup({ observationOverrides: { progress: { next_action: previous, contract_matches_current: true } } });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    await screen.findByTestId('task-focus');
+    expect(screen.queryByText(previous)).toBeNull();
+  });
+
   it('renders zero human action buttons on a verified task and exposes 3 cohesive tabs with PageHeader meta', async () => {
     stubTaskMocks({ workId: 'T-107', title: '订单列表分页', status: 'verified' });
     const { container } = renderTaskDetail('/tasks/T-107?scope=P-001');
@@ -627,6 +820,40 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     },
   );
 
+  const freshReads = () => vi.mocked(fetch).mock.calls.map(([input]) => String(input))
+    .filter((url) => url.includes('fresh=1')).sort();
+
+  it('automatically reconciles a newer snapshot with both cached project reads', async () => {
+    restrictedActivity(false);
+    const read = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const response = await read(input, init);
+      if (!String(input).includes('/api/team/overview') || String(input).includes('fresh=1')) return response;
+      const cached = await response.json();
+      cached.freshness.authoritative.project_revision = '13';
+      return json(cached);
+    });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    await waitFor(() => expect(screen.getByTestId('task-focus').textContent).toContain(i18n.t('display.pickup.meaning')));
+    expect(screen.queryByTestId('task-version-conflict')).toBeNull();
+    expect(freshReads()).toEqual([
+      '/api/team/overview-model?project=P-001&fresh=1',
+      '/api/team/overview?project=P-001&fresh=1',
+    ]);
+  });
+
+  it('does not automatically retry a different viewer or disclose a restricted report', async () => {
+    restrictedActivity(false, {
+      viewerOnOverview: 'another', observationOverrides: { missing: { progress: 'permission_restricted' } },
+    });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const diagnostic = await screen.findByTestId('work-feedback-diagnostic');
+    expect(diagnostic.getAttribute('data-diagnostic-state')).toBe('permission_restricted');
+    expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
+    expect(screen.queryByTestId('conflict-retry-button')).toBeNull();
+    expect(freshReads()).toEqual([]);
+  });
+
   it('fault mode 2 (delay / cross-read version conflict): shows last trusted timestamp and Retry button that triggers a fresh re-read', async () => {
     stubTaskMocks({
       workId: 'T-203',
@@ -634,21 +861,28 @@ describe('TaskDetailPage read-only progress and recovery', () => {
       status: 'running',
       snapshotRevision: '15',
     });
-    const { container } = renderTaskDetail('/tasks/T-203?scope=P-001');
+    const { container, queryClient } = renderTaskDetail('/tasks/T-203?scope=P-001');
     const conflictBanner = await screen.findByTestId('task-version-conflict');
     expect(conflictBanner.textContent).toContain('暂时无法确认进展');
     expect(screen.getByTestId('conflict-last-trusted-at')).toBeTruthy();
+    await waitFor(() => expect(freshReads()).toHaveLength(2));
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
+    expect(screen.getAllByRole('button', { name: /重\s*试/ })).toHaveLength(1);
     expect(findHumanLanguageViolations(container)).toEqual([]);
     const a11y = await axe(container);
     expect(a11y.violations).toEqual([]);
 
     const user = userEvent.setup();
     await user.click(screen.getByTestId('conflict-retry-button'));
-    await waitFor(() => {
-      const urls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
-      expect(urls.some((url) => url.includes('/api/team/overview-model?project=P-001&fresh=1')
-        || url.includes('/api/team/overview?project=P-001&fresh=1'))).toBe(true);
-    });
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    expect(freshReads()).toEqual([
+      '/api/team/overview-model?project=P-001&fresh=1',
+      '/api/team/overview-model?project=P-001&fresh=1',
+      '/api/team/overview?project=P-001&fresh=1',
+      '/api/team/overview?project=P-001&fresh=1',
+    ]);
+    expect(screen.getByTestId('task-version-conflict')).toBeTruthy();
   });
 
   it.each(['zh-CN', 'en-US'] as const)(

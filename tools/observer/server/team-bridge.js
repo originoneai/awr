@@ -5,7 +5,7 @@
  */
 'use strict';
 
-const { mapObservation, mapStructuredWaits, validStructuredWaits, createGithubObserver } = require('./team-progress');
+const { forCurrentClaim, mapObservation, mapStructuredWaits, validStructuredWaits, createGithubObserver } = require('./team-progress');
 const { projectDirectory } = require('./directory');
 const { createDemoOrganization, DemoReadError, DEMO_FUTURE_READ_OPS, canonicalOverviewInput, demoOverviewAsOf,
   canonicalProjectList, canonicalPeriodUpdates, canonicalOrganizationDirectory,
@@ -1644,7 +1644,9 @@ function readFreshness(result, readAtMs, { asOfClock = null } = {}) {
     ? result.data : null;
   const reporting = (data && (data.reporting || (data.observation && data.observation.reporting))) || null;
   const declaredBound = reporting && Number.isFinite(reporting.stale_after_ms) ? reporting.stale_after_ms : null;
-  const progress = (data && ((data.observation && data.observation.progress) || data.progress)) || null;
+  const observation = data?.observation ?? data;
+  const progress = observation && Object.hasOwn(observation, 'current_progress')
+    ? observation.current_progress : observation?.progress ?? data?.progress;
   const report_received = progress
     && (Number.isFinite(progress.reported_at_unix_ms) || typeof progress.recorded_project_revision === 'string')
     ? {
@@ -1773,7 +1775,7 @@ function overviewHistoricalWorkFromList(item, workstreamId) {
 }
 
 /** Map only facts carried by work.list; unknown is not a measured absence. */
-function overviewTaskFromList(item, project, workstreamId) {
+function overviewTaskFromList(item, project, workstreamId, namedMembers) {
   const task = {};
   copyOverviewField(task, 'id', item, 'work_id');
   copyOverviewField(task, 'title', item);
@@ -1796,6 +1798,11 @@ function overviewTaskFromList(item, project, workstreamId) {
   if (hasField(owner, 'value')) {
     if (owner.value != null && typeof owner.value === 'object') {
       copyOverviewField(task, 'ownerPersonId', owner.value, 'person_id');
+      const name = typeof owner.value.display_name === 'string' ? owner.value.display_name.trim() : '';
+      if (owner.reason == null && isBoundedId(task.id) && isBoundedId(task.ownerPersonId)
+        && task.ownerPersonId.trim() && name && name !== task.ownerPersonId && !namedMembers?.has(task.ownerPersonId)) {
+        task.ownerLabel = { id: task.ownerPersonId, displayName: name };
+      }
     } else if (owner.value === null && owner.reason === 'unassigned') {
       task.ownerPersonId = null;
     }
@@ -3333,8 +3340,13 @@ function createTeamBridge(opts) {
     const reviewAuth = reviewReads.find((read) => read.error && READ_AUTH_FAILURES.has(read.error.code));
     if (reviewAuth) return { authError: reviewAuth.error };
 
+    // A name disclosed for a single task only fills a gap in its own row.
+    const directory = members.items.map(overviewMemberFromDirectory);
+    const namedMembers = new Set(directory
+      .filter(({ displayName, personId }) => typeof displayName === 'string' && displayName.trim() && displayName !== personId)
+      .map(({ personId }) => personId));
     const taskPart = overviewReadSlice(
-      activeListedTasks.map(({ item, workstreamId }) => overviewTaskFromList(item, project, workstreamId)),
+      activeListedTasks.map(({ item, workstreamId }) => overviewTaskFromList(item, project, workstreamId, namedMembers)),
       [streams, ...workReads]);
     const reviewGaps = taskPart.slice.coverage === 'complete' ? [] : [{ op: 'review.rounds', reason: 'incomplete' }];
     const pendingById = new Map((pendingReviews?.items ?? []).map((item) => [item.round_id, item]));
@@ -3380,7 +3392,7 @@ function createTeamBridge(opts) {
         reviewGaps,
       ),
       handoffs: overviewReadSlice(activeHandoffs.map(overviewHandoffFromList), [handoffs]),
-      members: overviewReadSlice(members.items.map(overviewMemberFromDirectory), [members]),
+      members: overviewReadSlice(directory, [members]),
       activity: overviewReadSlice(activeActivity.map(overviewActivityFromAudit), [activityRead]),
       approvals: demoOrganization?.variant === 'full'
         ? overviewReadSlice(demoOrganization.data.approvals
@@ -4990,6 +5002,14 @@ function createTeamBridge(opts) {
           // Attribution above already verified data.project_id matches input.project
           // or its server-registered PG ULID; normalize to the route key for strict client validation.
           reply.result.data.project_id = input.project;
+        }
+        // Present the same scoped progress in snapshots, legacy details and
+        // freshness. The Team service keeps the work-wide report for history.
+        const data = reply.result.data;
+        if (input.query.op === 'work.snapshot' && data.observation) {
+          data.observation = forCurrentClaim(data.observation);
+        } else if (input.query.op === 'work.observe') {
+          reply.result.data = forCurrentClaim(data);
         }
         const asOfClock = isPeriodUpdate ? (TEAM.demoOrganization ? 'read_at' : 'as_of') : null;
         const freshness = readFreshness(reply.result, now(), { asOfClock });

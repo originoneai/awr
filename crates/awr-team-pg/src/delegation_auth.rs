@@ -926,7 +926,13 @@ pub(crate) async fn resolve_agent_read_delegation(
                 .await;
         }
         install_delegation(auth, chosen);
-        return restrict_read_scope(tx, auth, project, request).await;
+        restrict_read_scope(tx, auth, project, request).await?;
+        if request.op == "decisions.list" {
+            // The selected stream reader still controls disclosure. Response
+            // navigation checks one separate covering grant for each question.
+            auth.read_delegations = Some(candidates);
+        }
+        return Ok(());
     }
     let readers: Vec<_> = candidates
         .iter()

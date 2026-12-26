@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const path = require('node:path');
 const { createServer } = require('vite');
-const { createTeamBridge } = require('../server/team-bridge');
+const { createTeamBridge, overviewTaskFromList } = require('../server/team-bridge');
 
 const REAL_OVERVIEW = require('../src/test-fixtures/overview/overview-works-run09.json');
 const REAL_REPORTS = require('../src/test-fixtures/work-state/progress-reports-run09.json');
@@ -1213,6 +1213,38 @@ test('a workstream reader keeps authorized tasks when only the project directory
   });
   bind();
   assertRestrictedDirectory(await call());
+});
+
+test('a task owner name stays attached to its work list entry when the directory is restricted', async (t) => {
+  const { call, bind } = await modelFixture(t, (query, state) => {
+    if (query.op === 'directory.read') return directoryDenied;
+    if (query.op !== 'work.list') return;
+    const reply = defaultReply(query, state);
+    const [task] = reply.body.data.items;
+    task.summary.owner = field({ person_id: 'owner-a', display_name: '  Jamie  ' });
+    return reply;
+  });
+  bind();
+  const model = await call();
+  assertRestrictedDirectory(model);
+  const [task] = model.input.tasks.items;
+  assert.equal(task.ownerPersonId, 'owner-a');
+  assert.deepEqual(task.ownerLabel, { id: 'owner-a', displayName: 'Jamie' });
+});
+
+test('owner labels require a readable name and a recorded owner on the same task', () => {
+  for (const owner of [
+    field({ display_name: 'Jamie' }),
+    field({ person_id: 'owner-a', display_name: 'owner-a' }),
+    field({ person_id: 'owner-a', display_name: '  ' }),
+    { ...field({ person_id: 'owner-a', display_name: 'Jamie' }), reason: 'permission_restricted' },
+    { value: null, reason: 'unassigned' },
+  ]) {
+    const task = overviewTaskFromList({
+      work_id: WORK, owner_person: 'Previous owner', summary: { version: 1, owner },
+    }, 'portal', STREAM);
+    assert.equal(task.ownerLabel, undefined);
+  }
 });
 
 test('a restricted overview evicts the previous roster without affecting another session', async (t) => {

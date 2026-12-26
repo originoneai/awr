@@ -59,7 +59,8 @@ const NUMBERED_ROLE = /\b(?:client|actor|session|execution|claim|receipt|credent
 const NETWORK_ADDRESS = /\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/;
 const RELEASE_VERSION = /(?:\b(?:releases?|version)[\s/_-]+v?|版本\s*v?)\d+(?:\.\d+){3}(?:[-+][\w.-]+)?/gi;
 const DIAGNOSTIC_RECORD = new RegExp(`^\\s*["']?(?:${[...DIAGNOSTIC_FIELDS].join('|')})["']?\\s*[:：=]`, 'im');
-const SYSTEM_PATH = /(?:[A-Za-z]:\\|\/(?:Users|home|var|private|tmp|opt|etc|srv)\/|~\/|\b(?:crates|tools|src|target|\.local)\/)[^\s<>"']+/;
+const PATH_ROOT = /(?:[A-Za-z]:\\|\/(?:Users|home|var|private|tmp|opt|etc|srv)\/|~\/|\b(?:crates|tools|src|target|\.local)\/)/;
+const SYSTEM_PATH = new RegExp(PATH_ROOT.source + /[^\s<>"']+/.source);
 const OPAQUE_URL_COMPONENT = new RegExp([UUID.source, LONG_HEX.source, ULID.source, INTERNAL_TOKEN.source].join('|'), 'i');
 const SENSITIVE_FIELD = /(?:^payload$|(?:authorization|cookie|credential|password|passwd|passphrase|secret|token|(?:api|private|access|signing)[_-]?key)\d*(?:$|[_-]))/i;
 
@@ -186,6 +187,59 @@ export function containsNameDiagnostics(text: string): boolean {
         .some(([path]) => /^(?:[A-Za-z]:\\|\/|~\/)/.test(path)));
 }
 
+// Reports sometimes include local setup instructions alongside a plain-language
+// update. Keep whole business sentences, without presenting a test command as
+// a step for the reader. Never use this filter to salvage a rejected payload.
+const SETUP_ONLY = /^\s*(?:(?:start with|run|use)\s+(?:npm|pnpm|yarn)\s+(?:run\s+[\w:-]+|start)|open via computer-use|(?:本地)?预览(?:需要)?监听\s*\d{2,5}\s*端口)[。.!]?\s*$/iu;
+const SETUP_REFERENCE = /\b(?:npm|pnpm|yarn)\s+(?:(?:run|exec)\s+[\w-]+|start)\b|\bcomputer-use\b|\blocalhost:\d{2,5}\b|监听\s*\d{2,5}\s*端口/giu;
+
+function withoutSetup(text: string, zh: boolean): string {
+  return text.split(/(?<=[。！？\n])|(?<=[.!?])(?=\s)/u)
+    .filter((sentence) => !SETUP_ONLY.test(sentence))
+    .join('')
+    .replace(SETUP_REFERENCE, zh ? '本地操作' : 'the local operation')
+    .replace(/(?<=[\p{L}\p{N}]) *[（(](\w+(?:\.\w+)+)[)）]/gu,
+      (match, name: string) => Object.hasOwn(OPERATION_VOCABULARY, name) ? '' : match);
+}
+
+// Match whole references before dotted names. Keep surrounding scope, counts
+// and negations in the reporter's own words.
+const TEST_COMMAND = /`?\b(?:(?:npm|pnpm|yarn) +(?:run +)?test(?::[\w-]+)?|node +--test)\b(?: +[\w*./-]+\.[cm]?[jt]sx?\b)*`?/giu;
+const SOURCE_FILE = /(?<![\w./\\-])`?(?:[\w.*-]+\/)*[\w.*-]+\.(?:[cm]?[jt]sx?|css|html|py|rs|go)\b(?!\/)`?/giu;
+const PROSE_PATH = new RegExp(PATH_ROOT.source + /[^\s<>"'`,;!?，。！？、；）)]+(?<!\.)/.source, 'g');
+const BRANCH_REFERENCE = /`?(?:(?:\bbranch +|(?:开发)?分支 *)`?\w+(?:[-_/][\w.]+)+|\b(?:refs\/(?:heads|remotes)|origin|dev|feature|fix|hotfix|chore)\/[\w./-]+)\b`?(?: *@ *`?[a-f0-9]{7,64}\b`?)?/giu;
+const BRANCH_CANDIDATE = /(?<![\w./-])`?[a-z][\w-]*\/[a-z][\w-]*\b`?(?: *@ *`?([a-f0-9]{7,64})\b`?)?/giu;
+const REVISION = /(?:(\b(?:commit|revision|baseline)|基线|分支|主线|共同祖先|代码版本|接口版本?|试用版|提交号) +)?(?<![\w./-])([a-f0-9]{7,64})\b(?![/-]|\.\w)/giu;
+
+// A slash pair can also be a business category. Keep context within the same
+// sentence, and leave ordinary dates and order numbers alone.
+function branchInContext(ref: string, revision: string | undefined, offset: number, text: string): boolean {
+  if (revision) return /[a-f]/i.test(revision);
+  if (ref.startsWith('`') && ref.endsWith('`')) return true;
+  const before = text.slice(Math.max(0, offset - 12), offset);
+  if (!ref.includes('-') || !/(?:在|到|至|基于|\bon|\bto) *$/iu.test(before)) return false;
+  const after = text.slice(offset + ref.length, offset + ref.length + 80).split(/[。！？；.!?;\n]/u, 1)[0];
+  return /^ *(?:开发|实现|修复)/u.test(after)
+    || /(?:开发|代码|试用|远程|远端|本地)分支(?!机构)|远端版本|\b(?:git|commit|branch(?! +office))\b/iu.test(after);
+}
+
+function revisionWords(ref: string, label: string | undefined, id: string, offset: number, text: string, zh: boolean): string {
+  if (!/[a-f]/i.test(id) || !/\d/.test(id)) return ref;
+  if (label) return label;
+  const before = text.slice(Math.max(0, offset - 32), offset);
+  const after = text.slice(offset + ref.length, offset + ref.length + 32);
+  if (/^ *快进/u.test(after)) return zh ? '原版本' : 'the previous revision';
+  if (/快进(?:至|到) *$/u.test(before)) return zh ? '目标版本' : 'the target revision';
+  if (/\b(?:main|master|HEAD) +(?:仍为|保持|is|at) *$/iu.test(before)) return zh ? '当前版本' : 'the current revision';
+  if (/(?:新|旧|前|当前)版(?:本)?(?:从|基于) *$/u.test(before)) return zh ? '基础版本' : 'the base revision';
+  return ref;
+}
+
+/** A check can carry a phase or other qualification after the command. */
+export function testCommandWords(text: string, language: string): string {
+  return text.replace(TEST_COMMAND, language.toLowerCase().startsWith('zh') ? '自动化测试' : 'Automated tests');
+}
+
 /** Preserve business prose and public references while removing internal diagnostic values. */
 export function readableNarrative(text: string, language: string): string | null {
   // Diagnostic payloads stay in protected service history. A partial scrub of
@@ -199,15 +253,22 @@ export function readableNarrative(text: string, language: string): string | null
   const zh = language.toLowerCase().startsWith('zh');
   const record = zh ? '相关记录' : 'the related record';
   const file = zh ? '相关文件' : 'the related file';
+  const testFile = zh ? '测试文件' : 'the test file';
+  const branch = zh ? '开发分支' : 'the development branch';
   const result = parts.map((part) => {
     if (/^https?:\/\//i.test(part)) return businessUrl(part, record);
-    const redacted = removeDiagnosticAssignments(part)
-      .replace(new RegExp(SYSTEM_PATH.source, 'g'), file)
+    const redacted = testCommandWords(removeDiagnosticAssignments(part), language)
+      .replace(SOURCE_FILE, (path) => /\btests?\/|\.(?:test|spec)\./i.test(path) ? testFile : file)
+      .replace(PROSE_PATH, file)
+      .replace(BRANCH_REFERENCE, (ref) => /(?:refs\/heads|origin)\/(?:main|master)(?= *@|`|$)/.test(ref)
+        ? (zh ? '主线' : 'the main branch') : branch)
+      .replace(BRANCH_CANDIDATE, (ref, id, offset, text) => branchInContext(ref, id, offset, text) ? branch : ref)
+      .replace(REVISION, (ref, label, id, offset, text) => revisionWords(ref, label, id, offset, text, zh))
       .replace(new RegExp(INTERNAL_TOKEN.source, 'gi'), record)
       .replace(new RegExp(NUMBERED_ROLE.source, 'gi'), record)
       .replace(new RegExp(ERROR_CODE.source, 'gi'), zh ? '处理问题' : 'a processing issue');
-    return readableSentence(redacted, language);
+    return readableSentence(withoutSetup(redacted, zh), language);
   }).join('').trim();
-  const content = result.replaceAll(record, '').replaceAll(file, '').replace(/[^\p{L}\p{N}]+/gu, '');
+  const content = result.replaceAll(record, '').replaceAll(file, '').replaceAll(testFile, '').replace(/[^\p{L}\p{N}]+/gu, '');
   return content ? result : null;
 }

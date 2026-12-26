@@ -15,6 +15,7 @@ import { absoluteTimeText, deriveWorkState, describeProgressReport, documentTitl
 import { classifyFeedbackState, FEEDBACK_STATE_I18N_KEY } from '../core/observation/feedback-diagnostic';
 import { formatObservationValue } from '../i18n/craft';
 import type { OverviewInput } from '../core/overview';
+import { awaitingProgressReport } from '../core/overview/execution';
 import { isAuthError } from '../lib/api';
 import { humanApprovalForDecision } from '../lib/delivery';
 import { asArray, asObject, at } from '../lib/json';
@@ -389,13 +390,14 @@ function ProgressTab({
   const showSpecs = requiredSpecs.length > 0 || data.context_complete === false;
   const showGoals = !hideGoals && Boolean(contract?.goals?.length);
   const summary = report.summary || report.completed.shown[0] || report.blockers.shown[0];
+  const authoritativeStatus = query.data?.freshness?.authoritative?.status;
   const next = !finished && !outdated && !focus?.loading && !focus?.unavailable && progress?.contract_matches_current === true
+    && authoritativeStatus !== 'failed' && authoritativeStatus !== 'stale'
+    && !awaitingProgressReport(data.observation?.execution_health)
     && progress.phase !== 'waiting_for_answer' && progress.phase !== 'waiting_user'
     && !focus?.waits.some((wait) => wait.kind === 'decision' || (wait.kind === 'review' && !wait.waitingOnUnknown))
     && state.next.fullText !== summary ? state.next.fullText : null;
   const showReport = report.kind === 'reported' || state.lastReport.atUnixMs != null || Boolean(next);
-  const needsReport = !finished && !['planned', 'ready'].includes(focus?.status ?? '');
-  const authoritativeStatus = query.data?.freshness?.authoritative?.status;
   const effectiveTrustedAt = resolveSnapshotTrustedAt(query, lastTrustedAtUnixMs);
   const feedbackDiagnostic = classifyFeedbackState({
     observation: (data.observation as Record<string, unknown> | undefined) ?? null,
@@ -404,6 +406,9 @@ function ProgressTab({
     readFailed: authoritativeStatus === 'failed',
     lastTrustedAtUnixMs: effectiveTrustedAt,
   });
+  // The page already presents a single retry for conflicting reads.
+  const needsReport = !finished && !focus?.awaitingProgress && !['planned', 'ready'].includes(focus?.status ?? '')
+    && (!revisionConflict || feedbackDiagnostic.state === 'permission_restricted');
   const handleRetryFeedback = () => {
     requestFreshProjectRead(project);
     if (onRetry) onRetry();

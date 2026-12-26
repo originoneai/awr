@@ -1739,6 +1739,7 @@ const zhCN = {
       groupLabel: '关键数字',
       openTitle: '点开看是哪几件',
     },
+    pickup: { label: '已接手', meaning: '等待首次进度汇报' },
     taskStatus: {
       verified: { label: '已核验', meaning: '每条完成标准都有对应的依据，独立复核已通过，成果已经合入' },
       claimed: { label: '标了完成，没核验', meaning: '报告说做完了，但还没有提交复核，不算完成' },

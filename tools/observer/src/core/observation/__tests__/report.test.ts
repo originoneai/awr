@@ -20,10 +20,9 @@ describe('describeProgressReport: the real checkpoints', () => {
   it('shows the delivered work\'s own sentences with long ids abbreviated, its test in words, and who said it and when', () => {
     const report = describeProgressReport(DELIVERED, zh);
     expect(report.kind).toBe('reported');
-    expect(report.summary).toBe(readableSentence(DELIVERED.summary, 'zh-CN'));
+    expect(report.summary).toBe(readableSentence(DELIVERED.summary.replace('refs/heads/main', '主线'), 'zh-CN'));
     expect(report.summary).toContain('from 相关记录 to 相关记录 and finalized issue-filter-api');
-    expect(report.completed).toEqual({ shown: DELIVERED.completed.map((sentence) => readableSentence(sentence, 'zh-CN')), more: 0 });
-    expect(report.completed.shown).toEqual(['准备并入主线 相关记录 confirmed applied', '完成交付 receipt 相关记录', 'origin/main is 相关记录']);
+    expect(report.completed).toEqual({ shown: ['准备并入主线 相关记录 confirmed applied', '完成交付 receipt 相关记录', '主线 is 相关记录'], more: 0 });
     expect(describeProgressReport(DELIVERED, en).completed.shown[0]).toBe('Prepare mainline integration the related record confirmed applied');
     const { technical, ...visible } = report;
     expect(JSON.stringify(visible)).not.toContain('5f7eb2fe9c563e4d355aa64a527e0aef754116c1');
@@ -41,7 +40,7 @@ describe('describeProgressReport: the real checkpoints', () => {
   it('shows the in-review work\'s tests with their outcome words and only the labels of what it produced', () => {
     const report = describeProgressReport(IN_REVIEW, zh);
     expect(report.tests.shown.map((test) => [test.name, test.outcome, test.tone])).toEqual([
-      ['npm test', '已通过', 'positive'],
+      ['自动化测试', '已通过', 'positive'],
       ['本地内容与测试', '已通过', 'positive'],
     ]);
     expect(report.artifacts.shown).toEqual([
@@ -125,9 +124,9 @@ describe('describeProgressReport: lists', () => {
   it('shows a machine-named test as a numbered check by its place in the reporter\'s list, and keeps the name whole in the technical items', () => {
     const tests = [{ name: 'unit_tests', outcome: 'passed' }, 'not an object', { name: 'ci.build.lint', outcome: 'failed' }, { name: 'npm test', outcome: 'passed' }];
     const report = describeProgressReport({ tests }, zh);
-    expect(report.tests.shown.map((test) => test.name)).toEqual(['检查 1', '检查 3', 'npm test']);
+    expect(report.tests.shown.map((test) => test.name)).toEqual(['检查 1', '检查 3', '自动化测试']);
     expect(findForbiddenVisibleText(report.tests.shown.map((test) => test.name).join(' '))).toEqual([]);
-    expect(describeProgressReport({ tests }, en).tests.shown.map((test) => test.name)).toEqual(['Check 1', 'Check 3', 'npm test']);
+    expect(describeProgressReport({ tests }, en).tests.shown.map((test) => test.name)).toEqual(['Check 1', 'Check 3', 'Automated tests']);
     const raw = report.technical.items.find((item) => item.label === 'progress.tests')?.value as string;
     expect(JSON.parse(raw)).toEqual(tests);
   });
@@ -234,6 +233,27 @@ describe('describeProgressReport: who said it, and whether it still holds', () =
 
 
 describe('product-safe reported content', () => {
+  it('retains the phase and outcome of each check and keeps raw references in history', () => {
+    const progress = {
+      summary: '仅补充 tests/cart.test.ts，尚未交付。',
+      completed: ['在 dev/cart-changes 修改了结算说明。'],
+      blockers: ['npm test 仍未通过，不能发布。'],
+      tests: [{ name: 'npm test（调整前）', outcome: 'passed' }, { name: 'node --test tests/*.test.ts', outcome: 'failed' }],
+    };
+    const report = describeProgressReport(progress, zh);
+    expect(report.summary).toBe('仅补充 测试文件，尚未交付。');
+    expect(report.completed.shown).toEqual(['在 开发分支 修改了结算说明。']);
+    expect(report.blockers.shown).toEqual(['自动化测试 仍未通过，不能发布。']);
+    expect(report.tests.shown).toEqual([
+      { name: '自动化测试（调整前）', outcome: '已通过', tone: 'positive' },
+      { name: '自动化测试', outcome: '失败', tone: 'negative' },
+    ]);
+    expect(report.technical.items.find(({ label }) => label === 'progress.summary')?.value).toBe(progress.summary);
+    expect(JSON.parse(report.technical.items.find(({ label }) => label === 'progress.tests')!.value!)).toEqual(progress.tests);
+    const unsafe = describeProgressReport({ tests: [{ name: 'npm test:token=synthetic-value', outcome: 'failed' }] }, zh);
+    expect(unsafe.tests.shown).toEqual([{ name: '检查 1', outcome: '失败', tone: 'negative' }]);
+  });
+
   it.each(['zh-CN', 'en-US'])('retains supplied progress and blockers while withholding structured content in %s', (language) => {
     const unsafe = 'payload={"token":"synthetic-report-value"}';
     const report = describeProgressReport({

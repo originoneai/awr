@@ -128,6 +128,31 @@ function makeModel(overrides: Partial<ProjectListModel> = {}): ProjectListModel 
   };
 }
 
+function reviewPlanFixture() {
+  const model = makeModel();
+  const task = {
+    ...model.input.tasks.items![0], workstreamId: 'WS-001', contractHash: 'c1',
+    runtimeState: 'completed', phase: 'ready_for_review', integrated: true,
+    executionHealth: {
+      state: 'completed', reason: 'recorded_completion', needs_attention: false,
+      wait_review_due: false, wait_since_unix_ms: null,
+    },
+  };
+  const round = {
+    taskId: task.id, current: true, roundIndex: 2, state: 'approved',
+    reviewerRole: 'simulated_member_reviewer' as const,
+  };
+  model.input.tasks = { coverage: 'complete', items: [task] };
+  model.input.dependencies = { coverage: 'complete', items: [] };
+  model.input.reviewRounds = { coverage: 'complete', items: [round] };
+  model.input.activity = { coverage: 'partial', reason: 'permission-restricted', items: [] };
+  model.freshness.authoritative = { status: 'not_measured' };
+  const work = { ...makeOverview().works[0], status: 'completed', next_step: 'Queue the next review' };
+  const overview = makeOverview({ works: [work] });
+  const plan = (grouped = true) => deriveWorkPlan({ projectKey: 'P-001', overview: grouped ? overview : undefined, model });
+  return { model, task, work, overview, round, plan };
+}
+
 function makePlanningCandidates(): PlanningCandidatesData {
   return {
     items: [
@@ -160,6 +185,195 @@ function makePlanningCandidates(): PlanningCandidatesData {
 }
 
 describe('deriveWorkPlan', () => {
+  it.each([true, false])('shows a recorded completion without changing verification or counts (grouped: %s)', (grouped) => {
+    const { plan, task } = reviewPlanFixture();
+    const result = plan(grouped);
+    expect(result.allTasks[0]).toMatchObject({ status: 'unknown', outcome: 'recorded', nextStep: null, attention: null });
+    expect(result.filters.done.items).toEqual([]);
+    expect(result.visibleGroups[0].counts).toBeNull();
+    expect(result.derived?.tasks[0].verification.independentReviewApproved).not.toBe(true);
+    Object.assign(task, { completionVerified: true });
+    expect(plan(grouped).allTasks[0]).toMatchObject({ status: 'verified', outcome: null, nextStep: null });
+  });
+
+  it('requires a current runtime fact in the same scope and keeps conflicting review outcomes', () => {
+    const { model, task, work, round, plan } = reviewPlanFixture();
+    model.ordering = 'incomparable';
+    expect(plan().allTasks[0].outcome).toBeNull();
+    delete model.ordering;
+    for (const status of ['failed', 'stale'] as const) {
+      model.freshness.authoritative.status = status;
+      expect(plan().allTasks[0].outcome).toBeNull();
+    }
+    model.freshness.authoritative.status = 'measured';
+    work.contract_hash = 'old';
+    expect(plan().allTasks[0].outcome).toBeNull();
+    work.contract_hash = 'c1';
+    for (const state of ['open', 'rejected', 'invalidated']) {
+      round.state = state;
+      expect(plan().allTasks[0].outcome).toBeNull();
+    }
+    model.input.reviewRounds = { coverage: 'complete', items: [] };
+    expect(plan().allTasks[0].outcome).toBe('recorded');
+    task.runtimeState = 'claimed';
+    expect(plan().allTasks[0].outcome).toBeNull();
+  });
+
+  it('retires a review instruction only with an unambiguous current approval and preserves other waits', () => {
+    const { model, task, work, round, plan } = reviewPlanFixture();
+    task.runtimeState = work.status = 'claimed';
+    task.integrated = false;
+    Object.assign(task.executionHealth, { state: 'waiting', reason: 'reported_ready', needs_attention: true, wait_review_due: true });
+    const older = { ...round, roundIndex: 1, state: 'rejected' };
+    model.input.reviewRounds = { coverage: 'complete', items: [round, older] };
+    expect(plan().allTasks[0]).toMatchObject({ outcome: 'approved', nextStep: null, attention: null });
+    task.executionHealth.reason = 'structured_wait';
+    expect(plan().allTasks[0]).toMatchObject({ outcome: 'approved', nextStep: null, attention: null });
+    task.executionHealth.reason = 'reported_ready';
+    expect(plan().filters.done.items).toEqual([]);
+
+    const later = { ...round, roundIndex: 3, state: 'open' };
+    for (const rounds of [[round, later], [round, { ...later, roundIndex: 2 }], [round, { ...later, current: null }], [{ ...round, current: false }]]) {
+      model.input.reviewRounds = { coverage: 'complete', items: rounds };
+      expect(plan().allTasks[0]).toMatchObject({ outcome: null, nextStep: work.next_step, attention: 'reported_ready' });
+    }
+    model.input.reviewRounds = { coverage: 'partial', items: [round], reason: 'truncated' };
+    expect(plan().allTasks[0].outcome).toBeNull();
+    model.input.reviewRounds = { coverage: 'complete', items: [round] };
+    task.phase = 'waiting_dependency';
+    task.executionHealth.reason = 'structured_wait';
+    expect(plan().allTasks[0].outcome).toBeNull();
+    task.executionHealth.reason = 'reported_dependency';
+    work.next_step = 'Wait for inventory';
+    expect(plan().allTasks[0]).toMatchObject({ outcome: null, nextStep: work.next_step, attention: 'dependency_due' });
+  });
+
+  it('uses a disclosed same-task owner when the grouped read has no record, without overriding denial or removal', () => {
+    const { model, task, work, plan } = reviewPlanFixture();
+    model.input.members = { coverage: 'unread', reason: 'permission-restricted' };
+    Object.assign(task, { ownerLabel: { id: 'M-002', displayName: 'Jamie' } });
+    const owner = { value: null, reason: 'not_recorded' };
+    Object.assign(work, { owner_person: null, observation_summary: { owner } });
+    expect(plan().allTasks[0]).toMatchObject({ ownerId: 'M-002', ownerName: 'Jamie' });
+    work.contract_hash = 'old';
+    expect(plan().allTasks[0].ownerName).toBeNull();
+    work.contract_hash = 'c1';
+    for (const reason of ['unassigned', 'permission_restricted', 'unknown']) {
+      owner.reason = reason;
+      expect(plan().allTasks[0]).toMatchObject({ ownerId: null, ownerName: null });
+    }
+  });
+
+  it('withholds stale grouped owner names after unassignment or a narrowed task read', () => {
+    const { model, task, work, plan } = reviewPlanFixture();
+    Object.assign(work, { observation_summary: { owner: { value: { person_id: 'M-002', display_name: 'Jamie' } } } });
+    Object.assign(task, { ownerPersonId: null });
+    expect(plan().allTasks[0]).toMatchObject({ ownerId: null, ownerName: null });
+    model.input.tasks = { coverage: 'unread', reason: 'permission-restricted' };
+    expect(plan().allTasks[0]).toMatchObject({ ownerId: null, ownerName: null });
+  });
+
+  it('orders measured handoffs by the source revision and never carries the previous next action', () => {
+    const { model, task, work, overview, plan } = reviewPlanFixture();
+    const measurement = { status: 'measured' as const, coordinator_epoch: 'epoch', source_snapshot_id: 'scope' };
+    overview.freshness.authoritative = { ...measurement, project_revision: '9' };
+    model.freshness.authoritative = { ...measurement, project_revision: '10' };
+    task.runtimeState = work.status = 'claimed';
+    model.input.reviewRounds = { coverage: 'complete', items: [] };
+    const owner = { value: { person_id: 'M-005', display_name: 'Harper' }, reason: null as string | null };
+    Object.assign(work, { owner_person: 'Harper', observation_summary: { owner } });
+    expect(plan().allTasks[0]).toMatchObject({ ownerId: 'M-002', ownerName: '林悦', nextStep: null });
+    owner.reason = 'permission_restricted';
+    expect(plan().allTasks[0]).toMatchObject({ ownerId: null, ownerName: null });
+    owner.reason = null;
+    overview.freshness.authoritative.project_revision = '11';
+    expect(plan().allTasks[0]).toMatchObject({ ownerId: 'M-005', ownerName: 'Harper' });
+    task.ownerPersonId = 'M-005';
+    Object.assign(task, { ownerLabel: { id: 'M-005', displayName: 'Former label' } });
+    expect(plan().allTasks[0]).toMatchObject({ ownerId: 'M-005', ownerName: 'Harper' });
+  });
+
+  it('keeps the task owner visible before the grouped read arrives without populating the directory', () => {
+    const model = makeModel();
+    model.input.members = { coverage: 'unread', reason: 'permission-restricted' };
+    const [first, second] = model.input.tasks.items!;
+    model.input.tasks = { coverage: 'complete', items: [
+      { ...first, ownerLabel: { id: 'M-002', displayName: 'Jamie' } },
+      second,
+    ] };
+    const initial = deriveWorkPlan({ projectKey: 'P-001', model });
+    expect(initial.allTasks[0].ownerName).toBe('Jamie');
+    expect(initial.allTasks[1].ownerName).toBeNull();
+    expect(initial.derived?.people.find((item) => item.person.id === 'M-002')?.person.displayName).toBeNull();
+    expect(model.input.members).toEqual({ coverage: 'unread', reason: 'permission-restricted' });
+
+    const overview = makeOverview();
+    overview.works[0].owner_person = null;
+    expect(deriveWorkPlan({ projectKey: 'P-001', model, overview }).allTasks[0].ownerName).toBe('Jamie');
+
+    Object.assign(overview.works[0], {
+      owner_person: 'Harper',
+      observation_summary: { owner: { value: { person_id: 'M-005', display_name: 'Harper' } } },
+    });
+    expect(deriveWorkPlan({ projectKey: 'P-001', model, overview }).allTasks[0])
+      .toMatchObject({ ownerId: 'M-005', ownerName: 'Harper' });
+    Object.assign(overview.works[0], { observation_summary: { owner: { value: null, reason: 'permission_restricted' } } });
+    expect(deriveWorkPlan({ projectKey: 'P-001', model, overview }).allTasks[0])
+      .toMatchObject({ ownerId: null, ownerName: null });
+  });
+
+  it('rejects a previous owner, unassigned work and identifiers as sources of owner names', () => {
+    const model = makeModel();
+    model.input.members = { coverage: 'unread', reason: 'permission-restricted' };
+    const [first, second, third] = model.input.tasks.items!;
+    const ownerLabel = { id: 'M-002', displayName: 'Jamie' };
+    model.input.tasks = { coverage: 'complete', items: [
+      { ...first, ownerPersonId: 'M-005', ownerLabel },
+      { ...second, ownerPersonId: null, ownerLabel },
+      { ...third, ownerPersonId: 'M-002', ownerLabel: { id: 'M-002', displayName: 'member_internal_001' } },
+    ] };
+    const plan = deriveWorkPlan({ projectKey: 'P-001', model });
+    expect(plan.allTasks.map((task) => task.ownerName)).toEqual([null, null, null]);
+  });
+
+  it.each([true, false])('keeps pickup separate from progress and completion counts (grouped: %s)', (grouped) => {
+    const model = makeModel();
+    const task = {
+      ...model.input.tasks.items![0], runtimeState: 'claimed', report: null,
+      executionHealth: {
+        state: 'unknown', reason: 'awaiting_progress_report', needs_attention: false,
+        wait_review_due: false, wait_since_unix_ms: null,
+      },
+    };
+    model.input.tasks = { coverage: 'complete', items: [task] };
+    model.input.dependencies = { coverage: 'complete', items: [] };
+    const overview = grouped ? makeOverview({ works: [makeOverview().works[0]] }) : undefined;
+    const plan = () => deriveWorkPlan({ projectKey: 'P-001', overview, model });
+    const confirmed = plan();
+    expect(confirmed.allTasks[0]).toMatchObject({ status: 'unknown', awaitingProgress: true, nextStep: null });
+    expect(confirmed.filters.all.count).toBe(1);
+    expect(confirmed.filters.claimed.items).toEqual([]);
+    expect(confirmed.filters.done.items).toEqual([]);
+    expect(confirmed.visibleGroups[0].counts).toBeNull();
+
+    model.ordering = 'incomparable';
+    expect(plan().allTasks[0].awaitingProgress).toBe(false);
+    delete model.ordering;
+    for (const status of ['stale', 'failed'] as const) {
+      model.freshness.authoritative.status = status;
+      expect(plan().allTasks[0].awaitingProgress).toBe(false);
+    }
+    model.freshness.authoritative.status = 'measured';
+    task.executionHealth.reason = 'no_live_claim';
+    expect(plan().allTasks[0].awaitingProgress).toBe(false);
+    task.executionHealth.reason = 'awaiting_progress_report';
+    task.executionHealth.state = 'recovery';
+    expect(plan().allTasks[0].awaitingProgress).toBe(false);
+    task.executionHealth.state = 'unknown';
+    model.input.dependencies = { coverage: 'unread', reason: 'permission-restricted' };
+    expect(plan().allTasks[0].awaitingProgress).toBe(false);
+  });
+
   it('derives exact filter counts, grouped workstreams, returned highlight, pending breakdown, and goal', () => {
     const result = deriveWorkPlan({
       projectKey: 'P-001',

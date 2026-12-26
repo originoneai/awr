@@ -105,9 +105,22 @@ session selector, execution, progress and usage are independently selected from
 the current workstream/ownership scope. A reviewer opening a session does not
 erase the developer's execution or host counter. An explicit session selector
 restricts those observations to that session. Previous ownership is not inherited.
-Summaries are
-shared with authorized work readers; raw execution receipts keep their stricter
-ownership/reconciliation gate. Missing raw receipts say `permission_restricted`.
+Authorized work readers can see summaries. Raw execution receipts keep their
+stricter ownership/reconciliation gate. Missing raw receipts say `permission_restricted`.
+
+When the selected session has a live claim, `work.observe` and the observation
+in `work.snapshot` also return `current_progress`. It has the same shape as
+`progress` and contains the latest report that matches the current contract
+and was recorded in that session since the claim began. An explicit `null`
+means the claimant has yet to report on this attempt. For example, a supervisor's
+dispatch note stays in `progress` while the new assignee begins work. Use
+`progress` as the fallback only when `current_progress` is absent, as on an older
+server or when the selected session has no live claim.
+
+The phase, reported outcome, blocker, next action and report attribution in
+`work.list` follow the same selection. Guidance and inbox reminders use it too.
+`structured_waits` and the list's `external_wait` keep the existing report scope
+and timestamps. An open user question still applies to the whole work item.
 
 Execution and reports include `origin` with the recorded actor, credential-client
 and session IDs; names are current display labels. `last_participation` identifies
