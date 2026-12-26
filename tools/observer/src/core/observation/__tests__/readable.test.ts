@@ -5,6 +5,63 @@ import { abbreviateIds, readableNarrative, readableSentence } from '../index';
 import { containsDiagnosticContent } from '../readable';
 
 describe('readableNarrative', () => {
+  it('groups consecutive source and test references but keeps separate scopes and exclusions', () => {
+    expect(readableNarrative('仅调整 src/fees.ts、tests/fees.ts、fees.spec.ts，未修改税率。', 'zh-CN'))
+      .toBe('仅调整 1 个代码文件和 2 个测试文件，未修改税率。');
+    expect(readableNarrative('Only checked `fee.css`, fee.tsx, and test/fee.js. Not released.', 'en-US'))
+      .toBe('Only checked 2 source files and 1 test file. Not released.');
+    expect(readableNarrative('未检查 a.test.ts 和 b.test.ts，仅修复 c.ts。', 'zh-CN'))
+      .toBe('未检查 2 个测试文件，仅修复 相关文件。');
+    expect(readableNarrative('Check fee.ts or fee.test.ts, not tax.ts and tax.css.', 'en-US'))
+      .toBe('Check the related file or the test file, not 2 source files.');
+    expect(readableNarrative('Only reviewed src/*.ts and tests/*.js, excluding the kiosk.', 'en-US'))
+      .toBe('Only reviewed source and test files, excluding the kiosk.');
+    expect(readableNarrative('src/fee.ts、test/fee.ts。', 'zh-CN')).toBeNull();
+  });
+
+  it('drops only redundant full revisions and identified receipt references beside their labels', () => {
+    const revision = '3f19c870'.repeat(5);
+    const receipt = '01M6AVQ870N7MBRJ5MPCN79T55';
+    expect(readableNarrative(`第十二版 ${revision} 仍未确认，来源版本 9 不变。`, 'zh-CN'))
+      .toBe('第十二版仍未确认，来源版本 9 不变。');
+    expect(readableNarrative(`Release 2.5 ${revision} did not pass. Check the handoff ${receipt} before delivery.`, 'en-US'))
+      .toBe('Release 2.5 did not pass. Check the handoff before delivery.');
+    expect(readableNarrative(`尚未核对交接 ${receipt}、交付 ${receipt} 和集成 ${receipt}。`, 'zh-CN'))
+      .toBe('尚未核对交接、交付和集成。');
+    expect(readableNarrative(`约定确认 ${receipt} 后查看检查点 ${receipt}，执行结算 ${receipt} 尚未完成。`, 'zh-CN'))
+      .toBe('约定确认后查看检查点，执行结算尚未完成。');
+    expect(readableNarrative(`Compare ${receipt} with the shipment register.`, 'en-US'))
+      .toBe('Compare the related record with the shipment register.');
+  });
+
+  it('expresses the workspace policy without exposing internal names or inventing permission', () => {
+    expect(readableNarrative('请仅在 billing-72c01afe109d-ui（independent_workspace_v2）核对运费，不得提交。', 'zh-CN'))
+      .toBe('请仅在独立工作区核对运费，不得提交。');
+    expect(readableNarrative('Do not publish from `warehouse.api-4` (independent_workspace_v1).', 'en-US'))
+      .toBe('Do not publish from the independent workspace.');
+    expect(readableNarrative('请在 billing-72c01afe109db26f-ui 继续核对运费。订单号 2026121801020304 不变。', 'zh-CN'))
+      .toBe('请在指定位置继续核对运费。订单号 2026121801020304 不变。');
+    expect(readableNarrative('Do not publish in workspace billing-72c01afe109db26f-ui.', 'en-US'))
+      .toBe('Do not publish in the designated workspace.');
+    expect(readableNarrative('订单 billing-72c01afe109db26f-ui 请继续跟进。', 'zh-CN'))
+      .toBe('订单 billing-72c01afe109db26f-ui 请继续跟进。');
+    expect(readableNarrative('Publishing failed. (independent_workspace_v2)', 'en-US'))
+      .toBe('Publishing failed. (independent workspace)');
+  });
+
+  it.each(['zh-CN', 'en-US'])('keeps unrelated references and rejects diagnostics before grouping in %s', (language) => {
+    for (const text of [
+      '第三版 20271201，订单 71fa3bc 尚未核对。', '第 4 版 1234acb 未开始。',
+      'Keep release 1.2.3.4 for order bd32f77. Do not deliver.',
+      '订单 freight-72c01afe109d-ui（已复核）仅供核对。', 'Keep the related record and the test file.',
+      '保留相关文件、测试文件、测试文件和相关记录。', 'Review https://example.com/fees.ts before approval.',
+    ]) expect(readableNarrative(text, language)).toBe(text);
+    for (const text of ['fee.ts, tax.test.ts token=synthetic', '仓库核对（independent_workspace_v2） payload={"code":"example"}',
+      '第六版 ' + '3f19c870'.repeat(5) + ' password=example']) {
+      expect(readableNarrative(text, language)).toBeNull();
+    }
+  });
+
   it('keeps the scope and pending work after paths, branch names and test commands', () => {
     expect(readableNarrative('仅调整两处样式及 test/refund.test.js，尚未交付。', 'zh-CN'))
       .toBe('仅调整两处样式及 测试文件，尚未交付。');

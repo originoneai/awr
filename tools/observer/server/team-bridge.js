@@ -1932,6 +1932,7 @@ function overviewReviewFromList(item, taskId) {
   copyOverviewField(round, 'reviewerPersonId', item, 'reviewer_person_id');
   copyOverviewField(round, 'reviewerActorId', item, 'reviewer_actor_id');
   copyOverviewField(round, 'openedAtUnixMs', item, 'opened_at_unix_ms');
+  copyOverviewField(round, 'decidedAtUnixMs', item, 'decided_at_unix_ms');
   return round;
 }
 

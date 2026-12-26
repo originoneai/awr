@@ -320,6 +320,7 @@
         {
           "taskId": "T-107",
           "id": "round-t-107-1",
+          "decidedAtUnixMs": 1794830400000,
           "roundIndex": 1,
           "state": "approved",
           "current": true,
@@ -330,6 +331,7 @@
         {
           "taskId": "T-108",
           "id": "round-t-108-1",
+          "decidedAtUnixMs": 1794916800000,
           "roundIndex": 1,
           "state": "approved",
           "current": true,
@@ -340,6 +342,7 @@
         {
           "taskId": "T-101",
           "id": "round-t-101-1",
+          "decidedAtUnixMs": 1794657600000,
           "roundIndex": 1,
           "state": "rejected",
           "current": false,
@@ -350,6 +353,7 @@
         {
           "taskId": "T-101",
           "id": "round-t-101-2",
+          "decidedAtUnixMs": 1794657600000,
           "roundIndex": 2,
           "state": "approved",
           "current": true,
@@ -360,6 +364,7 @@
         {
           "taskId": "T-113",
           "id": "round-t-113-1",
+          "decidedAtUnixMs": 1794484800000,
           "roundIndex": 1,
           "state": "approved",
           "current": true,
@@ -370,6 +375,7 @@
         {
           "taskId": "T-102",
           "id": "round-t-102-1",
+          "decidedAtUnixMs": null,
           "roundIndex": 1,
           "state": "open",
           "current": true,
@@ -381,6 +387,7 @@
         {
           "taskId": "T-105",
           "id": "round-t-105-1",
+          "decidedAtUnixMs": 1794916800000,
           "roundIndex": 1,
           "state": "rejected",
           "current": true,
@@ -391,6 +398,7 @@
         {
           "taskId": "T-109",
           "id": "round-t-109-1",
+          "decidedAtUnixMs": null,
           "roundIndex": 1,
           "state": "open",
           "current": true,
@@ -402,6 +410,7 @@
         {
           "taskId": "T-110",
           "id": "round-t-110-1",
+          "decidedAtUnixMs": null,
           "roundIndex": 1,
           "state": "open",
           "current": true,

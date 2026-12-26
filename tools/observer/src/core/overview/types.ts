@@ -147,6 +147,7 @@ export interface OverviewReviewRound {
   authorActorId?: string | null;
   reviewerActorId?: string | null;
   openedAtUnixMs?: number | null;
+  decidedAtUnixMs?: number | null;
 }
 
 export interface OverviewHandoff {

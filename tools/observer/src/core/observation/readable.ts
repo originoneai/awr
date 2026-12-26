@@ -206,11 +206,53 @@ function withoutSetup(text: string, zh: boolean): string {
 // and negations in the reporter's own words.
 const TEST_COMMAND = /`?\b(?:(?:npm|pnpm|yarn) +(?:run +)?test(?::[\w-]+)?|node +--test)\b(?: +[\w*./-]+\.[cm]?[jt]sx?\b)*`?/giu;
 const SOURCE_FILE = /(?<![\w./\\-])`?(?:[\w.*-]+\/)*[\w.*-]+\.(?:[cm]?[jt]sx?|css|html|py|rs|go)\b(?!\/)`?/giu;
+const FILE_LIST = new RegExp(SOURCE_FILE.source
+  + '(?:[ \\t]*(?:[,、，](?:[ \\t]+and\\b)?|[与和及]|\\band\\b)[ \\t]*' + SOURCE_FILE.source + ')*', 'giu');
 const PROSE_PATH = new RegExp(PATH_ROOT.source + /[^\s<>"'`,;!?，。！？、；）)]+(?<!\.)/.source, 'g');
 const BRANCH_REFERENCE = /`?(?:(?:\bbranch +|(?:开发)?分支 *)`?\w+(?:[-_/][\w.]+)+|\b(?:refs\/(?:heads|remotes)|origin|dev|feature|fix|hotfix|chore)\/[\w./-]+)\b`?(?: *@ *`?[a-f0-9]{7,64}\b`?)?/giu;
 const BRANCH_CANDIDATE = /(?<![\w./-])`?[a-z][\w-]*\/[a-z][\w-]*\b`?(?: *@ *`?([a-f0-9]{7,64})\b`?)?/giu;
 const REVISION = /(?:(\b(?:commit|revision|baseline|(?:main|master)(?: +SHA)?)|基线|分支|主线|共同祖先|代码版本|接口版本?|试用版|提交号) +)?(?<![\w./-])([a-f0-9]{7,64})\b(?![/-]|\.\w)/giu;
 const TASK_REFERENCE = /(任务|工作项|认领|接手|接受|\btask|\bwork item|\bclaim) +(?:[a-z]\w*-){2,}([a-f0-9]{7,64})\b(?![/-]|\.\w)/giu;
+
+// Count only explicitly listed files. Alternatives and separate clauses keep their own predicates.
+function sourceFileWords(text: string, zh: boolean, file: string, testFile: string): string {
+  if (!/[\p{L}\p{N}]/u.test(text.replace(FILE_LIST, ''))) return text.replace(FILE_LIST, file);
+  return text.replace(FILE_LIST, (list) => {
+    const files = [...new Set(list.replaceAll('`', '').match(SOURCE_FILE))];
+    const tests = files.filter((path) => /\btests?\/|\.(?:test|spec)\./i.test(path)).length;
+    if (files.length === 1) return tests ? testFile : file;
+    const code = files.length - tests;
+    if (list.includes('*')) {
+      if (!tests) return zh ? '代码文件' : 'source files';
+      if (!code) return zh ? '测试文件' : 'test files';
+      return zh ? '代码和测试文件' : 'source and test files';
+    }
+    return [
+      code && (zh ? `${code} 个代码文件` : `${code} source file${code === 1 ? '' : 's'}`),
+      tests && (zh ? `${tests} 个测试文件` : `${tests} test file${tests === 1 ? '' : 's'}`),
+    ].filter(Boolean).join(zh ? '和 ' : ' and ');
+  });
+}
+
+const EDITION_REVISION = /(第 *[零〇一二三四五六七八九十百千两\d]+ *版|\b(?:release|version|edition) +v?\d+(?:\.\d+)*) +`?(?:[a-f0-9]{40}|[a-f0-9]{64})\b(?![/-]|\.\w)`?(?: +(?=\p{Script=Han}))?/giu;
+const RECEIPT_REFERENCE = new RegExp(/(交接|交付|集成|(?:约定|范围|需求|方案)确认|检查点|执行结算|\b(?:handoff|delivery|integration|confirmation|checkpoint|execution settlement)) +`?(?=[0-7]\d)/.source
+  + ULID.source + /`?(?: +(?=\p{Script=Han}))?/u.source, 'giu');
+const NAMED_WORKSPACE = /(?:(?<=\p{Script=Han}) +)?(?<![\w.:-])(?:`[a-z0-9][\w.:-]{0,127}`|(?=[\w.:-]{1,126}[._:-])[a-z0-9][\w.:-]{1,126}\w) *[（(] *`?independent_workspace_v\d+`? *[）)]/giu;
+
+// A bare generated location may be mentioned without the workspace policy.
+// Match only locative prose, leaving the same reference intact in an order or title.
+const LOCATION_REFERENCE = /(在|于|\bworkspace) +`?[a-z][\w-]{0,63}-(?=[0-9a-f]*[a-f])[0-9a-f]{16,64}-[a-z][\w-]{0,31}\b`?(?: +(?=\p{Script=Han}))?/giu;
+
+// An edition or event already identifies the subject. Keep the surrounding action and its outcome.
+function reportReferences(text: string, zh: boolean): string {
+  return text
+    .replace(EDITION_REVISION, '$1')
+    .replace(RECEIPT_REFERENCE, '$1')
+    .replace(NAMED_WORKSPACE, zh ? '独立工作区' : 'the independent workspace')
+    .replace(LOCATION_REFERENCE, (_, label: string) => label === '在' || label === '于'
+      ? label + '指定位置' : 'the designated workspace')
+    .replace(/\bindependent_workspace_v\d+\b/giu, zh ? '独立工作区' : 'independent workspace');
+}
 
 // A slash pair can also be a business category. Keep context within the same
 // sentence, and leave ordinary dates and order numbers alone.
@@ -305,8 +347,8 @@ export function readableNarrative(text: string, language: string): string | null
   const branch = zh ? '开发分支' : 'the development branch';
   const result = parts.map((part) => {
     if (/^https?:\/\//i.test(part)) return businessUrl(part, record);
-    const redacted = testCommandWords(removeDiagnosticAssignments(part), zh)
-      .replace(SOURCE_FILE, (path) => /\btests?\/|\.(?:test|spec)\./i.test(path) ? testFile : file)
+    const prose = testCommandWords(removeDiagnosticAssignments(part), zh);
+    const redacted = sourceFileWords(reportReferences(prose, zh), zh, file, testFile)
       .replace(PROSE_PATH, file)
       .replace(BRANCH_REFERENCE, (ref) => /(?:refs\/heads|origin)\/(?:main|master)(?= *@|`|$)/.test(ref)
         ? (zh ? '主线' : 'the main branch') : branch)

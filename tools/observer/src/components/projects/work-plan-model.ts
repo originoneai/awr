@@ -1,6 +1,6 @@
 import type { UseQueryOptions } from '@tanstack/react-query';
 import type { CompletionCounts } from '../display/CompletionBar';
-import { awaitingIntegrationRepair, awaitingProgressReport, followUp, pickedUpWithoutProgress } from '../../core/overview/execution';
+import { awaitingIntegrationRepair, awaitingProgressReport, followUp, pickedUpWithoutProgress, reportPrecedesReview } from '../../core/overview/execution';
 import { groupWorks } from '../../core/observation';
 import { readsAsName } from '../../core/observation/owner';
 import { statementText } from '../../core/observation/values';
@@ -254,7 +254,7 @@ function derivePendingBreakdown({
 function approvalByTask(model?: ProjectListModel) {
   const rounds = model?.input.reviewRounds;
   const byTask = new Map<string, OverviewReviewRound[]>();
-  const approved = new Map<string, boolean>();
+  const approved = new Map<string, OverviewReviewRound | false>();
   if (!rounds || rounds.coverage === 'unread') return approved;
   for (const round of rounds.items) {
     if (!round.taskId || round.current === false) continue;
@@ -271,13 +271,13 @@ function approvalByTask(model?: ProjectListModel) {
     }
     const index = list.reduce((highest, round) => Math.max(highest, round.roundIndex ?? 0), 0);
     const latest = list.filter((round) => (round.roundIndex ?? 0) === index);
-    approved.set(id, latest.length === 1 && latest[0].state === 'approved');
+    approved.set(id, latest.length === 1 && latest[0].state === 'approved' ? latest[0] : false);
   }
   return approved;
 }
 
 function rowOutcome(
-  status: DerivedTaskStatus, source: OverviewTask | undefined, approved: boolean | undefined,
+  status: DerivedTaskStatus, source: OverviewTask | undefined, approved: OverviewReviewRound | false | undefined,
 ): WorkPlanTaskRow['outcome'] {
   if (status === 'waiting' && source && awaitingIntegrationRepair(source)) return 'integration-rejected';
   if (!source || (status !== 'unknown' && status !== 'claimed') || approved === false) return null;
@@ -398,8 +398,8 @@ export function deriveWorkPlan({
     // status is usable on its own, but cannot be joined to a second read.
     const task = useFacts && (source || !work) ? derivedById.get(id) : undefined;
     const status = task?.status ?? 'unknown';
-    const approved = approvalsByTask.get(id);
-    const outcome = rowOutcome(status, source, approved);
+    const approval = approvalsByTask.get(id);
+    const outcome = rowOutcome(status, source, approval);
     const settled = outcome !== null || status === 'verified';
     // The task read supplies both status and instruction. Only the legacy
     // grouped format can hold a next step absent from the report schema.
@@ -408,7 +408,12 @@ export function deriveWorkPlan({
       && at(work, ['observation_summary']) === undefined
       && groupedPlane?.status !== 'failed' && groupedPlane?.status !== 'stale';
     const next = legacyAction ? work?.next_step : report?.nextAction;
-    const reviewed = approved && source?.phase === 'ready_for_review';
+    // A legacy grouped instruction is not attributable to a particular report.
+    // Only keep an active instruction from the current task read after approval.
+    const reviewed = approval && source?.phase === 'ready_for_review';
+    const keepHandoff = reviewed && outcome === 'approved' && !legacyAction
+      && report?.completed === false && !report.stale
+      && !reportPrecedesReview(report.reportedAtUnixMs, approval.decidedAtUnixMs, modelPlane?.at_unix_ms);
     return {
       id,
       title: cleanText(work?.title) ?? cleanText(task?.title),
@@ -420,7 +425,7 @@ export function deriveWorkPlan({
       highlighted: status === 'returned' || outcome === 'integration-rejected',
       agentActive: task?.agentActive ?? null,
       ...(restricted && !task ? { ownerId: null, ownerName: null } : rowOwner(task, source, modelNewer, work)),
-      nextStep: !task || settled || reviewed || source?.runtimeState === 'completed'
+      nextStep: !task || ((settled || reviewed) && !keepHandoff) || source?.runtimeState === 'completed'
         || awaitingProgressReport(task.executionHealth) ? null : cleanText(next),
       structuredWait: status === 'waiting' && task?.executionHealth?.state === 'waiting'
         && task.executionHealth.reason === 'structured_wait' && !legacyAction
