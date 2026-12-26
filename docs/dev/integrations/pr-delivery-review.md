@@ -67,7 +67,7 @@ GitHub PR facts visually and mechanically separate from AWR acceptance.
 | Business action | Command ops | Who |
 | --- | --- | --- |
 | `delivery.submit_and_request_review` | `evidence.submit`, `delivery.evidence.submit`, `review.open`, `delivery.submit_and_request_review`, `delivery.register_pr`, `delivery.observe_pr`, `work.rework` | developer / maintainer / project_admin (template). `work.rework` is author acknowledgment of a return, not independent review. |
-| `review.decide` | `review.accept`, `review.return`, `review.decide` | **explicit** `independent_review` membership grant on an eligible template (developer / maintainer / project_admin). Never implied by role name, admin, or agent delegation. |
+| `review.decide` | `review.accept`, `review.return`, `review.decide` | Human reviewers need an explicit `independent_review` grant on an eligible template (developer / maintainer / project_admin). Agent reviewers use only `review.decide` under an [explicit Agent review policy](#explicit-agent-review). |
 | `delivery.finalize` | `work.complete`, `delivery.finalize` | maintainer / project_admin |
 
 Legacy membership label `reviewer` maps to the reader template and **cannot**
@@ -242,18 +242,22 @@ independent approval, verified repository publication or task completion. Adapte
 verification, integration, finalization and authoritative source confirmation keep
 their separate existing gates.
 
+### Bind the evidence to the execution
+
 `evidence.submit` requires `session_id`, `expected_session_version`, `payload`
 and the boolean `dirty_tree`. Generic evidence accepts any JSON payload. For
 Agent-reviewed caller completion, provide `execution_id`, the `input_digest`
-from `execution.prepare`, and a payload object with `passed: true` and
+from `execution.prepare`, and a payload object with a passing result in `passed` and
 `output_digest` matching the successful `execution.report`. These bindings are
 checked again at completion against the reconciled execution and review.
+Simulated-member evidence always requires `args.execution_id`, including for
+auxiliary files.
 For workspace-settled Agent executions, review opening and approval also require
 the same top-level `args.input_digest`. An `input_digest` inside `payload` or
 `delivery_payload` does not establish that binding. Missing or changed input
 bindings return `EvidenceInvalid` with a field-specific repair before approval;
-auxiliary evidence remains storable. Submit corrected evidence and open a new
-review instead of rewriting an old evidence record.
+auxiliary evidence remains storable. To fix the primary evidence binding, submit
+corrected evidence and open a new review.
 
 For selected delivery candidates, use `delivery.evidence.submit` with
 `args.delivery_payload` instead of `args.payload`. Supply a JSON object with the
@@ -276,9 +280,60 @@ The receipt returns `artifact_id` and `artifact_digest` (both null without an
 artifact). `evidence.inspect` also returns this locator. Before opening review,
 read `artifact.content` with the same `work_id`, returned `artifact_id` and
 `expected_sha256: artifact_digest` to check the submitted content. This read
-retains existing work access and response-size limits. The artifact digest
-hashes the report bytes; it is distinct from the execution's output digest.
-Encoding changes never upgrade caller evidence trust or grant approval.
+retains existing work access and response-size limits. For workspace-settled
+executions, the SHA-256 of the exact primary artifact bytes and the payload's
+`output_digest` must both match the reported execution output digest. Other
+policies can track these digests separately. Encoding changes never upgrade
+caller evidence trust or grant approval.
+
+### Report each required check by name
+
+Read `data.published_contract.verification_requirements` in `work.prepare`.
+For a selected candidate, include its required checks too. The combined list
+appears in `completion.inspect` under `data.five_facts.verified.required_checks`.
+Use the actual verification record for this output to report results.
+`execution.report` records the terminal outcome of the execution.
+
+Put these fields directly inside `args.payload` for `evidence.submit` or
+`args.delivery_payload` for `delivery.evidence.submit`.
+
+| Field | What to report |
+| --- | --- |
+| `passed` | The boolean must match the bound execution outcome. Use false for a failed execution. |
+| `check` | One exact check name, such as `"import.row_count"`. |
+| `verified_checks` | For multiple successes, a string array such as `["import.row_count", "import.encoding"]`. Include only checks that actually passed on this output. |
+| `failed_checks` | Exact names of failed checks, such as `["import.encoding"]`. |
+
+If a check fails after a successful execution, submit separate evidence with
+`failed_checks` and omit `passed`. A false value would contradict the recorded
+execution. Keep the original execution and candidate bindings.
+
+An aggregate `passed` result can suffice when no checks are required by name.
+Neither a nested `checks` list nor a run's summary label supplies a check name.
+Even if that label matches a requirement, the check remains missing until a
+matching result is recorded.
+
+When the contract names checks and `passed` is true, the submission receipt
+includes `data.verification_reporting.scope`. It compares `check` and
+`verified_checks` against the contract only. The value is `summary_only` for
+no names, `named` for at least one match or `unmatched` for names with no match.
+
+For actual coverage including candidate requirements, read `completion.inspect`
+after submission. Check
+`data.five_facts.verified.status`, `missing_required_checks` and `failed_checks`.
+Follow `data.verification_guidance` when present. A task can have a completion
+receipt while a check is missing. Verification, approval and
+`data.five_facts.goal_closable` are separate facts.
+
+If the original response is uncertain, inspect its `request_id` with
+`command.inspect` first. If only a name was omitted and the original record
+proves the result, an authorized member can append evidence with a fresh
+`request_id` and current session version, even after completion. Keep the same
+contract, execution ID, input and output digests, artifact bytes and any selected
+candidate binding. Preserve the original execution report, primary evidence and
+review. Recheck the missing names after submission. If a check was skipped or
+the record is unavailable, obtain a real result under current authorization.
+Changed output requires fresh evidence and review.
 
 ## PR version evidence (v1)
 
@@ -382,11 +437,22 @@ Publishing the declaration selects `awr-team-workstreams-v4` and source parser
 The preview exposes `completion_policy_diffs` with the prior and proposed policy.
 Missing or malformed settlement refuses preparation without changing the source.
 
-This is contract expression support. The current Agent command path does not
-yet accept simulated-member approval or Agent finalization under this policy.
-Parsing or activating it does not authenticate a member, attest execution,
-create review/finalization/merge permissions, or satisfy a downstream acceptance
-rule. Legacy dependency policies retain their existing scope and assurance.
+Check `capabilities.simulated_member_review` before using this policy. Each Agent
+needs a unique active member binding with an active actor and membership. The
+reviewing simulated member needs the `agent_review` membership grant and a live
+`Review` delegation. Its member, actor and client must each differ from those of
+the executor, evidence submitter and review opener.
+
+Use `review.decide` for the decision and `review.inspect` to see the original
+identities and review basis. Approval records
+`independence_kind: simulated_member_independent`. Both `human_approval` and
+`team_independent_acceptance` remain false.
+
+An authorized finalizer can then use `work.complete` or `delivery.finalize`.
+An Agent also needs a live `finalize_delivery` delegation. Completion rechecks
+the successful execution, workspace settlement, artifact bytes and exact
+approved evidence. A selected candidate also requires confirmed integration.
+Downstream work still needs explicit dependency acceptance under its own policy.
 
 ### Ordinary Agent review
 

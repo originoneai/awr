@@ -310,6 +310,173 @@ async fn simulated_auxiliary_evidence_recovery_guidance_preserves_attribution_an
 }
 
 #[tokio::test]
+async fn named_verification_can_be_supplied_without_reopening_a_completed_review() {
+    use sha2::Digest;
+    let (_g, admin, db, store) = setup().await;
+    seed_simulated_members(&admin, &db).await;
+    let mut contract = current_contract(&admin).await;
+    // A required check can have the same name as the legacy summary label.
+    contract.verification_requirements = vec!["evidence.report".into(), "api.compatibility".into()];
+    put_contract(&admin, &contract).await;
+    let evidence = simulated_evidence(&store).await;
+    let round = open_simulated(&store, &evidence, RUNNER, "session-runner", "open").await;
+    run(
+        &store,
+        REVIEWER_TOKEN,
+        "approve",
+        "review.decide",
+        args(&round),
+    )
+    .await;
+    let done = run(
+        &store,
+        RUNNER,
+        "finalize",
+        "delivery.finalize",
+        completion_args(&evidence),
+    )
+    .await;
+    let inspect = || async {
+        let mut q = query("completion.inspect");
+        q.work_id = Some("a".into());
+        store.query(TENANT, PROJECT, RUNNER, q).await.unwrap()["data"].clone()
+    };
+    let before = inspect().await;
+    let checks = &before["five_facts"]["verified"];
+    assert_eq!(checks["status"], "missing");
+    assert_eq!(checks["runs"][0]["summary_only"], true);
+    assert_eq!(before["completion"]["receipt_id"], done["receipt_id"]);
+    assert!(
+        before["verification_guidance"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("verified_checks")
+    );
+
+    let submit = |mut payload: Value| {
+        payload["output_digest"] = json!(hex_encode(&sha2::Sha256::digest(b"simulated artifact")));
+        json!({"session_id":"session-a", "expected_session_version":"1",
+            "execution_id":evidence["execution_id"], "input_digest":INPUT,"dirty_tree":false,
+            "artifact_text":"simulated artifact","payload":payload})
+    };
+    let summary = run(
+        &store,
+        A,
+        "summary",
+        "evidence.submit",
+        submit(json!({"passed":true,"checks":[{"name":"evidence.report","passed":true}]})),
+    )
+    .await;
+    assert_eq!(summary["verification_reporting"]["scope"], "summary_only");
+    assert_eq!(
+        summary["verification_reporting"]["unrecognized_checks_field"],
+        true
+    );
+    assert_eq!(
+        inspect().await["five_facts"]["verified"]["missing_required_checks"],
+        json!(["evidence.report", "api.compatibility"])
+    );
+    let unrelated = run(
+        &store,
+        A,
+        "unrelated",
+        "evidence.submit",
+        submit(json!({"passed":true,"verified_checks":["extra",null,"  "]})),
+    )
+    .await;
+    assert_eq!(unrelated["verification_reporting"]["scope"], "unmatched");
+    assert_eq!(
+        inspect().await["five_facts"]["verified"]["status"],
+        "missing"
+    );
+    run(
+        &store,
+        A,
+        "failed-before-coverage",
+        "evidence.submit",
+        submit(json!({"failed_checks":["evidence.report"]})),
+    )
+    .await;
+    let mixed = inspect().await;
+    assert_eq!(mixed["five_facts"]["verified"]["status"], "failed");
+    assert_eq!(
+        mixed["five_facts"]["verified"]["missing_required_checks"],
+        json!(["api.compatibility"])
+    );
+    assert!(mixed["verification_guidance"]["next_action"].is_string());
+    let named = run(
+        &store,
+        A,
+        "named",
+        "evidence.submit",
+        submit(json!({"passed":true,"check":"evidence.report"})),
+    )
+    .await;
+    assert_eq!(named["verification_reporting"]["scope"], "named");
+    let partial = inspect().await;
+    assert_eq!(
+        partial["five_facts"]["verified"]["missing_required_checks"],
+        json!(["api.compatibility"])
+    );
+    let explicit = partial["five_facts"]["verified"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["run_id"] == named["evidence_id"])
+        .unwrap();
+    assert_ne!(explicit["summary_only"], true);
+    run(
+        &store,
+        A,
+        "remaining",
+        "evidence.submit",
+        submit(json!({"passed":true,"verified_checks":["api.compatibility"]})),
+    )
+    .await;
+    let after = inspect().await;
+    assert_eq!(after["five_facts"]["verified"]["status"], "satisfied");
+    assert!(after.get("verification_guidance").is_none());
+    assert_eq!(after["completion"], before["completion"]);
+    assert_eq!(
+        after["five_facts"]["approved"],
+        before["five_facts"]["approved"]
+    );
+    assert_eq!(after["five_facts"]["approved"]["status"], "simulated_only");
+    assert_eq!(after["five_facts"]["goal_closable"], false);
+
+    // A later check failure does not rewrite the successful execution.
+    run(
+        &store,
+        A,
+        "failed-extra-check",
+        "evidence.submit",
+        submit(json!({"failed_checks":["api.compatibility"]})),
+    )
+    .await;
+    let failed = inspect().await;
+    assert_eq!(failed["five_facts"]["verified"]["status"], "failed");
+    assert_eq!(
+        failed["five_facts"]["verified"]["failed_checks"],
+        json!(["api.compatibility"])
+    );
+    run(
+        &store,
+        A,
+        "rerun",
+        "evidence.submit",
+        submit(json!({"passed":true,"check":"api.compatibility"})),
+    )
+    .await;
+    let recovered = inspect().await;
+    assert_eq!(recovered["five_facts"]["verified"]["status"], "satisfied");
+    assert_eq!(recovered["completion"], before["completion"]);
+    assert_eq!(
+        recovered["five_facts"]["approved"],
+        before["five_facts"]["approved"]
+    );
+}
+
+#[tokio::test]
 async fn simulated_members_review_with_one_controller_and_immutable_inspectable_basis() {
     let (_g, admin, db, store) = setup().await;
     seed_simulated_members(&admin, &db).await;

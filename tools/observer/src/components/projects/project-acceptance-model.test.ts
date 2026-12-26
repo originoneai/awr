@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import supportedCandidate from '../../../test/fixtures/ppd040/work-snapshot-supported.json';
 import type { ProjectListModel } from './project-list-model';
 import {
   acceptanceReadPage,
@@ -109,6 +110,131 @@ function makeModel(overrides: Partial<ProjectListModel> = {}): ProjectListModel 
 }
 
 describe('project-acceptance-model', () => {
+  it('keeps the recorded candidate checks visible but withholds final credit for invalidated approval', () => {
+    const { work_id, contract_hash, visible_contract, acceptance_evidence, observation } = supportedCandidate.data;
+    const snapshot = { work_id, contract_hash, visible_contract, acceptance_evidence,
+      observation: { collaboration: observation.collaboration, five_facts: observation.five_facts },
+    } as WorkSnapshotData;
+    const work = { ...makeWork(snapshot.work_id!, 'Filter results'), contract_hash: snapshot.contract_hash! };
+    const result = deriveProjectAcceptance({
+      projectKey: 'P-001', overview: makeOverview([work]), visibleWorks: [work],
+      snapshotsByKey: new Map([[work.key, snapshot]]), snapshotStatusByKey: new Map([[work.key, 'ready']]),
+      reviewRoundsByKey: new Map(), reviewRoundsStatusByKey: new Map(), nowUnixMs: NOW,
+    });
+    expect(result.requirements.verified).toEqual([]);
+    expect(result.rows[0].checks.map((check) => check.outcome)).toEqual(['passed', 'passed']);
+    expect(result.requirements.missing.map((row) => row.reason)).toEqual(['review_unconfirmed', 'unverified']);
+  });
+
+  function requirementFixture() {
+    const work = makeWork('invoices', 'Prepare invoices');
+    const snapshot = makeSnapshot(work.key);
+    const criterion = 'Balance includes credit notes';
+    const other = 'Round to two decimal places';
+    const check = { check: 'balance', outcome: 'passed', run_id: 'candidate-run' };
+    snapshot.visible_contract = { acceptance: [criterion, other] };
+    const collaboration = snapshot.observation!.collaboration!;
+    collaboration.verification = [check];
+    const item = {
+      criterion, status: 'supported', reason: 'bound_checks_passed_and_review_approved',
+      bound_checks: [check.check], checks: [{ ...check }], examples_count: 1, positive_examples: 1, negative_examples: 0,
+    };
+    const evidence = {
+      status: 'provided' as const, basis: 'contract_examples_and_current_candidate',
+      candidate_digest: collaboration.candidate!.digest!, candidate_current: true, review_state: 'approved',
+      review_current_candidate: true, facts_truncated: false, items: [item],
+    };
+    snapshot.acceptance_evidence = evidence;
+    const verified = {
+      status: 'missing', missing_required_checks: ['balance'],
+      runs: [{ ...check, run_id: 'summary', summary_only: true }],
+    };
+    snapshot.observation!.five_facts = { verified, approved: { status: 'simulated_only' } };
+    const model = makeModel();
+    const read = (rounds: RoundsReadState = 'ready') => deriveProjectAcceptance({
+      projectKey: 'P-001', overview: makeOverview([work]), visibleWorks: [work],
+      snapshotsByKey: new Map([[work.key, snapshot]]), snapshotStatusByKey: new Map([[work.key, 'ready']]),
+      reviewRoundsByKey: new Map(), reviewRoundsStatusByKey: new Map([[work.key, rounds]]),
+      model, nowUnixMs: NOW,
+    });
+    return { work, snapshot, collaboration, evidence, item, verified, criterion, other, model, read };
+  }
+
+  it('keeps an independently bound candidate result while other checks or requirements are missing', () => {
+    const { criterion, other, read, verified, collaboration } = requirementFixture();
+    expect(read().requirements.verified.map((row) => row.criterion)).toEqual([criterion]);
+    expect(read().requirements.missing).toMatchObject([{ criterion: other, reason: 'unverified' }]);
+    collaboration.verification = [];
+    expect(read().requirements.verified).toEqual([]);
+    verified.runs[0].summary_only = false;
+    expect(read().requirements.verified).toEqual([]);
+  });
+
+  it('never treats a summary as a named result, even with the same identifier and a passing outcome', () => {
+    const { verified, read, item } = requirementFixture();
+    verified.runs[0].run_id = item.checks[0].run_id;
+    expect(read().requirements.verified).toEqual([]);
+    verified.status = 'satisfied';
+    verified.missing_required_checks = [];
+    expect(read().requirements.verified).toEqual([]);
+    verified.runs[0].summary_only = false;
+    expect(read().requirements.verified).toHaveLength(1);
+    verified.runs[0].outcome = 'failed';
+    expect(read().requirements.verified).toEqual([]);
+  });
+
+  it('keeps named task checks visible without attributing them to unbound requirements', () => {
+    const { snapshot, verified, read } = requirementFixture();
+    delete snapshot.acceptance_evidence;
+    verified.status = 'satisfied';
+    verified.missing_required_checks = [];
+    const result = read();
+    expect(result.rows[0].checks).toEqual([{ rawCheck: 'balance', outcome: 'passed' }]);
+    expect(result.counts.approved.count).toBe(1);
+    expect(result.requirements.verified).toEqual([]);
+    expect(result.requirements.missing.map((row) => row.reason)).toEqual(['unverified', 'unverified']);
+  });
+
+  it('does not transfer a failed check to unrelated requirements or confuse a returned review with a check failure', () => {
+    const { read, item, collaboration } = requirementFixture();
+    item.status = 'failed';
+    item.reason = 'bound_check_failed';
+    expect(read().requirements.missing.map((row) => row.reason)).toEqual(['check_failed', 'unverified']);
+    item.reason = 'review_returned';
+    collaboration.review!.state = 'rejected';
+    expect(read().requirements.missing[0].reason).toBe('review_rejected');
+  });
+
+  it('withholds attribution on restricted or conflicting reads, partial facts and changed candidates', () => {
+    const { model, read, work, snapshot, collaboration, evidence, verified, item } = requirementFixture();
+    expect(read('forbidden').requirements.verified).toEqual([]);
+    expect(read('failed').requirements.verified).toEqual([]);
+    model.ordering = 'incomparable';
+    expect(read().requirements.verified).toEqual([]);
+    delete model.ordering;
+    work.contract_hash = 'other';
+    expect(read().requirements.verified).toEqual([]);
+    work.contract_hash = snapshot.contract_hash!;
+    for (const status of ['revoked', 'stale']) {
+      verified.status = status;
+      expect(read().requirements.verified).toEqual([]);
+    }
+    verified.status = 'missing';
+    evidence.facts_truncated = true;
+    expect(read().requirements.verified).toEqual([]);
+    evidence.facts_truncated = false;
+    item.checks[0].outcome = 'failed';
+    expect(read().requirements.verified).toEqual([]);
+    item.checks[0].outcome = 'passed';
+    snapshot.observation!.five_facts!.post_delivery_risk = {
+      has_risk: true, invalidated_review_round_ids: [collaboration.review!.id!],
+    };
+    expect(read().requirements.verified).toEqual([]);
+    delete snapshot.observation!.five_facts!.post_delivery_risk;
+    collaboration.candidate!.digest = 'replacement';
+    expect(read().requirements.verified).toEqual([]);
+  });
+
   it('prioritizes a later review before paging and keeps unmeasured work reachable', () => {
     const works = Array.from({ length: 695 }, (_, index) => makeWork(`item-${index}`, 'Store guide'));
     const model = makeModel();

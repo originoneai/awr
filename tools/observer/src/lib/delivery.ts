@@ -1,5 +1,5 @@
 import { asArray, asObject, asText, at, type JsonObject } from './json';
-import type { WorkSnapshotData } from './types';
+import type { AcceptanceEvidenceCheck, AcceptanceEvidenceItem, WorkSnapshotData } from './types';
 
 interface DeliveryInputs {
   snapshot?: WorkSnapshotData;
@@ -10,6 +10,51 @@ interface DeliveryInputs {
 }
 
 const present = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '';
+
+/** A summary may carry the same display name as a required check. */
+export function criterionCheckOutcome(snapshot: WorkSnapshotData, check: AcceptanceEvidenceCheck): string {
+  const verified = (snapshot.observation?.five_facts ?? snapshot.five_facts)?.verified;
+  if (verified?.runs?.some((run) => run.summary_only === true && run.check === check.check
+    && (!check.run_id || run.run_id === check.run_id))) return 'unknown';
+  return check.outcome;
+}
+
+/** Only a current, explicitly bound result establishes support for a criterion. */
+export function requirementSupport(snapshot: WorkSnapshotData, item: AcceptanceEvidenceItem) {
+  const evidence = snapshot.acceptance_evidence;
+  const collaboration = snapshot.observation?.collaboration;
+  const facts = snapshot.observation?.five_facts ?? snapshot.five_facts;
+  const verified = facts?.verified;
+  if (evidence?.status !== 'provided' || evidence.candidate_current !== true
+    || evidence.review_current_candidate !== true || evidence.review_state !== 'approved'
+    || evidence.facts_truncated || collaboration?.facts_truncated
+    || collaboration?.candidate?.current === false || collaboration?.review?.current_candidate === false
+    || (collaboration?.candidate?.digest && evidence.candidate_digest !== collaboration.candidate.digest)
+    || (collaboration?.review?.state && collaboration.review.state !== 'approved')
+    || verified?.status === 'stale' || verified?.status === 'revoked'
+    || item.status !== 'supported' || item.reason !== 'bound_checks_passed_and_review_approved'
+    || item.bound_checks.length === 0 || item.checks.some((check) => criterionCheckOutcome(snapshot, check) !== 'passed')) return 'unverified';
+  const passed = item.bound_checks.every((name) => {
+    const check = item.checks.find((entry) => entry.check === name);
+    if (!check || verified?.failed_checks?.includes(name)) return false;
+    if (verified?.runs?.some((run) => !run.summary_only && run.check === name
+      && run.run_id === check.run_id && run.outcome !== 'passed')) return false;
+    // A candidate check can be independently recorded even if the task-wide
+    // verification list is incomplete. Require its own matching run in that case.
+    if (verified?.missing_required_checks?.includes(name)
+      || (verified?.status === 'missing' && !verified.missing_required_checks?.length)) {
+      return present(check.run_id) && collaboration?.verification?.some((run) =>
+        run.check === name && run.run_id === check.run_id && run.outcome === 'passed') === true;
+    }
+    return true;
+  });
+  if (!passed) return 'unverified';
+  if (facts?.approved?.status === 'invalidated'
+    || (collaboration?.review?.id && facts?.post_delivery_risk?.invalidated_review_round_ids?.includes(collaboration.review.id))) {
+    return 'review_unconfirmed';
+  }
+  return 'verified';
+}
 
 export function humanApprovalForDecision(input: unknown): boolean | null {
   const decision = asObject(input);

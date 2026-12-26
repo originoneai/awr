@@ -107,6 +107,7 @@ describe('task delivery evidence', () => {
     await i18n.changeLanguage(language);
     const { calls, container, denyReview } = renderReport();
     await screen.findByText(i18n.t('acceptance.statusCompleted'));
+    expect(screen.getByTestId('delivery-step-verified').textContent).toBe(i18n.t('acceptance.fiveFacts.statusVerificationPending'));
     expect(screen.getByTestId('delivery-step-review').textContent).toContain(i18n.t('acceptance.simulatedReview'));
     expect(screen.getByTestId('delivery-step-human').textContent).toBe(i18n.t('acceptance.statusNoRecord'));
     expect(screen.getByTestId('delivery-step-business').textContent).toBe(i18n.t('acceptance.unconfirmed'));
@@ -121,6 +122,16 @@ describe('task delivery evidence', () => {
     await waitFor(() => expect(screen.queryByText(i18n.t('acceptance.statusCompleted'))).toBeNull());
     expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe(i18n.t('acceptance.statusUnknown'));
     expect(container.textContent).not.toMatch(/private-/);
+  });
+
+  it.each(['zh-CN', 'en-US'])('explains missing checks even when a summary reports success in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    renderReport({ fiveFacts: { verified: {
+      status: 'missing', missing_required_checks: ['balance'],
+      runs: [{ check: 'balance', run_id: 'summary', outcome: 'passed', summary_only: true }],
+    } } });
+    await waitFor(() => expect(screen.getByTestId('delivery-step-verified').textContent)
+      .toBe(i18n.t('acceptance.fiveFacts.statusVerificationMissing')));
   });
 
   const simulatedApproval = {

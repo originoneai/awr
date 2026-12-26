@@ -17,7 +17,7 @@ import { formatObservationValue } from '../i18n/craft';
 import type { OverviewInput } from '../core/overview';
 import { awaitingProgressReport } from '../core/overview/execution';
 import { isAuthError } from '../lib/api';
-import { humanApprovalForDecision } from '../lib/delivery';
+import { criterionCheckOutcome, humanApprovalForDecision, requirementSupport } from '../lib/delivery';
 import { asArray, asObject, at } from '../lib/json';
 import { outcomeQueryOptions } from '../lib/outcome';
 import { useProjectNavigation } from '../lib/project-navigation';
@@ -200,14 +200,15 @@ function mergeAcceptanceRows(
 
 function MergedAcceptanceSection({
   criteria,
-  evidence,
+  snapshot,
   contractAvailable,
 }: {
   criteria?: WorkContractValue[];
-  evidence?: AcceptanceEvidence | null;
+  snapshot: WorkSnapshotData;
   contractAvailable: boolean;
 }) {
   const { t } = useTranslation();
+  const evidence = snapshot.acceptance_evidence;
   const hasEvidence = Boolean(evidence && evidence.status === 'provided' && evidence.items && evidence.items.length > 0);
   const rows = mergeAcceptanceRows(criteria, evidence);
 
@@ -240,22 +241,20 @@ function MergedAcceptanceSection({
               </li>
             );
           }
-          const supported = evidence?.candidate_current === true && evidence.review_current_candidate === true
-            && evidence.review_state === 'approved' && !evidence.facts_truncated
-            && item.bound_checks.length > 0 && item.bound_checks.every((name) =>
-              item.checks.some((check) => check.check === name && check.outcome === 'passed'))
-            && item.checks.every((check) => check.outcome === 'passed');
-          const statusKey: AcceptanceStatusKey = Object.hasOwn(ACCEPTANCE_STATUS_COLORS, item.status) && (item.status !== 'supported' || supported)
+          const support = requirementSupport(snapshot, item);
+          const statusKey: AcceptanceStatusKey = Object.hasOwn(ACCEPTANCE_STATUS_COLORS, item.status) && (item.status !== 'supported' || support === 'verified')
             ? (item.status as AcceptanceStatusKey)
             : 'unknown';
-          const reasonText = ACCEPTANCE_REASONS.has(item.reason as AcceptanceReasonKey)
-            && (item.reason !== 'bound_checks_passed_and_review_approved' || statusKey === 'supported')
-            ? t(`plan.detail.acceptanceEvidenceReason.${item.reason as AcceptanceReasonKey}`)
-            : null;
+          const showReason = ACCEPTANCE_REASONS.has(item.reason as AcceptanceReasonKey)
+            && (item.reason !== 'bound_checks_passed_and_review_approved' || statusKey === 'supported');
+          const reasonText = support === 'review_unconfirmed'
+            ? t('projectAcceptance.requirementsSummary.reasons.review_unconfirmed')
+            : showReason ? t(`plan.detail.acceptanceEvidenceReason.${item.reason as AcceptanceReasonKey}`) : null;
           const outcomeCounts = new Map<CheckOutcomeKey, number>();
           for (const check of item.checks) {
-            const key: CheckOutcomeKey = CHECK_OUTCOMES.has(check.outcome as CheckOutcomeKey)
-              ? (check.outcome as CheckOutcomeKey)
+            const outcome = criterionCheckOutcome(snapshot, check);
+            const key: CheckOutcomeKey = CHECK_OUTCOMES.has(outcome as CheckOutcomeKey)
+              ? (outcome as CheckOutcomeKey)
               : 'unknown';
             outcomeCounts.set(key, (outcomeCounts.get(key) ?? 0) + 1);
           }
@@ -491,7 +490,7 @@ function ProgressTab({
           ) : null}
           <MergedAcceptanceSection
             criteria={contract?.acceptance}
-            evidence={data.acceptance_evidence}
+            snapshot={data}
             contractAvailable={Boolean(contract)}
           />
         </div>

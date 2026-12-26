@@ -10,7 +10,7 @@ import { FreshnessBadge } from '../components/FreshnessBadge';
 import { LessonCardList, type EnrichedLessonItem } from '../components/LessonCardList';
 import { OutcomeActivity, OutcomeReviewHistory } from '../components/OutcomeObservations';
 import { RecordedTime } from '../components/RecordedTime';
-import { extractFiveFactsSummary, formatClosureStep, formatReleaseStep } from '../components/TaskDeliverySummary';
+import { extractFiveFactsSummary, formatClosureStep, formatReleaseStep, formatVerificationStatus, formatVerificationStep } from '../components/TaskDeliverySummary';
 import { DataTable, type DataTableRow } from '../components/display/DataTable';
 import { DisplayIcon } from '../components/display/DisplayIcon';
 import { Notice } from '../components/display/Notice';
@@ -538,31 +538,10 @@ export function ProjectAcceptance({ project }: { project: string }) {
       ? formatReleaseStep({ release: fiveFacts.release, mergedConfirmed, t })
       : { text: t('acceptance.unconfirmed'), tone: 'neutral' as const };
     const implementedPresent = candidatePresent || fiveFacts.implementedStatus === 'satisfied';
-    const verificationStep: Pick<DeliveryStep, 'text' | 'tone'> = (() => {
-      if (snapshotLoading) return { text: t('common.loading'), tone: 'neutral' };
-      if (snapshotFailed) return { text: t('acceptance.statusUnknown'), tone: 'warning' };
-      if (fiveFacts.verifiedStatus === 'satisfied') {
-        return { text: t('acceptance.statusPassRecord'), tone: 'positive' };
-      }
-      if (fiveFacts.verifiedStatus === 'revoked') {
-        return { text: t('acceptance.fiveFacts.statusVerificationRevoked'), tone: 'negative' };
-      }
-      if (fiveFacts.verifiedStatus === 'failed') {
-        return { text: t('acceptance.fiveFacts.statusVerificationFailed'), tone: 'negative' };
-      }
-      if (fiveFacts.verifiedStatus === 'stale') {
-        return { text: t('acceptance.fiveFacts.statusVerificationStale'), tone: 'warning' };
-      }
-      if (fiveFacts.verifiedStatus === 'missing' || fiveFacts.verifiedStatus === 'not_executed') {
-        return { text: t('acceptance.statusNoRecord'), tone: 'neutral' };
-      }
-      if (verification.length === 0) {
-        return { text: t('acceptance.statusNoRecord'), tone: 'neutral' };
-      }
-      return verification.every((entry) => at(entry, ['outcome']) === 'passed')
-        ? { text: t('acceptance.statusPassRecord'), tone: 'positive' }
-        : { text: t('acceptance.statusCheckRecord'), tone: 'warning' };
-    })();
+    const verificationStep: Pick<DeliveryStep, 'text' | 'tone'> = snapshotLoading
+      ? { text: t('common.loading'), tone: 'neutral' }
+      : snapshotFailed || !snapshotData ? { text: t('acceptance.statusUnknown'), tone: 'warning' }
+        : formatVerificationStep({ snapshot: snapshotData, fiveFacts, personalHistory: facts.personalHistoryCompletion, t });
 
     const steps: DeliveryStep[] = [
       {
@@ -919,7 +898,10 @@ export function ProjectAcceptance({ project }: { project: string }) {
             ))}
           </div>
         ) : (
-          <span className="acceptance-sm">{t('projectAcceptance.noChecks')}</span>
+          <span className="acceptance-sm">
+            {row.verificationStatus === 'satisfied' ? t('projectAcceptance.taskChecksPassed')
+              : formatVerificationStatus(row.verificationStatus, t)?.text ?? t('projectAcceptance.noChecks')}
+          </span>
         ),
         <div>
           <span className="obs-tag" data-tone={reviewTagTone(row.latestReview.state)}>
@@ -953,21 +935,12 @@ export function ProjectAcceptance({ project }: { project: string }) {
 
   const sectionCount = <span data-testid="acceptance-section-count">{activeCountSlice.count ?? '—'}</span>;
 
-  const verifiedSummaryItems = derived.requirements.verified.length > 0
-    ? derived.requirements.verified.map((item, idx) => ({
-      key: `v-${item.workKey}-${idx}`,
-      workKey: item.workKey,
-      label: readableNarrative(item.criterion, language) ?? workLabel(item.workTitle, { language, recordedTitle: true }).text,
-      taskTitle: workLabel(item.workTitle, { language, recordedTitle: true }).text,
-      hasOutcome: true,
-    }))
-    : counts.approved.items.map((row) => ({
-      key: `va-${row.workKey}`,
-      workKey: row.workKey,
-      label: workLabel(row.rawTitle, { language, recordedTitle: true }).text,
-      taskTitle: null as string | null,
-      hasOutcome: true,
-    }));
+  const verifiedSummaryItems = derived.requirements.verified.map((item, idx) => ({
+    key: `v-${item.workKey}-${idx}`,
+    workKey: item.workKey,
+    label: readableNarrative(item.criterion, language) ?? workLabel(item.workTitle, { language, recordedTitle: true }).text,
+    taskTitle: workLabel(item.workTitle, { language, recordedTitle: true }).text,
+  }));
 
   const missingSummaryItems = [
     ...derived.requirements.missing.map((item, idx) => ({

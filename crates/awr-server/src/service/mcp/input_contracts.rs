@@ -491,8 +491,14 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
         }));
     }
     if matches!(op, "evidence.submit" | "delivery.evidence.submit") {
+        let payload = if op == "evidence.submit" {
+            "payload"
+        } else {
+            "delivery_payload"
+        };
         classified.extend(
             [
+                payload,
                 "dirty_tree",
                 "artifact_text",
                 "artifact_hex",
@@ -502,13 +508,20 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
             .map(str::to_owned),
         );
         sources.push(json!({
-            "fields":["dirty_tree","artifact_text or artifact_hex","input_digest","execution_id"],
+            "fields":[payload,"dirty_tree","artifact_text or artifact_hex","input_digest","execution_id"],
             "source":"caller-observed workspace plus the exact current execution",
-            "freshness":"Submit actual bytes and state. Simulated-member evidence requires the actual execution_id; do not invent digests or artifact identifiers. For a workspace-settled execution, evidence you want reviewed must declare payload.output_digest and store an artifact whose sha256 both equal the output digest the execution reported."
+            "freshness":format!("Submit actual bytes and state. Simulated-member evidence requires the actual execution_id. Do not invent digests or artifact identifiers. For a workspace-settled execution, evidence you want reviewed must declare {payload}.output_digest and store an artifact whose sha256 both equal the output digest the execution reported.")
+        }));
+        sources.push(json!({
+            "fields":[format!("{payload}.check"),format!("{payload}.verified_checks"),format!("{payload}.failed_checks")],
+            "read_op":"work.prepare",
+            "pointer":"/data/published_contract/verification_requirements",
+            "source":"Match names to the actual verification record for this execution and artifact. Never infer results from the requirements.",
+            "rule":verification_guidance(payload),
+            "freshness":"If only the name was omitted, append evidence for the same verified output with a new request_id. If the original response is uncertain, use command.inspect first. Reverify changed output before a new review."
         }));
     }
     if op == "delivery.evidence.submit" {
-        classified.insert("delivery_payload".to_owned());
         sources.push(json!({
             "fields":["delivery_payload.delivery_candidate_digest"],
             "source":"successful delivery.candidate.select receipt",
@@ -1454,6 +1467,57 @@ mod tests {
         assert!(description.contains("keep registered mappings"));
         assert!(description.contains("Reuse missing mappings before delivery effects"));
         assert!(description.contains("report-only work needs no route"));
+    }
+
+    #[test]
+    fn evidence_contracts_source_check_names_without_supplying_results() {
+        for (op, payload) in [
+            ("evidence.submit", "payload"),
+            ("delivery.evidence.submit", "delivery_payload"),
+        ] {
+            let input = contract("awr_team_command", op);
+            let sources = &input["value_sources"];
+            assert_eq!(sources["unclassified_required_fields"], json!([]), "{op}");
+            let names = sources["values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|source| {
+                    source["pointer"] == "/data/published_contract/verification_requirements"
+                })
+                .unwrap();
+            assert_eq!(names["read_op"], "work.prepare");
+            assert_eq!(
+                names["fields"],
+                json!([
+                    format!("{payload}.check"),
+                    format!("{payload}.verified_checks"),
+                    format!("{payload}.failed_checks")
+                ])
+            );
+            let rule = names["rule"].as_str().unwrap();
+            assert!(rule.contains(&format!("{payload}.passed")));
+            assert!(rule.contains("actually passed"));
+            assert!(rule.contains("must match the execution"));
+            assert!(rule.contains("submit separate evidence"));
+            assert!(rule.contains("omit passed"));
+            assert!(rule.contains("passed alone cannot satisfy a named check"));
+            assert!(rule.contains("completion.inspect data.five_facts.verified"));
+            assert!(rule.contains("missing_required_checks"));
+            assert!(!sources.to_string().contains("passed=true"));
+            assert_eq!(
+                sources
+                    .to_string()
+                    .contains("delivery_payload.delivery_candidate_digest"),
+                op == "delivery.evidence.submit"
+            );
+        }
+        let report = contract("awr_team_command", "execution.report");
+        assert!(
+            !report["value_sources"]
+                .to_string()
+                .contains("verified_checks")
+        );
     }
 
     #[test]

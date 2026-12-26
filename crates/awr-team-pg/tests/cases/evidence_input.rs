@@ -127,6 +127,9 @@ async fn invalid_encodings_leave_no_evidence_or_artifacts_and_legacy_notes_still
 async fn typed_delivery_evidence_shares_the_existing_submission_storage_path() {
     let (_g, admin, _, store) = setup().await;
     enable_writes(&admin).await;
+    let mut contract = current_contract(&admin).await;
+    contract.verification_requirements = vec!["import.encoding".into()];
+    put_contract(&admin, &contract).await;
     let payload = json!({
         "delivery_candidate_digest": "c".repeat(64),
         "passed": true,
@@ -156,6 +159,16 @@ async fn typed_delivery_evidence_shares_the_existing_submission_storage_path() {
     .await;
     // The typed entry only re-labels the argument; hashing, trust semantics and
     // artifact storage come from the same shared submission path.
+    for (report, field) in [(&typed, "delivery_payload"), (&generic, "payload")] {
+        let hint = &report["verification_reporting"];
+        assert_eq!(hint["scope"], "summary_only");
+        assert!(
+            hint["next_action"]
+                .as_str()
+                .unwrap()
+                .contains(&format!(" {field}.verified_checks"))
+        );
+    }
     assert_eq!(typed["digest"], generic["digest"]);
     assert_eq!(typed["artifact_digest"], generic["artifact_digest"]);
     assert_eq!(typed["trust_basis"], generic["trust_basis"]);

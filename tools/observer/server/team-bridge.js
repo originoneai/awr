@@ -578,6 +578,7 @@ function validReadResponse(reply, op, demoFuture = false) {
     if (waits !== undefined && !validStructuredWaits(waits)) return false;
     if (observation?.five_facts !== undefined
       && !validFiveFacts(observation.five_facts, data.work_id, data.contract_hash)) return false;
+    if (data.five_facts !== undefined && !validFiveFacts(data.five_facts, data.work_id, data.contract_hash)) return false;
     if (data.acceptance_evidence !== undefined && mapAcceptanceEvidence(data.acceptance_evidence) === null) return false;
     return true;
   }
@@ -2122,10 +2123,11 @@ function validFiveFacts(value, expectedWorkId = null, expectedContractHash = nul
     if (expectedContractHash !== null && value.contract_hash !== expectedContractHash) return false;
   }
   if (value.goal_closable !== undefined && typeof value.goal_closable !== 'boolean') return false;
-  if (value.required_completion_stages !== undefined && (!Array.isArray(value.required_completion_stages)
-    || !value.required_completion_stages.every((s) => typeof s === 'string' && s.length > 0))) return false;
-  if (value.missing_required_stages !== undefined && (!Array.isArray(value.missing_required_stages)
-    || !value.missing_required_stages.every((s) => typeof s === 'string' && s.length > 0))) return false;
+  const optionalStrings = (items) => items === undefined
+    || (Array.isArray(items) && items.every((s) => typeof s === 'string' && s.length > 0));
+  if (!optionalStrings(value.required_completion_stages) || !optionalStrings(value.missing_required_stages)
+    || !optionalStrings(value.verified?.failed_checks) || !optionalStrings(value.verified?.missing_required_checks)
+    || !optionalStrings(value.post_delivery_risk?.invalidated_review_round_ids)) return false;
 
   const checkStage = (obj, allowedStatuses) => {
     if (obj === undefined) return true;
@@ -2140,6 +2142,9 @@ function validFiveFacts(value, expectedWorkId = null, expectedContractHash = nul
 
   if (!checkStage(value.implemented, FIVE_FACT_IMPLEMENTED_STATUSES)) return false;
   if (!checkStage(value.verified, FIVE_FACT_VERIFIED_STATUSES)) return false;
+  const runs = value.verified?.runs;
+  if (runs !== undefined && (!Array.isArray(runs) || runs.some((run) =>
+    !isPlainObject(run) || (run.summary_only !== undefined && typeof run.summary_only !== 'boolean')))) return false;
   if (!checkStage(value.approved, FIVE_FACT_APPROVED_STATUSES)) return false;
   if (!checkStage(value.merged, FIVE_FACT_MERGED_STATUSES)) return false;
   if (!checkStage(value.released_or_delivered, FIVE_FACT_RELEASED_STATUSES)) return false;

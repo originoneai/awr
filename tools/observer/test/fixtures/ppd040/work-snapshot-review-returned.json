@@ -254,6 +254,7 @@
           "runs": [
             {
               "check": "evidence.report",
+              "summary_only": true,
               "input_digest": null,
               "outcome": "passed",
               "run_id": "01MARX3TM8AN122XX1XXAFMDHB",

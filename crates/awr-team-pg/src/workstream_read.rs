@@ -2634,6 +2634,17 @@ fn read_scoped_op<'a>(
                     )
                     .await?
                 {
+                    if matches!(
+                        five_facts.verified.status,
+                        crate::delivery_releases::VerifiedFactStatus::Missing
+                            | crate::delivery_releases::VerifiedFactStatus::Failed
+                    ) && !five_facts.verified.missing_required_checks.is_empty()
+                    {
+                        value["verification_guidance"] = json!({
+                            "basis": "A completion or approval does not verify individual checks. A summary_only run label is not a check name.",
+                            "next_action": "Compare missing_required_checks and failed_checks with current requirements. Recheck failures. For workspace reports, an authorized executor can append evidence for the same execution, input and artifact with a new request using payload.check or payload.verified_checks for actual passes. Use the configured delivery route for repository work. Recheck completion.inspect. Changed work needs fresh review."
+                        });
+                    }
                     value["five_facts"] = json!(five_facts);
                 }
                 value
