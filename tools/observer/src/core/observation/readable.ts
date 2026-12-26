@@ -207,9 +207,33 @@ function withoutSetup(text: string, zh: boolean): string {
 const TEST_COMMAND = /`?\b(?:(?:npm|pnpm|yarn) +(?:run +)?test(?::[\w-]+)?|node +--test)\b(?: +[\w*./-]+\.[cm]?[jt]sx?\b)*`?/giu;
 const SOURCE_FILE = /(?<![\w./\\-])`?(?:[\w.*-]+\/)*[\w.*-]+\.(?:[cm]?[jt]sx?|css|html|py|rs|go)\b(?!\/)`?/giu;
 const PROSE_PATH = new RegExp(PATH_ROOT.source + /[^\s<>"'`,;!?，。！？、；）)]+(?<!\.)/.source, 'g');
-const BRANCH_REFERENCE = /`?(?:(?:\bbranch +|分支 *)`?\w+(?:[-_/][\w.]+)+|\b(?:refs\/(?:heads|remotes)|origin|dev|feature|fix|hotfix|chore)\/[\w./-]+)\b(?:@[a-f0-9]{7,64})?`?/giu;
-// Unqualified slash pairs may be ordinary business categories.
-const WORKING_BRANCH = /`[a-z][\w-]*\/[a-z][\w-]+`|(?<=在 )[a-z][\w-]*\/[a-z]\w*(?:-\w+)+(?= *(?:开发|实现|修改|修复|提交|合并))/giu;
+const BRANCH_REFERENCE = /`?(?:(?:\bbranch +|(?:开发)?分支 *)`?\w+(?:[-_/][\w.]+)+|\b(?:refs\/(?:heads|remotes)|origin|dev|feature|fix|hotfix|chore)\/[\w./-]+)\b`?(?: *@ *`?[a-f0-9]{7,64}\b`?)?/giu;
+const BRANCH_CANDIDATE = /(?<![\w./-])`?[a-z][\w-]*\/[a-z][\w-]*\b`?(?: *@ *`?([a-f0-9]{7,64})\b`?)?/giu;
+const REVISION = /(?:(\b(?:commit|revision|baseline)|基线|分支|主线|共同祖先|代码版本|接口版本?|试用版|提交号) +)?(?<![\w./-])([a-f0-9]{7,64})\b(?![/-]|\.\w)/giu;
+
+// A slash pair can also be a business category. Keep context within the same
+// sentence, and leave ordinary dates and order numbers alone.
+function branchInContext(ref: string, revision: string | undefined, offset: number, text: string): boolean {
+  if (revision) return /[a-f]/i.test(revision);
+  if (ref.startsWith('`') && ref.endsWith('`')) return true;
+  const before = text.slice(Math.max(0, offset - 12), offset);
+  if (!ref.includes('-') || !/(?:在|到|至|基于|\bon|\bto) *$/iu.test(before)) return false;
+  const after = text.slice(offset + ref.length, offset + ref.length + 80).split(/[。！？；.!?;\n]/u, 1)[0];
+  return /^ *(?:开发|实现|修复)/u.test(after)
+    || /(?:开发|代码|试用|远程|远端|本地)分支(?!机构)|远端版本|\b(?:git|commit|branch(?! +office))\b/iu.test(after);
+}
+
+function revisionWords(ref: string, label: string | undefined, id: string, offset: number, text: string, zh: boolean): string {
+  if (!/[a-f]/i.test(id) || !/\d/.test(id)) return ref;
+  if (label) return label;
+  const before = text.slice(Math.max(0, offset - 32), offset);
+  const after = text.slice(offset + ref.length, offset + ref.length + 32);
+  if (/^ *快进/u.test(after)) return zh ? '原版本' : 'the previous revision';
+  if (/快进(?:至|到) *$/u.test(before)) return zh ? '目标版本' : 'the target revision';
+  if (/\b(?:main|master|HEAD) +(?:仍为|保持|is|at) *$/iu.test(before)) return zh ? '当前版本' : 'the current revision';
+  if (/(?:新|旧|前|当前)版(?:本)?(?:从|基于) *$/u.test(before)) return zh ? '基础版本' : 'the base revision';
+  return ref;
+}
 
 /** A check can carry a phase or other qualification after the command. */
 export function testCommandWords(text: string, language: string): string {
@@ -236,9 +260,10 @@ export function readableNarrative(text: string, language: string): string | null
     const redacted = testCommandWords(removeDiagnosticAssignments(part), language)
       .replace(SOURCE_FILE, (path) => /\btests?\/|\.(?:test|spec)\./i.test(path) ? testFile : file)
       .replace(PROSE_PATH, file)
-      .replace(BRANCH_REFERENCE, (ref) => /(?:refs\/heads|origin)\/(?:main|master)(?=@|`|$)/.test(ref)
+      .replace(BRANCH_REFERENCE, (ref) => /(?:refs\/heads|origin)\/(?:main|master)(?= *@|`|$)/.test(ref)
         ? (zh ? '主线' : 'the main branch') : branch)
-      .replace(WORKING_BRANCH, branch)
+      .replace(BRANCH_CANDIDATE, (ref, id, offset, text) => branchInContext(ref, id, offset, text) ? branch : ref)
+      .replace(REVISION, (ref, label, id, offset, text) => revisionWords(ref, label, id, offset, text, zh))
       .replace(new RegExp(INTERNAL_TOKEN.source, 'gi'), record)
       .replace(new RegExp(NUMBERED_ROLE.source, 'gi'), record)
       .replace(new RegExp(ERROR_CODE.source, 'gi'), zh ? '处理问题' : 'a processing issue');

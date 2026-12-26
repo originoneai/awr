@@ -24,13 +24,42 @@ describe('readableNarrative', () => {
       .toBe('Only checked the test file (3 cases). Not delivered.');
   });
 
+  it('recognizes namespaced branches from version references and the surrounding development work', () => {
+    expect(readableNarrative('保留 ops/revise-quotes @ 1abd932，复核未通过，不可发送。', 'zh-CN'))
+      .toBe('保留 开发分支，复核未通过，不可发送。');
+    expect(readableNarrative('开发分支 origin/team/order-rules @ f51a89c 尚未合入主线。', 'zh-CN'))
+      .toBe('开发分支 尚未合入主线。');
+    expect(readableNarrative('在 group/cost-summary 先核对金额，再推送到远程分支。暂不交付。', 'zh-CN'))
+      .toBe('在 开发分支 先核对金额，再推送到远程分支。暂不交付。');
+    expect(readableNarrative('将提交分享到 group/cost-summary 并核对远端版本。', 'zh-CN'))
+      .toBe('将提交分享到 开发分支 并核对远端版本。');
+    expect(readableNarrative('Do not merge team/checkout @ 09ad338 or origin/main @ 2ed85fb.', 'en-US'))
+      .toBe('Do not merge the development branch or the main branch.');
+  });
+
+  it('preserves the decision and direction when hiding source revisions', () => {
+    expect(readableNarrative('本地基线 37cda23 尚未通过，交付分支 9a110db 不可使用。', 'zh-CN'))
+      .toBe('本地基线 尚未通过，交付分支 不可使用。');
+    expect(readableNarrative('未从 2a4fd31 快进到 f54bd93，仍需审批。', 'zh-CN'))
+      .toBe('未从 原版本 快进到 目标版本，仍需审批。');
+    expect(readableNarrative('The commit 37cda23 was not approved.', 'en-US'))
+      .toBe('The commit was not approved.');
+    expect(readableNarrative('远端 main 仍为 a32fe19，新版基于 cd13be0 修订。', 'zh-CN'))
+      .toBe('远端 main 仍为 当前版本，新版基于 基础版本 修订。');
+  });
+
   it('keeps public links, ordinary slashes and business terms while still rejecting diagnostic payloads', () => {
     for (const text of ['Confirm 4/5 by 2027/06/01 with the branch office.', 'Review https://example.com/test/pricing.js',
       '订单 AB-123、10/12 个门店均未通过，附报价单 / 明细。', 'No sign-off from sales/marketing.',
-      'Review sales/high-value and marketing/month-end.', '在 sales/high-value 确认金额。']) {
+      'Review sales/high-value and marketing/month-end.', '在 sales/high-value 确认金额。',
+      '请在 sales/high-value 登记。另一个分支尚未合入。', '在 sales/high-value 确认门店的分支机构。',
+      '在 sales/high-value 修改订单。', 'Ask for a quote on sales/high-value at the branch office.',
+      'Invoice a71fd92 for accounts/past-due @ 20270430.', '订单 81aa83c 不通过，基线 20261115 不变。',
+      'Keep version 1.2.3.4 and https://example.com/ops/revise-quotes@1abd932.']) {
       expect(readableNarrative(text, 'en-US')).toBe(text);
     }
     expect(readableNarrative('npm test passed. test/cart.js token=synthetic-value', 'en-US')).toBeNull();
+    expect(readableNarrative('team/cart @ 1234abc token=synthetic-value', 'en-US')).toBeNull();
   });
 
   it.each(['zh-CN', 'en-US'])('keeps the business update without local launch steps or redundant operation names in %s', (language) => {

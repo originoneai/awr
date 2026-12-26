@@ -429,6 +429,67 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     expect(focus.textContent).not.toContain('等你决定');
   });
 
+  function waitBeforeReport(change: Partial<Parameters<typeof stubTaskMocks>[0]> = {}) {
+    const health = {
+      state: 'waiting', reason: 'open_wait', needs_attention: false, wait_review_due: false,
+      wait_since_unix_ms: NOW - 1000, lease_live: true,
+    };
+    const model = restrictedActivity(false, {
+      executionHealth: health, decisionForViewer: true, ...change,
+      observationOverrides: {
+        waiting_user: true, missing: { progress: 'not_reported_by_client' }, ...change.observationOverrides,
+      },
+    });
+    Object.assign(model.input.tasks.items[0], { executionHealth: health });
+    return model;
+  }
+
+  it.each(['zh-CN', 'en-US'])('shows a confirmed wait before the first report without assigning a decision in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const model = waitBeforeReport();
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain(i18n.t('display.taskStatus.waiting.label'));
+    expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.mine'));
+    expect(focus.textContent).not.toContain(model.input.decisions.items[0].question);
+    expect(focus.textContent).not.toContain(i18n.t('display.pickup.meaning'));
+    expect(container.textContent).not.toMatch(/open_wait|waiting_user|not_reported_by_client/);
+    expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
+  });
+
+  it('clears the wait on the same page when the reply arrives before a report', async () => {
+    waitBeforeReport();
+    const { queryClient } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain(i18n.t('display.taskStatus.waiting.label'));
+    const model = restrictedActivity(false, {
+      decisionForViewer: true, observationOverrides: { waiting_user: false },
+      versions: { project_revision: '15', source_snapshot_id: 'source-1', coordinator_epoch: 'epoch-1' },
+      snapshotRevision: '15',
+    });
+    model.input.decisions.items[0].state = 'replied';
+    model.freshness.authoritative.project_revision = '15';
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ['team'] }); });
+    await waitFor(() => expect(screen.getByTestId('task-focus').textContent).toContain(i18n.t('display.pickup.meaning')));
+    expect(screen.getByTestId('task-focus').textContent).not.toContain(i18n.t('display.taskStatus.waiting.label'));
+    expect(screen.queryByTestId('task-version-conflict')).toBeNull();
+  });
+
+  it.each([
+    { observationOverrides: { waiting_user: false } },
+    { observationOverrides: { missing: { progress: 'permission_restricted' } } },
+    { observationOverrides: { claim: { state: 'active', lease_live: false } } },
+    { snapshotFreshness: 'stale' },
+    { snapshotContract: 'other' },
+    { executionHealth: { state: 'waiting', reason: 'open_wait', wait_since_unix_ms: NOW - 2000 } },
+    { executionHealth: { state: 'unknown', reason: 'awaiting_progress_report' } },
+  ])('withholds an unconfirmed wait without a report %o', async (change) => {
+    waitBeforeReport(change);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('task-focus')).textContent).toContain(i18n.t('plan.detail.focus.unavailable'));
+    expect(screen.queryByText(i18n.t('plan.detail.focus.mine'))).toBeNull();
+  });
+
   it.each([
     { snapshotRevision: '15' },
     { versions: undefined },
@@ -759,6 +820,40 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     },
   );
 
+  const freshReads = () => vi.mocked(fetch).mock.calls.map(([input]) => String(input))
+    .filter((url) => url.includes('fresh=1')).sort();
+
+  it('automatically reconciles a newer snapshot with both cached project reads', async () => {
+    restrictedActivity(false);
+    const read = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const response = await read(input, init);
+      if (!String(input).includes('/api/team/overview') || String(input).includes('fresh=1')) return response;
+      const cached = await response.json();
+      cached.freshness.authoritative.project_revision = '13';
+      return json(cached);
+    });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    await waitFor(() => expect(screen.getByTestId('task-focus').textContent).toContain(i18n.t('display.pickup.meaning')));
+    expect(screen.queryByTestId('task-version-conflict')).toBeNull();
+    expect(freshReads()).toEqual([
+      '/api/team/overview-model?project=P-001&fresh=1',
+      '/api/team/overview?project=P-001&fresh=1',
+    ]);
+  });
+
+  it('does not automatically retry a different viewer or disclose a restricted report', async () => {
+    restrictedActivity(false, {
+      viewerOnOverview: 'another', observationOverrides: { missing: { progress: 'permission_restricted' } },
+    });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const diagnostic = await screen.findByTestId('work-feedback-diagnostic');
+    expect(diagnostic.getAttribute('data-diagnostic-state')).toBe('permission_restricted');
+    expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
+    expect(screen.queryByTestId('conflict-retry-button')).toBeNull();
+    expect(freshReads()).toEqual([]);
+  });
+
   it('fault mode 2 (delay / cross-read version conflict): shows last trusted timestamp and Retry button that triggers a fresh re-read', async () => {
     stubTaskMocks({
       workId: 'T-203',
@@ -766,21 +861,28 @@ describe('TaskDetailPage read-only progress and recovery', () => {
       status: 'running',
       snapshotRevision: '15',
     });
-    const { container } = renderTaskDetail('/tasks/T-203?scope=P-001');
+    const { container, queryClient } = renderTaskDetail('/tasks/T-203?scope=P-001');
     const conflictBanner = await screen.findByTestId('task-version-conflict');
     expect(conflictBanner.textContent).toContain('暂时无法确认进展');
     expect(screen.getByTestId('conflict-last-trusted-at')).toBeTruthy();
+    await waitFor(() => expect(freshReads()).toHaveLength(2));
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
+    expect(screen.getAllByRole('button', { name: /重\s*试/ })).toHaveLength(1);
     expect(findHumanLanguageViolations(container)).toEqual([]);
     const a11y = await axe(container);
     expect(a11y.violations).toEqual([]);
 
     const user = userEvent.setup();
     await user.click(screen.getByTestId('conflict-retry-button'));
-    await waitFor(() => {
-      const urls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
-      expect(urls.some((url) => url.includes('/api/team/overview-model?project=P-001&fresh=1')
-        || url.includes('/api/team/overview?project=P-001&fresh=1'))).toBe(true);
-    });
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    expect(freshReads()).toEqual([
+      '/api/team/overview-model?project=P-001&fresh=1',
+      '/api/team/overview-model?project=P-001&fresh=1',
+      '/api/team/overview?project=P-001&fresh=1',
+      '/api/team/overview?project=P-001&fresh=1',
+    ]);
+    expect(screen.getByTestId('task-version-conflict')).toBeTruthy();
   });
 
   it.each(['zh-CN', 'en-US'] as const)(

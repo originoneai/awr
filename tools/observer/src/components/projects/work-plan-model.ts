@@ -13,8 +13,11 @@ import {
   type OverviewApproval,
   type OverviewDerivation,
   type OverviewPart,
+  type OverviewReviewRound,
+  type OverviewTask,
 } from '../../core/overview';
 import { ApiError, apiPost, isAuthError } from '../../lib/api';
+import { compareAuthoritative, hasAuthoritativeMeasurement } from '../../lib/contract';
 import { at } from '../../lib/json';
 import { readQueryDefaults, SNAPSHOT_POLL_INTERVAL_MS } from '../../lib/queries';
 import type {
@@ -64,6 +67,8 @@ export interface WorkPlanTaskRow {
   title: string | null;
   workstreamId: string;
   status: DerivedTaskStatus;
+  /** Display-only facts. Only the derivation can establish verified completion. */
+  outcome: 'recorded' | 'approved' | null;
   awaitingProgress: boolean;
   agentActive: boolean | null;
   ownerName: string | null;
@@ -245,66 +250,66 @@ function derivePendingBreakdown({
   };
 }
 
-function rowStatus(
-  task: DerivedTask | undefined, model: ProjectListModel | undefined,
-): Pick<WorkPlanTaskRow, 'status' | 'awaitingProgress' | 'attention' | 'highlighted'> {
-  const comparable = model?.ordering !== 'incomparable';
-  const freshness = model?.freshness.authoritative.status;
-  const status: DerivedTaskStatus = comparable ? task?.status ?? 'unknown' : 'unknown';
-  return {
-    status,
-    awaitingProgress: comparable && freshness !== 'failed' && freshness !== 'stale'
-      && task?.projectId === model?.project && pickedUpWithoutProgress(task),
-    attention: comparable ? followUp(task?.executionHealth) : null,
-    highlighted: status === 'returned',
-  };
+function approvalByTask(model?: ProjectListModel) {
+  const rounds = model?.input.reviewRounds;
+  const byTask = new Map<string, OverviewReviewRound[]>();
+  const approved = new Map<string, boolean>();
+  if (!rounds || rounds.coverage === 'unread') return approved;
+  for (const round of rounds.items) {
+    if (!round.taskId || round.current === false) continue;
+    const list = byTask.get(round.taskId) ?? [];
+    list.push(round);
+    byTask.set(round.taskId, list);
+  }
+  for (const [id, list] of byTask) {
+    // A hidden round or an ambiguous latest index cannot retire a review request.
+    if (rounds.coverage !== 'complete' || list.some((round) => round.current !== true
+      || (list.length > 1 && !Number.isSafeInteger(round.roundIndex)))) {
+      approved.set(id, false);
+      continue;
+    }
+    const index = list.reduce((highest, round) => Math.max(highest, round.roundIndex ?? 0), 0);
+    const latest = list.filter((round) => (round.roundIndex ?? 0) === index);
+    approved.set(id, latest.length === 1 && latest[0].state === 'approved');
+  }
+  return approved;
 }
 
-function rowOwner(task: DerivedTask | undefined, model: ProjectListModel | undefined, work?: TeamWork) {
-  // Independently refreshed reads can straddle a handoff.
+function rowOutcome(
+  status: DerivedTaskStatus, source: OverviewTask | undefined, approved: boolean | undefined,
+): WorkPlanTaskRow['outcome'] {
+  if (!source || (status !== 'unknown' && status !== 'claimed') || approved === false) return null;
+  const health = source.executionHealth;
+  if (source.runtimeState === 'completed') {
+    return !health || (health.state === 'completed' && health.reason === 'recorded_completion') ? 'recorded' : null;
+  }
+  if (!approved || health?.state === 'recovery' || source.externalWait) return null;
+  // A previous review does not resolve a new dependency or decision.
+  if (['waiting_dependency', 'waiting_user', 'blocked'].includes(source.phase ?? '')) return null;
+  const reviewWait = health?.reason === 'review_pending' || health?.reason === 'reported_ready'
+    || (health?.reason === 'structured_wait' && source.phase === 'ready_for_review');
+  if (health?.state === 'waiting' && !reviewWait) return null;
+  return 'approved';
+}
+
+function rowOwner(task: DerivedTask | undefined, source: OverviewTask | undefined, modelNewer: boolean, work?: TeamWork) {
   const reportedOwner = at(work, ['observation_summary', 'owner']);
-  const owner = task && task.projectId === model?.project ? task.owner : null;
-  const ownerId = reportedOwner === undefined ? owner?.id ?? null : cleanText(at(reportedOwner, ['value', 'person_id']));
-  if (reportedOwner !== undefined && (!ownerId || at(reportedOwner, ['reason']) != null)) {
+  const reason = at(reportedOwner, ['reason']);
+  const reportedId = cleanText(at(reportedOwner, ['value', 'person_id']));
+  const missing = reason === 'not_recorded' && at(reportedOwner, ['value']) === null;
+  if (source?.ownerPersonId === null || (reportedOwner !== undefined && !missing && (!reportedId || reason != null))) {
     return { ownerId: null, ownerName: null };
   }
-  const modelName = owner && owner.id === ownerId
-    ? cleanName(owner.displayName) ?? cleanName(task?.ownerDisplayName) : null;
-  const ownerName = modelName ?? cleanName(statementText(work?.owner_person));
+  // An absent record is distinct from explicit unassignment or restricted visibility.
+  const owner = source ? task?.owner : null;
+  const useModel = Boolean(source && (modelNewer || missing));
+  const ownerId = useModel || reportedOwner === undefined ? owner?.id ?? null : reportedId;
+  const modelName = owner && owner.id === ownerId ? cleanName(owner.displayName) ?? cleanName(task?.ownerDisplayName) : null;
+  const canReadGrouped = reportedId ? reportedId === ownerId : !useModel && !ownerId && reportedOwner === undefined;
+  const groupedName = canReadGrouped
+    ? cleanName(at(reportedOwner, ['value', 'display_name'])) ?? cleanName(statementText(work?.owner_person)) : null;
+  const ownerName = modelName ?? groupedName;
   return { ownerId, ownerName: ownerName === ownerId ? null : ownerName };
-}
-
-function buildRowFromWork(
-  work: TeamWork,
-  derivedTask: DerivedTask | undefined,
-  model: ProjectListModel | undefined,
-): WorkPlanTaskRow {
-  return {
-    id: work.key,
-    title: cleanText(work.title) ?? cleanText(derivedTask?.title),
-    workstreamId: work.workstream_id,
-    ...rowStatus(derivedTask, model),
-    agentActive: derivedTask?.agentActive ?? null,
-    ...rowOwner(derivedTask, model, work),
-    nextStep: awaitingProgressReport(derivedTask?.executionHealth) ? null : cleanText(work.next_step),
-  };
-}
-
-function buildRowFromDerived(
-  derivedTask: DerivedTask,
-  model: ProjectListModel | undefined,
-): WorkPlanTaskRow | null {
-  const id = cleanText(derivedTask.id);
-  if (!id) return null;
-  return {
-    id,
-    title: cleanText(derivedTask.title),
-    workstreamId: '__ungrouped__',
-    ...rowStatus(derivedTask, model),
-    agentActive: derivedTask.agentActive ?? null,
-    ...rowOwner(derivedTask, model),
-    nextStep: null,
-  };
 }
 
 /**
@@ -344,11 +349,6 @@ export function deriveWorkPlan({
     }
   }
 
-  const derivedById = new Map<string, DerivedTask>();
-  for (const task of derived?.tasks ?? []) {
-    if (task.id) derivedById.set(task.id, task);
-  }
-
   const normalizedStreamFilter = cleanText(streamFilter);
   const overviewScopeFailed = Boolean(
     overview && (overview.coverage.scope.status === 'failed' || overview.coverage.failed > 0 || overview.coverage.truncated),
@@ -356,6 +356,52 @@ export function deriveWorkPlan({
   const modelTasksComplete = Boolean(
     derived && usableModel?.input.tasks.coverage === 'complete' && !orderingIncomparable,
   );
+
+  const modelPlane = usableModel?.freshness.authoritative;
+  const groupedPlane = overview?.freshness.authoritative;
+  const current = !orderingIncomparable && modelPlane?.status !== 'stale' && modelPlane?.status !== 'failed';
+  // Activity can be viewer-only even with a complete task read. Compare versions
+  // only when both responses include an authoritative measurement.
+  const measured = hasAuthoritativeMeasurement(modelPlane) && hasAuthoritativeMeasurement(groupedPlane);
+  const modelNewer = measured && compareAuthoritative(modelPlane, groupedPlane) === 'keep';
+  const useFacts = current && modelTasksComplete
+    && (!measured || compareAuthoritative(groupedPlane, modelPlane) === 'replace');
+  const approvalsByTask = approvalByTask(useFacts ? usableModel : undefined);
+  const tasks = usableModel?.input.tasks;
+  const restricted = tasks && tasks.coverage !== 'complete' && tasks.reason === 'permission-restricted';
+  const derivedById = new Map<string, DerivedTask>();
+  const sources = new Map<string, OverviewTask>();
+  for (const task of derived?.tasks ?? []) {
+    if (task.id && (task.projectId === null || task.projectId === projectKey)) derivedById.set(task.id, task);
+  }
+  for (const task of tasks?.items ?? []) {
+    if (task.id && task.projectId === projectKey) sources.set(task.id, task);
+  }
+
+  function buildRow(id: string, work?: TeamWork): WorkPlanTaskRow {
+    const raw = sources.get(id);
+    const matches = !work || ((!raw?.contractHash || raw.contractHash === work.contract_hash)
+      && (!raw?.workstreamId || raw.workstreamId === work.workstream_id));
+    const task = matches ? derivedById.get(id) : undefined;
+    const source = useFacts && matches ? raw : undefined;
+    const status = orderingIncomparable ? 'unknown' : task?.status ?? 'unknown';
+    const outcome = rowOutcome(status, source, approvalsByTask.get(id));
+    const settled = outcome !== null || status === 'verified';
+    const next = modelNewer && source ? source.report?.nextAction : work?.next_step;
+    return {
+      id,
+      title: cleanText(work?.title) ?? cleanText(task?.title),
+      workstreamId: work?.workstream_id ?? '__ungrouped__',
+      status,
+      outcome,
+      awaitingProgress: current && task?.projectId === projectKey && pickedUpWithoutProgress(task),
+      attention: orderingIncomparable || settled ? null : followUp(task?.executionHealth),
+      highlighted: status === 'returned',
+      agentActive: task?.agentActive ?? null,
+      ...(restricted && !task ? { ownerId: null, ownerName: null } : rowOwner(task, source, modelNewer, work)),
+      nextStep: settled || awaitingProgressReport(task?.executionHealth) ? null : cleanText(next),
+    };
+  }
 
   // Build ordered workstream groups from overview (or fall back to derived tasks when overview failed).
   const streamOrder: string[] = [];
@@ -377,12 +423,10 @@ export function deriveWorkPlan({
         streamTitleById.set(wsId, cleanText(grouped.titles[wsId]));
         streamRowsById.set(wsId, []);
       }
-      streamRowsById.get(wsId)!.push(buildRowFromWork(work, derivedById.get(work.key), usableModel));
+      streamRowsById.get(wsId)!.push(buildRow(work.key, work));
     }
   } else if (derived) {
-    const fallbackRows = derived.tasks
-      .map((task) => buildRowFromDerived(task, usableModel))
-      .filter((row): row is WorkPlanTaskRow => row !== null);
+    const fallbackRows = [...derivedById.keys()].map((id) => buildRow(id));
     if (fallbackRows.length > 0) {
       streamOrder.push('__ungrouped__');
       streamTitleById.set('__ungrouped__', null);

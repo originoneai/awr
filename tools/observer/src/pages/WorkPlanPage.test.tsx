@@ -21,7 +21,7 @@ function json(payload: unknown) {
   });
 }
 
-function stubWorkPlanWithHistorical() {
+function stubWorkPlanWithHistorical(runtimeState = 'in_progress', approved = false) {
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes('/api/team/projects')) {
@@ -43,12 +43,25 @@ function stubWorkPlanWithHistorical() {
           tasks: {
             coverage: 'complete',
             items: [
-              { id: 'T-101', title: 'Active checkout service', ownerPersonId: 'M-003', projectId: 'P-001', started: true, report: { completed: false, reportedAtUnixMs: NOW - 1000 } },
+              {
+                id: 'T-101', title: 'Active checkout service', ownerPersonId: 'M-003', projectId: 'P-001',
+                started: true, report: { completed: false, reportedAtUnixMs: NOW - 1000 }, runtimeState,
+                ...(approved ? {
+                  phase: 'ready_for_review',
+                  executionHealth: { state: 'waiting', reason: 'structured_wait', needs_attention: true, wait_review_due: true, wait_since_unix_ms: null },
+                } : {}),
+                ...(runtimeState === 'completed' ? {
+                  integrated: true, phase: 'ready_for_review',
+                  executionHealth: { state: 'completed', reason: 'recorded_completion', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+                } : {}),
+              },
             ],
           },
           dependencies: { coverage: 'complete', items: [] },
           decisions: { coverage: 'complete', items: [] },
-          reviewRounds: { coverage: 'complete', items: [] },
+          reviewRounds: { coverage: 'complete', items: approved ? [
+            { taskId: 'T-101', roundIndex: 1, state: 'approved', current: true, reviewerRole: 'simulated_member_reviewer' },
+          ] : [] },
           handoffs: { coverage: 'complete', items: [] },
           approvals: { coverage: 'complete', items: [] },
           members: { coverage: 'complete', items: [{ personId: 'M-003', displayName: '陈宇' }] },
@@ -63,7 +76,10 @@ function stubWorkPlanWithHistorical() {
         project: 'P-001',
         workstreams: [{ id: 'WS-BE', title: 'Backend' }],
         works: [
-          { key: 'T-101', title: 'Active checkout service', status: 'in_progress', owner_person: '陈宇', agent: null, next_step: null, detail_loaded: false, workstream_id: 'WS-BE' },
+          {
+            key: 'T-101', title: 'Active checkout service', status: runtimeState, owner_person: '陈宇', agent: null,
+            next_step: runtimeState === 'completed' || approved ? 'Wait for review' : null, detail_loaded: false, workstream_id: 'WS-BE',
+          },
         ],
         historicalWorks: [
           { key: 'T-RET-1', title: 'Retired payment batch', definition_state: 'retired', status: 'retired', owner_person: '陈宇', workstream_id: 'WS-BE' },
@@ -86,6 +102,20 @@ function stubWorkPlanWithHistorical() {
 afterEach(async () => {
   vi.unstubAllGlobals();
   await act(async () => { await i18n.changeLanguage('zh-CN'); });
+});
+
+describe('WorkPlanPage recorded outcomes', () => {
+  it.each([
+    ['zh-CN', 'completed', '已记录完成'], ['en-US', 'completed', 'Completion recorded'],
+    ['zh-CN', 'claimed', '这次检查已通过'], ['en-US', 'claimed', 'This review passed'],
+  ])('shows only the recorded outcome in %s for %s work', async (language, state, label) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    stubWorkPlanWithHistorical(state, state === 'claimed');
+    renderApp('/projects/P-001?tab=plan');
+    await waitFor(() => expect(screen.getByTestId('plan-status-T-101').textContent).toBe(label));
+    expect(screen.getByTestId('plan-status-T-101').querySelector('[title]')?.getAttribute('title')).toBe(label);
+    expect(screen.queryByTestId('plan-next-T-101')).toBeNull();
+  });
 });
 
 describe('WorkPlanPage opt-in archived and retired search', () => {

@@ -310,6 +310,8 @@ export function WorkPlanPage({ project }: { project: string }) {
           ? workLabel(task.title, { language, recordedTitle: true }).text
           : t('workPlan.taskUnnamed');
         const pending = task.awaitingProgress && modelQuery.isSuccess ? t('display.pickup.meaning') : undefined;
+        const outcome = task.outcome && modelQuery.isSuccess
+          ? t(task.outcome === 'recorded' ? 'goals.recorded' : 'acceptance.currentApproval') : undefined;
         const nextText = pending ?? (task.attention ? t(`followUp.${task.attention}`) : task.nextStep
           ? readableNarrative(task.nextStep, language) ?? t('workPlan.nextStepUnavailable')
           : null);
@@ -328,7 +330,7 @@ export function WorkPlanPage({ project }: { project: string }) {
           </div>,
           <span data-testid={`plan-status-${task.id}`}>
             <TaskStatusTag status={task.status} live={task.agentActive === true}
-              label={pending ? t('display.pickup.label') : undefined} meaning={pending} />
+              label={pending ? t('display.pickup.label') : outcome} meaning={pending ?? outcome} />
           </span>,
         ];
         return {

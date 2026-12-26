@@ -398,7 +398,6 @@ function ProgressTab({
     && !focus?.waits.some((wait) => wait.kind === 'decision' || (wait.kind === 'review' && !wait.waitingOnUnknown))
     && state.next.fullText !== summary ? state.next.fullText : null;
   const showReport = report.kind === 'reported' || state.lastReport.atUnixMs != null || Boolean(next);
-  const needsReport = !finished && !focus?.awaitingProgress && !['planned', 'ready'].includes(focus?.status ?? '');
   const effectiveTrustedAt = resolveSnapshotTrustedAt(query, lastTrustedAtUnixMs);
   const feedbackDiagnostic = classifyFeedbackState({
     observation: (data.observation as Record<string, unknown> | undefined) ?? null,
@@ -407,6 +406,9 @@ function ProgressTab({
     readFailed: authoritativeStatus === 'failed',
     lastTrustedAtUnixMs: effectiveTrustedAt,
   });
+  // The page already presents a single retry for conflicting reads.
+  const needsReport = !finished && !focus?.awaitingProgress && !['planned', 'ready'].includes(focus?.status ?? '')
+    && (!revisionConflict || feedbackDiagnostic.state === 'permission_restricted');
   const handleRetryFeedback = () => {
     requestFreshProjectRead(project);
     if (onRetry) onRetry();
