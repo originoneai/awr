@@ -67,12 +67,79 @@ fn check_scope(args: &ExecutionStartArgs) -> awr_core::Result<()> {
     Ok(())
 }
 
+// Bind the cancellation to the unique preparation. A later process can look up
+// its original receipt even if the response never reached this workspace.
+fn retire_request(id: &str) -> String {
+    format!("retire-{id}")
+}
+
+fn same_revision(a: &Value, b: &Value) -> bool {
+    [
+        "project_revision",
+        "coordinator_epoch",
+        "workstream_id",
+        "authority_version",
+    ]
+    .iter()
+    .all(|key| a[*key] == b[*key])
+}
+
+fn confirmed_stop(
+    client: &TeamClient,
+    snapshot: &Value,
+    stopped: Option<&Value>,
+) -> CliResult<bool> {
+    let data = &snapshot["data"];
+    let run = &data["observation"]["execution"];
+    let id = string_at(run, "/execution_id").ok_or_else(changed)?;
+    let request = retire_request(&id);
+    let inspection;
+    let receipt = if let Some(receipt) = stopped {
+        receipt
+    } else {
+        inspection = client.inspect_command(
+            &request,
+            data["work_id"].as_str().ok_or_else(changed)?,
+            snapshot["workstream_id"].as_str(),
+        )?;
+        output::validate("command.inspect", &inspection)?;
+        let result = &inspection["data"];
+        if inspection["ok"] == false
+            || result["state"] != "committed"
+            || result["epoch_matches_current"] != true
+            || result["ownership_matches_current"] != true
+            || result["replayable_by_caller"] != true
+            || !same_revision(&inspection, snapshot)
+        {
+            return Ok(false);
+        }
+        &result["receipt"]
+    };
+    // Only a never-dispatched preparation can receive stop_confirmed.
+    let stop = &receipt["data"];
+    Ok(receipt["ok"] != false
+        && receipt["op"] == "execution.cancel"
+        && receipt["request_id"] == request
+        && receipt["work_id"] == data["work_id"]
+        && receipt["workstream_id"] == snapshot["workstream_id"]
+        && receipt["contract_hash"] == data["contract_hash"]
+        && receipt["ownership_version"] == data["ownership_version"]
+        && receipt["coordinator_epoch"] == snapshot["coordinator_epoch"]
+        && receipt["authority_version"] == snapshot["authority_version"]
+        && stop["session_id"] == run["session_id"]
+        && stop["execution_id"] == id
+        && stop["execution_version"] == positive(&run["execution_version"])?
+        && stop["state"] == "cancelled"
+        && stop["cancel_requested"] == true
+        && stop["stop_confirmed"] == true)
+}
+
 fn plan(
     client: &TeamClient,
     args: &ExecutionStartArgs,
     session: Option<&str>,
     replace: Option<&str>,
-    stopped: Option<&str>,
+    stopped: Option<&Value>,
 ) -> CliResult<Value> {
     let mut q = json!({"protocol_version":1,"op":"work.snapshot","work_id":args.work,"max_context_bytes":262144});
     if let Some(sid) = session {
@@ -120,18 +187,26 @@ fn plan(
     }
     let run = &obs["execution"];
     let prepared = run["state"] == "prepared";
-    let retired = stopped.is_some_and(|id| {
-        run["execution_id"] == id
-            && run["state"] == "cancelled"
-            && run["cancel_requested"] == true
-            && run["recovery_blocked"] == false
-            && run["session_id"] == sid
-            && run["owned_by_client"] == true
-            && run["claim_id"] == claim_id
-    });
-    if (replace.is_some() && (!prepared || !replace.is_some_and(|id| run["execution_id"] == id)))
-        || (stopped.is_some() && !retired)
-    {
+    if replace.is_some_and(|id| run["execution_id"] != id) {
+        return Err(changed().into());
+    }
+    let bound = run["session_id"] == sid
+        && run["claim_id"] == claim_id
+        && run["owned_by_client"] == true
+        && run["epoch_matches_current"] == true
+        && run["contract_matches_current"] == true
+        && run["lease_live"] == true
+        && run["fence"] == data["runtime"]["last_fence"];
+    let retired = bound
+        && run["state"] == "cancelled"
+        && run["cancel_requested"] == true
+        && run["effects_settled"] == false
+        && run["recovery_blocked"] == false
+        && run["receipt_details_available"] == true
+        && run.get("latest_receipt") == Some(&Value::Null)
+        && run["terminal_reported"] == false
+        && confirmed_stop(client, &snapshot, stopped)?;
+    if !retired && (stopped.is_some() || (replace.is_some() && !prepared)) {
         return Err(changed().into());
     }
     let settled = matches!(
@@ -146,16 +221,7 @@ fn plan(
             json!({"execution_id":run["execution_id"],"state":run["state"],"next_action":"Inspect the original execution. Report its actual outcome or follow authorized recovery before starting another."}),
         ));
     }
-    if prepared
-        && (run["session_id"] != sid
-            || run["claim_id"] != claim_id
-            || run["owned_by_client"] != true
-            || run["epoch_matches_current"] != true
-            || run["contract_matches_current"] != true
-            || run["lease_live"] != true
-            || run["cancel_requested"] != false
-            || run["fence"] != data["runtime"]["last_fence"])
-    {
+    if prepared && (!bound || run["cancel_requested"] != false) {
         return Err(changed().into());
     }
     if prepared && replace.is_none() && run["input_digest"] != args.input_digest {
@@ -228,18 +294,11 @@ fn plan(
         "session_id":sid,"workstream_id":stream,"claim_id":claim_id}),
     )?;
     output::validate("claim.inspect", &claimed)?;
-    for key in [
-        "project_revision",
-        "coordinator_epoch",
-        "workstream_id",
-        "authority_version",
-    ] {
-        if [&snapshot, &sessions, &claimed]
-            .iter()
-            .any(|r| r[key] != current[key])
-        {
-            return Err(changed().into());
-        }
+    if [&snapshot, &sessions, &claimed]
+        .iter()
+        .any(|r| !same_revision(r, &current))
+    {
+        return Err(changed().into());
     }
     let claim = &claimed["data"];
     if claim["claim_id"] != claim_id
@@ -258,8 +317,8 @@ fn plan(
         "claim_id":claim_id,"expected_fence":positive(&claim["fence"])?,
         "expected_lease_version":positive(&claim["lease_version"])?,
         "expected_work_version":positive(&data["runtime"]["work_version"])?});
-    if replace.is_some() {
-        return Ok(work.build_command("execution.cancel",&format!("retire-{}",Id::new()),json!({
+    if let Some(id) = replace.filter(|_| prepared) {
+        return Ok(work.build_command("execution.cancel",&retire_request(id),json!({
             "session_id":sid, "expected_session_version":fields["expected_session_version"],
             "execution_id":run["execution_id"],"expected_execution_version":positive(&run["execution_version"])?
         })));
@@ -419,12 +478,14 @@ pub fn run_execution_start(
             || rcpt["contract_hash"] != cmd["expected_contract_hash"]
             || data["session_id"] != sid
             || data["execution_id"] != id
+            || data["execution_version"]
+                != increment_version(positive(&cmd["args"]["expected_execution_version"])?)
             || data["state"] != "cancelled"
             || data["stop_confirmed"] != true
         {
             return Err(unconfirmed(&cmd));
         }
-        cmd = plan(&client, args, Some(sid), None, Some(id))?;
+        cmd = plan(&client, args, Some(sid), None, Some(rcpt))?;
     }
     if cmd["op"] == "execution.prepare" {
         let sid = cmd["args"]["session_id"].as_str().ok_or_else(changed)?;

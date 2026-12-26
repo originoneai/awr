@@ -175,28 +175,46 @@ fn replay_is_never_permission_and_start_is_not_retried() {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn cancel_replies(confirmed: bool) -> Vec<Value> {
+    let mut replies = reads(true);
+    for reply in &mut replies {
+        reply["project_revision"] = json!("41");
+    }
+    for reply in &mut replies[..2] {
+        reply["data"]["runtime"]["work_version"] = json!("3");
+    }
+    let prior = &mut replies[0]["data"]["observation"]["execution"];
+    prior["execution_id"] = json!("prior");
+    prior["input_digest"] = json!("f".repeat(64));
+    replies.push(json!({"receipt":{"op":"execution.cancel","work_id":"task","request_id":"__REQUEST_ID__",
+        "workstream_id":WS_ID,"coordinator_epoch":"epoch-1","authority_version":"3","ownership_version":"2",
+        "contract_hash":CONTRACT_HASH,"data":{"session_id":"s","execution_id":"prior","execution_version":"2",
+        "state":"cancelled","cancel_requested":true,"stop_confirmed":confirmed}}}));
+    replies
+}
+
+fn after_cancel() -> Vec<Value> {
+    let mut replies = reads(false);
+    replies[0]["data"]["observation"]["execution"] = json!({"execution_id":"prior","session_id":"s",
+        "owned_by_client":true,"claim_id":"claim","cancel_requested":true,"recovery_blocked":false,
+        "state":"cancelled","effects_settled":false,"execution_version":"2","fence":"3",
+        "lease_live":true,"epoch_matches_current":true,"contract_matches_current":true,
+        "receipt_details_available":true,"latest_receipt":null,"terminal_reported":false});
+    replies[1]["data"]["guidance"] =
+        json!({"code":"inspect_delivery","action":{"op":"delivery.inspect"}});
+    replies.push(receipt(false));
+    replies.extend(reads(true));
+    replies.push(receipt(true));
+    replies
+}
+
 #[test]
 fn replaces_only_the_named_unstarted_run_after_a_confirmed_stop() {
     for confirmed in [false, true] {
         let a = args_for_input(CONTEXT_HASH, Some("prior"));
-        let mut replies = reads(true);
-        let prior = &mut replies[0]["data"]["observation"]["execution"];
-        prior["execution_id"] = json!("prior");
-        prior["input_digest"] = json!("f".repeat(64));
-        replies.push(json!({"receipt":{"op":"execution.cancel","work_id":"task","request_id":"__REQUEST_ID__",
-            "contract_hash":CONTRACT_HASH,"data":{"session_id":"s","execution_id":"prior",
-            "state":"cancelled","stop_confirmed":confirmed}}}));
+        let mut replies = cancel_replies(confirmed);
         if confirmed {
-            let mut after = reads(false);
-            after[0]["data"]["observation"]["execution"] = json!({"execution_id":"prior","session_id":"s",
-                "owned_by_client":true,"claim_id":"claim","cancel_requested":true,"recovery_blocked":false,
-                "state":"cancelled","effects_settled":false});
-            after[1]["data"]["guidance"] =
-                json!({"code":"inspect_delivery","action":{"op":"delivery.inspect"}});
-            replies.extend(after);
-            replies.push(receipt(false));
-            replies.extend(reads(true));
-            replies.push(receipt(true));
+            replies.extend(after_cancel());
         }
         let (root, server) = serve(replies);
         assert_eq!(run_execution_start(&root, &a, true).is_ok(), confirmed);
@@ -207,6 +225,105 @@ fn replaces_only_the_named_unstarted_run_after_a_confirmed_stop() {
             sent.iter().filter(|r| r["op"] == "execution.start").count(),
             usize::from(confirmed)
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+fn stop_inspection() -> Value {
+    let mut inspection = reads(false).remove(0);
+    inspection["data"] = json!({"state":"committed","epoch_matches_current":true,
+        "ownership_matches_current":true,"replayable_by_caller":true,
+        "receipt":cancel_replies(true).pop().unwrap()["receipt"]});
+    inspection
+}
+
+#[test]
+fn interrupted_replacement_rechecks_the_original_stop_before_fresh_admission() {
+    for replace in [None, Some("prior")] {
+        let mut replies = cancel_replies(true);
+        replies.push(json!({})); // Lost snapshot after cancellation, before preparation.
+        let mut retry = after_cancel();
+        retry.insert(1, stop_inspection());
+        replies.extend(retry);
+        let (root, server) = serve(replies);
+        let first = args_for_input(CONTEXT_HASH, Some("prior"));
+        assert!(run_execution_start(&root, &first, true).is_err());
+        run_execution_start(&root, &args_for_input(CONTEXT_HASH, replace), true).unwrap();
+        let sent = server.join().unwrap();
+        assert_eq!(sent[4]["op"], "execution.cancel");
+        assert_eq!(sent[7]["op"], "command.inspect");
+        assert_eq!(sent[7]["request_id"], sent[4]["request_id"]);
+        assert_eq!(sent[7]["work_id"], "task");
+        assert_eq!(sent[7]["workstream_id"], WS_ID);
+        assert_valid_envelope(&sent[11], "execution.prepare", "task");
+        assert_valid_envelope(&sent[16], "execution.start", "task");
+        assert_eq!(sent[16]["args"]["execution_id"], "run");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn cancelled_runs_with_possible_effects_or_a_stale_binding_stay_blocked() {
+    for (field, value) in [
+        ("state", json!("unknown")),
+        ("cancel_requested", json!(false)),
+        ("recovery_blocked", json!(true)),
+        ("terminal_reported", json!(true)),
+        ("receipt_details_available", json!(false)),
+        ("latest_receipt", json!({"receipt_kind":"caller_report"})),
+        ("owned_by_client", json!(false)),
+        ("session_id", json!("other")),
+        ("claim_id", json!("old")),
+        ("fence", json!("2")),
+        ("lease_live", json!(false)),
+        ("epoch_matches_current", json!(false)),
+        ("contract_matches_current", json!(false)),
+    ] {
+        let mut snapshot = after_cancel().remove(0);
+        snapshot["data"]["observation"]["execution"][field] = value;
+        let (root, server) = serve(vec![snapshot]);
+        let Err(CliFailure::TeamRemote { report, .. }) = run_execution_start(&root, &args(), true)
+        else {
+            panic!("expected a blocked execution for {field}");
+        };
+        assert_eq!(report["code"], "ExecutionPending", "{field}");
+        assert_eq!(server.join().unwrap()[0]["op"], "work.snapshot");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn retry_requires_a_committed_matching_stop_receipt() {
+    for (pointer, invalid) in [
+        (
+            "/data",
+            json!({"state":"unknown","request_id":"__REQUEST_ID__"}),
+        ),
+        ("/data/state", json!("expired")),
+        ("/data/state", json!("committed_by_other_client")),
+        ("/data/replayable_by_caller", json!(false)),
+        ("/data/epoch_matches_current", json!(false)),
+        ("/project_revision", json!("43")),
+        ("/data/receipt/op", json!("execution.report")),
+        ("/data/receipt/request_id", json!("other")),
+        ("/data/receipt/contract_hash", json!("f".repeat(64))),
+        ("/data/receipt/ownership_version", json!("1")),
+        ("/data/receipt/data/execution_id", json!("other")),
+        ("/data/receipt/data/execution_version", json!("3")),
+        ("/data/receipt/data/session_id", json!("other")),
+        ("/data/receipt/data/stop_confirmed", json!(false)),
+    ] {
+        let mut inspection = stop_inspection();
+        *inspection.pointer_mut(pointer).unwrap() = invalid;
+        let (root, server) = serve(vec![after_cancel().remove(0), inspection]);
+        let Err(CliFailure::TeamRemote { report, .. }) = run_execution_start(&root, &args(), true)
+        else {
+            panic!("expected a blocked execution for {pointer}");
+        };
+        assert_eq!(report["code"], "ExecutionPending", "{pointer}");
+        let sent = server.join().unwrap();
+        assert_eq!(sent[0]["op"], "work.snapshot");
+        assert_eq!(sent[1]["op"], "command.inspect");
         fs::remove_dir_all(root).unwrap();
     }
 }
