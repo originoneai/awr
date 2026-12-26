@@ -1016,7 +1016,7 @@ async fn dynamic_project_strategy_a_bootstrap_end_to_end() {
     assert_eq!(node("W-HIST")["state"], "archived");
     assert_eq!(
         node("W-HIST")["historical_origin"],
-        "personal_done_baseline"
+        "personal_completed_baseline_v2"
     );
     assert_eq!(node("W-CANCEL")["state"], "cancelled");
     assert_eq!(
@@ -1094,7 +1094,7 @@ async fn dynamic_project_strategy_a_bootstrap_end_to_end() {
     )
     .unwrap();
     assert!(ledger_text.contains("W-ACTIVE"));
-    assert!(ledger_text.contains("personal_done_baseline"));
+    assert!(ledger_text.contains("personal_completed_baseline_v2"));
 
     // Acquire actual responsibility using the imported contract before any later sync.
     let session = mcp_call(

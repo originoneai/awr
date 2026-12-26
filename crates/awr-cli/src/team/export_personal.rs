@@ -1384,7 +1384,8 @@ fn normalize_personal_status(item: &SnapshotWorkItem) -> (&'static str, bool, bo
         // the Personal outcome when its original baseline is present.
         "archived"
             if archived_definition
-                && item.historical_origin.as_deref() == Some("personal_done_baseline") =>
+                && item.historical_origin.as_deref()
+                    == Some(awr_source::PERSONAL_COMPLETED_ORIGIN) =>
         {
             ("completed", true, true)
         }
@@ -1880,16 +1881,18 @@ mod tests {
         let mut snapshot = sample_snapshot();
         snapshot.work_items = [
             json!({"work_id":"A","state":"archived","definition_state":"archived",
-                "historical_origin":"personal_done_baseline"}),
+                "historical_origin":"personal_completed_baseline_v2"}),
             json!({"work_id":"B","state":"cancelled","definition_state":"cancelled",
                 "historical_origin":"personal_cancelled_baseline"}),
             json!({"work_id":"C","state":"archived","definition_state":"archived"}),
             json!({"work_id":"D","state":"cancelled","definition_state":"archived",
-                "historical_origin":"personal_done_baseline"}),
+                "historical_origin":"personal_completed_baseline_v2"}),
             json!({"work_id":"E","definition_state":"archived",
                 "historical_origin":"personal_archived_baseline"}),
             json!({"work_id":"F","definition_state":"enabled",
                 "summary":{"runtime":{"value":"blocked"}}}),
+            json!({"work_id":"G","state":"archived","definition_state":"archived",
+                "historical_origin":"personal_done_baseline"}),
         ]
         .iter()
         .map(|item| parse_work_item_json(item, "main").unwrap())
@@ -1899,11 +1902,14 @@ mod tests {
         let items = &doc["work_items"];
         assert_eq!(items[0]["status"], "completed");
         assert_eq!(items[0]["archived"], true);
-        assert_eq!(items[0]["historical_origin"], "personal_done_baseline");
+        assert_eq!(
+            items[0]["historical_origin"],
+            "personal_completed_baseline_v2"
+        );
         assert!(items[0].get("evidence").is_none());
         assert_eq!(items[1]["status"], "cancelled");
         assert_eq!(items[1]["historical_origin"], "personal_cancelled_baseline");
-        for index in [2, 4] {
+        for index in [2, 4, 6] {
             assert_eq!(items[index]["archived"], true);
             assert_ne!(items[index]["status"], "completed");
             assert_ne!(items[index]["status"], "cancelled");

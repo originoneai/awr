@@ -1121,7 +1121,7 @@ work_items:
         let history = crate::parse_workstream_ledger_history(&rendered.ledger_bytes).unwrap();
         assert_eq!(
             history["H-1"].historical_origin.as_deref(),
-            Some("personal_done_baseline")
+            Some("personal_completed_baseline_v2")
         );
         assert_eq!(history["H-2"].historical_dependencies, vec!["H-1"]);
         assert_eq!(history["A-1"].historical_dependencies, vec!["H-2"]);

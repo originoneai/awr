@@ -281,6 +281,10 @@ const DEFAULT_BOOTSTRAP_ACCEPTANCE: &str =
 
 const PERSONAL_TRANSFER_RULE: &str = "Verify the published acceptance criteria before claiming Team completion. Imported Personal records alone cannot establish Team acceptance.";
 
+/// Earlier imports also tagged unfinished archived work as personal_done_baseline.
+/// Only this unambiguous marker can restore an archived Personal completion.
+pub const PERSONAL_COMPLETED_ORIGIN: &str = "personal_completed_baseline_v2";
+
 fn set_personal_transfer_policy(
     item: &mut serde_json::Map<String, Value>,
     work: &BootstrapWorkSpec,
@@ -302,7 +306,7 @@ fn set_personal_transfer_policy(
         } else if work.personal_status.trim().eq_ignore_ascii_case("archived") {
             "personal_archived_baseline"
         } else {
-            "personal_done_baseline"
+            PERSONAL_COMPLETED_ORIGIN
         };
         item.insert("historical_origin".into(), Value::String(origin.into()));
     }
