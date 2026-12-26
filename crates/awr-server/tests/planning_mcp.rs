@@ -369,6 +369,183 @@ async fn planning_scope_rejection_explains_bounds_and_allows_corrected_retry() {
     client.cancel().await.unwrap();
 }
 
+async fn draft_input_refusal(client: &Client, server: &Server, input: &Value) -> Value {
+    let denied = call(client, "awr_team_planning_draft", input.clone(), true).await;
+    assert_eq!(denied["code"], "InvalidInput");
+    assert_eq!(denied["request_reserved"], false);
+    let response = http()
+        .post(format!("{}/one/planning/draft", server.url))
+        .bearer_auth(A)
+        .json(input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(response.json::<Value>().await.unwrap() == denied);
+    denied
+}
+
+#[tokio::test]
+async fn planning_workspace_verification_retry_preserves_dependencies_on_http_and_mcp() {
+    use awr_team::{ExecutionSettlementMode, ExecutionSettlementPolicy as Policy};
+
+    let (_guard, admin, _db, store) = setup().await;
+    enable_writes(&admin).await;
+    admin.batch_execute("UPDATE awr_team.project_memberships SET role='maintainer',membership_version=membership_version+1 WHERE actor_id='agent'").await.unwrap();
+    let server = start(store).await;
+    let client = connect(&server, A).await;
+    let mut source = draft("IMPORT-SOURCE");
+    source.workstream = Some("alpha".into());
+    source.completion_policy = Policy::SIMULATED_MEMBER_COMPLETION_POLICY.into();
+    source.execution_settlement = Some(Policy {
+        mode: ExecutionSettlementMode::IndependentWorkspaceV2,
+        workspace_id: "import-source".into(),
+    });
+    source.verification_requirements = Some(vec!["Check the import counts".into()]);
+    let mut report = draft("IMPORT-REPORT");
+    report.workstream = source.workstream.clone();
+    report.completion_policy = source.completion_policy.clone();
+    report.execution_settlement = Some(Policy {
+        mode: ExecutionSettlementMode::IndependentWorkspaceV1,
+        workspace_id: "report-run".into(),
+    });
+    report.required_dependencies = vec![source.work_id.clone()];
+    report.dependency_acceptance = Some(std::collections::BTreeMap::from([(
+        source.work_id.clone(),
+        awr_team::DependencyAcceptanceMode::SimulatedMemberIndependent,
+    )]));
+    let mut input = json!({
+        "protocol_version":1,"request_id":"check-retry","mode":"create",
+        "changes":[{"op":"create_task","after":source},{"op":"create_task","after":report}]
+    });
+    for checks in [None, Some(json!([])), Some(json!(["private check", "  "]))] {
+        let mut invalid = input.clone();
+        if let Some(checks) = checks {
+            invalid["changes"][1]["after"]["verification_requirements"] = checks;
+        }
+        let denied = draft_input_refusal(&client, &server, &invalid).await;
+        assert_eq!(
+            denied["invalid_field"],
+            "/changes/1/after/verification_requirements"
+        );
+        assert_eq!(denied["constraint"], "nonempty_workspace_verification");
+        let guidance = denied["next_step"].as_str().unwrap();
+        assert!(
+            guidance.contains("required_dependencies")
+                && guidance.contains("dependency_acceptance")
+        );
+        for private in [
+            "IMPORT-SOURCE",
+            "IMPORT-REPORT",
+            "report-run",
+            "private check",
+        ] {
+            assert!(!denied.to_string().contains(private));
+        }
+    }
+    input["changes"][1]["after"]["verification_requirements"] = json!(["Compare report totals"]);
+    input["changes"][1]["after"]["goals"] = json!(["internal-reconciliation"]);
+    let denied = draft_input_refusal(&client, &server, &input).await;
+    assert_eq!(denied["invalid_field"], "/changes");
+    assert_eq!(denied["constraint"], "declared_project_goal");
+    assert!(
+        denied["related_fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("/project_goal_keys"))
+    );
+    assert!(!denied.to_string().contains("internal-reconciliation"));
+    let counts = admin.query_one(
+        "SELECT (SELECT count(*) FROM awr_team.planning_command_receipts WHERE request_id='check-retry'),
+                (SELECT count(*) FROM awr_team.planning_candidates)", &[],
+    ).await.unwrap();
+    assert_eq!(counts.get::<_, i64>(0), 0);
+    assert_eq!(counts.get::<_, i64>(1), 0);
+
+    input["project_goal_keys"] = json!(["delivery", "internal-reconciliation"]);
+    let created = call(&client, "awr_team_planning_draft", input.clone(), false).await;
+    let replay = call(&client, "awr_team_planning_draft", input.clone(), false).await;
+    assert_eq!(replay["already_recorded"], true);
+    assert_eq!(replay["result"], created["result"]);
+    let selector = json!({"protocol_version":1,"candidate_id":created["result"]["candidate_id"]});
+    let preview = call(
+        &client,
+        "awr_team_planning_preview",
+        selector.clone(),
+        false,
+    )
+    .await;
+    let diffs = preview["diff"]["field_diffs"].as_array().unwrap();
+    for field in [
+        "goals",
+        "required_dependencies",
+        "dependency_acceptance",
+        "verification_requirements",
+    ] {
+        assert!(
+            diffs.iter().any(|diff| diff["work_key"] == "IMPORT-REPORT"
+                && diff["field"] == field
+                && diff["after"] == input["changes"][1]["after"][field]),
+            "{field}"
+        );
+    }
+    let other = connect(&server, B).await;
+    let denied = call(&other, "awr_team_planning_preview", selector, true).await;
+    assert_eq!(denied["code"], "Forbidden");
+    assert!(!denied.to_string().contains("IMPORT-REPORT"));
+    other.cancel().await.unwrap();
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn reserved_draft_with_unknown_goal_cannot_be_corrected_in_place() {
+    let (_guard, admin, _db, store) = setup().await;
+    enable_writes(&admin).await;
+    admin.batch_execute("UPDATE awr_team.project_memberships SET role='maintainer',membership_version=membership_version+1 WHERE actor_id='agent'").await.unwrap();
+    let server = start(store).await;
+    let client = connect(&server, A).await;
+    let mut task = draft("IMPORT");
+    task.goals = vec!["private-goal".into()];
+    let mut input = json!({
+        "protocol_version":1,"request_id":"old-plan","mode":"create",
+        "changes":[{"op":"create_task","after":task}]
+    });
+    // Earlier versions could reserve the receipt before checking task goals.
+    let body: awr_team_pg::PlanningDraftRequest = serde_json::from_value(input.clone()).unwrap();
+    let hash = awr_team::request_hash(&json!({
+        "protocol":"awr-team-planning-command-v1","op":"planning.edit_draft","body":body
+    }))
+    .unwrap();
+    admin
+        .execute(
+            "INSERT INTO awr_team.planning_command_receipts
+           (tenant_id,project_id,request_id,op,request_hash,actor_id,client_id,status,result_json)
+         VALUES ($1,$2,'old-plan','planning.edit_draft',$3,'agent','cli-a','reserved',$4)",
+            &[
+                &TENANT,
+                &PROJECT,
+                &hash,
+                &json!({"domain_id":"import-plan"}),
+            ],
+        )
+        .await
+        .unwrap();
+    let denied = call(&client, "awr_team_planning_draft", input.clone(), true).await;
+    assert_eq!(denied["constraint"], "declared_project_goal");
+    assert_ne!(denied["request_reserved"], false);
+    assert!(
+        denied["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("planning.outcome")
+    );
+    assert!(!denied.to_string().contains("private-goal"));
+    input["project_goal_keys"] = json!(["private-goal"]);
+    let conflict = call(&client, "awr_team_planning_draft", input, true).await;
+    assert_eq!(conflict["code"], "IdempotencyConflict");
+    client.cancel().await.unwrap();
+}
+
 #[tokio::test]
 async fn planning_draft_edit_without_a_candidate_explains_how_to_start_a_draft() {
     let (_g, admin, _db, store) = setup().await;
@@ -947,7 +1124,10 @@ async fn reviewed_workspace_declarations_publish_through_authenticated_mcp_to_wo
         task.hard_rules = Some(vec!["Preserve recorded history".into()]);
         task.verification_requirements = Some(vec!["Run persistence regressions".into()]);
         let mut omitted = task.clone();
-        omitted.execution_settlement = None;
+        // An edit can retain source checks even when it repeats the workspace declaration.
+        if policy == Policy::COMPLETION_POLICY {
+            omitted.execution_settlement = None;
+        }
         omitted.hard_rules = None;
         omitted.verification_requirements = None;
         let mut renamed = omitted.clone();
@@ -1003,6 +1183,15 @@ async fn reviewed_workspace_declarations_publish_through_authenticated_mcp_to_wo
             )
             .await;
             assert_eq!(preview["diff"]["candidate_digest"], digest);
+            if index == 1 {
+                assert!(
+                    !preview["diff"]["field_diffs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|d| d["field"] == "verification_requirements")
+                );
+            }
             assert_eq!(
                 preview["diff"]["field_diffs"]
                     .as_array()
@@ -1018,16 +1207,23 @@ async fn reviewed_workspace_declarations_publish_through_authenticated_mcp_to_wo
                 // Editing a reviewed candidate invalidates its approval even over the same authenticated transport.
                 let mut edited_change = change;
                 edited_change.after.title = "Reviewed execution workspace".into();
-                let edited = call(
-                    &client,
-                    "awr_team_planning_draft",
-                    json!({
-                        "protocol_version":1,"request_id":format!("{key}-redraft"),"mode":"edit",
-                        "candidate_id":candidate,"changes":[edited_change]
-                    }),
-                    false,
-                )
-                .await;
+                let edit = json!({
+                    "protocol_version":1,"request_id":format!("{key}-redraft"),"mode":"edit",
+                    "candidate_id":candidate,"changes":[edited_change]
+                });
+                // The draft already exists, but the task is still being created.
+                let mut incomplete = edit.clone();
+                incomplete["changes"][0]["after"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("verification_requirements");
+                let refused = call(&client, "awr_team_planning_draft", incomplete, true).await;
+                assert_eq!(
+                    refused["invalid_field"],
+                    "/changes/0/after/verification_requirements"
+                );
+                assert_eq!(refused["request_reserved"], false);
+                let edited = call(&client, "awr_team_planning_draft", edit, false).await;
                 let new_digest = edited["result"]["candidate_digest"].clone();
                 assert_ne!(new_digest, digest);
                 for (suffix, refused_digest) in
@@ -1182,6 +1378,10 @@ async fn reviewed_workspace_declarations_publish_through_authenticated_mcp_to_wo
         assert_eq!(
             prepared["data"]["published_contract"]["dependency_acceptance"]["SIMULATED-1"],
             json!(mode)
+        );
+        assert_eq!(
+            prepared["data"]["published_contract"]["required_dependencies"],
+            json!(["SIMULATED-1"])
         );
         assert_eq!(
             prepared["data"]["published_contract"]["completion_policy"],

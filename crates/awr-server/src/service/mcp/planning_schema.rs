@@ -36,7 +36,7 @@ pub(super) fn add(schema: &mut Value) {
             "hard_rules":{"type":"array","items":{"type":"string"},
                 "description":"Omission retains source values; a list replaces them. Null is rejected."},
             "verification_requirements":{"type":"array","items":{"type":"string"},
-                "description":"Omission retains source values; a list replaces them. Null is rejected. For new workspace-only tasks specify checks, readable evidence and review. Reserve delivery routes for tasks requiring repository delivery."},
+                "description":"Workspace create_task requires a nonempty list of nonblank check names. Omit on edits to retain source checks. Null is rejected. For workspace-only tasks specify readable evidence and review. Reserve routes for repository delivery."},
             "execution_settlement":{"type":"object","additionalProperties":false,
                 "required":["mode","workspace_id"],
                 "properties":{
@@ -61,7 +61,7 @@ pub(super) fn add(schema: &mut Value) {
         }
     }});
     schema["properties"]["changes"]["description"] = json!(
-        "Full task definitions, not field patches. On edits, omitted dependency_acceptance, hard_rules, verification_requirements, execution_settlement and examples retain source values; replacements require exact prior values in before. New workspace tasks require scope_paths and verification_requirements."
+        "Send full task definitions. Keep required_dependencies and dependency_acceptance when correcting other fields. For existing work, omitted dependency_acceptance, hard_rules, verification_requirements, execution_settlement and examples retain source values. Replacements need exact prior values in before. New workspace tasks need scope_paths and verification_requirements."
     );
     schema["properties"]["changes"]["items"] = json!({
         "type":"object","additionalProperties":false,"required":["op","after"],
@@ -157,6 +157,26 @@ mod tests {
                 .as_str()
                 .unwrap();
         assert!(checks.contains("workspace-only") && checks.contains("repository delivery"));
+        assert!(checks.contains("nonblank") && checks.contains("create_task"));
+        let changes = schema["properties"]["changes"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            changes.contains("required_dependencies") && changes.contains("dependency_acceptance")
+        );
+        let description = super::super::catalog()
+            .into_iter()
+            .find(|tool| tool.name == "awr_team_planning_draft")
+            .unwrap()
+            .description
+            .unwrap();
+        for field in [
+            "verification_requirements",
+            "required_dependencies",
+            "dependency_acceptance",
+        ] {
+            assert!(description.contains(field), "{field}");
+        }
         assert!(
             schema.to_string().len() < 6500,
             "Planning discovery must remain bounded"

@@ -195,6 +195,22 @@ does not cover those directories. Paths must remain project-relative without
 empty, dot or parent segments, even when roots are empty. Declaring roots grants
 no additional access or execution authority.
 
+Each new workspace task needs at least one nonblank check name in
+`verification_requirements`, even when editing an existing plan. For an
+existing task, omission retains the previous checks. HTTP and MCP return
+`nonempty_workspace_verification` and the affected change's field path for
+missing or empty workspace checks. When `request_reserved` is false, correct
+that field in the original request. Preserve the upstream tasks in
+`required_dependencies` and their `dependency_acceptance` policies. Preview
+the revised plan and check both fields before approving it. Describing a
+dependency in the acceptance text alone leaves it unenforced.
+
+For a custom goal, include its existing key in `project_goal_keys` at draft
+creation. Edits use the goal keys recorded on the draft. A mismatch returns
+`declared_project_goal` without revealing goal names. If the response does not
+confirm that the request ID is unused, inspect `planning.outcome` before
+retrying. A previously reserved request keeps its original payload.
+
 Scope rejection returns `InvalidInput` with the fixed constraint
 `project_relative_scope_bounds` and correction guidance through both HTTP and
 MCP, without echoing rejected paths. A fresh rejected draft reserves no command

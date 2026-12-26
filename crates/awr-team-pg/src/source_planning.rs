@@ -206,6 +206,11 @@ fn map_team(err: awr_team::TeamError) -> PgError {
         {
             PgError::planning_scope_invalid()
         }
+        awr_team::TeamError::InvalidInput(message)
+            if message.starts_with("cross-project or unknown goal refused: ") =>
+        {
+            PgError::Protocol("planning_input/goals/undeclared".into())
+        }
         awr_team::TeamError::PermissionDenied(msg) => {
             if msg.contains("downgraded") {
                 PgError::PolicyDowngrade
