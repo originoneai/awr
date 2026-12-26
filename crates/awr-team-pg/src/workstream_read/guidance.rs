@@ -592,7 +592,9 @@ pub(super) fn authorized(
             "note":"Find an eligible member, refresh work.prepare, then use awr_team_command/task.assign with assignee_person_id and expected_responsibility_version from responsibility.version. Existing-work assignment needs no planning draft. Leave unassigned work available for self-claim."});
     }
     let action = match hint["action"]["op"].as_str() {
-        Some("session.start" | "session.checkpoint") => Some(Action::SessionMaintainOwn),
+        Some("session.start" | "session.checkpoint" | "decision.respond") => {
+            Some(Action::SessionMaintainOwn)
+        }
         Some(
             "claim.acquire" | "claim.renew" | "task.accept_assignment" | "task.claim_available",
         ) => Some(Action::ClaimManageOwn),
@@ -620,7 +622,7 @@ pub(super) fn select(data: &Value, context_complete: bool, owns_session: bool) -
     let runtime = &data["runtime"];
     let execution = session_execution(data);
     let claim = &data["claim"];
-    let progress = &data["progress"];
+    let progress = crate::feedback::effective_progress(data);
     let execution_resolved = matches!(
         execution["state"].as_str(),
         Some("succeeded" | "failed" | "cancelled")

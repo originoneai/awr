@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { Button, Spin } from 'antd';
-import { Fragment, useCallback, useMemo, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useParams, useSearchParams } from 'react-router';
 import { Notice } from '../components/display/Notice';
@@ -11,10 +11,13 @@ import { projectGoalsQueryOptions, type ProjectGoalEntry } from '../components/p
 import { ObservationForbidden } from '../components/states';
 import { WorkDetailPanel } from '../components/WorkDetailPanel';
 import { workLabel } from '../core/observation';
+import { extractFeedbackDimensions } from '../core/observation/feedback-diagnostic';
 import { readsAsName } from '../core/observation/owner';
-import { deriveOverview, type DerivedTask, type DerivedTaskStatus } from '../core/overview';
+import { deriveOverview, OVERVIEW_PARTS, type DerivedTask, type DerivedTaskStatus } from '../core/overview';
+import { awaitingProgressReport, pickedUpWithoutProgress } from '../core/overview/execution';
 import { isAuthError } from '../lib/api';
 import { isUsableInboxModel } from '../lib/inbox-model';
+import { asObject } from '../lib/json';
 import { projectLabel } from '../lib/project-label';
 import { projectPath } from '../lib/project-path';
 import {
@@ -27,7 +30,7 @@ import {
 import { useProjectNavigation } from '../lib/project-navigation';
 import { useRevocation } from '../lib/revocation';
 import { useScope } from '../lib/scope';
-import type { WorkSnapshotData } from '../lib/types';
+import type { TeamOverviewModelResponse, TeamOverviewResponse, TeamReadResponse, TeamWork, WorkSnapshotData } from '../lib/types';
 import './TaskDetailPage.css';
 
 function mapRawTaskStatus(status: string | null | undefined): DerivedTaskStatus {
@@ -180,6 +183,8 @@ export function resolveTaskStatus({
   if (progressPhase === 'planned') return 'planned';
   if (progressPhase === 'delivered' || progressPhase === 'completed') return 'claimed';
 
+  // Starting an execution can change the runtime before its first report arrives.
+  if (!progress && awaitingProgressReport(snapshot?.observation?.execution_health)) return 'unknown';
   return mapRawTaskStatus(runtimeState || fallbackStatus);
 }
 
@@ -261,6 +266,70 @@ function readTrustedTimestamp(response: unknown): number | null {
   return null;
 }
 
+const SOURCE_KEYS = ['project_revision', 'source_snapshot_id', 'coordinator_epoch'] as const;
+
+/** A restricted activity feed cannot confirm a project-wide view. The scoped
+ * list and snapshot can still agree on the current claim and its own report.
+ * Never use this path to infer a personal decision, a review or delivery. */
+function confirmedClaimStatus(
+  project: string,
+  work: TeamWork,
+  list: TeamOverviewResponse,
+  model: TeamOverviewModelResponse,
+  snapshot: TeamReadResponse<WorkSnapshotData>,
+): 'pickup' | 'running' | 'waiting' | null {
+  if (!isUsableInboxModel(model) || model.project !== project || list.project !== project
+    || model.freshness.authoritative.status !== 'not_measured'
+    || model.freshness.authoritative.comparison === 'incomparable'
+    || model.input.activity.coverage === 'complete' || model.input.activity.reason !== 'permission-restricted'
+    || OVERVIEW_PARTS.some((part) => part !== 'activity' && model.input[part].coverage !== 'complete')
+    || model.input.tasks.coverage !== 'complete') return null;
+
+  const source = list.freshness.authoritative;
+  const current = snapshot.freshness.authoritative;
+  if (source.status !== 'measured' || current.status !== 'measured'
+    || list.coverage?.truncated || list.coverage?.failed > 0
+    || (model.input.options.views?.me && model.input.options.views.me.projectId !== project)
+    || SOURCE_KEYS.some((key) => !source[key] || source[key] !== current[key] || source[key] !== snapshot.result[key])
+    || list.works.filter((row) => row.key === work.key).length !== 1) return null;
+
+  const rows = model.input.tasks.items.filter((row) => row.id === work.key);
+  const task = rows[0];
+  const data = snapshot.result.data;
+  const obs = data.observation;
+  const health = obs?.execution_health;
+  const session = obs?.session;
+  if (rows.length !== 1 || task.projectId !== project || task.workstreamId !== work.workstream_id
+    || !work.contract_hash || task.contractHash !== work.contract_hash || data.contract_hash !== work.contract_hash
+    || data.work_id !== work.key || obs?.work_id !== work.key || obs.workstream_id !== work.workstream_id
+    || obs.contract_hash !== work.contract_hash || work.status !== 'claimed' || task.runtimeState !== 'claimed'
+    || data.runtime?.state !== 'claimed' || obs.runtime?.state !== 'claimed'
+    || obs.claim?.state !== 'active' || obs.claim.lease_live !== true || obs.claim.epoch_matches_current !== true
+    || session?.state !== 'active' || !session.id || !health || health.state !== task.executionHealth?.state
+    || health.reason !== task.executionHealth.reason || health.state === 'recovery'
+    || health.lease_live === false || health.report_stale === true) return null;
+
+  const report = obs.progress;
+  if (['failed', 'stale'].includes(snapshot.freshness.report_received.status)) return null;
+  if (report === null && task.report === null) {
+    if (awaitingProgressReport(health)) return 'pickup';
+    // An open question is recorded independently of the first progress report.
+    const since = health.wait_since_unix_ms;
+    if (health.state === 'waiting' && health.reason === 'open_wait' && asObject(obs)?.waiting_user === true
+      && since != null && Number.isSafeInteger(since) && since >= 0 && since === task.executionHealth.wait_since_unix_ms
+      && current.at_unix_ms != null && since <= current.at_unix_ms) return 'waiting';
+    return null;
+  }
+  if (!report || report.contract_matches_current !== true || report.stale !== false
+    || typeof report.reported_at_unix_ms !== 'number' || !Number.isFinite(report.reported_at_unix_ms)
+    || report.reported_at_unix_ms !== task.report?.reportedAtUnixMs
+    || asObject(report.origin)?.session_id !== session.id) return null;
+  if (health.state === 'waiting') return 'waiting';
+  if (health.state !== 'progressing' && health.state !== 'inactive') return null;
+  const status = mapRawTaskStatus(typeof report.phase === 'string' ? report.phase : null);
+  return status === 'running' || status === 'waiting' ? status : null;
+}
+
 export function TaskDetailPage() {
   const { t, i18n } = useTranslation();
   const { task } = useParams();
@@ -310,34 +379,58 @@ export function TaskDetailPage() {
     [derivedOverview, workId, project],
   );
 
+  const readList = overview.refetch;
+  const readModel = overviewModel.refetch;
+  const readSnapshot = snapshot.refetch;
   const handleRetryTaskReads = useCallback(() => {
+    // Each project read consumes its own one-shot cache bypass.
     requestFreshProjectRead(project);
-    void Promise.all([overview.refetch(), overviewModel.refetch(), snapshot.refetch()]);
-  }, [overview, overviewModel, project, snapshot]);
+    void readList();
+    requestFreshProjectRead(project);
+    void readModel();
+    void readSnapshot();
+  }, [project, readList, readModel, readSnapshot]);
 
-  if (
-    revoked
+  const forbidden = revoked
     || isAuthError(projects.error)
     || isAuthError(overview.error)
     || isAuthError(overviewModel.error)
     || isAuthError(snapshot.error)
-    || (project && projects.isSuccess && !projects.data.projects.some((item) => item.key === project))
-  ) {
-    return <ObservationForbidden />;
-  }
+    || (project && projects.isSuccess && !projects.data.projects.some((item) => item.key === project));
 
   const backHref = project ? `/projects/${encodeURIComponent(project)}?tab=plan` : '/projects';
   const snapshotData = snapshot.isSuccess && snapshot.data.result.data.work_id === workId ? snapshot.data.result.data : undefined;
   const current = overviewModel.data?.freshness?.authoritative;
+  const overviewSource = overview.data?.freshness?.authoritative;
   const snapshotSource = snapshot.data?.freshness?.authoritative;
   const modelViewer = overviewModel.data?.input?.options?.views?.me?.personId;
   const person = overview.data?.identity?.person_id;
   // Cross-read agreement matters even if both replies were freshly fetched.
-  const conflict = (person != null && modelViewer != null && person !== modelViewer)
-    || (snapshotData?.contract_hash && matchedWork?.contract_hash && snapshotData.contract_hash !== matchedWork.contract_hash)
-    || (['project_revision', 'source_snapshot_id', 'coordinator_epoch'] as const).some((key) =>
-      [snapshot.data?.result[key], snapshotSource?.[key]].some((other) =>
-        current?.[key] != null && other != null && current[key] !== other));
+  const scopeConflict = (person != null && modelViewer != null && person !== modelViewer)
+    || (snapshotData?.contract_hash && matchedWork?.contract_hash && snapshotData.contract_hash !== matchedWork.contract_hash);
+  const conflict = scopeConflict || SOURCE_KEYS.some((key) =>
+    new Set([current?.[key], overviewSource?.[key], snapshot.data?.result[key], snapshotSource?.[key]]
+      .filter((value) => value != null)).size > 1);
+  const observation = snapshotData?.observation;
+  const { dimensions, sessionActive } = extractFeedbackDimensions({ observation });
+  const retried = useRef<string | null>(null);
+  const settled = projects.isSuccess && overview.isSuccess && overviewModel.isSuccess && snapshot.isSuccess
+    && !overview.isFetching && !overviewModel.isFetching && !snapshot.isFetching;
+  const retryScope = JSON.stringify([project, workId, matchedWork?.workstream_id]);
+  const canRefresh = !forbidden && !scopeConflict && dimensions.callerVisibility === 'visible';
+  useEffect(() => {
+    if (!settled) return;
+    // Wait for all three responses. A continuous mismatch gets one automatic
+    // retry, even if the project revision keeps advancing during that retry.
+    if (!conflict) {
+      retried.current = null;
+    } else if (canRefresh && retried.current !== retryScope) {
+      retried.current = retryScope;
+      handleRetryTaskReads();
+    }
+  }, [settled, conflict, canRefresh, retryScope, handleRetryTaskReads]);
+
+  if (forbidden) return <ObservationForbidden />;
   const lastTrustedAtUnixMs = readTrustedTimestamp(snapshot.data)
     ?? readTrustedTimestamp(overviewModel.data)
     ?? readTrustedTimestamp(overview.data);
@@ -352,6 +445,17 @@ export function TaskDetailPage() {
     nowUnixMs: overviewModel.data?.input?.options?.nowUnixMs ?? null,
     stalledAfterDays: overviewModel.data?.input?.options?.stalledAfterDays ?? 1,
   });
+  const abnormalLock = hasAbnormalLock(snapshotData, derivedStatus);
+  const claimStatus = !aligned && !conflict && !abnormalLock && matchedWork && overview.isSuccess
+    && overviewModel.isSuccess && snapshot.isSuccess && sessionActive && dimensions.callerVisibility === 'visible'
+    && dimensions.clientCapability !== 'unsupported'
+    ? confirmedClaimStatus(project, matchedWork, overview.data, overviewModel.data, snapshot.data)
+    : null;
+  const awaitingProgress = claimStatus === 'pickup' || (derivedStatus === 'unknown' && pickedUpWithoutProgress(derivedTask)
+    && overview.isSuccess && overviewSource?.status === 'measured' && snapshotSource?.status === 'measured'
+    && !abnormalLock && sessionActive && dimensions.callerVisibility === 'visible'
+    && dimensions.clientCapability !== 'unsupported' && observation?.progress === null
+    && awaitingProgressReport(observation.execution_health));
 
   const resolvedTitle = derivedTask?.title ?? matchedWork?.title ?? null;
   const pageTitle = resolvedTitle
@@ -362,8 +466,9 @@ export function TaskDetailPage() {
   const ownerFallbackName = typeof matchedWork?.owner_person === 'string' && readsAsName(matchedWork.owner_person)
     ? matchedWork.owner_person.trim()
     : null;
+  const displayName = ownerRef?.displayName ?? derivedTask?.ownerDisplayName;
   const ownerName = ownerRef
-    ? (ownerRef.displayName && ownerRef.displayName !== ownerRef.id && readsAsName(ownerRef.displayName) ? ownerRef.displayName : null)
+    ? (displayName && displayName !== ownerRef.id && readsAsName(displayName) ? displayName : null)
     : ownerFallbackName;
   const agentLabel = derivedTask?.agentName ?? matchedWork?.agent;
   const agentName = typeof agentLabel === 'string' && readsAsName(agentLabel.trim()) ? agentLabel.trim() : null;
@@ -472,7 +577,7 @@ export function TaskDetailPage() {
           ? t('workPlan.partialDescription') : t('projectViews.unavailable')}</Notice>
       ) : (
         <>
-          {conflict ? (
+          {conflict && dimensions.callerVisibility !== 'permission_restricted' ? (
             <div data-testid="task-version-conflict">
               <Notice
                 tone="warning"
@@ -498,7 +603,7 @@ export function TaskDetailPage() {
               </Notice>
             </div>
           ) : null}
-          {!overviewModel.isPending && hasAbnormalLock(snapshotData, derivedStatus) ? (
+          {!overviewModel.isPending && abnormalLock ? (
             <Notice tone="warning">{t('inbox.page.recovery')}</Notice>
           ) : null}
 
@@ -515,9 +620,10 @@ export function TaskDetailPage() {
               work={matchedWork}
               overview={aligned && overviewModel.isSuccess ? overviewModel.data.input : undefined}
               focus={{
-                status: derivedStatus,
+                status: claimStatus === 'pickup' ? 'unknown' : claimStatus ?? derivedStatus,
+                awaitingProgress,
                 waits: aligned?.waits.filter((wait) => wait.task === derivedTask) ?? [],
-                unavailable: !overviewModel.isPending && !aligned,
+                unavailable: !overviewModel.isPending && !aligned && !claimStatus,
                 loading: overviewModel.isPending,
               }}
               references={references.length ? references : undefined}

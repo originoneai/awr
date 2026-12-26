@@ -297,3 +297,18 @@ test('multiple public PRs retain observations within a sustainable shared reques
   clock += 60000; await Promise.all(refs.map(observe));
   assert.equal(calls, 60);
 });
+
+test('detail reports respect explicit claim boundaries without inventing a client capability', () => {
+  const data = { progress: { summary: 'Earlier assignment' }, current_progress: null };
+  assert.equal(mapObservation(data).progress_report, null);
+  assert.equal(mapObservation(data).missing.progress, 'client_capability_unknown');
+  assert.equal(mapObservation({ ...data, missing: { progress: 'permission_restricted' } }).missing.progress, 'permission_restricted');
+  const current = { summary: 'Working on the revision', origin: { session_id: 'current' }, contract_matches_current: true };
+  Object.assign(data, { session: { id: 'current', state: 'active' }, claim: { state: 'active', lease_live: true } });
+  for (const bad of [{}, { ...current, origin: { session_id: 'previous' } }, { ...current, contract_matches_current: false }]) {
+    assert.equal(mapObservation({ ...data, current_progress: bad }).progress_report, null);
+  }
+  assert.equal(mapObservation({ ...data, current_progress: current, claim: { state: 'expired' } }).progress_report, null);
+  assert.deepEqual(mapObservation({ ...data, current_progress: current }).progress_report, current);
+  assert.equal(data.progress.summary, 'Earlier assignment');
+});

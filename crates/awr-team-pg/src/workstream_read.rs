@@ -2302,6 +2302,7 @@ fn capabilities_response(identity: Value) -> Value {
             "commands":["decision.request","decision.respond","decision.cancel"],
             "request_authority":"current_owned_live_claim","response_authority":"selected_current_member_and_owned_session",
             "context_field":"ordinary_decisions","one_open_question_per_work":true,
+            "response_guidance":"Use decisions.list response_session on the question's work_id. No claim is needed.",
             "execution_permission_granted":false,"formal_acceptance_granted":false});
     caps["project_period_updates"] = json!({"version":1,"queries":["updates.list","update.inspect"],
             "record_tool":"awr_team_update_record","command":"update.record",

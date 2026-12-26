@@ -1,26 +1,151 @@
 //! Scoped ordinary questions and their recorded answers, including session-independent continuation.
 use super::*;
+use crate::workstream_auth::{CommandAuthPhase, authorize_command};
 use crate::workstream_command::decisions::{basis, record};
 
-pub(super) fn guidance(data: &Value, previous: Value) -> Value {
-    if !matches!(
+pub(super) async fn guidance(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    work: &str,
+    data: &Value,
+    previous: Value,
+) -> PgResult<Value> {
+    let waiting = matches!(
         previous["code"].as_str(),
         Some("wait_for_change" | "blocked")
-    ) {
-        return previous;
+    );
+    if !waiting
+        && !matches!(
+            previous["code"].as_str(),
+            Some("other_client_session" | "task_intake")
+        )
+    {
+        return Ok(previous);
     }
     let Some(question) = data["ordinary_decisions"]["items"]
         .as_array()
         .and_then(|items| items.iter().find(|item| item["state"] == "open"))
     else {
-        return previous;
+        return Ok(previous);
     };
-    json!({"code":"inspect_ordinary_decision","when":"a persisted ordinary question is open",
+    if let Some(route) = response_session(tx, tenant, project, auth, work, question).await? {
+        let op = &route["next_command"];
+        let note = if op == "session.start" {
+            "Start your own session here for the reply only. Refresh work.prepare with the returned session_id. Leave the owner's claim unchanged."
+        } else {
+            "Use the listed response_session and this question's version to answer. No claim or change of ownership is required."
+        };
+        return Ok(
+            json!({"code":"answer_ordinary_decision","when":"you are invited to answer a current question",
+            "because":["the question is open and its basis is still current"],
+            "action":{"op":op,"decision_id":question["decision_id"],"expected_decision_version":question["decision_version"],
+                "response_session":route,"note":note},
+            "recheck_on":"reply, withdrawal, session, baseline or permission change"}),
+        );
+    }
+    if !waiting {
+        return Ok(previous);
+    }
+    Ok(
+        json!({"code":"inspect_ordinary_decision","when":"a persisted ordinary question is open",
         "because":["the selected question has no confirmed reply"],
         "action":{"op":"decisions.list","query":{"protocol_version":1,"op":"decisions.list",
             "work_id":data["work_id"],"decision_id":question["decision_id"]},
-            "note":"Read this question. A selected authorized member may use decision.respond from an own active session. Withdraw and reissue a changed baseline."},
-        "recheck_on":"reply, withdrawal, baseline or permission change"})
+            "note":"The question's session_id identifies the requester. For decision.respond, follow response_session to reuse or start your own active session on the question's work_id. No claim is required. Leave other work unchanged. Withdraw and reissue a changed baseline."},
+        "recheck_on":"reply, withdrawal, baseline or permission change"}),
+    )
+}
+
+// Use the action's covering delegation to identify the responder. A reader
+// may represent a different person when maintaining their own sessions.
+async fn selected_responder(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    work: &str,
+    item: &Value,
+) -> PgResult<bool> {
+    let stream: Id = serde_json::from_value(item["workstream_id"].clone())
+        .map_err(|_| PgError::SourceDivergence)?;
+    let Ok(writer) = crate::delegation_auth::navigation_authority(
+        auth,
+        awr_team::Action::SessionMaintainOwn,
+        stream,
+        work,
+    ) else {
+        return Ok(false);
+    };
+    if authorize_command(
+        &writer,
+        stream,
+        work,
+        "decision.respond",
+        CommandAuthPhase::Effect,
+    )
+    .is_err()
+    {
+        return Ok(false);
+    }
+    let actor =
+        match crate::workstream_command::task_intake::actor_instance(tx, tenant, project, &writer)
+            .await
+        {
+            Ok(actor) => actor,
+            Err(PgError::Forbidden) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+    Ok(item["allowed_responder_person_ids"]
+        .as_array()
+        .is_some_and(|ids| ids.iter().any(|id| id == actor.person_id().as_str())))
+}
+
+// Resolve the same destination in discovery and preparation. Do not add
+// viewer-specific navigation to the shared question or its context hash.
+async fn response_session(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    work: &str,
+    item: &Value,
+) -> PgResult<Option<Value>> {
+    if item["state"] != "open"
+        || item["baseline_matches_current"] != true
+        || auth.project_status != "active"
+        || !selected_responder(tx, tenant, project, auth, work, item).await?
+    {
+        return Ok(None);
+    }
+    let own = tx
+        .query_opt(
+            "SELECT s.id,s.session_version FROM awr_team.sessions s
+         JOIN awr_team.workstream_snapshot_ownership o
+           USING(tenant_id,project_id,scope_id,work_id,workstream_id,ownership_version)
+         WHERE s.tenant_id=$1 AND s.project_id=$2 AND o.snapshot_id=$3 AND s.scope_id='main'
+           AND s.work_id=$4 AND s.actor_id=$5 AND s.client_id=$6 AND s.state='active'
+         ORDER BY s.id DESC LIMIT 1",
+            &[
+                &tenant,
+                &project,
+                &auth.snapshot,
+                &work,
+                &auth.actor_id,
+                &auth.client_id,
+            ],
+        )
+        .await?;
+    let mut route = json!({"next_command":"session.start","claim_required":false,
+        "next_query":{"protocol_version":1,"op":"work.prepare","work_id":work}});
+    if let Some(row) = own {
+        route["next_command"] = json!("decision.respond");
+        route["session_id"] = json!(row.get::<_, String>(0));
+        route["session_version"] = json!(row.get::<_, i64>(1).to_string());
+        route["next_query"]["session_id"] = route["session_id"].clone();
+    }
+    Ok(Some(route))
 }
 
 pub(super) async fn read(
@@ -53,7 +178,8 @@ pub(super) async fn read(
     }
     let limit = i64::from(q.limit.unwrap_or(20));
     let state = q.decision_state.as_deref().unwrap_or("open");
-    let rows = tx.query("SELECT w.id,w.work_id,c.title FROM awr_team.wait_items w
+    let rows = tx.query("SELECT w.id,w.work_id,c.title
+        FROM awr_team.wait_items w
         JOIN awr_team.workstream_snapshot_ownership o ON o.tenant_id=w.tenant_id AND o.project_id=w.project_id
           AND o.snapshot_id=$3 AND o.scope_id='main' AND o.work_id=w.work_id
         JOIN awr_team.work_contracts c ON c.tenant_id=w.tenant_id AND c.project_id=w.project_id
@@ -74,6 +200,10 @@ pub(super) async fn read(
         let current = basis(tx, tenant, project, auth, &work).await?;
         let mut item = record(tx, tenant, project, &work, &id, &current).await?;
         item["work_title"] = json!(row.get::<_, String>(2));
+        item["session_id_role"] = json!("requester");
+        if let Some(route) = response_session(tx, tenant, project, auth, &work, &item).await? {
+            item["response_session"] = route;
+        }
         items.push(item);
     }
     let next = if more {

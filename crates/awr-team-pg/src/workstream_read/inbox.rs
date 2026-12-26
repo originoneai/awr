@@ -505,10 +505,9 @@ fn select(
         "assigned_to_me" | "owned_by_me" | "handoff_required"
     );
     let involved = supervisor || reviewer || deliverer || (developer && own);
-    let phase = if data["progress"]["contract_matches_current"] == true
-        && data["progress"]["stale"] == false
-    {
-        data["progress"]["phase"].as_str()
+    let progress = crate::feedback::effective_progress(data);
+    let phase = if progress["contract_matches_current"] == true && progress["stale"] == false {
+        progress["phase"].as_str()
     } else {
         None
     };

@@ -73,6 +73,8 @@ export interface OverviewTask {
   id?: string | null;
   title?: string | null;
   ownerPersonId?: string | null;
+  /** Display name disclosed on this work alone, bound to its recorded owner. */
+  ownerLabel?: PersonRef;
   agentName?: string | null;
   /** Explicit rollup scopes; an omitted scope remains unknown. */
   projectId?: string | null;
@@ -266,6 +268,8 @@ export interface DerivedTask {
   id: string | null;
   title: string | null;
   owner: PersonRef | null;
+  /** Task-local fallback. Do not add it to the member directory. */
+  ownerDisplayName?: string;
   agentName: string | null;
   /** The recorded Agent-activity fact; null when the read did not provide it. */
   agentActive: boolean | null;

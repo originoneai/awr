@@ -206,8 +206,9 @@ pub(super) fn item_key(data: &Value, ownership: i64, hint: &Value, kind: &str) -
             if let Some(source_state) = collaboration["source_state"].as_object_mut() {
                 source_state.remove("query_started_at_unix_ms");
             }
-            json!({"runtime":data["runtime"],"phase":data["progress"]["phase"],
-                "blockers":data["progress"]["blockers"],"waiting_user":data["waiting_user"],
+            let progress = crate::feedback::effective_progress(data);
+            json!({"runtime":data["runtime"],"phase":progress["phase"],
+                "blockers":progress["blockers"],"waiting_user":data["waiting_user"],
                 "collaboration":collaboration,"dependencies_ready":data["dependencies_ready_advisory"]})
         }
     };

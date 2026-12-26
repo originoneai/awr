@@ -975,7 +975,13 @@ export interface WorkSnapshotData {
   definition_state?: string;
   runtime?: { state?: string; work_version?: string };
   observation?: {
-    execution_health?: import('../core/overview/execution').ExecutionHealth;
+    work_id?: string;
+    workstream_id?: string;
+    contract_hash?: string;
+    execution_health?: import('../core/overview/execution').ExecutionHealth & {
+      lease_live?: boolean;
+      report_stale?: boolean;
+    };
     last_activity_at_unix_ms?: number | null;
     observed_at_unix_ms?: number | null;
     progress?: Record<string, unknown> | null;

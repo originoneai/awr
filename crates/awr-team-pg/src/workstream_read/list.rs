@@ -274,7 +274,7 @@ pub(super) async fn read_with_history(
             session_id: r.get(7),
         })
         .collect();
-    let signals = health::read(tx, tenant, project, auth, stream, &scopes).await?;
+    let readings = health::read(tx, tenant, project, auth, stream, &scopes).await?;
     let mut historical = retained::owners(tx, tenant, project, &work_ids).await?;
     let mut reports: BTreeMap<String, _> =
         crate::feedback::report_rows(tx, tenant, project, stream, &bindings, None, "progress")
@@ -297,9 +297,10 @@ pub(super) async fn read_with_history(
         let waits = report_row
             .as_ref()
             .map(|row| crate::feedback::structured_waits_from_row(row, &contract));
-        let report = report_row
-            .as_ref()
-            .map(|row| crate::feedback::report_value(row, "progress", &contract, observed))
+        let reading = readings.get(&work);
+        let report = reading
+            .and_then(|r| r.current_progress(&contract, observed))
+            .or_else(|| report_row.as_ref().map(|row| crate::feedback::report_value(row, "progress", &contract, observed)))
             .unwrap_or(Value::Null);
         let reported = report["reported_at_unix_ms"].as_i64().unwrap_or(observed);
         let external_wait = waits
@@ -318,11 +319,10 @@ pub(super) async fn read_with_history(
                 })
             })
             .unwrap_or(Value::Null);
-        let external_wait_at = if external_wait.is_null() {
-            observed
-        } else {
-            reported
-        };
+        // Structured waits retain the work-wide report's own timestamp.
+        let external_wait_at = waits.as_ref()
+            .and_then(|w| w["reported_at_unix_ms"].as_i64())
+            .unwrap_or(observed);
         let acceptance_count: i64 = r.get(13);
         let integration = integrations.remove(&work).unwrap_or(Value::Null);
         let owner = r.get::<_,Option<String>>(5).map(|id|
@@ -387,7 +387,7 @@ pub(super) async fn read_with_history(
             .unwrap_or(Value::Null);
         let mut entry = json!({"work_id":work,"title":r.get::<_,String>(1),"contract_hash":contract,
             "definition_state":definition_state,
-            "execution_health":signals.get(&work).map(|s|s.summary(observed, &definition_state)),
+            "execution_health":reading.map(|r|r.signals.summary(observed, &definition_state)),
             "historical_responsibility":historical.remove(&work),
             "summary":{"version":1,
                 "owner":field(owner,observed,owner_missing),

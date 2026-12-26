@@ -421,9 +421,9 @@ pub(crate) async fn report_rows(
     );
     tx.query(
         &format!(
-            "SELECT DISTINCT ON (s.work_id) c.id,c.{column},c.contract_hash,c.next_action,
-        (extract(epoch FROM c.created_at)*1000)::bigint,c.observed_revision,
-        s.id,s.actor_id,s.client_id,a.display_name,s.work_id
+            "SELECT DISTINCT ON (s.work_id) c.id,c.{column} AS report_body,c.contract_hash,c.next_action,
+        (extract(epoch FROM c.created_at)*1000)::bigint AS report,c.observed_revision,
+        s.id AS session_id,s.actor_id,s.client_id,a.display_name,s.work_id
         FROM awr_team.checkpoints c JOIN awr_team.sessions s
           ON (s.tenant_id,s.project_id,s.id)=(c.tenant_id,c.project_id,c.session_id)
         JOIN jsonb_to_recordset($4) AS b(work_id text,ownership_version bigint)
@@ -441,29 +441,34 @@ pub(crate) async fn report_rows(
 }
 
 pub(crate) fn report_value(row: &Row, field: &str, contract: &str, observed: i64) -> Value {
-    let reported: i64 = row.get(4);
-    let current = row.get::<_, String>(2) == contract;
-    let mut value: Value = row.get(1);
+    let reported: i64 = row.get("report");
+    let current = row.get::<_, String>("contract_hash") == contract;
+    let mut value: Value = row.get("report_body");
     let measured = value["observed_at_unix_ms"].as_i64().unwrap_or(reported);
-    value["checkpoint_id"] = json!(row.get::<_, String>(0));
+    value["checkpoint_id"] = json!(row.get::<_, String>("id"));
     value["reported_at_unix_ms"] = json!(reported);
-    value["reported_contract_hash"] = json!(row.get::<_, String>(2));
-    value["recorded_project_revision"] = json!(row.get::<_, i64>(5).to_string());
+    value["reported_contract_hash"] = json!(row.get::<_, String>("contract_hash"));
+    value["recorded_project_revision"] = json!(row.get::<_, i64>("observed_revision").to_string());
     value["client_observed_at_unix_ms"] = value["observed_at_unix_ms"].clone();
     value["report_order_basis"] = json!("recorded_project_revision");
     value["contract_matches_current"] = json!(current);
     value["stale"] = json!(!current || observed.saturating_sub(measured) > STALE_AFTER_MS);
     value["provenance"] = json!("caller_declared");
-    value["origin"] = json!({"session_id":row.get::<_,String>(6),
-        "actor_id":row.get::<_,String>(7),"client_id":row.get::<_,String>(8),
-        "actor_name":row.get::<_,Option<String>>(9)});
+    value["origin"] = json!({"session_id":row.get::<_,String>("session_id"),
+        "actor_id":row.get::<_,String>("actor_id"),"client_id":row.get::<_,String>("client_id"),
+        "actor_name":row.get::<_,Option<String>>("display_name")});
     if field == "progress" {
         if let Some(map) = value.as_object_mut() {
             map.remove("waits");
         }
-        value["next_action"] = json!(row.get::<_, String>(3));
+        value["next_action"] = json!(row.get::<_, String>("next_action"));
     }
     value
+}
+
+/// A live claim with no report deliberately shadows the work's history.
+pub(crate) fn effective_progress(data: &Value) -> &Value {
+    data.get("current_progress").unwrap_or(&data["progress"])
 }
 
 /// Select only the latest progress checkpoint's waits metadata per work item

@@ -7,10 +7,12 @@ import { asArray, asObject } from '../lib/json';
 import { outcomeQueryOptions } from '../lib/outcome';
 import { useRevocation } from '../lib/revocation';
 import type { WorkSnapshotData } from '../lib/types';
+import { TaskStatusTag } from './display/StatusTag';
 import { CircleHelpIcon, ClockIcon, InfoIcon } from './icons/prototype-icons';
 
 export interface TaskFocusFacts {
   status: DerivedTaskStatus;
+  awaitingProgress: boolean;
   waits: DerivedWait[];
   unavailable: boolean;
   loading: boolean;
@@ -183,8 +185,10 @@ export function TaskFocus({ facts, input, snapshot, project }: {
   }).sort((a, b) => Number(b.mine) - Number(a.mine));
   const primary = items[0];
   const attention = closed || unavailable ? null : followUp(snapshot.observation?.execution_health);
+  const pickedUp = facts.awaitingProgress && !unavailable && !closed && !primary && status === 'unknown';
   const label = unavailable || closed ? t('plan.detail.focus.unavailable')
     : attention && !primary && !returned ? t(`followUp.${attention}`)
+    : pickedUp ? t('display.pickup.meaning')
     : status === 'unknown' ? t('plan.detail.focus.unknown')
     : status === 'claimed' ? t('plan.detail.focus.unverified')
     : status === 'stalled' ? t('plan.detail.focus.stalled')
@@ -208,6 +212,7 @@ export function TaskFocus({ facts, input, snapshot, project }: {
                 ? label
                 : t('plan.detail.focus.now')}
         </span>
+        {pickedUp ? <TaskStatusTag status={status} label={t('display.pickup.label')} meaning={label} /> : null}
         {returned && primary?.title && !hoistedReturnHeadline ? <span>{label}</span> : null}
         {primary?.wait.durationDays != null && primary.wait.durationDays > 0
           ? <span className="task-focus-age">{t('plan.detail.focus.days', { count: primary.wait.durationDays })}</span> : null}

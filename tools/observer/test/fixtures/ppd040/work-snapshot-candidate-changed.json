@@ -150,6 +150,7 @@
         "verification": []
       },
       "contract_hash": "bc4aa925cb1b183926e7e3bb7e6ca54acf3be7b5609f53b02224ac83bd70ff79",
+      "current_progress": null,
       "definition_state": "enabled",
       "dependencies_ready_advisory": true,
       "execution": null,

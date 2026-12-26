@@ -817,11 +817,60 @@ async fn feedback_blockers_follow_current_report_and_do_not_repeat_private_narra
     let blocked = inbox(&store, A).await;
     assert_eq!(item(&blocked, "a")["guidance"]["code"], "blocked");
     assert!(!blocked.to_string().contains("SYNTHETIC PRIVATE NARRATIVE"));
+    // A newer reviewer report belongs to work history. It cannot clear the
+    // claimant's blocker or reissue the same inbox notification.
+    admin.batch_execute("INSERT INTO awr_team.sessions(tenant_id,project_id,id,scope_id,work_id,actor_id,client_id,conversation_id,
+        state,workstream_id,ownership_version,latest_checkpoint_id)
+        SELECT tenant_id,project_id,'review-session',scope_id,work_id,'reviewer','cli-b','review','active',workstream_id,ownership_version,'review-report'
+        FROM awr_team.sessions WHERE id='session-a';
+        INSERT INTO awr_team.checkpoints(tenant_id,project_id,id,session_id,context_hash,contract_hash,observed_revision,
+            next_action,open_loops_json,progress_json)
+        SELECT tenant_id,project_id,'review-report','review-session','context',contract_hash,99,'Check totals','[]',
+            jsonb_build_object('phase','reviewing','summary','Checking totals')
+        FROM awr_team.work_contracts WHERE work_id='a'").await.unwrap();
+    let latest = item(&inbox(&store, A).await, "a");
+    assert_eq!(latest["guidance"]["code"], "blocked");
+    assert_eq!(latest["item_key"], item(&blocked, "a")["item_key"]);
+    let mut q = query("work.observe");
+    q.work_id = Some("a".into());
+    let observed = store.query(TENANT, PROJECT, A, q.clone()).await.unwrap();
+    let data = &observed["data"];
+    assert_eq!(data["progress"]["origin"]["session_id"], "review-session");
+    assert_eq!(
+        data["current_progress"]["origin"]["session_id"],
+        "session-a"
+    );
+    assert_eq!(data["current_progress"]["phase"], "blocked");
+    let page = store
+        .query(TENANT, PROJECT, A, query("work.list"))
+        .await
+        .unwrap();
+    let summary = &item(&page, "a")["summary"];
+    assert_eq!(summary["phase"]["value"], "blocked");
+    assert_eq!(
+        summary["next_action"]["value"],
+        "Await dependency clarification"
+    );
+    assert_eq!(
+        summary["report"]["value"]["origin"],
+        data["current_progress"]["origin"]
+    );
     let p = prepare(&store, A, "a").await;
     store.commands().execute(TENANT,PROJECT,A,command(&p,"resolved-feedback","session.checkpoint",
         json!({"session_id":"session-a","expected_session_version":"2","context_hash":p["data"]["context_hash"],
             "next_action":"Continue implementation","open_loops":[],"progress":{"phase":"implementing","summary":"Clarification received"}}))).await.unwrap();
+    admin.batch_execute("UPDATE awr_team.checkpoints SET progress_json=jsonb_build_object('phase','waiting_user','summary','Awaiting review details') WHERE id='review-report'").await.unwrap();
     assert!(item(&inbox(&store, A).await, "a").is_null());
+    let resolved = store.query(TENANT, PROJECT, A, q).await.unwrap();
+    assert_eq!(
+        resolved["data"]["current_progress"]["phase"],
+        "implementing"
+    );
+    assert_eq!(resolved["data"]["progress"]["phase"], "waiting_user");
+    assert!(!matches!(
+        resolved["data"]["guidance"]["code"].as_str(),
+        Some("blocked" | "wait_for_change")
+    ));
 }
 
 async fn select_candidate(

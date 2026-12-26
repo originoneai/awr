@@ -1,6 +1,6 @@
 import { humanText } from '../../i18n/human-language';
 import { artifactLabel, checkLabel } from './labels';
-import { readableNarrative } from './readable';
+import { containsDiagnosticContent, readableNarrative, testCommandWords } from './readable';
 import { readsAsName } from './owner';
 import { absoluteTimeText } from './time';
 import { hasObservationValue, rawObservationText, statementText, statusWord } from './values';
@@ -67,7 +67,10 @@ export function describeProgressReport(progress: unknown, options: { language: s
       const test = asRecord(entry);
       if (test == null) return [];
       const word = statusWord(test.outcome, { language, field: 'result' });
-      return [{ name: checkLabel(test.name, { language, position: index + 1 }).text, outcome: word.text, tone: word.tone }];
+      const name = statementText(test.name);
+      const words = name && !containsDiagnosticContent(name) ? testCommandWords(name, language) : name;
+      const label = checkLabel(words, { language, position: index + 1 });
+      return [{ name: label.text, outcome: word.text, tone: word.tone }];
     }),
   );
   const artifacts = capped(

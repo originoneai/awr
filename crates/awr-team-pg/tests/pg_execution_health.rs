@@ -15,7 +15,7 @@ async fn observe(store: &WorkstreamReadStore, session: Option<&str>) -> Value {
     store.query(TENANT, PROJECT, A, q).await.unwrap()["data"].take()
 }
 
-async fn list_health(store: &WorkstreamReadStore) -> Value {
+async fn list_item(store: &WorkstreamReadStore) -> Value {
     let mut page = store
         .query(TENANT, PROJECT, A, query("work.list"))
         .await
@@ -23,17 +23,21 @@ async fn list_health(store: &WorkstreamReadStore) -> Value {
     assert!(!page.to_string().contains("b-private"));
     let item = &mut page["data"]["items"][0];
     assert_eq!(item["work_id"], "a");
-    item["execution_health"].take()
+    item.take()
 }
 
-async fn claim(store: &WorkstreamReadStore) -> Value {
+async fn list_health(store: &WorkstreamReadStore) -> Value {
+    list_item(store).await["execution_health"].take()
+}
+
+async fn claim(store: &WorkstreamReadStore, version: u32) -> Value {
     let p = prepare(store, A, "a").await;
     let take = command(
         &p,
-        "take",
+        &format!("take-{version}"),
         "claim.acquire",
         json!({
-            "session_id":"session-a","expected_session_version":"1","ttl_seconds":3600,
+            "session_id":"session-a","expected_session_version":version.to_string(),"ttl_seconds":3600,
             "expected_work_version":p["data"]["runtime"]["work_version"].as_str().unwrap_or("0")
         }),
     );
@@ -74,7 +78,7 @@ async fn age_attempt(admin: &Client) {
 async fn a_live_lease_renewal_and_a_repeated_report_are_activity_only() {
     let (_guard, admin, _, store) = setup().await;
     enable_writes(&admin).await;
-    let lease = claim(&store).await;
+    let lease = claim(&store, 1).await;
     let first = json!({"phase":"testing","summary":"Checking the quarterly totals."});
     report(&store, 1, first.clone()).await;
     age_attempt(&admin).await;
@@ -127,6 +131,11 @@ async fn a_live_lease_renewal_and_a_repeated_report_are_activity_only() {
     assert!(renewed["last_activity_at_unix_ms"].as_i64() > h["last_activity_at_unix_ms"].as_i64());
     report(&store, 2, first).await;
     let repeated = observe(&store, None).await;
+    assert_eq!(repeated["current_progress"], repeated["progress"]);
+    assert_ne!(
+        repeated["current_progress"]["checkpoint_id"],
+        a["current_progress"]["checkpoint_id"]
+    );
     let same = &repeated["execution_health"];
     assert_eq!(same["state"], "activity_without_progress");
     assert_eq!(
@@ -225,10 +234,86 @@ async fn prolonged_waits_require_review_and_clear_only_when_the_underlying_fact_
 }
 
 #[tokio::test]
+async fn reclaiming_in_the_same_session_keeps_history_but_starts_without_a_report() {
+    let (_guard, admin, _, store) = setup().await;
+    enable_writes(&admin).await;
+    let first = claim(&store, 1).await;
+    report(&store, 1, json!({"phase":"waiting_user","summary":"Checking the billing date.",
+        "blockers":["Date unconfirmed"], "waits":[{"waiting_on":{"kind":"external_party","name":"Customer"},
+        "what":"Billing date","since_unix_ms":1_731_542_400_000_i64,"release_condition":"Date confirmed"}]})).await;
+    let release = command(
+        &prepare(&store, A, "a").await,
+        "release",
+        "claim.release",
+        json!({
+            "session_id":"session-a","expected_session_version":"2","claim_id":first["claim_id"],
+            "expected_fence":first["fence"],"expected_lease_version":first["lease_version"]
+        }),
+    );
+    store
+        .commands()
+        .execute(TENANT, PROJECT, A, release)
+        .await
+        .unwrap();
+    let released = observe(&store, None).await;
+    assert!(released.get("current_progress").is_none());
+    assert_eq!(
+        list_item(&store).await["summary"]["phase"]["value"],
+        "waiting_user"
+    );
+
+    let second = claim(&store, 2).await;
+    let now = observe(&store, Some("session-a")).await;
+    assert_eq!(now["claim"]["id"], second["claim_id"]);
+    assert_eq!(now.get("current_progress"), Some(&Value::Null));
+    assert_eq!(now["progress"], released["progress"]);
+    assert_eq!(now["structured_waits"], released["structured_waits"]);
+    assert_eq!(
+        now["execution_health"]["reason"],
+        "awaiting_progress_report"
+    );
+    assert!(!matches!(
+        now["guidance"]["code"].as_str(),
+        Some("blocked" | "wait_for_change")
+    ));
+    let summary = &list_item(&store).await["summary"];
+    for key in ["phase", "outcome", "blocker", "next_action", "report"] {
+        assert!(summary[key]["value"].is_null(), "{key}");
+    }
+    assert_eq!(summary["external_wait"]["value"]["party"], "Customer");
+    assert_eq!(
+        summary["external_wait"]["as_of_unix_ms"],
+        released["progress"]["reported_at_unix_ms"]
+    );
+    let mut q = query("work.snapshot");
+    q.work_id = Some("a".into());
+    let snap = store.query(TENANT, PROJECT, A, q).await.unwrap();
+    assert_eq!(
+        snap["data"]["observation"].get("current_progress"),
+        Some(&Value::Null)
+    );
+
+    report(
+        &store,
+        2,
+        json!({"phase":"testing","summary":"Checking the revised figures."}),
+    )
+    .await;
+    let revised = observe(&store, None).await;
+    assert_eq!(revised["current_progress"], revised["progress"]);
+    assert_eq!(revised["current_progress"]["phase"], "testing");
+    admin.batch_execute("UPDATE awr_team.checkpoints SET contract_hash='obsolete' WHERE progress_json->>'phase'='testing'").await.unwrap();
+    let outdated = observe(&store, None).await;
+    assert_eq!(outdated["progress"]["contract_matches_current"], false);
+    assert_eq!(outdated.get("current_progress"), Some(&Value::Null));
+    assert!(list_item(&store).await["summary"]["phase"]["value"].is_null());
+}
+
+#[tokio::test]
 async fn an_unrelated_participant_and_obsolete_contract_do_not_revive_a_silent_session() {
     let (_guard, admin, _, store) = setup().await;
     enable_writes(&admin).await;
-    claim(&store).await;
+    claim(&store, 1).await;
     age_attempt(&admin).await;
     admin.batch_execute("INSERT INTO awr_team.sessions(tenant_id,project_id,id,scope_id,work_id,actor_id,client_id,conversation_id,
         state,workstream_id,ownership_version,latest_checkpoint_id)
@@ -244,10 +329,13 @@ async fn an_unrelated_participant_and_obsolete_contract_do_not_revive_a_silent_s
     let all = observe(&store, None).await;
     assert_eq!(all["progress"]["origin"]["session_id"], "other");
     assert_eq!(all["session"]["id"], "session-a");
+    assert_eq!(all.get("current_progress"), Some(&Value::Null));
+    assert!(list_item(&store).await["summary"]["phase"]["value"].is_null());
     assert_eq!(all["execution_health"]["state"], "silent");
     assert!(all["execution_health"]["last_progress_at_unix_ms"].is_null());
     assert_eq!(list_health(&store).await["state"], "silent");
     let other = observe(&store, Some("other")).await;
+    assert!(other.get("current_progress").is_none());
     assert_eq!(other["execution_health"]["state"], "progressing");
     assert!(other["execution_health"]["lease_live"].is_null());
     admin.batch_execute("UPDATE awr_team.claims SET expires_at=clock_timestamp()-interval '1 minute' WHERE work_id='a'").await.unwrap();
@@ -259,5 +347,6 @@ async fn an_unrelated_participant_and_obsolete_contract_do_not_revive_a_silent_s
         scoped["execution_health"]["next_query"]["op"],
         "work.recovery"
     );
+    assert!(scoped.get("current_progress").is_none());
     assert_eq!(scoped["claim"]["state"], "active");
 }

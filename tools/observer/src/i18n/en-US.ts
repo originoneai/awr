@@ -1744,6 +1744,7 @@ const enUS: Messages = {
       groupLabel: 'Key numbers',
       openTitle: 'Open to see which items',
     },
+    pickup: { label: 'Picked up', meaning: 'Awaiting the first progress report' },
     taskStatus: {
       verified: { label: 'Verified complete', meaning: 'Every acceptance criterion has supporting evidence, an independent review approved it, and the result is integrated' },
       claimed: { label: 'Reported complete', meaning: 'The report says the work is done, but nothing was submitted for review, so it does not count as finished' },

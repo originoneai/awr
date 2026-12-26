@@ -709,9 +709,30 @@ The query supports `decision_state` values `open`, `replied`, `cancelled` and `a
 `work.prepare` and `work.snapshot` include up to three selected questions in
 `ordinary_decisions`, with a bounded follow-up query for history.
 
-A selected responder uses their own active session with `decision.respond`.
-Supply `session_id`, `expected_session_version`, the exact `decision_id`,
-`expected_decision_version` from the read and `reply`. Concurrent responses have
+To answer a question while working on another task, leave that task and its
+claim unchanged. Select the question in `decisions.list`. Its `session_id`
+identifies the requester (`session_id_role=requester`). The answer requires
+your own active session on the question's `work_id` and requires no claim.
+
+For an open question with a current baseline, the list offers a selected
+responder with write access a `response_session` object. Follow its
+`next_query` to prepare the question's work, then check `next_command`.
+When an ordinary question is the next action, `work.prepare` also returns the
+answer route in `guidance.action.response_session`. Use this fresh guidance
+directly. Higher-priority recovery and missing context still take precedence.
+
+| Next command | How to get the answer session |
+| --- | --- |
+| `decision.respond` | Reuse `response_session.session_id` and `response_session.session_version`. They match the authenticated actor, client, work, workstream and current ownership. |
+| `session.start` | Start a session on the question's work with your conversation ID. Use the session ID and version from the receipt and refresh `work.prepare` for that work. |
+
+If `response_session` is absent, check the question's state, baseline, selected
+responders and current permission. After a session mismatch, read the question
+again before retrying. This navigation stays outside the consumed context hash.
+
+Call `decision.respond` with the selected `session_id`, its version as
+`expected_session_version`, the exact `decision_id`, the question's version as
+`expected_decision_version` and `reply`. Concurrent responses have
 one applied answer. A later caller receives `applied=false` and
 `already_resolved=true` with the recorded outcome. Changed baselines refuse an
 unapplied answer, and every request rechecks credential and scope authority.

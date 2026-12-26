@@ -156,14 +156,14 @@ describe('checkLabel', () => {
   });
 
   it('shows a name that is plain words exactly as the reporter wrote it', () => {
-    for (const name of ['npm test', 'Unit tests', '单元测试', 'build and lint']) {
+    for (const name of ['Unit tests', '单元测试', 'build and lint']) {
       expect(checkLabel(name, { ...zh, position: 1 }), name).toEqual({ kind: 'named', text: name, technical: { raw: name } });
     }
-    expect(checkLabel('  npm test  ', { ...zh, position: 1 }).text).toBe('npm test');
+    expect(checkLabel('  Unit tests  ', { ...zh, position: 1 }).text).toBe('Unit tests');
   });
 
   it('numbers every other name the human-language guard would flag by its place in the list and keeps the name for the technical details', () => {
-    for (const name of ['unit_tests', 'ci.build.lint', 'api.contract_check', 'Snapshot test']) {
+    for (const name of ['unit_tests', 'ci.build.lint', 'api.contract_check', 'Snapshot test', 'npm test']) {
       const result = checkLabel(name, { ...zh, position: 3 });
       expect(result, name).toEqual({ kind: 'numbered', text: '检查 3', technical: { raw: name } });
       expect(findForbiddenVisibleText(result.text)).toEqual([]);

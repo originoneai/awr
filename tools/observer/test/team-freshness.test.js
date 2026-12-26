@@ -1791,3 +1791,35 @@ test('?fresh=1 and X-AWR-Min-Revision bypass stale overview cache and expose las
     await upstream.close();
   }
 });
+
+test('a new claim does not inherit the previous report or its timestamp', async () => {
+  const previous = { summary: 'Review pending', reported_at_unix_ms: 500, origin: { session_id: 'previous' } };
+  const observation = {
+    session: { id: 'current', state: 'active' }, claim: { state: 'active', lease_live: true },
+    client: { capabilities: { progress: 'supported' } },
+    progress: previous, current_progress: null,
+  };
+  const upstream = await startMockUpstream((_request, response) => {
+    response.end(JSON.stringify({ ...ENVELOPE, workstream_id: 'stream', data: { work_id: 'WORK', observation } }));
+  });
+  const bridge = await startLiveBridge(upstream.base);
+  const query = { protocol_version: 1, op: 'work.snapshot', work_id: 'WORK', workstream_id: 'stream' };
+  const read = async () => (await req(bridge.base, 'POST', '/api/team/read', { body: { project: 'demo', query } })).json;
+  try {
+    const waiting = await read();
+    assert.equal(waiting.ok, true);
+    assert.strictEqual(waiting.result.data.observation.progress, null);
+    assert.equal(waiting.result.data.observation.missing.progress, 'not_reported_by_client');
+    assert.equal(waiting.result.data.observation.session.id, 'current');
+    assert.deepEqual(waiting.freshness.report_received, { status: 'not_measured' });
+    observation.current_progress = { summary: 'Testing', reported_at_unix_ms: 900, origin: { session_id: 'current' }, contract_matches_current: true };
+    const active = await read();
+    assert.deepEqual(active.result.data.observation.progress, observation.current_progress);
+    assert.equal(active.freshness.report_received.at_unix_ms, 900);
+    delete observation.current_progress;
+    assert.deepEqual((await read()).result.data.observation.progress, previous);
+  } finally {
+    await bridge.close();
+    await upstream.close();
+  }
+});
