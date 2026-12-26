@@ -32,6 +32,7 @@ export interface FiveFactsSummaryData {
   approvedIndependenceKind: string | null;
   mergedStatus: string | null;
   goalClosable: boolean | null;
+  missingRequiredStages: string[];
   release: LiveReleaseFact;
   postDeliveryRisk: boolean;
 }
@@ -131,6 +132,7 @@ export function extractFiveFactsSummary({
     approvedStatus: asText(approved?.status)?.toLowerCase() ?? null,
     approvedIndependenceKind: asText(approved?.independence_kind)?.toLowerCase() ?? null,
     mergedStatus: asText(merged?.status)?.toLowerCase() ?? null,
+    missingRequiredStages: asArray(fiveFacts?.missing_required_stages).filter((stage): stage is string => typeof stage === 'string'),
     goalClosable: typeof fiveFacts?.goal_closable === 'boolean' ? fiveFacts.goal_closable : null,
     release: {
       status: releaseStatus,
@@ -194,6 +196,46 @@ export function formatReleaseStep({
     return { text: t('acceptance.fiveFacts.statusMergedReleaseUnconfirmed'), tone: 'warning' };
   }
   return { text: t('acceptance.unconfirmed'), tone: 'neutral' };
+}
+
+// A completion record and eligibility to close the goal are separate facts.
+// Both views must check the current receipt before attributing a missing stage.
+export function formatClosureStep({ facts, fiveFacts, loading, failed, t }: {
+  facts: ReturnType<typeof deriveDeliveryFacts>;
+  fiveFacts: FiveFactsSummaryData;
+  loading: boolean;
+  failed: boolean;
+  t: TFunction;
+}): Pick<DeliveryStep, 'text' | 'tone'> {
+  if (facts.completionConflict) return { text: t('acceptance.statusConflict'), tone: 'negative' };
+  if (loading) return { text: t('common.loading'), tone: 'neutral' };
+  if (failed) return { text: t('acceptance.statusUnknown'), tone: 'warning' };
+  if (facts.personalHistoryCompletion) {
+    return fiveFacts.verifiedStatus === 'satisfied'
+      ? { text: t('acceptance.statusPersonalVerifiedBaseline'), tone: 'positive' }
+      : { text: t('acceptance.statusPersonalCompletedBaseline'), tone: 'warning' };
+  }
+  if (fiveFacts.release.status === 'rolled_back') {
+    return { text: t('acceptance.fiveFacts.statusRolledBack'), tone: 'negative' };
+  }
+  if (!facts.completionConfirmed) {
+    return facts.deliveryComplete || facts.completionKnown
+      ? { text: t('acceptance.statusCompletionUnconfirmed'), tone: 'warning' }
+      : { text: t('acceptance.noCompletionReceipt'), tone: 'neutral' };
+  }
+  const missing = fiveFacts.missingRequiredStages;
+  if (fiveFacts.goalClosable !== false && missing.length === 0) {
+    return { text: t('acceptance.statusCompleted'), tone: 'positive' };
+  }
+  if (fiveFacts.goalClosable === false && facts.simulatedReview && fiveFacts.approvedStatus === 'simulated_only'
+    && missing.length === 1 && missing[0] === 'approved') {
+    return { text: t('acceptance.statusApprovalOutstanding'), tone: 'warning' };
+  }
+  if ((facts.integrationConfirmed || fiveFacts.mergedStatus === 'satisfied')
+    && (fiveFacts.release.status === 'pending' || missing.includes('released_or_delivered'))) {
+    return { text: t('acceptance.fiveFacts.statusMergedReleaseUnconfirmed'), tone: 'warning' };
+  }
+  return { text: t('acceptance.statusClosureOutstanding'), tone: 'warning' };
 }
 
 /** Read only the current result here, even when the records tab points at an earlier round. */
@@ -432,26 +474,8 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
     tone: 'neutral',
   });
 
-  const conclusion = facts.completionConflict ? t('acceptance.statusConflict')
-    : loading ? t('common.loading') : failed ? t('acceptance.statusUnknown')
-      : facts.personalHistoryCompletion
-        ? (fiveFacts.verifiedStatus === 'satisfied'
-          ? t('acceptance.statusPersonalVerifiedBaseline')
-          : t('acceptance.statusPersonalCompletedBaseline'))
-      : fiveFacts.release.status === 'rolled_back'
-        ? t('acceptance.fiveFacts.statusRolledBack')
-        : facts.completionConfirmed && fiveFacts.goalClosable !== false
-          ? t('acceptance.statusCompleted')
-          : mergedConfirmed && fiveFacts.release.status !== 'satisfied' && fiveFacts.release.status !== 'not_applicable'
-            ? t('acceptance.fiveFacts.statusMergedReleaseUnconfirmed')
-            : fiveFacts.goalClosable === true
-              ? t('acceptance.statusCompleted')
-              : facts.deliveryComplete || facts.completionKnown ? t('acceptance.statusCompletionUnconfirmed') : t('acceptance.noCompletionReceipt');
-  const confirmed = !loading && !failed && !facts.completionConflict
-    && fiveFacts.release.status !== 'rolled_back'
-    && ((facts.completionConfirmed && fiveFacts.goalClosable !== false)
-      || fiveFacts.goalClosable === true
-      || (facts.personalHistoryCompletion && fiveFacts.verifiedStatus === 'satisfied'));
+  const closure = formatClosureStep({ facts, fiveFacts, loading: Boolean(loading), failed, t });
+  const confirmed = closure.tone === 'positive';
   const Icon = confirmed ? CircleCheckIcon : InfoIcon;
   const releaseHistoryNote = fiveFacts.release.historyCount > 0
     ? (fiveFacts.release.rollbackCount > 0
@@ -478,7 +502,7 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
           </Link>
         ) : null}
       </div>
-      <h2 className="obs-focus-title" data-testid="delivery-step-acceptance">{conclusion}</h2>
+      <h2 className="obs-focus-title" data-testid="delivery-step-acceptance">{closure.text}</h2>
       <DeliverySteps steps={steps} testId="task-delivery" />
       {releaseHistoryNote ? (
         <Notice tone={fiveFacts.release.status === 'rolled_back' ? 'warning' : 'info'} className="task-delivery-release-history">

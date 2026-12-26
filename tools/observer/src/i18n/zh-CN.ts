@@ -614,6 +614,8 @@ const zhCN = {
     statusIntegrationNotPrepared: '还没准备',
     statusConflict: '记录不一致',
     statusCompleted: '已按约定结项',
+    statusApprovalOutstanding: '已记录完成，尚未满足批准要求',
+    statusClosureOutstanding: '已记录完成，尚未满足结项条件',
     statusCompletionUnconfirmed: '完成记录待核对',
     statusPersonalVerifiedBaseline: '个人阶段已核验（迁移基线）',
     statusPersonalCompletedBaseline: '个人阶段已完成（待团队复核）',

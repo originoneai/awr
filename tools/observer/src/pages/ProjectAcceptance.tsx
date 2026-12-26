@@ -10,7 +10,7 @@ import { FreshnessBadge } from '../components/FreshnessBadge';
 import { LessonCardList, type EnrichedLessonItem } from '../components/LessonCardList';
 import { OutcomeActivity, OutcomeReviewHistory } from '../components/OutcomeObservations';
 import { RecordedTime } from '../components/RecordedTime';
-import { extractFiveFactsSummary, formatReleaseStep } from '../components/TaskDeliverySummary';
+import { extractFiveFactsSummary, formatClosureStep, formatReleaseStep } from '../components/TaskDeliverySummary';
 import { DataTable, type DataTableRow } from '../components/display/DataTable';
 import { DisplayIcon } from '../components/display/DisplayIcon';
 import { Notice } from '../components/display/Notice';
@@ -427,17 +427,18 @@ export function ProjectAcceptance({ project }: { project: string }) {
   let detailView: ReactNode = null;
   if (selectedWork) {
     const reviewCandidateCurrent = reviewObject?.candidate_current ?? at(reviewObject, ['submission', 'candidate_current']);
-    const {
-      completionKnown, completionConfirmed, completionConflict, completionBindingMissing, completionReviewKind,
-      integrationUnknown, integrationIsHistorical, integrationConfirmed, integrationRejected, integrationPrepared,
-      reviewApproved, reviewState, simulatedReview, humanApproval, humanIndependentReview, deliveryComplete,
-    } = deriveDeliveryFacts({
+    const facts = deriveDeliveryFacts({
       snapshot: snapshotData,
       currentReview: currentReview.isError ? undefined : currentReview.data?.result.data,
       completion: completion.isError ? undefined : completion.data?.result.data,
       delivery: delivery.isError ? undefined : delivery.data?.result.data,
       integration: integration.isError ? undefined : integration.data?.result.data,
     });
+    const {
+      completionKnown, completionConflict, completionBindingMissing, completionReviewKind,
+      integrationUnknown, integrationIsHistorical, integrationConfirmed, integrationRejected, integrationPrepared,
+      reviewApproved, reviewState, simulatedReview, humanApproval, humanIndependentReview,
+    } = facts;
     const completionReviewLabels: Record<string, string> = {
       team_independent: t('outcomeReviews.roles.independent_reviewer'),
       personal_self_review: t('outcomeReviews.roles.author_reviewer'),
@@ -515,20 +516,15 @@ export function ProjectAcceptance({ project }: { project: string }) {
       tone: snapshotLoading || integrationLoading ? 'neutral' : snapshotFailed || integration.isError || integrationUnknown ? 'warning' : integrationConfirmed ? 'positive' : integrationRejected ? 'negative' : integrationPrepared ? 'warning' : 'neutral',
       testId: integrationRejected && !snapshotFailed && !integration.isError ? 'acceptance-integration-rejected' : undefined,
     };
+    const fiveFacts = extractFiveFactsSummary({
+      delivery: delivery.isError ? undefined : delivery.data?.result.data,
+      completion: completion.isError ? undefined : completion.data?.result.data,
+      snapshot: snapshotData,
+      language,
+    });
     const closureStep: DeliveryStep = {
       key: 'acceptance', title: t('acceptance.stepAcceptance'),
-      text: completionConflict
-        ? t('acceptance.statusConflict')
-        : acceptanceLoading
-          ? t('common.loading')
-          : acceptanceUnknown
-            ? t('acceptance.statusUnknown')
-            : completionConfirmed
-              ? t('acceptance.statusCompleted')
-              : deliveryComplete || completionKnown
-                ? t('acceptance.statusCompletionUnconfirmed')
-                : t('acceptance.noCompletionReceipt'),
-      tone: completionConflict ? 'negative' : acceptanceUnknown ? 'warning' : acceptanceLoading ? 'neutral' : completionConfirmed ? 'positive' : deliveryComplete || completionKnown ? 'warning' : 'neutral',
+      ...formatClosureStep({ facts, fiveFacts, loading: acceptanceLoading, failed: acceptanceUnknown, t }),
       testId: completionConflict ? 'acceptance-completion-conflict' : undefined,
     };
     const highlightReview = !acceptanceUnknown && !acceptanceLoading && !completionConflict
@@ -537,12 +533,6 @@ export function ProjectAcceptance({ project }: { project: string }) {
     const contextSteps = [highlightReview ? closureStep : reviewStep];
     if (showIntegration) contextSteps.push(integrationStep);
 
-    const fiveFacts = extractFiveFactsSummary({
-      delivery: delivery.isError ? undefined : delivery.data?.result.data,
-      completion: completion.isError ? undefined : completion.data?.result.data,
-      snapshot: snapshotData,
-      language,
-    });
     const mergedConfirmed = integrationConfirmed || fiveFacts.mergedStatus === 'satisfied';
     const externalReleaseStep = (fiveFacts.release.status !== 'missing' || fiveFacts.mergedStatus === 'satisfied')
       ? formatReleaseStep({ release: fiveFacts.release, mergedConfirmed, t })

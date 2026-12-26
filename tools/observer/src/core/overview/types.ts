@@ -49,6 +49,7 @@ export interface OverviewProgressReport {
   /** A deterministic adapter maps the reporter's completion declaration to this fact. */
   completed?: boolean | null;
   reportedAtUnixMs?: number | null;
+  stale?: boolean;
   /** A reported next step for the current contract, never an execution grant. */
   nextAction?: string | null;
 }
@@ -92,6 +93,8 @@ export interface OverviewTask {
   submittedResultAtUnixMs?: number | null;
   /** The reviewed result is integrated; approval alone is not integration. */
   integrated?: boolean | null;
+  /** Only a rejection of the current integration qualifies. Pending is not rejected. */
+  integrationRejected?: boolean;
   /** Server-verified authoritative Team independent completion receipt on the current contract. */
   completionVerified?: boolean | null;
   /** Migrated Personal-phase completion backed by intact locally-verified Personal evidence. */

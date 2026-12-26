@@ -1,6 +1,6 @@
 import type { UseQueryOptions } from '@tanstack/react-query';
 import type { CompletionCounts } from '../display/CompletionBar';
-import { awaitingProgressReport, followUp, pickedUpWithoutProgress } from '../../core/overview/execution';
+import { awaitingIntegrationRepair, awaitingProgressReport, followUp, pickedUpWithoutProgress } from '../../core/overview/execution';
 import { groupWorks } from '../../core/observation';
 import { readsAsName } from '../../core/observation/owner';
 import { statementText } from '../../core/observation/values';
@@ -68,7 +68,7 @@ export interface WorkPlanTaskRow {
   workstreamId: string;
   status: DerivedTaskStatus;
   /** Display-only facts. Only the derivation can establish verified completion. */
-  outcome: 'recorded' | 'approved' | null;
+  outcome: 'recorded' | 'approved' | 'integration-rejected' | null;
   awaitingProgress: boolean;
   agentActive: boolean | null;
   ownerName: string | null;
@@ -278,6 +278,7 @@ function approvalByTask(model?: ProjectListModel) {
 function rowOutcome(
   status: DerivedTaskStatus, source: OverviewTask | undefined, approved: boolean | undefined,
 ): WorkPlanTaskRow['outcome'] {
+  if (status === 'waiting' && source && awaitingIntegrationRepair(source)) return 'integration-rejected';
   if (!source || (status !== 'unknown' && status !== 'claimed') || approved === false) return null;
   const health = source.executionHealth;
   if (source.runtimeState === 'completed') {
@@ -319,7 +320,7 @@ function rowOwner(task: DerivedTask | undefined, source: OverviewTask | undefine
  */
 export function deriveWorkPlan({
   projectKey,
-  overview,
+  overview: groupedOverview,
   model,
   planningCandidates,
   streamFilter = null,
@@ -334,6 +335,7 @@ export function deriveWorkPlan({
   activeFilter?: WorkPlanFilterId;
   referenceUnixMs?: number | null;
 }): WorkPlanModel {
+  const overview = groupedOverview?.project === projectKey ? groupedOverview : undefined;
   const usableModel = model?.project === projectKey && model.input && model.input.options ? model : undefined;
   const orderingIncomparable = usableModel?.ordering === 'incomparable';
   const nowUnixMs = typeof referenceUnixMs === 'number' && Number.isFinite(referenceUnixMs)
@@ -380,26 +382,45 @@ export function deriveWorkPlan({
 
   function buildRow(id: string, work?: TeamWork): WorkPlanTaskRow {
     const raw = sources.get(id);
-    const matches = !work || ((!raw?.contractHash || raw.contractHash === work.contract_hash)
+    // A partial model has no shared revision. Do not carry a rejection across
+    // a grouped read that already records completion or a replacement request.
+    const groupedOutcome = at(work, ['observation_summary', 'outcome']);
+    const conflict = raw && awaitingIntegrationRepair(raw) && !modelNewer && work
+      && (work.status !== raw.runtimeState || (groupedOutcome !== undefined
+        && (at(groupedOutcome, ['reason']) != null
+          || at(groupedOutcome, ['value', 'integration', 'current_binding']) !== true
+          || at(groupedOutcome, ['value', 'integration', 'state']) !== 'rejected')));
+    const matches = !work || (!conflict && (!raw?.contractHash || raw.contractHash === work.contract_hash)
       && (!raw?.workstreamId || raw.workstreamId === work.workstream_id));
-    const task = matches ? derivedById.get(id) : undefined;
     const source = useFacts && matches ? raw : undefined;
-    const status = orderingIncomparable ? 'unknown' : task?.status ?? 'unknown';
-    const outcome = rowOutcome(status, source, approvalsByTask.get(id));
+    // Older project-scoped responses can omit the row's project id. Their
+    // status is usable on its own, but cannot be joined to a second read.
+    const task = useFacts && (source || !work) ? derivedById.get(id) : undefined;
+    const status = task?.status ?? 'unknown';
+    const approved = approvalsByTask.get(id);
+    const outcome = rowOutcome(status, source, approved);
     const settled = outcome !== null || status === 'verified';
-    const next = modelNewer && source ? source.report?.nextAction : work?.next_step;
+    // The task read supplies both status and instruction. Only the legacy
+    // grouped format can hold a next step absent from the report schema.
+    const report = source?.report;
+    const legacyAction = report && !Object.hasOwn(report, 'nextAction') && !modelNewer
+      && at(work, ['observation_summary']) === undefined
+      && groupedPlane?.status !== 'failed' && groupedPlane?.status !== 'stale';
+    const next = legacyAction ? work?.next_step : report?.nextAction;
+    const reviewed = approved && source?.phase === 'ready_for_review';
     return {
       id,
       title: cleanText(work?.title) ?? cleanText(task?.title),
       workstreamId: work?.workstream_id ?? '__ungrouped__',
       status,
       outcome,
-      awaitingProgress: current && task?.projectId === projectKey && pickedUpWithoutProgress(task),
-      attention: orderingIncomparable || settled ? null : followUp(task?.executionHealth),
-      highlighted: status === 'returned',
+      awaitingProgress: pickedUpWithoutProgress(task),
+      attention: settled ? null : followUp(task?.executionHealth),
+      highlighted: status === 'returned' || outcome === 'integration-rejected',
       agentActive: task?.agentActive ?? null,
       ...(restricted && !task ? { ownerId: null, ownerName: null } : rowOwner(task, source, modelNewer, work)),
-      nextStep: settled || awaitingProgressReport(task?.executionHealth) ? null : cleanText(next),
+      nextStep: !task || settled || reviewed || source?.runtimeState === 'completed'
+        || awaitingProgressReport(task.executionHealth) ? null : cleanText(next),
     };
   }
 

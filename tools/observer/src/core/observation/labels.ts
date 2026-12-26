@@ -1,6 +1,6 @@
 import { ACTION_VOCABULARY, ARTIFACT_VOCABULARY, CHECK_VOCABULARY, FORBIDDEN_VISIBLE_PATTERNS, STATUS_LABELS, humanText } from '../../i18n/human-language';
 import { STATUS_FIELDS, statementText } from './values';
-import { containsNameDiagnostics, readableNarrative } from './readable';
+import { containsNameDiagnostics, readableNarrative, readableReportLabel } from './readable';
 import { PROJECT_DOCUMENT_STATUSES } from './types';
 import type { ActionWordsResult, ActorAliasEntry, ActorAliasResult, ArtifactLabelResult, CheckLabelResult, DocumentLabelResult, WorkLabelResult } from './types';
 
@@ -66,10 +66,11 @@ export function checkLabel(name: unknown, options: { language: string; position:
     const [zh, en] = CHECK_VOCABULARY[raw];
     return { kind: 'known', text: options.language.toLowerCase().startsWith('zh') ? zh : en, technical: { raw } };
   }
-  if (FORBIDDEN_VISIBLE_PATTERNS.some(({ pattern }) => pattern.test(raw)) || readableNarrative(raw, options.language) !== raw) {
+  const text = readableReportLabel(raw, options.language);
+  if (text === null || FORBIDDEN_VISIBLE_PATTERNS.some(({ pattern }) => pattern.test(text))) {
     return { kind: 'numbered', text: numbered, technical: { raw } };
   }
-  return { kind: 'named', text: raw, technical: { raw } };
+  return { kind: text === raw ? 'named' : 'known', text, technical: { raw } };
 }
 
 /**
@@ -97,9 +98,11 @@ export function artifactLabel(label: unknown, options: { language: string; posit
     const [zh, en] = ARTIFACT_VOCABULARY[key];
     return { kind: 'known', text: options.language.toLowerCase().startsWith('zh') ? zh : en, technical: { raw } };
   }
-  if (FORBIDDEN_VISIBLE_PATTERNS.some(({ pattern }) => pattern.test(raw)) || readsAsReference(raw)
-    || readableNarrative(raw, options.language) !== raw) return { kind: 'numbered', text: numbered, technical: { raw } };
-  return { kind: 'named', text: raw, technical: { raw } };
+  const text = readsAsReference(raw) ? null : readableReportLabel(raw, options.language);
+  if (text === null || FORBIDDEN_VISIBLE_PATTERNS.some(({ pattern }) => pattern.test(text))) {
+    return { kind: 'numbered', text: numbered, technical: { raw } };
+  }
+  return { kind: text === raw ? 'named' : 'known', text, technical: { raw } };
 }
 
 /**

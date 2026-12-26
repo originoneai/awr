@@ -1,4 +1,4 @@
-import type { DerivedTask } from './types';
+import type { DerivedTask, OverviewTask } from './types';
 
 /** A follow-up is advisory. It grants no control over the work. */
 export interface ExecutionHealth {
@@ -11,6 +11,23 @@ export interface ExecutionHealth {
 
 export function awaitingProgressReport(health?: ExecutionHealth | null) {
   return health?.state === 'unknown' && health.reason === 'awaiting_progress_report';
+}
+
+/** A failed merge can still need attention after the executor releases the task. */
+export function awaitingIntegrationRepair(task: OverviewTask) {
+  return task.integrationRejected === true && task.integrated === false
+    && ['unclaimed', 'claimed', 'in_progress', 'blocked'].includes(task.runtimeState ?? '')
+    && task.definitionState !== 'draft' && !historicalState(task.definitionState)
+    && task.executionHealth?.state !== 'recovery' && task.executionHealth?.state !== 'completed';
+}
+
+/** This wait was reported for the work, not inferred from an outstanding claim. */
+export function waitingAfterRelease(task: OverviewTask) {
+  return task.runtimeState === 'unclaimed' && task.definitionState !== 'draft'
+    && task.executionHealth?.state === 'waiting'
+    && ['structured_wait', 'reported_blocker', 'reported_dependency'].includes(task.executionHealth.reason ?? '')
+    && ['blocked', 'waiting_dependency', 'waiting_user'].includes(task.phase ?? '')
+    && task.report?.completed === false && task.report.stale !== true;
 }
 
 /** Pickup is a display fact. It does not establish progress or a reported completion. */

@@ -44,10 +44,11 @@ pub(crate) async fn verify_execution_with_context(
     {
         return Err(PgError::EvidenceInvalid);
     }
+    // Completion and integration check open waits at admission. Waiting for a
+    // decision does not invalidate the receipts of an already settled execution.
     let unresolved: bool = tx.query_one(
         "SELECT EXISTS(SELECT 1 FROM awr_team.executions WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND state NOT IN ('succeeded','failed','cancelled'))
-         OR EXISTS(SELECT 1 FROM awr_team.resource_reservations WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND state IN ('reserved','unknown'))
-         OR EXISTS(SELECT 1 FROM awr_team.wait_items WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND state='open')",
+         OR EXISTS(SELECT 1 FROM awr_team.resource_reservations WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND state IN ('reserved','unknown'))",
         &[&tenant,&project,&ctx.work_id]).await?.get(0);
     if unresolved {
         return Err(PgError::RecoveryBlocked);

@@ -1,4 +1,5 @@
 import { deriveOverviewInsights } from './insights';
+import { awaitingIntegrationRepair, waitingAfterRelease } from './execution';
 import {
   OVERVIEW_PARTS,
   WAIT_KINDS,
@@ -324,11 +325,15 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
       status, unknownReasons: status === 'unknown' && unknownReasons.length === 0 ? ['required-facts-unknown'] : unknownReasons, verification,
     });
 
+    if (round?.value.current === true && round.value.state === 'rejected') return result('returned');
+    if (round?.value.current === true && round.value.state === 'open') return result('review');
+    // A live question can outlast the review of the submitted result.
+    if (task.runtimeState !== 'completed' && task.executionHealth?.state === 'waiting'
+      && task.executionHealth.reason === 'open_wait') return result('waiting');
+
     if (everyCriterionSupported === true && independentReviewApproved === true && integrated === true) {
       return result('verified');
     }
-    if (round?.value.current === true && round.value.state === 'rejected') return result('returned');
-    if (round?.value.current === true && round.value.state === 'open') return result('review');
     if (task.runtimeState === 'completed'
       && !(round?.value.current === true && round.value.state === 'invalidated')) {
       if (task.completionVerified === true) {
@@ -356,6 +361,7 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
       }
     }
 
+    if (awaitingIntegrationRepair(task)) return result('waiting');
     const submitted = submissionState(task, round);
     if (task.report?.completed === true) {
       if (submitted === false) return result('claimed');
@@ -370,11 +376,12 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     const inactiveExecution = health === 'inactive'
       && ['no_active_session', 'execution_ended', 'claim_not_live'].includes(task.executionHealth?.reason ?? '');
     const reportAt = time(task.report?.reportedAtUnixMs);
-    const recentWorkReport = (task.runtimeState === 'claimed' || task.runtimeState === 'in_progress')
-      && task.report?.completed === false && reportAt != null && reportAt <= nowUnixMs
-      && nowUnixMs - reportAt < stalledAfterMs;
+    const recent = reportAt != null && reportAt <= nowUnixMs && nowUnixMs - reportAt < stalledAfterMs;
+    const recentWorkReport = recent && (task.runtimeState === 'claimed' || task.runtimeState === 'in_progress')
+      && task.report?.completed === false;
     // A current report can establish a wait after integration or between
     // attempts. It does not identify a provider or establish verification.
+    if (recent && waitingAfterRelease(task)) return result('waiting');
     if (task.started === true && recentWorkReport && task.definitionState !== 'draft'
       && ['waiting_dependency', 'waiting_user', 'blocked'].includes(task.phase ?? '')
       && (health == null || health === 'waiting' || health === 'progressing' || inactiveExecution)) {

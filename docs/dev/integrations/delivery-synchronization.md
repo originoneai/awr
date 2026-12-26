@@ -366,6 +366,13 @@ or private paths. History is limited to 32 entries with explicit truncation and
 a 256 KiB serialized response ceiling. Fact origin, a publication confirmation
 and domain acceptance remain separate facts.
 
+A question raised after review keeps the original decision visible while the
+reviewed result and its evidence remain current. An open wait blocks integration
+and finalization. During the wait, `five_facts.goal_closable` is false even if
+`missing_required_stages` is empty. Answering the question clears only that
+wait. It grants no approval, and a simulated review retains its original scope.
+Read the current completion receipt separately to check whether the work closed.
+
 An optional completion reference must resolve to the actually selected current
 domain completion receipt, bound to the exact candidate and current contract.
 The publisher checks its canonical evidence digest and finalized artifact bytes

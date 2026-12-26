@@ -391,7 +391,8 @@ function ProgressTab({
   const showGoals = !hideGoals && Boolean(contract?.goals?.length);
   const summary = report.summary || report.completed.shown[0] || report.blockers.shown[0];
   const authoritativeStatus = query.data?.freshness?.authoritative?.status;
-  const next = !finished && !outdated && !focus?.loading && !focus?.unavailable && progress?.contract_matches_current === true
+  const next = !finished && !outdated && !focus?.loading && !focus?.unavailable && !focus?.integrationRejection
+    && progress?.contract_matches_current === true
     && authoritativeStatus !== 'failed' && authoritativeStatus !== 'stale'
     && !awaitingProgressReport(data.observation?.execution_health)
     && progress.phase !== 'waiting_for_answer' && progress.phase !== 'waiting_user'
@@ -430,7 +431,8 @@ function ProgressTab({
     ? <TaskDeliverySummary project={project} workId={data.work_id} snapshot={data} /> : null;
   return (
     <div className="work-detail-overview">
-      {finished ? delivery : focus?.loading ? <Spin /> : focus && (!currentWaits?.length || focus.waits.length > 0 || data.observation?.execution_health?.wait_review_due) ? (
+      {finished ? delivery : focus?.loading ? <Spin /> : focus && (focus.integrationRejection
+        || !currentWaits?.length || focus.waits.length > 0 || data.observation?.execution_health?.wait_review_due) ? (
         <TaskFocus facts={focus} input={overview} snapshot={data} project={project} />
       ) : null}
       {!finished && (mergedConfirmed || hasLiveDeliveryStage) ? delivery : null}

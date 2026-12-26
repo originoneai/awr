@@ -1271,20 +1271,38 @@ async fn completion_keeps_author_executor_distinct_from_finalizer_without_pr() {
     )
     .await;
 
+    // A question in another session still blocks both ways to complete this work.
+    admin.execute(
+        "INSERT INTO awr_team.wait_items(tenant_id,project_id,id,session_id,work_id,question,state)
+         VALUES($1,$2,'release-date','session-reviewer','a','Which day should we deliver?','open')",
+        &[&TENANT, &PROJECT],
+    ).await.unwrap();
+    let finish = json!({
+        "session_id":"session-a",
+        "expected_session_version":"1",
+        "evidence_id": evidence_id,
+        "context_complete": true
+    });
+    for op in ["work.complete", "delivery.finalize"] {
+        let err = run_err(&store, A, &format!("waiting-{op}"), op, finish.clone()).await;
+        assert!(matches!(err, PgError::WaitOpen), "{op}: {err:?}");
+    }
+    let count: i64 = admin
+        .query_one("SELECT count(*) FROM awr_team.completion_receipts", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 0);
+    admin
+        .execute(
+            "UPDATE awr_team.wait_items SET state='replied',reply='Friday' WHERE id='release-date'",
+            &[],
+        )
+        .await
+        .unwrap();
+
     // Finalizer is agent (A), distinct from runner author/executor and reviewer.
-    let completed = run(
-        &store,
-        A,
-        "done-attr",
-        "work.complete",
-        json!({
-            "session_id":"session-a",
-            "expected_session_version":"1",
-            "evidence_id": evidence_id,
-            "context_complete": true
-        }),
-    )
-    .await;
+    let completed = run(&store, A, "done-attr", "work.complete", finish).await;
     assert_eq!(completed["author_actor_id"], "runner");
     assert_eq!(completed["executor_actor_id"], "runner");
     assert_eq!(completed["reviewer_actor_id"], "reviewer");

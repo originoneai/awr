@@ -721,9 +721,60 @@ async fn ordinary_confirmation_completes_although_a_candidate_is_selected() {
         .await
         .unwrap();
     declare_delivery(&admin, "work-a").await;
-    complete(&store, &evidence.id, "c-ordinary-selected")
+    let leases = awr_team_pg::LeaseStore::from_config(with_app_role(
+        &test_config(),
+        &common::gate_db_name().await,
+    ));
+    let session = leases
+        .start_session(
+            TENANT, PROJECT, AUTHOR, "client-a", "delivery", "main", "work-a",
+        )
         .await
         .unwrap();
+    leases
+        .claim(
+            TENANT,
+            PROJECT,
+            &session.id,
+            AUTHOR,
+            "client-a",
+            "claim",
+            3600,
+        )
+        .await
+        .unwrap();
+    let wait = leases
+        .wait(
+            TENANT,
+            PROJECT,
+            &session.id,
+            AUTHOR,
+            "Which day should we deliver?",
+        )
+        .await
+        .unwrap();
+    let blocked = complete(&store, &evidence.id, "c-ordinary-selected").await;
+    assert!(matches!(blocked, Err(PgError::WaitOpen)), "{blocked:?}");
+    assert_eq!(receipt_count(&admin).await, 0);
+    leases
+        .reply(TENANT, PROJECT, &wait, REVIEWER, "Friday")
+        .await
+        .unwrap();
+    let first = complete(&store, &evidence.id, "c-ordinary-selected")
+        .await
+        .unwrap();
+    // A later wait cannot turn retrieval of the committed receipt into a new completion.
+    admin
+        .execute(
+            "UPDATE awr_team.wait_items SET state='open', reply=NULL WHERE id=$1",
+            &[&wait],
+        )
+        .await
+        .unwrap();
+    let replay = complete(&store, &evidence.id, "c-ordinary-selected")
+        .await
+        .unwrap();
+    assert_eq!(first.id, replay.id);
     assert_eq!(receipt_count(&admin).await, 1);
 }
 

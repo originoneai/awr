@@ -2160,6 +2160,8 @@ async fn complete(
             return Err(PgError::PolicyDowngrade);
         }
     }
+    crate::review::require_completion_wait_resolved(tx, tenant, project, &command.work_id, policy)
+        .await?;
     // Delegate the heavy gates to ReviewStore-equivalent SQL via a nested
     // call pattern: reuse complete by constructing gates inline.
     // For WS-018 mainline, require an approved review round for this evidence

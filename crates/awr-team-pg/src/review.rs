@@ -1001,6 +1001,7 @@ impl ReviewStore {
                     .into(),
             ));
         }
+        require_completion_wait_resolved(&tx, tenant_id, project_id, work_id, policy).await?;
         let evidence = load_evidence(&tx, tenant_id, project_id, evidence_id).await?;
         if evidence.work_id != work_id || evidence.contract_hash != current_contract_hash(&contract)
         {
@@ -1997,6 +1998,32 @@ async fn lock_project(
     project_id: &str,
 ) -> PgResult<()> {
     crate::tx::lock_active_project(tx, tenant_id, project_id).await
+}
+
+// Both completion paths hold the project lock and resolve replay before this gate.
+pub(crate) async fn require_completion_wait_resolved(
+    tx: &tokio_postgres::Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work: &str,
+    policy: &str,
+) -> PgResult<()> {
+    let waiting: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM awr_team.wait_items
+             WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3 AND state='open')",
+            &[&tenant, &project, &work],
+        )
+        .await?
+        .get(0);
+    if !waiting {
+        return Ok(());
+    }
+    // Keep the existing caller-managed completion error for clients handling recovery.
+    if matches!(policy, AGENT_REVIEW_POLICY | simulated_member::POLICY) {
+        return Err(PgError::RecoveryBlocked);
+    }
+    Err(PgError::WaitOpen)
 }
 
 // The legacy store cannot bind a review to the active governance definition or record findings.

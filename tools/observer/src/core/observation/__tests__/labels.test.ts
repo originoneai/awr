@@ -163,12 +163,23 @@ describe('checkLabel', () => {
   });
 
   it('numbers every other name the human-language guard would flag by its place in the list and keeps the name for the technical details', () => {
-    for (const name of ['unit_tests', 'ci.build.lint', 'api.contract_check', 'Snapshot test', 'npm test']) {
+    for (const name of ['unit_tests', 'ci.build.lint', 'api.contract_check', 'Snapshot test']) {
       const result = checkLabel(name, { ...zh, position: 3 });
       expect(result, name).toEqual({ kind: 'numbered', text: '检查 3', technical: { raw: name } });
       expect(findForbiddenVisibleText(result.text)).toEqual([]);
     }
     expect(checkLabel('unit_tests', { ...en, position: 3 }).text).toBe('Check 3');
+  });
+
+  it('keeps recognized checks meaningful and rejects unsafe command labels before conversion', () => {
+    expect(checkLabel('npm test', { ...zh, position: 3 })).toEqual({ kind: 'known', text: '自动化测试', technical: { raw: 'npm test' } });
+    expect(checkLabel('git ls-remote', { ...zh, position: 1 }).text).toBe('远端版本查询');
+    expect(checkLabel('git diff --check 与远端 main 核对', { ...zh, position: 1 }).text).toBe('改动格式检查 与远端 主线 核对');
+    expect(checkLabel('git diff --check', { ...en, position: 1 }).text).toBe('Change formatting check');
+    for (const raw of ['npm test:token=synthetic-secret', 'git ls-remote token=synthetic-secret', 'SHA-256 {"token":"hidden"}']) {
+      expect(checkLabel(raw, { ...zh, position: 2 }).text).toBe('检查 2');
+      expect(artifactLabel(raw, { ...zh, position: 3 }).text).toBe('产出 3');
+    }
   });
 
   it('numbers a check that has no usable name and has nothing to keep', () => {

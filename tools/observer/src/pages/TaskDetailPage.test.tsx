@@ -163,6 +163,7 @@ function stubTaskMocks({
   versions,
   snapshotFreshness = 'measured',
   snapshotContract,
+  runtimeState,
   executionHealth,
   observationOverrides,
 }: {
@@ -178,11 +179,12 @@ function stubTaskMocks({
   versions?: { project_revision: string; source_snapshot_id: string; coordinator_epoch: string };
   snapshotFreshness?: string;
   snapshotContract?: string;
+  runtimeState?: string;
   executionHealth?: Record<string, unknown>;
   observationOverrides?: Record<string, unknown>;
 }) {
   const model = buildOverviewModel({ workId, title, status, viewerId, decisionForViewer, reviewerId });
-  const runtime = { state: status === 'verified' ? 'completed' : leaseLive == null ? status : 'claimed' };
+  const runtime = { state: runtimeState ?? (status === 'verified' ? 'completed' : leaseLive == null ? status : 'claimed') };
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes('/api/team/projects')) {
@@ -408,6 +410,122 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     model.freshness.authoritative = { ...model.freshness.authoritative, status: 'not_measured' };
     return model;
   }
+
+  function rejectedMerge({
+    blocked = false, targetChanged = false, active = true, ...overrides
+  }: Partial<Parameters<typeof stubTaskMocks>[0]> & { blocked?: boolean; targetChanged?: boolean; active?: boolean } = {}) {
+    const executionHealth = overrides.executionHealth ?? {
+      state: blocked ? 'waiting' : 'progressing', reason: blocked ? 'structured_wait' : 'recent_progress_report',
+      wait_since_unix_ms: blocked ? NOW - 1000 : null, needs_attention: false, wait_review_due: false,
+    };
+    const phase = blocked ? 'blocked' : 'integrating';
+    const runtimeState = overrides.runtimeState ?? 'unclaimed';
+    const model = restrictedActivity(true, {
+      ...overrides, runtimeState, executionHealth,
+      observationOverrides: {
+        claim: null, current_progress: null,
+        progress: {
+          phase, summary: '订单金额已核对', next_action: '等待复核人检查',
+          contract_matches_current: true, stale: false, reported_at_unix_ms: NOW - 100,
+        },
+        structured_waits: blocked ? {
+          status: 'provided', contract_matches_current: true, reported_at_unix_ms: NOW - 100,
+          items: [{
+            waiting_on: { kind: 'external_party', name: '财务部' }, what: '确认入账范围',
+            release_condition: '财务确认', since_unix_ms: NOW - 1000,
+          }],
+        } : null,
+        collaboration: {
+          review: { current_candidate: true, state: 'approved' },
+          integration: { current_binding: active, state: 'rejected', target_changed: targetChanged },
+        },
+        five_facts: { merged: { status: 'pending' } },
+        ...overrides.observationOverrides,
+      },
+    });
+    Object.assign(model.input.tasks.items[0], {
+      runtimeState, phase, started: false, integrated: false, integrationRejected: true, executionHealth,
+    });
+    return model;
+  }
+
+  it.each([
+    ['zh-CN', false, false, '并入主线被退回'],
+    ['zh-CN', true, true, '并入主线被退回，主线已变化'],
+    ['en-US', true, false, 'The merge into the mainline was rejected'],
+  ] as const)('shows a rejected merge alongside any real wait in %s (blocked=%s)', async (language, blocked, targetChanged, label) => {
+    await i18n.changeLanguage(language);
+    rejectedMerge({ blocked, targetChanged });
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.querySelector('h2')?.textContent).toBe(label);
+    expect(container.textContent).not.toMatch(/等待复核人检查|current_binding|target_changed|integration_rejected/);
+    if (blocked) expect(container.textContent).toContain('确认入账范围');
+  });
+
+  it.each([
+    { active: false }, { snapshotFreshness: 'stale' }, { snapshotFreshness: 'failed' },
+    { snapshotContract: 'superseded' }, { snapshotRevision: '15' }, { viewerOnOverview: 'M-003' },
+    { observationOverrides: { workstream_id: 'WS-2' } },
+    { observationOverrides: { missing: { progress: 'permission_restricted' } } },
+    { executionHealth: { state: 'recovery', needs_attention: true } },
+  ])('withholds rejection when blocked by a mismatched, restricted or recovery read %o', async (change) => {
+    rejectedMerge(change);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('task-focus')).textContent).not.toContain('并入主线被退回');
+  });
+
+  it.each([
+    { runtimeState: 'completed' },
+    { observationOverrides: { runtime: { state: 'unclaimed', selected_completion_id: 'selected' } } },
+  ])('keeps the completion summary when an earlier rejection is present %o', async (options) => {
+    rejectedMerge(options);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    await screen.findByTestId('delivery-step-acceptance');
+    expect(screen.getByTestId('task-focus').textContent).not.toContain('并入主线被退回');
+  });
+
+  it.each([true, false])('shows a current reported block even after release, without a merge decision (stale=%s)', async (stale) => {
+    const model = rejectedMerge({
+      blocked: true, executionHealth: { state: 'waiting', reason: 'reported_blocker' },
+      observationOverrides: {
+        collaboration: null, structured_waits: null, session: null,
+        progress: { phase: 'blocked', reported_at_unix_ms: NOW - 100, contract_matches_current: true, stale },
+      },
+    });
+    Object.assign(model.input.tasks.items[0], { integrationRejected: undefined });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain(i18n.t(stale ? 'plan.detail.focus.unavailable' : 'display.taskStatus.waiting.label'));
+    expect(focus.textContent).not.toContain('并入主线被退回');
+  });
+
+  it('clears the rejection when the requested merge is no longer current', async () => {
+    rejectedMerge();
+    const { queryClient } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('task-focus')).textContent).toContain('并入主线被退回');
+    const model = rejectedMerge({
+      observationOverrides: { collaboration: { integration: { current_binding: true, state: 'prepared' } } },
+    });
+    Object.assign(model.input.tasks.items[0], { integrationRejected: undefined });
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ['team'] }); });
+    await waitFor(() => expect(screen.getByTestId('task-focus').textContent).not.toContain('并入主线被退回'));
+  });
+
+  it.each([true, false])('does not resurrect an old review request (restricted activity=%s)', async (restricted) => {
+    const model = rejectedMerge({
+      observationOverrides: {
+        progress: { phase: 'ready_for_review', contract_matches_current: true, stale: false, reported_at_unix_ms: NOW - 100 },
+      },
+    });
+    if (!restricted) {
+      model.freshness.authoritative.status = 'measured';
+      model.input.activity.coverage = 'complete';
+    }
+    Object.assign(model.input.tasks.items[0], { phase: 'ready_for_review' });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('task-focus')).textContent).toContain('并入主线被退回');
+  });
 
   it.each([false, true])('shows confirmed task facts without relying on restricted activity (reported=%s)', async (reported) => {
     const model = restrictedActivity(reported, { decisionForViewer: true });

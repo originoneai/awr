@@ -194,6 +194,12 @@ legacy `work.prepare`/`work.observe` pair only after an explicit Unsupported
 response. Legacy runtime consistency is labeled unconfirmed; denial, context
 errors, malformed snapshots and read failures never trigger a downgrade.
 
+The work plan reads each task's status and next action together. An empty
+current report clears the previous instruction. If the task read is older
+than the grouped list or the two revisions cannot be compared across source
+snapshots, the row withholds both fields until the next consistent refresh.
+A list without version measurements can still show the task's own report.
+
 The observation response keeps execution outcome reporting, artifact verification,
 scoped effect settlement and recovery separate. Missing legacy booleans remain
 unknown. Caller-asserted workspace settlement retains its declared basis and

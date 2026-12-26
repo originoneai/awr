@@ -42,12 +42,13 @@ afterEach(async () => {
   await act(async () => { await i18n.changeLanguage('zh-CN'); });
 });
 
-function renderReport({ receiptRound = 'current', requestedRound = null, human = false, oldContract = false, truncated = false }: {
+function renderReport({ receiptRound = 'current', requestedRound = null, human = false, oldContract = false, truncated = false, fiveFacts }: {
   receiptRound?: string;
   requestedRound?: string | null;
   human?: boolean;
   oldContract?: boolean;
   truncated?: boolean;
+  fiveFacts?: Record<string, unknown>;
 } = {}) {
   const calls: Array<{ op: string; work_id: string; review_round_id?: string }> = [];
   const decision = {
@@ -78,7 +79,7 @@ function renderReport({ receiptRound = 'current', requestedRound = null, human =
           submission: { delivery_required: false }, decisions: [decision],
         } });
       case 'completion.inspect':
-        return data({ runtime_state: runtime.state, selected_completion_id: runtime.selected_completion_id,
+        return data({ five_facts: fiveFacts, runtime_state: runtime.state, selected_completion_id: runtime.selected_completion_id,
           completion: { ...binding, receipt_id: runtime.selected_completion_id,
             approved_by: { ...decision, review_round_id: receiptRound, review_decision_id: decision.decision_id } } });
       case 'delivery.inspect':
@@ -120,6 +121,46 @@ describe('task delivery evidence', () => {
     await waitFor(() => expect(screen.queryByText(i18n.t('acceptance.statusCompleted'))).toBeNull());
     expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe(i18n.t('acceptance.statusUnknown'));
     expect(container.textContent).not.toMatch(/private-/);
+  });
+
+  const simulatedApproval = {
+    approved: { status: 'simulated_only', independence_kind: 'simulated_member_independent' },
+    required_completion_stages: ['implemented', 'verified', 'approved'],
+    missing_required_stages: ['approved'], goal_closable: false,
+    released_or_delivered: { status: 'not_applicable' },
+  };
+
+  it.each([
+    ['zh-CN', '已记录完成，尚未满足批准要求'],
+    ['en-US', 'Completion recorded, approval requirements not yet met'],
+  ])('explains the unmet approval requirement without assigning a human action in %s', async (language, expected) => {
+    await i18n.changeLanguage(language);
+    const { denyReview, container } = renderReport({ fiveFacts: simulatedApproval });
+    await waitFor(() => expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe(expected));
+    expect(screen.getByTestId('task-focus').getAttribute('data-tone')).toBe('attention');
+    expect(screen.getByTestId('delivery-step-review').textContent).toContain(i18n.t('acceptance.simulatedReview'));
+    expect(screen.getByTestId('delivery-step-human').textContent).toBe(i18n.t('acceptance.statusNoRecord'));
+    expect(container.textContent).not.toMatch(/simulated_only|goal_closable|missing_required_stages/);
+    await denyReview();
+    await waitFor(() => expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe(i18n.t('acceptance.statusUnknown')));
+  });
+
+  it.each([
+    [{ oldContract: true }, '完成记录待核对'],
+    [{ receiptRound: 'earlier' }, '记录不一致'],
+    [{ fiveFacts: { ...simulatedApproval, missing_required_stages: ['verified', 'approved'] } }, '已记录完成，尚未满足结项条件'],
+    [{ fiveFacts: { goal_closable: false, missing_required_stages: [] } }, '已记录完成，尚未满足结项条件'],
+    [{ fiveFacts: { ...simulatedApproval, released_or_delivered: { status: 'rolled_back' } } }, '已回滚，需重新确认'],
+  ] as const)('separates an unmet approval requirement from other closure states %o', async (options, expected) => {
+    renderReport({ fiveFacts: simulatedApproval, ...options });
+    await waitFor(() => expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe(expected));
+    expect(screen.queryByText('已按约定结项')).toBeNull();
+  });
+
+  it('does not treat a closable goal as a current completion when the review is historical', async () => {
+    renderReport({ oldContract: true, fiveFacts: { goal_closable: true, missing_required_stages: [] } });
+    await screen.findByText('完成记录待核对');
+    expect(screen.queryByText('已按约定结项')).toBeNull();
   });
 
   it('shows explicit independent human approval without claiming business sign-off', async () => {
