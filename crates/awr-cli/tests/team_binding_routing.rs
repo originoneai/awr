@@ -307,11 +307,15 @@ fn offline_joins_and_legacy_bindings_without_identity_use_independent_profiles()
 
 #[test]
 fn leaving_one_profile_only_purges_its_own_cache_and_unshared_credential() {
-    for shared in [false, true] {
+    for (shared, b) in [
+        (false, ".awr/team/second.json"),
+        (true, ".awr/team/second.json"),
+        (true, ".awr/other.json"),
+        (true, ".awr/team/other.profile"),
+    ] {
         let dir = TempDir::new();
         let root = dir.path();
         let a = ".awr/team/first.json";
-        let b = ".awr/team/second.json";
         let join = |file: &str, token: &str| {
             let info = output_json(bound_cli(root, file).env("AWR_TEAM_TOKEN", token).args([
                 "team",

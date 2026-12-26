@@ -126,7 +126,8 @@ pub fn run(project: &Path, args: &LeaveArgs, json_output: bool) -> CliResult<()>
 
     match &credential {
         CredentialDisposition::ManagedPresent(path)
-            if credential_may_be_shared(&root, &binding_path, path) =>
+            if !profile_owns_credential(&root, &binding_path, &binding)
+                || credential_may_be_shared(&root, &binding_path, path) =>
         {
             preserved_paths.push(PathDisposition {
                 path: display_rel(&root, path),
@@ -362,8 +363,23 @@ fn classify_credential_file(root: &Path, raw: &str) -> CredentialDisposition {
     }
 }
 
-/// Older joins could share a token. Check the default binding and local
-/// profile files without following links or reading other token files.
+/// A location under .awr/team is not enough to prove ownership. Older joins
+/// and custom bindings can share a file with a profile outside this checkout.
+fn profile_owns_credential(root: &Path, selected: &Path, binding: &TeamBinding) -> bool {
+    let local = selected.strip_prefix(root).unwrap_or(selected);
+    let Ok(hash) = super::join::credential_profile_hash(local, binding) else {
+        return false;
+    };
+    binding.credential_file == format!(".awr/team/join-{hash}.token")
+        || binding
+            .credential_file
+            .strip_prefix(&format!(".awr/team/offline-{hash}-"))
+            .and_then(|rest| rest.strip_suffix(".token"))
+            .is_some_and(|nonce| nonce.parse::<awr_core::Id>().is_ok())
+}
+
+/// Protect copied profiles in the two local binding directories without
+/// following links, reading token files, or scanning the rest of the machine.
 fn credential_may_be_shared(root: &Path, selected: &Path, token: &Path) -> bool {
     let selected = selected
         .canonicalize()
@@ -392,22 +408,31 @@ fn credential_may_be_shared(root: &Path, selected: &Path, token: &Path) -> bool 
                 == token
         })
     };
-    let default = root.join(binding::DEFAULT_BINDING_REL_PATH);
-    if default.try_exists().unwrap_or(true) && may_use(&default) {
-        return true;
-    }
-    let Ok(mut entries) = fs::read_dir(root.join(".awr/team")) else {
-        return true;
-    };
-    entries.any(|entry| match entry {
-        Ok(entry) => {
+    let awr = root.join(".awr");
+    for dir in [&awr, &awr.join("team")] {
+        let Ok(mut entries) = fs::read_dir(dir) else {
+            return true;
+        };
+        if entries.any(|entry| {
+            let Ok(entry) = entry else { return true };
             let path = entry.path();
-            path.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                && may_use(&path)
+            let extension = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or("");
+            if extension.eq_ignore_ascii_case("token") || path == selected {
+                return false;
+            }
+            if dir == &awr && !extension.eq_ignore_ascii_case("json") {
+                return false;
+            }
+            // Preserve rather than reading arbitrary non-JSON files as credentials.
+            !extension.eq_ignore_ascii_case("json") || may_use(&path)
+        }) {
+            return true;
         }
-        Err(_) => true,
-    })
+    }
+    false
 }
 
 fn remove_regular_file_no_follow(path: &Path) -> CliResult<bool> {
@@ -744,7 +769,10 @@ mod tests {
         )
         .unwrap();
         assert!(!dir.0.join(".awr/team-binding.json").exists());
-        assert!(!cred.exists());
+        assert!(
+            cred.exists(),
+            "legacy credentials have no exclusive profile binding"
+        );
     }
 
     #[test]

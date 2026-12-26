@@ -584,6 +584,25 @@ async fn delete_project(
     }
 }
 
+fn publish_personal_activation(
+    events: &live_events::LiveEventBus,
+    project: &ProjectBinding,
+    replayed: bool,
+    revision: &str,
+    snapshot: &str,
+) {
+    // A replay can refer to a snapshot superseded by a later push.
+    if !replayed {
+        events.publish_with_revision(
+            project,
+            "source.activated",
+            None,
+            Some(revision),
+            Some(snapshot),
+        );
+    }
+}
+
 async fn bootstrap_project(
     State(state): State<Arc<StateData>>,
     Path(key): Path<String>,
@@ -628,12 +647,12 @@ async fn bootstrap_project(
                     state.managed_sources_dir.as_deref(),
                 )
                 .await?;
-            state.live_events.publish_with_revision(
+            publish_personal_activation(
+                &state.live_events,
                 &project,
-                "source.activated",
-                None,
-                Some(&receipt.project_revision),
-                Some(&receipt.snapshot_id),
+                receipt.replayed,
+                &receipt.project_revision,
+                &receipt.snapshot_id,
             );
             Ok(serde_json::to_value(receipt).expect("bootstrap receipt serializes"))
         }),
@@ -696,12 +715,12 @@ async fn sync_personal_project(
                         state.managed_sources_dir.as_deref(),
                     )
                     .await?;
-                state.live_events.publish_with_revision(
+                publish_personal_activation(
+                    &state.live_events,
                     &project,
-                    "source.activated",
-                    None,
-                    Some(&receipt.project_revision),
-                    Some(&receipt.snapshot_id),
+                    receipt.replayed,
+                    &receipt.project_revision,
+                    &receipt.snapshot_id,
                 );
                 Ok(serde_json::to_value(receipt).expect("sync personal receipt serializes"))
             },
@@ -2103,6 +2122,29 @@ async fn shutdown_signal() {
         return;
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+#[test]
+fn personal_replays_do_not_announce_duplicate_or_superseded_activations() {
+    let events = live_events::LiveEventBus::new();
+    let mut receiver = events.subscribe();
+    let project = ProjectBinding {
+        key: "demo".into(),
+        tenant_id: "tenant".into(),
+        project_id: "project".into(),
+    };
+    publish_personal_activation(&events, &project, false, "2", "snapshot-a");
+    publish_personal_activation(&events, &project, true, "2", "snapshot-a");
+    publish_personal_activation(&events, &project, false, "3", "snapshot-b");
+    publish_personal_activation(&events, &project, true, "2", "snapshot-a");
+    for (revision, snapshot) in [("2", "snapshot-a"), ("3", "snapshot-b")] {
+        let event = receiver.try_recv().unwrap();
+        assert_eq!(event.op, "source.activated");
+        assert_eq!(event.project_revision.as_deref(), Some(revision));
+        assert_eq!(event.source_snapshot_id.as_deref(), Some(snapshot));
+    }
+    assert!(receiver.is_empty());
 }
 
 #[cfg(test)]

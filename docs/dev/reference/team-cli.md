@@ -18,6 +18,19 @@ The verified connection stores the member and client returned by the service.
 The credential stays in a separate local file. When sharing a directory, use
 a distinct `AWR_TEAM_BINDING_FILE` per assistant outside version control and
 select the same file when returning. Keep credentials out of URLs.
+Do not copy bindings or share token files between profiles. When leaving,
+check the preview for retained files. Older credentials with unclear ownership
+are preserved. Leaving does not revoke access on the server.
+
+A repeated push can return the original receipt without applying a new change.
+For a replay, check whether the original snapshot is still active. If the team
+has moved on, compare the versions before intentionally applying earlier
+content with a new `--request-id` and `--sync --apply`. Keep the original
+request ID when retrying the same operation.
+
+An archived item may have been retired before completion. Only an explicit
+outcome or an unambiguous completion record restores it as completed when
+exporting to Personal. Imported history does not establish Team approval.
 
 For individual remote reads without joining the checkout, a named remote
 stores only the environment variable's name in its profile.
