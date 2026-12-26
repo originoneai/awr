@@ -41,18 +41,31 @@ pub(crate) fn set(p: &Value) -> DeliveryReadSet {
         "contract_hash":p["data"]["contract_hash"]})).unwrap()
 }
 
-pub(crate) async fn select(
+async fn select(
     reads: &WorkstreamReadStore,
     store: &DeliverySyncStore,
     work: &str,
     session: &str,
+    parallel_channel: Option<&str>,
 ) -> SelectDeliveryCandidate {
     let p = prepare(reads, A, work).await;
-    let claim=reads.commands().execute(TENANT,PROJECT,A,command(&p,&format!("claim-{work}"),"task.claim_available",
-        json!({"session_id":session,"expected_session_version":"1",
-            "expected_responsibility_version":p["data"]["responsibility"]["version"],
-            "expected_work_version":p["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),"ttl_seconds":3600})))
-        .await.unwrap()["receipt"]["data"].clone();
+    let mut args = json!({"session_id":session,"expected_session_version":"1",
+        "expected_responsibility_version":p["data"]["responsibility"]["version"],
+        "expected_work_version":p["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),"ttl_seconds":3600});
+    if let Some(channel) = parallel_channel {
+        args["parallel_intent"] = json!({"channel_id":channel});
+    }
+    let claim = reads
+        .commands()
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(&p, &format!("claim-{work}"), "task.claim_available", args),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
     let p = prepare(reads, A, work).await;
     let set = set(&p);
     let content = b"synthetic output\n";
@@ -167,7 +180,7 @@ work_items:
     workstream: alpha
     goals: [alpha]
     acceptance: [verified]
-    paths: [src]
+    paths: [independent]
     depends_on: []
     completion_policy: ordinary_confirm
     verification_requirements: [report]
@@ -229,7 +242,7 @@ work_items:
     admin.batch_execute("UPDATE awr_team.workstream_grants SET authority_version=2,grant_version=grant_version+1 WHERE client_id='cli-a'")
         .await.unwrap();
     let store = DeliverySyncStore::from_config(config.clone());
-    let selection = select(&reads, &store, "a", "session-a").await;
+    let selection = select(&reads, &store, "a", "session-a", None).await;
     let f = Fixture {
         _guard: guard,
         root,
@@ -245,6 +258,32 @@ work_items:
 }
 
 impl Fixture {
+    pub(crate) async fn select_parallel(
+        &self,
+        work: &str,
+        channel: &str,
+    ) -> SelectDeliveryCandidate {
+        let p = prepare(&self.reads, A, work).await;
+        let started = self
+            .reads
+            .commands()
+            .execute(
+                TENANT,
+                PROJECT,
+                A,
+                command(
+                    &p,
+                    &format!("start-{work}"),
+                    "session.start",
+                    json!({"conversation_id":channel}),
+                ),
+            )
+            .await
+            .unwrap();
+        let session = started["receipt"]["data"]["session_id"].as_str().unwrap();
+        select(&self.reads, &self.store, work, session, Some(channel)).await
+    }
+
     pub(crate) fn bytes(&self) -> Vec<u8> {
         std::fs::read(self.root.join("ledger.yaml")).unwrap()
     }
