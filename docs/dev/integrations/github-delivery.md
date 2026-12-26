@@ -212,8 +212,11 @@ digest-verified report, index and both original confirmation/proof envelopes. On
 the store-owned recording time is normalized; all other fields must match. Stable
 unknown observations retain their confirmation fact ID after a fresh query;
 changed or missing proof requires an admitted original reobservation. The query
-ignores newer PR heads/checks and never issues another POST. Only a proven
-expired observation lease may renew.
+ignores newer PR heads/checks and never issues another POST. The store may allow
+one fresh observation if the lease expired or if a concurrent inspection
+superseded the recorded observation for the same current selection. The
+original receipt stays immutable. An open wait or invalid evidence keeps the
+write guard in place until the original result can be checked again.
 
 Confirmed/rejected receipts describe historical settled effects and retain their
 original candidate and proof. Scheduled original recovery does not rewrite them
