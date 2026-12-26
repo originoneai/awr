@@ -436,3 +436,54 @@ fn sync_never_counts_a_negative_receipt_as_committed() {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn flags_read_only_dependencies_before_writing_but_preserves_real_violations() {
+    for (use_admitted, confirm) in [(true, false), (false, false), (true, true)] {
+        let mut r = reads(true);
+        r[1]["data"]["published_contract"]["scope_paths"] =
+            json!([if use_admitted { "src" } else { "src/service" }]);
+        if use_admitted {
+            r[0]["data"]["terminal_reporting"]["action"]["declared_scope"] = json!(["src/service"]);
+        }
+        let mut flags = vec![
+            "--work",
+            "task",
+            "--outcome",
+            "failed",
+            "--observed-path",
+            "src/service/removed",
+            "--observed-path",
+            "src/service-extra/input",
+            "--executor-stopped",
+            "true",
+            "--no-external-effects",
+            "true",
+        ];
+        if confirm {
+            flags.push("--confirm-out-of-scope");
+            let mut response = receipt("failed", false);
+            response["receipt"]["data"]["scope_violation"] = json!(true);
+            r.push(response);
+        } else {
+            r.truncate(2);
+        }
+        let (root, server) = serve(r);
+        let result = run_execution_report(&root, &parse(&flags).unwrap(), true);
+        let seen = server.join().unwrap();
+        if confirm {
+            result.unwrap();
+            assert_eq!(
+                seen[3]["args"]["observed_paths"],
+                json!(["src/service/removed", "src/service-extra/input"])
+            );
+            assert!(seen[3]["args"].get("confirm_out_of_scope").is_none());
+        } else {
+            assert!(
+                matches!(result,Err(CliFailure::TeamRemote{report,..}) if report["code"]=="ExecutionScopeMismatch" && !report.to_string().contains("service-extra"))
+            );
+            assert_eq!(seen.len(), 2);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}

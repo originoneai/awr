@@ -474,6 +474,7 @@ mod workspace_settlement_tests {
             let before = snapshot(&admin).await;
             let observed = inspect(&store, &e).await;
             let hint = &started["terminal_reporting"];
+            assert_eq!(hint["action"]["declared_scope"], started["declared_scope"]);
             assert_eq!(observed["terminal_reporting"], *hint);
             let mut q = query("work.observe");
             q.work_id = Some("a".into());

@@ -123,6 +123,12 @@ Repeat `--observed-path` for every affected path, including removals and
 imports, or explicitly state `--no-changes`. The CLI hashes the exact file
 locally and measures the reporting system, architecture and CLI version.
 The file contents stay local until a separate evidence submission.
+Use `--observed-path` for each change, including files deleted or imported.
+Do not include a dependency merely because your tests read it. If a reported
+path exceeds the known scope, the CLI stops before sending anything. For a
+real out-of-scope change, keep the path and use `--confirm-out-of-scope` to
+request recovery. This flag never expands the scope or authorizes acceptance.
+
 Use both declarations only for a workspace settlement and state each
 truthfully. If the outcome is unknown, report `unknown` and follow the
 recovery instructions. An execution report does not approve or merge work.

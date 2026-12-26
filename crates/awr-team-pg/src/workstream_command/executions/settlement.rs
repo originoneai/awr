@@ -186,6 +186,7 @@ pub(super) fn reporting_hint(run: &Row, policy: &ExecutionSettlementPolicy) -> V
         "because":"caller_managed workspace settlement requires an explicit terminal declaration",
         "action":{
             "op":"execution.report",
+            "declared_scope":run.get::<_,Value>("declared_scope_json"),
             "workspace_settlement":{
                 "workspace_id":policy.workspace_id,
                 "input_digest":run.get::<_,Option<String>>("input_digest"),
@@ -195,7 +196,7 @@ pub(super) fn reporting_hint(run: &Row, policy: &ExecutionSettlementPolicy) -> V
                 "expected_lease_version":run.get::<_,i64>("claim_lease_version").to_string(),
                 "executor_stopped":null,"no_external_effects":null
             },
-            "note":"Bound CLI: awr team execution report --help. Measure the environment digest and report all effects. Omit baseline_transition unless importing a Git baseline. Outside-scope imports need a reviewed baseline task. Settle before push/publication, external review, shared-target merge or deployment; use separate delivery operations. Prior or unknown external effects from this run require recovery; never declare no_external_effects=true for them. V1 needs a live lease; V2 allows unchanged-claim elapsed time, never execution after expiry. Success binds exact artifact bytes. A succeeded, failed or cancelled report must replace both null placeholders with true or false; omission or null is refused unchanged. False or outcome unknown keeps recovery; no new authority."
+            "note":"Bound CLI: awr team execution report --help. Report changed paths, including deletions, not read-only inputs. Measure the environment digest. Omit baseline_transition unless importing a Git baseline. Outside-scope imports need a reviewed baseline task. Settle before push/publication, external review, shared-target merge or deployment; use separate delivery operations. Prior or unknown external effects from this run require recovery; never declare no_external_effects=true for them. V1 needs a live lease; V2 allows unchanged-claim elapsed time, never execution after expiry. Success binds exact artifact bytes. A succeeded, failed or cancelled report must replace both null placeholders with true or false; omission or null is refused unchanged. False or outcome unknown keeps recovery; no new authority."
         },
         "recheck_on":"contract, epoch, claim, execution or effects change"
     })

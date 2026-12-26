@@ -27,9 +27,12 @@ pub struct ExecutionReportArgs {
     /// Required for success. Hash a project file's exact bytes locally for later evidence submission.
     #[arg(long, required_if_eq("outcome", "succeeded"), value_name = "PATH")]
     output_file: Option<PathBuf>,
-    /// Every affected project-relative path, including imports and deletions. Repeat as needed.
+    /// Changed paths only, including imports and deletions. Exclude files only read by tests.
     #[arg(long, required_unless_present = "no_changes", value_name = "PATH")]
     observed_path: Vec<String>,
+    /// Confirm a genuine change outside the admitted scope. It will require recovery.
+    #[arg(long, requires = "observed_path")]
+    confirm_out_of_scope: bool,
     /// Explicitly declare that the run changed no workspace paths.
     #[arg(long, conflicts_with = "observed_path")]
     no_changes: bool,
@@ -219,6 +222,39 @@ impl ExecutionReportArgs {
             || data["runtime"]["recovery_blocked"] != false
         {
             return Err(stale().into());
+        }
+        // An accepted out-of-scope report puts the task into recovery. Let
+        // callers correct read-only test inputs before the first write. Never
+        // silently discard a path, even when it falls outside this contract.
+        let contract_scope = &data["published_contract"]["scope_paths"];
+        let admitted_scope = &run["terminal_reporting"]["action"]["declared_scope"];
+        let outside: Vec<usize> = self
+            .observed_path
+            .iter()
+            .enumerate()
+            .filter_map(|(index, path)| {
+                let path = path.to_lowercase();
+                let exceeds = [contract_scope, admitted_scope].into_iter().any(|scope| {
+                    scope.as_array().is_some_and(|paths| {
+                        !paths.is_empty()
+                            && !paths.iter().filter_map(Value::as_str).any(|p| {
+                                let p = p.to_lowercase();
+                                path == p
+                                    || path
+                                        .strip_prefix(&p)
+                                        .is_some_and(|suffix| suffix.starts_with('/'))
+                            })
+                    })
+                });
+                exceeds.then_some(index + 1)
+            })
+            .collect();
+        if !outside.is_empty() && !self.confirm_out_of_scope {
+            return Err(CliFailure::client(
+                "ExecutionScopeMismatch",
+                "Some paths are outside this run. No report was sent. Exclude files that were only read. If you changed them, keep every changed path and report with --confirm-out-of-scope for recovery.",
+                json!({"execution_id":self.execution,"observed_path_positions":outside,"positions_start_at":1}),
+            ));
         }
         let settlement = self.settlement(run, &data["published_contract"])?;
         let sessions = inspect_session(client, &sid, &work, Some(&stream))?;
