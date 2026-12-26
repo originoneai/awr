@@ -33,6 +33,8 @@ impl DeliverySyncStore {
     }
 }
 
+/// Only an authenticated, explicitly failed check yields `Ok(None)`. That
+/// invalidates approval for new effects but can settle a historical result.
 pub(super) async fn resolve(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -40,7 +42,7 @@ pub(super) async fn resolve(
     auth: &ReaderAuthority,
     request: &PrepareDeliveryIntegration,
     stage: crate::BindingStage,
-) -> PgResult<Eligibility> {
+) -> PgResult<Option<Eligibility>> {
     if request.operation != IntegrationOperation::FastForward {
         return Err(PgError::Unsupported(
             "only fast-forward integration is supported".into(),
@@ -367,6 +369,7 @@ pub(super) async fn resolve(
     };
     let mut checks = Vec::new();
     let mut facts = Vec::new();
+    let mut failed_check = false;
     for check in &candidate.binding.required_checks {
         let row = tx.query_opt(
             "SELECT f.id,f.envelope_json::text,h.generation,x.binding_digest,x.source_snapshot_id,x.ownership_version,x.coordinator_epoch,x.connector_version,x.selection_version,
@@ -446,7 +449,6 @@ pub(super) async fn resolve(
             || (operator_recorded_integration
                 && verification.provenance.source == FactSource::OperatorRecorded);
         if verification.check != *check
-            || verification.outcome != VerificationOutcome::Passed
             || !check_source_allowed
             || insp_digest != selected
             || insp_snapshot != auth.snapshot
@@ -457,11 +459,23 @@ pub(super) async fn resolve(
         {
             return Err(PgError::EvidenceInvalid);
         }
+        // Check every required head, including those after a failure. Missing
+        // or corrupt evidence must never release an unresolved target guard.
+        match verification.outcome {
+            VerificationOutcome::Passed => {}
+            VerificationOutcome::Failed => failed_check = true,
+            VerificationOutcome::Running | VerificationOutcome::Unknown => {
+                return Err(PgError::EvidenceInvalid);
+            }
+        }
         checks.push(VerificationRef {
             check: check.clone(),
             run_id: verification.run_id.clone(),
         });
         facts.push(json!({"fact_id":fact_id,"generation":generation.to_string(),"envelope_digest":hash(&json!(envelope))?}));
+    }
+    if failed_check {
+        return Ok(None);
     }
     if Box::pin(
         crate::delivery_releases::DeliveryReleaseStore::has_unrecovered_verification_failure_with_contract_in_tx(
@@ -513,12 +527,12 @@ pub(super) async fn resolve(
         binding["trust_level"] = json!("operator_recorded");
         binding["automatically_verified"] = json!(false);
     }
-    Ok(Eligibility {
+    Ok(Some(Eligibility {
         candidate,
         checks,
         binding,
         scope_paths: effective_scope_paths,
-    })
+    }))
 }
 
 fn intersect_scope_lists(base: &[String], narrowing: &[String]) -> PgResult<Vec<String>> {
