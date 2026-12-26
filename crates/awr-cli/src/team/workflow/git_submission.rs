@@ -209,6 +209,10 @@ fn submit(client: &TeamClient, work: &mut PreparedWork, op: &str, args: Value) -
     Ok(receipt["data"].clone())
 }
 
+fn conflicting_selection() -> Error {
+    Error::SourceConflict("A different version is already selected. Review the existing selection before replacing it.".into())
+}
+
 // A returned submission can be superseded by a different settled run and
 // commit. Never infer permission to overwrite an unrelated or accepted one.
 fn replacement_digest(
@@ -217,27 +221,36 @@ fn replacement_digest(
     prior: &Value,
     run: &Value,
     head: &str,
-) -> awr_core::Result<String> {
-    let expected = string_at(prior, "/binding_digest").ok_or_else(invalid)?;
+    digest: &str,
+) -> awr_core::Result<Option<String>> {
+    let selected = string_at(prior, "/binding_digest").ok_or_else(invalid)?;
+    let returned = string_at(review, "/candidate_digest").ok_or_else(invalid)?;
     let old = &inspected["submission"];
+    // Selection can commit before evidence or review. On retry the last round
+    // still names the returned candidate, but only the exact new binding may resume.
+    let replacing = selected == returned;
+    if !replacing && selected != digest {
+        return Err(conflicting_selection());
+    }
     if review["state"] != "rejected"
-        || review["current_candidate"] != true
-        || review["candidate_digest"] != expected
+        || review["current_candidate"] != replacing
+        || returned == digest
         || prior["current"] != true
         || inspected["state"] != "rejected"
         || string_at(inspected, "/round_id").is_none()
         || inspected["round_id"] != review["id"]
         || inspected["contract_hash"] != run["contract_hash"]
         || string_at(inspected, "/execution_id").is_none()
+        || string_at(run, "/execution_id").is_none()
         || inspected["execution_id"] == run["execution_id"]
-        || old["candidate_current"] != true
-        || old["candidate_digest"] != expected
+        || old["candidate_current"] != replacing
+        || old["candidate_digest"] != returned
         || string_at(old, "/source_revision/value").is_none()
         || old["source_revision"]["value"] == head
     {
         return Err(Error::SourceConflict("Check the returned review and report a new execution with a new published commit before resubmitting.".into()));
     }
-    Ok(expected)
+    Ok(replacing.then_some(returned))
 }
 
 pub fn run_submit_git(project: &Path, args: &SubmitGitArgs, json_output: bool) -> CliResult<()> {
@@ -326,12 +339,10 @@ pub fn run_submit_git(project: &Path, args: &SubmitGitArgs, json_output: bool) -
         {
             return Err(invalid().into());
         }
-        Some(replacement_digest(
-            review, inspected, prior, run, &git.head,
-        )?)
+        replacement_digest(review, inspected, prior, run, &git.head, &digest)?
     } else {
         if !prior.is_null() && (prior["binding_digest"] != digest || prior["current"] != true) {
-            return Err(Error::SourceConflict("A different version is already selected. Review the existing selection before replacing it.".into()).into());
+            return Err(conflicting_selection().into());
         }
         None
     };
@@ -402,33 +413,49 @@ mod tests {
 
     #[test]
     fn only_a_new_commit_and_run_can_replace_the_exact_returned_candidate() {
-        let review =
-            json!({"state":"rejected","current_candidate":true,"id":"r","candidate_digest":"old"});
+        check_returned_review("old", Some("old"));
+    }
+
+    #[test]
+    fn resuming_requires_the_exact_replacement_and_consistent_returned_review() {
+        check_returned_review("new", None);
+    }
+
+    fn check_returned_review(selected: &str, expected: Option<&str>) {
+        let current = selected == "old";
+        let review = json!({"state":"rejected","current_candidate":current,"id":"r","candidate_digest":"old"});
         let inspected = json!({"round_id":"r","contract_hash":"c","state":"rejected","execution_id":"e1",
-            "submission":{"candidate_current":true,"candidate_digest":"old","source_revision":{"value":"abc"}}});
-        let prior = json!({"binding_digest":"old","current":true});
+            "submission":{"candidate_current":current,"candidate_digest":"old","source_revision":{"value":"abc"}}});
+        let prior = json!({"binding_digest":selected,"current":true});
         let run = json!({"contract_hash":"c","execution_id":"e2"});
-        let check = |r: &Value, i: &Value, p: &Value, h: &str| replacement_digest(r, i, p, &run, h);
-        assert_eq!(check(&review, &inspected, &prior, "def").unwrap(), "old");
+        let check =
+            |r: &Value, i: &Value, p: &Value, h: &str| replacement_digest(r, i, p, &run, h, "new");
+        let replacement = check(&review, &inspected, &prior, "def").unwrap();
+        assert_eq!(replacement.as_deref(), expected);
         assert!(check(&review, &inspected, &prior, "abc").is_err());
-        for (field, value) in [
-            ("state", "approved"),
-            ("state", "open"),
-            ("execution_id", "e2"),
-            ("contract_hash", "other"),
-            ("round_id", "other"),
+        for (path, value) in [
+            ("/state", json!("approved")),
+            ("/state", json!("open")),
+            ("/execution_id", json!("e2")),
+            ("/contract_hash", json!("other")),
+            ("/round_id", json!("other")),
+            ("/submission/candidate_current", json!(!current)),
+            ("/submission/candidate_digest", json!("other")),
         ] {
             let mut changed = inspected.clone();
-            changed[field] = json!(value);
+            *changed.pointer_mut(path).unwrap() = value;
             assert!(check(&review, &changed, &prior, "def").is_err());
         }
         for changed in [
-            json!({"current":false,"binding_digest":"old"}),
+            json!({"current":false,"binding_digest":selected}),
             json!({"current":true,"binding_digest":"other"}),
             Value::Null,
         ] {
             assert!(check(&review, &inspected, &changed, "def").is_err());
         }
+        let mut changed = review.clone();
+        changed["current_candidate"] = json!(!current);
+        assert!(check(&changed, &inspected, &prior, "def").is_err());
     }
 
     #[test]
