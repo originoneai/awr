@@ -265,6 +265,37 @@ async fn missing_activation_confirmation_refuses_before_publication_on_http_and_
         "candidate_id":selection["candidate_id"], "candidate_digest":selection["candidate_digest"],
         "activate":true
     });
+    // A client may copy fields from a previous tool result. Neither the
+    // unexpected key nor its value is safe to include in a response.
+    let mut extra = input.clone();
+    extra["private-key-sentinel"] = json!("private-value-sentinel");
+    let rejected = call(&client, "awr_team_planning_publish", extra.clone(), true).await;
+    assert_eq!(rejected["code"], "InvalidInput");
+    assert_eq!(rejected["invalid_field"], "/");
+    assert_eq!(rejected["constraint"], "unexpected_field");
+    assert!(
+        rejected["expected_fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("impact_proven"))
+    );
+    assert!(!rejected.to_string().contains("sentinel"));
+    assert_eq!(rejected["request_reserved"], false);
+    assert_eq!(rejected["publication_performed"], false);
+    assert_eq!(rejected["activation_performed"], false);
+    assert!(
+        rejected["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("planning.outcome")
+    );
+    let mut mistyped = input.clone();
+    mistyped["impact_proven"] = json!("private-value-sentinel");
+    let typed = call(&client, "awr_team_planning_publish", mistyped, true).await;
+    assert_eq!(typed["invalid_field"], "/impact_proven");
+    assert_eq!(typed["constraint"], "type");
+    assert!(!typed.to_string().contains("sentinel"));
+
     let denied = call(&client, "awr_team_planning_publish", input.clone(), true).await;
     assert_eq!(denied["code"], "InvalidInput");
     assert_eq!(denied["invalid_field"], "/impact_proven");
@@ -304,6 +335,11 @@ async fn missing_activation_confirmation_refuses_before_publication_on_http_and_
     input.as_object_mut().unwrap().remove("activate");
     let published = call(&client, "awr_team_planning_publish", input.clone(), false).await;
     assert!(published["result"]["publish"]["receipt_id"].is_string());
+    // A refusal here only describes the malformed call, never the older ID.
+    assert_eq!(
+        call(&client, "awr_team_planning_publish", extra, true).await,
+        rejected
+    );
     let replay = call(&client, "awr_team_planning_publish", input, false).await;
     assert_eq!(replay["already_recorded"], true);
     assert_eq!(replay["request_hash"], published["request_hash"]);

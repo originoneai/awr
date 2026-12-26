@@ -67,6 +67,30 @@ pub(in crate::service) fn add_input_diagnostic(error: &mut Value, input: &Value,
     attach(error, detail, write);
 }
 
+/// Only the publish decoder can establish that this call stopped before
+/// dispatch. A previous use of the same request ID may still have effects.
+pub(super) fn add_publish_decode_diagnostic(error: &mut Value, input: &Value) {
+    if error["code"] != "InvalidInput" || error.get("invalid_field").is_some() {
+        return;
+    }
+    let schema = catalog()
+        .into_iter()
+        .find(|tool| tool.name == "awr_team_planning_publish")
+        .unwrap()
+        .input_schema;
+    let detail = shape_issue(input, &Value::Object((*schema).clone()), "");
+    if let Some(issue) = detail {
+        attach(error, issue, true);
+    }
+    error["message"] = json!("The plan publication input could not be decoded.");
+    error["request_reserved"] = json!(false);
+    error["publication_performed"] = json!(false);
+    error["activation_performed"] = json!(false);
+    error["next_step"] = json!(
+        "This call did not reserve, publish or activate. If the request ID was used before, check planning.outcome and preserve its original intent. For a new request, use only fields in the publish tool schema. Verify current impact before confirming activation."
+    );
+}
+
 fn attach(error: &mut Value, detail: Value, write: bool) {
     error
         .as_object_mut()
