@@ -1,0 +1,405 @@
+//! Submit the exact primary artifact from an already published development
+//! branch. Git is read-only here. The independent connector verifies the commit.
+use super::*;
+use awr_team::delivery::{ArtifactEntry, ArtifactManifest, CandidateBinding};
+use sha2::{Digest, Sha256};
+use std::process::Command;
+
+#[derive(Debug, Args)]
+pub struct SubmitGitArgs {
+    /// Your active Team task.
+    #[arg(long, value_parser=crate::team::selector)]
+    work: String,
+    /// Approved integration branch name on origin (for example main).
+    #[arg(long)]
+    target: String,
+    /// Primary UTF-8 output from execution report. Its exact committed bytes go to Team.
+    #[arg(long)]
+    file: String,
+    /// Inspect the proposed submission without writing to Team or printing file content.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+fn invalid() -> Error {
+    Error::SourceConflict("Cannot confirm the current task, settled output, or Git channel. Inspect the task and its current delivery before trying again.".into())
+}
+
+fn read_git(root: &Path, args: &[&str]) -> awr_core::Result<String> {
+    let out = Command::new("git")
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(args)
+        .output()
+        .map_err(|_| invalid())?;
+    if !out.status.success() {
+        return Err(Error::InvalidInput("Check that origin is available, fetch the current target and bring your branch up to date before submitting.".into()));
+    }
+    String::from_utf8(out.stdout).map_err(|_| invalid())
+}
+
+struct Published {
+    branch: String,
+    head: String,
+    target: String,
+    base: String,
+    content: String,
+}
+
+fn advertised<'a>(refs: &'a str, name: &str) -> awr_core::Result<&'a str> {
+    let mut rows = refs
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(_, r)| *r == name);
+    let (sha, _) = rows.next().ok_or_else(|| {
+        Error::InvalidInput(
+            "Publish the current development branch to origin and check the integration branch name.".into(),
+        )
+    })?;
+    if rows.next().is_some()
+        || !matches!(sha.len(), 40 | 64)
+        || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(invalid());
+    }
+    Ok(sha)
+}
+
+fn published(root: &Path, args: &SubmitGitArgs) -> awr_core::Result<Published> {
+    if !valid_execution_path(&args.file)
+        || !valid_execution_path(&args.target)
+        || !args
+            .target
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/+@".contains(&b))
+        || !read_git(root, &["rev-parse", "--show-prefix"])?
+            .trim()
+            .is_empty()
+        || !read_git(root, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty()
+    {
+        return Err(Error::InvalidInput(
+            "Use a clean Git project root, a branch name and a project-relative output file."
+                .into(),
+        ));
+    }
+    let target = format!("refs/heads/{}", args.target);
+    let branch = read_git(root, &["symbolic-ref", "HEAD"])?.trim().to_owned();
+    if !branch.starts_with("refs/heads/") || target == branch {
+        return Err(invalid());
+    }
+    let head = read_git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
+    let refs = read_git(root, &["ls-remote", "--refs", "origin", &branch, &target])?;
+    let base = advertised(&refs, &target)?.to_owned();
+    if advertised(&refs, &branch)? != head || base == head {
+        return Err(Error::SourceConflict("Publish a distinct development commit on origin. Its exact branch tip must match HEAD.".into()));
+    }
+    read_git(root, &["merge-base", "--is-ancestor", &base, &head])?;
+    let object = format!("{head}:{}", args.file);
+    let size = read_git(root, &["cat-file", "-s", &object])?
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| invalid())?;
+    if !(1..=65536).contains(&size) {
+        return Err(Error::InvalidInput(
+            "Use the full delivery protocol for an empty, binary or large primary artifact.".into(),
+        ));
+    }
+    let content = read_git(root, &["cat-file", "blob", &object])?;
+    if content.len() != size || content.contains('\0') {
+        return Err(invalid());
+    }
+    Ok(Published {
+        branch,
+        head,
+        target,
+        base,
+        content,
+    })
+}
+
+fn measured(
+    args: &SubmitGitArgs,
+    git: &Published,
+    desc: &Value,
+    run: &Value,
+) -> awr_core::Result<(Value, String)> {
+    let connectors = desc["connectors"].as_array().ok_or_else(invalid)?;
+    let mut eligible = connectors.iter().filter(|c| {
+        c["provider"] == "local_git" && c["current_epoch"] == true && c["enabled"] == true
+    });
+    let resource = eligible
+        .next()
+        .and_then(|c| string_at(c, "/resource"))
+        .ok_or_else(invalid)?;
+    if eligible.next().is_some() || desc["connectors_truncated"] != false {
+        return Err(invalid());
+    }
+    let output = format!("{:x}", Sha256::digest(git.content.as_bytes()));
+    let payload = &run["latest_receipt"]["payload"];
+    if payload["output_digest"] != output
+        || !payload["observed_paths"]
+            .as_array()
+            .is_some_and(|paths| paths.iter().any(|p| p == &args.file))
+    {
+        return Err(Error::SourceConflict("The file does not match the reported output and paths. Check your last execution before submitting.".into()));
+    }
+    let manifest = ArtifactManifest {
+        entries: vec![ArtifactEntry {
+            artifact_id: "primary".into(),
+            sha256: output,
+            byte_length: git.content.len().to_string(),
+            locator: format!("git-blob:{}", args.file),
+        }],
+    };
+    let mut binding = desc["binding_values"].clone();
+    if !binding.is_object()
+        || binding["work_id"] != args.work
+        || binding["contract_hash"] != run["contract_hash"]
+    {
+        return Err(invalid());
+    }
+    let revision = |sha: &str| json!({"resource":resource,"format":if sha.len()==40{"git_sha1"}else{"git_sha256"},"value":sha});
+    let manifest_digest = manifest.digest().map_err(|_| invalid())?;
+    let identity = json!([
+        git.branch,
+        git.head,
+        git.target,
+        git.base,
+        manifest_digest,
+        run["execution_id"]
+    ]);
+    binding["candidate_id"] = json!(format!("git-{:x}", Sha256::digest(identity.to_string())));
+    binding["candidate_version"] = json!("1");
+    binding["manifest_digest"] = json!(manifest_digest);
+    binding["source_revision"] = revision(&git.head);
+    binding["source_fetch_ref"] = json!(git.branch);
+    binding["target"] = json!({"resource":resource,"reference":git.target,"precondition":{"kind":"exact","revision":revision(&git.base)}});
+    let binding: CandidateBinding = serde_json::from_value(binding).map_err(|_| invalid())?;
+    let digest = binding.digest().map_err(|_| invalid())?;
+    Ok((json!({"binding":binding,"manifest":manifest}), digest))
+}
+
+fn submit(client: &TeamClient, work: &mut PreparedWork, op: &str, args: Value) -> CliResult<Value> {
+    let id = format!("git-{}", Id::new());
+    let command = work.build_command(op, &id, args);
+    let result = client.command_raw(&command)?;
+    let receipt = &result["receipt"];
+    if result["ok"] == false
+        || receipt["ok"] == false
+        || receipt["request_id"] != id
+        || receipt["op"] != op
+        || receipt["work_id"] != work.work_id
+        || receipt["workstream_id"] != work.workstream_id
+        || if op == "delivery.candidate.select" {
+            receipt["protocol"] != "awr-delivery-sync-v1"
+                || receipt["source_snapshot_id"] != command["args"]["source_snapshot_id"]
+        } else {
+            receipt["contract_hash"] != work.contract_hash
+        }
+        || extract_revision(&result).is_none()
+    {
+        return Err(CliFailure::client(
+            "SubmissionUnconfirmed",
+            "Inspect the original request before continuing.",
+            json!({"request_id":id,"operation":op}),
+        ));
+    }
+    work.advance_revision(&result);
+    Ok(receipt["data"].clone())
+}
+
+pub fn run_submit_git(project: &Path, args: &SubmitGitArgs, json_output: bool) -> CliResult<()> {
+    let root = canonical_root(project);
+    let (client, _) = resolve_team_client(&root, None)?;
+    let query =
+        |op: &str| client.query_raw(&json!({"protocol_version":1,"op":op,"work_id":args.work}));
+    let snapshot = query("work.snapshot")?;
+    crate::team::output::validate("work.snapshot", &snapshot)?;
+    let data = &snapshot["data"];
+    let obs = &data["observation"];
+    let run = &obs["execution"];
+    let sid = string_at(obs, "/session/id").ok_or_else(invalid)?;
+    let claim_id = string_at(obs, "/claim/id").ok_or_else(invalid)?;
+    if run["state"] == "prepared" || run["state"] == "running" {
+        return Err(Error::RuleViolation("Your latest execution is still open. Inspect it and finish the authorized work and its report before submitting a branch.".into()).into());
+    }
+    if !obs["collaboration"]["review"].is_null() {
+        return Err(Error::RuleViolation(
+            "A review is already recorded. Inspect that review before submitting another version."
+                .into(),
+        )
+        .into());
+    }
+    if data["context_complete"] != true
+        || data["responsibility"]["current_executor_matches_client"] != true
+        || run["state"] != "succeeded"
+        || run["effects_settled"] != true
+        || run["owned_by_client"] != true
+        || run["session_id"] != sid
+        || run["claim_id"] != claim_id
+        || run["contract_matches_current"] != true
+        || run["epoch_matches_current"] != true
+        || run["recovery_blocked"] != false
+        || obs["claim"]["lease_live"] != true
+        || obs["collaboration"]["delivery_required"] != true
+    {
+        return Err(invalid().into());
+    }
+    let desc = query("delivery.submission.describe")?;
+    let current = client.query_raw(
+        &json!({"protocol_version":1,"op":"work.prepare","work_id":args.work,"session_id":sid}),
+    )?;
+    let mut work = PreparedWork::from_prepare_response(&current, &args.work, None)?;
+    let inspected = client.query_raw(&json!({
+        "protocol_version":1,"op":"claim.inspect","work_id":args.work,"session_id":sid,"claim_id":claim_id
+    }))?;
+    let claim = &inspected["data"];
+    for read in [&snapshot, &desc, &inspected] {
+        if [
+            "workstream_id",
+            "project_revision",
+            "coordinator_epoch",
+            "authority_version",
+            "source_snapshot_id",
+        ]
+        .iter()
+        .any(|k| read[*k] != current[*k])
+        {
+            return Err(invalid().into());
+        }
+    }
+    if claim["owned_by_client"] != true
+        || claim["session_id"] != sid
+        || claim["claim_id"] != claim_id
+        || claim["current_fence"] != true
+        || claim["fence"] != run["fence"]
+        || claim["lease_live"] != true
+        || claim["state"] != "active"
+        || desc["data"]["contract"] != "awr-delivery-submission-v1"
+        || work.contract_hash != run["contract_hash"]
+    {
+        return Err(invalid().into());
+    }
+    let git = published(&root, args)?;
+    let (candidate, digest) = measured(args, &git, &desc["data"], run)?;
+    let prior = &desc["data"]["stored_selection"];
+    if !prior.is_null() && (prior["binding_digest"] != digest || prior["current"] != true) {
+        return Err(Error::SourceConflict("A different version is already selected. Review the existing selection before replacing it.".into()).into());
+    }
+    if args.dry_run {
+        print_value(
+            &json!({"dry_run":true,"work":args.work,"candidate_digest":digest,"candidate":candidate}),
+            json_output,
+        );
+        return Ok(());
+    }
+    if prior.is_null() {
+        let selected = submit(
+            &client,
+            &mut work,
+            "delivery.candidate.select",
+            json!({
+                "source_snapshot_id":current["source_snapshot_id"],"session_id":sid,
+                "claim_id":claim_id,"fence":claim["fence"],"lease_version":claim["lease_version"],
+                "expected_selected_digest":null,"candidate":candidate
+            }),
+        )?;
+        if selected["candidate_digest"] != digest {
+            return Err(invalid().into());
+        }
+    }
+    let session_version = |w: &PreparedWork| -> CliResult<String> {
+        let session = inspect_session(&client, &sid, &args.work, Some(&w.workstream_id))?;
+        if session["project_revision"] != w.project_revision {
+            return Err(invalid().into());
+        }
+        Ok(
+            string_at(active_session(w, &session, &sid)?, "/session_version")
+                .ok_or_else(invalid)?,
+        )
+    };
+    let ver = session_version(&work)?;
+    let evidence = submit(
+        &client,
+        &mut work,
+        "delivery.evidence.submit",
+        json!({
+            "session_id":sid,"expected_session_version":ver,"execution_id":run["execution_id"],
+            "artifact_text":git.content,"dirty_tree":false,"input_digest":run["input_digest"],
+            "delivery_payload":{"delivery_candidate_digest":digest,"output_digest":run["latest_receipt"]["payload"]["output_digest"]}
+        }),
+    )?;
+    let evidence_id = string_at(&evidence, "/evidence_id").ok_or_else(invalid)?;
+    let ver = session_version(&work)?;
+    let review = submit(
+        &client,
+        &mut work,
+        "delivery.submit_and_request_review",
+        json!({
+            "session_id":sid,"expected_session_version":ver,"evidence_id":evidence_id
+        }),
+    )?;
+    let round = string_at(&review, "/round_id").ok_or_else(invalid)?;
+    print_value(
+        &json!({"ok":true,"work":args.work,"source_revision":git.head,"candidate_digest":digest,
+         "evidence_id":evidence_id,"review_round_id":round,"next_action":"Await independent verification and review. No merge or release was performed."}),
+        json_output,
+    );
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_tip_must_be_unique_and_exact() {
+        let sha = "1".repeat(40);
+        let refs = format!("{sha}\trefs/heads/more/main\n{sha}\trefs/heads/main\n");
+        assert_eq!(advertised(&refs, "refs/heads/main").unwrap(), sha);
+        assert!(advertised(&refs, "main").is_err());
+        assert!(advertised(&refs.repeat(2), "refs/heads/main").is_err());
+        assert!(advertised("bad\trefs/heads/main", "refs/heads/main").is_err());
+    }
+
+    #[test]
+    fn git_candidate_binds_the_declared_output_and_both_revisions() {
+        let args = SubmitGitArgs {
+            work: "w".into(),
+            target: "main".into(),
+            file: "report.md".into(),
+            dry_run: true,
+        };
+        let mut git = Published {
+            branch: "refs/heads/feature".into(),
+            head: "1".repeat(40),
+            base: "2".repeat(40),
+            target: "refs/heads/main".into(),
+            content: "the report\n".into(),
+        };
+        let channel =
+            json!({"provider":"local_git","current_epoch":true,"enabled":true,"resource":"repo"});
+        let mut desc = json!({"binding_values":{"work_id":"w","workstream_id":"main","scope_id":"main","project_id":"p","tenant_id":"t","contract_hash":"a".repeat(64),"required_checks":["local_git.manifest"]},"connectors":[channel],"connectors_truncated":false});
+        let mut run = json!({"execution_id":"execution","contract_hash":"a".repeat(64),"latest_receipt":{"payload":{"output_digest":format!("{:x}",Sha256::digest(&git.content)),"observed_paths":["report.md"]}}});
+        let (candidate, digest) = measured(&args, &git, &desc, &run).unwrap();
+        assert_eq!(
+            candidate["manifest"]["entries"][0]["locator"],
+            "git-blob:report.md"
+        );
+        assert!(!candidate.to_string().contains("the report"));
+        assert_eq!(measured(&args, &git, &desc, &run).unwrap().1, digest);
+        git.base = "3".repeat(40);
+        let changed = measured(&args, &git, &desc, &run).unwrap().1;
+        assert_ne!(digest, changed);
+        git.head = "4".repeat(40);
+        assert_ne!(changed, measured(&args, &git, &desc, &run).unwrap().1);
+        git.content.push('x');
+        assert!(measured(&args, &git, &desc, &run).is_err());
+        git.content.pop();
+        desc["connectors"] = json!([channel, channel]);
+        assert!(measured(&args, &git, &desc, &run).is_err());
+        desc["connectors"] = json!([channel]);
+        run["latest_receipt"]["payload"]["observed_paths"] = json!(["other.md"]);
+        assert!(measured(&args, &git, &desc, &run).is_err());
+    }
+}

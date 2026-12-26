@@ -37,6 +37,8 @@ pub enum TeamCommand {
     Pickup(workflow::PickupArgs),
     /// Inspect latest session version and publish a Team checkpoint in one step.
     SyncCheckpoint(workflow::SyncCheckpointArgs),
+    /// Submit a published local Git branch and its primary file for review without a PR.
+    SubmitGit(workflow::SubmitGitArgs),
     /// Register a PR and submit Team work for independent review in one step.
     SubmitDelivery(workflow::SubmitDeliveryArgs),
     /// Inspect the active review round and submit a Team review decision.
@@ -438,6 +440,7 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
         TeamCommand::SyncCheckpoint(args) => {
             return workflow::run_sync_checkpoint(project, args, json);
         }
+        TeamCommand::SubmitGit(args) => return workflow::run_submit_git(project, args, json),
         TeamCommand::SubmitDelivery(args) => {
             return workflow::run_submit_delivery(project, args, json);
         }

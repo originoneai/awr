@@ -704,9 +704,11 @@ fn valid_execution_path(path: &str) -> bool {
         && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
 }
 
+mod git_submission;
 mod pickup;
 mod report;
 mod start;
+pub use git_submission::{SubmitGitArgs, run_submit_git};
 pub use pickup::run_pickup;
 pub(super) use report::confirm_receipt as confirm_execution_report;
 pub use report::{ExecutionReportArgs, run_execution_report};
@@ -803,13 +805,106 @@ pub fn run_sync_checkpoint(
     Ok(())
 }
 
+// Registering a PR supersedes the previous active registration. Check the
+// delivery requirements before that first write, including for a preview.
+fn prepare_pr_delivery(
+    client: &TeamClient,
+    args: &SubmitDeliveryArgs,
+    head: &str,
+) -> CliResult<PreparedWork> {
+    let mut query = json!({"protocol_version":1,"op":"work.prepare","work_id":args.work,"session_id":args.session});
+    if let Some(stream) = &args.workstream {
+        query["workstream_id"] = json!(stream);
+    }
+    let current = client.query_raw(&query)?;
+    let prepared = PreparedWork::from_prepare_response(&current, &args.work, None)?;
+    let changed = || {
+        Error::SourceConflict("Could not confirm the current delivery requirements. Refresh the task before registering a pull request.".into())
+    };
+    if current["protocol_version"] != 1
+        || current["data"]["work_id"] != args.work
+        || args
+            .workstream
+            .as_ref()
+            .is_some_and(|ws| ws != &prepared.workstream_id)
+    {
+        return Err(changed().into());
+    }
+    let inspect = |op: &str, evidence: Option<&str>| -> CliResult<Value> {
+        let mut query = json!({"protocol_version":1,"op":op,"work_id":args.work,"workstream_id":prepared.workstream_id});
+        if let Some(id) = evidence {
+            query["evidence_id"] = json!(id);
+        }
+        let result = client.query_raw(&query)?;
+        if result["protocol_version"] != 1
+            || result["workstream_id"] != prepared.workstream_id
+            || result["project_revision"] != prepared.project_revision
+            || result["coordinator_epoch"] != prepared.coordinator_epoch
+        {
+            return Err(changed().into());
+        }
+        Ok(result)
+    };
+    let neutral = inspect("delivery.neutral.inspect", None)?;
+    let facts = &neutral["data"];
+    if facts["work_id"] != args.work || facts["workstream_id"] != prepared.workstream_id {
+        return Err(changed().into());
+    }
+    let required = facts["submission"]["delivery_required"]
+        .as_bool()
+        .ok_or_else(changed)?;
+    let simulated = current["data"]["published_contract"]["completion_policy"]
+        == awr_team::ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY;
+    if !required && !simulated {
+        return Ok(prepared);
+    }
+    if required {
+        let revision = &facts["candidate"]["binding"]["source_revision"];
+        let connectors = facts["connectors"].as_array().ok_or_else(changed)?;
+        let relevant = connectors.iter().filter(|c| {
+            c["enabled"] == true
+                && c["current_epoch"] == true
+                && (revision["resource"].is_null() || c["resource"] == revision["resource"])
+        });
+        if relevant.clone().any(|c| c["provider"] == "local_git")
+            && !relevant.clone().any(|c| {
+                matches!(
+                    c["provider"].as_str(),
+                    Some("github" | "gitlab" | "gitea" | "forgejo")
+                )
+            })
+        {
+            return Err(Error::RuleViolation("This task uses local Git. No pull request was registered. Use `awr team submit-git --help` to submit the published commit and its files for review.".into()).into());
+        }
+        if facts["connectors_truncated"] != false
+            || facts["selected_current"] != true
+            || (revision["format"] == "git_sha1" && revision["value"] != head)
+        {
+            return Err(Error::RuleViolation("Select the current delivery candidate for this revision and submit its files before requesting PR review. Check delivery.submission.describe for this task.".into()).into());
+        }
+    }
+    let id = args.evidence_id.as_deref().filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        Error::RuleViolation("This task requires bound evidence. Submit the actual evidence first, then use --evidence-id with the pull request.".into())
+    })?;
+    let inspected = inspect("evidence.inspect", Some(id))?;
+    let evidence = &inspected["data"]["evidence"];
+    if evidence["evidence_id"] != id
+        || evidence["work_id"] != args.work
+        || evidence["status"] != "active"
+        || evidence["contract_hash"] != prepared.contract_hash
+        || (simulated && !evidence["execution_id"].is_string())
+    {
+        return Err(Error::RuleViolation("Supply current evidence for this task and its execution before registering a pull request.".into()).into());
+    }
+    Ok(prepared)
+}
+
 pub fn run_submit_delivery(
     project: &Path,
     args: &SubmitDeliveryArgs,
     json_output: bool,
 ) -> CliResult<()> {
     let root = canonical_root(project);
-    let workstream = &args.workstream;
     let (client, _) = resolve_team_client(&root, args.remote.as_deref())?;
 
     let parsed_pr = parse_pr_url(&args.pr_url);
@@ -852,12 +947,7 @@ pub fn run_submit_delivery(
         .unwrap_or("Ready for independent review");
     let observed_at = rfc3339_now_utc();
 
-    let mut prepared = PreparedWork::fetch(
-        &client,
-        &args.work,
-        workstream.as_deref(),
-        Some(&args.session),
-    )?;
+    let mut prepared = prepare_pr_delivery(&client, args, &head_sha)?;
     let mut session_version = fetch_session_version(
         &client,
         &args.work,
@@ -2403,6 +2493,7 @@ mod tests {
     mod execution_start;
 
     mod execution_report;
+    mod git_submission_test;
 
     fn responsibility(relation: &str) -> Value {
         let mut r = json!({"relation":relation, "version":"4","member_person_id":"alice",
@@ -2819,17 +2910,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn submit_delivery_registers_pr_submits_evidence_and_requests_review() {
-        let (mcp_url, server) = spawn_mock_team(vec![
-            prepare_response("W-2", "60", Some("2")),
-            session_inspect_response("SES-2", "3", "60"),
-            r#"{"replayed":false,"receipt":{"committed_project_revision":"61","data":{"delivery_id":"DLV-1"}}}"#.into(),
-            r#"{"replayed":false,"receipt":{"committed_project_revision":"62","data":{"evidence_id":"EV-99"}}}"#.into(),
-            r#"{"replayed":false,"receipt":{"committed_project_revision":"63","data":{"round_id":"RND-1","state":"open"}}}"#.into(),
-        ]);
-        let dir = setup_bound_project(&mcp_url);
-        let args = SubmitDeliveryArgs {
+    fn pr_args() -> SubmitDeliveryArgs {
+        SubmitDeliveryArgs {
             work: "W-2".into(),
             session: "SES-2".into(),
             pr_url: "https://github.com/originoneai/awr/pull/790".into(),
@@ -2842,37 +2924,168 @@ mod tests {
             request_id: Some("req-del".into()),
             remote: None,
             dry_run: false,
-        };
+        }
+    }
+
+    fn delivery_read(data: Value) -> Value {
+        json!({"protocol_version":1,"project_revision":"60","coordinator_epoch":"epoch-1","workstream_id":WS_ID,"data":data})
+    }
+
+    fn pr_route(provider: Option<&str>) -> Value {
+        delivery_read(json!({"work_id":"W-2","workstream_id":WS_ID,
+            "submission":{"delivery_required":provider.is_some()},
+            "connectors":provider.map(|name| vec![json!({"provider":name,"current_epoch":true,"enabled":true,"resource":"repo"})]).unwrap_or_default(),
+            "connectors_truncated":false,"selected_current":provider.is_some(),
+            "candidate":provider.map(|_|json!({"binding":{"source_revision":{"resource":"repo","format":"git_sha1","value":HEAD_SHA}}}))}))
+    }
+
+    #[test]
+    fn submit_delivery_rejects_local_git_and_ambiguous_reads_before_any_write() {
+        for case in [
+            "local",
+            "preview",
+            "with_evidence",
+            "stale",
+            "missing",
+            "unbound_summary",
+        ] {
+            let mut args = pr_args();
+            args.dry_run = case == "preview";
+            if case == "with_evidence" {
+                args.evidence_id = Some("EV-99".into());
+            }
+            let mut route = pr_route(Some(if case == "unbound_summary" {
+                "github"
+            } else {
+                "local_git"
+            }));
+            if case == "local" {
+                route["data"]["candidate"] = Value::Null;
+                route["data"]["selected_current"] = json!(false);
+            }
+            if case == "stale" {
+                route["project_revision"] = json!("61");
+            }
+            if case == "missing" {
+                route["data"]["submission"] = Value::Null;
+            }
+            let (url, handle) = spawn_mock_team(vec![
+                prepare_response("W-2", "60", Some("2")),
+                route.to_string(),
+            ]);
+            let root = setup_bound_project(&url);
+            let failure = run_submit_delivery(&root, &args, true).unwrap_err();
+            if matches!(case, "local" | "preview" | "with_evidence") {
+                assert!(
+                    matches!(failure,CliFailure::Local(Error::RuleViolation(ref note)) if note.contains("submit-git"))
+                );
+            } else {
+                assert!(matches!(
+                    failure,
+                    CliFailure::Local(Error::RuleViolation(_) | Error::SourceConflict(_))
+                ));
+            }
+            let reads = handle.join().unwrap();
+            assert_eq!(reads[0]["op"], "work.prepare");
+            assert_eq!(reads[1]["op"], "delivery.neutral.inspect");
+            assert!(reads[1].get("session_id").is_none());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn submit_delivery_requires_execution_evidence_for_simulated_members() {
+        let mut current: Value =
+            serde_json::from_str(&prepare_response("W-2", "60", Some("2"))).unwrap();
+        current["data"]["published_contract"] = json!({
+            "completion_policy": awr_team::ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY
+        });
+        let (url, handle) = spawn_mock_team(vec![current.to_string(), pr_route(None).to_string()]);
+        let root = setup_bound_project(&url);
+        let failure = run_submit_delivery(&root, &pr_args(), true).unwrap_err();
+        assert!(
+            matches!(failure, CliFailure::Local(Error::RuleViolation(note)) if note.contains("--evidence-id"))
+        );
+        assert_eq!(handle.join().unwrap().len(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn submit_delivery_keeps_hosted_pr_with_existing_evidence() {
+        let mut args = pr_args();
+        args.evidence_id = Some("EV-99".into());
+        let mut route = pr_route(Some("github"));
+        route["data"]["connectors"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+            "provider":"local_git","enabled":true,"current_epoch":true,"resource":"other"}));
+        let evidence = delivery_read(
+            json!({"evidence":{"work_id":"W-2","contract_hash":CONTRACT_HASH,
+            "evidence_id":"EV-99","status":"active"}}),
+        );
+        let (url, handle) = spawn_mock_team(vec![
+            prepare_response("W-2", "60", Some("2")),
+            route.to_string(),
+            evidence.to_string(),
+            session_inspect_response("SES-2", "3", "60"),
+            r#"{"receipt":{"committed_project_revision":"61","data":{"delivery_id":"PR-1"}}}"#.into(),
+            r#"{"receipt":{"committed_project_revision":"62","data":{"round_id":"round","state":"open"}}}"#.into(),
+        ]);
+        let root = setup_bound_project(&url);
+        run_submit_delivery(&root, &args, true).unwrap();
+        let sent = handle.join().unwrap();
+        assert_eq!(sent[2]["op"], "evidence.inspect");
+        assert_eq!(sent[2]["evidence_id"], "EV-99");
+        assert_eq!(sent[4]["op"], "delivery.register_pr");
+        assert_eq!(sent[5]["op"], "delivery.submit_and_request_review");
+        assert_eq!(sent[5]["args"]["evidence_id"], "EV-99");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn submit_delivery_registers_pr_submits_evidence_and_requests_review() {
+        let (mcp_url, server) = spawn_mock_team(vec![
+            prepare_response("W-2", "60", Some("2")),
+            pr_route(None).to_string(),
+            session_inspect_response("SES-2", "3", "60"),
+            r#"{"replayed":false,"receipt":{"committed_project_revision":"61","data":{"delivery_id":"DLV-1"}}}"#.into(),
+            r#"{"replayed":false,"receipt":{"committed_project_revision":"62","data":{"evidence_id":"EV-99"}}}"#.into(),
+            r#"{"replayed":false,"receipt":{"committed_project_revision":"63","data":{"round_id":"RND-1","state":"open"}}}"#.into(),
+        ]);
+        let dir = setup_bound_project(&mcp_url);
+        let args = pr_args();
         run_submit_delivery(&dir, &args, true).unwrap();
         let reqs = server.join().unwrap();
-        assert_eq!(reqs.len(), 5);
+        assert_eq!(reqs.len(), 6);
         assert_eq!(reqs[0]["op"], "work.prepare");
-        assert_eq!(reqs[1]["op"], "session.inspect");
+        assert_eq!(reqs[1]["op"], "delivery.neutral.inspect");
+        assert_eq!(reqs[2]["op"], "session.inspect");
 
-        assert_valid_envelope(&reqs[2], "delivery.register_pr", "W-2");
-        assert_eq!(reqs[2]["args"]["repository"], "originoneai/awr");
-        assert_eq!(reqs[2]["args"]["pr_number"], 790);
-        assert_eq!(reqs[2]["args"]["head_sha"], HEAD_SHA);
+        assert_valid_envelope(&reqs[3], "delivery.register_pr", "W-2");
+        assert_eq!(reqs[3]["args"]["repository"], "originoneai/awr");
+        assert_eq!(reqs[3]["args"]["pr_number"], 790);
+        assert_eq!(reqs[3]["args"]["head_sha"], HEAD_SHA);
         assert_eq!(
-            reqs[2]["args"]["fact_source"],
+            reqs[3]["args"]["fact_source"],
             "operator_recorded_observation"
         );
-        assert_eq!(reqs[2]["args"]["expected_session_version"], "3");
+        assert_eq!(reqs[3]["args"]["expected_session_version"], "3");
 
-        assert_valid_envelope(&reqs[3], "evidence.submit", "W-2");
-        assert_eq!(reqs[3]["expected_project_revision"], "61");
-        assert_eq!(reqs[3]["args"]["dirty_tree"], false);
+        assert_valid_envelope(&reqs[4], "evidence.submit", "W-2");
+        assert_eq!(reqs[4]["expected_project_revision"], "61");
+        assert_eq!(reqs[4]["args"]["dirty_tree"], false);
         assert!(
-            reqs[3]["args"]["artifact_text"]
+            reqs[4]["args"]["artifact_text"]
                 .as_str()
                 .unwrap()
                 .contains("originoneai/awr#790")
         );
 
-        assert_valid_envelope(&reqs[4], "delivery.submit_and_request_review", "W-2");
-        assert_eq!(reqs[4]["expected_project_revision"], "62");
-        assert_eq!(reqs[4]["args"]["evidence_id"], "EV-99");
-        assert_eq!(reqs[4]["args"]["expected_session_version"], "3");
+        assert_valid_envelope(&reqs[5], "delivery.submit_and_request_review", "W-2");
+        assert_eq!(reqs[5]["expected_project_revision"], "62");
+        assert_eq!(reqs[5]["args"]["evidence_id"], "EV-99");
+        assert_eq!(reqs[5]["args"]["expected_session_version"], "3");
 
         let _ = fs::remove_dir_all(&dir);
     }

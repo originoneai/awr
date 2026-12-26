@@ -128,6 +128,33 @@ truthfully. If the outcome is unknown, report `unknown` and follow the
 recovery instructions. An execution report does not approve or merge work.
 See [execution settlement](team-execution-settlement.md) for the full policy.
 
+## Submit a published branch without a pull request
+
+For a Team task with a single active local Git connector, finish and report
+your local execution first. Publish the development branch to the project's
+authorized `origin` separately. From a clean checkout, name the agreed target
+branch and the primary file from that execution.
+
+```sh
+awr team submit-git --work WORK --target main --file src/result.txt --dry-run
+awr team submit-git --work WORK --target main --file src/result.txt
+```
+
+The preview reads Team and Git references. It prints the proposed binding and
+manifest without sending file contents. The second command selects the exact
+commit, sends the named UTF-8 file as evidence and requests independent review.
+Use a nonempty file up to 64 KiB whose SHA-256 matches the reported output.
+Use the full delivery protocol for multiple manifest entries or binary content.
+The command checks that the published tip matches HEAD and contains the
+current target. It never pushes, merges or grants approval. The independent
+connector must still verify the commit. After an interruption, inspect the
+current submission before retrying. A different selection or existing review
+requires a deliberate decision.
+
+Use `submit-delivery` only for a real hosted pull request. A local branch is
+not a pull request. A registered URL is a reported observation and cannot
+establish successful verification, approval, or integration.
+
 ## Individual reads
 
 For the following commands, omit `--remote NAME` to use the project binding.
