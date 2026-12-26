@@ -733,11 +733,13 @@ pub(super) fn select(data: &Value, context_complete: bool, owns_session: bool) -
             "Stop effects. Expired leases cannot be renewed or resume an old run. Inspect the latest execution receipt and settle pending effects with an authorized operator before work.prepare, a fresh claim and a new execution.start.",
             "reconciliation or new claim",
         )
-    } else if data["pr_deliveries"].as_array().is_some_and(|items| {
-        items
-            .iter()
-            .any(|p| p["state"] == "active" && p["contract_matches_current"] == true)
-    }) {
+    } else if !matches!(execution["state"].as_str(), Some("prepared" | "running"))
+        && data["pr_deliveries"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|p| p["state"] == "active" && p["contract_matches_current"] == true)
+        })
+    {
         (
             "inspect_delivery",
             "a current PR is already registered",
@@ -1586,6 +1588,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prior_pr_does_not_hide_current_execution_or_renewal() {
+        let mut data = owned();
+        data["pr_deliveries"] = json!([{"state":"active","contract_matches_current":true}]);
+        data["execution"] = json!({"state":"prepared","owned_by_client":true,
+            "lease_live":true,"contract_matches_current":true,"epoch_matches_current":true,"cancel_requested":false});
+        assert_eq!(select(&data, true, true)["code"], "start_execution");
+        data["execution"]["state"] = json!("running");
+        assert_eq!(select(&data, true, true)["code"], "report_at_boundary");
+        data["claim"]["expires_at_unix_ms"] = json!(1000);
+        assert_eq!(select(&data, true, true)["code"], "renew_claim");
     }
 
     #[test]

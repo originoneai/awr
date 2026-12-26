@@ -161,7 +161,13 @@ fn plan(client: &TeamClient, args: &ExecutionStartArgs, session: Option<&str>) -
     } else {
         "execution.prepare"
     };
+    // Older coordinators also surface an earlier PR while a later run
+    // is prepared. The original local receipt and live admission remain required.
+    let prior_pr = prepared
+        && guidance["code"] == "inspect_delivery"
+        && guidance["action"]["op"] == "delivery.inspect";
     if guidance["action"]["op"] != op
+        && !prior_pr
         && !(settled
             && ((guidance["code"] == "report_at_boundary"
                 && guidance["action"]["op"] == "session.checkpoint")

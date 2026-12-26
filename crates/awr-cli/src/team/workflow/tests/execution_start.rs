@@ -91,6 +91,10 @@ fn starts_with_current_versions_after_preparation_and_after_settled_work() {
         }
         replies.push(receipt(false));
         replies.extend(reads(true));
+        if another {
+            replies[6]["data"]["guidance"] =
+                json!({"code":"inspect_delivery","action":{"op":"delivery.inspect"}});
+        }
         replies.push(receipt(true));
         let (root, handle) = serve(replies);
         run_execution_start(&root, &args(), true).unwrap();
