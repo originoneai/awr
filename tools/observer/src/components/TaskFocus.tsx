@@ -13,6 +13,7 @@ import { CircleHelpIcon, ClockIcon, InfoIcon } from './icons/prototype-icons';
 export interface TaskFocusFacts {
   status: DerivedTaskStatus;
   awaitingProgress: boolean;
+  unstarted?: boolean;
   integrationRejection?: string | null;
   waits: DerivedWait[];
   unavailable: boolean;
@@ -187,10 +188,19 @@ export function TaskFocus({ facts, input, snapshot, project }: {
   const primary = items[0];
   const attention = closed || unavailable ? null : followUp(snapshot.observation?.execution_health);
   const pickedUp = facts.awaitingProgress && !unavailable && !closed && !primary && status === 'unknown';
+  const responsibility = snapshot.observation?.responsibility;
+  const pending = asObject(responsibility?.pending);
+  const name = typeof responsibility?.pending_name === 'string' ? responsibility.pending_name.trim() : '';
+  const awaiting = status === 'ready' && facts.unstarted && responsibility?.current_executor === null
+    && (responsibility.relation === 'assigned_to_me' || responsibility.relation === 'assigned_to_other')
+    && pending?.kind === 'no_acceptor' && pending.detail === 'awaiting_task_assignment_acceptance'
+    && typeof pending.person_id === 'string'
+    && pending.person_id.trim() !== '' && name !== pending.person_id && readsAsName(name);
   const rejection = closed || unavailable ? null : facts.integrationRejection;
   const label = unavailable || closed ? t('plan.detail.focus.unavailable')
     : rejection ? rejection
     : attention && !primary && !returned ? t(`followUp.${attention}`)
+    : awaiting ? t('plan.detail.focus.awaitingPickup', { who: name })
     : pickedUp ? t('display.pickup.meaning')
     : status === 'unknown' ? t('plan.detail.focus.unknown')
     : status === 'claimed' ? t('plan.detail.focus.unverified')

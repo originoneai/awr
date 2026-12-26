@@ -260,6 +260,43 @@ afterEach(async () => {
 });
 
 describe('WorkPlanPage (AWR-PPO-042)', () => {
+  it.each(['zh-CN', 'en-US'])('directs only current waits with unsuitable next steps to the details in %s', async (language) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    const model = makeRichModel();
+    model.input.dependencies = { coverage: 'complete', items: [] };
+    model.input.reviewRounds = { coverage: 'complete', items: [] };
+    const invalid = 'Restart with PORT=4601';
+    const long = 'Ask the supplier for a revised date and confirm the remaining quantities with the warehouse.';
+    const brief = 'Confirm the delivery date';
+    const details = i18n.t('projectMaps.moreDetails');
+    const hidden = i18n.t('workPlan.nextStepUnavailable');
+    const cases = [
+      { nextAction: invalid, expected: details },
+      { nextAction: 'Check http://localhost:4601/stock before delivery', expected: details },
+      { nextAction: long, expected: details },
+      { nextAction: brief, expected: brief },
+      { nextAction: invalid, stale: true, expected: hidden },
+      { nextAction: invalid, reason: 'reported_dependency', expected: hidden },
+      { nextAction: invalid, due: true, expected: i18n.t('followUp.wait_review_due') },
+    ];
+    const tasks = model.input.tasks.items!.map((task, index) => ({
+      ...task, started: true, runtimeState: 'claimed', phase: 'waiting_dependency', integrated: false,
+      submittedResultAtUnixMs: null, verifiedAtUnixMs: null,
+      report: { completed: false, stale: cases[index].stale, reportedAtUnixMs: NOW - 1000, nextAction: cases[index].nextAction },
+      executionHealth: {
+        state: 'waiting', reason: cases[index].reason ?? 'structured_wait',
+        needs_attention: Boolean(cases[index].due), wait_review_due: Boolean(cases[index].due), wait_since_unix_ms: NOW - DAY,
+      },
+    }));
+    model.input.tasks.items = tasks;
+    setupPlan({ model });
+    for (const [index, task] of tasks.entries()) {
+      const next = await screen.findByTestId(`plan-next-${task.id}`);
+      expect(next.textContent).toBe(cases[index].expected);
+      expect(next.outerHTML).not.toMatch(/localhost|PORT|4601|structured_wait/);
+    }
+  });
+
   it.each(['zh-CN', 'en-US'] as const)('replaces the previous next step with a pending progress report in %s', async (language) => {
     await act(async () => { await i18n.changeLanguage(language); });
     const model = makeRichModel();

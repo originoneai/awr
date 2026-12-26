@@ -30,6 +30,7 @@ import {
   readableNarrative,
   workLabel,
 } from '../core/observation';
+import { readableReportLabel } from '../core/observation/readable';
 import type { OverviewPart } from '../core/overview';
 import { humanText } from '../i18n/human-language';
 import { isAuthError } from '../lib/api';
@@ -55,6 +56,15 @@ const FAILED_FRESHNESS: TeamFreshness = {
 
 function partNames(parts: readonly OverviewPart[], t: TFunction): string {
   return parts.map((part) => t(`workbench.home.coverageParts.${part}`)).join(t('common.listSeparator'));
+}
+
+function planNextStep(task: WorkPlanTaskRow, t: TFunction, language: string) {
+  if (task.attention) return t(`followUp.${task.attention}`);
+  if (!task.nextStep) return null;
+  if (!task.structuredWait) return readableNarrative(task.nextStep, language) ?? t('workPlan.nextStepUnavailable');
+  // Keep a short, self-contained instruction intact. The detail page has the actual wait.
+  const brief = readableReportLabel(task.nextStep, language);
+  return brief && Array.from(brief).length <= 80 ? brief : t('projectMaps.moreDetails');
 }
 
 function formatPendingBreakdownDetail(
@@ -314,9 +324,7 @@ export function WorkPlanPage({ project }: { project: string }) {
           ? t(task.outcome === 'recorded' ? 'goals.recorded'
             : task.outcome === 'integration-rejected' ? 'acceptance.statusIntegrationRejected' : 'acceptance.currentApproval')
           : undefined;
-        const nextText = pending ?? (task.attention ? t(`followUp.${task.attention}`) : task.nextStep
-          ? readableNarrative(task.nextStep, language) ?? t('workPlan.nextStepUnavailable')
-          : null);
+        const nextText = pending ?? planNextStep(task, t, language);
 
         const cells = [
           <div className="work-plan-task">

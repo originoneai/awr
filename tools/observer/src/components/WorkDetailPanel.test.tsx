@@ -6,6 +6,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import i18n from '../i18n';
+import { humanText } from '../i18n/human-language';
 import { defaultVisibleText, findForbiddenVisibleText } from '../lib/human-language-guard';
 import { createAppQueryClient } from '../lib/queries';
 import { RevocationProvider } from '../lib/revocation';
@@ -214,6 +215,54 @@ describe('task delivery evidence', () => {
 });
 
 describe('WorkDetailPanel structured waits, acceptance evidence, and lessons', () => {
+  it.each([
+    { language: 'zh-CN', action: 'Check http://localhost:4601/stock for the delivery dates', show: false },
+    { language: 'en-US', action: 'Check http://localhost:4601/stock for the delivery dates', show: false },
+    { language: 'zh-CN', action: '先整理尚未发货的清单', show: true },
+    { language: 'en-US', action: 'Prepare the list of outstanding shipments', show: true },
+    { language: 'en-US', action: 'Confirm the revised delivery dates', show: false },
+    { language: 'zh-CN', action: 'The carrier updates its estimate', show: false },
+  ])('shows independent results and actions beside the current wait in $language ($action)', async ({ language, action, show }) => {
+    await i18n.changeLanguage(language);
+    const completed = 'The warehouse totals now match the shipment ledger';
+    const request = 'Confirm the revised delivery dates';
+    const report = { checkpoint_id: 'private-checkpoint', contract_matches_current: true, reported_at_unix_ms: 1793534400000 };
+    const observation = {
+      progress: {
+        ...report, phase: 'waiting_dependency', stale: false,
+        summary: 'Do not extract this sentence. payload={"code":"private-code"}',
+        completed: ['payload={"value":"private-code"}', completed],
+        next_action: action,
+      },
+      structured_waits: {
+        ...report, status: 'provided', grants_authority: false, provenance: 'caller_declared',
+        items: [{
+          waiting_on: { kind: 'group', name: 'Shipping team' }, what: request,
+          since_unix_ms: 1793530000000, release_condition: 'The carrier updates its estimate',
+        }],
+      },
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('/api/team/activity')) return json({ ok: true, data: { items: [] } });
+      const { query } = JSON.parse(String(init?.body));
+      const data = query.op === 'work.snapshot' ? { work_id: WORK.key, observation } : { items: [] };
+      return json({ ok: true, result: { data }, freshness: FRESHNESS });
+    }));
+    const { container } = render(
+      <QueryClientProvider client={createAppQueryClient({ retry: false })}><RevocationProvider><MemoryRouter>
+        <WorkDetailPanel project="P-001" work={WORK} reviewRoundId={null} />
+      </MemoryRouter></RevocationProvider></QueryClientProvider>,
+    );
+    expect((await screen.findByTestId('work-structured-waits')).textContent).toContain(request);
+    expect(container.querySelector('.work-detail-update [data-reporter-text]')?.textContent).toBe(completed);
+    expect(container.innerHTML).not.toMatch(/private-|payload|Do not extract|localhost|related record|相关记录/);
+    expect(container.querySelector('.work-detail-update')?.textContent?.includes(action)).toBe(show);
+    await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
+    expect((await screen.findByTestId('progress-report-summary')).textContent).toBe(humanText('reportedContentUnavailable', language));
+    expect(container.textContent).toContain(completed);
+    expect(container.innerHTML).not.toMatch(/private-|payload|Do not extract|localhost/);
+  });
+
   it('renders structured waits, acceptance evidence, and loads lessons on tab click in natural language', async () => {
     const user = userEvent.setup();
     const calls: string[] = [];

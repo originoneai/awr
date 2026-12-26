@@ -74,6 +74,7 @@ export interface WorkPlanTaskRow {
   ownerName: string | null;
   ownerId: string | null;
   nextStep: string | null;
+  structuredWait: boolean;
   highlighted: boolean;
   attention: ReturnType<typeof followUp>;
 }
@@ -421,6 +422,9 @@ export function deriveWorkPlan({
       ...(restricted && !task ? { ownerId: null, ownerName: null } : rowOwner(task, source, modelNewer, work)),
       nextStep: !task || settled || reviewed || source?.runtimeState === 'completed'
         || awaitingProgressReport(task.executionHealth) ? null : cleanText(next),
+      structuredWait: status === 'waiting' && task?.executionHealth?.state === 'waiting'
+        && task.executionHealth.reason === 'structured_wait' && !legacyAction
+        && report?.completed === false && !report.stale,
     };
   }
 
