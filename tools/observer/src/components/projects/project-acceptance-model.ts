@@ -1,4 +1,5 @@
 import { deriveOwner, readsAsName } from '../../core/observation/owner';
+import { requirementSupport } from '../../lib/delivery';
 import { at } from '../../lib/json';
 import type { CountDetails, OverviewMember, OverviewReviewRound } from '../../core/overview';
 import type {
@@ -75,6 +76,7 @@ export interface AcceptanceOutcomeRow {
   hasClosureRecord: boolean;
   version: AcceptanceVersion;
   checks: AcceptanceCheckItem[];
+  verificationStatus?: string;
   latestReview: AcceptanceLatestReview;
   integration: AcceptanceIntegrationStatus;
   highlighted: boolean;
@@ -96,6 +98,7 @@ export interface ProjectAcceptanceCoverage {
 
 export type MissingRequirementReason =
   | 'check_failed'
+  | 'review_unconfirmed'
   | 'review_rejected'
   | 'review_open'
   | 'unverified'
@@ -499,67 +502,23 @@ export function deriveProjectAcceptance({
     const integration = deriveIntegration(snapshot);
 
     const checks = deriveChecks(snapshot);
-    const hasFailedCheck = checks.some((check) => check.outcome === 'failed');
     const evidence = snapshot.acceptance_evidence;
-    if (evidence?.status === 'provided' && Array.isArray(evidence.items) && evidence.items.length > 0) {
-      for (const item of evidence.items) {
-        const criterionText = cleanText(item.criterion);
-        if (!criterionText) continue;
-        const supported = evidence.candidate_current === true
-          && evidence.review_current_candidate === true
-          && evidence.review_state === 'approved'
-          && !evidence.facts_truncated
-          && item.status === 'supported';
-        if (supported) {
-          verifiedRequirements.push({
-            workKey: work.key,
-            workTitle: work.title,
-            criterion: criterionText,
-            status: 'verified',
-            reason: 'approved',
-          });
-        } else {
-          missingRequirements.push({
-            workKey: work.key,
-            workTitle: work.title,
-            criterion: criterionText,
-            status: 'missing',
-            reason: item.status === 'failed'
-              ? 'check_failed'
-              : reviewState === 'rejected'
-                ? 'review_rejected'
-                : reviewState === 'open'
-                  ? 'review_open'
-                  : 'unverified',
-          });
-        }
-      }
-    } else if (contractCriteria.length > 0) {
-      const criteriaVerified = reviewState === 'approved' && !hasFailedCheck && !orderingIncomparable;
-      for (const criterion of contractCriteria) {
-        if (criteriaVerified) {
-          verifiedRequirements.push({
-            workKey: work.key,
-            workTitle: work.title,
-            criterion,
-            status: 'verified',
-            reason: 'approved',
-          });
-        } else {
-          missingRequirements.push({
-            workKey: work.key,
-            workTitle: work.title,
-            criterion,
-            status: 'missing',
-            reason: hasFailedCheck
-              ? 'check_failed'
-              : reviewState === 'rejected'
-                ? 'review_rejected'
-                : reviewState === 'open'
-                  ? 'review_open'
-                  : 'unverified',
-          });
-        }
+    const items = evidence?.status === 'provided' ? evidence.items ?? [] : [];
+    const byCriterion = new Map(items.map((item) => [item.criterion.trim(), item]));
+    const canConfirm = !orderingIncomparable && !restricted && roundsStatus !== 'failed'
+      && reviewState === 'approved' && snapshot.work_id === work.key && snapshot.contract_hash === work.contract_hash;
+    // A completed task or review does not attribute any checks to its individual requirements.
+    for (const criterion of contractCriteria) {
+      const item = byCriterion.get(criterion);
+      const row = { workKey: work.key, workTitle: work.title, criterion };
+      const support = canConfirm && item ? requirementSupport(snapshot, item) : 'unverified';
+      if (support === 'verified') {
+        verifiedRequirements.push({ ...row, status: 'verified', reason: 'approved' });
+      } else {
+        const reason = item?.reason === 'bound_check_failed' ? 'check_failed'
+          : reviewState === 'rejected' ? 'review_rejected'
+            : reviewState === 'open' ? 'review_open' : support;
+        missingRequirements.push({ ...row, status: 'missing', reason });
       }
     }
 
@@ -571,6 +530,7 @@ export function deriveProjectAcceptance({
       hasClosureRecord: Boolean(cleanText(snapshot.observation?.runtime?.selected_completion_id)),
       version: deriveVersion(snapshot),
       checks,
+      verificationStatus: (snapshot.observation?.five_facts ?? snapshot.five_facts)?.verified?.status,
       latestReview: {
         roundId: currentRoundId ?? cleanText(latestRound?.round_id),
         roundIndex,

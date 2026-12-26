@@ -19,7 +19,7 @@ function json(payload: unknown) {
   });
 }
 
-function stubAcceptanceWithLessons() {
+function stubAcceptanceWithLessons(unbound = false, satisfied = false) {
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes('/api/team/projects')) {
@@ -77,13 +77,20 @@ function stubAcceptanceWithLessons() {
                   facts_truncated: false,
                   items: [{ criterion: 'Query latency stays under 200 ms', status: 'supported', reason: 'bound_checks_passed_and_review_approved', bound_checks: ['bench'], checks: [{ check: 'bench', outcome: 'passed' }], examples_count: 1, positive_examples: 1, negative_examples: 0 }],
                 },
+                ...(unbound ? { acceptance_evidence: { status: 'not_provided', basis: 'contract_examples_absent', items: null } } : {}),
                 observation: {
                   runtime: { state: 'completed', selected_completion_id: 'comp-ok' },
+                  ...(unbound ? { five_facts: {
+                    verified: satisfied ? { status: 'satisfied', runs: [{ check: 'bench', outcome: 'passed', run_id: 'named' }] }
+                      : { status: 'missing', missing_required_checks: ['bench'],
+                      runs: [{ check: 'bench', outcome: 'passed', run_id: 'receipt', summary_only: true }] },
+                    approved: { status: 'simulated_only' },
+                  } } : {}),
                   collaboration: {
                     delivery_required: false,
                     candidate: { current: true, selection_version: '2' },
                     review: { id: 'r-ok', state: 'approved', current_candidate: true },
-                    verification: [{ check: 'Latency check', outcome: 'passed' }],
+                    verification: unbound ? [] : [{ check: 'Latency check', outcome: 'passed' }],
                   },
                 },
               },
@@ -110,7 +117,8 @@ function stubAcceptanceWithLessons() {
           result: {
             data: {
               work_id: query.work_id,
-              items: [{ round_id: 'r-ok', round_index: 1, state: 'approved', readable: true, contract_matches_current: true }],
+              items: [{ round_id: 'r-ok', round_index: 1, state: 'approved', readable: true, contract_matches_current: true,
+                reviewer_role: 'simulated_member_reviewer' }],
             },
           },
           freshness: FRESHNESS,
@@ -153,6 +161,32 @@ afterEach(async () => {
 });
 
 describe('ProjectAcceptance verification summary and applied lessons', () => {
+  it.each(['zh-CN', 'en-US'])('keeps an approved task and its unbound requirement out of verified results in %s', async (language) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    stubAcceptanceWithLessons(true);
+    const { container } = renderApp('/projects/demo?tab=acceptance');
+    const verified = await screen.findByTestId('acceptance-verified-requirements');
+    expect(verified.querySelector('.acceptance-req-count')?.textContent).toBe('0');
+    expect(verified.textContent).not.toMatch(/Query latency|Order query cache/);
+    const missing = screen.getByTestId('acceptance-missing-requirements');
+    expect(missing.textContent).toContain('Query latency stays under 200 ms');
+    expect(missing.textContent).toContain(i18n.t('projectAcceptance.requirementsSummary.reasons.unverified'));
+    expect(screen.getByTestId('acceptance-work-W-OK').textContent).toContain(i18n.t('outcomeReviews.roles.simulated_member_reviewer'));
+    expect(screen.getByTestId('acceptance-work-W-OK').textContent).toContain(i18n.t('acceptance.fiveFacts.statusVerificationMissing'));
+    expect(container.textContent).not.toMatch(/summary_only|simulated_only|contract_examples_absent/);
+  });
+
+  it.each(['zh-CN', 'en-US'])('shows a task-wide check result without attributing runs to unbound requirements in %s', async (language) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    stubAcceptanceWithLessons(true, true);
+    renderApp('/projects/demo?tab=acceptance');
+    const row = await screen.findByTestId('acceptance-work-W-OK');
+    expect(row.textContent).toContain(i18n.t('projectAcceptance.taskChecksPassed'));
+    expect(row.textContent).not.toContain(i18n.t('projectAcceptance.noChecks'));
+    expect(screen.getByTestId('acceptance-verified-requirements').querySelector('.acceptance-req-count')?.textContent).toBe('0');
+    expect(screen.getByTestId('acceptance-missing-requirements').textContent).toContain('Query latency stays under 200 ms');
+  });
+
   it.each(['zh-CN', 'en-US'] as const)(
     'shows verified requirements, missing requirements, and applied lessons without personal rankings in %s',
     async (language) => {

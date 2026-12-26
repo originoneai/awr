@@ -184,6 +184,9 @@ pub enum VerifiedFactStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationRunSummary {
     pub check: String,
+    /// The check label describes a report, not an individually attributed check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary_only: bool,
     pub run_id: String,
     pub outcome: String,
     pub input_digest: Option<String>,
@@ -2143,21 +2146,53 @@ fn record_latest_outcome(
         .record(candidate);
 }
 
+fn named_check(payload: &Value) -> Option<&str> {
+    payload
+        .get("check")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Describe the submitted names only. Verification is computed separately over
+/// all current evidence, including failures, revocations and superseded runs.
+pub(crate) fn verification_reporting(payload: &Value, required: &[String], field: &str) -> Value {
+    let expected: BTreeSet<&str> = required.iter().map(String::as_str).collect();
+    let mut names = named_check(payload)
+        .into_iter()
+        .chain(check_names(payload, "verified_checks"))
+        .peekable();
+    let scope = if names.peek().is_none() {
+        "summary_only"
+    } else if names.any(|name| expected.contains(name)) {
+        "named"
+    } else {
+        "unmatched"
+    };
+    json!({
+        "scope": scope,
+        "unrecognized_checks_field": payload.get("checks").is_some(),
+        "next_action": format!("Scope compares names to the work contract only. Read completion.inspect data.five_facts.verified for actual coverage including candidate checks. Neither a summary label nor {field}.checks covers named requirements. Use {field}.check for one exact name or {field}.verified_checks for checks actually passed. Keep the same execution, input and result binding. For later failures on successful execution, submit {field}.failed_checks with exact names and omit {field}.passed.")
+    })
+}
+
+fn check_names<'a>(payload: &'a Value, array_field: &str) -> impl Iterator<Item = &'a str> {
+    payload
+        .get(array_field)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn extract_check_names(payload: &Value, array_field: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    if let Some(checks) = payload.get(array_field).and_then(Value::as_array) {
-        for name in checks
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !names.iter().any(|existing| existing == name) {
-                names.push(name.to_owned());
-            }
-        }
-    }
-    names
+    let mut seen = BTreeSet::new();
+    check_names(payload, array_field)
+        .filter(|name| seen.insert(*name))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Extract failed check names from `payload["failed_checks"]`, supporting both
@@ -2748,6 +2783,7 @@ async fn project_verified_detailed(
                 }
                 runs.push(VerificationRunSummary {
                     check: run.check.clone(),
+                    summary_only: false,
                     run_id: run.run_id.clone(),
                     outcome: outcome.to_owned(),
                     input_digest: run
@@ -2968,6 +3004,7 @@ async fn project_verified_detailed(
                 }
                 runs.push(VerificationRunSummary {
                     check: personal_history_evidence_check_name(&payload),
+                    summary_only: true,
                     run_id: ev_id,
                     outcome: "passed".into(),
                     input_digest,
@@ -3125,11 +3162,7 @@ async fn project_verified_detailed(
         }
 
         let passed = payload.get("passed").and_then(Value::as_bool);
-        let single_check = payload
-            .get("check")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let single_check = named_check(&payload);
         let verified_checks = extract_check_names(&payload, "verified_checks");
         let (explicit_failed_checks, has_unstructured_failure) = extract_failed_checks(&payload);
         let declares_any_failure =
@@ -3168,6 +3201,7 @@ async fn project_verified_detailed(
             }
             runs.push(VerificationRunSummary {
                 check: single_check.unwrap_or("evidence.report").to_owned(),
+                summary_only: single_check.is_none(),
                 run_id: ev_id,
                 outcome: "failed".into(),
                 input_digest,
@@ -3292,6 +3326,7 @@ async fn project_verified_detailed(
             }
             runs.push(VerificationRunSummary {
                 check: single_check.unwrap_or("evidence.report").to_owned(),
+                summary_only: single_check.is_none(),
                 run_id: ev_id,
                 outcome: if declares_any_failure || failure_only_exception {
                     "failed".into()
@@ -3339,6 +3374,7 @@ async fn project_verified_detailed(
                     .or_else(|| explicit_failed_checks.first().map(String::as_str))
                     .unwrap_or("evidence.report")
                     .to_owned(),
+                summary_only: single_check.is_none() && explicit_failed_checks.is_empty(),
                 run_id: ev_id,
                 outcome: "failed".into(),
                 input_digest,
@@ -3392,6 +3428,7 @@ async fn project_verified_detailed(
             }
             runs.push(VerificationRunSummary {
                 check: single_check.unwrap_or("evidence.report").to_owned(),
+                summary_only: single_check.is_none(),
                 run_id: ev_id,
                 outcome: "failed".into(),
                 input_digest,
@@ -3642,7 +3679,7 @@ fn bound_diagnostic_runs(
     let mut sanitized = Vec::with_capacity(total);
     let mut is_required = Vec::with_capacity(total);
     for run in runs {
-        let req = required_set.contains(run.check.as_str());
+        let req = !run.summary_only && required_set.contains(run.check.as_str());
         let (clean, field_trunc) = sanitize_run_summary(run);
         any_field_truncated |= field_trunc;
         sanitized.push(clean);

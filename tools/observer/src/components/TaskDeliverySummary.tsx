@@ -3,7 +3,7 @@ import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { readableNarrative } from '../core/observation';
-import { deriveDeliveryFacts } from '../lib/delivery';
+import { deriveDeliveryFacts, requirementSupport } from '../lib/delivery';
 import { asArray, asObject, asText, type JsonObject } from '../lib/json';
 import { outcomeQueryOptions } from '../lib/outcome';
 import { useProjectNavigation } from '../lib/project-navigation';
@@ -198,6 +198,54 @@ export function formatReleaseStep({
   return { text: t('acceptance.unconfirmed'), tone: 'neutral' };
 }
 
+export function formatVerificationStatus(
+  status: string | null | undefined, t: TFunction, personalHistory = false,
+): Pick<DeliveryStep, 'text' | 'tone'> | undefined {
+  switch (status) {
+    case 'satisfied':
+      return { text: t(personalHistory ? 'acceptance.fiveFacts.statusPersonalVerified' : 'acceptance.fiveFacts.statusVerified'), tone: 'positive' };
+    case 'failed':
+      return { text: t('acceptance.fiveFacts.statusVerificationFailed'), tone: 'negative' };
+    case 'revoked':
+      return { text: t('acceptance.fiveFacts.statusVerificationRevoked'), tone: 'negative' };
+    case 'stale':
+      return { text: t('acceptance.fiveFacts.statusVerificationStale'), tone: 'warning' };
+    case 'missing':
+    case 'not_executed':
+      if (personalHistory) return { text: t('acceptance.fiveFacts.statusPersonalRecordOnly'), tone: 'neutral' };
+      return {
+        text: t(status === 'missing'
+          ? 'acceptance.fiveFacts.statusVerificationMissing' : 'acceptance.fiveFacts.statusVerificationNotRun'),
+        tone: 'warning',
+      };
+  }
+}
+
+/** A completion receipt cannot substitute for verification evidence. */
+export function formatVerificationStep({ snapshot, fiveFacts, personalHistory, t }: {
+  snapshot: WorkSnapshotData;
+  fiveFacts: FiveFactsSummaryData;
+  personalHistory: boolean;
+  t: TFunction;
+}): Pick<DeliveryStep, 'text' | 'tone'> {
+  const reported = formatVerificationStatus(fiveFacts.verifiedStatus, t, personalHistory);
+  if (reported) return reported;
+  const evidence = snapshot.acceptance_evidence;
+  const criteria = snapshot.visible_contract?.acceptance ?? snapshot.published_contract?.acceptance;
+  if (evidence?.status === 'provided' && evidence.items?.length) {
+    if (evidence.items.some((item) => item.reason === 'bound_check_failed')) {
+      return { text: t('acceptance.fiveFacts.statusVerificationFailed'), tone: 'negative' };
+    }
+    const supported = new Set(evidence.items.filter((item) => requirementSupport(snapshot, item) === 'verified')
+      .map((item) => item.criterion.trim()));
+    if (fiveFacts.approvedStatus !== 'invalidated' && criteria?.length
+      && criteria.every((value) => typeof value === 'string' && supported.has(value.trim()))) {
+      return { text: t('acceptance.fiveFacts.statusVerified'), tone: 'positive' };
+    }
+  }
+  return { text: t('acceptance.fiveFacts.statusVerificationPending'), tone: 'neutral' };
+}
+
 // A completion record and eligibility to close the goal are separate facts.
 // Both views must check the current receipt before attributing a missing stage.
 export function formatClosureStep({ facts, fiveFacts, loading, failed, t }: {
@@ -317,48 +365,10 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
   });
 
   // Fact 2: Verified
-  const verifiedStep: Pick<DeliveryStep, 'text' | 'tone'> = (() => {
-    if (fiveFacts.verifiedStatus === 'satisfied') {
-      return {
-        text: facts.personalHistoryCompletion
-          ? t('acceptance.fiveFacts.statusPersonalVerified')
-          : t('acceptance.fiveFacts.statusVerified'),
-        tone: 'positive',
-      };
-    }
-    if (fiveFacts.verifiedStatus === 'failed') {
-      return { text: t('acceptance.fiveFacts.statusVerificationFailed'), tone: 'negative' };
-    }
-    if (fiveFacts.verifiedStatus === 'revoked') {
-      return { text: t('acceptance.fiveFacts.statusVerificationRevoked'), tone: 'negative' };
-    }
-    if (fiveFacts.verifiedStatus === 'stale') {
-      return { text: t('acceptance.fiveFacts.statusVerificationStale'), tone: 'warning' };
-    }
-    if (fiveFacts.verifiedStatus === 'not_executed' || fiveFacts.verifiedStatus === 'missing') {
-      if (facts.personalHistoryCompletion) {
-        return { text: t('acceptance.fiveFacts.statusPersonalRecordOnly'), tone: 'neutral' };
-      }
-      return { text: t('acceptance.fiveFacts.statusVerificationNotRun'), tone: 'warning' };
-    }
-    const evidence = snapshot.acceptance_evidence;
-    if (evidence?.status === 'provided' && evidence.items && evidence.items.length > 0) {
-      if (evidence.items.some((item) => item.status === 'failed')) {
-        return { text: t('acceptance.fiveFacts.statusVerificationFailed'), tone: 'negative' };
-      }
-      if (evidence.items.every((item) => item.status === 'supported') && !evidence.facts_truncated) {
-        return { text: t('acceptance.fiveFacts.statusVerified'), tone: 'positive' };
-      }
-    }
-    if (facts.completionConfirmed) {
-      return { text: t('acceptance.fiveFacts.statusVerified'), tone: 'positive' };
-    }
-    return { text: t('acceptance.unconfirmed'), tone: 'neutral' };
-  })();
   steps.push({
     key: 'verified',
     title: t('acceptance.fiveFacts.verified'),
-    ...verifiedStep,
+    ...formatVerificationStep({ snapshot, fiveFacts, personalHistory: facts.personalHistoryCompletion, t }),
   });
 
   // Fact 3: Approved (simulated reviews remain visually and textually distinct from independent human approval)

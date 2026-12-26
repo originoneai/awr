@@ -629,6 +629,18 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
     expect(screen.getByTestId('delivery-step-business').textContent).toBe(i18n.t('acceptance.unconfirmed'));
   });
 
+  it.each(['zh-CN', 'en-US'])('keeps partially reported checks distinct from checks never run in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const { payloads } = setupAcceptance();
+    Object.assign(payloads.completion, { five_facts: { verified: {
+      status: 'missing', required_checks: ['report', 'exports'], missing_required_checks: ['exports'],
+      runs: [{ check: 'report', run_id: 'reported', outcome: 'passed' }],
+    } } });
+    await renderAcceptance(`/projects/demo?tab=acceptance&work=${WORK}`);
+    expect(screen.getByTestId('delivery-step-verification').textContent)
+      .toBe(i18n.t('acceptance.fiveFacts.statusVerificationMissing'));
+  });
+
   it('does not call a completion accepted before mainline integration is applied', async () => {
     const { payloads } = setupAcceptance();
     const confirmation = payloads.integration.confirmation as { envelope: { record: { data: { outcome: string } } } };

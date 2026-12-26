@@ -335,6 +335,7 @@ function post(base, urlPath, body) {
 
 test('bridge forwards live five_facts verbatim across Merged -> Released -> Rolled Back and rejects forged fields', async () => {
   let currentFacts = makeLiveFiveFacts('merged');
+  let topLevel = false;
   const upstream = await startMockUpstream((req, res) => {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
@@ -342,7 +343,9 @@ test('bridge forwards live five_facts verbatim across Merged -> Released -> Roll
       const query = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       res.setHeader('content-type', 'application/json');
       if (query.op === 'work.snapshot') {
-        res.end(JSON.stringify(makeSnapshotReply(currentFacts)));
+        const reply = makeSnapshotReply(topLevel ? undefined : currentFacts);
+        if (topLevel) reply.data.five_facts = currentFacts;
+        res.end(JSON.stringify(reply));
       } else if (query.op === 'work.observe') {
         res.end(JSON.stringify(makeObserveReply(currentFacts)));
       } else if (query.op === 'delivery.inspect') {
@@ -360,6 +363,9 @@ test('bridge forwards live five_facts verbatim across Merged -> Released -> Roll
     const workUrl = `/api/team/work?project=one&work=${WORK_ID}&workstream=${encodeURIComponent(WORKSTREAM)}`;
     for (const stage of ['merged', 'released', 'rolled_back', 'revoked']) {
       currentFacts = makeLiveFiveFacts(stage);
+      if (stage === 'merged') {
+        currentFacts.verified.runs[0].summary_only = true;
+      }
       const workRes = await get(bridge.base, workUrl);
       assert.equal(workRes.json.ok, true, stage);
       assert.deepEqual(workRes.json.work.five_facts, currentFacts, `GET /api/team/work ${stage}`);
@@ -391,6 +397,25 @@ test('bridge forwards live five_facts verbatim across Merged -> Released -> Roll
       });
       assert.equal(compRes.json.ok, true, `completion.inspect ${stage}`);
       assert.deepEqual(compRes.json.result.data.five_facts, currentFacts);
+    }
+
+    for (const corrupt of [
+      (facts) => { facts.verified.runs[0].summary_only = 'false'; },
+      (facts) => { facts.verified.failed_checks = {}; },
+      (facts) => { facts.verified.missing_required_checks = ['ci.export', null]; },
+      (facts) => { facts.post_delivery_risk.invalidated_review_round_ids = 3; },
+    ]) {
+      currentFacts = makeLiveFiveFacts('merged');
+      corrupt(currentFacts);
+      const malformed = await get(bridge.base, workUrl);
+      assert.equal(malformed.json.error.code, 'BadGateway');
+      for (topLevel of [true, false]) {
+        const malformedRead = await post(bridge.base, '/api/team/read', {
+          project: 'one',
+          query: { protocol_version: 1, op: 'work.snapshot', work_id: WORK_ID, workstream_id: WORKSTREAM, max_context_bytes: 262144 },
+        });
+        assert.equal(malformedRead.json.error.code, 'BadGateway');
+      }
     }
 
     // Tampered: operator_recorded falsely claiming automatically_verified: true MUST be rejected with BadGateway.

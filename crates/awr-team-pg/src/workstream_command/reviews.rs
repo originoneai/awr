@@ -1150,6 +1150,21 @@ async fn submit(
             }),
         )],
     };
+    // Successful claims can be recorded even if they omit a required check.
+    // This receipt only describes the claim. The projection decides coverage.
+    if !contract.verification_requirements.is_empty()
+        && a.payload.get("passed").and_then(Value::as_bool) == Some(true)
+    {
+        applied.data["verification_reporting"] = crate::delivery_releases::verification_reporting(
+            &a.payload,
+            &contract.verification_requirements,
+            if command.op == "delivery.evidence.submit" {
+                "delivery_payload"
+            } else {
+                "payload"
+            },
+        );
+    }
     if let Some(binding) = &result_binding {
         applied.data["execution_consistency"]["result_binding"] = binding.report();
     }

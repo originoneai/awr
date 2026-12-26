@@ -926,6 +926,7 @@ export interface FiveFactsProjection {
       check: string;
       run_id: string;
       outcome: string;
+      summary_only?: boolean;
       input_digest?: string | null;
       source?: string;
     }>;
