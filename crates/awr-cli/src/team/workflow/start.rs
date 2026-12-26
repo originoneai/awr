@@ -18,6 +18,9 @@ pub struct ExecutionStartArgs {
     /// Project-relative path covered by your contract. Repeat for multiple paths.
     #[arg(long, required = true, value_name = "PATH")]
     scope: Vec<String>,
+    /// Retire this exact unstarted preparation when inputs changed. Requires a confirmed stop.
+    #[arg(long, value_parser = selector, value_name="EXECUTION_ID")]
+    replace_prepared: Option<String>,
     /// Preview the next request without preparing, starting or claiming work.
     #[arg(long)]
     dry_run: bool,
@@ -64,7 +67,13 @@ fn check_scope(args: &ExecutionStartArgs) -> awr_core::Result<()> {
     Ok(())
 }
 
-fn plan(client: &TeamClient, args: &ExecutionStartArgs, session: Option<&str>) -> CliResult<Value> {
+fn plan(
+    client: &TeamClient,
+    args: &ExecutionStartArgs,
+    session: Option<&str>,
+    replace: Option<&str>,
+    stopped: Option<&str>,
+) -> CliResult<Value> {
     let mut q = json!({"protocol_version":1,"op":"work.snapshot","work_id":args.work,"max_context_bytes":262144});
     if let Some(sid) = session {
         q["session_id"] = json!(sid);
@@ -111,12 +120,26 @@ fn plan(client: &TeamClient, args: &ExecutionStartArgs, session: Option<&str>) -
     }
     let run = &obs["execution"];
     let prepared = run["state"] == "prepared";
+    let retired = stopped.is_some_and(|id| {
+        run["execution_id"] == id
+            && run["state"] == "cancelled"
+            && run["cancel_requested"] == true
+            && run["recovery_blocked"] == false
+            && run["session_id"] == sid
+            && run["owned_by_client"] == true
+            && run["claim_id"] == claim_id
+    });
+    if (replace.is_some() && (!prepared || !replace.is_some_and(|id| run["execution_id"] == id)))
+        || (stopped.is_some() && !retired)
+    {
+        return Err(changed().into());
+    }
     let settled = matches!(
         run["state"].as_str(),
         Some("succeeded" | "failed" | "cancelled")
     ) && run["effects_settled"] == true
         && run["recovery_blocked"] == false;
-    if !run.is_null() && !prepared && !settled {
+    if !run.is_null() && !prepared && !settled && !retired {
         return Err(CliFailure::client(
             "ExecutionPending",
             "An execution still needs attention. No new run was started.",
@@ -131,10 +154,16 @@ fn plan(client: &TeamClient, args: &ExecutionStartArgs, session: Option<&str>) -
             || run["contract_matches_current"] != true
             || run["lease_live"] != true
             || run["cancel_requested"] != false
-            || run["input_digest"] != args.input_digest
             || run["fence"] != data["runtime"]["last_fence"])
     {
         return Err(changed().into());
+    }
+    if prepared && replace.is_none() && run["input_digest"] != args.input_digest {
+        return Err(CliFailure::client(
+            "PreparedInputChanged",
+            "The measured input differs from the unstarted preparation. Do not reuse an old digest for new input.",
+            json!({"execution_id":run["execution_id"],"next_action":"Check the new inputs. To replace only this preparation, repeat execution start with --replace-prepared EXECUTION_ID and the newly measured input and scope."}),
+        ));
     }
     q["op"] = json!("work.prepare");
     q["session_id"] = json!(sid);
@@ -163,12 +192,12 @@ fn plan(client: &TeamClient, args: &ExecutionStartArgs, session: Option<&str>) -
     };
     // Older coordinators also surface an earlier PR while a later run
     // is prepared. The original local receipt and live admission remain required.
-    let prior_pr = prepared
+    let prior_pr = (prepared || retired)
         && guidance["code"] == "inspect_delivery"
         && guidance["action"]["op"] == "delivery.inspect";
     if guidance["action"]["op"] != op
         && !prior_pr
-        && !(settled
+        && !((settled || retired)
             && ((guidance["code"] == "report_at_boundary"
                 && guidance["action"]["op"] == "session.checkpoint")
                 || (guidance["code"] == "submission"
@@ -218,6 +247,12 @@ fn plan(client: &TeamClient, args: &ExecutionStartArgs, session: Option<&str>) -
         "claim_id":claim_id,"expected_fence":positive(&claim["fence"])?,
         "expected_lease_version":positive(&claim["lease_version"])?,
         "expected_work_version":positive(&data["runtime"]["work_version"])?});
+    if replace.is_some() {
+        return Ok(work.build_command("execution.cancel",&format!("retire-{}",Id::new()),json!({
+            "session_id":sid, "expected_session_version":fields["expected_session_version"],
+            "execution_id":run["execution_id"],"expected_execution_version":positive(&run["execution_version"])?
+        })));
+    }
     if prepared {
         fields["execution_id"] = json!(string_at(run, "/execution_id").ok_or_else(changed)?);
         fields["expected_execution_version"] = json!(positive(&run["execution_version"])?);
@@ -311,7 +346,13 @@ pub fn run_execution_start(
         Error::InvalidInput("Open the bound Team project where you picked up the task.".into())
     })?;
     let client = TeamClient::from_binding(&root, &binding)?;
-    let mut cmd = plan(&client, args, args.session.as_deref())?;
+    let mut cmd = plan(
+        &client,
+        args,
+        args.session.as_deref(),
+        args.replace_prepared.as_deref(),
+        None,
+    )?;
     if args.dry_run {
         print_value(
             &json!({"ok":true,"dry_run":true,"execution_authorized":false,"payload":cmd}),
@@ -353,6 +394,27 @@ pub fn run_execution_start(
             }
         }
     }
+    if cmd["op"] == "execution.cancel" {
+        let id = cmd["args"]["execution_id"].as_str().ok_or_else(changed)?;
+        let sid = cmd["args"]["session_id"].as_str().ok_or_else(changed)?;
+        let response = client.command_raw(&cmd)?;
+        let rcpt = &response["receipt"];
+        let data = &rcpt["data"];
+        if response["ok"] == false
+            || rcpt["ok"] == false
+            || rcpt["request_id"] != cmd["request_id"]
+            || rcpt["op"] != "execution.cancel"
+            || rcpt["work_id"] != args.work
+            || rcpt["contract_hash"] != cmd["expected_contract_hash"]
+            || data["session_id"] != sid
+            || data["execution_id"] != id
+            || data["state"] != "cancelled"
+            || data["stop_confirmed"] != true
+        {
+            return Err(unconfirmed(&cmd));
+        }
+        cmd = plan(&client, args, Some(sid), None, Some(id))?;
+    }
     if cmd["op"] == "execution.prepare" {
         let sid = cmd["args"]["session_id"].as_str().ok_or_else(changed)?;
         let ctx = OutboxContext {
@@ -378,7 +440,7 @@ pub fn run_execution_start(
             )?;
             return Err(unconfirmed(&cmd));
         }
-        let start = plan(&client, args, Some(sid))?;
+        let start = plan(&client, args, Some(sid), None, None)?;
         original = Some((cmd, receipt.clone()));
         cmd = start;
     }

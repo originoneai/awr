@@ -128,6 +128,14 @@ truthfully. If the outcome is unknown, report `unknown` and follow the
 recovery instructions. An execution report does not approve or merge work.
 See [execution settlement](team-execution-settlement.md) for the full policy.
 
+If inputs changed while an earlier run was only prepared, use the reported
+execution ID with `execution start --replace-prepared EXECUTION_ID` and the
+newly measured input and scope. The preview shows the cancellation first.
+The client requires the current session, live claim, exact preparation and a
+confirmed stop before it requests fresh admission. Never reuse an old digest
+to make a new workspace match. An uncertain cancellation or start needs
+inspection before further work.
+
 ## Submit a published branch without a pull request
 
 For a Team task with a single active local Git connector, finish and report

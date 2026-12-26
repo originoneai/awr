@@ -3,7 +3,11 @@ use crate::team::{ExecutionCommand, TeamCommand};
 use clap::Parser;
 
 fn args() -> ExecutionStartArgs {
-    let cli = crate::Cli::try_parse_from([
+    args_for_input(CONTEXT_HASH, None)
+}
+
+fn args_for_input(digest: &str, prior: Option<&str>) -> ExecutionStartArgs {
+    let mut argv = vec![
         "awr",
         "team",
         "execution",
@@ -11,13 +15,16 @@ fn args() -> ExecutionStartArgs {
         "--work",
         "task",
         "--input-digest",
-        CONTEXT_HASH,
+        digest,
         "--scope",
         "src",
         "--scope",
         "tests",
-    ])
-    .unwrap();
+    ];
+    if let Some(id) = prior {
+        argv.extend(["--replace-prepared", id]);
+    }
+    let cli = crate::Cli::try_parse_from(argv).unwrap();
     let Some(crate::Command::Team {
         command: TeamCommand::Execution {
             command: ExecutionCommand::Start(a),
@@ -166,4 +173,51 @@ fn replay_is_never_permission_and_start_is_not_retried() {
         1
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn replaces_only_the_named_unstarted_run_after_a_confirmed_stop() {
+    for confirmed in [false, true] {
+        let a = args_for_input(CONTEXT_HASH, Some("prior"));
+        let mut replies = reads(true);
+        let prior = &mut replies[0]["data"]["observation"]["execution"];
+        prior["execution_id"] = json!("prior");
+        prior["input_digest"] = json!("f".repeat(64));
+        replies.push(json!({"receipt":{"op":"execution.cancel","work_id":"task","request_id":"__REQUEST_ID__",
+            "contract_hash":CONTRACT_HASH,"data":{"session_id":"s","execution_id":"prior",
+            "state":"cancelled","stop_confirmed":confirmed}}}));
+        if confirmed {
+            let mut after = reads(false);
+            after[0]["data"]["observation"]["execution"] = json!({"execution_id":"prior","session_id":"s",
+                "owned_by_client":true,"claim_id":"claim","cancel_requested":true,"recovery_blocked":false,
+                "state":"cancelled","effects_settled":false});
+            after[1]["data"]["guidance"] =
+                json!({"code":"inspect_delivery","action":{"op":"delivery.inspect"}});
+            replies.extend(after);
+            replies.push(receipt(false));
+            replies.extend(reads(true));
+            replies.push(receipt(true));
+        }
+        let (root, server) = serve(replies);
+        assert_eq!(run_execution_start(&root, &a, true).is_ok(), confirmed);
+        let sent = server.join().unwrap();
+        assert_eq!(sent[4]["op"], "execution.cancel");
+        assert_eq!(sent[4]["args"]["execution_id"], "prior");
+        assert_eq!(
+            sent.iter().filter(|r| r["op"] == "execution.start").count(),
+            usize::from(confirmed)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn changed_input_or_another_preparation_never_cancels_implicitly() {
+    for replace in [None, Some("other".to_owned())] {
+        let a = args_for_input(&"f".repeat(64), replace.as_deref());
+        let (root, server) = serve(vec![reads(true).remove(0)]);
+        assert!(run_execution_start(&root, &a, true).is_err());
+        assert_eq!(server.join().unwrap()[0]["op"], "work.snapshot");
+        fs::remove_dir_all(root).unwrap();
+    }
 }
