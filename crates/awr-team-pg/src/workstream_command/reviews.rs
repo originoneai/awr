@@ -2942,8 +2942,7 @@ async fn register_pr(
     if a.pr_number <= 0
         || a.repository.trim().is_empty()
         || a.repository.len() > 256
-        || a.pr_url.trim().is_empty()
-        || a.pr_url.len() > 512
+        || !crate::review::valid_pr_url(&a.pr_url)
         || a.head_sha.len() != 40
         || !a
             .head_sha
