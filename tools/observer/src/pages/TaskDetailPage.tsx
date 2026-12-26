@@ -316,21 +316,44 @@ function matchingTaskRead(
   return { task, obs, health, current, snapshot, unstarted, model };
 }
 
+// A planning session may leave instructions without anyone taking the work.
+// Its note is context, never proof of execution or permission to claim.
+function intakeOnly({ obs, task, current }: NonNullable<ReturnType<typeof matchingTaskRead>>): boolean {
+  const { progress, session, structured_waits: waits } = obs;
+  if (session === null && progress === null && task.report === null) {
+    return at(obs, ['missing', 'progress']) === 'no_session' && waits?.status !== 'provided';
+  }
+  const stamp = progress?.reported_at_unix_ms;
+  return session?.state === 'ended' && typeof session.id === 'string' && session.id.trim() !== ''
+    && at(obs, ['missing', 'progress']) == null && obs.responsibility?.current_executor === null
+    && progress?.phase === 'starting' && task.phase === progress.phase
+    && progress.contract_matches_current === true && progress.reported_contract_hash === task.contractHash
+    && progress.stale === false && task.report?.completed === false && !task.report.stale
+    && asObject(progress.origin)?.session_id === session.id
+    && Array.isArray(progress.blockers) && progress.blockers.length === 0
+    && typeof stamp === 'number' && Number.isSafeInteger(stamp) && stamp >= 0
+    && current.at_unix_ms != null && stamp <= current.at_unix_ms && task.report.reportedAtUnixMs === stamp
+    && waits?.status === 'provided' && waits.contract_matches_current === true
+    && Array.isArray(waits.items) && waits.items.length === 0 && waits.reported_at_unix_ms === stamp
+    && typeof progress.checkpoint_id === 'string' && progress.checkpoint_id.trim() !== ''
+    && waits.checkpoint_id === progress.checkpoint_id;
+}
+
 function confirmedScopedStatus(
-  { task, obs, health, current, snapshot, unstarted, model }: NonNullable<ReturnType<typeof matchingTaskRead>>,
+  read: NonNullable<ReturnType<typeof matchingTaskRead>>,
   derivedTask: DerivedTask | null,
 ): 'pickup' | 'running' | 'waiting' | 'ready' | 'planned' | null {
+  const { task, obs, health, current, snapshot, unstarted, model } = read;
   const report = obs.progress;
   if (health.report_stale === true || ['failed', 'stale'].includes(snapshot.freshness.report_received.status)) return null;
   if (unstarted) {
     const recovery = asObject(at(obs, ['collaboration', 'recovery']));
     if (health.state !== 'inactive' || health.reason !== 'no_active_session' || health.needs_attention
-      || obs.claim !== null || obs.session !== null || obs.execution !== null || report !== null || task.report !== null
-      || at(obs, ['missing', 'progress']) !== 'no_session' || at(obs, ['waiting_user']) !== false
+      || obs.claim !== null || obs.execution !== null || !intakeOnly(read) || at(obs, ['waiting_user']) !== false
       || (recovery && Object.values(recovery).some((flag) => flag === true))
       || obs.collaboration?.review || obs.collaboration?.candidate || obs.collaboration?.integration
       || obs.collaboration?.publication || snapshot.result.data.acceptance_evidence?.candidate_current
-      || obs.structured_waits?.status === 'provided' || obs.responsibility?.current_executor != null) return null;
+      || obs.responsibility?.current_executor != null) return null;
     // Use the same dependency and decision rules as the plan, without granting
     // the rest of this restricted overview the status of a measured read.
     const status = derivedTask?.status ?? deriveOverview(model.input).tasks.find((row) => row.id === task.id)?.status;
