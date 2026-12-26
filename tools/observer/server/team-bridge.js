@@ -1775,7 +1775,7 @@ function overviewHistoricalWorkFromList(item, workstreamId) {
 }
 
 /** Map only facts carried by work.list; unknown is not a measured absence. */
-function overviewTaskFromList(item, project, workstreamId) {
+function overviewTaskFromList(item, project, workstreamId, namedMembers) {
   const task = {};
   copyOverviewField(task, 'id', item, 'work_id');
   copyOverviewField(task, 'title', item);
@@ -1800,7 +1800,7 @@ function overviewTaskFromList(item, project, workstreamId) {
       copyOverviewField(task, 'ownerPersonId', owner.value, 'person_id');
       const name = typeof owner.value.display_name === 'string' ? owner.value.display_name.trim() : '';
       if (owner.reason == null && isBoundedId(task.id) && isBoundedId(task.ownerPersonId)
-        && task.ownerPersonId.trim() && name && name !== task.ownerPersonId) {
+        && task.ownerPersonId.trim() && name && name !== task.ownerPersonId && !namedMembers?.has(task.ownerPersonId)) {
         task.ownerLabel = { id: task.ownerPersonId, displayName: name };
       }
     } else if (owner.value === null && owner.reason === 'unassigned') {
@@ -3340,8 +3340,13 @@ function createTeamBridge(opts) {
     const reviewAuth = reviewReads.find((read) => read.error && READ_AUTH_FAILURES.has(read.error.code));
     if (reviewAuth) return { authError: reviewAuth.error };
 
+    // A name disclosed for a single task only fills a gap in its own row.
+    const directory = members.items.map(overviewMemberFromDirectory);
+    const namedMembers = new Set(directory
+      .filter(({ displayName, personId }) => typeof displayName === 'string' && displayName.trim() && displayName !== personId)
+      .map(({ personId }) => personId));
     const taskPart = overviewReadSlice(
-      activeListedTasks.map(({ item, workstreamId }) => overviewTaskFromList(item, project, workstreamId)),
+      activeListedTasks.map(({ item, workstreamId }) => overviewTaskFromList(item, project, workstreamId, namedMembers)),
       [streams, ...workReads]);
     const reviewGaps = taskPart.slice.coverage === 'complete' ? [] : [{ op: 'review.rounds', reason: 'incomplete' }];
     const pendingById = new Map((pendingReviews?.items ?? []).map((item) => [item.round_id, item]));
@@ -3387,7 +3392,7 @@ function createTeamBridge(opts) {
         reviewGaps,
       ),
       handoffs: overviewReadSlice(activeHandoffs.map(overviewHandoffFromList), [handoffs]),
-      members: overviewReadSlice(members.items.map(overviewMemberFromDirectory), [members]),
+      members: overviewReadSlice(directory, [members]),
       activity: overviewReadSlice(activeActivity.map(overviewActivityFromAudit), [activityRead]),
       approvals: demoOrganization?.variant === 'full'
         ? overviewReadSlice(demoOrganization.data.approvals
