@@ -309,6 +309,21 @@ impl PgError {
         }))
     }
 
+    // The same domain checks also run while resuming historical reservations.
+    // Only the fresh preflight can promise that the request ID is still unused.
+    pub(crate) fn fresh_draft_error(self) -> Self {
+        match self {
+            Self::Protocol(message) if message == "planning_input/goals/undeclared" => {
+                Self::Protocol("planning_input/goals/undeclared/fresh".into())
+            }
+            other => other,
+        }
+    }
+
+    pub(crate) fn planning_verification_invalid(index: usize) -> Self {
+        Self::Protocol(format!("planning_input/verification_requirements/{index}"))
+    }
+
     pub(crate) fn planning_scope_invalid() -> Self {
         Self::Protocol("planning_input/scope_paths/bounds".into())
     }
@@ -349,6 +364,22 @@ impl PgError {
                 "next_step": format!("The existing candidate {candidate_id} was not changed; it still holds the changes of its earlier create. To change this draft, use mode edit with candidate_id {candidate_id}; edit replaces its changes with the list you send. To start a new draft, use mode create with a new candidate_id or leave candidate_id out. Repeat a create with an existing candidate_id only to retry the same creation request. Correct this unused request and retry.")
             }));
         }
+        if let Self::Protocol(message) = self
+            && let Some(raw) = message.strip_prefix("planning_input/verification_requirements/")
+        {
+            let index: usize = raw.parse().ok()?;
+            if index >= 1_024 || raw != index.to_string() {
+                return None;
+            }
+            return Some(serde_json::json!({
+                "code":"InvalidInput",
+                "message":"Workspace verification requires a nonempty list of nonblank check names.",
+                "invalid_field":format!("/changes/{index}/after/verification_requirements"),
+                "constraint":"nonempty_workspace_verification",
+                "request_reserved":false,
+                "next_step":"Name the checks that will verify this workspace result. Correct only verification_requirements in the original changes and retry this unused request. Keep required_dependencies and dependency_acceptance intact. Verify the dependencies and checks in the preview before approval."
+            }));
+        }
         if matches!(self, Self::Protocol(message) if message == "planning_input/impact_proven/required")
         {
             return Some(serde_json::json!({
@@ -362,6 +393,26 @@ impl PgError {
                 "activation_performed": false,
                 "next_step": "Inspect the candidate's current impact and supply impact_proven=true only after proving it. This call performed no publication, activation or reservation. Correct a new request and retry; if this ID was submitted before, inspect planning.outcome and retain its original intent. Recheck after candidate, source or execution changes."
             }));
+        }
+        if let Self::Protocol(message) = self
+            && matches!(
+                message.as_str(),
+                "planning_input/goals/undeclared" | "planning_input/goals/undeclared/fresh"
+            )
+        {
+            let mut diagnostic = serde_json::json!({
+                "code":"InvalidInput",
+                "message":"Each task goal must belong to the declared project goals.",
+                "invalid_field":"/changes",
+                "related_fields":["/project_goal_keys"],
+                "constraint":"declared_project_goal",
+                "next_step":"Inspect planning.outcome before correcting the plan. Never change the payload of a reserved request."
+            });
+            if message.ends_with("/fresh") {
+                diagnostic["request_reserved"] = false.into();
+                diagnostic["next_step"] = "Check after.goals against the project. Include existing project goal keys in project_goal_keys when creating the draft. Edits use the original draft's goal keys. Preserve dependencies and review the corrected plan before approval.".into();
+            }
+            return Some(diagnostic);
         }
         if matches!(self, Self::Protocol(message) if message == "planning_input/scope_paths/bounds")
         {

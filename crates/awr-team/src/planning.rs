@@ -220,6 +220,22 @@ fn present_execution_settlement<'de, D: serde::Deserializer<'de>>(
 }
 
 impl TaskDraft {
+    // Omission on an edit retains the source value. An explicit empty
+    // replacement cannot stand in for verification of a workspace result.
+    fn invalid_workspace_checks(&self, creating: bool) -> bool {
+        let workspace = self.execution_settlement.is_some()
+            || (creating
+                && self.completion_policy
+                    == ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY);
+        workspace
+            && match &self.verification_requirements {
+                None => creating,
+                Some(checks) => {
+                    checks.is_empty() || checks.iter().any(|check| check.trim().is_empty())
+                }
+            }
+    }
+
     pub fn validate(&self) -> TeamResult<()> {
         if self.work_id.trim().is_empty() || self.external_key.trim().is_empty() {
             return Err(TeamError::InvalidInput(
@@ -247,10 +263,7 @@ impl TaskDraft {
                     | ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY
             ) || self.scope_paths.is_empty()
                 || self.scope_paths.iter().any(|p| p.trim().is_empty())
-                || self
-                    .verification_requirements
-                    .as_ref()
-                    .is_some_and(Vec::is_empty)
+                || self.invalid_workspace_checks(false)
             {
                 return Err(TeamError::InvalidInput(
                     "workspace settlement requires an explicit supported review policy, scope and nonempty verification requirements".into(),
@@ -326,10 +339,7 @@ impl TaskDraft {
             && (self.execution_settlement.is_none()
                 || self.scope_paths.is_empty()
                 || self.scope_paths.iter().any(|p| p.trim().is_empty())
-                || self
-                    .verification_requirements
-                    .as_ref()
-                    .is_none_or(Vec::is_empty))
+                || self.invalid_workspace_checks(true))
         {
             return Err(TeamError::InvalidInput(
                 "new workspace task requires execution_settlement, scope_paths and verification_requirements".into(),
@@ -345,6 +355,14 @@ pub struct DraftChange {
     pub op: DraftOpKind,
     pub before: Option<TaskDraft>,
     pub after: TaskDraft,
+}
+
+impl DraftChange {
+    /// A draft edit may still contain new tasks. Decide per change, not per request.
+    pub fn invalid_workspace_checks(&self) -> bool {
+        self.after
+            .invalid_workspace_checks(self.op == DraftOpKind::CreateTask)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

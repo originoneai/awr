@@ -622,6 +622,15 @@ impl SourceStore {
                 PgError::Protocol("planning_input/author_person_id/actor_mismatch".into())
             })?;
             if let PlanningInput::Draft(req) = input {
+                // Diagnose the original payload before reserving it. Never reconstruct
+                // the change list from a failed attempt or retain a mutable draft.
+                if let Some(index) = req
+                    .changes
+                    .iter()
+                    .position(DraftChange::invalid_workspace_checks)
+                {
+                    return Err(PgError::planning_verification_invalid(index));
+                }
                 match req.mode.as_str() {
                     "create" => {
                         let create = req.create_input(domain_id);
@@ -634,7 +643,8 @@ impl SourceStore {
                         super::planning::prepare_candidate_create(
                             &tx, tenant_id, project_id, &auth, &create, domain_id,
                         )
-                        .await?;
+                        .await
+                        .map_err(PgError::fresh_draft_error)?;
                     }
                     "edit" => {
                         let candidate = req
@@ -652,7 +662,8 @@ impl SourceStore {
                             candidate,
                             req.changes.clone(),
                         )
-                        .await?;
+                        .await
+                        .map_err(PgError::fresh_draft_error)?;
                     }
                     _ => {
                         return Err(PgError::Protocol(
