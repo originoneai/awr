@@ -2207,7 +2207,7 @@ async fn claim_and_prepare_scope(
     key: &str,
     scope: &str,
 ) -> (serde_json::Value, serde_json::Value) {
-    let claim = claim_scope(read, token, work, session, key).await;
+    let claim = claim_scope(read, token, work, session, key, scope).await;
     let prepared = read
         .commands()
         .execute(
@@ -2228,12 +2228,28 @@ async fn claim_scope(
     work: &str,
     session: &str,
     key: &str,
+    scope: &str,
 ) -> serde_json::Value {
     use serde_json::json;
     let p = prepare(read, token, work).await;
-    read.commands().execute(TENANT, PROJECT, token, command(&p, &format!("{key}-claim"), "claim.acquire",
-        json!({"session_id":session,"expected_session_version":"1","expected_work_version":p["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),"ttl_seconds":600})))
-        .await.unwrap()["receipt"]["data"].clone()
+    // Both contracts cover src. Reserve the intended subtree before testing writeback fences.
+    let claim = command(
+        &p,
+        &format!("{key}-claim"),
+        "claim.acquire",
+        json!({
+            "session_id": session,
+            "expected_session_version": "1",
+            "expected_work_version": p["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),
+            "ttl_seconds": 600,
+            "parallel_intent": {"channel_id": session, "declared_scope": [scope]}
+        }),
+    );
+    read.commands()
+        .execute(TENANT, PROJECT, token, claim)
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone()
 }
 
 async fn scope_prepare_command(
@@ -2301,7 +2317,7 @@ async fn pending_intent_fences_related_prepare_start_and_source_replacement_but_
         admin.batch_execute("UPDATE awr_team.workstream_grants SET can_write=true,grant_version=grant_version+1 WHERE client_id='cli-b'").await.unwrap();
         let read =
             WorkstreamReadStore::from_config(common::with_app_role(&common::test_config(), &db));
-        let claim_a = claim_scope(&read, A, "a", "session-a", "related").await;
+        let claim_a = claim_scope(&read, A, "a", "session-a", "related", "src/api").await;
         let prepared_a = if prepared_before {
             Some(
                 read.commands()
@@ -2422,7 +2438,7 @@ async fn abandoning_an_untouched_pending_writeback_reopens_public_execution_admi
         } else {
             "prepared-after"
         };
-        let claim = claim_scope(&read, A, "a", "session-a", case).await;
+        let claim = claim_scope(&read, A, "a", "session-a", case, "src/api").await;
         let prepared = if prepared_before {
             Some(
                 read.commands()

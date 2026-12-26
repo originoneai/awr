@@ -206,7 +206,7 @@ async fn definition_archive_running_task_refused_before_source_write() {
     let tmp = tempfile_ledger();
     register_actual_ledger_baseline(&store, &tmp).await;
     let read = WorkstreamReadStore::from_config(common::with_app_role(&common::test_config(), &db));
-    let claim = claim_scope(&read, A, "a", "session-a", "definition-live").await;
+    let claim = claim_scope(&read, A, "a", "session-a", "definition-live", "src/api").await;
     let execution = read
         .commands()
         .execute(
@@ -529,7 +529,7 @@ async fn definition_only_pending_intent_fences_execution_and_recovers_each_commi
         admin.batch_execute("UPDATE awr_team.workstream_grants SET can_write=true,grant_version=grant_version+1 WHERE client_id='cli-b'").await.unwrap();
         let read =
             WorkstreamReadStore::from_config(common::with_app_role(&common::test_config(), &db));
-        let claim = claim_scope(&read, A, "a", "session-a", "definition-boundary").await;
+        let claim = claim_scope(&read, A, "a", "session-a", "definition-boundary", "src/api").await;
         let prepared = read
             .commands()
             .execute(
