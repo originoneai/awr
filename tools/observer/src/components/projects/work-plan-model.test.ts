@@ -160,6 +160,49 @@ function makePlanningCandidates(): PlanningCandidatesData {
 }
 
 describe('deriveWorkPlan', () => {
+  it('keeps the task owner visible before the grouped read arrives without populating the directory', () => {
+    const model = makeModel();
+    model.input.members = { coverage: 'unread', reason: 'permission-restricted' };
+    const [first, second] = model.input.tasks.items!;
+    model.input.tasks = { coverage: 'complete', items: [
+      { ...first, ownerLabel: { id: 'M-002', displayName: 'Jamie' } },
+      second,
+    ] };
+    const initial = deriveWorkPlan({ projectKey: 'P-001', model });
+    expect(initial.allTasks[0].ownerName).toBe('Jamie');
+    expect(initial.allTasks[1].ownerName).toBeNull();
+    expect(initial.derived?.people.find((item) => item.person.id === 'M-002')?.person.displayName).toBeNull();
+    expect(model.input.members).toEqual({ coverage: 'unread', reason: 'permission-restricted' });
+
+    const overview = makeOverview();
+    overview.works[0].owner_person = null;
+    expect(deriveWorkPlan({ projectKey: 'P-001', model, overview }).allTasks[0].ownerName).toBe('Jamie');
+
+    Object.assign(overview.works[0], {
+      owner_person: 'Harper',
+      observation_summary: { owner: { value: { person_id: 'M-005', display_name: 'Harper' } } },
+    });
+    expect(deriveWorkPlan({ projectKey: 'P-001', model, overview }).allTasks[0])
+      .toMatchObject({ ownerId: 'M-005', ownerName: 'Harper' });
+    Object.assign(overview.works[0], { observation_summary: { owner: { value: null, reason: 'permission_restricted' } } });
+    expect(deriveWorkPlan({ projectKey: 'P-001', model, overview }).allTasks[0])
+      .toMatchObject({ ownerId: null, ownerName: null });
+  });
+
+  it('rejects a previous owner, unassigned work and identifiers as sources of owner names', () => {
+    const model = makeModel();
+    model.input.members = { coverage: 'unread', reason: 'permission-restricted' };
+    const [first, second, third] = model.input.tasks.items!;
+    const ownerLabel = { id: 'M-002', displayName: 'Jamie' };
+    model.input.tasks = { coverage: 'complete', items: [
+      { ...first, ownerPersonId: 'M-005', ownerLabel },
+      { ...second, ownerPersonId: null, ownerLabel },
+      { ...third, ownerPersonId: 'M-002', ownerLabel: { id: 'M-002', displayName: 'member_internal_001' } },
+    ] };
+    const plan = deriveWorkPlan({ projectKey: 'P-001', model });
+    expect(plan.allTasks.map((task) => task.ownerName)).toEqual([null, null, null]);
+  });
+
   it.each([true, false])('keeps pickup separate from progress and completion counts (grouped: %s)', (grouped) => {
     const model = makeModel();
     const task = {

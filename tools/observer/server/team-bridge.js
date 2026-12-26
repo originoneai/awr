@@ -1798,6 +1798,11 @@ function overviewTaskFromList(item, project, workstreamId) {
   if (hasField(owner, 'value')) {
     if (owner.value != null && typeof owner.value === 'object') {
       copyOverviewField(task, 'ownerPersonId', owner.value, 'person_id');
+      const name = typeof owner.value.display_name === 'string' ? owner.value.display_name.trim() : '';
+      if (owner.reason == null && isBoundedId(task.id) && isBoundedId(task.ownerPersonId)
+        && task.ownerPersonId.trim() && name && name !== task.ownerPersonId) {
+        task.ownerLabel = { id: task.ownerPersonId, displayName: name };
+      }
     } else if (owner.value === null && owner.reason === 'unassigned') {
       task.ownerPersonId = null;
     }

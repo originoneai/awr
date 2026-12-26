@@ -15,6 +15,7 @@ import {
   type OverviewPart,
 } from '../../core/overview';
 import { ApiError, apiPost, isAuthError } from '../../lib/api';
+import { at } from '../../lib/json';
 import { readQueryDefaults, SNAPSHOT_POLL_INTERVAL_MS } from '../../lib/queries';
 import type {
   PlanningCandidatesData,
@@ -259,21 +260,32 @@ function rowStatus(
   };
 }
 
+function rowOwner(task: DerivedTask | undefined, model: ProjectListModel | undefined, work?: TeamWork) {
+  // Independently refreshed reads can straddle a handoff.
+  const reportedOwner = at(work, ['observation_summary', 'owner']);
+  const owner = task && task.projectId === model?.project ? task.owner : null;
+  const ownerId = reportedOwner === undefined ? owner?.id ?? null : cleanText(at(reportedOwner, ['value', 'person_id']));
+  if (reportedOwner !== undefined && (!ownerId || at(reportedOwner, ['reason']) != null)) {
+    return { ownerId: null, ownerName: null };
+  }
+  const modelName = owner && owner.id === ownerId
+    ? cleanName(owner.displayName) ?? cleanName(task?.ownerDisplayName) : null;
+  const ownerName = modelName ?? cleanName(statementText(work?.owner_person));
+  return { ownerId, ownerName: ownerName === ownerId ? null : ownerName };
+}
+
 function buildRowFromWork(
   work: TeamWork,
   derivedTask: DerivedTask | undefined,
   model: ProjectListModel | undefined,
 ): WorkPlanTaskRow {
-  const ownerName = cleanName(derivedTask?.owner?.displayName)
-    ?? cleanName(statementText(work.owner_person));
   return {
     id: work.key,
     title: cleanText(work.title) ?? cleanText(derivedTask?.title),
     workstreamId: work.workstream_id,
     ...rowStatus(derivedTask, model),
     agentActive: derivedTask?.agentActive ?? null,
-    ownerName,
-    ownerId: derivedTask?.owner?.id ?? null,
+    ...rowOwner(derivedTask, model, work),
     nextStep: awaitingProgressReport(derivedTask?.executionHealth) ? null : cleanText(work.next_step),
   };
 }
@@ -290,8 +302,7 @@ function buildRowFromDerived(
     workstreamId: '__ungrouped__',
     ...rowStatus(derivedTask, model),
     agentActive: derivedTask.agentActive ?? null,
-    ownerName: cleanName(derivedTask.owner?.displayName),
-    ownerId: derivedTask.owner?.id ?? null,
+    ...rowOwner(derivedTask, model),
     nextStep: null,
   };
 }
