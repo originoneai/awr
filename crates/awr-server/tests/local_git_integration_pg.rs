@@ -1353,11 +1353,11 @@ fn delayed_git(repo: &mut git::GitFixture, apply_first: bool) -> std::path::Path
     } else {
         String::new()
     };
+    // Stall only the write past the normal deadline. Read-only probes keep their full budget.
     let wrapper = repo.root.join("fixed-test-git");
-    std::fs::write(&wrapper, format!("#!/bin/sh\ncase \"$*\" in *'update-ref --no-deref'*)\nprintf x >> {}\n{command}exec sleep 2;; esac\nexec {real} \"$@\"\n", quote(&marker))).unwrap();
+    std::fs::write(&wrapper, format!("#!/bin/sh\ncase \"$*\" in *'update-ref --no-deref'*)\nprintf x >> {}\n{command}exec sleep 10;; esac\nexec {real} \"$@\"\n", quote(&marker))).unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
     repo.config.git_executable = wrapper;
-    repo.config.command_timeout_ms = 1000;
     marker
 }
 
@@ -1452,7 +1452,6 @@ async fn timeout_after_real_effect_and_restart_recovers_by_query_without_another
 async fn cancelled_future_loses_result_but_durable_attempt_blocks_a_second_launch() {
     let mut repo = git::GitFixture::integration(false);
     let marker = delayed_git(&mut repo, false);
-    repo.config.command_timeout_ms = 3000;
     let candidate = repo.integration_candidate();
     let (repo, f, integrator) = setup_local(repo, candidate).await;
     let (id, lease) = ready(&f).await;

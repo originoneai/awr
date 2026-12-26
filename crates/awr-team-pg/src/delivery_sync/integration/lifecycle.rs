@@ -1426,30 +1426,43 @@ impl DeliverySyncStore {
                 return Err(PgError::PreconditionsChanged);
             }
         }
-        let inspection_matches_intent = inbox_state == "applied"
-            && version(&intent.prepare.selection_version).ok() == Some(insp_selection_version)
-            && insp_snapshot == intent.prepare.read_set.source_snapshot_id
-            && version(&intent.prepare.read_set.ownership_version).ok() == Some(insp_ownership)
-            && insp_epoch == intent.prepare.read_set.coordinator_epoch;
-        let current = if inspection_matches_intent {
-            match revalidate(&tx, tenant, project, &intent).await {
-                Ok(_) => {
-                    connector.version == version(&intent.prepare.connector_version)?
-                        && row.get::<_, i64>(3) == connector.version
-                }
-                Err(PgError::Db(e)) => return Err(PgError::Db(e)),
-                Err(PgError::Pool(e)) => return Err(PgError::Pool(e)),
-                Err(_) => false,
-            }
-        } else {
-            false
-        };
         let (state, terminal) = match observation.outcome {
             IntegrationOutcome::Applied => ("confirmed", true),
             IntegrationOutcome::Rejected => ("rejected", true),
             IntegrationOutcome::Unknown => ("unknown", false),
             IntegrationOutcome::Pending => ("dispatched", false),
         };
+        let inspection_matches_intent = version(&intent.prepare.selection_version)?
+            == insp_selection_version
+            && insp_snapshot == intent.prepare.read_set.source_snapshot_id
+            && version(&intent.prepare.read_set.ownership_version)? == insp_ownership
+            && insp_epoch == intent.prepare.read_set.coordinator_epoch
+            && connector.version == version(&intent.prepare.connector_version)?
+            && row.get::<_, i64>(3) == connector.version;
+        let eligible = if inspection_matches_intent && (inbox_state == "applied" || terminal) {
+            match revalidate(&tx, tenant, project, &intent).await {
+                Ok(_) => true,
+                // An old issuer, selection or approval binding can settle as
+                // history. A temporary gate or unverifiable evidence cannot.
+                Err(
+                    PgError::Forbidden
+                    | PgError::Workstream(awr_core::WorkstreamError::AccessDenied)
+                    | PgError::EpochChanged
+                    | PgError::InactiveCandidate
+                    | PgError::PreconditionsChanged,
+                ) => false,
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        // A concurrent inspection can supersede the original observation without
+        // changing the approved binding. Keep the guard until a fresh observation
+        // resolves it. A truly historical binding can still settle its old effect.
+        if terminal && eligible && inbox_state == "superseded" {
+            return Err(PgError::PreconditionsChanged);
+        }
+        let current = eligible && inbox_state == "applied";
         tx.execute("UPDATE awr_team.delivery_integration_intents SET state=$4,confirmation_fact_id=$5,confirmation_current=$6
             WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             &[&tenant,&project,&request.integration_id,&state,&request.fact_id,&current]).await?;
@@ -1815,6 +1828,8 @@ impl DeliverySyncStore {
 }
 
 /// Fresh liveness stays outside the immutable original reservation receipt.
+/// A superseded batch cannot be published again as current. If the same
+/// selection still needs confirmation, the worker must reserve a fresh read.
 async fn inspection_lease(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -1824,8 +1839,21 @@ async fn inspection_lease(
     let id = receipt["data"]["inspection_id"].as_str().ok_or(invalid())?;
     let live: bool = tx
         .query_one(
-            "SELECT expires_at>clock_timestamp() FROM awr_team.delivery_inspections
-        WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            "SELECT x.expires_at > clock_timestamp() AND NOT EXISTS (
+                SELECT 1 FROM awr_team.delivery_inbox i
+                JOIN awr_team.delivery_connectors c
+                  ON (c.tenant_id,c.project_id,c.id)=(i.tenant_id,i.project_id,i.connector_id)
+                JOIN awr_team.delivery_selections s
+                  ON (s.tenant_id,s.project_id,s.scope_id,s.work_id)
+                    = (c.tenant_id,c.project_id,c.scope_id,c.work_id)
+                WHERE (i.tenant_id,i.project_id,i.inspection_id,i.connector_id)
+                    = (x.tenant_id,x.project_id,x.id,x.connector_id)
+                  AND i.state='superseded' AND x.generation < c.inspection_generation
+                  AND x.connector_version=c.version AND x.coordinator_epoch=c.coordinator_epoch
+                  AND (x.binding_digest,x.selection_version,x.source_snapshot_id,x.ownership_version)
+                    = (s.binding_digest,s.selection_version,s.source_snapshot_id,s.ownership_version)
+             ) FROM awr_team.delivery_inspections x
+             WHERE x.tenant_id=$1 AND x.project_id=$2 AND x.id=$3",
             &[&tenant, &project, &id],
         )
         .await?
