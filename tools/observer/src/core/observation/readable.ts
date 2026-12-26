@@ -209,7 +209,8 @@ const SOURCE_FILE = /(?<![\w./\\-])`?(?:[\w.*-]+\/)*[\w.*-]+\.(?:[cm]?[jt]sx?|cs
 const PROSE_PATH = new RegExp(PATH_ROOT.source + /[^\s<>"'`,;!?，。！？、；）)]+(?<!\.)/.source, 'g');
 const BRANCH_REFERENCE = /`?(?:(?:\bbranch +|(?:开发)?分支 *)`?\w+(?:[-_/][\w.]+)+|\b(?:refs\/(?:heads|remotes)|origin|dev|feature|fix|hotfix|chore)\/[\w./-]+)\b`?(?: *@ *`?[a-f0-9]{7,64}\b`?)?/giu;
 const BRANCH_CANDIDATE = /(?<![\w./-])`?[a-z][\w-]*\/[a-z][\w-]*\b`?(?: *@ *`?([a-f0-9]{7,64})\b`?)?/giu;
-const REVISION = /(?:(\b(?:commit|revision|baseline)|基线|分支|主线|共同祖先|代码版本|接口版本?|试用版|提交号) +)?(?<![\w./-])([a-f0-9]{7,64})\b(?![/-]|\.\w)/giu;
+const REVISION = /(?:(\b(?:commit|revision|baseline|(?:main|master)(?: +SHA)?)|基线|分支|主线|共同祖先|代码版本|接口版本?|试用版|提交号) +)?(?<![\w./-])([a-f0-9]{7,64})\b(?![/-]|\.\w)/giu;
+const TASK_REFERENCE = /(任务|工作项|认领|接手|接受|\btask|\bwork item|\bclaim) +(?:[a-z]\w*-){2,}([a-f0-9]{7,64})\b(?![/-]|\.\w)/giu;
 
 // A slash pair can also be a business category. Keep context within the same
 // sentence, and leave ordinary dates and order numbers alone.
@@ -225,19 +226,66 @@ function branchInContext(ref: string, revision: string | undefined, offset: numb
 
 function revisionWords(ref: string, label: string | undefined, id: string, offset: number, text: string, zh: boolean): string {
   if (!/[a-f]/i.test(id) || !/\d/.test(id)) return ref;
+  if (label && /^(?:main|master)\b/i.test(label)) return zh ? '主线版本' : 'the main revision';
   if (label) return label;
   const before = text.slice(Math.max(0, offset - 32), offset);
   const after = text.slice(offset + ref.length, offset + ref.length + 32);
   if (/^ *快进/u.test(after)) return zh ? '原版本' : 'the previous revision';
   if (/快进(?:至|到) *$/u.test(before)) return zh ? '目标版本' : 'the target revision';
   if (/\b(?:main|master|HEAD) +(?:仍为|保持|is|at) *$/iu.test(before)) return zh ? '当前版本' : 'the current revision';
-  if (/(?:新|旧|前|当前)版(?:本)?(?:从|基于) *$/u.test(before)) return zh ? '基础版本' : 'the base revision';
+  if (/\b(?:main|master) +SHA(?:-256)? *(?:为|is) *$/iu.test(before)) return zh ? '该版本' : 'the referenced revision';
+  if (/(?:分支|\bbranch) *的 *$/iu.test(before)) return zh ? '该版本' : 'the referenced revision';
+  if (/(?:开发基于|(?:新|旧|前|当前)版(?:本)?(?:从|基于)) *$/u.test(before)) return zh ? '基础版本' : 'the base revision';
   return ref;
 }
 
-/** A check can carry a phase or other qualification after the command. */
-export function testCommandWords(text: string, language: string): string {
-  return text.replace(TEST_COMMAND, language.toLowerCase().startsWith('zh') ? '自动化测试' : 'Automated tests');
+// Task keys and reservations can resemble product codes and commercial leases.
+// Require a work reference or a responsibility change before replacing them.
+function responsibilityWords(text: string, zh: boolean): string {
+  return text.replace(TASK_REFERENCE, (ref, lead: string, suffix: string, offset: number) => {
+    if (!/[a-f]/i.test(suffix) || !/\d/.test(suffix)) return ref;
+    if (/^(?:任务|工作项|task|work item)$/i.test(lead)) return lead;
+    const after = text.slice(offset + ref.length, offset + ref.length + 64).split(/[。！？；.!?;\n]/u, 1)[0];
+    if (lead === '接受' && !/任务|工作区|分支/u.test(after)) return ref;
+    return lead + (zh ? ' 相关任务' : ' the related task');
+  })
+    .replace(/释放(?:本项|该项|(?:当前|本项|该)?(?:任务|工作项|执行))的?租约/gu, zh ? '交还这项工作的处理权' : 'release the task reservation')
+    .replace(/\b(?:task|execution) lease\b/giu, zh ? '任务保留期限' : 'task reservation');
+}
+
+function testCommandWords(text: string, zh: boolean): string {
+  return text.replace(TEST_COMMAND, zh ? '自动化测试' : 'Automated tests');
+}
+
+/** Shared words for checks, output labels and prose. Apply only after raw-content admission. */
+function verificationWords(text: string, zh: boolean): string {
+  const codeCheck = /\b(?:git|SHA-256)\b|逐字节/iu.test(text);
+  return text
+    .replace(/\b(?:main|master) +SHA(?:-256)?\b/giu, zh ? '主线版本' : 'the main revision')
+    .replace(/\b(?:main|master)\b/giu, (name, offset: number, source: string) => {
+      const before = source.slice(Math.max(0, offset - 16), offset);
+      const after = source.slice(offset + name.length, offset + name.length + 32);
+      const branch = /(?:本地|远端|远程|基于|修改|改动|合入|确认) *$/u.test(before)
+        || /^ +(?:保持|仍为) +(?:当前版本|the current revision)/u.test(after);
+      return branch ? (zh ? '主线' : 'the main branch') : name;
+    })
+    .replace(/\b(?:git +)?diff +--check\b/giu, zh ? '改动格式检查' : 'Change formatting check')
+    .replace(/\bgit +merge-base +--is-ancestor\b/giu, zh ? '版本继承关系检查' : 'Version ancestry check')
+    .replace(/\bgit +ls-remote\b/giu, zh ? '远端版本查询' : 'Remote version lookup')
+    .replace(/\bGit blob\b/g, zh ? '库内文件内容' : 'stored file contents')
+    .replace(/\bGit\b(?! +v?\d)/g, zh ? '代码库' : 'the repository')
+    .replace(/\bSHA-256\b/giu, zh ? '文件校验值' : 'file checksum')
+    .replace(/(?<![\p{L}\p{N}])清单摘要|(?<=和)清单摘要/gu,
+      (term) => codeCheck ? (zh ? '文件列表校验值' : 'file list checksum') : term);
+}
+
+// Check the original value first. A label must remain plain text or require
+// only the same explicit verification terms used in the narrative.
+export function readableReportLabel(raw: string, language: string): string | null {
+  const projected = readableNarrative(raw, language);
+  if (projected === raw || projected === null) return projected;
+  const zh = language.toLowerCase().startsWith('zh');
+  return !containsDiagnosticContent(raw) && projected === verificationWords(testCommandWords(raw, zh), zh) ? projected : null;
 }
 
 /** Preserve business prose and public references while removing internal diagnostic values. */
@@ -257,7 +305,7 @@ export function readableNarrative(text: string, language: string): string | null
   const branch = zh ? '开发分支' : 'the development branch';
   const result = parts.map((part) => {
     if (/^https?:\/\//i.test(part)) return businessUrl(part, record);
-    const redacted = testCommandWords(removeDiagnosticAssignments(part), language)
+    const redacted = testCommandWords(removeDiagnosticAssignments(part), zh)
       .replace(SOURCE_FILE, (path) => /\btests?\/|\.(?:test|spec)\./i.test(path) ? testFile : file)
       .replace(PROSE_PATH, file)
       .replace(BRANCH_REFERENCE, (ref) => /(?:refs\/heads|origin)\/(?:main|master)(?= *@|`|$)/.test(ref)
@@ -267,7 +315,8 @@ export function readableNarrative(text: string, language: string): string | null
       .replace(new RegExp(INTERNAL_TOKEN.source, 'gi'), record)
       .replace(new RegExp(NUMBERED_ROLE.source, 'gi'), record)
       .replace(new RegExp(ERROR_CODE.source, 'gi'), zh ? '处理问题' : 'a processing issue');
-    return readableSentence(withoutSetup(redacted, zh), language);
+    const words = verificationWords(responsibilityWords(redacted, zh), zh);
+    return readableSentence(withoutSetup(words, zh), language);
   }).join('').trim();
   const content = result.replaceAll(record, '').replaceAll(file, '').replaceAll(testFile, '').replace(/[^\p{L}\p{N}]+/gu, '');
   return content ? result : null;

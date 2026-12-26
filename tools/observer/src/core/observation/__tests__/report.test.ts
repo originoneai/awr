@@ -233,6 +233,18 @@ describe('describeProgressReport: who said it, and whether it still holds', () =
 
 
 describe('product-safe reported content', () => {
+  it('uses the same verification words in a progress summary, check names and output labels', () => {
+    const report = describeProgressReport({
+      summary: 'git diff --check 未通过，仍需核验。',
+      tests: [{ name: 'git diff --check（修订后）', outcome: 'failed' }],
+      artifacts: [{ label: '结果 SHA-256' }],
+    }, zh);
+    expect(report.summary).toBe('改动格式检查 未通过，仍需核验。');
+    expect(report.tests.shown).toEqual([{ name: '改动格式检查（修订后）', outcome: '失败', tone: 'negative' }]);
+    expect(report.artifacts.shown).toEqual([{ text: '结果 文件校验值', raw: '结果 SHA-256' }]);
+    expect(report.technical.items.find(({ label }) => label === 'progress.tests')?.value).toContain('git diff --check');
+  });
+
   it('retains the phase and outcome of each check and keeps raw references in history', () => {
     const progress = {
       summary: '仅补充 tests/cart.test.ts，尚未交付。',

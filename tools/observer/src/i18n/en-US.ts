@@ -619,6 +619,8 @@ const enUS: Messages = {
     statusIntegrationNotPrepared: 'Not prepared',
     statusConflict: 'Records conflict',
     statusCompleted: 'Closed under the agreed criteria',
+    statusApprovalOutstanding: 'Completion recorded, approval requirements not yet met',
+    statusClosureOutstanding: 'Completion recorded, closure criteria not yet met',
     statusCompletionUnconfirmed: 'Completion needs checking',
     statusPersonalVerifiedBaseline: 'Verified in personal phase (migrated baseline)',
     statusPersonalCompletedBaseline: 'Completed in personal phase (awaiting team review)',

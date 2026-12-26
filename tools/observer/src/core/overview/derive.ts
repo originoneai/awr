@@ -324,11 +324,15 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
       status, unknownReasons: status === 'unknown' && unknownReasons.length === 0 ? ['required-facts-unknown'] : unknownReasons, verification,
     });
 
+    if (round?.value.current === true && round.value.state === 'rejected') return result('returned');
+    if (round?.value.current === true && round.value.state === 'open') return result('review');
+    // A live question can outlast the review of the submitted result.
+    if (task.runtimeState !== 'completed' && task.executionHealth?.state === 'waiting'
+      && task.executionHealth.reason === 'open_wait') return result('waiting');
+
     if (everyCriterionSupported === true && independentReviewApproved === true && integrated === true) {
       return result('verified');
     }
-    if (round?.value.current === true && round.value.state === 'rejected') return result('returned');
-    if (round?.value.current === true && round.value.state === 'open') return result('review');
     if (task.runtimeState === 'completed'
       && !(round?.value.current === true && round.value.state === 'invalidated')) {
       if (task.completionVerified === true) {

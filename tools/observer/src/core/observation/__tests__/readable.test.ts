@@ -45,7 +45,46 @@ describe('readableNarrative', () => {
     expect(readableNarrative('The commit 37cda23 was not approved.', 'en-US'))
       .toBe('The commit was not approved.');
     expect(readableNarrative('远端 main 仍为 a32fe19，新版基于 cd13be0 修订。', 'zh-CN'))
-      .toBe('远端 main 仍为 当前版本，新版基于 基础版本 修订。');
+      .toBe('远端 主线 仍为 当前版本，新版基于 基础版本 修订。');
+  });
+
+  it('describes development references without changing the reported decision', () => {
+    expect(readableNarrative('基于 main 51cfd68 试做，未修改 main。', 'zh-CN'))
+      .toBe('基于 主线版本 试做，未修改 主线。');
+    expect(readableNarrative('main 保持 64f018e，等待审批。', 'zh-CN'))
+      .toBe('主线 保持 当前版本，等待审批。');
+    expect(readableNarrative('开发基于 a81fd23，尚未核对 main SHA。', 'zh-CN'))
+      .toBe('开发基于 基础版本，尚未核对 主线版本。');
+    expect(readableNarrative('main SHA-256 为 5c21a87，仍待审批。', 'zh-CN'))
+      .toBe('主线版本 为 该版本，仍待审批。');
+    expect(readableNarrative('请从 feature/rounding 的 b30d63e 继续核对。', 'zh-CN'))
+      .toBe('请从 开发分支 的 该版本 继续核对。');
+    expect(readableNarrative('Compare main 16fe37d before approval.', 'en-US'))
+      .toBe('Compare the main revision before approval.');
+  });
+
+  it('keeps responsibility changes distinct from ordinary leases and order references', () => {
+    expect(readableNarrative('调整任务 pricing-rules-a321bed 尚未复核，不要释放本项租约。', 'zh-CN'))
+      .toBe('调整任务 尚未复核，不要交还这项工作的处理权。');
+    expect(readableNarrative('认领 warehouse-count-1a91ade 后再核对差额。', 'zh-CN'))
+      .toBe('认领 相关任务 后再核对差额。');
+    expect(readableNarrative('The task pricing-rules-a321bed still needs review. Do not release the task lease.', 'en-US'))
+      .toBe('The task still needs review. Do not release the task reservation.');
+    for (const text of ['商铺租约到期时间为 2027/06/18 10:30，月租 ¥18,003.50。', '须确认商户租约、采购清单和结算清单摘要。',
+      '订单 summer-batch-f3d4a17 交付 7/10 件。产品版本 1.2.3.4，金额 12345678 元。',
+      '接受 package-sale-a4b781e。另有盘点任务待处理。', 'Git 2.48.1 training starts at 09:00.',
+      'The main office lease is due at 09:15. Pay $8,950.75 before May 7.',
+      'Review https://example.com/main/abc1234?topic=report before 10:30.']) {
+      for (const language of ['zh-CN', 'en-US']) expect(readableNarrative(text, language)).toBe(text);
+    }
+  });
+
+  it('keeps verification failures, counts and restrictions when describing repository checks', () => {
+    expect(readableNarrative('复查 12 项 SHA-256 和清单摘要，2 项不同，git diff --check 未通过。', 'zh-CN'))
+      .toBe('复查 12 项 文件校验值 和文件列表校验值，2 项不同，改动格式检查 未通过。');
+    expect(readableNarrative('git merge-base --is-ancestor failed. Do not publish.', 'en-US'))
+      .toBe('Version ancestry check failed. Do not publish.');
+    expect(readableNarrative('git ls-remote token=synthetic-secret', 'en-US')).toBeNull();
   });
 
   it('keeps public links, ordinary slashes and business terms while still rejecting diagnostic payloads', () => {
