@@ -319,7 +319,7 @@ fn take_command(
     Ok(cmd)
 }
 
-fn confirm(
+pub(super) fn confirm(
     client: &TeamClient,
     cmd: &Value,
     outbox: Option<&OutboxContext<'_>>,

@@ -142,6 +142,16 @@ confirmed stop before it requests fresh admission. Never reuse an old digest
 to make a new workspace match. An uncertain cancellation or start needs
 inspection before further work.
 
+## Review a submission
+
+After checking the actual submission and the requested behavior, use
+`awr team review --work WORK --review-id ROUND --decision approve --note "…"`
+or use `--decision return` with the required corrections. Specify the round
+you inspected. The CLI can start a reviewer session without claiming the
+author’s work. If you already have a session, supply its ID with `--session`.
+The decision receipt includes the session ID for follow-up. Preview with
+`--dry-run` to see the next request without writing. Approval does not merge code.
+
 ## Submit a published branch without a pull request
 
 For a Team task with a single active local Git connector, finish and report

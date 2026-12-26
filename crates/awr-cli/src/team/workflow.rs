@@ -235,16 +235,16 @@ pub struct ReviewArgs {
     /// Target Team work ID.
     #[arg(long)]
     pub work: String,
-    /// Active reviewer session ID.
-    #[arg(long)]
-    pub session: String,
+    /// Existing reviewer session. Omit with --review-id to open a review session.
+    #[arg(long, required_unless_present = "review_id")]
+    pub session: Option<String>,
     /// Review verdict: approve or return.
     #[arg(long, value_enum)]
     pub decision: ReviewDecisionArg,
     /// Concrete review rationale or required rework note.
     #[arg(long)]
     pub note: String,
-    /// Optional review round ID (auto-discovered from `review.rounds` when omitted).
+    /// The exact round you inspected. Required when opening a new session.
     #[arg(long)]
     pub review_id: Option<String>,
     /// Optional workstream ULID.
@@ -1077,37 +1077,134 @@ pub fn run_submit_delivery(
     Ok(())
 }
 
+fn review_changed() -> Error {
+    Error::SourceConflict("Refresh the open review, check your permissions and inspect your sessions with `awr team work next`. If a session already exists, use --session with its ID.".into())
+}
+
+fn review_session_start(
+    client: &TeamClient,
+    work: &PreparedWork,
+    round: &str,
+    request: &str,
+    note: &str,
+) -> CliResult<Value> {
+    use sha2::{Digest, Sha256};
+    if note.trim().is_empty() || note.len() > 4096 || round.trim().is_empty() {
+        return Err(Error::InvalidInput(
+            "Supply the reviewed round and a concrete note up to 4096 bytes.".into(),
+        )
+        .into());
+    }
+    // Never claim the author's task or borrow an active conversation.
+    let next = client.query_raw(&json!({"protocol_version":1,"op":"work.next","limit":100}))?;
+    crate::team::output::validate("work.next", &next)?;
+    let data = &next["data"];
+    let identity = &data["identity"];
+    if next["project_revision"] != work.project_revision
+        || data["resume_truncated"] != false
+        || !identity["membership_action_ceiling"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "review.decide"))
+        || data["resume"].as_array().is_none_or(|rows| {
+            rows.iter().any(|r| {
+                r["prior_work_pending"] != false
+                    || (r["work_id"] == work.work_id && r["workstream_id"] == work.workstream_id)
+            })
+        })
+    {
+        return Err(review_changed().into());
+    }
+    let inspected = client.query_raw(
+        &json!({"protocol_version":1,"op":"review.inspect","work_id":work.work_id,
+        "workstream_id":work.workstream_id,"review_round_id":round}),
+    )?;
+    let review = &inspected["data"]["review"];
+    if inspected["project_revision"] != work.project_revision
+        || review["work_id"] != work.work_id
+        || review["contract_hash"] != work.contract_hash
+        || review["round_id"] != round
+        || review["state"] != "open"
+        || review["author_actor_id"] == identity["actor_id"]
+        || review["author_person_id"] == identity["person_id"]
+        || review["submission"]["inspectable"] != true
+    {
+        return Err(review_changed().into());
+    }
+    let id = format!("review-{:x}", Sha256::digest(round.as_bytes()));
+    Ok(work.build_command(
+        "session.start",
+        &format!("{request}-session"),
+        json!({"conversation_id":id,"client_info":detected_client_info(None)}),
+    ))
+}
+
 pub fn run_review(project: &Path, args: &ReviewArgs, json_output: bool) -> CliResult<()> {
     let root = canonical_root(project);
     let workstream = &args.workstream;
     let (client, _) = resolve_team_client(&root, args.remote.as_deref())?;
 
-    let prepared = PreparedWork::fetch(
+    let mut prepared = PreparedWork::fetch(
         &client,
         &args.work,
         workstream.as_deref(),
-        Some(&args.session),
+        args.session.as_deref(),
     )?;
-    let session_version = fetch_session_version(
-        &client,
-        &args.work,
-        &args.session,
-        Some(&prepared.workstream_id),
-    )?;
-    let round_id = match &args.review_id {
-        Some(id) => id.clone(),
-        None => discover_open_review_round(&client, &args.work, &prepared.workstream_id)?,
-    };
-
     let req_id = args
         .request_id
         .clone()
         .unwrap_or_else(|| format!("review-{}", Id::new()));
+    let sid = if let Some(session) = &args.session {
+        session.clone()
+    } else {
+        let round = args.review_id.as_deref().ok_or_else(|| {
+            Error::InvalidInput("Supply the reviewed round with --review-id.".into())
+        })?;
+        let command = review_session_start(&client, &prepared, round, &req_id, &args.note)?;
+        if args.dry_run {
+            print_value(
+                &json!({"ok":true,"dry_run":true,"next_request":command,"round_id":round,"decision":args.decision.as_wire()}),
+                json_output,
+            );
+            return Ok(());
+        }
+        let response = pickup::confirm(&client, &command, None)?;
+        let sid = extract_session_id(&response).ok_or_else(review_changed)?;
+        let current = PreparedWork::fetch(
+            &client,
+            &args.work,
+            Some(&prepared.workstream_id),
+            Some(&sid),
+        )?;
+        if current.contract_hash != prepared.contract_hash
+            || current.authority_version != prepared.authority_version
+            || current.coordinator_epoch != prepared.coordinator_epoch
+            || current.ownership_version != prepared.ownership_version
+            || current.workstream_id != prepared.workstream_id
+            || extract_revision(&response).as_ref() != Some(&current.project_revision)
+        {
+            return Err(review_changed().into());
+        }
+        prepared = current;
+        sid
+    };
+    let inspected = inspect_session(&client, &sid, &args.work, Some(&prepared.workstream_id))?;
+    if inspected["project_revision"] != prepared.project_revision {
+        return Err(review_changed().into());
+    }
+    let session_version = string_or_u64_at(
+        active_session(&prepared, &inspected, &sid)?,
+        "/session_version",
+    )
+    .ok_or_else(review_changed)?;
+    let round_id = match &args.review_id {
+        Some(id) => id.clone(),
+        None => discover_open_review_round(&client, &args.work, &prepared.workstream_id)?,
+    };
     let cmd = prepared.build_command(
         "review.decide",
         &req_id,
         json!({
-            "session_id": args.session,
+            "session_id": sid,
             "expected_session_version": session_version,
             "round_id": round_id,
             "decision": args.decision.as_wire(),
@@ -1123,8 +1220,25 @@ pub fn run_review(project: &Path, args: &ReviewArgs, json_output: bool) -> CliRe
         return Ok(());
     }
     let response = client.command_raw(&cmd)?;
+    let receipt = &response["receipt"];
+    if response["ok"] == false
+        || receipt["ok"] == false
+        || receipt["op"] != "review.decide"
+        || receipt["request_id"] != req_id
+        || receipt["work_id"] != args.work
+        || receipt["contract_hash"] != prepared.contract_hash
+        || receipt["data"]["round_id"] != round_id
+        || receipt["data"]["decision"] != args.decision.as_wire()
+        || string_at(receipt, "/data/decision_id").is_none()
+    {
+        return Err(CliFailure::client(
+            "ReviewUnconfirmed",
+            "Inspect the original request before retrying.",
+            json!({"request_id":req_id,"session_id":sid}),
+        ));
+    }
     print_value(
-        &json!({"ok": true, "request_id": req_id, "round_id": round_id, "remote_response": response}),
+        &json!({"ok": true, "request_id": req_id, "session_id":sid,"round_id": round_id, "remote_response": response}),
         json_output,
     );
     Ok(())
@@ -2229,7 +2343,6 @@ fn discover_open_review_round(
         .iter()
         .rev()
         .find(|r| r.get("state").and_then(Value::as_str) == Some("open"))
-        .or_else(|| items.last())
         .and_then(|r| r.get("round_id").and_then(Value::as_str))
         .map(str::to_owned)
         .ok_or_else(|| {
@@ -3091,17 +3204,95 @@ mod tests {
     }
 
     #[test]
+    fn review_opens_only_a_fresh_reviewer_session_and_checks_the_decision() {
+        for mode in [
+            "preview",
+            "closed",
+            "self",
+            "busy",
+            "fresh",
+            "changed",
+            "unconfirmed",
+        ] {
+            let mut page = navigation(vec![], None);
+            page["data"]["identity"]["person_id"] = json!("reviewer");
+            page["data"]["identity"]["membership_action_ceiling"] = json!(["review.decide"]);
+            if mode == "busy" {
+                page["data"]["resume"] =
+                    json!([{"work_id":"W","workstream_id":WS_ID,"prior_work_pending":false}]);
+            }
+            let reviewed = json!({"project_revision":"42","data":{"review":{
+                "round_id":"round","work_id":"W","contract_hash":CONTRACT_HASH,
+                "state":if mode=="closed"{"approved"}else{"open"},"author_actor_id":"author-agent",
+                "author_person_id":if mode=="self"{"reviewer"}else{"author"},"submission":{"inspectable":true}
+            }}});
+            let mut responses = vec![prepare_response("W", "42", Some("2")), page.to_string()];
+            if mode != "busy" {
+                responses.push(reviewed.to_string());
+            }
+            if matches!(mode, "fresh" | "changed" | "unconfirmed") {
+                responses.push(json!({"ok":true,"receipt":{"op":"session.start","request_id":"rev-session",
+                    "committed_project_revision":"43","data":{"session_id":"S","session_version":"1"}}}).to_string());
+                responses.push(prepare_response(
+                    "W",
+                    if mode == "changed" { "44" } else { "43" },
+                    Some("2"),
+                ));
+                if mode != "changed" {
+                    responses.push(session_inspect_response("S", "1", "43"));
+                    responses.push(json!({"receipt":{"op":"review.decide","request_id":"rev",
+                        "work_id":"W","contract_hash":CONTRACT_HASH,"data":{"decision_id":"D",
+                        "round_id":if mode=="unconfirmed"{"different"}else{"round"},"decision":"reject"}}}).to_string());
+                }
+            }
+            let (url, server) = spawn_mock_team(responses);
+            let dir = setup_bound_project(&url);
+            let args = ReviewArgs {
+                work: "W".into(),
+                session: None,
+                decision: ReviewDecisionArg::Return,
+                note: "The totals do not match the original records.".into(),
+                review_id: Some("round".into()),
+                workstream: None,
+                request_id: Some("rev".into()),
+                remote: None,
+                dry_run: mode == "preview",
+            };
+            assert_eq!(
+                run_review(&dir, &args, true).is_ok(),
+                matches!(mode, "preview" | "fresh"),
+                "{mode}"
+            );
+            let seen = server.join().unwrap();
+            let writes = seen
+                .iter()
+                .filter(|v| v.get("request_id").is_some())
+                .map(|v| v["op"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            match mode {
+                "fresh" | "unconfirmed" => {
+                    assert_eq!(writes, ["session.start", "review.decide"]);
+                    assert_eq!(seen[6]["args"]["session_id"], "S");
+                }
+                "changed" => assert_eq!(writes, ["session.start"]),
+                _ => assert!(writes.is_empty()),
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn review_discovers_open_round_via_review_rounds_and_sends_approve_or_reject() {
         let (mcp_url, server) = spawn_mock_team(vec![
             prepare_response("W-3", "70", Some("5")),
             session_inspect_response("SES-REV", "2", "70"),
             r#"{"project_revision":"70","data":{"items":[{"round_id":"RND-OLD","state":"rejected"},{"round_id":"RND-OPEN","state":"open"}]}}"#.into(),
-            r#"{"project_revision":"71","data":{"round_id":"RND-OPEN","decision":"approve"}}"#.into(),
+            json!({"receipt":{"request_id":"req-rev","op":"review.decide","work_id":"W-3","contract_hash":CONTRACT_HASH,"data":{"round_id":"RND-OPEN","decision_id":"D","decision":"approve"}}}).to_string(),
         ]);
         let dir = setup_bound_project(&mcp_url);
         let args = ReviewArgs {
             work: "W-3".into(),
-            session: "SES-REV".into(),
+            session: Some("SES-REV".into()),
             decision: ReviewDecisionArg::Approve,
             note: "Verified all acceptance criteria".into(),
             review_id: None,
