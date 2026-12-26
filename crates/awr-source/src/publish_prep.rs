@@ -3699,16 +3699,18 @@ mod tests {
         assert_eq!(synced.status_breakdown.blocked, 1);
         assert_eq!(synced.status_breakdown.archived, 1);
 
-        let loc =
-            SoleSourceLocation::server_directory(Path::new("/sync-test"), "ledger.yaml").unwrap();
+        let root = std::env::temp_dir().join(format!("awr-sync-test-{}", Id::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        let loc = SoleSourceLocation::server_directory(&root, "ledger.yaml").unwrap();
         let pkg = prepare_publish_from_ledger_bytes(
             &loc,
-            Path::new("/sync-test"),
+            &root,
             &synced.ledger_bytes,
             "proj-sync",
             &PublishPrepOptions::default(),
         )
         .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
         let bundle = pkg.bundle().unwrap();
         let rules = |id: &str| {
             &bundle

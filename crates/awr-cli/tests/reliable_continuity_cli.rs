@@ -6,7 +6,6 @@
 //! - Team PreToolUse claim gate (unclaimed deny, advisory ask, live-claim allow, Bash write heuristic, symlink escape deny)
 //! - Same-machine vs cross-machine provenance + dynamic --phase & client_info population
 use awr_core::Id;
-use awr_store::LocalCompanionStore;
 use awr_store::companion::{OutboxEntryDraft, OutboxState};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -17,6 +16,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+#[path = "support/team_companion.rs"]
+mod team_companion;
+use team_companion::open_team_companion;
 
 const WS_ID: &str = "01J00000000000000000000001";
 const CONTRACT_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -107,32 +110,6 @@ fn write_team_binding(root: &Path, base_url: &str, token: &str) {
         serde_json::to_string_pretty(&binding).unwrap(),
     )
     .unwrap();
-}
-
-fn profile_hash_for_binding(root: &Path) -> String {
-    let raw = fs::read_to_string(root.join(".awr/team-binding.json")).unwrap();
-    let b: Value = serde_json::from_str(&raw).unwrap();
-    let mcp = b["mcp_url"].as_str().unwrap().trim_end_matches('/');
-    let profile_bytes = serde_json::to_vec(&(
-        mcp,
-        b["tenant_id"].as_str(),
-        b["project_id"].as_str(),
-        b["project_key"].as_str().unwrap(),
-        b["actor_id"].as_str(),
-        b["client_id"].as_str(),
-        Path::new(".awr/team-binding.json"),
-        b["credential_file"].as_str().unwrap(),
-    ))
-    .unwrap();
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(profile_bytes))
-}
-
-fn open_profile_companion(root: &Path) -> LocalCompanionStore {
-    let scope = profile_hash_for_binding(root);
-    LocalCompanionStore::open(root)
-        .unwrap()
-        .with_team_scope(scope)
 }
 
 fn init_git(root: &Path) -> String {
@@ -437,7 +414,7 @@ fn drop_after_commit_reconciles_via_command_inspect_with_zero_duplicate_submit()
     );
 
     // Outbox entry is marked committed and receipt is cached locally.
-    let store = open_profile_companion(dir.path());
+    let store = open_team_companion(dir.path());
     let entry = store.get_outbox_entry("req-drop-1").unwrap().unwrap();
     assert_eq!(entry.state, OutboxState::Committed);
     let receipt = store.get_cached_receipt("req-drop-1").unwrap().unwrap();
@@ -475,7 +452,7 @@ fn crash_before_send_outbox_entry_recovers_via_sync_outbox_and_status_reconcile(
     write_team_binding(dir.path(), &base, "tok_crash_123");
 
     // Simulate process crashing right after durable pre-send outbox persistence.
-    let store = open_profile_companion(dir.path());
+    let store = open_team_companion(dir.path());
     store
         .enqueue_outbox(&OutboxEntryDraft {
             request_id: "req-crash-1".into(),
@@ -519,7 +496,7 @@ fn crash_before_send_outbox_entry_recovers_via_sync_outbox_and_status_reconcile(
     assert_eq!(reqs[2].1["op"], "session.checkpoint");
     assert_eq!(reqs[2].1["request_id"], "req-crash-1");
 
-    let store = open_profile_companion(dir.path());
+    let store = open_team_companion(dir.path());
     assert!(store.list_pending_outbox().unwrap().is_empty());
     assert!(store.get_cached_receipt("req-crash-1").unwrap().is_some());
 }
@@ -542,7 +519,7 @@ fn revocation_403_stops_immediately_purges_shared_cache_and_preserves_private_dr
     write_team_binding(dir.path(), &base, "tok_revoked_123");
 
     // Pre-populate a private local draft note and a previously cached shared receipt.
-    let store = open_profile_companion(dir.path());
+    let store = open_team_companion(dir.path());
     let private_note = store
         .add_note(
             "Private local design draft",
@@ -605,7 +582,7 @@ fn revocation_403_stops_immediately_purges_shared_cache_and_preserves_private_dr
     let reqs = recorded.lock().unwrap();
     assert_eq!(reqs.len(), 3);
 
-    let store = open_profile_companion(dir.path());
+    let store = open_team_companion(dir.path());
     assert!(store.list_pending_outbox().unwrap().is_empty());
     assert_eq!(
         store.get_outbox_entry("req-rev-1").unwrap().unwrap().state,
@@ -797,7 +774,7 @@ fn host_capability_probes_for_codex_grok_and_zcode_plus_team_pre_tool_use_gate()
     );
 
     // Once a live Team claim is recorded in the companion store, writes inside project root are allowed!
-    let store = open_profile_companion(dir.path());
+    let store = open_team_companion(dir.path());
     store
         .upsert_binding("grok", "grok-sess-1", "W-1", Some("SES-LIVE"), "grok-3")
         .unwrap();
@@ -881,7 +858,7 @@ fn recover_surfaces_same_machine_local_changes_vs_cross_machine_remote_only_vs_c
     );
 
     // 2. Bind SES-PROV locally on this workstation -> clean_matches_checkpoint.
-    let store = open_profile_companion(dir.path());
+    let store = open_team_companion(dir.path());
     store
         .upsert_binding("codex", "cx-prov", "W-1", Some("SES-PROV"), "codex")
         .unwrap();
@@ -958,7 +935,7 @@ fn expired_inspect_and_missing_capability_stop_replay_and_mark_manual_check() {
         .filter(|(p, b)| p.ends_with("/command") && b["op"] == "session.checkpoint")
         .count();
     assert_eq!(ckpt_count, 1);
-    let store1 = open_profile_companion(dir1.path());
+    let store1 = open_team_companion(dir1.path());
     assert_eq!(
         store1.get_outbox_entry("req-exp-1").unwrap().unwrap().state,
         OutboxState::ManualCheck
@@ -1010,7 +987,7 @@ fn expired_inspect_and_missing_capability_stop_replay_and_mark_manual_check() {
         "session.inspect",
         "must fall back to read-only session.inspect check when command.inspect is unsupported"
     );
-    let store2 = open_profile_companion(dir2.path());
+    let store2 = open_team_companion(dir2.path());
     assert_eq!(
         store2
             .get_outbox_entry("req-legacy-1")
@@ -1071,7 +1048,7 @@ fn team_status_reconcile_and_dynamic_finish_phase_work() {
     ]);
     write_team_binding(dir.path(), &base, "tok_stat_123");
 
-    let store = open_profile_companion(dir.path());
+    let store = open_team_companion(dir.path());
     store
         .enqueue_outbox(&OutboxEntryDraft {
             request_id: "req-status-1".into(),
@@ -1176,7 +1153,7 @@ fn review_check_clean_but_different_head() {
         ),
     ]);
     write_team_binding(dir.path(), &base, "synthetic-review-local");
-    let store = open_profile_companion(dir.path());
+    let store = open_team_companion(dir.path());
     store
         .upsert_binding("codex", "cx-prov", "W-1", Some("SES-PROV"), "codex")
         .unwrap();
@@ -1334,7 +1311,7 @@ fn workspace_sync_matrix_covers_all_five_cases_and_contract_binding() {
     assert_eq!(v4["workspace_provenance"]["remote_code_synced"], false);
 
     // Bind session locally on this workstation.
-    let store = open_profile_companion(dir.path());
+    let store = open_team_companion(dir.path());
     store
         .upsert_binding("codex", "cx-m5", "W-1", Some("SES-M5"), "codex")
         .unwrap();
@@ -1565,7 +1542,7 @@ fn command_inspect_rejects_mismatched_op_work_id_hash_and_other_client_preservin
         );
 
         // Local outbox draft MUST be preserved intact in manual_check state, with NO cached receipt.
-        let store = open_profile_companion(dir.path());
+        let store = open_team_companion(dir.path());
         let entry = store.get_outbox_entry(case.req_id).unwrap().unwrap();
         assert_eq!(entry.state, OutboxState::ManualCheck, "case {}", case.name);
         assert!(
@@ -2101,7 +2078,7 @@ fn audit19_base_commit_is_not_final_commit() {
     assert_eq!(v4["workspace_provenance"]["remote_code_synced"], false);
 
     // Bind session locally on this workstation.
-    let store = open_profile_companion(dir.path());
+    let store = open_team_companion(dir.path());
     store
         .upsert_binding("codex", "cx-m5", "W-1", Some("SES-M5"), "codex")
         .unwrap();
@@ -2188,7 +2165,7 @@ fn base_commit_only_without_final_commit_reports_unknown_and_never_synced() {
     let (base, _recorded, server) =
         spawn_scripted_server(vec![MockAction::Json(200, rec), MockAction::Json(200, obs)]);
     write_team_binding(dir.path(), &base, "tok_base_only");
-    let store = open_profile_companion(dir.path());
+    let store = open_team_companion(dir.path());
     store
         .upsert_binding("codex", "cx-base", "W-1", Some("SES-BASE"), "codex")
         .unwrap();
@@ -2266,7 +2243,7 @@ fn conflicting_remote_commit_signals_report_conflict_and_never_synced() {
         MockAction::Json(200, obs_delivery_conflict),
     ]);
     write_team_binding(dir.path(), &base, "tok_conf_123");
-    let store = open_profile_companion(dir.path());
+    let store = open_team_companion(dir.path());
     store
         .upsert_binding("codex", "cx-conf", "W-1", Some("SES-CONF"), "codex")
         .unwrap();
@@ -2452,7 +2429,7 @@ fn ordinary_binding_rejects_tampered_hash_other_client_and_legacy_missing_server
             .count(),
         1
     );
-    let store1 = open_profile_companion(dir_tamper.path());
+    let store1 = open_team_companion(dir_tamper.path());
     assert_eq!(
         store1
             .get_outbox_entry("req-ord-tamper")
@@ -2544,7 +2521,7 @@ fn ordinary_binding_rejects_tampered_hash_other_client_and_legacy_missing_server
             .count(),
         1
     );
-    let store2 = open_profile_companion(dir_legacy.path());
+    let store2 = open_team_companion(dir_legacy.path());
     assert_eq!(
         store2
             .get_outbox_entry("req-ord-legacy")

@@ -2906,6 +2906,7 @@ mod tests {
         let reqs = server.join().unwrap();
         assert_eq!(reqs[3]["workstream_id"], "alternate");
         assert_eq!(reqs[3]["session_id"], "mine");
+        drop(store);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2945,6 +2946,7 @@ mod tests {
                 .state,
             awr_store::companion::OutboxState::ManualCheck
         );
+        drop(companion);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3006,7 +3008,8 @@ mod tests {
         assert_eq!(bound.work_ref, "W-READY");
         assert_eq!(bound.remote_session_id.as_deref(), Some("SES-1"));
 
-        let _ = fs::remove_dir_all(&dir);
+        drop(companion);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

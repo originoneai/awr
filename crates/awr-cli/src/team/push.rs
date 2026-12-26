@@ -1077,10 +1077,10 @@ adapter = "yaml-ledger-v1"
         let binding = super::super::binding::load_project_binding(&dir)
             .unwrap()
             .unwrap();
-        let path = Path::new(".awr/team-binding.json");
+        let path = Path::new(".awr").join("team-binding.json");
         assert_eq!(
             binding.credential_file,
-            credential_location(path, &binding).unwrap()
+            credential_location(&path, &binding).unwrap()
         );
         assert!(dir.join(&binding.credential_file).is_file());
         assert_eq!(fs::read_to_string(existing).unwrap(), "other-project");
@@ -1088,7 +1088,7 @@ adapter = "yaml-ledger-v1"
         other.mcp_url = other.mcp_url.replace("/local-demo/", "/other-project/");
         assert_ne!(
             binding.credential_file,
-            credential_location(path, &other).unwrap()
+            credential_location(&path, &other).unwrap()
         );
         let gitignore = fs::read_to_string(dir.join(".gitignore")).unwrap();
         assert!(gitignore.contains(".awr/team-binding.json"));
