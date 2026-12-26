@@ -366,11 +366,24 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
       return result('unknown', [submitted == null ? 'submission-unknown' : 'submitted-result-unclassified']);
     }
     if (round?.value.current == null && round != null) return result('unknown', ['review-current-unknown']);
+    const health = task.executionHealth?.state;
+    const inactiveExecution = health === 'inactive'
+      && ['no_active_session', 'execution_ended', 'claim_not_live'].includes(task.executionHealth?.reason ?? '');
+    const reportAt = time(task.report?.reportedAtUnixMs);
+    const recentWorkReport = (task.runtimeState === 'claimed' || task.runtimeState === 'in_progress')
+      && task.report?.completed === false && reportAt != null && reportAt <= nowUnixMs
+      && nowUnixMs - reportAt < stalledAfterMs;
+    // A current report can establish a wait after integration or between
+    // attempts. It does not identify a provider or establish verification.
+    if (task.started === true && recentWorkReport && task.definitionState !== 'draft'
+      && ['waiting_dependency', 'waiting_user', 'blocked'].includes(task.phase ?? '')
+      && (health == null || health === 'waiting' || health === 'progressing' || inactiveExecution)) {
+      return result('waiting');
+    }
     if (integrated === true || round?.value.current === true && round.value.state === 'approved') {
       return result('unknown', ['verification-incomplete']);
     }
 
-    const health = task.executionHealth?.state;
     if (health === 'completed' && task.runtimeState === 'completed') {
       if (reviewsComplete && (round == null || round.value.state === 'invalidated')) {
         return result('claimed');
@@ -414,14 +427,13 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     if (upstream === true) return result('waiting');
     if (upstream == null) return result('unknown', ['dependencies-incomplete']);
     if (decision == null) return result('unknown', ['decisions-incomplete']);
-    const reportAt = time(task.report?.reportedAtUnixMs);
     const activityAt = taskId == null ? null : lastActivityByTask.get(taskId) ?? null;
     const checkpointAt = health === 'inactive' ? time(task.lastCheckpointAtUnixMs) : null;
     const latestActivityAt = Math.max(reportAt ?? -1, activityAt ?? -1, checkpointAt ?? -1);
     const ageMs = latestActivityAt < 0 || latestActivityAt > nowUnixMs ? null : nowUnixMs - latestActivityAt;
     // A session can stay open after work stops. Missing execution facts
     // cannot establish progress or a disconnection.
-    if (health === 'inactive' && ['no_active_session', 'execution_ended', 'claim_not_live'].includes(task.executionHealth?.reason ?? '')) {
+    if (inactiveExecution) {
       if (decision === true) return result('waiting');
       // Personal-synced or never-claimed `in_progress` work (zero Team session, checkpoint,
       // or report) reflects active Personal progress (`running` with `agentActive: false`)
@@ -440,10 +452,7 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
       if (ageMs >= stalledAfterMs) {
         return activityComplete ? result('stalled') : result('unknown', ['activity-incomplete']);
       }
-      if ((task.runtimeState === 'claimed' || task.runtimeState === 'in_progress')
-        && task.report?.completed === false && reportAt != null && nowUnixMs - reportAt < stalledAfterMs) {
-        return result('running');
-      }
+      if (recentWorkReport) return result('running');
       return result('unknown', ['execution-unconfirmed']);
     }
     if (health && health !== 'progressing' && decision !== true) return result('unknown', ['execution-unconfirmed']);

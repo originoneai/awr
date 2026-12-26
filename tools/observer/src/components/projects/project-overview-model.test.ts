@@ -226,6 +226,17 @@ describe('mergeProjectFreshness', () => {
 });
 
 describe('deriveProjectOverview', () => {
+  it('keeps a reported wait visible in its workstream even without a recorded provider', () => {
+    const model = makeModel();
+    model.input.dependencies = { coverage: 'complete', items: [] };
+    model.input.tasks.items = model.input.tasks.items!.map((task) => task.id === 'T-103'
+      ? { ...task, runtimeState: 'claimed', phase: 'waiting_dependency' } : task);
+    const result = deriveProjectOverview({ projectKey: model.project, overview: makeOverview(), model });
+    expect(result.workstreams[0].blockedTasks.map((task) => task.id)).toContain('T-103');
+    const conflict = deriveProjectOverview({ projectKey: model.project, overview: makeOverview(), model: { ...model, ordering: 'incomparable' } });
+    expect(conflict.workstreams[0].blockedTasks.map((task) => task.id)).not.toContain('T-103');
+  });
+
   const entry: ProjectListEntry = {
     key: 'P-001',
     title: '订单协作平台',

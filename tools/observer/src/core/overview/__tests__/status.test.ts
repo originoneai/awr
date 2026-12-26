@@ -188,6 +188,37 @@ describe('verified and unknown guards', () => {
     expect(one({ ...task, report: { completed: false, reportedAtUnixMs: NOW + 1 } }).status).toBe('unknown');
   });
 
+  it('shows reported waits after a merge or an ended attempt without inventing a dependency or completion', () => {
+    const task = startedTask('search', {
+      runtimeState: 'claimed', phase: 'waiting_dependency', acceptance: undefined, acceptanceCount: 1,
+      report: { completed: false, reportedAtUnixMs: NOW - 60_000 },
+      executionHealth: { state: 'inactive', reason: 'execution_ended', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
+    });
+    const merged = startedTask('filters', {
+      ...task, id: 'filters', integrated: true,
+      executionHealth: { ...task.executionHealth!, state: 'waiting', reason: 'reported_ready' },
+    });
+    const approval = reviewRound('filters', 'approved', { reviewerRole: 'simulated_member_reviewer', independent: undefined });
+    const result = deriveOverview(makeInput({
+      tasks: complete([task, merged]), reviewRounds: complete([approval]),
+      activity: { coverage: 'partial', reason: 'permission-restricted', items: [] },
+    }));
+    expect(result.tasks.map(({ status }) => status)).toEqual(['waiting', 'waiting']);
+    expect(result.tasks[1].verification).toEqual({ integrated: true, independentReviewApproved: null, everyCriterionSupported: null });
+    expect(result.taskCounts.byStatus.verified.count).toBe(0);
+    expect(result.waits).toEqual([]);
+    expect(result.chains).toEqual([]);
+    for (const phase of ['waiting_user', 'blocked']) {
+      expect(one({ ...task, phase }).status).toBe('waiting');
+    }
+    expect(one(merged, { reviewRounds: complete([reviewRound('filters', 'open')]) }).status).toBe('review');
+    expect(one(merged, { reviewRounds: complete([reviewRound('filters', 'rejected')]) }).status).toBe('returned');
+    expect(one({ ...task, executionHealth: { ...task.executionHealth!, state: 'recovery' } }).status).toBe('unknown');
+    expect(one({ ...task, report: { completed: false, reportedAtUnixMs: NOW - 4 * DAY } }).status).toBe('stalled');
+    expect(one({ ...task, report: { completed: false, reportedAtUnixMs: NOW + 1 } }).status).toBe('unknown');
+    expect(one({ ...task, report: null }).status).toBe('unknown');
+  });
+
   it('ignores valid project-level audit events with null taskId instead of marking activity unknown', () => {
     const derived = deriveOverview(makeInput({
       tasks: complete([startedTask('running-task')]),

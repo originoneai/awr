@@ -10,7 +10,6 @@ import {
   type CountDetails,
   type CoverageIssue,
   type DerivedTask,
-  type DerivedWait,
   type OverviewDecision,
   type OverviewDerivation,
   type OverviewMember,
@@ -413,13 +412,7 @@ function deriveWorkstreams(
   for (const task of derived?.tasks ?? []) {
     if (task.id) derivedById.set(task.id, task);
   }
-  const waitsByTaskId = new Map<string, DerivedWait[]>();
-  for (const wait of derived?.waits ?? []) {
-    if (!wait.task.id) continue;
-    const list = waitsByTaskId.get(wait.task.id) ?? [];
-    list.push(wait);
-    waitsByTaskId.set(wait.task.id, list);
-  }
+  const tasksWithWaits = new Set(derived?.waits.map((wait) => wait.task.id));
 
   const streamOrder: string[] = [];
   const streamTasks = new Map<string, DerivedTask[]>();
@@ -458,7 +451,8 @@ function deriveWorkstreams(
 
   return streamOrder.map((streamId) => {
     const tasks = streamTasks.get(streamId) ?? [];
-    const blockedTasks = tasks.filter((task) => task.id !== null && (waitsByTaskId.get(task.id)?.length ?? 0) > 0);
+    const blockedTasks = tasks.filter((task) => task.id !== null
+      && (tasksWithWaits.has(task.id) || (tasksComplete && task.status === 'waiting')));
     return {
       id: streamId,
       title: grouped.titles[streamId] ?? null,
