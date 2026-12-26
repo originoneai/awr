@@ -314,106 +314,130 @@ pub(super) async fn read_for_prepare(
         expected_ownership_version: ownership.to_string(),
         expected_contract_hash: contract.clone(),
     };
-    let inputs =
-        if hint["code"] == "prepare_execution" && hint["action"]["op"] == "execution.prepare" {
-            selected_session_id
-                .zip(selected_session_version)
-                .zip(selected_claim)
-                .zip(data["runtime"]["work_version"].as_str())
-                .map(
-                    |(
-                        (
-                            (session_id, expected_session_version),
-                            (claim_id, expected_fence, expected_lease_version),
-                        ),
-                        expected_work_version,
-                    )| {
-                        super::guidance::NextCommandInputs::ExecutionPrepare(
-                            super::guidance::NextExecutionPrepareInputs {
-                                workstream_id: stream_id,
-                                work_id: work.to_string(),
-                                coordinator_epoch: auth.epoch.clone(),
-                                expected_project_revision: auth.revision.to_string(),
-                                expected_authority_version: expected_authority_version.clone(),
-                                expected_ownership_version: ownership.to_string(),
-                                expected_contract_hash: contract.clone(),
-                                session_id,
-                                expected_session_version,
-                                claim_id,
-                                expected_fence,
-                                expected_lease_version,
-                                expected_work_version: expected_work_version.to_string(),
-                            },
-                        )
-                    },
-                )
-        } else if owns_session && hint["action"]["op"] == "session.checkpoint" {
-            selected_session_id.zip(selected_session_version).map(
-                |(session_id, expected_session_version)| {
-                    super::guidance::NextCommandInputs::SessionCheckpoint(
-                        super::guidance::NextSessionCheckpointInputs {
-                            workstream_id: stream_id,
-                            work_id: work.to_string(),
-                            coordinator_epoch: auth.epoch.clone(),
-                            expected_project_revision: auth.revision.to_string(),
-                            expected_authority_version: expected_authority_version.clone(),
-                            expected_ownership_version: ownership.to_string(),
-                            expected_contract_hash: contract.clone(),
-                            session_id,
-                            expected_session_version,
-                            require_client_info: hint["code"] == "declare_client",
-                        },
-                    )
+    let inputs = if (hint["code"] == "prepare_execution"
+        && hint["action"]["op"] == "execution.prepare")
+        || (hint["code"] == "start_execution"
+            && hint["action"]["op"] == "execution.start"
+            && owns_session)
+    {
+        selected_session_id
+            .zip(selected_session_version)
+            .zip(selected_claim)
+            .zip(data["runtime"]["work_version"].as_str())
+            .and_then(
+                |(
+                    (
+                        (session_id, expected_session_version),
+                        (claim_id, expected_fence, expected_lease_version),
+                    ),
+                    expected_work_version,
+                )| {
+                    let inputs = super::guidance::NextExecutionPrepareInputs {
+                        workstream_id: stream_id,
+                        work_id: work.to_string(),
+                        coordinator_epoch: auth.epoch.clone(),
+                        expected_project_revision: auth.revision.to_string(),
+                        expected_authority_version: expected_authority_version.clone(),
+                        expected_ownership_version: ownership.to_string(),
+                        expected_contract_hash: contract.clone(),
+                        session_id,
+                        expected_session_version,
+                        claim_id,
+                        expected_fence,
+                        expected_lease_version,
+                        expected_work_version: expected_work_version.to_string(),
+                    };
+                    use super::guidance::NextCommandInputs;
+                    if hint["action"]["op"] == "execution.prepare" {
+                        return Some(NextCommandInputs::ExecutionPrepare(inputs));
+                    }
+                    // The latest project-wide observation can belong to a different
+                    // session. Never compose its run ID with a selected session's claim.
+                    let run = &data["execution"];
+                    if run["execution_id"] != data["session_execution"]["execution_id"]
+                        || run["session_id"] != inputs.session_id
+                        || run["claim_id"] != inputs.claim_id
+                        || run["fence"] != inputs.expected_fence
+                        || run["contract_hash"] != inputs.expected_contract_hash
+                        || run["receipt_details_available"] != true
+                    {
+                        return None;
+                    }
+                    Some(NextCommandInputs::ExecutionStart {
+                        inputs,
+                        execution_id: run["execution_id"].as_str()?.to_string(),
+                        execution_version: run["execution_version"].as_str()?.to_string(),
+                        input_digest: run["input_digest"].as_str()?.to_string(),
+                    })
                 },
             )
-        } else if hint["action"]["op"] == "session.start" {
-            Some(super::guidance::NextCommandInputs::SessionStart(
-                command_inputs.clone(),
-            ))
-        } else if matches!(
-            hint["action"]["op"].as_str(),
-            Some("task.claim_available" | "task.accept_assignment")
-        ) {
-            let accept_assignment = hint["action"]["op"] == "task.accept_assignment";
-            // Claim admission defines an absent runtime row as version zero.
-            // Any present row must still carry its actual projected version.
-            let expected_work_version = data["runtime"]["work_version"]
-                .as_str()
-                .or_else(|| data["runtime"].is_null().then_some("0"));
-            selected_session_id
-                .zip(selected_session_version)
-                .zip(data["responsibility"]["version"].as_str())
-                .zip(expected_work_version)
-                .map(
-                    |(
-                        ((session_id, expected_session_version), expected_responsibility_version),
-                        expected_work_version,
-                    )| {
-                        let inputs = super::guidance::NextTaskTakeInputs {
-                            command: command_inputs,
-                            session_id,
-                            expected_session_version,
-                            expected_responsibility_version: expected_responsibility_version
-                                .to_string(),
-                            expected_work_version: expected_work_version.to_string(),
-                            assignment_request_key: accept_assignment
-                                .then(|| {
-                                    data["responsibility"]["pending"]["transfer_request_key"]
-                                        .as_str()
-                                        .map(str::to_string)
-                                })
-                                .flatten(),
-                        };
-                        if accept_assignment {
-                            super::guidance::NextCommandInputs::TaskAcceptAssignment(inputs)
-                        } else {
-                            super::guidance::NextCommandInputs::TaskClaimAvailable(inputs)
-                        }
+    } else if owns_session && hint["action"]["op"] == "session.checkpoint" {
+        selected_session_id.zip(selected_session_version).map(
+            |(session_id, expected_session_version)| {
+                super::guidance::NextCommandInputs::SessionCheckpoint(
+                    super::guidance::NextSessionCheckpointInputs {
+                        workstream_id: stream_id,
+                        work_id: work.to_string(),
+                        coordinator_epoch: auth.epoch.clone(),
+                        expected_project_revision: auth.revision.to_string(),
+                        expected_authority_version: expected_authority_version.clone(),
+                        expected_ownership_version: ownership.to_string(),
+                        expected_contract_hash: contract.clone(),
+                        session_id,
+                        expected_session_version,
+                        require_client_info: hint["code"] == "declare_client",
                     },
                 )
-        } else {
-            None
-        };
+            },
+        )
+    } else if hint["action"]["op"] == "session.start" {
+        Some(super::guidance::NextCommandInputs::SessionStart(
+            command_inputs.clone(),
+        ))
+    } else if matches!(
+        hint["action"]["op"].as_str(),
+        Some("task.claim_available" | "task.accept_assignment")
+    ) {
+        let accept_assignment = hint["action"]["op"] == "task.accept_assignment";
+        // Claim admission defines an absent runtime row as version zero.
+        // Any present row must still carry its actual projected version.
+        let expected_work_version = data["runtime"]["work_version"]
+            .as_str()
+            .or_else(|| data["runtime"].is_null().then_some("0"));
+        selected_session_id
+            .zip(selected_session_version)
+            .zip(data["responsibility"]["version"].as_str())
+            .zip(expected_work_version)
+            .map(
+                |(
+                    ((session_id, expected_session_version), expected_responsibility_version),
+                    expected_work_version,
+                )| {
+                    let inputs = super::guidance::NextTaskTakeInputs {
+                        command: command_inputs,
+                        session_id,
+                        expected_session_version,
+                        expected_responsibility_version: expected_responsibility_version
+                            .to_string(),
+                        expected_work_version: expected_work_version.to_string(),
+                        assignment_request_key: accept_assignment
+                            .then(|| {
+                                data["responsibility"]["pending"]["transfer_request_key"]
+                                    .as_str()
+                                    .map(str::to_string)
+                            })
+                            .flatten(),
+                    };
+                    if accept_assignment {
+                        super::guidance::NextCommandInputs::TaskAcceptAssignment(inputs)
+                    } else {
+                        super::guidance::NextCommandInputs::TaskClaimAvailable(inputs)
+                    }
+                },
+            )
+    } else {
+        None
+    };
     data["guidance"] = hint;
     Ok((data, inputs))
 }

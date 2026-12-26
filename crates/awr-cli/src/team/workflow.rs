@@ -2,7 +2,7 @@
 //!
 //! Wraps multi-step atomic Team query/command sequences (`work.prepare`, `session.start`,
 //! `claim.acquire`, `session.checkpoint`, `delivery.*`, `review.decide`, `handoff.propose`,
-//! `work.recovery`) behind 6 intent-level CLI commands while preserving all underlying
+//! `work.recovery`) behind intent-level CLI commands while preserving all underlying
 //! optimistic-concurrency preconditions and audit trails.
 
 use super::binding::{TeamBinding, load_project_binding, open_companion, workstation_id};
@@ -469,15 +469,11 @@ pub(crate) fn build_checkpoint_args(
     })
 }
 
-// Use the very same session version for reading continuity and for the checkpoint write.
-// Re-inspecting only to refresh the version would allow an intervening update to be lost.
-fn inspect_checkpoint_progress(
+fn active_session<'a>(
     prepared: &PreparedWork,
-    inspected: &Value,
+    inspected: &'a Value,
     session_id: &str,
-    next_action: &mut Option<String>,
-    open_loops: &mut Option<Vec<String>>,
-) -> awr_core::Result<String> {
+) -> awr_core::Result<&'a Value> {
     let data = &inspected["data"];
     let [session] = data["items"]
         .as_array()
@@ -507,6 +503,19 @@ fn inspect_checkpoint_progress(
             "The selected Team session or work contract changed. Refresh the task before publishing.".into(),
         ));
     }
+    Ok(session)
+}
+
+// Use the very same session version for reading continuity and for the checkpoint write.
+// Re-inspecting only to refresh the version would allow an intervening update to be lost.
+fn inspect_checkpoint_progress(
+    prepared: &PreparedWork,
+    inspected: &Value,
+    session_id: &str,
+    next_action: &mut Option<String>,
+    open_loops: &mut Option<Vec<String>>,
+) -> awr_core::Result<String> {
+    let session = active_session(prepared, inspected, session_id)?;
     let version = &session["session_version"];
     let version = version
         .as_u64()
@@ -688,8 +697,20 @@ pub(super) fn submit_team_checkpoint(
     Ok(remote_response)
 }
 
+fn valid_execution_path(path: &str) -> bool {
+    path.len() <= 4096
+        && !path.contains(['\\', ':'])
+        && !path.chars().any(char::is_control)
+        && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+}
+
 mod pickup;
+mod report;
+mod start;
 pub use pickup::run_pickup;
+pub(super) use report::confirm_receipt as confirm_execution_report;
+pub use report::{ExecutionReportArgs, run_execution_report};
+pub use start::{ExecutionStartArgs, run_execution_start};
 
 pub fn run_sync_checkpoint(
     project: &Path,
@@ -1314,7 +1335,22 @@ pub(super) fn reconcile_pending_outbox(
     let mut items = Vec::with_capacity(pending.len());
 
     for entry in &pending {
-        match client.reconcile_outbox_entry(entry, store) {
+        let result = client
+            .reconcile_outbox_entry(entry, store)
+            .and_then(|response| {
+                if response["ok"] == false || response["receipt"]["ok"] == false {
+                    store.mark_outbox_manual_check(
+                        &entry.request_id,
+                        "Team did not confirm this command",
+                    )?;
+                    return Err(CliFailure::invalid_team_response(
+                        "unconfirmed command",
+                        200,
+                    ));
+                }
+                Ok(response)
+            });
+        match result {
             Ok(resp) => {
                 committed += 1;
                 items.push(json!({
@@ -2324,7 +2360,12 @@ mod tests {
                 }
                 let mut req_bytes = vec![0u8; content_len];
                 reader.read_exact(&mut req_bytes).unwrap();
-                received.push(serde_json::from_slice(&req_bytes).unwrap());
+                let request: Value = serde_json::from_slice(&req_bytes).unwrap();
+                let body_resp = body_resp.replace(
+                    "__REQUEST_ID__",
+                    request["request_id"].as_str().unwrap_or_default(),
+                );
+                received.push(request);
 
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2358,6 +2399,10 @@ mod tests {
         .unwrap();
         dir
     }
+
+    mod execution_start;
+
+    mod execution_report;
 
     fn responsibility(relation: &str) -> Value {
         let mut r = json!({"relation":relation, "version":"4","member_person_id":"alice",

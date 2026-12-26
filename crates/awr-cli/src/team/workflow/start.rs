@@ -1,0 +1,432 @@
+//! Prepare a caller-managed run and obtain a single, original admission response.
+use super::*;
+use crate::team::{output, selector};
+use awr_store::companion::OutboxState;
+use std::time::Instant;
+
+#[derive(Debug, Args)]
+pub struct ExecutionStartArgs {
+    /// Task you have picked up in this Team project.
+    #[arg(long, value_parser = selector)]
+    work: String,
+    /// Confirm the session. Defaults to the session holding your live claim.
+    #[arg(long, value_parser = selector)]
+    session: Option<String>,
+    /// Measured SHA-256 of the actual execution input, in lowercase hexadecimal.
+    #[arg(long, value_name = "HEX")]
+    input_digest: String,
+    /// Project-relative path covered by your contract. Repeat for multiple paths.
+    #[arg(long, required = true, value_name = "PATH")]
+    scope: Vec<String>,
+    /// Preview the next request without preparing, starting or claiming work.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+fn changed() -> Error {
+    Error::SourceConflict("The current owner, claim or execution could not be confirmed. Check `awr team work snapshot` for this task and follow its guidance. Do not begin effects.".into())
+}
+
+fn positive(value: &Value) -> awr_core::Result<&str> {
+    value
+        .as_str()
+        .filter(|s| {
+            !s.starts_with('0')
+                && s.bytes().all(|b| b.is_ascii_digit())
+                && s.parse::<i64>().is_ok_and(|n| n > 0)
+        })
+        .ok_or_else(changed)
+}
+
+fn check_scope(args: &ExecutionStartArgs) -> awr_core::Result<()> {
+    if args.input_digest.len() != 64
+        || !args
+            .input_digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Error::InvalidInput(
+            "Measure the input and pass --input-digest as 64 lowercase hexadecimal digits.".into(),
+        ));
+    }
+    if args.scope.is_empty()
+        || args.scope.len() > 128
+        || args
+            .scope
+            .iter()
+            .enumerate()
+            .any(|(i, p)| args.scope[..i].contains(p) || !valid_execution_path(p))
+    {
+        return Err(Error::InvalidInput(
+            "Supply up to 128 distinct, canonical project-relative paths with --scope.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn plan(client: &TeamClient, args: &ExecutionStartArgs, session: Option<&str>) -> CliResult<Value> {
+    let mut q = json!({"protocol_version":1,"op":"work.snapshot","work_id":args.work,"max_context_bytes":262144});
+    if let Some(sid) = session {
+        q["session_id"] = json!(sid);
+    }
+    let snapshot = client.query_raw(&q)?;
+    output::validate("work.snapshot", &snapshot)?;
+    let data = &snapshot["data"];
+    let obs = &data["observation"];
+    let owner = &data["responsibility"];
+    if obs["waiting_user"] == true
+        || matches!(
+            obs["progress"]["phase"].as_str(),
+            Some("blocked" | "waiting_user" | "waiting_dependency")
+        )
+        || obs["structured_waits"]["items"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+    {
+        return Err(Error::RuleViolation("A wait or blocker is still recorded. Resolve it and update progress with `awr team sync-checkpoint` before starting.".into()).into());
+    }
+    let sid = string_at(obs, "/session/id").ok_or_else(changed)?;
+    let claim_id = string_at(obs, "/claim/id").ok_or_else(changed)?;
+    let stream = string_at(&snapshot, "/workstream_id").ok_or_else(changed)?;
+    if data["work_id"] != args.work
+        || data["context_complete"] != true
+        || data["definition_state"] != "enabled"
+        || owner["relation"] != "owned_by_me"
+        || owner["current_executor_matches_client"] != true
+        || owner["coordination_allowed_advisory"] != true
+        || session.is_some_and(|id| id != sid)
+        || obs["session"]["state"] != "active"
+        || obs["claim"]["lease_live"] != true
+        || obs["claim"]["state"] != "active"
+        || obs["claim"]["epoch_matches_current"] != true
+        || data["runtime"]["recovery_blocked"] != false
+        || !data["runtime"]["selected_completion_id"].is_null()
+        || matches!(
+            data["runtime"]["state"].as_str(),
+            Some("completed" | "archived" | "cancelled")
+        )
+        || obs["dependencies_ready_advisory"] == false
+    {
+        return Err(changed().into());
+    }
+    let run = &obs["execution"];
+    let prepared = run["state"] == "prepared";
+    let settled = matches!(
+        run["state"].as_str(),
+        Some("succeeded" | "failed" | "cancelled")
+    ) && run["effects_settled"] == true
+        && run["recovery_blocked"] == false;
+    if !run.is_null() && !prepared && !settled {
+        return Err(CliFailure::client(
+            "ExecutionPending",
+            "An execution still needs attention. No new run was started.",
+            json!({"execution_id":run["execution_id"],"state":run["state"],"next_action":"Inspect the original execution. Report its actual outcome or follow authorized recovery before starting another."}),
+        ));
+    }
+    if prepared
+        && (run["session_id"] != sid
+            || run["claim_id"] != claim_id
+            || run["owned_by_client"] != true
+            || run["epoch_matches_current"] != true
+            || run["contract_matches_current"] != true
+            || run["lease_live"] != true
+            || run["cancel_requested"] != false
+            || run["input_digest"] != args.input_digest
+            || run["fence"] != data["runtime"]["last_fence"])
+    {
+        return Err(changed().into());
+    }
+    q["op"] = json!("work.prepare");
+    q["session_id"] = json!(sid);
+    q["workstream_id"] = json!(stream);
+    let current = client.query_raw(&q)?;
+    output::validate("work.prepare", &current)?;
+    let work = PreparedWork::from_prepare_response(&current, &args.work, None)?;
+    for key in [
+        "work_id",
+        "contract_hash",
+        "ownership_version",
+        "runtime",
+        "responsibility",
+        "context_complete",
+        "definition_state",
+    ] {
+        if data[key] != current["data"][key] {
+            return Err(changed().into());
+        }
+    }
+    let guidance = &current["data"]["guidance"];
+    let op = if prepared {
+        "execution.start"
+    } else {
+        "execution.prepare"
+    };
+    if guidance["action"]["op"] != op
+        && !(settled
+            && ((guidance["code"] == "report_at_boundary"
+                && guidance["action"]["op"] == "session.checkpoint")
+                || (guidance["code"] == "submission"
+                    && guidance["action"]["op"] == "delivery.neutral.inspect")))
+    {
+        return Err(CliFailure::client(
+            "ExecutionNotReady",
+            "Follow the current Team guidance before starting.",
+            json!({"work_id":args.work,"next_action":guidance["action"]["note"]}),
+        ));
+    }
+    let sessions = inspect_session(client, &sid, &args.work, Some(&stream))?;
+    output::validate("session.inspect", &sessions)?;
+    let active = active_session(&work, &sessions, &sid)?;
+    let claimed = client.query_raw(
+        &json!({"protocol_version":1,"op":"claim.inspect","work_id":args.work,
+        "session_id":sid,"workstream_id":stream,"claim_id":claim_id}),
+    )?;
+    output::validate("claim.inspect", &claimed)?;
+    for key in [
+        "project_revision",
+        "coordinator_epoch",
+        "workstream_id",
+        "authority_version",
+    ] {
+        if [&snapshot, &sessions, &claimed]
+            .iter()
+            .any(|r| r[key] != current[key])
+        {
+            return Err(changed().into());
+        }
+    }
+    let claim = &claimed["data"];
+    if claim["claim_id"] != claim_id
+        || claim["session_id"] != sid
+        || claim["state"] != "active"
+        || claim["owned_by_client"] != true
+        || claim["lease_live"] != true
+        || claim["current_fence"] != true
+        || claim["epoch_matches_current"] != true
+        || claim["fence"] != data["runtime"]["last_fence"]
+        || claim["execution_eligibility_advisory"] == false
+    {
+        return Err(changed().into());
+    }
+    let mut fields = json!({"session_id":sid,"expected_session_version":positive(&active["session_version"])?,
+        "claim_id":claim_id,"expected_fence":positive(&claim["fence"])?,
+        "expected_lease_version":positive(&claim["lease_version"])?,
+        "expected_work_version":positive(&data["runtime"]["work_version"])?});
+    if prepared {
+        fields["execution_id"] = json!(string_at(run, "/execution_id").ok_or_else(changed)?);
+        fields["expected_execution_version"] = json!(positive(&run["execution_version"])?);
+        fields["expected_input_digest"] = json!(args.input_digest);
+    }
+    let mut cmd = work.build_command(op, &format!("run-{}", Id::new()), fields);
+    if guidance["action"]["op"] == op
+        && let Some(base) = guidance["action"].get("command_base")
+    {
+        let mut supplied = base.clone();
+        if !supplied.is_object() {
+            return Err(changed().into());
+        }
+        supplied["request_id"] = cmd["request_id"].clone();
+        if supplied != cmd {
+            return Err(changed().into());
+        }
+    }
+    if prepared {
+        cmd["args"]["execution_mode"] = json!("caller_managed");
+    } else {
+        cmd["args"]["input_digest"] = json!(args.input_digest);
+        cmd["args"]["declared_scope"] = json!(args.scope);
+    }
+    Ok(cmd)
+}
+
+fn matching_receipt(cmd: &Value, receipt: &Value) -> bool {
+    let data = &receipt["data"];
+    receipt["ok"] != false
+        && [
+            "op",
+            "request_id",
+            "work_id",
+            "workstream_id",
+            "coordinator_epoch",
+        ]
+        .iter()
+        .all(|k| receipt[*k] == cmd[*k])
+        && receipt["contract_hash"] == cmd["expected_contract_hash"]
+        && receipt["ownership_version"] == cmd["expected_ownership_version"]
+        && receipt["authority_version"] == cmd["expected_authority_version"]
+        && data["session_id"] == cmd["args"]["session_id"]
+        && data["claim_id"] == cmd["args"]["claim_id"]
+        && data["fence"] == cmd["args"]["expected_fence"]
+        && data["dispatched"] == false
+        && string_at(data, "/execution_id").is_some()
+}
+
+fn verify_prepare(cmd: &Value, receipt: &Value, start: &Value, args: &ExecutionStartArgs) -> bool {
+    let data = &receipt["data"];
+    matching_receipt(cmd, receipt)
+        && data["state"] == "prepared"
+        && cmd["args"]["declared_scope"] == json!(args.scope)
+        && cmd["args"]["input_digest"] == args.input_digest
+        && data["input_digest"] == args.input_digest
+        && data["execution_id"] == start["args"]["execution_id"]
+        && data["execution_version"] == start["args"]["expected_execution_version"]
+        && [
+            "work_id",
+            "workstream_id",
+            "coordinator_epoch",
+            "expected_contract_hash",
+            "expected_ownership_version",
+            "expected_authority_version",
+        ]
+        .iter()
+        .all(|k| cmd[*k] == start[*k])
+        && ["session_id", "claim_id", "expected_fence"]
+            .iter()
+            .all(|k| cmd["args"][*k] == start["args"][*k])
+}
+
+fn unconfirmed(cmd: &Value) -> CliFailure {
+    CliFailure::client(
+        "ExecutionUnconfirmed",
+        "No execution authority confirmed. Do not begin or repeat the run.",
+        json!({"request_id":cmd["request_id"],"work_id":cmd["work_id"],"execution_id":cmd["args"]["execution_id"],
+        "next_action":"Check the original request with `awr team command inspect REQUEST_ID --work WORK`. A historical receipt cannot authorize execution."}),
+    )
+}
+
+pub fn run_execution_start(
+    project: &Path,
+    args: &ExecutionStartArgs,
+    json_output: bool,
+) -> CliResult<()> {
+    check_scope(args)?;
+    let root = canonical_root(project);
+    let binding = load_project_binding(&root)?.ok_or_else(|| {
+        Error::InvalidInput("Open the bound Team project where you picked up the task.".into())
+    })?;
+    let client = TeamClient::from_binding(&root, &binding)?;
+    let mut cmd = plan(&client, args, args.session.as_deref())?;
+    if args.dry_run {
+        print_value(
+            &json!({"ok":true,"dry_run":true,"execution_authorized":false,"payload":cmd}),
+            json_output,
+        );
+        return Ok(());
+    }
+    let store = open_companion(&root, Some(&binding))?;
+    let mut original = None;
+    for entry in store.list_outbox(None)? {
+        if entry.work_id != args.work {
+            continue;
+        }
+        if matches!(
+            entry.state,
+            OutboxState::Pending
+                | OutboxState::InFlight
+                | OutboxState::ManualCheck
+                | OutboxState::Expired
+        ) {
+            return Err(CliFailure::client(
+                "TeamCommandPending",
+                "A previous request for this task needs checking before a new run.",
+                json!({"request_id":entry.request_id,"work_id":args.work,"next_action":"Inspect this request and reconcile outstanding commands before starting."}),
+            ));
+        }
+        if cmd["op"] == "execution.start"
+            && entry.op == "execution.prepare"
+            && entry.state == OutboxState::Committed
+            && let Some(cached) = store.get_cached_receipt(&entry.request_id)?
+        {
+            let receipt: Value =
+                serde_json::from_str(&cached.receipt_json).map_err(|_| changed())?;
+            if receipt["data"]["execution_id"] == cmd["args"]["execution_id"] {
+                original = Some((
+                    serde_json::from_str(&entry.payload_json).map_err(|_| changed())?,
+                    receipt,
+                ));
+            }
+        }
+    }
+    if cmd["op"] == "execution.prepare" {
+        let sid = cmd["args"]["session_id"].as_str().ok_or_else(changed)?;
+        let ctx = OutboxContext {
+            store: &store,
+            project_key: &binding.project_key,
+            actor_id: binding.actor_id.as_deref(),
+            client_id: binding.client_id.as_deref(),
+            work_id: &args.work,
+            workstream_id: cmd["workstream_id"].as_str(),
+            session_id: Some(sid),
+            semantic_summary: "Prepare a caller-managed execution",
+        };
+        let response = client.execute_command_with_outbox(&cmd, Some(&ctx))?;
+        let receipt = &response["receipt"];
+        if response["ok"] == false
+            || !matching_receipt(&cmd, receipt)
+            || receipt["data"]["state"] != "prepared"
+            || receipt["data"]["input_digest"] != args.input_digest
+        {
+            store.mark_outbox_manual_check(
+                cmd["request_id"].as_str().unwrap(),
+                "Unconfirmed execution preparation",
+            )?;
+            return Err(unconfirmed(&cmd));
+        }
+        let start = plan(&client, args, Some(sid))?;
+        original = Some((cmd, receipt.clone()));
+        cmd = start;
+    }
+    if cmd["op"] != "execution.start"
+        || !original
+            .is_some_and(|(prepare, receipt)| verify_prepare(&prepare, &receipt, &cmd, args))
+    {
+        return Err(Error::SourceConflict("The original preparation and exact input and paths could not be verified. Inspect the prepared execution in its original workspace before continuing.".into()).into());
+    }
+    let id = cmd["args"]["execution_id"].as_str().ok_or_else(changed)?;
+    // Never enqueue or replay a start. Only its original live response may grant a run.
+    let key = format!("execution_start:{id}");
+    if let Some(previous) = store.get_meta(&key)? {
+        cmd["request_id"] = json!(previous);
+        return Err(unconfirmed(&cmd));
+    }
+    store.set_meta(&key, cmd["request_id"].as_str().unwrap())?;
+    let sent = Instant::now();
+    let response = client.command_raw(&cmd).map_err(|failure| match failure {
+        CliFailure::TeamRemote {
+            status: Some(400..=499),
+            ..
+        } => failure,
+        _ => unconfirmed(&cmd),
+    })?;
+    let receipt = &response["receipt"];
+    let data = &receipt["data"];
+    if response["ok"] == false
+        || response["replayed"] != false
+        || response["execution_authorized"] != true
+        || !matching_receipt(&cmd, receipt)
+        || data["execution_id"] != id
+        || data["state"] != "running"
+        || data["execution_mode"] != "caller_managed"
+        || data["admission"] != "granted_at_commit"
+        || data["input_digest"] != args.input_digest
+        || data["declared_scope"] != json!(args.scope)
+        || !data["lease_remaining_ms"]
+            .as_str()
+            .and_then(|s| s.parse::<u128>().ok())
+            .is_some_and(|ms| ms > sent.elapsed().as_millis())
+    {
+        return Err(unconfirmed(&cmd));
+    }
+    if json_output {
+        print_value(
+            &json!({"ok":true,"execution_authorized":true,"execution_id":id,"session_id":data["session_id"],
+            "request_id":cmd["request_id"],"work_id":args.work,"next_action":data["next_action"],"remote_response":response}),
+            true,
+        );
+    } else {
+        println!(
+            "Execution {id} admitted once under the current lease. Stop and report with `awr team execution report` before publishing or requesting review."
+        );
+    }
+    Ok(())
+}

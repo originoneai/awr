@@ -967,6 +967,12 @@ async fn assert_entry_guidance(store: &WorkstreamReadStore, session: &str, op: &
             hint["action"]["caller_slots"],
             json!(["request_id", "args.input_digest", "args.declared_scope"])
         );
+    } else if op == "execution.start" {
+        assert_eq!(
+            hint["action"]["caller_slots"],
+            json!(["request_id", "args.execution_mode"])
+        );
+        assert_eq!(hint["action"]["command_base"]["op"], op);
     } else if op == "session.checkpoint" {
         assert_checkpoint_command_base(hint, session, &p);
     } else {
@@ -983,14 +989,20 @@ async fn assert_entry_guidance(store: &WorkstreamReadStore, session: &str, op: &
     assert_eq!(snapshot_hint["action"]["op"], op);
     assert_no_prepare_base(snapshot_hint);
     assert_eq!(snapshot["data"]["observation"]["guidance"], *snapshot_hint);
-    if op != "execution.prepare" && op != "session.checkpoint" {
+    if !matches!(
+        op,
+        "execution.prepare" | "execution.start" | "session.checkpoint"
+    ) {
         assert_eq!(*snapshot_hint, *hint);
     }
     assert_eq!(
         snapshot["data"]["observation"]["execution_authorized"],
         false
     );
-    if op == "execution.prepare" || op == "session.checkpoint" {
+    if matches!(
+        op,
+        "execution.prepare" | "execution.start" | "session.checkpoint"
+    ) {
         let mut mandatory = snapshot["data"].clone();
         mandatory.as_object_mut().unwrap().remove("guidance");
         let budget = serde_json::to_vec(&mandatory).unwrap().len();
@@ -1243,26 +1255,30 @@ async fn both_intake_paths_guide_owned_preparation_and_exact_execution_admission
         let p = assert_entry_guidance(&store, &session, "execution.start").await;
         assert_eq!(entry_state(&admin).await, before);
         let execution = &prepared["receipt"]["data"];
+        let mut start = p["data"]["guidance"]["action"]["command_base"].clone();
+        assert_eq!(start["args"]["session_id"], session);
+        assert_eq!(start["args"]["claim_id"], claim["claim_id"]);
+        assert_eq!(start["args"]["expected_fence"], claim["fence"]);
+        assert_eq!(
+            start["args"]["expected_lease_version"],
+            claim["lease_version"]
+        );
+        assert_eq!(start["args"]["execution_id"], execution["execution_id"]);
+        assert_eq!(
+            start["args"]["expected_execution_version"],
+            execution["execution_version"]
+        );
+        assert_eq!(start["args"]["expected_input_digest"], input);
+        assert_eq!(
+            start["args"]["expected_work_version"],
+            p["data"]["runtime"]["work_version"]
+        );
+        assert_eq!(start["args"]["expected_session_version"], "1");
+        start["request_id"] = json!("entry-start");
+        start["args"]["execution_mode"] = json!("caller_managed");
         store
             .commands()
-            .execute(
-                TENANT,
-                PROJECT,
-                A,
-                command(
-                    &p,
-                    "entry-start",
-                    "execution.start",
-                    json!({
-                "session_id":session,"expected_session_version":"1",
-                "claim_id":claim["claim_id"],"expected_fence":claim["fence"],
-                "expected_lease_version":claim["lease_version"],
-                "execution_id":execution["execution_id"],
-                "expected_execution_version":execution["execution_version"],
-                "expected_work_version":p["data"]["runtime"]["work_version"],
-                "execution_mode":"caller_managed","expected_input_digest":input}),
-                ),
-            )
+            .execute(TENANT, PROJECT, A, serde_json::from_value(start).unwrap())
             .await
             .unwrap();
         let before = entry_state(&admin).await;

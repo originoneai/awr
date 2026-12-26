@@ -93,6 +93,41 @@ to a Team member automatically. Inspect historical personal notes with
 from the last shared checkpoint. Local separation does not protect files
 against other users who can read the same database.
 
+## Start and report a local execution
+
+From a bound checkout, pick up the task, read its current contract and measure
+the inputs you actually used. Include every intended workspace effect in
+the scope, repeating `--scope` for separate paths.
+
+```sh
+awr team execution start --work "$WORK" --input-digest "$INPUT_SHA256" --scope src
+```
+
+Start work only on the original successful admission and within the live
+lease. The CLI checks the current caller, session, claim and contract. It
+prepares and starts one caller-managed execution. An optional `--session`
+confirms the session. A dry run previews the next request without sending it.
+If the result is uncertain, inspect the original request and the execution
+before proceeding. A replay cannot authorize another run.
+
+Stop the executor and check its effects before publishing. For example, for
+a successful workspace run that changed one file and had no external effects:
+
+```sh
+awr team execution report "$EXECUTION_ID" --work "$WORK" \
+  --outcome succeeded --output-file src/filter.js --observed-path src/filter.js \
+  --executor-stopped true --no-external-effects true --note "Filter tests passed"
+```
+
+Repeat `--observed-path` for every affected path, including removals and
+imports, or explicitly state `--no-changes`. The CLI hashes the exact file
+locally and measures the reporting system, architecture and CLI version.
+The file contents stay local until a separate evidence submission.
+Use both declarations only for a workspace settlement and state each
+truthfully. If the outcome is unknown, report `unknown` and follow the
+recovery instructions. An execution report does not approve or merge work.
+See [execution settlement](team-execution-settlement.md) for the full policy.
+
 ## Individual reads
 
 For the following commands, omit `--remote NAME` to use the project binding.

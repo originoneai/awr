@@ -497,6 +497,12 @@ mod workspace_settlement_tests {
                 );
                 assert!(note.contains("never declare no_external_effects=true"));
             }
+            assert!(
+                hint["action"]["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("awr team execution report")
+            );
             assert!(hint.to_string().len() < 1500);
             for field in ["when", "because", "recheck_on"] {
                 assert!(!hint[field].as_str().unwrap().is_empty());

@@ -136,20 +136,22 @@ pub enum TeamCommand {
         #[command(subcommand)]
         command: ClaimCommand,
     },
-    /// Inspect a recorded execution without starting or retrying it.
+    /// Start a caller-managed execution, inspect its status or report the outcome.
     Execution {
         #[command(subcommand)]
         command: ExecutionCommand,
     },
-    /// Inspect an original request, or validate a legacy envelope locally.
+    /// Inspect a request or submit a command with --body. On a bound project this can write to Team.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Command {
         #[command(subcommand)]
         read: Option<CommandRead>,
         #[arg(long)]
         remote: Option<String>,
+        /// Submit this JSON command to the bound project. Use execution start or report for guided commands.
         #[arg(long, required = true)]
         body: Option<String>,
+        /// Local legacy validation only. Nothing is sent to Team.
         #[arg(long)]
         offline: bool,
     },
@@ -217,6 +219,16 @@ pub enum ClaimCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ExecutionCommand {
+    /// Prepare and start one caller-managed execution under your live claim.
+    Start(workflow::ExecutionStartArgs),
+    /// Report a terminal outcome for your own execution through the project binding.
+    #[command(
+        after_help = "Report before pushing, publishing, requesting external review or deploying.
+For workspace settlement, explicitly state both --executor-stopped and --no-external-effects.
+awr team execution report RUN --work TASK --outcome succeeded --note 'Tests passed' --output-file src/result.txt --observed-path src/result.txt --executor-stopped true --no-external-effects true"
+    )]
+    Report(workflow::ExecutionReportArgs),
+    /// Inspect a recorded execution without starting or retrying it.
     Inspect {
         #[arg(value_name = "EXECUTION_ID", value_parser = selector)]
         execution: String,
@@ -283,6 +295,7 @@ pub struct WorkSelection {
 #[derive(Debug, Args)]
 #[group(id = "record_work_selection", required = true, multiple = true)]
 pub struct RecordWorkSelection {
+    /// Task that owns this record.
     #[arg(long, value_name = "WORK", value_parser = selector)]
     work: Option<String>,
     /// Select by session; may accompany --work if both identify the same work.
@@ -579,6 +592,12 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
             (scope.remote.remote.as_deref(), query)
         }
         TeamCommand::Execution {
+            command: ExecutionCommand::Start(args),
+        } => return workflow::run_execution_start(project, args, json),
+        TeamCommand::Execution {
+            command: ExecutionCommand::Report(args),
+        } => return workflow::run_execution_report(project, args, json),
+        TeamCommand::Execution {
             command: ExecutionCommand::Inspect { execution, scope },
         } => {
             let mut query = QueryRequest::new("execution.inspect").record(scope);
@@ -600,6 +619,17 @@ pub fn run(project: &Path, command: &TeamCommand, json: bool) -> CliResult<()> {
             offline,
         } => {
             let parsed = parse_json_body(body.as_deref().expect("clap requires legacy body"))?;
+            if *offline
+                && remote.is_none()
+                && matches!(
+                    parsed["op"].as_str(),
+                    Some("execution.prepare" | "execution.start" | "execution.report")
+                )
+            {
+                return Err(Error::InvalidInput(
+                    "Offline mode cannot start or report a Team execution. Nothing was sent. From the connected project, use `awr team execution start --help` or `awr team execution report --help`. Use --dry-run to preview without writing.".into()
+                ).into());
+            }
             if !offline && remote.is_none() {
                 if let Some(binding) = binding::load_project_binding(project)? {
                     let client = client::TeamClient::from_binding(project, &binding)?;
