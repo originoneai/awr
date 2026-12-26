@@ -855,7 +855,7 @@ fn prepare_pr_delivery(
         .ok_or_else(changed)?;
     let simulated = current["data"]["published_contract"]["completion_policy"]
         == awr_team::ExecutionSettlementPolicy::SIMULATED_MEMBER_COMPLETION_POLICY;
-    if !required && !simulated {
+    if !required && !simulated && args.evidence_id.is_none() {
         return Ok(prepared);
     }
     if required {
@@ -895,6 +895,13 @@ fn prepare_pr_delivery(
         || (simulated && !evidence["execution_id"].is_string())
     {
         return Err(Error::RuleViolation("Supply current evidence for this task and its execution before registering a pull request.".into()).into());
+    }
+    // The work-level submission may describe a different, newer evidence ID.
+    let submission = &evidence["submission"];
+    if (required || evidence.get("submission").is_some())
+        && (submission["candidate_current"] != true || submission["inspectable"] != true)
+    {
+        return Err(Error::RuleViolation("No pull request was registered. Team could not verify the selected version and files for this evidence. Use --evidence-id from the current delivery on a Team server that supports this check.".into()).into());
     }
     Ok(prepared)
 }
@@ -1081,6 +1088,35 @@ fn review_changed() -> Error {
     Error::SourceConflict("Refresh the open review, check your permissions and inspect your sessions with `awr team work next`. If a session already exists, use --session with its ID.".into())
 }
 
+fn review_evidence_available(work: &PreparedWork, review: &Value) -> bool {
+    let submission = &review["submission"];
+    if submission["inspectable"] == true {
+        return true;
+    }
+    // Report-only rounds have no candidate manifest. Require the server's
+    // exact, readable evidence binding for this round and current contract.
+    let provenance = &review["evidence_provenance"];
+    let inspection = &provenance["evidence_inspection"];
+    let query = &inspection["query"];
+    submission["inspectable"] == false
+        && submission["delivery_required"] == false
+        && submission["reason"] == "legacy_evidence_review"
+        && provenance["binding_status"] == "exact"
+        && provenance["review_contract_matches_current"] == true
+        && provenance["execution_consistency"]["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty() && reason != "evidence_digest_mismatch")
+        && inspection["available"] == true
+        && query["protocol_version"] == 1
+        && query["op"] == "evidence.inspect"
+        && query["work_id"] == work.work_id
+        && query["workstream_id"] == work.workstream_id
+        && query["evidence_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+        && query["evidence_id"] == review["evidence_id"]
+}
+
 fn review_session_start(
     client: &TeamClient,
     work: &PreparedWork,
@@ -1126,7 +1162,7 @@ fn review_session_start(
         || review["state"] != "open"
         || review["author_actor_id"] == identity["actor_id"]
         || review["author_person_id"] == identity["person_id"]
-        || review["submission"]["inspectable"] != true
+        || !review_evidence_available(work, review)
     {
         return Err(review_changed().into());
     }
@@ -3124,6 +3160,71 @@ mod tests {
     }
 
     #[test]
+    fn submit_delivery_checks_the_requested_evidence_before_replacing_a_registration() {
+        for submission in [
+            json!({"inspectable":true,"candidate_current":false}),
+            json!({"inspectable":false,"candidate_current":true}),
+            Value::Null,
+        ] {
+            let mut args = pr_args();
+            args.evidence_id = Some("EV-99".into());
+            let mut route = pr_route(Some("github"));
+            // The latest evidence may be valid while the supplied ID refers to an older candidate.
+            route["data"]["submission"] = json!({"delivery_required":true,
+                "inspectable":true,"candidate_current":true});
+            let mut evidence = delivery_read(
+                json!({"evidence":{"work_id":"W-2","contract_hash":CONTRACT_HASH,
+                "evidence_id":"EV-99","status":"active"}}),
+            );
+            if !submission.is_null() {
+                evidence["data"]["evidence"]["submission"] = submission;
+            }
+            let (url, handle) = spawn_mock_team(vec![
+                prepare_response("W-2", "60", Some("2")),
+                route.to_string(),
+                evidence.to_string(),
+            ]);
+            let root = setup_bound_project(&url);
+            let failure = run_submit_delivery(&root, &args, true).unwrap_err();
+            let sent = handle.join().unwrap();
+            fs::remove_dir_all(root).unwrap();
+            assert!(
+                matches!(failure, CliFailure::Local(Error::RuleViolation(_))),
+                "{failure:?}"
+            );
+            assert_eq!(sent[2]["op"], "evidence.inspect");
+            assert_eq!(sent[2]["evidence_id"], "EV-99");
+            assert!(
+                sent.iter()
+                    .all(|request| request.get("request_id").is_none())
+            );
+        }
+    }
+
+    #[test]
+    fn submit_delivery_accepts_ordinary_evidence_without_candidate_metadata() {
+        let mut args = pr_args();
+        args.evidence_id = Some("EV-99".into());
+        args.dry_run = true;
+        let (url, handle) = spawn_mock_team(vec![
+            prepare_response("W-2", "60", Some("2")),
+            pr_route(None).to_string(),
+            delivery_read(
+                json!({"evidence":{"work_id":"W-2","contract_hash":CONTRACT_HASH,
+                "evidence_id":"EV-99","status":"active"}}),
+            )
+            .to_string(),
+            session_inspect_response("SES-2", "3", "60"),
+        ]);
+        let root = setup_bound_project(&url);
+        run_submit_delivery(&root, &args, true).unwrap();
+        let sent = handle.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(sent[2]["op"], "evidence.inspect");
+        assert_eq!(sent[3]["op"], "session.inspect");
+    }
+
+    #[test]
     fn submit_delivery_keeps_hosted_pr_with_existing_evidence() {
         let mut args = pr_args();
         args.evidence_id = Some("EV-99".into());
@@ -3135,7 +3236,8 @@ mod tests {
             "provider":"local_git","enabled":true,"current_epoch":true,"resource":"other"}));
         let evidence = delivery_read(
             json!({"evidence":{"work_id":"W-2","contract_hash":CONTRACT_HASH,
-            "evidence_id":"EV-99","status":"active"}}),
+            "evidence_id":"EV-99","status":"active",
+            "submission":{"candidate_current":true,"inspectable":true}}}),
         );
         let (url, handle) = spawn_mock_team(vec![
             prepare_response("W-2", "60", Some("2")),
@@ -3210,6 +3312,13 @@ mod tests {
             "closed",
             "self",
             "busy",
+            "legacy",
+            "legacy_missing",
+            "legacy_mismatched",
+            "legacy_tampered",
+            "legacy_stale",
+            "legacy_other_id",
+            "legacy_required",
             "fresh",
             "changed",
             "unconfirmed",
@@ -3221,16 +3330,33 @@ mod tests {
                 page["data"]["resume"] =
                     json!([{"work_id":"W","workstream_id":WS_ID,"prior_work_pending":false}]);
             }
-            let reviewed = json!({"project_revision":"42","data":{"review":{
+            let mut reviewed = json!({"project_revision":"42","data":{"review":{
                 "round_id":"round","work_id":"W","contract_hash":CONTRACT_HASH,
                 "state":if mode=="closed"{"approved"}else{"open"},"author_actor_id":"author-agent",
                 "author_person_id":if mode=="self"{"reviewer"}else{"author"},"submission":{"inspectable":true}
             }}});
+            if mode.starts_with("legacy") {
+                let review = &mut reviewed["data"]["review"];
+                review["submission"] = json!({"inspectable":false,"delivery_required":mode=="legacy_required",
+                    "reason":"legacy_evidence_review"});
+                review["evidence_id"] = json!(if mode == "legacy_other_id" {
+                    "other"
+                } else {
+                    "report"
+                });
+                review["evidence_provenance"] = json!({
+                    "binding_status":if mode=="legacy_mismatched"{"mismatched"}else{"exact"},
+                    "review_contract_matches_current":mode!="legacy_stale",
+                    "execution_consistency":{"reason":if mode=="legacy_tampered"{"evidence_digest_mismatch"}else{"no_bound_execution"}},
+                    "evidence_inspection":{"available":mode!="legacy_missing",
+                        "query":{"protocol_version":1,"op":"evidence.inspect","work_id":"W","workstream_id":WS_ID,"evidence_id":"report"}}
+                });
+            }
             let mut responses = vec![prepare_response("W", "42", Some("2")), page.to_string()];
             if mode != "busy" {
                 responses.push(reviewed.to_string());
             }
-            if matches!(mode, "fresh" | "changed" | "unconfirmed") {
+            if matches!(mode, "fresh" | "legacy" | "changed" | "unconfirmed") {
                 responses.push(json!({"ok":true,"receipt":{"op":"session.start","request_id":"rev-session",
                     "committed_project_revision":"43","data":{"session_id":"S","session_version":"1"}}}).to_string());
                 responses.push(prepare_response(
@@ -3258,9 +3384,16 @@ mod tests {
                 remote: None,
                 dry_run: mode == "preview",
             };
+            let result = run_review(&dir, &args, true);
+            if mode.starts_with("legacy_") {
+                assert!(
+                    matches!(result, Err(CliFailure::Local(Error::SourceConflict(_)))),
+                    "{mode}: {result:?}"
+                );
+            }
             assert_eq!(
-                run_review(&dir, &args, true).is_ok(),
-                matches!(mode, "preview" | "fresh"),
+                result.is_ok(),
+                matches!(mode, "preview" | "fresh" | "legacy"),
                 "{mode}"
             );
             let seen = server.join().unwrap();
@@ -3270,7 +3403,7 @@ mod tests {
                 .map(|v| v["op"].as_str().unwrap())
                 .collect::<Vec<_>>();
             match mode {
-                "fresh" | "unconfirmed" => {
+                "fresh" | "legacy" | "unconfirmed" => {
                     assert_eq!(writes, ["session.start", "review.decide"]);
                     assert_eq!(seen[6]["args"]["session_id"], "S");
                 }

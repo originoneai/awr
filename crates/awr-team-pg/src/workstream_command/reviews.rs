@@ -3357,6 +3357,28 @@ pub(crate) async fn inspect_evidence(
         "artifact_id": row.get::<_,Option<String>>(9),
         "execution_consistency": consistency.to_json(),
     });
+    // The work overview examines the latest report. Check this exact evidence
+    // instead, without exposing its payload, source locator or artifact list.
+    if integrity_valid
+        && ev_status == "active"
+        && payload.get("delivery_candidate_digest").is_some()
+    {
+        let submission = crate::delivery_sync::review_submission::inspect(
+            tx,
+            tenant,
+            project,
+            auth,
+            expected_work,
+            Some(evidence_id),
+            None,
+            false,
+        )
+        .await?;
+        evidence_obj["submission"] = json!({
+            "candidate_current":submission["candidate_current"],
+            "inspectable":submission["inspectable"],
+        });
+    }
     if let Some(by) = revoked_by {
         evidence_obj["revoked_by_actor_id"] = json!(by);
     }
