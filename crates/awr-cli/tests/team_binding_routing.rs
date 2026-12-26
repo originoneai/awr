@@ -306,6 +306,58 @@ fn offline_joins_and_legacy_bindings_without_identity_use_independent_profiles()
 }
 
 #[test]
+fn leaving_one_profile_only_purges_its_own_cache_and_unshared_credential() {
+    for (shared, b) in [
+        (false, ".awr/team/second.json"),
+        (true, ".awr/team/second.json"),
+        (true, ".awr/other.json"),
+        (true, ".awr/team/other.profile"),
+    ] {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let a = ".awr/team/first.json";
+        let join = |file: &str, token: &str| {
+            let info = output_json(bound_cli(root, file).env("AWR_TEAM_TOKEN", token).args([
+                "team",
+                "join",
+                "http://127.0.0.1:9/projects/demo",
+                "--skip-verify",
+            ]));
+            root.join(info["credential_file"].as_str().unwrap())
+        };
+        let first = join(a, "first-token");
+        let second = if shared {
+            fs::copy(root.join(a), root.join(b)).unwrap();
+            first.clone()
+        } else {
+            join(b, "second-token")
+        };
+        let saved = fs::read(root.join(b)).unwrap();
+        let credential = fs::read(&second).unwrap();
+        output_json(bound_cli(root, b).args(["personal", "add", "--title", "Other draft"]));
+        let preview = output_json(bound_cli(root, a).args(["team", "leave", "--purge-cache"]));
+        let planned = preview["files_to_remove"].as_array().unwrap();
+        assert_eq!(planned.len(), if shared { 1 } else { 2 });
+        assert_eq!(planned[0]["path"], a);
+        assert!(first.exists() && root.join(a).exists());
+        let applied =
+            output_json(bound_cli(root, a).args(["team", "leave", "--purge-cache", "--accept"]));
+        assert_eq!(
+            applied["removed_paths"].as_array().unwrap().len(),
+            planned.len()
+        );
+        assert!(!root.join(a).exists());
+        assert_eq!(first.exists(), shared);
+        assert_eq!(fs::read(root.join(b)).unwrap(), saved);
+        assert_eq!(fs::read(second).unwrap(), credential);
+        assert_eq!(
+            output_json(bound_cli(root, b).args(["personal", "list"]))["count"],
+            1
+        );
+    }
+}
+
+#[test]
 fn team_binding_routes_team_cli_and_honest_status_without_remote_flag() {
     let dir = tempdir().unwrap();
     let (base_url, rx, server) = spawn_mock_team_server(4);

@@ -16,6 +16,31 @@ pub(in crate::service) fn add_input_diagnostic(error: &mut Value, input: &Value,
         .find(|tool| tool.name == name)
         .unwrap()
         .input_schema;
+    // Report all missing ordinary inputs together. The closed schema also
+    // lists optional fields, which are not instructions to invent values.
+    if write && input["op"] == "execution.report" {
+        if let Some(report) = schema["allOf"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|branch| branch["if"]["properties"]["op"]["const"] == "execution.report")
+        {
+            let args = &input["args"];
+            let required = &report["then"]["properties"]["args"]["required"];
+            let missing: Vec<_> = required
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .chain((args["outcome"] == "succeeded").then_some("output_digest"))
+                .filter(|field| args[*field].is_null())
+                .collect();
+            error["report_guidance"] = json!({
+                "missing_args": missing,
+                "next_action": "Use awr team execution report --help in a bound checkout. For raw commands, read execution.inspect and session.inspect for current versions. Report actual paths and a note. Success requires the exact artifact digest. When terminal_reporting is present, follow its settlement instructions. Omit baseline_transition unless a Git baseline was actually imported."
+            });
+        }
+    }
     let Some(detail) = shape_issue(input, &Value::Object((*schema).clone()), "") else {
         // The selected operation can add required fields, a closed args shape,
         // or a const-conditioned args constraint. Domain checks stay authoritative.
@@ -1080,6 +1105,42 @@ mod tests {
             args["output_digest"] = json!("b".repeat(64));
         }
         args
+    }
+
+    #[test]
+    fn report_advice_separates_missing_arguments_from_optional_provenance() {
+        let input = report(
+            json!({"outcome":"succeeded","note":"private text","unexpected":"private field"}),
+        );
+        let error = rejected(input, true);
+        let advice = &error["report_guidance"];
+        assert_eq!(
+            advice["missing_args"],
+            json!([
+                "session_id",
+                "expected_session_version",
+                "execution_id",
+                "expected_execution_version",
+                "observed_paths",
+                "output_digest"
+            ])
+        );
+        let action = advice["next_action"].as_str().unwrap();
+        assert!(action.contains("awr team execution report"));
+        assert!(action.contains("Omit baseline_transition"));
+        assert!(!error.to_string().contains("private"));
+        let failed = rejected(report(json!({"outcome":"failed"})), true);
+        assert!(
+            !failed["report_guidance"]["missing_args"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("output_digest"))
+        );
+        assert!(
+            rejected(command(json!({})), true)
+                .get("report_guidance")
+                .is_none()
+        );
     }
 
     #[test]

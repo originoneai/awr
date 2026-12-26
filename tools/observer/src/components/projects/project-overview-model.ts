@@ -10,7 +10,6 @@ import {
   type CountDetails,
   type CoverageIssue,
   type DerivedTask,
-  type DerivedWait,
   type OverviewDecision,
   type OverviewDerivation,
   type OverviewMember,
@@ -154,6 +153,7 @@ export interface ProjectOverviewModel {
   coverage: {
     modelPartialParts: OverviewPart[];
     modelUnreadParts: OverviewPart[];
+    modelRestrictedParts: OverviewPart[];
     orderingIncomparable: boolean;
     hasUnknownFacts: boolean;
   };
@@ -412,13 +412,7 @@ function deriveWorkstreams(
   for (const task of derived?.tasks ?? []) {
     if (task.id) derivedById.set(task.id, task);
   }
-  const waitsByTaskId = new Map<string, DerivedWait[]>();
-  for (const wait of derived?.waits ?? []) {
-    if (!wait.task.id) continue;
-    const list = waitsByTaskId.get(wait.task.id) ?? [];
-    list.push(wait);
-    waitsByTaskId.set(wait.task.id, list);
-  }
+  const tasksWithWaits = new Set(derived?.waits.map((wait) => wait.task.id));
 
   const streamOrder: string[] = [];
   const streamTasks = new Map<string, DerivedTask[]>();
@@ -457,7 +451,8 @@ function deriveWorkstreams(
 
   return streamOrder.map((streamId) => {
     const tasks = streamTasks.get(streamId) ?? [];
-    const blockedTasks = tasks.filter((task) => task.id !== null && (waitsByTaskId.get(task.id)?.length ?? 0) > 0);
+    const blockedTasks = tasks.filter((task) => task.id !== null
+      && (tasksWithWaits.has(task.id) || (tasksComplete && task.status === 'waiting')));
     return {
       id: streamId,
       title: grouped.titles[streamId] ?? null,
@@ -750,6 +745,33 @@ export function mergeProjectFreshness(
   };
 }
 
+/** Shared by the overview and work plan so an optional permission gap
+ * is visible without turning confirmed task facts into a read failure. */
+export function projectModelCoverage(model: ProjectListModel | undefined, derived: OverviewDerivation | null) {
+  const modelPartialParts: OverviewPart[] = [];
+  const modelUnreadParts: OverviewPart[] = [];
+  const modelRestrictedParts: OverviewPart[] = [];
+  if (!model) return { modelPartialParts, modelUnreadParts, modelRestrictedParts };
+  for (const part of OVERVIEW_PARTS) {
+    if (part === 'approvals') continue;
+    const slice = model.input[part];
+    const detail = model.coverage?.[part];
+    if ((part === 'members' || part === 'activity')
+      && (detail?.reason === 'permission-restricted'
+        || (slice?.coverage !== 'complete' && slice?.reason === 'permission-restricted'))) {
+      modelRestrictedParts.push(part);
+    } else if (detail?.status === 'unread' || slice?.coverage === 'unread') {
+      modelUnreadParts.push(part);
+    } else if (detail?.status === 'partial' || slice?.coverage === 'partial') {
+      // Bounded history only affects status when a task needs older activity.
+      if (part === 'activity' && slice?.coverage === 'partial' && slice.reason === 'truncated'
+        && !derived?.tasks.some((task) => task.unknownReasons.includes('activity-incomplete'))) continue;
+      modelPartialParts.push(part);
+    }
+  }
+  return { modelPartialParts, modelUnreadParts, modelRestrictedParts };
+}
+
 /**
  * Derive the complete Project Overview view model from already-read responses.
  * Pure, deterministic, no wall-clock reads: every count shares the exact array rendered by its detail view.
@@ -881,24 +903,7 @@ export function deriveProjectOverview({
     },
   };
 
-  // Approvals are intentionally unread on live bridges; bounded recent-activity
-  // windows (reason: 'truncated') that leave zero task statuses activity-incomplete
-  // do not mark project state counts as missing.
-  const trackedParts = OVERVIEW_PARTS.filter((part) => part !== 'approvals');
-  const activityBoundedOnly = Boolean(
-    usableModel
-    && usableModel.input.activity.coverage === 'partial'
-    && usableModel.input.activity.reason === 'truncated'
-    && usableModel.coverage?.activity?.status !== 'unread'
-    && !derived?.tasks.some((task) => task.unknownReasons.includes('activity-incomplete')),
-  );
-  const modelPartialParts = usableModel
-    ? trackedParts.filter((part) => !(part === 'activity' && activityBoundedOnly)
-      && (usableModel.coverage?.[part]?.status === 'partial' || usableModel.input[part]?.coverage === 'partial'))
-    : [];
-  const modelUnreadParts = usableModel
-    ? trackedParts.filter((part) => usableModel.coverage?.[part]?.status === 'unread' || usableModel.input[part]?.coverage === 'unread')
-    : [];
+  const coverage = projectModelCoverage(usableModel, derived);
 
   const hasUnknownFacts = orderingIncomparable
     || health === 'unknown'
@@ -907,7 +912,7 @@ export function deriveProjectOverview({
     || review.count === null
     || decisions.count === null
     || workstreams.some((stream) => stream.counts === null)
-    || usableModel?.freshness.authoritative.status === 'not_measured';
+    || (usableModel?.freshness.authoritative.status === 'not_measured' && coverage.modelRestrictedParts.length === 0);
 
   const historicalWorks = extractHistoricalWorks(overview, usableModel);
   const titleByTaskId = new Map<string, string>();
@@ -947,8 +952,7 @@ export function deriveProjectOverview({
     workstreams,
     recentUpdates,
     coverage: {
-      modelPartialParts,
-      modelUnreadParts,
+      ...coverage,
       orderingIncomparable,
       hasUnknownFacts,
     },

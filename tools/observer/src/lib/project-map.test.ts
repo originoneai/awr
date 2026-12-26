@@ -183,20 +183,34 @@ describe('Team projection into the shared project maps', () => {
     ]);
   });
 
+  it.each([
+    ['archived', 'personal_done_baseline'],
+    ['archived', 'personal_archived_baseline'],
+    ['cancelled', 'personal_completed_baseline_v2'],
+    ['cancelled', null],
+  ])('does not infer completion for %s with origin %s', (state, origin) => {
+    const response = graph();
+    response.items = [{ ...response.items[0], state, definition_state: 'archived', historical_origin: origin, required_dependencies: [] }];
+    const [node] = teamProjectSnapshot(response).nodes as Array<Record<string, unknown>>;
+    expect(node.archived).toBe(true);
+    expect(node.status).not.toBe('completed');
+    if (state === 'cancelled') expect(node.status).toBe('cancelled');
+  });
+
   it('renders Strategy A archived history as completed baselines with historical DAG edges and supports active-only focus', () => {
     const response = graph();
     response.items = [
       {
         work_id: 'H-1', external_key: 'H-1', workstream_id: 'development',
-        title: 'L4-NATIVE-46: Historical Baseline Root', state: 'cancelled',
-        definition_state: 'archived', historical_origin: 'personal_done_baseline',
+        title: 'L4-NATIVE-46: Historical Baseline Root', state: 'archived',
+        definition_state: 'archived', historical_origin: 'personal_completed_baseline_v2',
         goals: ['G-14'], goal_titles: [{ id: 'G-14', title: 'Lumen 4.0 (v2.0 Opus-Audited: Kernel)' }],
         owner: null, last_event_at: null, dependencies_complete: true, required_dependencies: [], claims: [],
       },
       {
         work_id: 'H-2', external_key: 'H-2', workstream_id: 'development',
-        title: 'L4-M3-05a: [单页前端] Historical Child', state: 'cancelled',
-        definition_state: 'archived', historical_origin: 'personal_done_baseline',
+        title: 'L4-M3-05a: [单页前端] Historical Child', state: 'archived',
+        definition_state: 'archived', historical_origin: 'personal_completed_baseline_v2',
         historical_dependencies: ['H-1'],
         goals: ['G-14'], goal_titles: [{ id: 'G-14', title: 'Lumen 4.0 (v2.0 Opus-Audited: Kernel)' }],
         owner: null, last_event_at: null, dependencies_complete: true, required_dependencies: [], claims: [],

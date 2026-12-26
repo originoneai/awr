@@ -21,6 +21,7 @@ declare module 'observation-contract' {
   export const OBSERVATION_STALE_AFTER_MS: number;
   export const READ_TIMEOUT_MS: number;
   export const OVERVIEW_DEADLINE_MS: number;
+  export function hasAuthoritativeMeasurement(plane: AuthoritativePlaneLike | null | undefined): boolean;
   export function compareAuthoritative(
     held: AuthoritativePlaneLike | null | undefined,
     incoming: AuthoritativePlaneLike | null | undefined,

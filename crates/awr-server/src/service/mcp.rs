@@ -301,7 +301,7 @@ fn add_baseline_transition_schema(command: &mut Value) {
     fields.insert("observed_paths".into(), json!({"type":"array","maxItems":128,"items":path,
         "description":"execution.report: all actual workspace effects from before to after this execution, including imported baseline paths. Always scope checked; never substitute the contribution diff against the imported target."}));
     fields.insert("baseline_transition".into(), json!({"type":["object","null"],"additionalProperties":false,
-        "description":"execution.report only: optional caller-asserted Git attribution, never scope, release, target approval or filesystem proof. Revisions share one resource and format. If importing a baseline would exceed the coding scope, first settle coding, then use a separately source-reviewed exact-path baseline task; publish only after workspace settlement. Recheck source, claim, scope and actual effects.",
+        "description":"execution.report only: optional caller-asserted Git attribution. Omit for ordinary edits without a Git baseline import. This is never scope, release, target approval or filesystem proof. Revisions share one resource and format. If importing a baseline would exceed the coding scope, first settle coding, then use a separately source-reviewed exact-path baseline task; publish only after workspace settlement. Recheck source, claim, scope and actual effects.",
         "required":["kind","operation","workspace_before_revision","imported_revision","workspace_after_revision","contribution_paths"],
         "properties":{
             "kind":{"const":"caller_asserted_git_baseline_v1"},

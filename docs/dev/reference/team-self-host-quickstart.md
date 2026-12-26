@@ -59,7 +59,7 @@ awr team leave --accept
 ```
 
 - `awr team leave` blocks `--accept` if local unsynced outbox commands remain; reconcile with `awr team sync-outbox` or pass `--discard-unsynced`.
-- Private local notes (`awr personal`) stay preserved by default (`--keep-local-notes`). Pass `--purge-cache` to clear managed `.awr/team/` cache files and cached receipts.
+- Private local notes (`awr personal`) stay preserved by default (`--keep-local-notes`). Pass `--purge-cache` to clear the selected profile’s cached receipts and metadata. Other profiles and unowned files in `.awr/team/` are preserved.
 
 Export an audited point-in-time Personal AWR directory (anti-split-brain, requires a new empty `--output` directory):
 

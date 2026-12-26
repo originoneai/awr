@@ -784,6 +784,9 @@ export function ProjectOverview({ project }: { project: string }) {
     );
   } else if (activityEvents.length === 0 && activity.data?.data.next_cursor != null) {
     activityBody = null;
+  } else if (activityEvents.length === 0 && (activity.data?.data.scope === 'self'
+    || derived.coverage.modelRestrictedParts.includes('activity'))) {
+    activityBody = <div className="project-overview-empty" data-testid="activity-restricted">{t('projectOverview.noVisibleActivity')}</div>;
   } else if (activityEvents.length === 0) {
     activityBody = <div className="project-overview-empty" data-testid="activity-empty">{t('projectOverview.noActivity')}</div>;
   } else {
@@ -1215,6 +1218,7 @@ export function ProjectOverview({ project }: { project: string }) {
         || truncated
         || derived.coverage.modelPartialParts.length > 0
         || derived.coverage.modelUnreadParts.length > 0
+        || derived.coverage.modelRestrictedParts.length > 0
         || (overviewCoverage && overviewCoverage.works_total == null)
         || (freshness && !freshnessIsHealthy(freshness)) ? (
         <footer className="project-coverage-footer" data-testid="project-coverage">
@@ -1268,6 +1272,11 @@ export function ProjectOverview({ project }: { project: string }) {
           {derived.coverage.modelUnreadParts.length > 0 ? (
             <div data-testid="project-coverage-model-unread">
               {t('projectOverview.modelCoverageUnread', { parts: partNames(derived.coverage.modelUnreadParts, t) })}
+            </div>
+          ) : null}
+          {derived.coverage.modelRestrictedParts.length > 0 ? (
+            <div data-testid="project-coverage-model-restricted">
+              {t('projectOverview.modelCoverageRestricted', { parts: partNames(derived.coverage.modelRestrictedParts, t) })}
             </div>
           ) : null}
         </footer>

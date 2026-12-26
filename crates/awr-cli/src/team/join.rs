@@ -104,11 +104,16 @@ pub fn run(project: &Path, args: &JoinArgs, json_output: bool) -> CliResult<()> 
         web_url: parsed.web_url,
         actor_id,
         client_id,
-        // An unverified join cannot safely reuse a previous account's local profile.
-        credential_file: format!(".awr/team/offline-{}.token", awr_core::Id::new()),
+        credential_file: String::new(),
         workstream_id,
         personal_history_revision: None,
     };
+    // An unverified join cannot safely reuse a previous account's local profile.
+    binding.credential_file = format!(
+        ".awr/team/offline-{}-{}.token",
+        credential_profile_hash(local_path, &binding)?,
+        awr_core::Id::new()
+    );
     binding.validate()?;
 
     let verified_capabilities = if args.skip_verify {
@@ -229,7 +234,7 @@ fn verified_optional_id(
     Ok(Some(id.to_owned()))
 }
 
-fn credential_location(path: &Path, binding: &TeamBinding) -> Result<String, Error> {
+pub(super) fn credential_profile_hash(path: &Path, binding: &TeamBinding) -> Result<String, Error> {
     // Bindings in one checkout can use different credentials even for the same account.
     let profile = serde_json::to_vec(&(
         path,
@@ -239,9 +244,13 @@ fn credential_location(path: &Path, binding: &TeamBinding) -> Result<String, Err
         &binding.actor_id,
         &binding.client_id,
     ))?;
+    Ok(format!("{:x}", Sha256::digest(profile)))
+}
+
+pub(super) fn credential_location(path: &Path, binding: &TeamBinding) -> Result<String, Error> {
     Ok(format!(
-        ".awr/team/join-{:x}.token",
-        Sha256::digest(profile)
+        ".awr/team/join-{}.token",
+        credential_profile_hash(path, binding)?
     ))
 }
 
@@ -352,25 +361,6 @@ fn resolve_token(args: &JoinArgs, query_token: Option<&str>) -> Result<String, E
             "missing Team credential: set {DEFAULT_TOKEN_ENV}, or pass --token-file / --token-stdin"
         ))
     })
-}
-
-pub(super) fn safe_token_stem(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('-');
-    if trimmed.is_empty() {
-        "member".into()
-    } else {
-        trimmed.chars().take(64).collect()
-    }
 }
 
 pub(super) fn write_credential_file(path: &Path, token: &str) -> Result<(), Error> {
@@ -508,6 +498,51 @@ mod tests {
         assert_eq!(fs::read_to_string(target).unwrap(), "existing\n");
         assert_eq!(fs::read_to_string(path).unwrap(), "new\n");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn offline_join_rotates_credentials_within_the_selected_profile() {
+        let dir = std::env::temp_dir().join(format!("awr-join-offline-{}", awr_core::Id::new()));
+        fs::create_dir_all(&dir).unwrap();
+        let token = dir.join("incoming.token");
+        let args = JoinArgs {
+            url: "https://team.example/v1/projects/demo/mcp".into(),
+            project_key: None,
+            project_id: None,
+            tenant_id: None,
+            actor: Some("alice".into()),
+            client: None,
+            workstream: None,
+            token_file: Some(token.clone()),
+            token_stdin: false,
+            token_env: None,
+            skip_verify: true,
+            force: true,
+        };
+        let join = |value: &str| {
+            fs::write(&token, value).unwrap();
+            run(&dir, &args, true).unwrap();
+            super::super::binding::load_project_binding(&dir)
+                .unwrap()
+                .unwrap()
+        };
+        let first = join("offline-first");
+        let second = join("offline-second");
+        let profile =
+            credential_profile_hash(&Path::new(".awr").join("team-binding.json"), &first).unwrap();
+        for binding in [&first, &second] {
+            let id = binding
+                .credential_file
+                .strip_prefix(&format!(".awr/team/offline-{profile}-"))
+                .unwrap()
+                .strip_suffix(".token")
+                .unwrap();
+            assert!(id.parse::<awr_core::Id>().is_ok());
+        }
+        assert_ne!(first.credential_file, second.credential_file);
+        assert_eq!(first.read_bearer_token(&dir).unwrap(), "offline-first");
+        assert_eq!(second.read_bearer_token(&dir).unwrap(), "offline-second");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

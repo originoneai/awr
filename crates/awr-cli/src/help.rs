@@ -299,6 +299,12 @@ static TEAM_GROUPS: &[Group] = &[
                 "sync-checkpoint",
                 "Sync a Team checkpoint with latest version",
             ),
+            (
+                "execution start",
+                "Start local work under the current claim",
+            ),
+            ("execution report", "Report the result of a local run"),
+            ("submit-git", "Request review of a published Git branch"),
             ("submit-delivery", "Register PR and request Team review"),
             ("review", "Submit a Team review decision for active work"),
             (
@@ -348,6 +354,9 @@ static TEAM_COMMAND_PATHS: &[&str] = &[
     "command inspect",
     "pickup",
     "sync-checkpoint",
+    "execution start",
+    "execution report",
+    "submit-git",
     "submit-delivery",
     "review",
     "handoff",

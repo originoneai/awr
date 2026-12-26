@@ -740,28 +740,33 @@ pub fn parse_personal_import_bundle(
             .get(key)
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
-        let personal_status = if item.archived {
-            "archived".to_string()
-        } else if item.status == awr_core::WorkStatus::Unknown && !item.raw_status.trim().is_empty()
-        {
-            match item.raw_status.trim().to_ascii_lowercase().as_str() {
-                "done" | "completed" | "complete" | "finished" | "closed" => {
-                    "completed".to_string()
+        let personal_status =
+            if item.status == awr_core::WorkStatus::Unknown && !item.raw_status.trim().is_empty() {
+                match item.raw_status.trim().to_ascii_lowercase().as_str() {
+                    "done" | "completed" | "complete" | "finished" | "closed" => {
+                        "completed".to_string()
+                    }
+                    "archived" => "archived".to_string(),
+                    "cancelled" | "canceled" => "cancelled".to_string(),
+                    "in-progress" | "in_progress" | "wip" | "doing" | "working" => {
+                        "in_progress".to_string()
+                    }
+                    "blocked" | "waiting" | "stuck" => "blocked".to_string(),
+                    "planned" | "backlog" | "todo" => "planned".to_string(),
+                    "ready" | "open" => "ready".to_string(),
+                    "draft" => "draft".to_string(),
+                    _ => item.status.label().to_string(),
                 }
-                "archived" => "archived".to_string(),
-                "cancelled" | "canceled" => "cancelled".to_string(),
-                "in-progress" | "in_progress" | "wip" | "doing" | "working" => {
-                    "in_progress".to_string()
-                }
-                "blocked" | "waiting" | "stuck" => "blocked".to_string(),
-                "planned" | "backlog" | "todo" => "planned".to_string(),
-                "ready" | "open" => "ready".to_string(),
-                "draft" => "draft".to_string(),
-                _ => item.status.label().to_string(),
-            }
-        } else {
-            item.status.label().to_string()
-        };
+            } else {
+                item.status.label().to_string()
+            };
+        // Archiving hides work from navigation without changing its recorded outcome.
+        let personal_status =
+            if item.archived && !matches!(personal_status.as_str(), "completed" | "cancelled") {
+                "archived".to_string()
+            } else {
+                personal_status
+            };
         works.push(BootstrapWorkSpec {
             key: key.clone(),
             title: item.title.clone(),
@@ -961,6 +966,26 @@ adapter = "yaml-ledger-v1"
     }
 
     #[test]
+    fn archives_preserve_terminal_outcomes_without_inventing_completion() {
+        let files = [PersonalImportFile {
+            path: "work-ledger.yaml".into(),
+            text: r#"work_items:
+  - {id: A, title: Settled, status: completed, archived: true}
+  - {id: B, title: Withdrawn, status: cancelled, archived: true}
+  - {id: C, title: Retired, status: planned, archived: true}
+"#
+            .into(),
+        }];
+        let preview = parse_personal_import_bundle(&files, None).unwrap();
+        let statuses: Vec<_> = preview
+            .works
+            .iter()
+            .map(|w| w.personal_status.as_str())
+            .collect();
+        assert_eq!(statuses, ["completed", "cancelled", "archived"]);
+    }
+
+    #[test]
     fn rejects_sensitive_and_traversal_paths() {
         let traversal = vec![PersonalImportFile {
             path: "../etc/passwd".into(),
@@ -1096,7 +1121,7 @@ work_items:
         let history = crate::parse_workstream_ledger_history(&rendered.ledger_bytes).unwrap();
         assert_eq!(
             history["H-1"].historical_origin.as_deref(),
-            Some("personal_done_baseline")
+            Some("personal_completed_baseline_v2")
         );
         assert_eq!(history["H-2"].historical_dependencies, vec!["H-1"]);
         assert_eq!(history["A-1"].historical_dependencies, vec!["H-2"]);

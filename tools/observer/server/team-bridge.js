@@ -2647,6 +2647,7 @@ function createTeamBridge(opts) {
   const overviewCache = new Map();
   const projectIdByKey = new Map();
   const overviewModelFlights = new Map();
+  const activeObservationReads = new Set();
   const activeSseStreams = new Map();
   const sseSignaledRevisions = new Map();
   const lastTrustedBySessionProject = new Map();
@@ -2765,8 +2766,12 @@ function createTeamBridge(opts) {
   }
   const overviewSessionExpiries = new WeakMap();
   const overviewCacheGenerations = new Map();
+  // The local binding has no cookie cache, but its in-flight reads also
+  // become invalid when the bridge observes a revocation.
+  let bindingGeneration = 0;
 
   function overviewCacheGeneration(req) {
+    if (TEAM.teamBinding) return bindingGeneration;
     const sessionId = overviewSessionId(req);
     return sessionId ? overviewCacheGenerations.get(sessionId) ?? 0 : null;
   }
@@ -2874,7 +2879,40 @@ function createTeamBridge(opts) {
     }
   }
 
+  // An optional permission can change without a project revision change.
+  // Include forced refreshes and direct directory reads, which do not share a flight.
+  function trackObservationRead(req, project) {
+    const read = { sessionId: overviewSessionId(req), project, restricted: new Map() };
+    activeObservationReads.add(read);
+    return read;
+  }
+
+  function restrictObservationPart(req, project, part, op) {
+    const sessionId = overviewSessionId(req);
+    if (sessionId) {
+      overviewCache.delete(`${sessionId}:overview-model:${project}`);
+      lastTrustedBySessionProject.delete(sseKey(sessionId, project));
+    }
+    for (const read of activeObservationReads) {
+      if (read.sessionId === sessionId && read.project === project) read.restricted.set(part, op);
+    }
+  }
+
+  function directoryAccessFailure(req, project, upstream) {
+    if (!isProxiedAuthFailure(upstream)) return null;
+    const code = upstream.json?.code ?? upstream.json?.error?.code;
+    if (upstream.status === 403 && code === 'Forbidden') {
+      restrictObservationPart(req, project, 'members', 'directory.read');
+      return { restricted: true };
+    }
+    // Only an explicit directory denial is optional. Never treat an expired
+    // session or an ambiguous authentication failure as a narrower roster.
+    const fallback = upstream.status === 401 ? 'Unauthenticated' : 'Forbidden';
+    return { error: { code: READ_AUTH_FAILURES.has(code) ? code : fallback, message: 'Directory access denied' } };
+  }
+
   function clearOverviewCache(req, { clearTrust = true } = {}) {
+    if (TEAM.teamBinding && clearTrust) bindingGeneration += 1;
     const sessionId = overviewSessionId(req);
     if (!sessionId) return;
     overviewCacheGenerations.set(sessionId, (overviewCacheGenerations.get(sessionId) ?? 0) + 1);
@@ -3177,6 +3215,8 @@ function createTeamBridge(opts) {
           truncated: false, next_cursor: null, as_of: null, readAt: now() };
       }
       applyProxiedCookies(res, upstream?.setCookie);
+      const denied = directoryAccessFailure(req, project, upstream);
+      if (denied) return { op: 'directory.read', items: [], ...denied, readAt: now() };
       if (!upstream || upstream.status >= 400) {
         return { op: 'directory.read', items: [], error: liveError(upstream).error,
           truncated: false, next_cursor: null, as_of: null, readAt: now() };
@@ -3246,6 +3286,7 @@ function createTeamBridge(opts) {
       restricted: activity.scope === 'self',
       incomplete: activity.scope !== 'project' && activity.scope !== 'self',
     };
+    if (activityRead.restricted) restrictObservationPart(req, project, 'activity', activityRead.op);
     const globalReads = [decisions, dependencies, handoffs, activityRead, members,
       ...(pendingReviews ? [pendingReviews] : []),
       ...(projectApprovals ? [projectApprovals] : [])];
@@ -3523,9 +3564,15 @@ function createTeamBridge(opts) {
 
   async function executeOverviewModelComposition(project, req, res, session) {
     const generation = overviewCacheGeneration(req);
-    const composed = TEAM.demoOrganization?.variant === 'canonical'
-      ? canonicalDemoComposed(project, session)
-      : await composeOverviewModel(project, req, res, session);
+    const read = trackObservationRead(req, project);
+    let composed;
+    try {
+      composed = TEAM.demoOrganization?.variant === 'canonical'
+        ? canonicalDemoComposed(project, session)
+        : await composeOverviewModel(project, req, res, session);
+    } finally {
+      activeObservationReads.delete(read);
+    }
     if (composed.authError) {
       clearOverviewCache(req);
       return {
@@ -3533,6 +3580,14 @@ function createTeamBridge(opts) {
         last_trusted_at_unix_ms: null,
         server_revision: null,
       };
+    }
+    // A concurrent read observed a narrower scope after this one started.
+    for (const [part, op] of read.restricted) {
+      if (composed.value.input[part].reason === 'permission-restricted') continue;
+      const restricted = overviewReadSlice([], [{ op, restricted: true }]);
+      composed.value.input[part] = restricted.slice;
+      composed.value.coverage[part] = restricted.detail;
+      composed.value.freshness.authoritative = { status: 'not_measured' };
     }
     const cachedResult = cacheOverviewModel(req, project, composed.value, generation);
     if (generation !== null && overviewCacheGeneration(req) !== generation || cachedResult.comparison === 'revoked') {
@@ -5099,10 +5154,24 @@ function createTeamBridge(opts) {
         if (TEAM.demoOrganization?.variant !== 'canonical') return { ok: false, error: { code: 'Unsupported' } };
         return { ok: true, data: canonicalOrganizationDirectory(TEAM.demoOrganization.data) };
       }
-      const upstream = await proxyTeam(`/v1/web/projects/${encodeURIComponent(input.project)}/directory/read`, req,
-        { protocol_version: 1 }, 'POST');
+      const generation = overviewCacheGeneration(req);
+      const read = trackObservationRead(req, input.project);
+      let upstream;
+      try {
+        upstream = await proxyTeam(`/v1/web/projects/${encodeURIComponent(input.project)}/directory/read`, req,
+          { protocol_version: 1 }, 'POST');
+      } finally {
+        activeObservationReads.delete(read);
+      }
       if (upstream && [404, 405].includes(upstream.status)) return { ok: false, error: { code: 'Unsupported' } };
+      const denied = directoryAccessFailure(req, input.project, upstream);
+      if (denied) {
+        if (denied.error) clearOverviewCache(req);
+        return { ok: false, error: denied.error ?? { code: 'Forbidden' } };
+      }
       if (!upstream || upstream.status >= 400) return liveError(upstream);
+      if (generation !== overviewCacheGeneration(req)) return { ok: false, error: { code: 'Unauthenticated' } };
+      if (read.restricted.has('members')) return { ok: false, error: { code: 'Forbidden' } };
       const data = projectDirectory(upstream.json?.data);
       if (!data) return { ok: false, error: { code: 'BadGateway' } };
       applyProxiedCookies(res, upstream.setCookie);

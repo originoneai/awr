@@ -1,7 +1,7 @@
 import { QueryCache, QueryClient, type UseQueryOptions } from '@tanstack/react-query';
 import pLimit from 'p-limit';
 import { apiGet, apiPost, ApiError, isAuthError } from './api';
-import { compareAuthoritative } from './contract';
+import { compareAuthoritative, hasAuthoritativeMeasurement } from './contract';
 import type {
   ReviewData,
   TeamActivityResponse,
@@ -252,8 +252,9 @@ export function overviewModelQueryOptions(project: string | null, revoked = fals
       const state = revocationState(client);
       if (revoked || state.revoked) throw new DOMException('Observation access revoked', 'AbortError');
       const key = project ?? '';
-      const ordering = state.overviewModels.get(key) ?? {};
+      const ordering: OverviewModelOrdering = state.overviewModels.get(key) ?? { issued: 0, settled: 0 };
       state.overviewModels.set(key, ordering);
+      const request = ++ordering.issued;
       signal.throwIfAborted();
       const fresh = consumeFreshProjectRead(key);
       const incoming = await apiGet<TeamOverviewModelResponse>(
@@ -262,13 +263,31 @@ export function overviewModelQueryOptions(project: string | null, revoked = fals
       signal.throwIfAborted();
       if (state.revoked) throw new DOMException('Observation access revoked', 'AbortError');
       if (incoming.project !== key) throw new ApiError('InvalidResponse', 'Unexpected work summary project');
-      const held = ordering.held;
-      if (held) {
-        const verdict = compareAuthoritative(held.freshness.authoritative, incoming.freshness.authoritative);
-        if (verdict === 'keep') return held;
-        if (verdict === 'incomparable') return { ...held, ordering: 'incomparable' as const };
+      const plane = incoming.freshness.authoritative;
+      if (plane.comparison === 'incomparable') incoming.ordering = 'incomparable';
+      const measured = hasAuthoritativeMeasurement(plane);
+      const held = ordering.latest;
+      const restricted = Object.values(incoming.coverage ?? {}).some((part) => part.reason === 'permission-restricted');
+      // A later restricted read must not be undone by an older in-flight
+      // response. Use revision order whenever both replies are measured.
+      if (held && request <= ordering.settled
+        && (!measured || held.ordering || !hasAuthoritativeMeasurement(held.freshness.authoritative))) {
+        return held;
       }
-      ordering.held = incoming;
+      if (held && ordering.authoritative) {
+        const verdict = compareAuthoritative(ordering.authoritative, plane);
+        if (verdict !== 'replace') {
+          if (!restricted) return verdict === 'keep' ? held : { ...held, ordering: 'incomparable' as const };
+          // Discard data outside the new scope even on a genuine revision
+          // conflict. Only a missing measurement is expected from this gap.
+          if (plane.status !== 'not_measured') incoming.ordering = 'incomparable';
+        }
+      }
+      // Keep only the revision guard across a change of visibility. A partial
+      // model can be displayed but must never become the ordering baseline.
+      if (measured && !incoming.ordering) ordering.authoritative = plane;
+      ordering.latest = incoming;
+      ordering.settled = restricted ? ordering.issued : Math.max(ordering.settled, request);
       return incoming;
     },
     enabled: Boolean(project) && !revoked,
@@ -1011,7 +1030,10 @@ export function periodUpdateQueryOptions(
 }
 
 interface OverviewModelOrdering {
-  held?: TeamOverviewModelResponse;
+  issued: number;
+  settled: number;
+  latest?: TeamOverviewModelResponse;
+  authoritative?: TeamOverviewModelResponse['freshness']['authoritative'];
 }
 
 interface PortfolioOrdering {

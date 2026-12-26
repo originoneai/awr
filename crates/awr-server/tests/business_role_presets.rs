@@ -342,6 +342,12 @@ async fn capabilities_publish_duty_action_ceilings_from_the_shared_enforcement_f
         member_caps["identity"]["business_roles"],
         json!(["observer"])
     );
+    assert_eq!(member_caps["identity"]["tenant_id"], TENANT);
+    assert_eq!(member_caps["identity"]["project_id"], PROJECT);
+    assert_eq!(
+        member_caps["identity"]["project_actions"],
+        json!(["work.read"])
+    );
     assert_eq!(member_caps["identity"]["person_id"], "mcp-human");
     assert_eq!(member_caps["identity"]["person_display_name"], "MCP member");
     assert_eq!(

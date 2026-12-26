@@ -803,6 +803,12 @@ pub(super) fn build_migration_plan(
     let mut total_acceptance_criteria = 0usize;
 
     for (key, work) in &works_by_key {
+        // Retired items stay inactive when pushed again. Keep any explicit outcome.
+        let personal_status = if work.item.archived && is_unfinished(work.item.status) {
+            "archived"
+        } else {
+            work.item.status.label()
+        };
         if selected_keys.contains(key) {
             let selection_reason = if root_keys.contains(key) {
                 "explicit_selection"
@@ -834,7 +840,7 @@ pub(super) fn build_migration_plan(
             selected_works.push(WorkMigrationEntry {
                 key: key.clone(),
                 title: work.item.title.clone(),
-                personal_status: work.item.status.label().to_string(),
+                personal_status: personal_status.to_string(),
                 selection_reason,
                 target_workstream: target_workstream.to_string(),
                 acceptance: work.item.acceptance.clone(),
@@ -861,7 +867,7 @@ pub(super) fn build_migration_plan(
             excluded_works.push(ExcludedWorkEntry {
                 key: key.clone(),
                 title: work.item.title.clone(),
-                personal_status: work.item.status.label().to_string(),
+                personal_status: personal_status.to_string(),
                 unfinished,
                 reason,
             });
@@ -1751,6 +1757,29 @@ adapter = "yaml-ledger-v1"
 
         // Refuses silent overwrite of a non-empty directory.
         assert!(export_provenance_bundle(&root, &bundle, &plan).is_err());
+    }
+
+    #[test]
+    fn migration_keeps_archived_work_inactive_and_preserves_recorded_outcomes() {
+        let proj = temp_personal_project(false);
+        let root = proj.0.canonicalize().unwrap();
+        fs::write(
+            root.join("work-ledger.yaml"),
+            r#"work_items:
+  - {id: A, title: Settled, status: completed, archived: true}
+  - {id: B, title: Withdrawn, status: cancelled, archived: true}
+  - {id: C, title: Retired, status: planned, archived: true}
+"#,
+        )
+        .unwrap();
+        let plan = build_migration_plan(&root, &base_args(), "main", None).unwrap();
+        let statuses: Vec<_> = plan
+            .selected_works
+            .iter()
+            .map(|w| w.personal_status.as_str())
+            .collect();
+        assert_eq!(statuses, ["completed", "cancelled", "archived"]);
+        assert!(!plan.trust_guarantees.grants_completion_receipt);
     }
 
     #[test]

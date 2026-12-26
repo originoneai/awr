@@ -1,11 +1,12 @@
 #![cfg(unix)]
 use awr_server::delivery_adapter::LocalGitError;
+#[path = "fixtures/executable.rs"]
+mod executable;
 #[allow(dead_code)]
 mod exact_source {
     include!("../src/delivery_adapter/git_process.rs");
     #[test]
     fn r3_aborted_owner_disarms_pid_even_with_queued_waiter() {
-        use std::os::unix::fs::PermissionsExt;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -15,12 +16,10 @@ mod exact_source {
             let root = std::env::temp_dir().join(format!("r3-pid-{}", awr_core::Id::new()));
             std::fs::create_dir_all(&root).unwrap();
             let script = root.join("child");
-            std::fs::write(
+            super::executable::write_executable(
                 &script,
-                "#!/bin/sh\nexec >/dev/null 2>&1\necho $$ > started\nexec /bin/sleep 20\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+                "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nexec >/dev/null 2>&1\necho $$ > started\nexec /bin/sleep 20\n",
+            );
             let (ready, started) = tokio::sync::oneshot::channel();
             let (release, blocked) = std::sync::mpsc::channel();
             let worker = tokio::task::spawn_blocking(move || {

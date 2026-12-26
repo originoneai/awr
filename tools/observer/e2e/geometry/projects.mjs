@@ -78,9 +78,13 @@ export function checkProjectsGeometry(metric, compact) {
   equal(metric.tableHead?.fontSize, 12, 'project table heading font size');
   equal(metric.firstTableHead?.paddingLeft, compact ? 16 : 20, 'project first table heading padding');
   const canonical = metric.variant === 'canonical';
-  const expectedHeaders = canonical
-    ? (compact ? ['项目', '状态'] : ['项目', '状态', '进展摘要', '任务进度', '上次报告'])
-    : (compact ? ['项目'] : ['项目', '进展摘要', '上次报告']);
+  // Only the full and canonical lists have a project with complete progress counts.
+  const expectedHeaders = canonical ? ['项目', '状态'] : ['项目'];
+  if (!compact) {
+    expectedHeaders.push('进展摘要');
+    if (canonical || metric.variant === 'full') expectedHeaders.push('任务进度');
+    expectedHeaders.push('上次报告');
+  }
   if (!canonical && metric.summaries.join('|') !== ['共 14 件任务', '共 8 件任务', '共 7 件任务'].slice(0, expectedRows).join('|')) {
     failures.push('project summaries must report known task totals');
   }

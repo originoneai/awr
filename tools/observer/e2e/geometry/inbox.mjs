@@ -3,7 +3,7 @@ import { createEqual, settle } from './shared.mjs';
 
 async function openDecision(page) {
   await page.waitForURL('**/workbench?scope=P-001');
-  await page.locator('.obs-today-decide .obs-today-action a').first().press('Enter');
+  await page.getByTestId('workbench-top-priority').getByRole('link', { name: /空状态要不要显示引导文案/ }).press('Enter');
   await page.waitForURL('**/inbox?scope=P-001&item=Q-001&kind=decision');
   await page.getByTestId('inbox-focus').waitFor();
   await settle(page);

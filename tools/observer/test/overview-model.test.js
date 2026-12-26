@@ -13,6 +13,12 @@ const REAL_SNAPSHOTS = require('../src/test-fixtures/work-state/snapshots-run09.
 const REAL_ACTIVITY = require('../src/test-fixtures/activity/service-audit-development-run09.json');
 const QUEUE_SAMPLES = Object.fromEntries(['review.queue', 'team.reviewers'].map((op) => [op, require(`./fixtures/review-queue/${op}.json`)]));
 const CAPABILITIES_SAMPLE = require('./fixtures/capabilities-web-read.json');
+// The default upstream implements per-work review reads. Tests providing
+// project-wide list replies advertise the current server's capabilities.
+const LEGACY_CAPABILITIES = {
+  ...CAPABILITIES_SAMPLE,
+  queries: CAPABILITIES_SAMPLE.queries.filter((op) => !['review.rounds.list', 'approvals.list'].includes(op)),
+};
 const COOKIE = 'awr_web_session=synthetic-overview-reader';
 const AT = Date.now();
 const STREAM = REAL_OVERVIEW.workstreams[0].id;
@@ -98,7 +104,7 @@ function defaultReply(query, state) {
     plan: { organization: null, departments: [], project_department_ids: [], members: [] }, members: [],
   } } };
   if (query.op === 'capabilities') {
-    const body = { ...CAPABILITIES_SAMPLE, identity: { ...CAPABILITIES_SAMPLE.identity } };
+    const body = { ...LEGACY_CAPABILITIES, identity: { ...LEGACY_CAPABILITIES.identity } };
     delete body.identity.person_id;
     delete body.identity.person_display_name;
     return { body };
@@ -149,10 +155,10 @@ async function modelFixture(t, respond = () => undefined, options = {}) {
   t.after(() => new Promise((resolve) => { upstream.close(resolve); upstream.closeAllConnections(); }));
   const bridge = createTeamBridge({
     teamUrl: `http://127.0.0.1:${upstream.address().port}`, port: 0,
-    readTimeoutMs: 100, overviewDeadlineMs: 1000, ...options,
+    readTimeoutMs: 1000, overviewDeadlineMs: 5000, ...options,
   });
-  const call = (cookie = COOKIE) => bridge.routes['GET /api/team/overview-model'](
-    new URL('http://localhost/api/team/overview-model?project=portal'), null,
+  const call = (cookie = COOKIE, fresh = false) => bridge.routes['GET /api/team/overview-model'](
+    new URL('http://localhost/api/team/overview-model?project=portal' + (fresh ? '&fresh=1' : '')), null,
     { headers: { cookie } },
     { getHeader: () => undefined, setHeader: () => {} },
   );
@@ -164,7 +170,9 @@ async function modelFixture(t, respond = () => undefined, options = {}) {
       token: 'test-only',
     };
   }
-  return { bridge, call, state, bind };
+  const directory = () => bridge.routes['POST /api/team/directory'](null, { project: 'portal' },
+    { headers: { cookie: COOKIE } }, { setHeader() {} });
+  return { bridge, call, directory, state, bind };
 }
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -241,7 +249,7 @@ test('overview-model composes canonical facts from real extracts without inventi
 
 test('overview-model takes views.me only from the capabilities person identity', async (t) => {
   const { call, state } = await modelFixture(t, (query) => query.op === 'capabilities'
-    ? { body: CAPABILITIES_SAMPLE } : undefined);
+    ? { body: LEGACY_CAPABILITIES } : undefined);
   const result = await call();
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.deepEqual(result.input.options.views, {
@@ -252,7 +260,7 @@ test('overview-model takes views.me only from the capabilities person identity',
 });
 
 test('overview-model leaves views.me unknown when capabilities returns null person fields', async (t) => {
-  const body = structuredClone(CAPABILITIES_SAMPLE);
+  const body = structuredClone(LEGACY_CAPABILITIES);
   body.identity.person_id = null;
   body.identity.person_display_name = null;
   const { call } = await modelFixture(t, (query) => query.op === 'capabilities' ? { body } : undefined);
@@ -303,7 +311,7 @@ test('overview-model keeps confirmed activity when a later page times out', asyn
     if (query.op !== 'audit.development') return undefined;
     if (query.cursor) { await delay(180); return undefined; }
     return { body: activityReply({ revision: '42' }, { cursor: 'activity-page-two', total: 2 }) };
-  });
+  }, { readTimeoutMs: 100 });
   const result = await call();
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.input.tasks.coverage, 'complete');
@@ -912,12 +920,7 @@ test('overview-model keeps missing reports absent across runtime states and chec
 
   const { call } = await modelFixture(t, (query, st) => {
     if (query.op === 'capabilities') {
-      return {
-        body: {
-          ...CAPABILITIES_SAMPLE,
-          queries: [...CAPABILITIES_SAMPLE.queries, 'review.rounds.list', 'approvals.list'],
-        },
-      };
+      return { body: CAPABILITIES_SAMPLE };
     }
     if (query.op === 'work.list') {
       return {
@@ -1046,12 +1049,7 @@ test('overview-model excludes Strategy A archived and cancelled historical basel
 
   const { call } = await modelFixture(t, (query, st) => {
     if (query.op === 'capabilities') {
-      return {
-        body: {
-          ...CAPABILITIES_SAMPLE,
-          queries: [...CAPABILITIES_SAMPLE.queries, 'review.rounds.list', 'approvals.list'],
-        },
-      };
+      return { body: CAPABILITIES_SAMPLE };
     }
     if (query.op === 'work.list') {
       return {
@@ -1121,7 +1119,7 @@ test('overview-model excludes Strategy A archived and cancelled historical basel
 });
 
 test('a bound reader has only the current service identity, never a browser session or assigned ownership by default', async (t) => {
-  const capabilities = structuredClone(CAPABILITIES_SAMPLE);
+  const capabilities = structuredClone(LEGACY_CAPABILITIES);
   capabilities.identity.role = 'project_admin';
   const { call, bridge, bind, state } = await modelFixture(t, (query, st) => {
     if (query.op === 'capabilities') return { body: capabilities };
@@ -1189,6 +1187,156 @@ test('bound observations do not manufacture an empty roster, a connected browser
   const activity = await invoke('GET', 'activity');
   assert.equal(activity.data.items[0].actor, undefined);
   assert.equal(activity.data.items[0].client, undefined);
+});
+
+const directoryDenied = { status: 403, body: { code: 'Forbidden', message: 'Private member details' } };
+
+function directoryWithMember() {
+  const body = structuredClone(require('./fixtures/directory-web-read-flat.json'));
+  body.data.project_id = 'portal';
+  body.data.members[0].member_ref.project_id = 'portal';
+  return { body };
+}
+
+function assertRestrictedDirectory(model) {
+  assert.equal(model.ok, true, JSON.stringify(model.error));
+  assert.equal(model.input.tasks.items[0].id, WORK);
+  assert.deepEqual(model.input.members, { coverage: 'unread', reason: 'permission-restricted' });
+  assert.deepEqual(model.coverage.members.missing, [{ op: 'directory.read', reason: 'permission-restricted' }]);
+  assert.equal(model.freshness.authoritative.status, 'not_measured');
+  assert.doesNotMatch(JSON.stringify(model), /Private member details|directory-person|Project coordinator/);
+}
+
+test('a workstream reader keeps authorized tasks when only the project directory is forbidden', async (t) => {
+  const { call, bind } = await modelFixture(t, (query) => {
+    if (query.op === 'directory.read') return directoryDenied;
+  });
+  bind();
+  assertRestrictedDirectory(await call());
+});
+
+test('a restricted overview evicts the previous roster without affecting another session', async (t) => {
+  let denied = false;
+  const { call, bridge } = await modelFixture(t, (query) => {
+    if (query.op === 'directory.read') return denied ? directoryDenied : directoryWithMember();
+  });
+  const other = 'awr_web_session=another-reader';
+  assert.equal((await call()).input.members.items[0].personId, 'directory-person');
+  assert.equal((await call(other)).input.members.items[0].personId, 'directory-person');
+  denied = true;
+  assertRestrictedDirectory(await call(COOKIE, true));
+  assert.equal(bridge.cacheSize(), 1);
+  assertRestrictedDirectory(await call());
+  assert.equal((await call(other)).input.members.items[0].personId, 'directory-person');
+  denied = false;
+  assert.equal((await call()).input.members.items[0].personId, 'directory-person');
+});
+
+test('a direct directory denial prevents a late overview from restoring a cached roster', { timeout: 5000 }, async (t) => {
+  let pauseReview = false;
+  let denied = false;
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { call, directory, bridge } = await modelFixture(t, async (query) => {
+    if (query.op === 'directory.read') return denied ? directoryDenied : directoryWithMember();
+    if (query.op === 'review.rounds' && pauseReview) {
+      started.resolve();
+      await release.promise;
+    }
+  });
+  assert.equal((await call()).input.members.items[0].personId, 'directory-person');
+  pauseReview = true;
+  const pending = call(COOKIE, true);
+  await started.promise;
+  denied = true;
+  const direct = await directory();
+  release.resolve();
+  assert.equal(direct.error.code, 'Forbidden');
+  assertRestrictedDirectory(await pending);
+  assert.equal(bridge.cacheSize(), 0);
+  assertRestrictedDirectory(await call());
+});
+
+test('a late directory response cannot restore members hidden by a newer overview read', { timeout: 5000 }, async (t) => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let denied = false;
+  const { call, directory } = await modelFixture(t, async (query) => {
+    if (query.op !== 'directory.read') return;
+    if (denied) return directoryDenied;
+    started.resolve();
+    await release.promise;
+    return directoryWithMember();
+  });
+  const pending = directory();
+  await started.promise;
+  denied = true;
+  const overview = await call();
+  release.resolve();
+  assertRestrictedDirectory(overview);
+  const late = await pending;
+  assert.equal(late.error.code, 'Forbidden');
+  assert.equal(late.data, undefined);
+});
+
+test('a revoked local binding cannot return a previously authorized overview', { timeout: 5000 }, async (t) => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let revoked = false;
+  const { call, bind } = await modelFixture(t, async (query) => {
+    if (query.op === 'capabilities' && revoked) return { status: 401, body: { code: 'Unauthenticated' } };
+    if (query.op === 'directory.read') return directoryWithMember();
+    if (query.op === 'review.rounds') {
+      started.resolve();
+      await release.promise;
+    }
+  });
+  bind();
+  const pending = call();
+  await started.promise;
+  revoked = true;
+  const denied = await call();
+  release.resolve();
+  assert.equal(denied.error.code, 'Unauthenticated');
+  const late = await pending;
+  assert.equal(late.ok, false);
+  assert.equal(late.input, undefined);
+});
+
+test('a self-scoped activity read evicts the project-wide overview', async (t) => {
+  let scope = 'project';
+  const { call, bridge } = await modelFixture(t, (query, state) => {
+    if (query.op === 'audit.development') return { body: activityReply(state, { scope }) };
+  });
+  assert.equal((await call()).input.activity.coverage, 'complete');
+  scope = 'self';
+  assert.equal((await call(COOKIE, true)).input.activity.reason, 'permission-restricted');
+  assert.equal(bridge.cacheSize(), 0);
+  assert.equal((await call()).input.activity.reason, 'permission-restricted');
+});
+
+test('directory session failures and work permission revocation still invalidate the entire overview', async (t) => {
+  let failure;
+  const { call, bridge } = await modelFixture(t, (query) => {
+    if (query.op === failure?.op) return failure;
+  });
+  for (const [op, status, code, expected = code] of [
+    ['directory.read', 401, 'SessionExpired'],
+    ['directory.read', 401, 'Unauthenticated'],
+    ['directory.read', 401, 'BadGateway', 'Unauthenticated'],
+    ['directory.read', 403, 'SessionExpired'],
+    ['work.list', 403, 'Forbidden'],
+    ['review.rounds', 403, 'Forbidden'],
+  ]) {
+    failure = undefined;
+    assert.equal((await call()).ok, true);
+    failure = { op, status, body: { code } };
+    const result = await call(COOKIE, true);
+    assert.equal(result.ok, false, op);
+    assert.equal(result.error.code, expected);
+    assert.equal(result.input, undefined);
+    assert.equal(bridge.cacheSize(), 0);
+  }
 });
 
 test('unreported and historical work never borrows a timestamp, author or active instruction', async (t) => {

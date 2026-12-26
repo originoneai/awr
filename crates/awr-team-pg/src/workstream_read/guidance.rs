@@ -65,6 +65,12 @@ pub(crate) struct NextTaskTakeInputs {
 #[derive(Clone, Debug)]
 pub(crate) enum NextCommandInputs {
     ExecutionPrepare(NextExecutionPrepareInputs),
+    ExecutionStart {
+        inputs: NextExecutionPrepareInputs,
+        execution_id: String,
+        execution_version: String,
+        input_digest: String,
+    },
     SessionCheckpoint(NextSessionCheckpointInputs),
     SessionStart(NextSessionStartInputs),
     TaskClaimAvailable(NextTaskTakeInputs),
@@ -345,7 +351,7 @@ pub(crate) fn prepare_execution_hint() -> Value {
         "when":"your current live claim has no execution",
         "because":["the active own session and current executor match task ownership"],
         "action":{"op":"execution.prepare",
-            "note":"Prepare your execution with current work/session/claim versions, a measured input_digest and declared_scope from the contract. Preparation does not admit effects; execution.start must succeed before editing or running work."},
+            "note":"Bound CLI: awr team execution start --help. Prepare your execution with current work/session/claim versions, a measured input_digest and declared_scope from the contract. Preparation does not admit effects; execution.start must succeed before editing or running work."},
         "recheck_on":"execution preparation, claim, contract, scope or authority changes"})
 }
 
@@ -429,6 +435,35 @@ pub(crate) fn with_command_base(
     match inputs {
         NextCommandInputs::ExecutionPrepare(inputs) => {
             with_execution_prepare_command_base(hint, inputs)
+        }
+        NextCommandInputs::ExecutionStart {
+            inputs,
+            execution_id,
+            execution_version,
+            input_digest,
+        } => {
+            let selected = hint["code"] == "start_execution";
+            let base = execution_prepare_command_base(&inputs)
+                .filter(|_| {
+                    identity(&execution_id)
+                        && version(&execution_version, false)
+                        && digest(&input_digest)
+                })
+                .map(|mut command| {
+                    command["op"] = json!("execution.start");
+                    command["args"]["execution_id"] = json!(execution_id);
+                    command["args"]["expected_execution_version"] = json!(execution_version);
+                    command["args"]["expected_input_digest"] = json!(input_digest);
+                    command
+                });
+            attach_command_base(
+                hint,
+                "execution.start",
+                selected,
+                base,
+                json!(["request_id", "args.execution_mode"]),
+                "Use command_base unchanged. Fill request_id and args.execution_mode. For local work by the caller use caller_managed. Verify the prepared input and scope before starting.",
+            )
         }
         NextCommandInputs::SessionCheckpoint(inputs) => {
             with_session_checkpoint_command_base(hint, inputs, context_hash)
@@ -698,11 +733,13 @@ pub(super) fn select(data: &Value, context_complete: bool, owns_session: bool) -
             "Stop effects. Expired leases cannot be renewed or resume an old run. Inspect the latest execution receipt and settle pending effects with an authorized operator before work.prepare, a fresh claim and a new execution.start.",
             "reconciliation or new claim",
         )
-    } else if data["pr_deliveries"].as_array().is_some_and(|items| {
-        items
-            .iter()
-            .any(|p| p["state"] == "active" && p["contract_matches_current"] == true)
-    }) {
+    } else if !matches!(execution["state"].as_str(), Some("prepared" | "running"))
+        && data["pr_deliveries"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|p| p["state"] == "active" && p["contract_matches_current"] == true)
+        })
+    {
         (
             "inspect_delivery",
             "a current PR is already registered",
@@ -823,7 +860,7 @@ pub(super) fn select(data: &Value, context_complete: bool, owns_session: bool) -
             "your bound execution is prepared and its lease is live",
             "the prepared execution matches current ownership, contract and epoch",
             "execution.start",
-            "Start the exact prepared execution using its receipt's ID and input digest with current work/session/claim/execution versions. Choose the contract's supported execution mode; perform effects only after successful admission.",
+            "Start the exact prepared execution using execution_id and expected_input_digest from the preparation receipt with current work/session/claim/execution versions. Choose the contract's supported execution mode; perform effects only after successful admission.",
             "admission, cancellation, claim, contract, epoch or authority changes",
         )
     } else {
@@ -833,9 +870,9 @@ pub(super) fn select(data: &Value, context_complete: bool, owns_session: bool) -
             "session is active and no higher-priority condition was found",
             "session.checkpoint",
             if execution["terminal_reporting"].is_object() {
-                "Batch progress with next_action/open_loops. Stop and report workspace execution before repository push/publication, external review, merge or deployment; use separate delivery operations. Follow execution.terminal_reporting with measured environment digest and truthful workspace_settlement, even with a live V2 lease. Prior or unknown external effects from this run require recovery; never declare no_external_effects=true for them. State executor_stopped and no_external_effects as true or false; omitted or null is refused; tests do not prove settlement."
+                "Batch progress with next_action/open_loops. Bound CLI: awr team execution report --help. Stop and report workspace execution before repository push/publication, external review, merge or deployment; use separate delivery operations. Follow execution.terminal_reporting with measured environment digest and truthful workspace_settlement, even with a live V2 lease. Prior or unknown external effects from this run require recovery; never declare no_external_effects=true for them. State executor_stopped and no_external_effects as true or false; omitted or null is refused; tests do not prove settlement."
             } else {
-                "Batch progress with next_action/open_loops and available host usage; terminal outcomes alone use execution.report. Continue only under existing admission."
+                "Batch progress with next_action/open_loops and available host usage; terminal outcomes alone use execution.report (bound CLI: awr team execution report --help). Continue only under existing admission."
             },
             "material work change or lease expiry",
         )
@@ -926,7 +963,7 @@ mod tests {
             "when":"phase, tests, blocker, user wait or delivery changes",
             "because":["session is active and no higher-priority condition was found"],
             "action":{"op":"session.checkpoint",
-                "note":"Batch progress with next_action/open_loops and available host usage; terminal outcomes alone use execution.report. Continue only under existing admission."},
+                "note":"Batch progress with next_action/open_loops and available host usage; terminal outcomes alone use execution.report (bound CLI: awr team execution report --help). Continue only under existing admission."},
             "recheck_on":"material work change or lease expiry"})
     }
 
@@ -1551,6 +1588,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prior_pr_does_not_hide_current_execution_or_renewal() {
+        let mut data = owned();
+        data["pr_deliveries"] = json!([{"state":"active","contract_matches_current":true}]);
+        data["execution"] = json!({"state":"prepared","owned_by_client":true,
+            "lease_live":true,"contract_matches_current":true,"epoch_matches_current":true,"cancel_requested":false});
+        assert_eq!(select(&data, true, true)["code"], "start_execution");
+        data["execution"]["state"] = json!("running");
+        assert_eq!(select(&data, true, true)["code"], "report_at_boundary");
+        data["claim"]["expires_at_unix_ms"] = json!(1000);
+        assert_eq!(select(&data, true, true)["code"], "renew_claim");
     }
 
     #[test]
