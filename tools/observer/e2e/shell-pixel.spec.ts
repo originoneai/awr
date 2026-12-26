@@ -501,6 +501,8 @@ test.describe('touch navigation', () => {
     await expect(page.getByTestId('perspective-switcher')).toHaveCount(0);
     await nav.getByTestId('avatar-menu-trigger').tap();
     await expect(page.getByRole('menu').getByRole('link')).toHaveText(['账户与连接', '连接我的 Agent']);
+    // Retrying a tap during the dropdown animation can scroll the navigation out of view.
+    await expect(nav.locator('.ant-dropdown')).toHaveCSS('transform', 'none');
     await page.getByRole('menuitem', { name: 'English' }).tap();
     await expect(nav.getByRole('link')).toHaveText(['My work', 'Projects']);
     await expect(nav.getByRole('link', { name: 'My work' })).toHaveAttribute('aria-current', 'page');
