@@ -36,8 +36,10 @@ impl TaskRouteState {
                 json!({"op":"work.prepare","note":"Inspect the original work and effects before changing delivery registration. Settle active execution normally; unresolved or historical delivery effects retain their established recovery path. Do not reset work or replay effects to obtain a route."}),
             ),
             Self::Missing if templates_available => (
-                "This task has no delivery mapping or unsettled execution or prior delivery effects",
-                json!({"op":"delivery.route.reuse","role":"supervisor","note":"Select one listed template and its exact versions with a fresh work.prepare header."}),
+                "The task needs repository delivery and has no mapping, unsettled execution or prior delivery effects",
+                json!({"op":"delivery.route.reuse","role":"supervisor","purpose":"repository_delivery",
+                    "declares_delivery_chain":true,
+                    "note":"Only attach a route if this task must deliver to the repository. Under a repository integration policy a selected candidate must then be integrated into its target to close. For workspace-only work keep the original checks, readable evidence and review without adding a route. For delivery select one listed template and its exact versions with a fresh work.prepare header."}),
             ),
             Self::Missing if continuation => (
                 "This continuation page contains no current template",

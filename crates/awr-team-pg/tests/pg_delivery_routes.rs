@@ -313,6 +313,16 @@ async fn route_guidance_changes_after_mapping_creation_without_claiming_admissio
         before["data"]["guidance"]["action"]["op"],
         "delivery.route.reuse"
     );
+    let action = &before["data"]["guidance"]["action"];
+    assert_eq!(action["purpose"], "repository_delivery");
+    assert_eq!(action["declares_delivery_chain"], true);
+    assert!(action["note"].as_str().unwrap().contains("workspace-only"));
+    assert!(
+        serde_json::to_vec(&before["data"]["guidance"])
+            .unwrap()
+            .len()
+            <= 1024
+    );
     let p = prepare(&f.reads, A, "aa-assigned").await;
     f.reads
         .commands()
@@ -327,6 +337,11 @@ async fn route_guidance_changes_after_mapping_creation_without_claiming_admissio
     let after = routes(&f, A, "aa-assigned").await.unwrap();
     assert_eq!(after["data"]["task_route_state"], "registered");
     assert_eq!(after["data"]["guidance"]["action"]["op"], "work.prepare");
+    assert!(
+        after["data"]["guidance"]["action"]
+            .get("declares_delivery_chain")
+            .is_none()
+    );
     assert_eq!(after["data"]["grants_created"], false);
     assert_eq!(after["data"]["execution_authorized"], false);
     assert!(

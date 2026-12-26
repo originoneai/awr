@@ -36,7 +36,7 @@ pub(super) fn add(schema: &mut Value) {
             "hard_rules":{"type":"array","items":{"type":"string"},
                 "description":"Omission retains source values; a list replaces them. Null is rejected."},
             "verification_requirements":{"type":"array","items":{"type":"string"},
-                "description":"Omission retains source values; a list replaces them. Null is rejected."},
+                "description":"Omission retains source values; a list replaces them. Null is rejected. For new workspace-only tasks specify checks, readable evidence and review. Reserve delivery routes for tasks requiring repository delivery."},
             "execution_settlement":{"type":"object","additionalProperties":false,
                 "required":["mode","workspace_id"],
                 "properties":{
@@ -152,6 +152,11 @@ mod tests {
             );
         }
         assert_eq!(change["properties"]["before"]["anyOf"][1]["type"], "null");
+        let checks =
+            schema["$defs"]["TaskDraft"]["properties"]["verification_requirements"]["description"]
+                .as_str()
+                .unwrap();
+        assert!(checks.contains("workspace-only") && checks.contains("repository delivery"));
         assert!(
             schema.to_string().len() < 6500,
             "Planning discovery must remain bounded"
