@@ -331,6 +331,19 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     if (task.runtimeState !== 'completed' && task.executionHealth?.state === 'waiting'
       && task.executionHealth.reason === 'open_wait') return result('waiting');
 
+    // Approval covers the submitted work. A separate decision, dependency
+    // or later wait still needs attention, even in the same report phase.
+    if (round?.value.current === true && round.value.state === 'approved'
+      && task.runtimeState !== 'completed' && task.phase === 'ready_for_review'
+      && task.executionHealth?.state === 'waiting' && task.executionHealth.reason === 'structured_wait') {
+      const since = time(task.executionHealth.wait_since_unix_ms);
+      const reviewed = time(round.value.decidedAtUnixMs);
+      if (task.externalWait || decisionState(taskId) === true || dependencyState(taskId) === true
+        || (since != null && reviewed != null && since >= reviewed && since <= nowUnixMs)) {
+        return result('waiting');
+      }
+    }
+
     if (everyCriterionSupported === true && independentReviewApproved === true && integrated === true) {
       return result('verified');
     }

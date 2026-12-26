@@ -15,6 +15,7 @@ import { absoluteTimeText, deriveWorkState, describeProgressReport, documentTitl
 import { classifyFeedbackState, FEEDBACK_STATE_I18N_KEY } from '../core/observation/feedback-diagnostic';
 import { readableReportLabel } from '../core/observation/readable';
 import { statementText } from '../core/observation/values';
+import { waitPartyLabel } from '../core/observation/wait-party';
 import { humanText } from '../i18n/human-language';
 import { formatObservationValue } from '../i18n/craft';
 import type { OverviewInput } from '../core/overview';
@@ -138,7 +139,7 @@ function StructuredWaitsSection({ waits }: { waits?: StructuredWaits | null }) {
             <li key={`${item.waiting_on.name}-${idx}`} className="work-detail-list-item">
               <Space size={6} wrap>
                 <Tag color="warning">{t(`plan.detail.waitsKind.${kindKey}`)}</Tag>
-                <Typography.Text strong>{readsAsName(item.waiting_on.name) ? item.waiting_on.name : t('collaboration.nameMissing')}</Typography.Text>
+                <Typography.Text strong>{waitPartyLabel(item.waiting_on.name) ?? humanText('nameUnavailable', i18n.language)}</Typography.Text>
                 <Typography.Text type="secondary">
                   {t('plan.detail.waitsSince', { time: sinceLabel })}
                 </Typography.Text>
