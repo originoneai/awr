@@ -1111,6 +1111,10 @@ fn add_remaining_closed_command_schemas(command: &mut Value) {
         .clone(),
     );
 
+    let mut question_id = identity.clone();
+    question_id["description"] = json!(
+        "Use a decision_id from decisions.list. For decision.respond follow its response_session on the same work, not the requester's session or another task's session. No claim is required."
+    );
     command["properties"]["args"]["properties"]
         .as_object_mut()
         .unwrap()
@@ -1121,7 +1125,7 @@ fn add_remaining_closed_command_schemas(command: &mut Value) {
                 "impact":{"type":"string","minLength":1,"maxLength":2048,"x-nonblank-utf8":true},
                 "allowed_responder_person_ids":{"type":"array","minItems":1,"maxItems":20,
                     "uniqueItems":true,"items":identity.clone()},
-                "decision_id":identity.clone(),
+                "decision_id":question_id,
                 "expected_decision_version":positive_version.clone(),
                 "reply":{"type":"string","minLength":1,"maxLength":4096,"x-nonblank-utf8":true}
             })
@@ -1489,7 +1493,7 @@ fn catalog() -> Vec<Tool> {
         "handoff_state":{"type":"string","enum":["pending","history","all"],
             "description":"handoff.list defaults to pending. History includes terminal and deadline-expired records; this read never receives or cancels a handoff."},
         "decision_id":{"type":"string","minLength":1,"maxLength":128,
-            "description":"Optional exact ordinary question selector for decisions.list. Use a recorded decision_id, not an event or review ID."},
+            "description":"Optional exact ordinary question selector for decisions.list. Use a recorded decision_id, not an event or review ID. To answer, follow response_session on the question’s work_id without claiming it."},
         "decision_state":{"type":"string","enum":["open","replied","cancelled","all"],
             "description":"decisions.list defaults to open. Replies are ordinary decisions and confer no execution permission or formal acceptance."},
         "goal_id":{"type":"string","minLength":1,"maxLength":128,

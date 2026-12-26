@@ -262,10 +262,14 @@ pub(super) async fn read_for_prepare(
         contract_hash: &contract,
         session_id: selected_session_id.as_deref(),
     };
-    let signals = Box::pin(health::read(tx, tenant, project, auth, stream, &[scope]))
+    let reading = Box::pin(health::read(tx, tenant, project, auth, stream, &[scope]))
         .await?
         .remove(work)
         .ok_or(PgError::SourceDivergence)?;
+    if let Some(progress) = reading.current_progress(&contract, observed) {
+        data["current_progress"] = progress;
+    }
+    let signals = reading.signals;
     data["last_activity_at_unix_ms"] = json!(signals.work_activity);
     data["waiting_user"] = json!(signals.open_wait.is_some());
     if data["waiting_user"] == true {
@@ -306,7 +310,10 @@ pub(super) async fn read_for_prepare(
         &data,
         super::guidance::with_collaboration(&data, true, owns_session, role_hint),
     );
-    let hint = super::decisions::guidance(&data, hint);
+    let hint = Box::pin(super::decisions::guidance(
+        tx, tenant, project, auth, work, &data, hint,
+    ))
+    .await?;
     let hint = super::guidance::authorized(auth, stream_id, work, hint);
     let expected_authority_version = auth.catalog.get(stream_id)?.authority_version.to_string();
     let command_inputs = super::guidance::NextCommandBaseInputs {

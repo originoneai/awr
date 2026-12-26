@@ -347,7 +347,17 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
             "freshness":"Use one fresh response for the whole header; refresh after related state or authority changes."
         }));
     }
-    if has(&["session_id", "expected_session_version"]) {
+    if op == "decision.respond" {
+        classified.extend(["session_id", "expected_session_version"].map(str::to_owned));
+        sources.push(json!({
+            "fields":["session_id","expected_session_version"],
+            "read_op":"decisions.list",
+            "pointers":{"session_id":"/data/items/*/response_session/session_id",
+                "expected_session_version":"/data/items/*/response_session/session_version"},
+            "navigation":"The question's session_id belongs to the requester. Follow the selected item's response_session.next_query for work.prepare on its work_id. Reuse only your own active session there. If next_command is session.start, start your own session on that work, use the returned session_id and session_version, then refresh work.prepare. No claim is required. Leave other work and its claims unchanged.",
+            "freshness":"If response_session is absent, recheck the question, baseline and permission before proceeding. Refresh a changed session with session.inspect on that same work_id."
+        }));
+    } else if has(&["session_id", "expected_session_version"]) {
         classified.extend(["session_id", "expected_session_version"].map(str::to_owned));
         sources.push(json!({
             "fields":["session_id","expected_session_version"],
@@ -369,7 +379,7 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
         sources.push(json!({"fields":["decision_id","expected_decision_version"],
             "read_op":"decisions.list",
             "pointers":{"decision_id":"/data/items/*/decision_id","expected_decision_version":"/data/items/*/decision_version"},
-            "freshness":"Read the exact persisted question in this work. Use its current version. An answer never grants execution authority or formal acceptance."}));
+            "freshness":"Use the exact question's work_id and current version. Its session_id identifies the requester. Supply your own active session for the same work_id. An answer never grants execution authority or formal acceptance."}));
     }
     if op == "decision.request" {
         classified.extend(
@@ -519,6 +529,13 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
             "fields":["claim_id","work_id or session_id"],
             "source":"the selected work/session navigation and the actual claim receipt",
             "freshness":"Both the record selector and a work-or-session selector are required; inspection grants no execution authority."
+        }));
+    }
+    if tool == "awr_team_query" && op == "decisions.list" {
+        sources.push(json!({
+            "fields":["work_id","decision_id"],
+            "source":"optional selectors from the persisted question",
+            "navigation":"Omit work_id to find questions across authorized work. For decision.respond use the selected item's response_session and its work_id. The item's session_id identifies the requester."
         }));
     }
     if op == "handoff.propose" {
@@ -1293,6 +1310,53 @@ mod tests {
                 .get("x-max-utf8-bytes")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn decision_response_uses_the_selected_questions_own_work_and_responder_session() {
+        let list = contract("awr_team_query", "decisions.list");
+        assert!(
+            list["value_sources"]
+                .to_string()
+                .contains("response_session")
+        );
+        let reply = contract("awr_team_command", "decision.respond");
+        let sources = &reply["value_sources"];
+        assert_eq!(sources["unclassified_required_fields"], json!([]));
+        let session = sources["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|source| source["fields"] == json!(["session_id", "expected_session_version"]))
+            .unwrap();
+        assert_eq!(session["read_op"], "decisions.list");
+        assert_eq!(
+            session["pointers"]["session_id"],
+            "/data/items/*/response_session/session_id"
+        );
+        assert_eq!(
+            session["pointers"]["expected_session_version"],
+            "/data/items/*/response_session/session_version"
+        );
+        let guidance = session["navigation"].as_str().unwrap();
+        for fragment in [
+            "requester",
+            "response_session.next_query",
+            "work_id",
+            "session.start",
+            "No claim is required",
+            "other work",
+        ] {
+            assert!(guidance.contains(fragment), "{fragment}: {guidance}");
+        }
+        for op in ["decision.request", "decision.cancel"] {
+            let value = contract("awr_team_command", op);
+            assert!(
+                !value["value_sources"]
+                    .to_string()
+                    .contains("response_session")
+            );
+        }
     }
 
     #[test]
