@@ -664,9 +664,8 @@ impl DeliveryReleaseStore {
 
     /// Compute the canonical five-fact completion projection for a work item.
     ///
-    /// Evaluates `goal_closable` strictly against the work contract's
-    /// `required_completion_stages` and never infers `released_or_delivered`
-    /// from `merged` or from a completion receipt.
+    /// Closure requires the contract's completion stages and no open wait.
+    /// Never infer `released_or_delivered` from `merged` or a completion receipt.
     pub async fn five_fact_projection(
         &self,
         tenant_id: &str,
@@ -1014,7 +1013,7 @@ impl DeliveryReleaseStore {
             // activate manual attestation opt-ins or grant live completion eligibility.
             contract.manual_attestation_policy = None;
         }
-        let has_delivery_target: bool = tx
+        let work_state = tx
             .query_one(
                 "SELECT EXISTS(
                     SELECT 1 FROM awr_team.delivery_selections
@@ -1022,11 +1021,15 @@ impl DeliveryReleaseStore {
                  ) OR EXISTS(
                     SELECT 1 FROM awr_team.delivery_integration_intents
                     WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3
+                 ), EXISTS(
+                    SELECT 1 FROM awr_team.wait_items
+                    WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3 AND state = 'open'
                  )",
                 &[&tenant_id, &project_id, &work_id],
             )
-            .await?
-            .get(0);
+            .await?;
+        let has_delivery_target: bool = work_state.get(0);
+        let waiting: bool = work_state.get(1);
         let required_stages = effective_required_stages(&contract, has_delivery_target);
 
         let current_epoch: String = tx
@@ -1155,7 +1158,7 @@ impl DeliveryReleaseStore {
                 missing_required_stages.push(*stage);
             }
         }
-        let goal_closable = missing_required_stages.is_empty();
+        let goal_closable = !waiting && missing_required_stages.is_empty();
 
         Ok(FiveFactCompletionProjection {
             work_id: work_id.to_owned(),

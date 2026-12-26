@@ -25,6 +25,171 @@ async fn receipt_count(f: &Fixture) -> i64 {
         .get(0)
 }
 
+async fn request_delivery_decision(f: &Fixture) -> Value {
+    run(
+        &f.reads,
+        A,
+        "ask-about-release",
+        "decision.request",
+        json!({
+            "session_id":f.selection.session_id,"expected_session_version":"1",
+            "claim_id":f.selection.claim_id,"expected_fence":f.selection.fence,
+            "expected_lease_version":f.selection.lease_version,"request_key":"release-window",
+            "question":"Which maintenance window should we use?",
+            "impact":"Delivery must wait until the release window is agreed.",
+            "allowed_responder_person_ids":["member-b"]
+        }),
+    )
+    .await
+}
+
+async fn answer_delivery_decision(f: &Fixture, request: &Value) {
+    let answer = run(
+        &f.reads,
+        REVIEWER,
+        "choose-release-window",
+        "decision.respond",
+        json!({
+            "session_id":"session-reviewer","expected_session_version":"1",
+            "decision_id":request["decision_id"],
+            "expected_decision_version":request["decision"]["decision_version"],
+            "reply":"Use the regular weekend maintenance window."
+        }),
+    )
+    .await;
+    assert_eq!(answer["decision"]["state"], "replied");
+    assert_eq!(answer["approval_granted"], false);
+}
+
+async fn read_review_facts(f: &Fixture, waiting: bool) -> Value {
+    let mut q = query("work.observe");
+    q.work_id = Some("a".into());
+    let observed = f.reads.query(TENANT, PROJECT, A, q).await.unwrap();
+    let data = &observed["data"];
+    assert_eq!(data["waiting_user"], waiting);
+    let review = &data["collaboration"]["review"];
+    assert_eq!(review["id"], f.request.review_round_id);
+    assert_eq!(review["state"], "approved");
+    assert_eq!(review["current_candidate"], true);
+    let mut q = query("completion.inspect");
+    q.work_id = Some("a".into());
+    let inspected = f.reads.query(TENANT, PROJECT, A, q).await.unwrap();
+    let facts = &inspected["data"]["five_facts"];
+    assert_eq!(facts, &data["five_facts"]);
+    assert_eq!(facts["approved"]["round_id"], review["id"]);
+    facts.clone()
+}
+
+#[tokio::test]
+async fn open_decision_preserves_simulated_review_and_blocks_integration() {
+    let f = setup_simulated_member_integration().await;
+    let before = read_review_facts(&f, false).await;
+    assert_eq!(before["approved"]["status"], "simulated_only");
+    let request = request_delivery_decision(&f).await;
+    let waiting = read_review_facts(&f, true).await;
+    assert_eq!(waiting["approved"], before["approved"]);
+    assert_eq!(waiting["goal_closable"], false);
+    let attempt = f
+        .store
+        .prepare_integration(TENANT, PROJECT, SUPERVISOR, f.request.clone())
+        .await;
+    assert!(matches!(attempt, Err(PgError::WaitOpen)), "{attempt:?}");
+    let intents: i64 = f
+        .admin
+        .query_one(
+            "SELECT count(*) FROM awr_team.delivery_integration_intents",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(intents, 0);
+    answer_delivery_decision(&f, &request).await;
+    let answered = read_review_facts(&f, false).await;
+    assert_eq!(answered["approved"], before["approved"]);
+    assert_eq!(answered["goal_closable"], false);
+    assert_eq!(receipt_count(&f).await, 0);
+    f.integrate().await;
+}
+
+#[tokio::test]
+async fn open_decision_blocks_finalization_without_discarding_agent_approval() {
+    let f = setup_content_integration().await;
+    f.integrate().await;
+    let before = read_review_facts(&f, false).await;
+    assert_eq!(before["approved"]["status"], "satisfied");
+    assert_eq!(before["goal_closable"], true, "{before}");
+    let request = request_delivery_decision(&f).await;
+    let waiting = read_review_facts(&f, true).await;
+    assert_eq!(waiting["approved"], before["approved"]);
+    assert_eq!(waiting["goal_closable"], false);
+    assert_eq!(waiting["missing_required_stages"], json!([]));
+    let p = prepare(&f.reads, SUPERVISOR, "a").await;
+    let attempt = f
+        .reads
+        .commands()
+        .execute(
+            TENANT,
+            PROJECT,
+            SUPERVISOR,
+            command(
+                &p,
+                "finalize-while-waiting",
+                "delivery.finalize",
+                finalization_args(&f),
+            ),
+        )
+        .await;
+    assert!(
+        matches!(attempt, Err(PgError::RecoveryBlocked)),
+        "{attempt:?}"
+    );
+    assert_eq!(receipt_count(&f).await, 0);
+    answer_delivery_decision(&f, &request).await;
+    let answered = read_review_facts(&f, false).await;
+    assert_eq!(answered["approved"], before["approved"]);
+    assert_eq!(answered["goal_closable"], true);
+    assert_eq!(receipt_count(&f).await, 0);
+    run(
+        &f.reads,
+        SUPERVISOR,
+        "finalize-after-reply",
+        "delivery.finalize",
+        finalization_args(&f),
+    )
+    .await;
+    assert_eq!(receipt_count(&f).await, 1);
+}
+
+async fn assert_invalid_while_waiting_and_after_reply(f: Fixture, change: &str) {
+    let request = request_delivery_decision(&f).await;
+    f.admin.batch_execute(change).await.unwrap();
+    let waiting = read_review_facts(&f, true).await;
+    assert_eq!(waiting["approved"]["status"], "invalidated");
+    answer_delivery_decision(&f, &request).await;
+    let answered = read_review_facts(&f, false).await;
+    assert_eq!(answered["approved"]["status"], "invalidated");
+    assert_eq!(receipt_count(&f).await, 0);
+}
+
+#[tokio::test]
+async fn open_decision_does_not_hide_an_unsettled_execution() {
+    assert_invalid_while_waiting_and_after_reply(
+        setup_simulated_member_integration().await,
+        "UPDATE awr_team.executions SET workspace_effects_settled=false",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn open_decision_does_not_hide_an_agent_reviewer_client_conflict() {
+    assert_invalid_while_waiting_and_after_reply(
+        setup_content_integration().await,
+        "UPDATE awr_team.review_decisions SET reviewer_client_id='cli-a'",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn authorized_agent_finalizes_once_with_original_basis_and_exact_replay() {
     let f = setup_simulated_member_integration().await;
