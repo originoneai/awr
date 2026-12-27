@@ -1036,11 +1036,15 @@ function validReviewRoundItem(item, total, digest) {
     || !Number.isSafeInteger(item.round_index) || item.round_index < 1
     || !Number.isSafeInteger(item.round_position) || item.round_position < 1 || item.round_position > total
     || typeof item.readable !== 'boolean' || !asObject(item.missing)) return false;
+  // Older servers omit both the candidate binding and its missing-field entry.
+  const hasCandidate = Object.hasOwn(item, 'current_candidate') || Object.hasOwn(item.missing, 'current_candidate');
   if (!item.readable) {
     return item.reason === 'not_in_review_work_scope'
+      && (!hasCandidate || item.current_candidate === null && item.missing.current_candidate === item.reason)
       && REVIEW_SUMMARY_FIELDS.every((field) => item[field] === null && item.missing[field] === item.reason);
   }
   if (item.reason !== null || !['open', 'approved', 'rejected', 'invalidated'].includes(item.state)
+    || hasCandidate && (typeof item.current_candidate !== 'boolean' || item.missing.current_candidate !== null)
     || !digest(item.bundle_hash) || !digest(item.contract_hash) || typeof item.contract_matches_current !== 'boolean'
     || !(item.artifact_digest === null || digest(item.artifact_digest))
     || !(item.reviewer_role === null || ['independent_reviewer', 'author_reviewer', 'agent_reviewer', 'simulated_member_reviewer'].includes(item.reviewer_role))
@@ -1939,7 +1943,7 @@ function overviewReviewFromList(item, taskId) {
   // Restricted placeholders retain their position, not invented null facts.
   if (item?.readable !== true) return round;
   copyOverviewField(round, 'state', item);
-  copyOverviewField(round, 'current', item, 'contract_matches_current');
+  round.current = item.contract_matches_current === true && item.current_candidate !== false;
   copyOverviewField(round, 'reviewerRole', item, 'reviewer_role');
   if (item.reviewer_role === 'independent_reviewer') round.independent = true;
   else if (item.reviewer_role === 'author_reviewer') round.independent = false;

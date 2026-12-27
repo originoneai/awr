@@ -55,7 +55,9 @@ export function OutcomeReviewHistory({ project, workId, stream, currentRound, se
                 {currentRound === round.round_id ? ` · ${t('outcomeReviews.latest')}` : ''}
               </Button>
               {round.readable ? <Tag color={round.state === 'rejected' ? 'error' : 'default'}>
-                {t(`outcomeReviews.states.${reviewState(round.state)}`)}
+                {round.current_candidate === false
+                  ? t('plan.detail.earlierReview', { state: t(`outcomeReviews.states.${reviewState(round.state)}`) })
+                  : t(`outcomeReviews.states.${reviewState(round.state)}`)}
               </Tag> : <Typography.Text type="secondary">{t('outcomeReviews.restricted')}</Typography.Text>}
             </Flex>
             {round.readable ? <>

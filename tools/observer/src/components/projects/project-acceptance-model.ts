@@ -1,4 +1,5 @@
 import { deriveOwner, readsAsName } from '../../core/observation/owner';
+import { latestReviewRound } from '../../core/overview/review';
 import { requirementSupport } from '../../lib/delivery';
 import { at } from '../../lib/json';
 import type { CountDetails, OverviewMember, OverviewReviewRound } from '../../core/overview';
@@ -296,26 +297,22 @@ function latestRoundFromList(
   if (currentRoundId) {
     return items.find((item) => item.round_id === currentRoundId) ?? null;
   }
+  if (roundsData?.next_cursor) return null;
   return items.reduce((latest, item) => (
     item.round_index >= latest.round_index ? item : latest
   ), items[0]);
 }
 
 function latestModelRoundForWork(
-  modelRounds: readonly OverviewReviewRound[],
+  modelRounds: ProjectListModel['input']['reviewRounds'] | undefined,
   workKey: string,
   currentRoundId: string | null,
 ): OverviewReviewRound | null {
-  const matching = modelRounds.filter((round) => round.taskId === workKey);
-  if (matching.length === 0) return null;
+  if (!modelRounds || modelRounds.coverage === 'unread') return null;
   if (currentRoundId) {
-    return matching.find((round) => round.id === currentRoundId) ?? null;
+    return modelRounds.items.find((round) => round.taskId === workKey && round.id === currentRoundId) ?? null;
   }
-  const current = matching.find((round) => round.current === true);
-  if (current) return current;
-  return matching.reduce((latest, item) => (
-    (item.roundIndex ?? -1) >= (latest.roundIndex ?? -1) ? item : latest
-  ), matching[0]);
+  return latestReviewRound(modelRounds, workKey);
 }
 
 function memberNameMap(members: readonly OverviewMember[]): Map<string, string> {
@@ -377,9 +374,7 @@ export function deriveProjectAcceptance({
     ? []
     : (usableModel?.input.members.items ?? []);
   const memberNames = memberNameMap(members);
-  const modelRounds = usableModel?.input.reviewRounds.coverage === 'unread'
-    ? []
-    : (usableModel?.input.reviewRounds.items ?? []);
+  const modelRounds = usableModel?.input.reviewRounds;
   const modelTaskOrder = new Map<string, number>();
   if (usableModel && usableModel.input.tasks.coverage !== 'unread') {
     usableModel.input.tasks.items.forEach((task, index) => {
@@ -442,11 +437,12 @@ export function deriveProjectAcceptance({
 
     // Review state comes from snapshot.collaboration.review.state first, falling back to latest round.
     const rawState = collab?.review?.state ?? (latestRound?.readable ? latestRound.state : null) ?? modelRound?.state;
-    const earlierApproval = rawState === 'approved' && (
+    const earlierReview = rawState && (
       collab?.candidate?.current === false || collab?.review?.current_candidate === false
-      || latestRound?.contract_matches_current === false || modelRound?.current === false
+      || latestRound?.contract_matches_current === false || latestRound?.current_candidate === false
+      || modelRound?.current === false
     );
-    const reviewState = earlierApproval ? 'invalidated' : parseReviewState(rawState);
+    const reviewState = earlierReview ? 'invalidated' : parseReviewState(rawState);
 
     const roundIndex = typeof latestRound?.round_index === 'number' && Number.isSafeInteger(latestRound.round_index) && latestRound.round_index > 0
       ? latestRound.round_index

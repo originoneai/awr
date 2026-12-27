@@ -2,28 +2,81 @@
 use super::*;
 use crate::workstream_command::reviews::{REVIEW_EVIDENCE_SCOPE_UNAVAILABLE, review_decision_role};
 
-const RECORDS: &str = "WITH rounds AS (
-    SELECT r.id,r.round_index,r.state,r.bundle_hash,r.contract_hash,r.artifact_digest,
+// Keep both list reads aligned with the selection in work.observe. An unfinished
+// delivery must be selected again after a snapshot change, even if its contract
+// stayed the same. A completed delivery can retain its original selection.
+const ROUNDS: &str = "WITH rounds AS (
+    SELECT r.id,r.work_id,r.round_index,r.state,r.bundle_hash,r.contract_hash,r.artifact_digest,
         COALESCE(r.requested_reviewer, jsonb_build_object('kind','role','role','reviewer')) AS requested_reviewer,
         (extract(epoch FROM r.created_at)*1000)::bigint AS opened_at_unix_ms,
-        row_number() OVER (ORDER BY r.round_index,r.id) AS position,
+        row_number() OVER (PARTITION BY r.work_id ORDER BY r.round_index,r.id) AS position,
         r.evidence_id IS NULL OR e.id IS NOT NULL AS readable,
         r.contract_hash=c.contract_hash AS contract_matches_current,
+        CASE WHEN s.work_id IS NULL THEN e.payload_json->>'delivery_candidate_digest' IS NULL
+          ELSE COALESCE(
+            e.payload_json->>'delivery_candidate_digest'=s.binding_digest
+            AND dc.body_json->'binding'->>'tenant_id'=c.tenant_id
+            AND dc.body_json->'binding'->>'project_id'=c.project_id
+            AND dc.body_json->'binding'->>'scope_id'=c.scope_id
+            AND dc.body_json->'binding'->>'contract_hash'=c.contract_hash
+            AND dc.body_json->'binding'->>'workstream_id'=o.workstream_id
+            AND s.ownership_version=o.ownership_version AND w.last_fence=s.fence
+            AND cl.coordinator_epoch=$4
+            AND (s.source_snapshot_id=c.snapshot_id OR
+              (w.state='completed' AND w.selected_completion_id IS NOT NULL
+               AND EXISTS (SELECT 1 FROM awr_team.work_contracts original
+                 WHERE (original.tenant_id,original.project_id,original.scope_id,original.work_id,original.snapshot_id)
+                     =(s.tenant_id,s.project_id,s.scope_id,s.work_id,s.source_snapshot_id)
+                   AND original.contract_hash=c.contract_hash))),false)
+        END AS current_candidate,
+        s.binding_digest,dc.candidate_id,dc.candidate_version,c.contract_hash AS active_hash,
+        CASE WHEN e.payload_json->>'delivery_candidate_digest'=s.binding_digest THEN dc.body_json::text END AS candidate_body,
+        CASE WHEN e.payload_json->>'delivery_candidate_digest'=s.binding_digest THEN c.contract_json::text END AS contract_body,
         d.id AS decision_id,d.decision,d.reviewer_actor_id,d.reviewer_person_id,
         d.approval_basis,d.reason,(extract(epoch FROM d.created_at)*1000)::bigint AS decided_at
     FROM awr_team.review_rounds r
     JOIN awr_team.work_contracts c ON c.tenant_id=r.tenant_id AND c.project_id=r.project_id
-      AND c.snapshot_id=$4 AND c.scope_id='main' AND c.work_id=r.work_id
+      AND c.snapshot_id=$3 AND c.scope_id='main' AND c.work_id=r.work_id
+    JOIN awr_team.workstream_snapshot_ownership o ON o.tenant_id=c.tenant_id AND o.project_id=c.project_id
+      AND o.snapshot_id=c.snapshot_id AND o.scope_id=c.scope_id AND o.work_id=c.work_id
     LEFT JOIN awr_team.evidence e ON e.tenant_id=r.tenant_id AND e.project_id=r.project_id
       AND e.id=r.evidence_id AND e.work_id=r.work_id
+    LEFT JOIN awr_team.delivery_selections s ON (s.tenant_id,s.project_id,s.scope_id,s.work_id)
+      =(c.tenant_id,c.project_id,c.scope_id,c.work_id)
+    LEFT JOIN awr_team.delivery_candidates dc ON (dc.tenant_id,dc.project_id,dc.work_id,dc.binding_digest)
+      =(s.tenant_id,s.project_id,s.work_id,s.binding_digest)
+    LEFT JOIN awr_team.work_runtime w ON (w.tenant_id,w.project_id,w.scope_id,w.work_id)
+      =(s.tenant_id,s.project_id,s.scope_id,s.work_id)
+    LEFT JOIN awr_team.claims cl ON (cl.tenant_id,cl.project_id,cl.work_id,cl.id)
+      =(s.tenant_id,s.project_id,s.work_id,s.claim_id)
     LEFT JOIN LATERAL (
       SELECT d.* FROM awr_team.review_decisions d
       WHERE d.tenant_id=r.tenant_id AND d.project_id=r.project_id AND d.review_round_id=r.id
         AND d.work_id=r.work_id AND d.bundle_hash=r.bundle_hash
       ORDER BY d.created_at DESC,d.id DESC LIMIT 1
     ) d ON true
-    WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.work_id=$3
-)";
+    WHERE r.tenant_id=$1 AND r.project_id=$2";
+
+// Validate only the returned page. Include these inputs in both cursor stamps
+// so changed stored content cannot silently change a later page.
+fn current_candidate(row: &tokio_postgres::Row) -> bool {
+    if !row.get::<_, bool>("current_candidate") {
+        return false;
+    }
+    let Some(digest) = row.get::<_, Option<&str>>("binding_digest") else {
+        return true; // An unbound report with no selected delivery.
+    };
+    let work = row.get("work_id");
+    inbox::valid_contract_body(row.get("contract_body"), work, row.get("active_hash"))
+        && crate::delivery_sync::inbox::validate_candidate_row(
+            work,
+            row.get("candidate_id"),
+            row.get("candidate_version"),
+            digest,
+            row.get("candidate_body"),
+        )
+        .is_ok()
+}
 
 fn summary(row: &tokio_postgres::Row) -> Value {
     let readable: bool = row.get("readable");
@@ -39,6 +92,7 @@ fn summary(row: &tokio_postgres::Row) -> Value {
         "opened_at_unix_ms":row.get::<_,i64>("opened_at_unix_ms"),
         "state":row.get::<_,String>("state"),"bundle_hash":row.get::<_,String>("bundle_hash"),
         "contract_hash":row.get::<_,String>("contract_hash"),
+        "current_candidate":readable && current_candidate(row),
         "contract_matches_current":row.get::<_,bool>("contract_matches_current"),
         "artifact_digest":row.get::<_,Option<String>>("artifact_digest"),
         "reviewer_role":role,"role_basis":if role.is_some(){Some("recorded_approval_basis")}else{None},
@@ -56,6 +110,7 @@ fn summary(row: &tokio_postgres::Row) -> Value {
         "bundle_hash",
         "contract_hash",
         "contract_matches_current",
+        "current_candidate",
         "artifact_digest",
         "reviewer_role",
         "role_basis",
@@ -92,11 +147,15 @@ pub(super) async fn read(
     read_binding: &str,
 ) -> PgResult<Value> {
     let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
-        &[&tenant, &project, &work, &auth.snapshot];
-    let stamp = tx.query_one(&format!("{RECORDS}
+        &[&tenant, &project, &auth.snapshot, &auth.epoch, &work];
+    let records = format!("{ROUNDS} AND r.work_id=$5)");
+    let stamp = tx.query_one(&format!("{records}
         SELECT count(*),md5(COALESCE(string_agg(jsonb_build_array(id,round_index,readable,
           CASE WHEN readable THEN jsonb_build_array(state,bundle_hash,contract_hash,artifact_digest,
-            contract_matches_current,requested_reviewer,opened_at_unix_ms,decision_id,decision,reviewer_actor_id,reviewer_person_id,
+            contract_matches_current,current_candidate,
+            CASE WHEN current_candidate AND binding_digest IS NOT NULL THEN
+              jsonb_build_array(binding_digest,candidate_id,candidate_version,active_hash,md5(contract_body),md5(candidate_body)) END,
+            requested_reviewer,opened_at_unix_ms,decision_id,decision,reviewer_actor_id,reviewer_person_id,
             approval_basis,md5(reason),decided_at) ELSE NULL END)::text,E'\\n' ORDER BY round_index,id),'')),
           (extract(epoch FROM statement_timestamp())*1000)::bigint FROM rounds"),params).await?;
     let revision: String = stamp.get(1);
@@ -122,7 +181,7 @@ pub(super) async fn read(
     ]);
     let rows = tx
         .query(
-            &format!("{RECORDS} SELECT * FROM rounds ORDER BY round_index,id OFFSET $5 LIMIT $6"),
+            &format!("{records} SELECT * FROM rounds ORDER BY round_index,id OFFSET $6 LIMIT $7"),
             &page_params,
         )
         .await?;
@@ -145,36 +204,6 @@ pub(super) async fn read(
             "project_revision":auth.revision.to_string(),"rounds_revision":revision}}),
     )
 }
-
-const PROJECT_ROUNDS: &str = "WITH rounds AS (
-    SELECT r.id,r.work_id,r.round_index,r.state,r.bundle_hash,r.contract_hash,r.artifact_digest,
-        COALESCE(r.requested_reviewer, jsonb_build_object('kind','role','role','reviewer')) AS requested_reviewer,
-        (extract(epoch FROM r.created_at)*1000)::bigint AS opened_at_unix_ms,
-        row_number() OVER (PARTITION BY r.work_id ORDER BY r.round_index,r.id) AS position,
-        r.evidence_id IS NULL OR e.id IS NOT NULL AS readable,
-        r.contract_hash=c.contract_hash AS contract_matches_current,
-        d.id AS decision_id,d.decision,d.reviewer_actor_id,d.reviewer_person_id,
-        d.approval_basis,d.reason,(extract(epoch FROM d.created_at)*1000)::bigint AS decided_at
-    FROM awr_team.review_rounds r
-    JOIN awr_team.work_contracts c ON c.tenant_id=r.tenant_id AND c.project_id=r.project_id
-      AND c.snapshot_id=$3 AND c.scope_id='main' AND c.work_id=r.work_id
-    JOIN awr_team.workstream_snapshot_ownership o ON o.tenant_id=c.tenant_id AND o.project_id=c.project_id
-      AND o.snapshot_id=c.snapshot_id AND o.scope_id=c.scope_id AND o.work_id=c.work_id
-    LEFT JOIN awr_team.evidence e ON e.tenant_id=r.tenant_id AND e.project_id=r.project_id
-      AND e.id=r.evidence_id AND e.work_id=r.work_id
-    LEFT JOIN LATERAL (
-      SELECT d.* FROM awr_team.review_decisions d
-      WHERE d.tenant_id=r.tenant_id AND d.project_id=r.project_id AND d.review_round_id=r.id
-        AND d.work_id=r.work_id AND d.bundle_hash=r.bundle_hash
-      ORDER BY d.created_at DESC,d.id DESC LIMIT 1
-    ) d ON true
-    WHERE r.tenant_id=$1 AND r.project_id=$2
-      AND (o.workstream_id=ANY($4) OR EXISTS (
-        SELECT 1 FROM unnest($5::text[],$6::text[]) allowed(work_id,workstream_id)
-        WHERE allowed.work_id=r.work_id AND allowed.workstream_id=o.workstream_id))
-      AND ($7::text IS NULL OR r.work_id=$7)
-      AND ($8::text IS NULL OR o.workstream_id=$8)
-)";
 
 /// Project-wide paginated review rounds across all authorized workstreams (avoids N+1 per-work reads).
 pub(super) async fn list_project(
@@ -206,19 +235,32 @@ pub(super) async fn list_project(
         &tenant,
         &project,
         &auth.snapshot,
+        &auth.epoch,
         &streams,
         &tasks,
         &task_streams,
         &q.work_id,
         &stream,
     ];
+    let records = format!(
+        "{ROUNDS}
+      AND (o.workstream_id=ANY($5) OR EXISTS (
+        SELECT 1 FROM unnest($6::text[],$7::text[]) allowed(work_id,workstream_id)
+        WHERE allowed.work_id=r.work_id AND allowed.workstream_id=o.workstream_id))
+      AND ($8::text IS NULL OR r.work_id=$8)
+      AND ($9::text IS NULL OR o.workstream_id=$9)
+)"
+    );
     let stamp = tx
         .query_one(
             &format!(
-                "{PROJECT_ROUNDS} SELECT count(*),
+                "{records} SELECT count(*),
                 md5(COALESCE(string_agg(jsonb_build_array(work_id,id,round_index,readable,
                   CASE WHEN readable THEN jsonb_build_array(state,bundle_hash,contract_hash,artifact_digest,
-                    contract_matches_current,requested_reviewer,opened_at_unix_ms,decision_id,decision,
+                    contract_matches_current,current_candidate,
+                    CASE WHEN current_candidate AND binding_digest IS NOT NULL THEN
+                      jsonb_build_array(binding_digest,candidate_id,candidate_version,active_hash,md5(contract_body),md5(candidate_body)) END,
+                    requested_reviewer,opened_at_unix_ms,decision_id,decision,
                     reviewer_actor_id,reviewer_person_id,approval_basis,md5(reason),decided_at)
                   ELSE NULL END)::text,E'\\n' ORDER BY work_id,round_index,id),'')),
                 (extract(epoch FROM transaction_timestamp())*1000)::bigint FROM rounds"
@@ -257,7 +299,7 @@ pub(super) async fn list_project(
     let rows = tx
         .query(
             &format!(
-                "{PROJECT_ROUNDS} SELECT * FROM rounds ORDER BY work_id,round_index,id OFFSET $9 LIMIT $10"
+                "{records} SELECT * FROM rounds ORDER BY work_id,round_index,id OFFSET $10 LIMIT $11"
             ),
             &page_params,
         )

@@ -5,6 +5,12 @@ use awr_team::delivery::{DeliveryEnvelope, DeliveryRecord};
 
 mod routing;
 
+pub(super) fn valid_contract_body(text: &str, work: &str, hash: &str) -> bool {
+    serde_json::from_str::<awr_team::WorkContract>(text)
+        .ok()
+        .is_some_and(|c| c.work_id.as_str() == work && c.hash().ok().as_deref() == Some(hash))
+}
+
 /// Read one work's compact collaboration facts in the same authenticated snapshot.
 /// Provider history, credential bindings and caller-declared narrative stay out.
 pub(super) async fn facts(
@@ -113,13 +119,7 @@ pub(super) async fn facts(
         .is_some_and(|r| {
             let text: String = r.get(0);
             let hash: String = r.get(1);
-            hash == contract
-                && serde_json::from_str::<awr_team::WorkContract>(&text)
-                    .ok()
-                    .is_some_and(|c| {
-                        c.work_id.as_str() == work
-                            && c.hash().ok().as_deref() == Some(hash.as_str())
-                    })
+            hash == contract && valid_contract_body(&text, work, &hash)
         });
     let selected = tx.query_opt("SELECT s.binding_digest,c.body_json::text,s.selection_version,
         s.ownership_version=$4 AND w.last_fence=s.fence AND cl.coordinator_epoch=$5,

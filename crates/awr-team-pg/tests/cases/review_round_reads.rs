@@ -163,6 +163,7 @@ async fn review_round_summaries_match_inspection_and_preserve_history_and_unknow
             );
         }
     }
+    assert_eq!(data["items"][0]["current_candidate"], true);
     assert_eq!(data["items"][0]["reviewer_role"], "independent_reviewer");
     assert_eq!(data["items"][0]["role_basis"], "recorded_approval_basis");
     assert_eq!(data["items"][0]["reason_first_line"], "Contract verified");
@@ -206,6 +207,7 @@ async fn review_rounds_keep_unreadable_evidence_counted_without_disclosing_its_m
         "state",
         "bundle_hash",
         "artifact_digest",
+        "current_candidate",
         "reviewer_role",
         "decision",
         "reason_first_line",
