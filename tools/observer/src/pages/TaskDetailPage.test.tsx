@@ -389,6 +389,21 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     expect(focus.textContent).not.toMatch(/已接手|等待首次进度汇报/);
   });
 
+  it('keeps filter choices and distinguishes matching orders from the total in the latest report', async () => {
+    stubTaskMocks({
+      workId: 'T-200', title: '订单筛选', status: 'running', snapshotRevision: '14',
+      observationOverrides: { progress: {
+        phase: 'implementing', contract_matches_current: true, stale: false, reported_at_unix_ms: NOW - 3_600_000,
+        summary: '订单筛选已就绪。GET /api/orders 返回全部，单选 ?status=open、pending 或 closed，清空省略参数。页面显示 orders.length，total 保留全量。',
+      } },
+    });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const report = (await screen.findByText(/订单筛选已就绪/)).textContent;
+    expect(report).toMatch(/全部.*单选.*\bopen\b.*\bpending\b.*\bclosed\b.*清空/);
+    expect(report).toMatch(/匹配条数.*总数/);
+    expect(report).not.toMatch(/\bGET\b|\/api\/|\?|status=|orders\.length|\btotal\b|相关操作/i);
+  });
+
   function restrictedActivity(reported: boolean, overrides: Partial<Parameters<typeof stubTaskMocks>[0]> = {}) {
     const progress = reported ? {
       phase: 'implementing', summary: '订单核对中', contract_matches_current: true,

@@ -5,6 +5,45 @@ import { abbreviateIds, readableNarrative, readableSentence } from '../index';
 import { containsDiagnosticContent } from '../readable';
 
 describe('readableNarrative', () => {
+  it('keeps query alternatives, negation and separate result counts in business prose', () => {
+    const note = '仅供核对。GET /api/v2/bookings 返回全部，单选 ?state=active、pending 或 closed，清空省略参数。'
+      + '显示 bookings.length，total 保留全量。没有匹配时不得收款。';
+    expect(readableNarrative(note, 'zh-CN')).toBe('仅供核对。查询 返回全部，单选 状态 active、pending 或 closed，清空省略参数。'
+      + '显示 匹配条数，总数 保留全量。没有匹配时不得收款。');
+    const english = 'Filter with GET /api/orders?status=draft, pending or approved. Show orders.length, not the total.';
+    expect(readableNarrative(english, 'en-US')).toBe('Filter with status draft, pending or approved. Show the matching count, not the total.');
+  });
+
+  it('retains repeated choices, exclusions and a count before a full stop', () => {
+    expect(readableNarrative('Include ?status=active or status=pending, exclude status=closed.', 'en-US'))
+      .toBe('Include status active or status pending, exclude status closed.');
+    expect(readableNarrative('For GET /api/returns?state=approved, show returns.length. Hold payment.', 'en-US'))
+      .toBe('For status approved, show the matching count. Hold payment.');
+  });
+
+  it.each(['?status=open or status=unknown-value', '?state=active or status=active',
+    'GET /api/orders?status=open，orders.length=missing，total=synthetic-field-value。',
+    'GET /api/orders?status=open，排除 GET /api/refunds?status=open',
+    'GET /api/orders?status=open，排除 GET /api/v2/orders?status=open',
+  ])('withholds ambiguous counts or incomplete conditions in %s', (text) => {
+    expect(readableNarrative(text, 'zh-CN')).toBeNull();
+  });
+
+  it('does not generalize a query example to ordinary labels, diagnostics or unrelated lengths', () => {
+    expect(readableNarrative('Use ?status=open or pending. Limit the title.length to 80.', 'en-US'))
+      .not.toMatch(/matching count/);
+    expect(readableNarrative('No change to the total budget.', 'en-US')).toBe('No change to the total budget.');
+    expect(readableNarrative('Review https://example.com/list?status=open', 'en-US')).toBe('Review https://example.com/list');
+    expect(readableNarrative('status=claimed reason=Forbidden', 'en-US')).toBeNull();
+  });
+
+  it.each(['?status=opaque-private-value', '?state=Forbidden', '?status=open&access_token=synthetic',
+    '?status=active%2Cpending', '?status=open&actor_id=actor-123', '?status=open. token=synthetic',
+    '?status=open.internal', '?state=active&unknown=synthetic',
+  ])('withholds an unsafe or ambiguous query in a decision: %s', (query) => {
+    expect(readableNarrative('Approved. Hold delivery for ' + query + ' until verified.', 'en-US')).toBeNull();
+  });
+
   it.each(['已批准本批发货。iPhone(国行) 缺少合格证，不得发货。',
     '付款已核准。请暂缓支付给 eBay(香港)，账号有误。',
     'Approved. Hold all deliveries to QuickPay(North) until we receive the certificate.',

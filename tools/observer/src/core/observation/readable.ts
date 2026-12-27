@@ -80,6 +80,40 @@ function diagnosticValue(field: string, value: string): boolean {
     || ['status', 'state'].includes(field) && Object.hasOwn(STATUS_LABELS, scalar.toLowerCase());
 }
 
+// Distinguish a public filter example from a diagnostic assignment. Never
+// promote arbitrary values to public text or interpret parameters in a URL.
+const FILTER_EXAMPLE = /\?(?:status|state)=/i;
+const FILTER_OPTION = /(?<![\w.&?-])\??(status|state)=(new|draft|open|active|pending|approved|rejected|cancelled|closed|resolved|completed|archived|inactive|enabled|disabled)(?=$|[\s,;，、；。！？）)]|[.!?](?:\s|$))/gi;
+const COLLECTION_QUERY = /\bGET +\/api\/(?:v\d+\/)?([a-z][a-z0-9-]*)(?=$|[\s，。；]|\?(?:status|state)=)/g;
+
+function filterExampleWords(text: string, zh: boolean): string | null {
+  if (!FILTER_EXAMPLE.test(text)) return text;
+  const requests = new Set<string>();
+  const fields = new Set<string>();
+  let collection = '';
+  const example = text.replace(COLLECTION_QUERY, (request, name: string, offset: number) => {
+    requests.add(request);
+    collection = name;
+    return text[offset + request.length] === '?' ? '' : zh ? '查询' : 'the query';
+  }).replace(FILTER_OPTION, (_, field: string, option: string) => {
+    fields.add(field.toLowerCase());
+    return (zh ? '状态 ' : 'status ') + option;
+  });
+  // Collapsing two queries into the same label, or dropping only the
+  // unrecognized half of a condition, can change a reviewer's decision.
+  if (requests.size > 1 || fields.size !== 1 || /\b(?:status|state)\s*=/i.test(example)
+    || diagnosticContent(example)) return null;
+  if (!collection) return example;
+
+  // Translate counts only after checking the original fields for diagnostics.
+  // Unrelated properties (for instance the length of a title) aren't counts.
+  return example.split(/(?<=[。！？；;\n])|(?<=[.!?])(?=\s)/u).map((sentence) => {
+    const counts = sentence.replace(/(?<![\w.])([a-z][a-z0-9]*)\.length\b(?!\.\w|\()/g,
+      (ref, name: string) => name === collection ? (zh ? '匹配条数' : 'the matching count') : ref);
+    return zh && counts !== sentence ? counts.replace(/(?<![\w.])total\b(?!\.\w)/g, '总数') : counts;
+  }).join('');
+}
+
 function removeDiagnosticAssignments(text: string): string {
   return text.replace(/["']?\b([a-z][a-z0-9_]*)["']?\s*([:：=])\s*("[^"\n]*"|'[^'\n]*'|[^\s,;，；。！？]+)/gi,
     (original, rawField: string, separator: string, value: string, offset: number) => {
@@ -371,7 +405,17 @@ export function readableReportLabel(raw: string, language: string): string | nul
 export function readableNarrative(text: string, language: string): string | null {
   // Diagnostic payloads stay in protected service history. A partial scrub of
   // structured content cannot establish that the remaining values are prose.
-  const parts = text.split(NARRATIVE_URL).map((part) => /^https?:\/\//i.test(part) ? part : removeDiagnosticAssignments(part));
+  const zh = language.toLowerCase().startsWith('zh');
+  const parts: string[] = [];
+  for (const part of text.split(NARRATIVE_URL)) {
+    if (/^https?:\/\//i.test(part)) {
+      parts.push(part);
+      continue;
+    }
+    const prose = filterExampleWords(part, zh);
+    if (prose === null) return null;
+    parts.push(removeDiagnosticAssignments(prose));
+  }
   if (parts.some((part) => {
     if (/^https?:\/\//i.test(part)) return false;
     // A log level at the start of a line is not a payload. Still check the
@@ -379,7 +423,6 @@ export function readableNarrative(text: string, language: string): string | null
     const prose = part.replace(/^[ \t]*\[(DEBUG|INFO|TRACE|WARN|ERROR|FATAL)\](?=\s)/gm, '$1');
     return DIAGNOSTIC_RECORD.test(prose) || hasNetworkAddress(prose) || diagnosticContent(prose);
   })) return null;
-  const zh = language.toLowerCase().startsWith('zh');
   const record = zh ? '相关记录' : 'the related record';
   const file = zh ? '相关文件' : 'the related file';
   const testFile = zh ? '测试文件' : 'the test file';
