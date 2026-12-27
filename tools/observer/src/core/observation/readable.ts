@@ -413,8 +413,38 @@ export function readableReviewReason(value: unknown, language: string): string |
   return prose && readableReportLabel(prose, language);
 }
 
+// Waits can quote a workspace declaration and a pair of versioned branches.
+// Keep the restriction and its subject together, including negative conditions.
+function waitReferences(text: string, zh: boolean): string {
+  return text
+    .replace(/\bworkspace_id(?: +(?:为|是|is))? +`?[a-z0-9]+[._:-][\w.:-]*\w\b`?/giu,
+      zh ? '工作区已指定' : 'the workspace is specified')
+    .replace(/\bworkspace_id\b/giu, zh ? '工作区' : 'workspace')
+    .replace(/\bscope_paths\b/giu, zh ? '变更范围' : 'files in scope')
+    .replace(/(?<![\w./-])`?(?:[\w.-]+\/)+[\w.-]+\.mdx?\b`?/giu, zh ? '相关文档' : 'the document')
+    .replace(/(改动?|推送到|合入|写入) *(?:main|master)\b/gu, zh ? '$1主线' : '$1 the main branch')
+    .replace(/\b([a-z][\w-]*\/[a-z][\w-]*) +([a-f0-9]{7,64})\b(?![/-]|\.\w)/giu,
+      (ref, branch: string, revision: string, offset: number, source: string) => {
+        if (!/[a-f]/i.test(revision) || !/\d/.test(revision)) return ref;
+        const sentence = source.slice(0, offset).split(/[。！？；.!?;\n]/u).pop();
+        if (!/^(?:origin|dev|feature|fix|hotfix|chore)\//i.test(branch)
+          && !/\b(?:merge_no_ff|branch|commit|revision)\b|分支|合并|提交/iu.test(sentence ?? '')) return ref;
+        if (/^origin\/(?:main|master)$/i.test(branch)) return zh ? '主线版本' : 'the main revision';
+        return zh ? '开发版本' : 'the development revision';
+      })
+    .replace(/\bmerge_no_ff\b/giu, zh ? '保留合并记录' : 'merge with a separate record');
+}
+
+export function readableWaitText(text: string, language: string): string | null {
+  return projectNarrative(text, language, true);
+}
+
 /** Preserve business prose and public references while removing internal diagnostic values. */
 export function readableNarrative(text: string, language: string): string | null {
+  return projectNarrative(text, language, false);
+}
+
+function projectNarrative(text: string, language: string, wait: boolean): string | null {
   // Diagnostic payloads stay in protected service history. A partial scrub of
   // structured content cannot establish that the remaining values are prose.
   const zh = language.toLowerCase().startsWith('zh');
@@ -443,7 +473,7 @@ export function readableNarrative(text: string, language: string): string | null
   if (!sentences) return null;
   const result = sentences.split(NARRATIVE_URL).map((part) => {
     if (/^https?:\/\//i.test(part)) return businessUrl(part, record);
-    const prose = testCommandWords(part, zh);
+    const prose = testCommandWords(wait ? waitReferences(part, zh) : part, zh);
     const redacted = sourceFileWords(reportReferences(prose, zh), zh, file, testFile)
       .replace(PROSE_PATH, file)
       .replace(BRANCH_REFERENCE, (ref) => /(?:refs\/heads|origin)\/(?:main|master)(?= *@|`|$)/.test(ref)

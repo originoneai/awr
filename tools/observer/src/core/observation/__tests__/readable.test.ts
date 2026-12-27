@@ -2,7 +2,25 @@ import { describe, expect, it } from 'vitest';
 import { OPERATION_VOCABULARY } from '../../../i18n/human-language';
 import REPORTS from '../../../test-fixtures/work-state/progress-reports-run09.json';
 import { abbreviateIds, readableNarrative, readableSentence } from '../index';
-import { containsDiagnosticContent, readableReviewReason } from '../readable';
+import { containsDiagnosticContent, readableReviewReason, readableWaitText } from '../readable';
+
+describe('waiting for a decision', () => {
+  it('keeps conditions on documents and releases intact', () => {
+    expect(readableWaitText('核对 notes/policy.md 后才能发布，不改 main。', 'zh-CN'))
+      .toBe('核对 相关文档 后才能发布，不改主线。');
+    expect(readableWaitText('Keep docs/fees.md unchanged. Do not ship until approved.', 'en-US'))
+      .toBe('Keep the document unchanged. Do not ship until approved.');
+  });
+
+  it.each(['zh-CN', 'en-US'])('does not reinterpret business references or disclose diagnostics in %s', (language) => {
+    for (const item of ['核对订单 rates-82c714db694825fa-web。', 'Check sales/returns b17a293 in the main office.',
+      'Keep https://example.org/docs/fees.md unchanged.']) {
+      expect(readableWaitText(item, language)).toBe(item);
+    }
+    expect(readableWaitText('workspace_id is not assigned.', language)).toContain('is not assigned.');
+    expect(readableWaitText('Do not ship. scope_paths cost.ts token=synthetic', language)).toBeNull();
+  });
+});
 
 describe('review explanations', () => {
   it('keeps complete restrictions and withholds mixed diagnostics', () => {

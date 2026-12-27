@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { readableNarrative, readsAsName } from '../core/observation';
-import { readableReviewReason } from '../core/observation/readable';
+import { readsAsName } from '../core/observation';
+import { readableReviewReason, readableWaitText } from '../core/observation/readable';
 import { waitPartyLabel } from '../core/observation/wait-party';
 import { followUp } from '../core/overview/execution';
 import type { DerivedTaskStatus, DerivedWait, OverviewInput } from '../core/overview';
@@ -136,7 +136,7 @@ export function TaskFocus({ facts, input, snapshot, project }: {
   const me = input?.options.views?.me;
   const viewer = me?.projectId === project ? me.personId : null;
   const clean = (text?: string | null) => typeof text === 'string' && text.trim()
-    ? readableNarrative(text.trim(), i18n.language) : null;
+    ? readableWaitText(text.trim(), i18n.language) : null;
 
   const source = input?.tasks.coverage !== 'unread' ? input?.tasks.items.find((task) => task.id === snapshot.work_id) : null;
   const closed = [source?.runtimeState, source?.definitionState, snapshot.definition_state,

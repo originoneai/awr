@@ -1230,6 +1230,29 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     expect(focus).toMatch(/已等\s*2\s*天/);
   });
 
+  it.each(['zh-CN', 'en-US'])('keeps decision limits without exposing workspace or revision details in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const { input } = stubTaskMocks({
+      workId: 'T-104', title: 'Shipping terms', status: 'running', decisionForViewer: true,
+    });
+    const zh = language === 'zh-CN';
+    const ask = zh ? '是否采用新的运费规则？' : 'Should we use the new shipping rates?';
+    const limit = zh ? '确认前不得发布。' : 'Do not publish before confirmation.';
+    const code = 'rates-82c714db694825fa-web';
+    const policy = zh ? `workspace_id 为 ${code}，scope_paths 仅限 cost.ts。` : `workspace_id is ${code}, scope_paths only include cost.ts.`;
+    const record = 'origin/main 1af76d2 merge_no_ff billing/rate-check b17a293';
+    Object.assign(input.decisions.items[0], {
+      question: ask + ' ' + policy,
+      impact: (zh ? `即便采用 ${record}，` : `Even with ${record}, `) + limit,
+    });
+    renderTaskDetail('/tasks/T-104?scope=P-001');
+    const focus = (await screen.findByTestId('task-focus')).textContent;
+    expect(focus).toContain(ask);
+    expect(focus).toContain(limit);
+    expect(focus).toContain(zh ? '变更范围 仅限 相关文件' : 'files in scope only include the related file');
+    expect(focus).not.toMatch(/82c714db|workspace_id|scope_paths|merge_no_ff|1af76d2|billing\/rate-check|b17a293|相关操作|related operation/);
+  });
+
   it('names the actual responder when the viewer cannot answer', async () => {
     const { input } = stubTaskMocks({
       workId: 'T-104', title: '空状态检查', status: 'running', viewerId: 'M-003', decisionForViewer: true,
