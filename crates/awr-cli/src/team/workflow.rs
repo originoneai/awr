@@ -1298,7 +1298,8 @@ pub fn run_handoff(project: &Path, args: &HandoffArgs, json_output: bool) -> Cli
         _ => {
             return Err(Error::InvalidInput(
                 "provide an exact --to-name or a known --to-person ID for the handoff".into(),
-            ));
+            )
+            .into());
         }
     };
     let binding = if args.remote.is_none() {
