@@ -110,6 +110,22 @@ fn attach(error: &mut Value, detail: Value, write: bool) {
         });
         return;
     }
+    if detail["invalid_field"] == "/args/progress/summary"
+        && let (Some(actual), Some(limit)) = (
+            detail["actual_bytes"].as_u64(),
+            detail["maximum_bytes"].as_u64(),
+        )
+    {
+        error["message"] = json!(format!(
+            "progress.summary uses {actual} UTF-8 bytes. The limit is {limit} bytes."
+        ));
+        if error.get("next_step").is_none() {
+            error["next_step"] = json!(format!(
+                "Shorten progress.summary to at most {limit} UTF-8 bytes and resubmit the checkpoint. Keep the key result and any blocker."
+            ));
+        }
+        return;
+    }
     // Preserve existing actionable guidance, including session-resume instructions
     // and the decimal-string wire format. Add advice only when it was absent.
     if error.get("next_step").is_none() {
@@ -304,8 +320,23 @@ pub(super) fn shape_issue(input: &Value, schema: &Value, path: &str) -> Option<V
         }
         return Some(detail);
     }
-    // Never walk payloads, maps, submitted artifacts or caller-controlled paths.
-    // Only root properties and the known args object are diagnostic locations.
+    // Only inspect this fixed nested field. Never traverse arbitrary payloads,
+    // submitted artifacts, maps or caller-controlled paths.
+    if path == "/args/progress"
+        && let Some(summary) = input.get("summary")
+        && let Some(field) = schema["properties"].get("summary")
+        && let Some(mut detail) = shape_issue(summary, field, "/args/progress/summary")
+    {
+        // Report the byte bound even when ASCII text also exceeds maxLength.
+        if let (Some(text), Some(limit)) = (summary.as_str(), field["x-max-utf8-bytes"].as_u64())
+            && text.len() as u64 > limit
+        {
+            detail["constraint"] = json!("x-max-utf8-bytes");
+            detail["maximum_bytes"] = json!(limit);
+            detail["actual_bytes"] = json!(text.len());
+        }
+        return Some(detail);
+    }
     let required = schema["required"].as_array();
     if let Some(fields) = schema["properties"].as_object() {
         for (name, field_schema) in fields {
@@ -729,6 +760,51 @@ mod tests {
         assert_eq!(error["invalid_field"], "/request_id");
         assert_eq!(error["constraint"], "x-identity-utf8.rejectControls");
         assert!(!error.to_string().contains(with_control));
+    }
+
+    #[test]
+    fn checkpoint_summary_reports_utf8_bytes_without_echoing_input() {
+        let diagnose = |summary: Value| {
+            let mut args = checkpoint_args();
+            args["progress"] = json!({"phase":"testing","summary":summary});
+            rejected(checkpoint(args), true)
+        };
+        for exact in ["x".repeat(2048), format!("{}ok", "测".repeat(682))] {
+            assert_eq!(exact.len(), 2048);
+            assert!(diagnose(json!(exact)).get("invalid_field").is_none());
+            let error = diagnose(json!(format!("{exact}!")));
+            assert_eq!(error["code"], "InvalidInput");
+            assert_eq!(error["invalid_field"], "/args/progress/summary");
+            assert_eq!(error["constraint"], "x-max-utf8-bytes");
+            assert_eq!(error["maximum_bytes"], 2048);
+            assert_eq!(error["actual_bytes"], 2049);
+            assert!(error["message"].as_str().unwrap().contains("2049"));
+            assert!(
+                error["next_step"]
+                    .as_str()
+                    .unwrap()
+                    .contains("2048 UTF-8 bytes")
+            );
+            assert!(!error.to_string().contains("测"));
+            assert!(!error.to_string().contains("xxx"));
+        }
+        assert!(
+            diagnose(json!("checked\nnext\tstep"))
+                .get("invalid_field")
+                .is_none()
+        );
+        for (value, constraint) in [
+            (json!("checked\r\nnext"), "pattern"),
+            (json!(" \t"), "minLength"),
+            (json!(null), "type"),
+            (json!({"hidden-key":"hidden-value"}), "type"),
+        ] {
+            let error = diagnose(value);
+            assert_eq!(error["invalid_field"], "/args/progress/summary");
+            assert_eq!(error["constraint"], constraint);
+            assert!(error.get("actual_bytes").is_none());
+            assert!(!error.to_string().contains("hidden-"));
+        }
     }
 
     #[test]

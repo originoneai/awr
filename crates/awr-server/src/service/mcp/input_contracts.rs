@@ -1101,6 +1101,12 @@ mod tests {
         }
 
         let checkpoint = contract("awr_team_command", "session.checkpoint");
+        let summary = &checkpoint["schema"]["properties"]["args"]["properties"]["progress"]["properties"]
+            ["summary"];
+        assert_eq!(summary["minLength"], 1);
+        assert_eq!(summary["maxLength"], 2048);
+        assert_eq!(summary["x-max-utf8-bytes"], 2048);
+        assert_eq!(summary["x-nonblank-utf8"], true);
         assert_eq!(
             checkpoint["schema"]["properties"]["args"]["properties"]["client_info"]["properties"]["product"]
                 ["type"],
