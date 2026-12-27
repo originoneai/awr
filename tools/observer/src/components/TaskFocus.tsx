@@ -15,10 +15,11 @@ export interface TaskFocusFacts {
   status: DerivedTaskStatus;
   awaitingProgress: boolean;
   unstarted?: boolean;
+  reviewDecisionAtUnixMs?: number | null;
   reviewed?: {
+    state: 'approved' | 'rejected';
     simulated: boolean;
-    decidedAtUnixMs: number | null;
-    next: 'approvalAndMerge' | 'approval' | 'merge' | 'delivery';
+    next?: 'approvalAndMerge' | 'approval' | 'merge' | 'delivery';
   } | null;
   integrationRejection?: string | null;
   waits: DerivedWait[];
@@ -203,7 +204,8 @@ export function TaskFocus({ facts, input, snapshot, project }: {
     && typeof pending.person_id === 'string'
     && pending.person_id.trim() !== '' && name !== pending.person_id && readsAsName(name);
   const rejection = closed || unavailable ? null : facts.integrationRejection;
-  const reviewed = closed || unavailable || rejection || returned || primary || attention ? null : facts.reviewed;
+  const reviewed = closed || unavailable || rejection || returned || primary || attention
+    || facts.reviewed?.state !== 'approved' ? null : facts.reviewed;
   const label = unavailable || closed ? t('plan.detail.focus.unavailable')
     : rejection ? rejection
     : attention && !primary && !returned ? t(`followUp.${attention}`)
@@ -234,6 +236,7 @@ export function TaskFocus({ facts, input, snapshot, project }: {
                 : t('plan.detail.focus.now')}
         </span>
         {pickedUp ? <TaskStatusTag status={status} label={t('display.pickup.label')} meaning={label} /> : null}
+        {returned && facts.reviewed?.simulated ? <span>{t('acceptance.simulatedReview')}</span> : null}
         {returned && primary?.title && !hoistedReturnHeadline ? <span>{label}</span> : null}
         {primary?.wait.durationDays != null && primary.wait.durationDays > 0
           ? <span className="task-focus-age">{t('plan.detail.focus.days', { count: primary.wait.durationDays })}</span> : null}
@@ -244,7 +247,7 @@ export function TaskFocus({ facts, input, snapshot, project }: {
       >
         {primary?.title ?? hoistedReturnHeadline ?? primary?.label ?? label}
       </h2>
-      {reviewed ? <p className="task-focus-instruction">{t(`plan.detail.focus.afterReview.${reviewed.next}`)}</p> : null}
+      {reviewed?.next ? <p className="task-focus-instruction">{t(`plan.detail.focus.afterReview.${reviewed.next}`)}</p> : null}
       {primary?.title && hoistedReturnHeadline ? (
         <p className="task-focus-instruction" data-testid="task-focus-return-reason">{hoistedReturnHeadline}</p>
       ) : null}

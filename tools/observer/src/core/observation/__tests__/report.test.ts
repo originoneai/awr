@@ -233,6 +233,26 @@ describe('describeProgressReport: who said it, and whether it still holds', () =
 
 
 describe('product-safe reported content', () => {
+  it('never presents initial approval alone when a later mixed sentence restricts it', () => {
+    const summary = '已批准。git push 失败前后均不得发货。';
+    const report = describeProgressReport({ summary }, zh);
+    expect(report).toMatchObject({ kind: 'reported', summary: '已收到汇报，详细内容暂时无法显示' });
+    expect(report.technical.items.find((item) => item.label === 'progress.summary')?.value).toBe(summary);
+  });
+
+  it('keeps a received report visible when only its technical details are withheld', () => {
+    const report = describeProgressReport({
+      summary: 'cargo test --workspace\ngit status --short',
+      completed: ['已核对首付款。ledger.computeTotals()。', 'git rev-parse HEAD'],
+      blockers: ['pytest -q。仍缺付款凭据。'],
+    }, zh);
+    expect(report.kind).toBe('reported');
+    expect(report.summary).toBe('已收到汇报，详细内容暂时无法显示');
+    expect(report.completed.shown).toEqual(['已核对首付款。', report.summary]);
+    expect(report.blockers.shown).toEqual(['仍缺付款凭据。']);
+    expect(report.technical.items.find((item) => item.label === 'progress.summary')?.value).toContain('cargo test');
+  });
+
   it('uses the same verification words in a progress summary, check names and output labels', () => {
     const report = describeProgressReport({
       summary: 'git diff --check 未通过，仍需核验。',

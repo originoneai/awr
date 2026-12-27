@@ -334,6 +334,9 @@ export function WorkPlanPage({ project }: { project: string }) {
                 {task.ownerName ? t('dependencyFocus.planOwner', { name: task.ownerName }) : t('common.notProvided')}
               </span>
             ) : null}
+            {task.simulatedReview && modelQuery.isSuccess ? (
+              <span className="work-plan-owner">{t('acceptance.simulatedReview')}</span>
+            ) : null}
             {nextText && nextText !== titleText ? (
               <span className="work-plan-next" data-testid={`plan-next-${task.id}`}>{nextText}</span>
             ) : null}

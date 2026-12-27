@@ -1,6 +1,7 @@
 import type { UseQueryOptions } from '@tanstack/react-query';
 import type { CompletionCounts } from '../display/CompletionBar';
 import { awaitingIntegrationRepair, awaitingProgressReport, followUp, pickedUpWithoutProgress, reportPrecedesEvent } from '../../core/overview/execution';
+import { isReviewPhase, latestCurrentReview } from '../../core/overview/review';
 import { groupWorks } from '../../core/observation';
 import { readsAsName } from '../../core/observation/owner';
 import { statementText } from '../../core/observation/values';
@@ -69,6 +70,7 @@ export interface WorkPlanTaskRow {
   status: DerivedTaskStatus;
   /** Display-only facts. Only the derivation can establish verified completion. */
   outcome: 'recorded' | 'approved' | 'integration-rejected' | null;
+  simulatedReview: boolean;
   awaitingProgress: boolean;
   agentActive: boolean | null;
   ownerName: string | null;
@@ -84,7 +86,7 @@ export interface WorkPlanGroup {
   title: string | null;
   allTasks: WorkPlanTaskRow[];
   visibleTasks: WorkPlanTaskRow[];
-  /** Null whenever task statuses are incomplete or any task in the group has an unknown status. */
+  /** Null whenever a row cannot be classified by the plan filters. */
   counts: CompletionCounts | null;
   /** Null when scope coverage is incomplete; otherwise allTasks.length. */
   totalCount: number | null;
@@ -161,12 +163,18 @@ function extractBreakdownGoalTitle(rawTitle: string | null): string | null {
   return rawTitle;
 }
 
+// A current review on unfinished work is enough to classify it as open in
+// the plan. It grants no completion or verification in the shared overview.
+function unknownPlanStatus(task: WorkPlanTaskRow): boolean {
+  return task.status === 'unknown' && task.outcome !== 'approved';
+}
+
 function matchesFilter(task: WorkPlanTaskRow, filter: WorkPlanFilterId): boolean {
   switch (filter) {
     case 'all':
       return true;
     case 'open':
-      return task.status !== 'verified' && task.status !== 'unknown';
+      return task.status !== 'verified' && !unknownPlanStatus(task);
     case 'review':
       return task.status === 'review';
     case 'claimed':
@@ -181,7 +189,7 @@ function completionCountsForTasks(
   statusesComplete: boolean,
 ): CompletionCounts | null {
   if (!statusesComplete) return null;
-  if (tasks.some((task) => task.status === 'unknown')) return null;
+  if (tasks.some(unknownPlanStatus)) return null;
   let verified = 0;
   let reported = 0;
   let inProgress = 0;
@@ -251,52 +259,46 @@ function derivePendingBreakdown({
   };
 }
 
-function approvalByTask(model?: ProjectListModel) {
+function reviewByTask(model?: ProjectListModel) {
   const rounds = model?.input.reviewRounds;
   const byTask = new Map<string, OverviewReviewRound[]>();
-  const approved = new Map<string, OverviewReviewRound | false>();
-  if (!rounds || rounds.coverage === 'unread') return approved;
+  const decisions = new Map<string, OverviewReviewRound | null>();
+  if (!rounds || rounds.coverage === 'unread') return decisions;
   for (const round of rounds.items) {
-    if (!round.taskId || round.current === false) continue;
+    if (!round.taskId) continue;
     const list = byTask.get(round.taskId) ?? [];
     list.push(round);
     byTask.set(round.taskId, list);
   }
-  for (const [id, list] of byTask) {
-    // A hidden round or an ambiguous latest index cannot retire a review request.
-    if (rounds.coverage !== 'complete' || list.some((round) => round.current !== true
-      || (list.length > 1 && !Number.isSafeInteger(round.roundIndex)))) {
-      approved.set(id, false);
-      continue;
-    }
-    const index = list.reduce((highest, round) => Math.max(highest, round.roundIndex ?? 0), 0);
-    const latest = list.filter((round) => (round.roundIndex ?? 0) === index);
-    approved.set(id, latest.length === 1 && latest[0].state === 'approved' ? latest[0] : false);
+  for (const [id, items] of byTask) {
+    decisions.set(id, latestCurrentReview({ ...rounds, items }, id));
   }
-  return approved;
+  return decisions;
 }
 
 function rowOutcome(
-  status: DerivedTaskStatus, source: OverviewTask | undefined, approved: OverviewReviewRound | false | undefined,
+  status: DerivedTaskStatus, source: OverviewTask | undefined, review: OverviewReviewRound | null | undefined,
 ): WorkPlanTaskRow['outcome'] {
   if (status === 'waiting' && source && awaitingIntegrationRepair(source)) return 'integration-rejected';
-  if (!source || (status !== 'unknown' && status !== 'claimed') || approved === false) return null;
+  if (!source || (status !== 'unknown' && status !== 'claimed')
+    || review === null || review?.state === 'rejected') return null;
   const health = source.executionHealth;
   if (source.runtimeState === 'completed') {
     return !health || (health.state === 'completed' && health.reason === 'recorded_completion') ? 'recorded' : null;
   }
-  if (!approved || health?.state === 'recovery' || source.externalWait) return null;
+  if (review?.state !== 'approved' || health?.state === 'recovery' || source.externalWait
+    || !['claimed', 'in_progress', 'unclaimed'].includes(source.runtimeState ?? '')) return null;
   // A previous review does not resolve a new dependency or decision.
-  if (['waiting_dependency', 'waiting_user', 'blocked'].includes(source.phase ?? '')) return null;
+  if (['waiting_dependency', 'waiting_user', 'blocked', 'reworking'].includes(source.phase ?? '')) return null;
   const reviewWait = health?.reason === 'review_pending' || health?.reason === 'reported_ready'
-    || (health?.reason === 'structured_wait' && source.phase === 'ready_for_review');
+    || (health?.reason === 'structured_wait' && isReviewPhase(source.phase));
   if (health?.state === 'waiting' && !reviewWait) return null;
   return 'approved';
 }
 
 // A restricted activity feed can leave the composite without a clock. The
 // runtime query time bounds this report only when both reads identify it.
-function groupedReportReadAt(source: OverviewTask, work?: TeamWork): number | null {
+function matchingGroupedReport(source: OverviewTask, work?: TeamWork) {
   const summary = at(work, ['observation_summary']);
   const runtime = at(summary, ['runtime']);
   const report = at(summary, ['report']);
@@ -305,9 +307,13 @@ function groupedReportReadAt(source: OverviewTask, work?: TeamWork): number | nu
     || !source.workstreamId || source.workstreamId !== work.workstream_id
     || source.runtimeState !== work.status || at(runtime, ['value']) !== work.status
     || at(summary, ['phase', 'value']) !== source.phase
-    || at(report, ['value', 'contract_matches_current']) !== true || at(report, ['value', 'stale']) !== false
+    || at(report, ['value', 'contract_matches_current']) !== true
     || at(report, ['as_of_unix_ms']) !== source.report?.reportedAtUnixMs) return null;
-  return typeof observedAt === 'number' ? observedAt : null;
+  return {
+    observedAt: typeof observedAt === 'number' && at(report, ['value', 'stale']) === (source.report?.stale === true)
+      ? observedAt : null,
+    actorId: cleanText(at(report, ['value', 'origin', 'actor_id'])),
+  };
 }
 
 function rowOwner(task: DerivedTask | undefined, source: OverviewTask | undefined, modelNewer: boolean, work?: TeamWork) {
@@ -385,7 +391,7 @@ export function deriveWorkPlan({
   const modelNewer = measured && compareAuthoritative(modelPlane, groupedPlane) === 'keep';
   const useFacts = current && modelTasksComplete
     && (!measured || compareAuthoritative(groupedPlane, modelPlane) === 'replace');
-  const approvalsByTask = approvalByTask(useFacts ? usableModel : undefined);
+  const reviewsByTask = reviewByTask(useFacts ? usableModel : undefined);
   const otherWaits = new Set(derived?.waits.map((wait) => wait.task.id));
   const activity = usableModel?.input.activity;
   const restrictedActivity = modelPlane?.status === 'not_measured' && modelPlane.comparison !== 'incomparable'
@@ -418,9 +424,10 @@ export function deriveWorkPlan({
     // Older project-scoped responses can omit the row's project id. Their
     // status is usable on its own, but cannot be joined to a second read.
     const task = useFacts && (source || !work) ? derivedById.get(id) : undefined;
-    const status = task?.status ?? 'unknown';
-    const approval = approvalsByTask.get(id);
-    const outcome = rowOutcome(status, source, approval);
+    const review = source ? reviewsByTask.get(id) : undefined;
+    // A visible rejection may have been replaced by a hidden or newer round.
+    const status = task?.status === 'returned' && review === null ? 'unknown' : task?.status ?? 'unknown';
+    const outcome = rowOutcome(status, source, review);
     const settled = outcome !== null || status === 'verified';
     // The task read supplies both status and instruction. Only the legacy
     // grouped format can hold a next step absent from the report schema.
@@ -432,31 +439,38 @@ export function deriveWorkPlan({
     const health = task?.executionHealth;
     const structuredWait = status === 'waiting' && health?.state === 'waiting'
       && health.reason === 'structured_wait' && !legacyAction && report?.completed === false && !report.stale;
-    // Both phases use the same report and decision clocks. Restricted activity
-    // can remove the model clock even when the grouped read has this report.
-    const observedAt = modelPlane?.at_unix_ms
-      ?? (restrictedActivity && approval && source ? groupedReportReadAt(source, work) : null);
-    const decidedAt = approval ? approval.decidedAtUnixMs : null;
+    // A restricted activity feed may hide the model clock. The grouped clock
+    // applies only to the exact same task report, even across a stale boundary.
+    const grouped = review && source && !modelNewer && groupedPlane?.status === 'measured'
+      ? matchingGroupedReport(source, work) : null;
+    const observedAt = modelPlane?.at_unix_ms ?? (restrictedActivity ? grouped?.observedAt : null);
+    const decidedAt = review?.decidedAtUnixMs;
     const beforeReview = reportPrecedesEvent(report?.reportedAtUnixMs, decidedAt, observedAt);
-    // The list has the executor's report, but only the detail read names the
-    // current waiting party. Retire old advice without clearing the wait.
-    const previousInstruction = structuredWait && beforeReview && source?.phase === 'waiting_dependency'
-      && source.externalWait === null && !otherWaits.has(id)
+    const reviewed = review != null && isReviewPhase(source?.phase);
+    // Once a claim expires, the list may carry another participant's report.
+    // A reviewer's own next step is not a handoff from the executor.
+    const reviewerReport = reviewed && grouped?.actorId != null && grouped.actorId === review.reviewerActorId
+      && review.reviewerRole !== 'author_reviewer' && source?.lastCheckpointAtUnixMs !== report?.reportedAtUnixMs;
+    const noOtherWait = source?.externalWait === null && !otherWaits.has(id)
       && usableModel?.input.dependencies.coverage === 'complete' && usableModel.input.decisions.coverage === 'complete'
-      && decidedAt != null && (health.wait_since_unix_ms == null || health.wait_since_unix_ms < decidedAt);
-    // A legacy grouped instruction is not attributable to a particular report.
-    // Only keep an active instruction from the current task read after approval.
-    const reviewed = approval && source?.phase === 'ready_for_review';
-    const keepHandoff = reviewed && (outcome === 'approved' || structuredWait) && !legacyAction
-      && report?.completed === false && !beforeReview;
+      && decidedAt != null && (health?.wait_since_unix_ms == null || health.wait_since_unix_ms < decidedAt);
+    // Only the detail read names the current waiting party. Retire old advice
+    // without clearing a dependency or a later wait.
+    const previousInstruction = structuredWait && beforeReview && source?.phase === 'waiting_dependency' && noOtherWait;
+    const returnedRequest = reviewed && status === 'returned' && noOtherWait && (beforeReview || reviewerReport)
+      && health?.state === 'waiting' && ['structured_wait', 'reported_ready', 'review_pending'].includes(health.reason ?? '');
+    const keepHandoff = (outcome === 'approved' || (reviewed && (structuredWait || status === 'returned')))
+      && !legacyAction && report?.completed === false && !beforeReview && !reviewerReport;
     return {
       id,
       title: cleanText(work?.title) ?? cleanText(task?.title),
       workstreamId: work?.workstream_id ?? '__ungrouped__',
       status,
       outcome,
+      simulatedReview: review?.reviewerRole === 'simulated_member_reviewer'
+        && (outcome === 'approved' || status === 'returned'),
       awaitingProgress: pickedUpWithoutProgress(task),
-      attention: settled ? null : followUp(health),
+      attention: settled || returnedRequest ? null : followUp(health),
       highlighted: status === 'returned' || outcome === 'integration-rejected',
       agentActive: task?.agentActive ?? null,
       ...(restricted && !task ? { ownerId: null, ownerName: null } : rowOwner(task, source, modelNewer, work)),
@@ -507,7 +521,7 @@ export function deriveWorkPlan({
     : null;
 
   const allTasks = scopedStreamIds.flatMap((id) => streamRowsById.get(id) ?? []);
-  const hasUnknownStatus = allTasks.some((task) => task.status === 'unknown');
+  const hasUnknownStatus = allTasks.some(unknownPlanStatus);
   const allCountComplete = Boolean(
     !orderingIncomparable
     && !overviewScopeFailed

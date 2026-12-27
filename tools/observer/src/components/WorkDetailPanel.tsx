@@ -20,6 +20,7 @@ import { humanText } from '../i18n/human-language';
 import { formatObservationValue } from '../i18n/craft';
 import type { OverviewInput } from '../core/overview';
 import { awaitingProgressReport, reportPrecedesEvent } from '../core/overview/execution';
+import { isReviewPhase } from '../core/overview/review';
 import { isAuthError } from '../lib/api';
 import { criterionCheckOutcome, humanApprovalForDecision, requirementSupport } from '../lib/delivery';
 import { asArray, asObject, at } from '../lib/json';
@@ -59,6 +60,21 @@ import './WorkDetailPanel.css';
 type SnapshotQuery = UseQueryResult<TeamReadResponse<WorkSnapshotData>, unknown>;
 type ActivityQuery = UseQueryResult<TeamActivityResponse, unknown>;
 type LessonsQuery = UseQueryResult<TeamReadResponse<LessonsListData>, unknown>;
+
+// The last work-wide checkpoint can belong to the reviewer. Keep their
+// formal decision, without presenting their notes as the executor's report.
+function taskSnapshot(response: TeamReadResponse<WorkSnapshotData>) {
+  const { data } = response.result;
+  const observation = data.observation;
+  const report = observation?.progress;
+  const origin = asObject(report?.origin);
+  const approval = observation?.five_facts?.approved;
+  const review = observation?.collaboration?.review;
+  if (report?.phase !== 'reviewing' || !review?.id || approval?.round_id !== review.id
+    || !approval.reviewer_actor_id || approval.reviewer_actor_id !== origin?.actor_id
+    || approval.reviewer_actor_id === review.author_actor_id) return response;
+  return { ...response, result: { ...response.result, data: { ...data, observation: { ...observation, progress: null } } } };
+}
 
 type AcceptanceStatusKey = 'supported' | 'failed' | 'waiting' | 'no_bound_check' | 'not_started' | 'unknown';
 type AcceptanceReasonKey =
@@ -404,9 +420,9 @@ function ProgressTab({
   const observedAt = query.data?.freshness?.authoritative?.at_unix_ms;
   // The executor can post new instructions in the same phase after review.
   // Compare the two service timestamps, never the client or page-read clock.
-  const beforeReview = progress?.phase === 'ready_for_review' && reportPrecedesEvent(
-    progress.reported_at_unix_ms, focus?.reviewed?.decidedAtUnixMs, observedAt,
-  );
+  const beforeReview = progress?.contract_matches_current === true
+    && isReviewPhase(typeof progress.phase === 'string' ? progress.phase : null)
+    && reportPrecedesEvent(progress.reported_at_unix_ms, focus?.reviewDecisionAtUnixMs, observedAt);
   // A work-wide wait can move on while the executor's own last report stays
   // unchanged. Only a later, visible checkpoint can replace its dependency guidance.
   const beforeWait = !revisionConflict && authoritativeStatus === 'measured' && Boolean(currentWaits?.length)
@@ -433,7 +449,7 @@ function ProgressTab({
     lastTrustedAtUnixMs: effectiveTrustedAt,
   });
   // The page already presents a single retry for conflicting reads.
-  const needsReport = !finished && !focus?.awaitingProgress && !['planned', 'ready'].includes(focus?.status ?? '')
+  const needsReport = !finished && !focus?.reviewed && !focus?.awaitingProgress && !['planned', 'ready'].includes(focus?.status ?? '')
     && (!revisionConflict || feedbackDiagnostic.state === 'permission_restricted');
   const handleRetryFeedback = () => {
     requestFreshProjectRead(project);
@@ -457,7 +473,7 @@ function ProgressTab({
   return (
     <div className="work-detail-overview">
       {finished ? delivery : focus?.loading ? <Spin /> : focus && (focus.integrationRejection
-        || !currentWaits?.length || focus.waits.length > 0 || data.observation?.execution_health?.wait_review_due) ? (
+        || focus.reviewed?.state === 'rejected' || !currentWaits?.length || focus.waits.length > 0 || data.observation?.execution_health?.wait_review_due) ? (
         <TaskFocus facts={focus} input={overview} snapshot={data} project={project} />
       ) : null}
       {!finished && (mergedConfirmed || hasLiveDeliveryStage) ? delivery : null}
@@ -797,12 +813,10 @@ export function WorkDetailPanel({
   const { revoked } = useRevocation();
   const [activeTab, setActiveTab] = useState<'progress' | 'collaboration' | 'reviews'>(reviewRoundId ? 'reviews' : 'progress');
   const workId = work?.key ?? null;
-  const snapshot = useQuery(workSnapshotQueryOptions(
-    work ? project : null,
-    workId ?? '',
-    work?.workstream_id ?? '',
-    revoked,
-  ));
+  const snapshot = useQuery({
+    ...workSnapshotQueryOptions(work ? project : null, workId ?? '', work?.workstream_id ?? '', revoked),
+    select: taskSnapshot,
+  });
   const activity = useQuery(activityQueryOptions(work && activeTab === 'reviews' ? project : null, revoked, workId ?? undefined));
   const lessons = useQuery(lessonsListQueryOptions(
     work ? project : null,

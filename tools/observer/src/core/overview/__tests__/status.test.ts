@@ -77,6 +77,49 @@ describe('nine task states', () => {
     expect(derived.verification.independentReviewApproved).not.toBe(true);
   });
 
+  it.each(['reviewing', 'ready_for_review', 'waiting_dependency', 'blocked', 'testing', undefined])(
+    'never treats a simulated approval as independent in phase %s', (phase) => {
+      const round = reviewRound('verified', 'approved', { reviewerRole: 'simulated_member_reviewer', independent: true });
+      const result = one({
+        ...verifiedTask(), phase, runtimeState: 'claimed', report: { completed: false },
+      }, verifiedInput([round]));
+      expect(result.status).not.toBe('verified');
+      expect(result.verification.independentReviewApproved).toBeNull();
+    },
+  );
+
+  it('preserves a recorded verification separately from the identity of the reviewer', () => {
+    const reviews = verifiedInput([reviewRound('verified', 'approved', { reviewerRole: 'simulated_member_reviewer' })]);
+    const recorded = { ...verifiedTask(), verifiedAtUnixMs: NOW - 1000 };
+    const verified = { status: 'verified', verification: { independentReviewApproved: null } };
+    expect(one(recorded, reviews)).toMatchObject(verified);
+    expect(one({ ...recorded, runtimeState: 'completed', completionVerified: true }, reviews)).toMatchObject(verified);
+    for (const change of [
+      { verifiedAtUnixMs: null }, { verifiedAtUnixMs: NOW + 1 }, { report: { completed: false } },
+      { runtimeState: 'claimed' }, { runtimeState: 'completed' }, { integrated: false }, { acceptance: [] },
+    ]) {
+      const result = one({ ...recorded, ...change }, reviews);
+      expect(result.status).not.toBe('verified');
+      expect(result.verification.independentReviewApproved).toBeNull();
+    }
+  });
+
+  it.each(['ready_for_review', 'reviewing'])('keeps live waits after the review in %s', (phase) => {
+    const task = startedTask('export', {
+      runtimeState: 'claimed', phase,
+      executionHealth: {
+        state: 'waiting', reason: 'structured_wait', needs_attention: true, wait_review_due: true,
+        wait_since_unix_ms: NOW - 200,
+      },
+    });
+    const reviewRounds = complete([reviewRound('export', 'approved', { decidedAtUnixMs: NOW - 100 })]);
+    expect(one(task, { reviewRounds, decisions: complete([decision('export')]) }).status).toBe('waiting');
+    expect(one(task, { reviewRounds, dependencies: complete([dependency('export', 'file')]) }).status).toBe('waiting');
+    expect(one({ ...task, externalWait: { party: 'Supplier' } }, { reviewRounds }).status).toBe('waiting');
+    task.executionHealth!.wait_since_unix_ms = NOW - 100;
+    expect(one(task, { reviewRounds }).status).toBe('waiting');
+  });
+
   it('derives reported complete without a submitted result as claimed', () => {
     const task = one(startedTask('claimed', {
       report: { completed: true, reportedAtUnixMs: NOW - DAY },
@@ -184,6 +227,32 @@ describe('verified and unknown guards', () => {
     const result = one(task, { reviewRounds: complete(rounds) });
     expect(result.status).not.toBe('verified');
     expect(result.status).toBe('unknown');
+  });
+
+  it('withholds conflicting or incomplete review decisions regardless of response order', () => {
+    const approved = reviewRound('verified', 'approved');
+    const rejected = reviewRound('verified', 'rejected');
+    const histories: OverviewInput['reviewRounds'][] = [
+      complete([rejected, approved]), complete([approved, rejected]),
+      complete([approved, { ...rejected, roundIndex: null }]),
+      complete([approved, { ...rejected, roundIndex: 2, current: null }]),
+      { coverage: 'partial', reason: 'permission-restricted', items: [approved] },
+      { coverage: 'partial', reason: 'truncated', items: [rejected] },
+    ];
+    for (const reviewRounds of histories) {
+      const task = one(verifiedTask(), { reviewRounds });
+      expect(task.status).toBe('unknown');
+      expect(task.verification.independentReviewApproved).toBeNull();
+    }
+  });
+
+  it('does not reuse an older decision when the latest round lost its binding', () => {
+    const latest = reviewRound('verified', 'approved', { roundIndex: 2, current: false });
+    for (const state of ['approved', 'rejected']) {
+      const task = one(verifiedTask(), verifiedInput([latest, reviewRound('verified', state)]));
+      expect(task.status).toBe('unknown');
+      expect(task.verification.independentReviewApproved).not.toBe(true);
+    }
   });
 
   it('keeps activity time unknown rather than converting it to zero age', () => {

@@ -5,6 +5,52 @@ import { abbreviateIds, readableNarrative, readableSentence } from '../index';
 import { containsDiagnosticContent } from '../readable';
 
 describe('readableNarrative', () => {
+  it.each(['已批准本批发货。iPhone(国行) 缺少合格证，不得发货。',
+    '付款已核准。请暂缓支付给 eBay(香港)，账号有误。',
+    'Approved. Hold all deliveries to QuickPay(North) until we receive the certificate.',
+  ])('retains conditions involving a parenthesized product or company name in %s', (text) => {
+    expect(readableNarrative(text, 'zh-CN')).toBe(text);
+  });
+
+  it.each(['货物已验收。git status 检查完成前禁止发货。', '付款已核准。暂缓付款直到 cargo test 通过。',
+    '已批准。运行 npm run build 时仍不得发布。', 'Approved. Do not ship until runChecks() passes.',
+    'Approved. git push origin main failed, hold delivery.', 'Approved. Hold until node --test --watch completes.',
+    '已批准。calculateRefund(cart, rate) 返回错误。', 'Approved.\n[INFO] Hold the order for payment.',
+  ])('withholds the whole field when a command cannot be separated from prose in %s', (text) => {
+    expect(readableNarrative(text, 'zh-CN')).toBeNull();
+  });
+
+  it('keeps the review decision and requested correction around technical sentences', () => {
+    const reason = '退款金额与对账单不符。calculateRefund(cart, rate)。运行 npx vitest run refund.spec.ts。'
+      + 'git show --stat 7ad94ef。请按实际到账金额 ¥1,289.50 更正。';
+    expect(readableNarrative(reason, 'zh-CN')).toBe('退款金额与对账单不符。请按实际到账金额 ¥1,289.50 更正。');
+    expect(readableNarrative('Hold the invoice. Check totals.rebuild(). git rev-parse HEAD. Wait for approval.', 'en-US'))
+      .toBe('Hold the invoice. Wait for approval.');
+    expect(readableNarrative('版本 3.4 未通过。work_id=example-1。请重新核对。', 'zh-CN'))
+      .toBe('版本 3.4 未通过。请重新核对。');
+  });
+
+  it('excludes log and command lines while retaining independent business text', () => {
+    const update = ['运费未结清。', '[INFO] tests/totals.test.ts', 'PASS tests/totals.test.ts', 'cargo test -p totals',
+      '7ad94ef..37be109 main -> main', 'HEAD is now at 37be109', '请勿发货。'].join('\n');
+    expect(readableNarrative(update, 'zh-CN')).toBe('运费未结清。\n请勿发货。');
+    for (const technical of ['calcTotal()', 'python -m pytest -q', 'git status --short', 'node --test test/fee.js',
+      'npm test -- --runInBand', 'delivery.private_review', 'DEBUG: request started', 'git log --oneline\nworker.run()',
+      'npm run build', 'git clone https://example.com/repo', 'node --test test/fee.js --watch']) {
+      expect(readableNarrative(technical, 'en-US'), technical).toBeNull();
+    }
+    expect(readableNarrative('Hold the invoice.\n[INFO] token=synthetic', 'en-US')).toBeNull();
+    expect(readableNarrative('查看 https://example.com/pytest。git status。待签字。', 'zh-CN'))
+      .toBe('查看 https://example.com/pytest。待签字。');
+  });
+
+  it('leaves short decisions, names, monetary values and edition numbers intact', () => {
+    for (const sentence of ['退回。', '由陈禾（总部）确认。', 'ProLog (North) accepted version 2.4.1. Pay $2,018.95.',
+      'Ask Jo Li to confirm 2 item(s).', 'ACME(上海) 订单 6ad12be，金额为 56.00 元。', 'Review the Git 2.50.1 training plan.']) {
+      expect(readableNarrative(sentence, 'en-US'), sentence).toBe(sentence);
+    }
+  });
+
   it('groups consecutive source and test references but keeps separate scopes and exclusions', () => {
     expect(readableNarrative('仅调整 src/fees.ts、tests/fees.ts、fees.spec.ts，未修改税率。', 'zh-CN'))
       .toBe('仅调整 1 个代码文件和 2 个测试文件，未修改税率。');
