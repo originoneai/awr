@@ -1200,6 +1200,178 @@ async fn propose_to(
         .map(|receipt| receipt["receipt"]["data"].clone())
 }
 
+#[tokio::test]
+async fn named_handoff_requires_one_eligible_person_and_their_own_inspection() {
+    let (_guard, admin, _, store) = setup().await;
+    members(&admin).await;
+    let sender = start_session(&store, A, "sender").await;
+    let receiver = start_session(&store, B, "recipient").await;
+    let p = scoped(&store, A, &sender).await;
+    let claim = store
+        .commands()
+        .execute(
+            TENANT,
+            PROJECT,
+            A,
+            command(
+                &p,
+                "take",
+                "task.claim_available",
+                json!({"session_id":sender,"expected_session_version":"1",
+            "expected_responsibility_version":p["data"]["responsibility"]["version"],
+            "expected_work_version":p["data"]["runtime"]["work_version"].as_str().unwrap_or("0"),
+            "ttl_seconds":600}),
+            ),
+        )
+        .await
+        .unwrap()["receipt"]["data"]
+        .clone();
+    let p = scoped(&store, A, &sender).await;
+    store.commands().execute(TENANT, PROJECT, A, command(&p, "save", "session.checkpoint",
+        json!({"session_id":sender,"expected_session_version":"1","context_hash":p["data"]["context_hash"],
+            "next_action":"Check the remaining invoices","open_loops":[]}))).await.unwrap();
+    let p = scoped(&store, A, &sender).await;
+    let proposal = |request: &str, mut args: Value| {
+        args["session_id"] = json!(sender);
+        args["expected_session_version"] = json!("2");
+        args["handoff_id"] = json!("handoff");
+        args["kind"] = json!("execution");
+        command(&p, request, "handoff.propose", args)
+    };
+    for (request, args) in [
+        ("missing", json!({})),
+        (
+            "both",
+            json!({"to_person_id":"receiver","to_person_name":"Successor"}),
+        ),
+        (
+            "null-id",
+            json!({"to_person_id":null,"to_person_name":"Successor"}),
+        ),
+        ("blank", json!({"to_person_name":" "})),
+        ("long", json!({"to_person_name":"林".repeat(171)})),
+    ] {
+        assert!(
+            matches!(
+                store
+                    .commands()
+                    .execute(TENANT, PROJECT, A, proposal(request, args))
+                    .await,
+                Err(PgError::Protocol(_))
+            ),
+            "{request}"
+        );
+    }
+    admin
+        .batch_execute(
+            "UPDATE awr_team.persons SET display_name='林 青' WHERE id IN ('agent','receiver')",
+        )
+        .await
+        .unwrap();
+    for (request, name) in [
+        ("ambiguous", "林 青"),
+        ("unknown", "Unknown"),
+        ("prefix", "林"),
+        ("wildcard", "%"),
+    ] {
+        assert!(
+            matches!(
+                store
+                    .commands()
+                    .execute(
+                        TENANT,
+                        PROJECT,
+                        A,
+                        proposal(request, json!({"to_person_name":name}))
+                    )
+                    .await,
+                Err(error) if error.is_handoff_recipient_unresolved()
+            ),
+            "{request}"
+        );
+    }
+    admin
+        .batch_execute(
+            "UPDATE awr_team.persons SET display_name='Sender' WHERE id='agent';
+        UPDATE awr_team.workstream_grants SET can_write=false WHERE actor_id='receiver'",
+        )
+        .await
+        .unwrap();
+    let cmd = proposal("named", json!({"to_person_name":"林 青"}));
+    assert!(matches!(
+        store
+            .commands()
+            .execute(TENANT, PROJECT, A, cmd.clone())
+            .await,
+        Err(error) if error.is_handoff_recipient_unresolved()
+    ));
+    assert_eq!(
+        admin
+            .query_one("SELECT count(*) FROM awr_team.team_handoffs", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    admin
+        .batch_execute(
+            "UPDATE awr_team.workstream_grants SET can_write=true WHERE actor_id='receiver';
+        INSERT INTO awr_team.persons(tenant_id,project_id,id,display_name,status) VALUES
+          ('reader-tenant','reader-project','unassigned','林 青','active')",
+        )
+        .await
+        .unwrap();
+    let response = store
+        .commands()
+        .execute(TENANT, PROJECT, A, cmd.clone())
+        .await
+        .unwrap();
+    let handoff = response["receipt"]["data"].clone();
+    assert_eq!(handoff["status"], "proposed");
+    assert_eq!(
+        response["current_responsibility"]["current_executor"]["person_id"],
+        "agent"
+    );
+    admin
+        .batch_execute("UPDATE awr_team.persons SET display_name='Renamed' WHERE id='receiver'")
+        .await
+        .unwrap();
+    let replay = store
+        .commands()
+        .execute(TENANT, PROJECT, A, cmd)
+        .await
+        .unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["receipt"], response["receipt"]);
+    let mut t = Trial {
+        sender,
+        receiver,
+        claim,
+        execution: None,
+        handoff,
+        now: 0,
+    };
+    assert!(
+        store
+            .commands()
+            .execute(TENANT, PROJECT, B, accept(&store, &t).await)
+            .await
+            .is_err()
+    );
+    inspect(&store, &mut t).await;
+    assert_eq!(t.handoff["handoff"]["to_person_id"], "receiver");
+    let accepted = store
+        .commands()
+        .execute(TENANT, PROJECT, B, accept(&store, &t).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted["current_responsibility"]["current_executor"]["person_id"],
+        "receiver"
+    );
+    assert_eq!(accepted["execution_authorized"], false);
+}
+
 /// The receiver must be an active person who is a project member, directly or through an active
 /// agent binding. Everything else the proposer could name is refused before a handoff row exists.
 #[tokio::test]

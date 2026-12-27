@@ -1550,6 +1550,14 @@ fn public_error(error: PgError) -> (StatusCode, Value) {
                 "next_step":"Retry session.start with args.conversation_id set to a stable, nonempty host conversation, thread, or session identifier that is at most 128 UTF-8 bytes and contains no control characters."}),
         );
     }
+    if error.is_handoff_recipient_unresolved() {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({"code":"InvalidInput","invalid_field":"/args/to_person_name",
+                "message":"The name does not identify a single eligible recipient.",
+                "next_step":"Confirm the exact project member name or use a known person ID instead. Do not guess the ID from an agent account."}),
+        );
+    }
     if error.is_handoff_unavailable() {
         return (
             StatusCode::NOT_FOUND,

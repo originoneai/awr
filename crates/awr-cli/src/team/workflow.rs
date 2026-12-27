@@ -277,6 +277,9 @@ pub struct HandoffArgs {
     /// Target person ID to propose handoff to (alias `--to-actor`).
     #[arg(long = "to-person", alias = "to-actor")]
     pub to_actor: Option<String>,
+    /// Exact display name of one eligible recipient in this project and workstream.
+    #[arg(long = "to-name", conflicts_with = "to_actor")]
+    pub to_name: Option<String>,
     /// Handoff kind (`execution` or `responsibility`).
     #[arg(long, value_enum, default_value_t = HandoffKindArg::Execution)]
     pub kind: HandoffKindArg,
@@ -1283,16 +1286,22 @@ pub fn run_review(project: &Path, args: &ReviewArgs, json_output: bool) -> CliRe
 pub fn run_handoff(project: &Path, args: &HandoffArgs, json_output: bool) -> CliResult<()> {
     let root = canonical_root(project);
     let workstream = &args.workstream;
-    let to_person_id = args
-        .to_actor
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            Error::InvalidInput(
-                "provide --to-person <PERSON_ID> (or --to-actor) for handoff.propose".into(),
+    let (selector, target) = match (args.to_actor.as_deref(), args.to_name.as_deref()) {
+        (Some(id), None) if !id.trim().is_empty() => ("to_person_id", id.trim()),
+        (None, Some(name))
+            if !name.trim().is_empty()
+                && name.len() <= 512
+                && !name.chars().any(char::is_control) =>
+        {
+            ("to_person_name", name)
+        }
+        _ => {
+            return Err(Error::InvalidInput(
+                "provide an exact --to-name or a known --to-person ID for the handoff".into(),
             )
-        })?;
+            .into());
+        }
+    };
     let binding = if args.remote.is_none() {
         load_project_binding(&root)?
     } else {
@@ -1352,7 +1361,7 @@ pub fn run_handoff(project: &Path, args: &HandoffArgs, json_output: bool) -> Cli
                 "expected_session_version": next_ver_estimate,
                 "handoff_id": handoff_id,
                 "kind": args.kind.as_wire(),
-                "to_person_id": to_person_id,
+                (selector): target,
             }),
         );
         print_value(
@@ -1395,10 +1404,10 @@ pub fn run_handoff(project: &Path, args: &HandoffArgs, json_output: bool) -> Cli
             "expected_session_version": next_ver,
             "handoff_id": handoff_id,
             "kind": args.kind.as_wire(),
-            "to_person_id": to_person_id,
+            (selector): target,
         }),
     );
-    let handoff_summary = format!("handoff.propose {handoff_id} to {to_person_id}");
+    let handoff_summary = format!("handoff.propose {handoff_id}");
     let ho_ctx = binding
         .as_ref()
         .zip(companion.as_ref())
@@ -3458,6 +3467,39 @@ mod tests {
     }
 
     #[test]
+    fn named_handoff_sends_only_the_exact_display_name_after_checkpointing() {
+        let (mcp_url, server) = spawn_mock_team(vec![
+            prepare_response("W-4", "80", Some("3")),
+            session_inspect_response("SES-4", "4", "80"),
+            r#"{"replayed":false,"receipt":{"committed_project_revision":"81","data":{"session_id":"SES-4","session_version":"5","checkpoint_id":"CK-4"}}}"#.into(),
+            r#"{"replayed":false,"receipt":{"committed_project_revision":"82","data":{"handoff_id":"HO-1","status":"proposed"}}}"#.into(),
+        ]);
+        let dir = setup_bound_project(&mcp_url);
+        let mut args = HandoffArgs {
+            work: "W-4".into(),
+            session: "SES-4".into(),
+            summary: "Reviewed the invoices".into(),
+            next_action: "Confirm the balance".into(),
+            to_actor: Some("other".into()),
+            to_name: Some("林 青".into()),
+            kind: HandoffKindArg::Execution,
+            workstream: None,
+            request_id: Some("req-named".into()),
+            remote: None,
+            dry_run: false,
+        };
+        assert!(run_handoff(&dir, &args, true).is_err());
+        args.to_actor = None;
+        run_handoff(&dir, &args, true).unwrap();
+        let reqs = server.join().unwrap();
+        assert_valid_envelope(&reqs[2], "session.checkpoint", "W-4");
+        assert_valid_envelope(&reqs[3], "handoff.propose", "W-4");
+        assert_eq!(reqs[3]["args"]["to_person_name"], "林 青");
+        assert!(reqs[3]["args"].get("to_person_id").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn handoff_checkpoints_then_proposes_with_incremented_session_version() {
         let mut previous: Value =
             serde_json::from_str(&session_inspect_response("SES-4", "4", "80")).unwrap();
@@ -3477,6 +3519,7 @@ mod tests {
             summary: "Completed schema migration".into(),
             next_action: "Run end-to-end tests".into(),
             to_actor: Some("person-bob".into()),
+            to_name: None,
             kind: HandoffKindArg::Execution,
             workstream: None,
             request_id: Some("req-ho".into()),

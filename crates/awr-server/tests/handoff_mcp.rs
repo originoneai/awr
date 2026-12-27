@@ -183,8 +183,45 @@ async fn trial(sender: &Client, receiver: &Client, running: bool) -> Trial {
     execute(sender, Some(&sender_session), "checkpoint-sender", "session.checkpoint", json!({
         "session_id":sender_session,"expected_session_version":"1","context_hash":p["data"]["context_hash"],
         "next_action":"Finish the remaining API checks","open_loops":["Independent validation pending"]})).await;
-    let handoff = execute(sender, Some(&sender_session), "propose-handoff", "handoff.propose", json!({
-        "session_id":sender_session,"expected_session_version":"2","handoff_id":"api-handoff","kind":"execution","to_person_id":"receiver"})).await;
+    let mut proposal = json!({"session_id":sender_session,"expected_session_version":"2",
+        "handoff_id":"api-handoff","kind":"execution"});
+    if running {
+        proposal["to_person_id"] = json!("receiver");
+    } else {
+        let p = prepared(sender, Some(&sender_session)).await;
+        proposal["to_person_name"] = json!("Unconfirmed name");
+        let rejected = call(
+            sender,
+            "awr_team_command",
+            json!(command(
+                &p,
+                "unknown-recipient",
+                "handoff.propose",
+                proposal.clone()
+            )),
+            true,
+        )
+        .await;
+        assert_eq!(rejected["code"], "InvalidInput");
+        assert_eq!(rejected["invalid_field"], "/args/to_person_name");
+        assert!(
+            rejected["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("member name")
+        );
+        assert!(!rejected.to_string().contains("Unconfirmed name"));
+        assert!(!rejected.to_string().contains("Successor"));
+        proposal["to_person_name"] = json!("Successor");
+    }
+    let handoff = execute(
+        sender,
+        Some(&sender_session),
+        "propose-handoff",
+        "handoff.propose",
+        proposal,
+    )
+    .await;
     Trial {
         sender: sender_session,
         receiver: receiver_session,

@@ -103,6 +103,20 @@ Assignment does not require a supervisor's execution session. If an optional
 `session_id` is supplied, its current `expected_session_version` must also be
 supplied, and the session must belong to that caller and task.
 
+## Handing work to a named colleague
+
+With a current checkpoint, an authorized sender can use
+`handoff.propose` with `to_person_name` (CLI `awr team handoff --to-name`)
+or a known `to_person_id` (CLI `--to-person`). Supply exactly one.
+An exact, case-sensitive project display name must match one eligible person
+on that workstream. Multiple agents for one person count once. A name that
+cannot be resolved uniquely yields no proposal or list of alternatives.
+Confirm the recipient before trying again. The CLI saves a checkpoint first,
+so that checkpoint can remain even when a proposal is refused.
+
+Only the recipient can accept after inspecting the handoff in their own
+session. A later rename never redirects an existing proposal.
+
 ## Continuation, conflicts and receipts
 
 Sole responsibility survives lease expiry and safe release. Another member,

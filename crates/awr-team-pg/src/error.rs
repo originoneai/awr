@@ -644,6 +644,16 @@ impl PgError {
     const MISSING_HANDOFF_FENCE: &'static str = "handoff.accept requires the current runtime fence";
     const HANDOFF_UNAVAILABLE: &'static str = "handoff unavailable in selected work";
 
+    const HANDOFF_RECIPIENT_UNRESOLVED: &'static str = "handoff recipient name unresolved";
+
+    pub fn handoff_recipient_unresolved() -> Self {
+        Self::Protocol(Self::HANDOFF_RECIPIENT_UNRESOLVED.into())
+    }
+
+    pub fn is_handoff_recipient_unresolved(&self) -> bool {
+        matches!(self, Self::Protocol(message) if message == Self::HANDOFF_RECIPIENT_UNRESOLVED)
+    }
+
     pub fn handoff_unavailable() -> Self {
         Self::Protocol(Self::HANDOFF_UNAVAILABLE.into())
     }
