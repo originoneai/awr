@@ -1673,7 +1673,9 @@ fn catalog() -> Vec<Tool> {
         }},
         "progress":{"type":["object","null"],"additionalProperties":false,"required":["phase","summary"],"properties":{
             "phase":{"enum":["starting","implementing","testing","waiting_user","blocked","ready_for_review","waiting_dependency","reviewing","reworking","integrating","delivered"]},
-            "summary":{"type":"string","maxLength":2048},
+            "summary":{"type":"string","minLength":1,"maxLength":2048,
+                "x-nonblank-utf8":true,"x-max-utf8-bytes":2048,"pattern":NOTE_CONTROLS_EXCEPT_TAB_LF,
+                "description":"Nonblank progress summary, at most 2048 UTF-8 bytes. Measure the encoded text before submitting."},
             "completed":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":1024}},
             "blockers":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":1024}},
             "artifacts":{"type":"array","maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["label","reference"],"properties":{

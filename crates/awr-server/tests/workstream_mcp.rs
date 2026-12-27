@@ -2445,6 +2445,71 @@ async fn mcp_snapshot_is_discoverable_consumable_and_keeps_feedback_separate_fro
 }
 
 #[tokio::test]
+async fn checkpoint_summary_byte_limit_preserves_audit_and_allows_correction() {
+    let (_guard, admin, _, store) = setup().await;
+    enable_writes(&admin).await;
+    let server = start(store).await;
+    let client = connect(&server, "one", A).await.unwrap();
+    let before = prepared(&client).await;
+    let summary = format!("{}ok", "测".repeat(682));
+    assert_eq!(summary.len(), 2048);
+    let mut request = serde_json::to_value(command(
+        &before,
+        "summary-boundary",
+        "session.checkpoint",
+        json!({
+            "session_id":"session-a","expected_session_version":"1",
+            "context_hash":before["data"]["context_hash"],
+            "next_action":"Check the result","open_loops":[],
+            "client_info":{"product":"Synthetic Agent","capabilities":{"progress":"supported"}},
+            "progress":{"phase":"testing","summary":format!("{summary}!")}
+        }),
+    ))
+    .unwrap();
+    let error = call(&client, "awr_team_command", request.clone(), true).await;
+    assert_eq!(error["code"], "InvalidInput");
+    assert_eq!(error["invalid_field"], "/args/progress/summary");
+    assert_eq!(error["constraint"], "x-max-utf8-bytes");
+    assert_eq!(error["actual_bytes"], 2049);
+    assert_eq!(error["maximum_bytes"], 2048);
+    assert!(
+        error["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("2048 UTF-8 bytes")
+    );
+    assert!(!error.to_string().contains("测"));
+    let audit = admin
+        .query_one(
+            "SELECT result, finished_at IS NOT NULL FROM awr_team.request_audit
+             WHERE action='session.checkpoint' ORDER BY created_at DESC,id DESC LIMIT 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.get::<_, String>(0), "failed");
+    assert!(audit.get::<_, bool>(1));
+    assert_eq!(
+        prepared(&client).await["project_revision"],
+        before["project_revision"]
+    );
+
+    request["args"]["progress"]["summary"] = json!(summary);
+    let saved = call(&client, "awr_team_command", request, false).await;
+    assert_eq!(saved["replayed"], false);
+    assert_eq!(saved["receipt"]["data"]["session_version"], "2");
+    let observed = call(
+        &client,
+        "awr_team_query",
+        json!({"protocol_version":1,"op":"work.observe","session_id":"session-a"}),
+        false,
+    )
+    .await;
+    assert_eq!(observed["data"]["progress"]["summary"], summary);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn mcp_feedback_is_discoverable_nonterminal_and_does_not_change_consumed_context() {
     let (_guard, admin, _, store) = setup().await;
     enable_writes(&admin).await;
@@ -2459,6 +2524,14 @@ async fn mcp_feedback_is_discoverable_nonterminal_and_does_not_change_consumed_c
     assert_eq!(
         schema["properties"]["args"]["properties"]["progress"]["required"],
         json!(["phase", "summary"])
+    );
+    let summary = &schema["properties"]["args"]["properties"]["progress"]["properties"]["summary"];
+    assert_eq!(summary["x-max-utf8-bytes"], 2048);
+    assert!(
+        summary["description"]
+            .as_str()
+            .unwrap()
+            .contains("2048 UTF-8 bytes")
     );
     assert_eq!(
         schema["properties"]["args"]["properties"]["usage"]["properties"]["scope"]["const"],

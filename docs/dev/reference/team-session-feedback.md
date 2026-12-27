@@ -57,9 +57,19 @@ completion are separate. An explicit workspace contract may allow scoped
 caller-asserted settlement; unknown/shared effects retain authorized recovery.
 See [execution settlement](team-execution-settlement.md).
 
-Summary is at most 2,048 UTF-8 bytes. Each list has at most eight entries:
-completed/blocker text is at most 1,024 bytes; labels/test names 256 bytes;
-references 1,024 bytes. Optional structured waits live under `progress.waits`
+Keep `progress.summary` nonblank and within **2,048 UTF-8 bytes**. Measure the
+decoded string in UTF-8 before sending it. For example, 683 copies of `测`
+take 2,049 bytes. The MCP schema publishes this limit as `x-max-utf8-bytes`.
+If the summary exceeds the limit, `InvalidInput` identifies
+`/args/progress/summary` and reports `actual_bytes` and `maximum_bytes`
+without echoing the text. Shorten the summary and submit the corrected
+checkpoint. An explicit size rejection leaves the session version unchanged
+and still records the request in the access audit.
+
+The completed, blocker, artifact and test lists each allow up to eight entries.
+Keep completed items, blockers and references within 1,024 bytes each.
+Labels and test names allow up to 256 bytes each.
+Optional structured waits live under `progress.waits`
 and appear under `structured_waits` in `work.snapshot`, `work.observe`, and
 `work.graph`; see [structured waits](structured-waits.md). Tests use `passed`, `failed` or `not_run`, with optional
 `reference`. These are reported outcomes and references, not verified evidence.
