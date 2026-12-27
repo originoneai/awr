@@ -30,7 +30,7 @@ import {
   readableNarrative,
   workLabel,
 } from '../core/observation';
-import { readableReportLabel } from '../core/observation/readable';
+import { readableReportLabel, readableReviewReason } from '../core/observation/readable';
 import type { OverviewPart } from '../core/overview';
 import { humanText } from '../i18n/human-language';
 import { isAuthError } from '../lib/api';
@@ -58,13 +58,25 @@ function partNames(parts: readonly OverviewPart[], t: TFunction): string {
   return parts.map((part) => t(`workbench.home.coverageParts.${part}`)).join(t('common.listSeparator'));
 }
 
-function planNextStep(task: WorkPlanTaskRow, t: TFunction, language: string) {
+// A truncated instruction could drop a condition or change the meaning.
+function shortLabel(text: string | null) {
+  return text && Array.from(text).length <= 80 ? text : null;
+}
+
+function planNextStep(task: WorkPlanTaskRow, t: TFunction, language: string, question: string | null | undefined) {
   if (task.attention) return t(`followUp.${task.attention}`);
+  if (task.status === 'waiting' && !task.outcome && question !== undefined) {
+    return shortLabel(readableReviewReason(question, language)) ?? t('plan.detail.focus.decision');
+  }
   if (!task.nextStep) return null;
+  if (task.status === 'review' || task.status === 'returned' || task.outcome === 'approved') {
+    const brief = shortLabel(readableReviewReason(task.nextStep, language));
+    const status = task.outcome === 'approved' ? t('acceptance.currentApproval') : t(`display.taskStatus.${task.status}.label`);
+    return brief === status || brief === t('plan.detail.focus.review') ? null : brief;
+  }
   if (!task.structuredWait) return readableNarrative(task.nextStep, language) ?? t('workPlan.nextStepUnavailable');
   // Keep a short, self-contained instruction intact. The detail page has the actual wait.
-  const brief = readableReportLabel(task.nextStep, language);
-  return brief && Array.from(brief).length <= 80 ? brief : t('projectMaps.moreDetails');
+  return shortLabel(readableReportLabel(task.nextStep, language)) ?? t('projectMaps.moreDetails');
 }
 
 function formatPendingBreakdownDetail(
@@ -250,6 +262,24 @@ export function WorkPlanPage({ project }: { project: string }) {
   );
   const freshness = mergeProjectFreshness(overview.data?.freshness, modelData?.freshness);
 
+  // Only name a single current question. A separate review, dependency or
+  // integration issue keeps its own guidance even when a question is open.
+  const questions = new Map<string, string | null>();
+  const decisions = modelQuery.isSuccess ? derived.derived?.waitCounts.byKind.decision : null;
+  if (decisions) {
+    for (const { task, sourceId, what } of decisions.items) {
+      if (!task.id || task.projectId !== project || task.status !== 'waiting'
+        || (task.executionHealth && task.executionHealth.reason !== 'open_wait')) continue;
+      questions.set(task.id, decisions.count !== null && sourceId && !questions.has(task.id) ? what : null);
+    }
+    // Execution health can establish a wait while the question itself is private.
+    for (const task of derived.derived?.tasks ?? []) {
+      if (task.id && task.projectId === project && task.executionHealth?.reason === 'open_wait' && !questions.has(task.id)) {
+        questions.set(task.id, null);
+      }
+    }
+  }
+
   // Pending breakdown callout
   const pendingBreakdown = derived.pendingBreakdown;
 
@@ -324,7 +354,7 @@ export function WorkPlanPage({ project }: { project: string }) {
           ? t(task.outcome === 'recorded' ? 'goals.recorded'
             : task.outcome === 'integration-rejected' ? 'acceptance.statusIntegrationRejected' : 'acceptance.currentApproval')
           : undefined;
-        const nextText = pending ?? planNextStep(task, t, language);
+        const nextText = pending ?? planNextStep(task, t, language, questions.get(task.id));
 
         const cells = [
           <div className="work-plan-task">

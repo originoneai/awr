@@ -401,6 +401,18 @@ export function readableReportLabel(raw: string, language: string): string | nul
   return !containsDiagnosticContent(raw) && projected === verificationWords(testCommandWords(raw, zh), zh) ? projected : null;
 }
 
+// Review notes can mix instructions with copied diagnostic output. Only show
+// a self-contained explanation: removing a clause could reverse a restriction.
+export function readableReviewReason(value: unknown, language: string): string | null {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  const endpoint = /\b(?:GET|HEAD|PUT|PATCH|POST|DELETE|OPTIONS)\s+(?:https?:\/\/|\/)\S+/iu;
+  const systemError = /\b(?:errno|syscall)\s*(?:[:=]|-?\d)|\bE(?:[A-Z0-9_]{3,}(?=:)|ACCES|PERM|NOENT|ADDRINUSE|CONN[A-Z]+|TIMEDOUT)\b/u;
+  if (!text || endpoint.test(text) || systemError.test(text)) return null;
+  const prose = /https?:\/\//i.test(text) ? text : filterExampleWords(text, language.toLowerCase().startsWith('zh'));
+  return prose && readableReportLabel(prose, language);
+}
+
 /** Preserve business prose and public references while removing internal diagnostic values. */
 export function readableNarrative(text: string, language: string): string | null {
   // Diagnostic payloads stay in protected service history. A partial scrub of

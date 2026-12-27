@@ -45,7 +45,8 @@ afterEach(async () => {
   await act(async () => { await i18n.changeLanguage('zh-CN'); });
 });
 
-function renderReport({ receiptRound = 'current', requestedRound = null, human = false, oldContract = false, truncated = false, fiveFacts }: {
+function renderReport({ reason = 'Check the order number before refunding', receiptRound = 'current', requestedRound = null, human = false, oldContract = false, truncated = false, fiveFacts }: {
+  reason?: string;
   receiptRound?: string;
   requestedRound?: string | null;
   human?: boolean;
@@ -58,7 +59,7 @@ function renderReport({ receiptRound = 'current', requestedRound = null, human =
     decision: 'approve', decision_id: 'private-decision', human_approval: human, team_independent_acceptance: human,
     approval_basis: human ? 'human_independent_review' : 'simulated_member_independent_review',
     independence_kind: human ? 'team_independent' : 'simulated_member_independent',
-    reason: 'Check the order number before refunding',
+    reason,
   };
   const binding = { contract_hash: 'private-contract', evidence_id: 'private-evidence', execution_id: null };
   const runtime = { state: 'completed', selected_completion_id: 'private-receipt' };
@@ -201,6 +202,13 @@ describe('task delivery evidence', () => {
     await screen.findByText(message);
     expect(screen.queryByText('已按约定结项')).toBeNull();
     expect(screen.queryByText('已记录人工批准')).toBeNull();
+  });
+
+  it('keeps the review decision visible without exposing a diagnostic report as its reason', async () => {
+    renderReport({ requestedRound: 'older', reason: 'Order check failed. POST /api/exports returned EACCES.' });
+    const decision = await screen.findByTestId('review-decision');
+    expect(decision.textContent).toContain('模拟成员复核');
+    expect(decision.textContent).not.toMatch(/POST|exports|EACCES|Order check failed/);
   });
 
   it('opens only the selected historical round, then reads the current round for progress', async () => {

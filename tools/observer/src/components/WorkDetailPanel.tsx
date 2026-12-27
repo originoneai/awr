@@ -13,7 +13,7 @@ import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { absoluteTimeText, deriveWorkState, describeProgressReport, documentTitle, readsAsName, workLabel } from '../core/observation';
 import { classifyFeedbackState, FEEDBACK_STATE_I18N_KEY } from '../core/observation/feedback-diagnostic';
-import { readableReportLabel } from '../core/observation/readable';
+import { readableReportLabel, readableReviewReason } from '../core/observation/readable';
 import { statementText } from '../core/observation/values';
 import { waitPartyLabel } from '../core/observation/wait-party';
 import { humanText } from '../i18n/human-language';
@@ -621,7 +621,7 @@ function ReviewOutcomes({
   roundId: string | null;
   currentRoundId: string | null;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { revoked } = useRevocation();
   const query = useQuery(outcomeQueryOptions(project, 'review.inspect', {
     work_id: workId, review_round_id: roundId ?? '',
@@ -676,7 +676,10 @@ function ReviewOutcomes({
                   </Typography.Text>
                 ) : null}
                 {decision.decided_at_unix_ms != null ? <RecordedTime value={decision.decided_at_unix_ms} /> : null}
-                {decision.reason ? <ObservationValue value={decision.reason} /> : null}
+                {decision.reason ? (
+                  <span>{readableReviewReason(decision.reason, i18n.language)
+                    ?? humanText('reportedContentUnavailable', i18n.language)}</span>
+                ) : null}
               </Space>
             </List.Item>
           )}
