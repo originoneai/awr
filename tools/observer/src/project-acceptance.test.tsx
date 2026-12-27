@@ -607,23 +607,29 @@ describe('project acceptance evidence (AWR-OBS-006)', () => {
   });
 
   it.each([
-    ['zh-CN', '已记录完成，尚未满足批准要求'],
-    ['en-US', 'Completion recorded, approval requirements not yet met'],
-  ])('explains the unmet approval requirement for a merged result in %s', async (language, expected) => {
+    ['zh-CN', undefined, '已记录完成，尚未满足批准要求'],
+    ['en-US', undefined, 'Completion recorded, approval requirements not yet met'],
+    ['zh-CN', true, '已按模拟复核要求完成，未获正式批准'],
+    ['en-US', true, 'Completed under simulated review criteria, without formal approval'],
+  ] as const)('shows the approval requirement for a merged result in %s (simulated completion %s)', async (language, simulated, expected) => {
     await i18n.changeLanguage(language);
     const { payloads } = setupAcceptance();
     Object.assign(payloads.completion, { five_facts: {
       work_id: WORK, contract_hash: CONTRACT, goal_closable: false,
       required_completion_stages: ['implemented', 'verified', 'approved', 'merged'],
-      missing_required_stages: ['approved'],
+      missing_required_stages: ['approved'], simulated_review_completion: simulated,
       implemented: { status: 'satisfied' }, verified: { status: 'satisfied' },
-      approved: { status: 'simulated_only', independence_kind: 'simulated_member_independent' },
+      approved: {
+        status: 'simulated_only', round_id: ROUND, independence_kind: 'simulated_member_independent',
+        approval_basis: 'simulated_member_independent_review',
+      },
+      post_delivery_risk: { has_risk: false },
       merged: { status: 'satisfied' }, released_or_delivered: { status: 'not_applicable' },
     } });
     await renderAcceptance(`/projects/demo?tab=acceptance&work=${WORK}`);
     const headline = screen.getByTestId('delivery-step-acceptance');
     expect(headline.textContent).toBe(expected);
-    expect(headline.closest('section')?.getAttribute('data-tone')).toBe('attention');
+    expect(headline.closest('section')?.getAttribute('data-tone')).toBe(simulated ? 'normal' : 'attention');
     expect(screen.getByTestId('delivery-step-integration').textContent).toBe(i18n.t('acceptance.statusIntegrated'));
     expect(screen.getByTestId('delivery-step-review').textContent).toContain(i18n.t('acceptance.simulatedReview'));
     expect(screen.getByTestId('delivery-step-business').textContent).toBe(i18n.t('acceptance.unconfirmed'));

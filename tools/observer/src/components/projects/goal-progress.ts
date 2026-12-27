@@ -22,18 +22,18 @@ export interface GoalEffort extends UsageRollupSummary {
 
 export function goalProgressText(progress: GoalProgress, hidden: number, t: TFunction) {
   const personalVerified = progress.personal_verified ?? 0;
-  const totalVerified = progress.independently_verified + personalVerified;
+  // Goal receipts combine several review methods, including simulated reviews.
+  // Only the completion and personal baseline counts have an unambiguous meaning here.
   return [
     progress.active_tasks
       ? personalVerified > 0
         ? t('goals.completedWithPersonal', {
           done: progress.completed,
           total: progress.active_tasks,
-          verified: totalVerified,
           personal: personalVerified,
         })
         : t('goals.completed', {
-          done: progress.completed, total: progress.active_tasks, verified: progress.independently_verified,
+          done: progress.completed, total: progress.active_tasks,
         })
       : t('goals.noCurrentTasks'),
     hidden > 0 ? t('goals.visibleOnly') : null,

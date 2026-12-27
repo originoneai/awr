@@ -303,9 +303,43 @@ describe('ProjectOverview prototype structure and interactions', () => {
         progress: { active_tasks: 25, completed: 9, independently_verified: 6, stale_completions: 1 } },
     ] } });
     expect((await screen.findByTestId('project-goal-link')).textContent).toContain('Current launch');
-    expect((await screen.findByTestId('project-delivery-goals')).textContent).toContain('已完成 9 / 25 件，其中 6 件通过独立复核');
+    const goals = await screen.findByTestId('project-delivery-goals');
+    expect(goals.textContent).toContain('已记录完成 9 / 25 件');
+    expect(goals.textContent).not.toMatch(/独立复核|模拟成员/);
+    expect(screen.queryByTestId('project-simulated-completions')).toBeNull();
     expect(screen.getByText('Early launch').closest('details')?.open).toBe(false);
     expect(await screen.findByRole('button', { name: /订单页面联调.*已等待至少一天/ })).toBeTruthy();
+  });
+
+  it.each(['zh-CN', 'en-US'])('explains simulated completions without using a goal preview to count reviewers in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const model = makeRichModel();
+    const tasks = model.input.tasks.items!.slice(0, 3).map((item) => ({
+      ...item, runtimeState: 'completed', simulatedCompletion: true, integrated: true,
+      executionHealth: { state: 'completed', reason: 'recorded_completion', needs_attention: false,
+        wait_review_due: false, wait_since_unix_ms: null },
+    }));
+    model.input.tasks = { coverage: 'complete', items: tasks };
+    model.input.reviewRounds = { coverage: 'complete', items: tasks.map((task) => ({
+      taskId: task.id, roundIndex: 1, current: true, state: 'approved', reviewerRole: 'simulated_member_reviewer',
+    })) };
+    model.input.dependencies = { coverage: 'complete', items: [] };
+    model.input.decisions = { coverage: 'complete', items: [] };
+    const overview = makeRichOverview();
+    overview.works = overview.works.slice(0, 3).map((work) => ({ ...work, status: 'completed' }));
+    Object.assign(overview.coverage, { works_enumerated: 3, works_total: 3 });
+    setupOverview({ model, overview, goals: { items: [{
+      goal_id: 'launch', title: 'Release orders', tasks: [{ work_id: tasks[0].id }], tasks_next_cursor: 'more',
+      progress: { active_tasks: 3, completed: 3, independently_verified: 3 },
+    }] } });
+    const note = await screen.findByTestId('project-simulated-completions');
+    expect(note.textContent).toBe(language === 'zh-CN'
+      ? '3 件任务经模拟成员复核后已记录完成，不计入项目核验。'
+      : '3 tasks were recorded as complete after simulated reviews. They do not count toward project verification.');
+    expect(screen.getByTestId('project-deliverability-progress').textContent).toContain('0 / 3');
+    const goals = await screen.findByTestId('project-delivery-goals');
+    expect(goals.textContent).toContain(language === 'zh-CN' ? '已记录完成 3 / 3 件' : 'Completion recorded for 3 of 3');
+    expect(goals.textContent).not.toMatch(/独立复核|真人|independent|human approval|模拟|simulated/i);
   });
 
   it('names a single goal once and avoids zero-day or empty fractions when no work is linked', async () => {

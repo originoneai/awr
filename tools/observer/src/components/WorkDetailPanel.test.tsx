@@ -160,14 +160,55 @@ describe('task delivery evidence', () => {
     await waitFor(() => expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe(i18n.t('acceptance.statusUnknown')));
   });
 
+  const simulatedCompletion = {
+    ...simulatedApproval, work_id: WORK.key, contract_hash: 'private-contract',
+    approved: { ...simulatedApproval.approved, round_id: 'current', approval_basis: 'simulated_member_independent_review' },
+    merged: { status: 'not_applicable' }, post_delivery_risk: { has_risk: false },
+    implemented: { status: 'satisfied' }, verified: { status: 'satisfied' },
+    simulated_review_completion: true,
+  };
+
+  it.each([
+    ['zh-CN', '已按模拟复核要求完成，未获正式批准'],
+    ['en-US', 'Completed under simulated review criteria, without formal approval'],
+  ])('distinguishes completion under simulated review from formal approval in %s', async (language, expected) => {
+    await i18n.changeLanguage(language);
+    const { container, denyReview } = renderReport({ fiveFacts: simulatedCompletion });
+    await waitFor(() => expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe(expected));
+    expect(screen.getByTestId('task-focus').getAttribute('data-tone')).toBe('normal');
+    const review = screen.getByTestId('delivery-step-review');
+    expect(review.previousElementSibling?.textContent).toBe(i18n.t('acceptance.stepReview'));
+    expect(review.textContent).toContain(i18n.t('acceptance.simulatedReview'));
+    expect(screen.getByTestId('delivery-step-human').textContent).toBe(i18n.t('acceptance.statusNoRecord'));
+    expect(screen.getByTestId('delivery-step-business').textContent).toBe(i18n.t('acceptance.unconfirmed'));
+    expect(findForbiddenVisibleText(defaultVisibleText(container))).toEqual([]);
+    await denyReview();
+    await waitFor(() => expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe(i18n.t('acceptance.statusUnknown')));
+  });
+
+  it.each([
+    { work_id: 'other' }, { contract_hash: 'old' },
+    { approved: { ...simulatedCompletion.approved, round_id: 'earlier' } },
+    { simulated_review_completion: 'true' }, { simulated_review_completion: false },
+  ])('requires a current, explicit simulated completion before clearing the approval warning %o', async (overrides) => {
+    renderReport({ fiveFacts: { ...simulatedCompletion, ...overrides } });
+    await screen.findByText(i18n.t('acceptance.statusApprovalOutstanding'));
+  });
+
+  it.each(['agent_review', 'personal_self_review'])('does not infer independent human review from %s', async (kind) => {
+    renderReport({ truncated: true, fiveFacts: { approved: { status: 'satisfied', independence_kind: kind } } });
+    await waitFor(() => expect(screen.getByTestId('delivery-step-review').textContent).toBe(i18n.t('acceptance.statusApproved')));
+    expect(screen.queryByTestId('delivery-step-human')).toBeNull();
+  });
+
   it.each([
     [{ oldContract: true }, '完成记录待核对'],
     [{ receiptRound: 'earlier' }, '记录不一致'],
-    [{ fiveFacts: { ...simulatedApproval, missing_required_stages: ['verified', 'approved'] } }, '已记录完成，尚未满足结项条件'],
+    [{ fiveFacts: { ...simulatedCompletion, missing_required_stages: ['verified', 'approved'] } }, '已记录完成，尚未满足结项条件'],
     [{ fiveFacts: { goal_closable: false, missing_required_stages: [] } }, '已记录完成，尚未满足结项条件'],
-    [{ fiveFacts: { ...simulatedApproval, released_or_delivered: { status: 'rolled_back' } } }, '已回滚，需重新确认'],
+    [{ fiveFacts: { ...simulatedCompletion, released_or_delivered: { status: 'rolled_back' } } }, '已回滚，需重新确认'],
   ] as const)('separates an unmet approval requirement from other closure states %o', async (options, expected) => {
-    renderReport({ fiveFacts: simulatedApproval, ...options });
+    renderReport({ fiveFacts: simulatedCompletion, ...options });
     await waitFor(() => expect(screen.getByTestId('delivery-step-acceptance').textContent).toBe(expected));
     expect(screen.queryByText('已按约定结项')).toBeNull();
   });

@@ -529,6 +529,13 @@ export function ProjectOverview({ project }: { project: string }) {
 
   // A goal only inherits counts from tasks explicitly linked by the project.
   const taskById = new Map(derived.taskCount.items.map((task) => [task.id, task]));
+  // Use the project read for both the receipt and its current review. A goal
+  // preview can omit tasks and its completion total does not identify reviewers.
+  const simulatedCompletions = !modelQuery.isError && claimed.count !== null
+    && modelData?.input.tasks.coverage === 'complete' && modelData.input.reviewRounds.coverage === 'complete'
+    ? modelData.input.tasks.items.filter((task) => task.id && task.simulatedCompletion === true
+      && task.runtimeState === 'completed' && taskById.get(task.id)?.status === 'claimed').length
+    : 0;
   const waitingIds = new Set(derived.derived?.waits.map((wait) => wait.task.id));
   const goalRows: RowListItem[] = visibleGoals.map((goal) => {
     const linked = (goal.tasks ?? []).flatMap((link) => {
@@ -1002,6 +1009,11 @@ export function ProjectOverview({ project }: { project: string }) {
                       </Tag>
                     ) : null}
                   </div>
+                  {simulatedCompletions > 0 ? (
+                    <span className="project-status-note" data-testid="project-simulated-completions">
+                      {t('projectOverview.deliverability.simulatedCompleted', { count: simulatedCompletions })}
+                    </span>
+                  ) : null}
                   {topRisk ? (
                     <div className="project-deliverability-risk">
                       <span className="project-top-risk-label">{t('projectOverview.topRisk.label')}</span>

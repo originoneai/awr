@@ -310,6 +310,27 @@ async fn simulated_auxiliary_evidence_recovery_guidance_preserves_attribution_an
 }
 
 #[tokio::test]
+async fn explicit_approval_requirement_stays_outstanding_for_simulated_members() {
+    let (_g, admin, db, store) = setup().await;
+    seed_simulated_members(&admin, &db).await;
+    let mut contract = current_contract(&admin).await;
+    contract.required_completion_stages = vec![awr_team::CompletionStage::Implemented, awr_team::CompletionStage::Approved];
+    put_contract(&admin, &contract).await;
+    let evidence = simulated_evidence(&store).await;
+    let round = open_simulated(&store, &evidence, RUNNER, "session-runner", "open").await;
+    run(&store, REVIEWER_TOKEN, "approve", "review.decide", args(&round)).await;
+    run(&store, RUNNER, "finalize", "delivery.finalize", completion_args(&evidence)).await;
+    let mut q = query("completion.inspect");
+    q.work_id = Some("a".into());
+    let inspected = store.query(TENANT, PROJECT, RUNNER, q).await.unwrap();
+    let facts = &inspected["data"]["five_facts"];
+    assert_eq!(facts["approved"]["status"], "simulated_only");
+    assert_eq!(facts["missing_required_stages"], json!(["approved"]));
+    assert_eq!(facts["goal_closable"], false);
+    assert!(facts.get("simulated_review_completion").is_none());
+}
+
+#[tokio::test]
 async fn named_verification_can_be_supplied_without_reopening_a_completed_review() {
     use sha2::Digest;
     let (_g, admin, db, store) = setup().await;
@@ -344,6 +365,7 @@ async fn named_verification_can_be_supplied_without_reopening_a_completed_review
     let before = inspect().await;
     let checks = &before["five_facts"]["verified"];
     assert_eq!(checks["status"], "missing");
+    assert!(before["five_facts"].get("simulated_review_completion").is_none());
     assert_eq!(checks["runs"][0]["summary_only"], true);
     assert_eq!(before["completion"]["receipt_id"], done["receipt_id"]);
     assert!(
@@ -443,6 +465,8 @@ async fn named_verification_can_be_supplied_without_reopening_a_completed_review
     );
     assert_eq!(after["five_facts"]["approved"]["status"], "simulated_only");
     assert_eq!(after["five_facts"]["goal_closable"], false);
+    assert_eq!(after["five_facts"]["simulated_review_completion"], true);
+    assert_eq!(after["five_facts"]["missing_required_stages"], json!(["approved"]));
 
     // A later check failure does not rewrite the successful execution.
     run(
@@ -455,6 +479,7 @@ async fn named_verification_can_be_supplied_without_reopening_a_completed_review
     .await;
     let failed = inspect().await;
     assert_eq!(failed["five_facts"]["verified"]["status"], "failed");
+    assert!(failed["five_facts"].get("simulated_review_completion").is_none());
     assert_eq!(
         failed["five_facts"]["verified"]["failed_checks"],
         json!(["api.compatibility"])
@@ -469,11 +494,17 @@ async fn named_verification_can_be_supplied_without_reopening_a_completed_review
     .await;
     let recovered = inspect().await;
     assert_eq!(recovered["five_facts"]["verified"]["status"], "satisfied");
+    assert_eq!(recovered["five_facts"]["simulated_review_completion"], true);
     assert_eq!(recovered["completion"], before["completion"]);
     assert_eq!(
         recovered["five_facts"]["approved"],
         before["five_facts"]["approved"]
     );
+
+    // A missing evidence link also makes the selected result stale in goal accounting.
+    assert_eq!(admin.execute("DELETE FROM awr_team.completion_evidence WHERE completion_id=$1",
+        &[&done["receipt_id"].as_str().unwrap()]).await.unwrap(), 1);
+    assert!(inspect().await["five_facts"].get("simulated_review_completion").is_none());
 }
 
 #[tokio::test]
