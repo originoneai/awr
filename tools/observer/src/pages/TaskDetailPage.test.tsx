@@ -164,6 +164,7 @@ function stubTaskMocks({
   versions,
   snapshotFreshness = 'measured',
   snapshotContract,
+  publishedContract,
   runtimeState,
   listRuntime,
   acceptanceEvidence,
@@ -182,6 +183,7 @@ function stubTaskMocks({
   versions?: { project_revision: string; source_snapshot_id: string; coordinator_epoch: string };
   snapshotFreshness?: string;
   snapshotContract?: string;
+  publishedContract?: Record<string, unknown>;
   runtimeState?: string | null;
   listRuntime?: Record<string, unknown>;
   acceptanceEvidence?: Record<string, unknown>;
@@ -243,7 +245,8 @@ function stubTaskMocks({
               contract_hash: snapshotContract,
               context_complete: true,
               runtime,
-              visible_contract: {
+              published_contract: publishedContract,
+              visible_contract: publishedContract ?? {
                 goals: ['订单闭环上线'],
                 acceptance: ['接口耗时稳定在 200 毫秒内'],
               },
@@ -689,6 +692,138 @@ describe('TaskDetailPage read-only progress and recovery', () => {
       since_unix_ms: NOW - 1000, release_condition: 'The bank confirms the transfer',
     }],
   };
+
+  const workspaceContract = {
+    work_id: 'T-200', completion_policy: 'caller_managed_execution_and_simulated_member_review',
+  };
+  const workspaceBundle = 'b'.repeat(64);
+  function reviewedWorkspace({
+    review = {}, collaboration = {}, round = {}, facts = {}, approval = {}, observationOverrides = {},
+    waitSince = NOW - 120, ...options
+  }: Parameters<typeof reviewedTask>[0] & {
+    collaboration?: Record<string, unknown>; round?: Record<string, unknown>; waitSince?: number;
+  } = {}) {
+    const health = {
+      state: 'waiting', reason: 'structured_wait', needs_attention: false, wait_review_due: false, wait_since_unix_ms: waitSince,
+    };
+    const model = reviewedTask({
+      measured: true, publishedContract: workspaceContract,
+      acceptanceEvidence: {
+        status: 'not_provided', basis: 'contract_examples_absent', candidate_digest: null,
+        candidate_current: false, review_current_candidate: false, review_state: 'approved', items: null,
+      },
+      ...options,
+      facts: {
+        implemented: { status: 'satisfied' }, merged: { status: 'not_applicable' },
+        missing_required_stages: ['approved'], post_delivery_risk: { has_risk: false }, ...facts,
+      },
+      approval: { reviewer_actor_id: 'auditor', ...approval },
+      observationOverrides: {
+        execution_health: health,
+        collaboration: {
+          delivery_required: false, candidate: null, integration: null, facts_truncated: false,
+          review: {
+            id: 'round-2', state: 'approved', bundle_hash: workspaceBundle, candidate_digest: null,
+            author_actor_id: 'writer', ...review,
+          },
+          ...collaboration,
+        },
+        ...observationOverrides,
+      },
+    });
+    Object.assign(model.input.tasks.items[0], { executionHealth: health });
+    Object.assign(model.input.reviewRounds.items[0], {
+      reviewerActorId: 'auditor', approvedBinding: { contractHash: 'c1', bundleHash: workspaceBundle }, ...round,
+    });
+    return model;
+  }
+
+  it.each(['zh-CN', 'en-US'])('retires the old workspace review request only on the overview in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    reviewedWorkspace({ measured: language === 'zh-CN' });
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.querySelector('h2')?.textContent).toBe(i18n.t('plan.detail.focus.simulatedReviewPassed'));
+    expect(focus.textContent).toContain(language === 'zh-CN' ? '尚未记录完成' : 'Completion has not been recorded');
+    expect(focus.textContent).not.toMatch(/人工|human|批准|approval|合并|merge|已交付|delivered/i);
+    expect(container.textContent).toContain(i18n.t('plan.detail.focus.earlier'));
+    expect(container.textContent).not.toContain(oldRequest);
+    expect(container.textContent).not.toContain(workspaceBundle);
+    await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
+    expect(await screen.findByText(oldRequest)).toBeTruthy();
+  });
+
+  it('keeps a workspace decision separate from the reviewer’s latest checkpoint', async () => {
+    reviewedWorkspace({ observationOverrides: { progress: {
+      phase: 'reviewing', origin: { session_id: 's2', actor_id: 'auditor' }, summary: 'Reviewer notes',
+      contract_matches_current: true, stale: false, reported_at_unix_ms: NOW - 25,
+    } } });
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('task-focus')).textContent).toContain(i18n.t('plan.detail.focus.simulatedReviewPassed'));
+    expect(container.textContent).not.toContain('Reviewer notes');
+  });
+
+  it.each([{ ...workspaceContract, required_completion_stages: ['approved'] }, {}])(
+    'retains an outstanding approval unless the workspace policy confirms the default %o', async (publishedContract) => {
+      reviewedWorkspace({ publishedContract });
+      renderTaskDetail('/tasks/T-200?scope=P-001');
+      const focus = await screen.findByTestId('task-focus');
+      expect(focus.textContent).toContain(i18n.t('plan.detail.focus.simulatedReviewPassed'));
+      expect(focus.textContent).toContain(i18n.t('plan.detail.focus.afterReview.approval'));
+    },
+  );
+
+  it.each([
+    { round: { approvedBinding: undefined } }, { publishedContract: { ...workspaceContract, work_id: 'other' } },
+    { round: { approvedBinding: { contractHash: 'other', bundleHash: workspaceBundle } } },
+    { round: { current: false } }, { round: { reviewerActorId: 'other' } },
+    { review: { bundle_hash: 'c'.repeat(64) } }, { review: { current_candidate: false } },
+    { review: { candidate_digest: 'a'.repeat(64) } }, { collaboration: { delivery_required: true } },
+    { collaboration: { candidate: { current: false } } }, { collaboration: { integration: { state: 'pending' } } },
+    { collaboration: { facts_truncated: true } }, { facts: { work_id: 'another' } },
+    { facts: { verified: { status: 'revoked' } } }, { approval: { round_id: 'round-1' } },
+    { approval: { status: 'satisfied' } }, { approval: { approval_basis: 'human_independent_review' } },
+    { acceptanceEvidence: { candidate_current: true, review_current_candidate: true } },
+    { observationOverrides: { missing: { progress: 'permission_restricted' } } },
+    { viewerOnOverview: 'M-004' }, { snapshotRevision: '15' },
+  ])('withholds workspace approval on incomplete or conflicting evidence %o', async (change) => {
+    reviewedWorkspace(change);
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    for (const focus of await screen.findAllByTestId('task-focus')) {
+      expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.simulatedReviewPassed'));
+    }
+  });
+
+  it('does not describe an agent’s workspace decision as a simulation or human approval', async () => {
+    reviewedWorkspace({
+      simulated: false, publishedContract: { work_id: 'T-200', completion_policy: 'caller_managed_execution_and_agent_review' },
+      facts: { missing_required_stages: [] },
+    });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.querySelector('h2')?.textContent).toBe(i18n.t('plan.detail.focus.reviewPassed'));
+    expect(focus.textContent).not.toMatch(/模拟|人工|批准|已完成/);
+  });
+
+  it('preserves a later workspace wait and independent follow-up', async () => {
+    reviewedWorkspace({ waitSince: NOW - 30, observationOverrides: {
+      structured_waits: nextWait,
+      progress: {
+        phase: 'reviewing', origin: { session_id: 's1' }, checkpoint_id: 'handoff', summary: 'Checked the figures',
+        next_action: 'Reconcile transfers', contract_matches_current: true, stale: false, reported_at_unix_ms: NOW - 25,
+      },
+    } });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('work-structured-waits')).textContent).toContain(nextWait.items[0].what);
+    expect(screen.getByText('Reconcile transfers')).toBeTruthy();
+    expect(screen.queryByText(i18n.t('plan.detail.focus.simulatedReviewPassed'))).toBeNull();
+  });
+
+  it.each([NOW - 50, NOW - 10])('preserves a workspace wait since %s even without visible details', async (waitSince) => {
+    reviewedWorkspace({ waitSince });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('task-focus')).textContent).toContain(i18n.t('display.taskStatus.waiting.label'));
+  });
 
   function waitingHandoff(withCandidate: boolean, wait = {}, phase = 'waiting_dependency') {
     const model = reviewedTask({

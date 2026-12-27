@@ -1517,6 +1517,9 @@ for (const op of ['review.rounds', 'review.rounds.list']) {
     const result = await call();
     assert.equal(result.input.reviewRounds.coverage, 'complete');
     assert.deepEqual(result.input.reviewRounds.items.map(round => round.current), [true, true, false, false]);
+    assert.deepEqual(result.input.reviewRounds.items.map(round => round.approvedBinding), [
+      undefined, { bundleHash: 'a'.repeat(64), contractHash: 'b'.repeat(64) }, undefined, undefined,
+    ]);
     assert.equal(result.input.reviewRounds.items.at(-1).state, 'approved');
     assert.deepEqual(state.calls.filter(query => query.op.startsWith('review.rounds')).map(query => query.op), [op]);
   });

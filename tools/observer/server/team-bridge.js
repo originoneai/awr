@@ -1944,6 +1944,11 @@ function overviewReviewFromList(item, taskId) {
   if (item?.readable !== true) return round;
   copyOverviewField(round, 'state', item);
   round.current = item.contract_matches_current === true && item.current_candidate !== false;
+  // A workspace report has no selected repository version. Preserve the
+  // approved bundle only when the read explicitly confirms its binding.
+  if (round.current && item.current_candidate === true && item.state === 'approved' && item.decision === 'approve') {
+    round.approvedBinding = { contractHash: item.contract_hash, bundleHash: item.bundle_hash };
+  }
   copyOverviewField(round, 'reviewerRole', item, 'reviewer_role');
   if (item.reviewer_role === 'independent_reviewer') round.independent = true;
   else if (item.reviewer_role === 'author_reviewer') round.independent = false;

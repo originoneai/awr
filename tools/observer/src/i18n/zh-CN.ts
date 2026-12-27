@@ -920,6 +920,7 @@ const zhCN = {
         reviewPassed: '本轮复核已通过',
         simulatedReviewPassed: '本轮模拟复核已通过',
         afterReview: {
+          completion: '尚未记录完成',
           approvalAndMerge: '仍待批准和合并', approval: '仍待批准', merge: '等待合并', delivery: '等待交付',
         },
         mine: '等你决定', answerBy: '等{{who}}回答', decision: '等待答复',
