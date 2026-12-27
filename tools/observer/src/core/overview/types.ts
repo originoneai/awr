@@ -141,6 +141,7 @@ export interface OverviewReviewRound {
   state?: string | null;
   /** Current contract and candidate binding; false is a historical round. */
   current?: boolean | null;
+  approvedBinding?: { contractHash: string; bundleHash: string };
   /** Explicit independence fact, not a guess from a display name. */
   independent?: boolean | null;
   authorPersonId?: string | null;

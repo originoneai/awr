@@ -703,7 +703,7 @@ export interface WorkCollaboration {
     digest?: string;
     selection_version?: string;
     required_checks?: string[];
-  };
+  } | null;
   review?: {
     id?: string;
     state?: string;
