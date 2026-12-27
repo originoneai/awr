@@ -118,18 +118,42 @@ Other work keeps its review semantics and may record findings too.
 
 ## Limiting repeated work
 
-On an enforced definition that declares `budget.rework_cycles`, each rejected round under the
-same binding consumes one cycle. Two findings on one return consume one cycle. Retrying a
-request, acknowledging a return and reopening an undecided review consume none. The rejection
-that exceeds the limit remains recorded. For example, a limit of one permits the first revision
-and holds the second. An omitted limit introduces no automatic stop.
+Each rejected review round consumes one cycle for the same scope. Two findings on one return
+consume one cycle. Retrying a request, acknowledging a return and reopening an undecided
+review consume none. The default limit is two returns for work without a governance definition
+and for work outside the policy's selected tags. An observation-only policy does not enforce
+the limit on the work it covers.
+Enforced definitions use `budget.rework_cycles` when present and otherwise use the same
+default. The return that reaches the limit is recorded and opens a decision. A limit of zero
+still permits the initial review and requires a decision on the first return.
 
-Read `work.admission` for `rework.returns`, `allowed` and `reassessment_required`. The recorded
-admission decision may still say approved while effective `admitted` is false. The Team holds
-intake, new execution, further reviews and rework on that scope. Recovery, reporting an existing
-execution and saving progress remain available. Review the evidence with a maintainer, revise the
-scope or limit through reviewed planning and check admission again. Renewing the same decision
-does not reset the count. Returning to a previous binding restores its history.
+Read `work.admission` for `rework.returns`, `rework.allowed` and
+`rework.reassessment_required`, even when `governed` is false. Review the open findings with
+`review.inspect`. The latest admission approval can remain in history while further work
+is on hold. New assignments and executions wait. Recovery, reporting an existing execution
+and saving progress remain available.
+
+For older returns that reached the limit before a decision record was created, the read can
+include `rework_escalation_basis: "recorded_rejections"`. The same authenticated command
+below records and resolves the missing decision in one transaction. Reading the task alone
+never writes or reopens a decision.
+
+An authorized human supervisor can resolve an open decision through the authenticated Team
+command channel. In the CLI, use the bound project with `awr team query --body` and
+`awr team command --body`. Read the current work and contract again before deciding. When
+`can_resolve_rework` is true, use `work.rework.resolve` with the open
+`rework_escalation.escalation_id`, one `decision` and a short `note` explaining why.
+
+| Decision | Result |
+|---|---|
+| `increase_budget` | Allows one more revision on this scope. The owner must still address the findings and submit fresh evidence for review. |
+| `reduce_scope` | Records the need to narrow the work. Scope changes still require reviewed planning. |
+| `pause_or_cancel` | Records the decision to stop further work on this scope. It grants no extra revision. |
+
+The decision neither approves a submission nor closes the task. Inspect the original request
+if its result is uncertain. Re-read admission after a decision or a change of scope. A previous
+scope retains its own history. An Agent can explain the hold to the supervisor, but cannot
+exercise the supervisor's personal authority.
 
 The Team uses the publisher's definition summary. Other containment, reassessment and gap rules
 remain Core features.

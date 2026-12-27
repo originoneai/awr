@@ -196,6 +196,18 @@ pub(super) async fn next(
         .await?;
     let mut items = Vec::new();
     let mut specs = PageSpecs::default();
+    let (page_work, page_contracts): (Vec<&str>, Vec<&str>) = rows
+        .iter()
+        .take(limit as usize)
+        .map(|row| {
+            (
+                row.get::<_, &str>("work_id"),
+                row.get::<_, &str>("contract_hash"),
+            )
+        })
+        .unzip();
+    let default_lines =
+        crate::governance::default_lines(tx, tenant, project, &page_work, &page_contracts).await?;
     for row in rows.iter().take(limit as usize) {
         let work: String = row.get(0);
         let stream: String = row.get(3);
@@ -338,12 +350,21 @@ pub(super) async fn next(
         };
         let mut suggested =
             suggested_action(status, &responsibility, can_continue, !claims.is_empty());
-        if row.get::<_, bool>("governed")
-            && status == "prepare"
-            && matches!(suggested, "try_claim" | "accept_assignment" | "resume")
+        if status == "prepare" && matches!(suggested, "try_claim" | "accept_assignment" | "resume")
         {
-            match crate::governance::require_current(tx, tenant, project, &auth.snapshot, &work)
-                .await
+            let policy_snapshot = row
+                .get::<_, bool>("governed")
+                .then_some(auth.snapshot.as_str());
+            let default = default_lines.get(&work).ok_or(PgError::SourceDivergence)?;
+            match crate::governance::require_for_navigation(
+                tx,
+                tenant,
+                project,
+                policy_snapshot,
+                &work,
+                default,
+            )
+            .await
             {
                 Ok(()) => {}
                 Err(PgError::AdmissionRequired { .. }) => suggested = "waiting_admission",

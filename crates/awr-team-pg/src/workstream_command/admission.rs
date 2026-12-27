@@ -20,12 +20,33 @@ pub(super) struct Decide {
     admission_proposal_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Resolve {
+    escalation_id: String,
+    decision: crate::governance::ReworkEscalationOption,
+    note: String,
+}
+
 pub(super) enum Action {
     Decide(Decide),
+    Resolve(Resolve),
 }
 
 impl Action {
     pub(super) fn parse(op: &str, args: Value) -> PgResult<Self> {
+        if op == "work.rework.resolve" {
+            if !args["decision"].is_string() {
+                return Err(invalid());
+            }
+            let a: Resolve = serde_json::from_value(args).map_err(|_| invalid())?;
+            if !crate::governance::valid_bounded_id(&a.escalation_id)
+                || !crate::governance::valid_bounded_text(&a.note, 4096)
+            {
+                return Err(invalid());
+            }
+            return Ok(Self::Resolve(a));
+        }
         if op != "admission.decide" {
             return Err(invalid());
         }
@@ -85,7 +106,10 @@ pub(super) async fn apply(
     command: &WorkstreamCommand,
     a: Action,
 ) -> PgResult<Applied> {
-    let Action::Decide(a) = a;
+    let a = match a {
+        Action::Decide(a) => a,
+        Action::Resolve(a) => return resolve(tx, tenant, project, auth, command, a).await,
+    };
     let (status, current, governed) =
         crate::governance::status(tx, tenant, project, &auth.snapshot, &command.work_id)
             .await?
@@ -180,6 +204,37 @@ pub(super) async fn apply(
     })
 }
 
+async fn resolve(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    auth: &ReaderAuthority,
+    command: &WorkstreamCommand,
+    a: Resolve,
+) -> PgResult<Applied> {
+    let work = &command.work_id;
+    task_intake::require_enabled(tx, tenant, project, auth, work).await?;
+    let resolved = crate::governance::resolve_current_rework_escalation(
+        tx,
+        tenant,
+        project,
+        Some(work),
+        &a.escalation_id,
+        &auth.actor_id,
+        a.decision.as_str(),
+        &a.note,
+    )
+    .await?;
+    let after = crate::governance::read(tx, tenant, project, &auth.snapshot, work).await?;
+    Ok(Applied {
+        preceding_events: vec![("work.rework_escalation_resolved", json!(&resolved))],
+        data: json!({
+            "rework_escalation": resolved, "rework": after.data["rework"],
+            "task_complete": false, "execution_authorized": false
+        }),
+    })
+}
+
 fn decision_name(decision: AdmissionDecision) -> &'static str {
     match decision {
         AdmissionDecision::Proposed => "proposed",
@@ -193,6 +248,29 @@ mod tests {
     use super::*;
 
     const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn rework_resolution_takes_only_a_decision_on_an_identified_escalation() {
+        let base = json!({"escalation_id":"open-1","decision":"reduce_scope","note":"Remove the duplicate section."});
+        let parse = |args| Action::parse("work.rework.resolve", args);
+        assert!(parse(base.clone()).is_ok());
+        assert!(parse(json!(["open-1", "reduce_scope", "Remove duplicates."])).is_err());
+        for (field, value) in [
+            ("escalation_id", json!(" id")),
+            ("escalation_id", json!("x".repeat(129))),
+            ("decision", json!("approve")),
+            ("decision", json!({"increase_budget": null})),
+            ("note", json!(" ")),
+            ("note", json!("bad\rnote")),
+            ("note", json!("x".repeat(4097))),
+            ("actor_id", json!("supervisor")),
+            ("work_id", json!("other")),
+        ] {
+            let mut args = base.clone();
+            args[field] = value;
+            assert!(parse(args).is_err(), "{field}");
+        }
+    }
 
     fn judgment() -> Value {
         json!({"contribution":"c","necessity":"n","alternatives":"a","deliverable":"d","exit":"e","responsibility":"r"})

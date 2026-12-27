@@ -372,7 +372,7 @@ describe('navigation coverage', () => {
     renderWorkbench();
     const message = language === 'zh-CN' ? /已多次退回/ : /Returned more than once/;
     expect(await screen.findByText(message)).toBeTruthy();
-    expect(screen.getByText(language === 'zh-CN' ? /复核退回次数已超过约定上限/ : /Review returns have exceeded the agreed limit/)).toBeTruthy();
+    expect(screen.getByText(language === 'zh-CN' ? /修改次数已达上限，需要主管决定是否再改一次/ : /A supervisor needs to decide whether to allow one more revision/)).toBeTruthy();
     expect(screen.getAllByRole('heading', { level: 3 })[0].textContent).toContain('Check return policy');
     expect(screen.getAllByText('Check shipping terms')).toHaveLength(1);
     expect(screen.queryByText('Old terms')).toBeNull();

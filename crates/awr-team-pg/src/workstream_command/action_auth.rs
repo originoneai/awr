@@ -10,7 +10,7 @@ use crate::workstream_auth::command_authority;
 use crate::workstream_auth::command_business_action;
 
 /// Every durable workstream command either maps to a TMCP-010 action or is a
-/// special authority (attest / reconcile) outside role templates.
+/// special authority without a single template action.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn command_action_matrix() -> Vec<(&'static str, Option<&'static str>)> {
     crate::workstream_command::COMMANDS
@@ -34,13 +34,23 @@ mod tests {
             match command_business_action(op) {
                 Some(action) => {
                     assert!(
-                        !matches!(domain, DomainAuthority::Attest | DomainAuthority::Reconcile),
+                        !matches!(
+                            domain,
+                            DomainAuthority::Attest
+                                | DomainAuthority::Reconcile
+                                | DomainAuthority::ResolveRework
+                        ),
                         "{op} unexpectedly special while mapped to {}",
                         action.as_str()
                     );
                 }
                 None => assert!(
-                    matches!(domain, DomainAuthority::Attest | DomainAuthority::Reconcile),
+                    matches!(
+                        domain,
+                        DomainAuthority::Attest
+                            | DomainAuthority::Reconcile
+                            | DomainAuthority::ResolveRework
+                    ),
                     "{op} missing both business action and special authority"
                 ),
             }

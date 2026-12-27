@@ -65,6 +65,11 @@ pub(super) fn describe(input: &Value, catalog: &[Tool]) -> Result<Value, Contrac
     }
     let projected = project(&schema, op)?;
     let value_sources = value_sources(tool_name, op, &projected);
+    let prefer = if op == "work.rework.resolve" {
+        "Use one fresh work.admission for the header and open escalation. Only the authorized human can choose and explain a decision."
+    } else {
+        "If fresh work.prepare guidance contains a matching action.command_base, keep it unchanged and fill only action.caller_slots."
+    };
     Ok(json!({
         "protocol":"awr-team-mcp-input-contract-v1",
         "protocol_version":1,
@@ -76,7 +81,7 @@ pub(super) fn describe(input: &Value, catalog: &[Tool]) -> Result<Value, Contrac
         "value_sources":value_sources,
         "usage":{
             "when":"Use on demand when a matching fresh command_base is absent or the selected operation shape is unclear.",
-            "prefer":"If fresh work.prepare guidance contains a matching action.command_base, keep it unchanged and fill only action.caller_slots.",
+            "prefer":prefer,
             "not_required_per_call":true,
             "dynamic_values_included":false,
             "authority_granted":false
@@ -334,10 +339,15 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
             "rule":"Choose one new project-unique connector name for this task. Preserve it and request_id after an uncertain response; inspect delivery.neutral.outcome before retry."}));
     }
     if tool == "awr_team_command" {
+        let header_source = if op == "work.rework.resolve" {
+            "work.admission"
+        } else {
+            "work.prepare"
+        };
         sources.push(json!({
             "fields":["workstream_id","work_id","coordinator_epoch","expected_project_revision",
                 "expected_authority_version","expected_ownership_version","expected_contract_hash"],
-            "read_op":"work.prepare",
+            "read_op":header_source,
             "pointers":{
                 "workstream_id":"/workstream_id","work_id":"/data/work_id",
                 "coordinator_epoch":"/coordinator_epoch","expected_project_revision":"/project_revision",
@@ -345,6 +355,19 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
                 "expected_ownership_version":"/data/ownership_version",
                 "expected_contract_hash":"/data/contract_hash"},
             "freshness":"Use one fresh response for the whole header; refresh after related state or authority changes."
+        }));
+    }
+    if op == "work.rework.resolve" {
+        classified.extend(["escalation_id", "decision", "note"].map(str::to_owned));
+        sources.push(json!({
+            "fields":["escalation_id"],"read_op":"work.admission",
+            "pointer":"/data/rework_escalation/escalation_id",
+            "freshness":"Use the escalation on this work only while data.rework_escalation.status is open and data.can_resolve_rework is true."
+        }));
+        sources.push(json!({
+            "fields":["decision","note"],"source":"authorized_human_decision",
+            "read_op":"work.admission","choices":"/data/rework_escalation/choices",
+            "rule":"Choose one listed decision and give its reason in note. Only increase_budget permits one more rework. No decision approves the work."
         }));
     }
     if op == "decision.respond" {
@@ -675,7 +698,7 @@ mod tests {
         let catalog = super::super::catalog();
         assert_eq!(
             WorkstreamQuery::OPERATIONS.len() + WorkstreamCommand::OPERATIONS.len(),
-            119
+            120
         );
         for (tool, operations) in [
             ("awr_team_query", WorkstreamQuery::OPERATIONS),
@@ -691,6 +714,44 @@ mod tests {
                 assert!(bytes < 49_152, "{tool}/{op}: {bytes}");
             }
         }
+    }
+
+    #[test]
+    fn rework_resolution_uses_the_current_admission_and_an_explicit_human_decision() {
+        let value = contract("awr_team_command", "work.rework.resolve");
+        let args = &value["schema"]["properties"]["args"];
+        assert_eq!(args["additionalProperties"], false);
+        assert_eq!(
+            args["required"],
+            json!(["escalation_id", "decision", "note"])
+        );
+        assert_eq!(args["properties"].as_object().unwrap().len(), 3);
+        assert_eq!(value["usage"]["authority_granted"], false);
+        assert_eq!(
+            value["value_sources"]["unclassified_required_fields"],
+            json!([])
+        );
+        let sources = value["value_sources"]["values"].as_array().unwrap();
+        assert!(
+            sources
+                .iter()
+                .all(|source| source["read_op"] == "work.admission")
+        );
+        assert!(sources.iter().any(|source| {
+            source["pointers"]["expected_ownership_version"] == "/data/ownership_version"
+                && source["pointers"]["expected_contract_hash"] == "/data/contract_hash"
+        }));
+        assert!(sources.iter().any(|source| {
+            source["pointer"] == "/data/rework_escalation/escalation_id"
+                && source["freshness"]
+                    .as_str()
+                    .unwrap()
+                    .contains("can_resolve_rework")
+        }));
+        assert!(sources.iter().any(|source| {
+            source["source"] == "authorized_human_decision"
+                && source["choices"] == "/data/rework_escalation/choices"
+        }));
     }
 
     #[test]

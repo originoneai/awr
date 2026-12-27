@@ -222,8 +222,11 @@ events do not become approval or instructions. GitHub and webhooks are optional.
 
 An item's `event_kind` distinguishes a dependency ready for rechecking, a request for review,
 a return, stalled work and waits due for follow-up. Two consecutive returns on one scope
-prompt supervisor review. An exceeded [declared rework limit](../reference/team-governance.md#limiting-repeated-work)
-requires reassessment. Inspect the current evidence before resuming.
+prompt supervisor review. When a [rework limit](../reference/team-governance.md#limiting-repeated-work)
+is reached, read `work.admission` and explain what was returned, what remains unresolved and
+why another revision might help. Ask an authorized human supervisor for the decision once.
+After the decision, refresh admission and the current review before proceeding. A further
+revision still needs independent review when required by the project.
 
 `work.list` summarizes execution health. Use `work.observe` or `work.snapshot` for the session's
 activity, progress and recovery evidence. After 30 minutes without recorded progress, activity

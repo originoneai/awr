@@ -1823,6 +1823,18 @@ fn next_cursor(binding: &str, key: &str, revision: i64, index: i32) -> Value {
     )
 }
 
+fn rework_decider(auth: &ReaderAuthority, stream: Id, work: &str) -> bool {
+    auth.project_status == "active"
+        && crate::workstream_auth::authorize_command(
+            auth,
+            stream,
+            work,
+            "work.rework.resolve",
+            crate::workstream_auth::CommandAuthPhase::Effect,
+        )
+        .is_ok()
+}
+
 pub(crate) async fn work_binding(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -2511,8 +2523,58 @@ fn read_scoped_op<'a>(
             }
             "work.admission" => {
                 let work = resolved.work_item_id.as_deref().ok_or(PgError::Forbidden)?;
-                work_binding(tx, tenant, project, auth, work).await?;
-                crate::governance::read(tx, tenant, project, &auth.snapshot, work).await?
+                let (binding, ownership) = work_binding(tx, tenant, project, auth, work).await?;
+                let crate::governance::AdmissionRead {
+                    mut data,
+                    escalation,
+                } = crate::governance::read(tx, tenant, project, &auth.snapshot, work).await?;
+                data["ownership_version"] = json!(ownership.to_string());
+                data["can_resolve_rework"] = json!(false);
+                if let Some(open) = escalation {
+                    data["rework_escalation"] = json!(open);
+                    let can_resolve = if rework_decider(auth, binding.workstream_id, work) {
+                        let contract_hash = data["contract_hash"]
+                            .as_str()
+                            .ok_or(PgError::SourceDivergence)?;
+                        let check = async {
+                            crate::workstream_command::task_intake::require_enabled(
+                                tx, tenant, project, auth, work,
+                            )
+                            .await?;
+                            crate::workstream_command::checked_command_contract(
+                                tx,
+                                auth,
+                                binding.workstream_id,
+                                work,
+                                contract_hash,
+                                "work.rework.resolve",
+                                &Value::Null,
+                            )
+                            .await
+                        }
+                        .await;
+                        match check {
+                            Ok(_) => true,
+                            Err(PgError::PreconditionsChanged | PgError::ProjectNotAvailable) => {
+                                false
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        false
+                    };
+                    data["can_resolve_rework"] = json!(can_resolve);
+                    data["next_step"] = if can_resolve {
+                        json!(
+                            "Review the returns and record your decision with work.rework.resolve. Only increasing the budget permits another round. Review and approval remain required."
+                        )
+                    } else {
+                        json!(
+                            "Keep work paused. An authorized human supervisor must review the returns and record a decision with their own access."
+                        )
+                    };
+                }
+                data
             }
             "work.observe" => {
                 let work = resolved.work_item_id.as_deref().ok_or(PgError::Forbidden)?;

@@ -97,10 +97,15 @@ fn attach(error: &mut Value, detail: Value, write: bool) {
         .unwrap()
         .extend(detail.as_object().unwrap().clone());
     if !write {
+        let next_action = if detail["invalid_field"] == "/protocol_version" {
+            "Include top-level protocol_version=1 as an integer alongside op, then resubmit the read query."
+        } else {
+            "Correct the indicated field using the discovered query schema, then resubmit the read query."
+        };
         error["action_guidance"] = json!({
             "condition":"The read query's input shape was rejected.",
             "basis":detail,
-            "next_action":"Correct the indicated field using the discovered query schema, then resubmit the read query.",
+            "next_action":next_action,
             "recheck":"After correcting inputs. Current permission and state checks still apply; no execution or command replay is authorized."
         });
         return;
@@ -118,9 +123,8 @@ fn issue(path: &str, constraint: &str) -> Value {
     json!({"invalid_field":if path.is_empty() { "/" } else { path },"constraint":constraint})
 }
 
-pub(super) fn shape_issue(input: &Value, schema: &Value, path: &str) -> Option<Value> {
-    let required = schema["required"].as_array();
-    if let Some(fields) = required {
+fn object_keys_issue(input: &Value, schema: &Value, path: &str) -> Option<Value> {
+    if let Some(fields) = schema["required"].as_array() {
         for field in fields.iter().filter_map(Value::as_str) {
             if input.is_object() && input.get(field).is_none() {
                 return Some(issue(&format!("{path}/{field}"), "required"));
@@ -135,6 +139,30 @@ pub(super) fn shape_issue(input: &Value, schema: &Value, path: &str) -> Option<V
                 // Unknown names can themselves be secrets. Return the container
                 // and its fixed, public field set instead of echoing any key.
                 detail["expected_fields"] = json!(fields.keys().collect::<Vec<_>>());
+                return Some(detail);
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn shape_issue(input: &Value, schema: &Value, path: &str) -> Option<Value> {
+    if let Some(detail) = object_keys_issue(input, schema, path) {
+        return Some(detail);
+    }
+    // The flat vocabulary includes fields from other operations. Check the
+    // selected command's keys before suggesting how to format any of them.
+    if path.is_empty()
+        && let Some(op) = input["op"].as_str()
+        && let Some(args) = input.get("args")
+        && let Some(branches) = schema["allOf"].as_array()
+    {
+        for branch in branches {
+            let selected = &branch["then"]["properties"]["args"];
+            if branch["if"]["properties"]["op"]["const"] == op
+                && selected["additionalProperties"] == false
+                && let Some(detail) = object_keys_issue(args, selected, "/args")
+            {
                 return Some(detail);
             }
         }
@@ -218,8 +246,7 @@ pub(super) fn shape_issue(input: &Value, schema: &Value, path: &str) -> Option<V
                 return Some(issue(path, "pattern"));
             }
         }
-        // Identity strings need a separate annotation: unlike x-nonblank-utf8,
-        // the parser accepts whitespace but rejects every control character.
+        // Identity fields can opt into byte, control and edge whitespace checks separately.
         if let Some(identity) = schema.get("x-identity-utf8").and_then(Value::as_object) {
             if identity
                 .get("maxUtf8Bytes")
@@ -235,6 +262,14 @@ pub(super) fn shape_issue(input: &Value, schema: &Value, path: &str) -> Option<V
             {
                 return Some(issue(path, "x-identity-utf8.rejectControls"));
             }
+            if identity
+                .get("rejectEdgeWhitespace")
+                .and_then(Value::as_bool)
+                == Some(true)
+                && text != text.trim()
+            {
+                return Some(issue(path, "x-identity-utf8.rejectEdgeWhitespace"));
+            }
         }
         let bad_pattern = match schema["pattern"].as_str() {
             Some("^[0-9a-f]{64}$") => {
@@ -245,6 +280,9 @@ pub(super) fn shape_issue(input: &Value, schema: &Value, path: &str) -> Option<V
             }
             Some("^(0|[1-9][0-9]*)$") => !decimal(text, true),
             Some("^[1-9][0-9]*$") => !decimal(text, false),
+            Some(NOTE_CONTROLS_EXCEPT_TAB_LF) => text
+                .chars()
+                .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n')),
             _ => false,
         };
         if bad_pattern {
@@ -268,6 +306,7 @@ pub(super) fn shape_issue(input: &Value, schema: &Value, path: &str) -> Option<V
     }
     // Never walk payloads, maps, submitted artifacts or caller-controlled paths.
     // Only root properties and the known args object are diagnostic locations.
+    let required = schema["required"].as_array();
     if let Some(fields) = schema["properties"].as_object() {
         for (name, field_schema) in fields {
             if let Some(value) = input.get(name) {
@@ -1047,6 +1086,99 @@ mod tests {
             rejected(prepare(prepare_zero), true)["constraint"],
             "pattern"
         );
+    }
+
+    #[test]
+    fn closed_args_hide_foreign_fields_even_when_their_values_are_malformed() {
+        for version in [json!("1"), json!(1), json!("private-version")] {
+            let input = operation(
+                "session.start",
+                json!({
+                    "conversation_id":"conversation",
+                    "expected_session_version":version
+                }),
+            );
+            let error = rejected(input, true);
+            assert_eq!(error["invalid_field"], "/args");
+            assert_eq!(error["constraint"], "unexpected_field");
+            assert!(!error.to_string().contains("expected_session_version"));
+            assert!(!error.to_string().contains("private-"));
+        }
+        let mut args = checkpoint_args();
+        args["expected_session_version"] = json!("private-version");
+        let error = rejected(checkpoint(args), true);
+        assert_eq!(error["invalid_field"], "/args/expected_session_version");
+        assert_eq!(error["constraint"], "pattern");
+    }
+
+    #[test]
+    fn rework_resolution_diagnostics_distinguish_human_choices_from_review_verdicts() {
+        let resolve = |args| rejected(operation("work.rework.resolve", args), true);
+        let valid = json!({"escalation_id":"escalation","decision":"increase_budget",
+            "note":"One more round\n\tto address the remaining finding."});
+        for choice in ["reduce_scope", "increase_budget", "pause_or_cancel"] {
+            let mut args = valid.clone();
+            args["decision"] = json!(choice);
+            assert!(resolve(args).get("invalid_field").is_none(), "{choice}");
+        }
+        for field in ["escalation_id", "decision", "note"] {
+            let mut args = valid.clone();
+            args.as_object_mut().unwrap().remove(field);
+            let error = resolve(args);
+            assert_eq!(error["invalid_field"], format!("/args/{field}"));
+            assert_eq!(error["constraint"], "required");
+        }
+        for field in [
+            "session_id",
+            "expected_session_version",
+            "round_id",
+            "actor_id",
+        ] {
+            let mut args = valid.clone();
+            args[field] = json!("private-value-sentinel");
+            let error = resolve(args);
+            assert_eq!(error["invalid_field"], "/args");
+            assert_eq!(error["constraint"], "unexpected_field");
+            assert!(!error.to_string().contains("private-"));
+        }
+        for (field, value, constraint) in [
+            ("decision", json!("approve"), "enum"),
+            ("decision", json!("reject"), "enum"),
+            (
+                "escalation_id",
+                json!(" private-id"),
+                "x-identity-utf8.rejectEdgeWhitespace",
+            ),
+            (
+                "escalation_id",
+                json!("private\nid"),
+                "x-identity-utf8.rejectControls",
+            ),
+            (
+                "escalation_id",
+                json!("雪".repeat(43)),
+                "x-identity-utf8.maxUtf8Bytes",
+            ),
+            ("note", json!(" \n\t"), "minLength"),
+            ("note", json!("private-note\r"), "pattern"),
+            ("note", json!("雪".repeat(1366)), "maxLength"),
+        ] {
+            let mut args = valid.clone();
+            args[field] = value;
+            let error = resolve(args);
+            assert_eq!(error["invalid_field"], format!("/args/{field}"));
+            assert_eq!(error["constraint"], constraint);
+            assert!(!error.to_string().contains("private"));
+        }
+        let review = operation(
+            "review.decide",
+            json!({"session_id":"session",
+            "expected_session_version":"1","round_id":"round","decision":"increase_budget",
+            "reason":"Reviewed"}),
+        );
+        let error = rejected(review, true);
+        assert_eq!(error["invalid_field"], "/args/decision");
+        assert_eq!(error["constraint"], "enum");
     }
 
     #[test]

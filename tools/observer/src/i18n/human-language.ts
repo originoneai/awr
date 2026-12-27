@@ -375,6 +375,7 @@ export const OPERATION_VOCABULARY: Record<string, { kind: OperationKind; zh: str
   'work.graph': { kind: 'read', zh: '查看工作关系', en: 'View work relationships' },
   'work.list': { kind: 'read', zh: '查看工作清单', en: 'View work list' },
   'work.rework': { kind: 'other', zh: '退回返工', en: 'Return work for rework' },
+  'work.rework.resolve': { kind: 'acceptance', zh: '决定是否继续修改', en: 'Decide whether to revise again' },
   'work.search': { kind: 'read', zh: '搜索工作', en: 'Search work' },
   'workstreams.list': { kind: 'read', zh: '查看工作线', en: 'View workstreams' },
 };

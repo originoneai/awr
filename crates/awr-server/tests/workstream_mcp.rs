@@ -112,8 +112,39 @@ async fn a_compact_catalog_client_lists_a_slim_command_tool_and_reads_every_cont
             .len()
             < 64 * 1024
     );
+    let compact_query = compact_tools
+        .iter()
+        .find(|tool| tool.name == "awr_team_query")
+        .unwrap();
+    assert!(
+        compact_query
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("protocol_version=1")
+    );
+    let missing = call(
+        &compact,
+        "awr_team_query",
+        json!({"op":"capabilities"}),
+        true,
+    )
+    .await;
+    assert_eq!(missing["code"], "InvalidInput");
+    assert_eq!(missing["invalid_field"], "/protocol_version");
+    assert!(
+        missing["action_guidance"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("protocol_version=1")
+    );
     // The exact operation input is read from the full catalog whichever view the client lists.
-    for op in ["session.checkpoint", "evidence.submit", "task.assign"] {
+    for op in [
+        "session.checkpoint",
+        "evidence.submit",
+        "task.assign",
+        "work.rework.resolve",
+    ] {
         let args = json!({"protocol_version":1,"tool":"awr_team_command","op":op});
         let from_compact = call(&compact, "awr_team_input_contract", args.clone(), false).await;
         let from_full = call(&full, "awr_team_input_contract", args, false).await;
@@ -1967,7 +1998,7 @@ async fn review_completion_fields_are_flat_discoverable_and_event_id_is_not_an_a
         .unwrap()
         .input_schema;
     let flat = &schema["properties"]["args"]["properties"];
-    for selector in ["evidence_id", "round_id"] {
+    for selector in ["evidence_id", "round_id", "escalation_id"] {
         assert_eq!(flat[selector]["type"], "string", "{selector}");
         assert_eq!(flat[selector]["minLength"], 1, "{selector}");
         assert_eq!(flat[selector]["maxLength"], 128, "{selector}");
@@ -1984,7 +2015,16 @@ async fn review_completion_fields_are_flat_discoverable_and_event_id_is_not_an_a
             .unwrap()
             .contains("work.rework")
     );
-    assert_eq!(flat["decision"]["enum"], json!(["approve", "reject"]));
+    assert_eq!(
+        flat["decision"]["enum"],
+        json!([
+            "approve",
+            "reject",
+            "reduce_scope",
+            "increase_budget",
+            "pause_or_cancel"
+        ])
+    );
     assert_eq!(flat["context_complete"]["type"], "boolean");
     assert_eq!(flat["requested_policy"]["type"], json!(["string", "null"]));
     // Shared definitions keep their wider publications; event_id stays a
@@ -2000,6 +2040,41 @@ async fn review_completion_fields_are_flat_discoverable_and_event_id_is_not_an_a
     assert_eq!(flat["input_digest"]["type"], json!(["string", "null"]));
     assert!(flat.get("event_id").is_some());
     assert_ne!(flat["evidence_id"], flat["event_id"]);
+
+    let resolution = schema["allOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|branch| branch["if"]["properties"]["op"]["const"] == "work.rework.resolve")
+        .unwrap();
+    let args = &resolution["then"]["properties"]["args"];
+    assert_eq!(args["additionalProperties"], false);
+    assert_eq!(
+        args["required"],
+        json!(["escalation_id", "decision", "note"])
+    );
+    assert_eq!(args["properties"].as_object().unwrap().len(), 3);
+    assert_eq!(
+        args["properties"]["decision"]["enum"],
+        json!(["reduce_scope", "increase_budget", "pause_or_cancel"])
+    );
+    let forged = command(
+        &prepared(&client).await,
+        "forged-resolution",
+        "work.rework.resolve",
+        json!({"escalation_id":"unverified","decision":"increase_budget","note":"One additional round","actor_id":"self-reported"}),
+    );
+    let denied = call(
+        &client,
+        "awr_team_command",
+        serde_json::to_value(forged).unwrap(),
+        true,
+    )
+    .await;
+    assert_eq!(
+        denied,
+        json!({"code":"Forbidden","message":"access denied"})
+    );
 
     for (op, extra, optional) in [
         (

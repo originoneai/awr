@@ -19,6 +19,12 @@ use tokio_postgres::{Row, Transaction};
 /// before structured escalation is required (never auto-passing).
 pub const DEFAULT_REWORK_ROUND_LIMIT: u32 = 2;
 
+pub(crate) const REWORK_DECIDER_ACTIONS: [awr_team::Action; 3] = [
+    awr_team::Action::PlanningApprove,
+    awr_team::Action::AccessManageProject,
+    awr_team::Action::WorkAssign,
+];
+
 /// Valid supervisor decisions for resolving a rework escalation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,13 +92,13 @@ pub fn rework_limit_reached(used: u64, allowed: u64) -> bool {
     }
 }
 
-fn effective_allowed_with_bonus(base_limit: u32, increase_budget_count: i64) -> u64 {
-    let bonus = u64::try_from(increase_budget_count.max(0)).unwrap_or(0);
-    if bonus > 0 {
-        u64::from(base_limit.max(1)).saturating_add(bonus)
-    } else {
-        u64::from(base_limit)
-    }
+// A decision grants the round after the returns it actually reviewed. Older
+// work can already be past today's limit when its first decision is recorded.
+fn allowed_rounds(base: u32, granted_after: Option<i32>) -> u64 {
+    let next = granted_after
+        .and_then(|n| u64::try_from(n).ok())
+        .map_or(0, |n| n + 1);
+    u64::from(base).max(next)
 }
 
 /// What governs one work in one snapshot.
@@ -259,6 +265,25 @@ pub(crate) async fn admission_version(
         .get(0))
 }
 
+async fn contract_hash(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    snapshot: &str,
+    work: &str,
+) -> PgResult<String> {
+    let contract_hash: String = tx
+        .query_opt(
+            "SELECT contract_hash FROM awr_team.work_contracts
+            WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
+            &[&tenant, &project, &snapshot, &work],
+        )
+        .await?
+        .ok_or(PgError::SourceDivergence)?
+        .get(0);
+    Ok(contract_hash)
+}
+
 /// The admission state of `work` in `snapshot`, with the binding a decider must have read. None
 /// when the snapshot declares no governance.
 pub(crate) async fn status(
@@ -271,15 +296,7 @@ pub(crate) async fn status(
     let Some(mut governed) = load(tx, tenant, project, snapshot, work).await? else {
         return Ok(None);
     };
-    let contract_hash: String = tx
-        .query_opt(
-            "SELECT contract_hash FROM awr_team.work_contracts
-            WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
-            &[&tenant, &project, &snapshot, &work],
-        )
-        .await?
-        .ok_or(PgError::SourceDivergence)?
-        .get(0);
+    let contract_hash = contract_hash(tx, tenant, project, snapshot, work).await?;
     let completed: bool = tx
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM awr_team.work_runtime
@@ -310,7 +327,7 @@ pub(crate) async fn status(
             status.diagnostics.push(awr_core::AdmissionDiagnostic {
                 code: REWORK_LIMIT,
                 detail: format!(
-                    "{} returns reached the rework limit of {}. Resolve the open rework escalation or publish a reviewed scope or budget change before continuing.",
+                    "{} returns reached the rework limit of {}. Check work.admission for the decision required from an authorized human supervisor before retrying.",
                     line.used, line.allowed
                 ),
             });
@@ -329,9 +346,36 @@ pub(crate) async fn require_current(
     snapshot: &str,
     work: &str,
 ) -> PgResult<()> {
-    let Some((status, _, _)) = status(tx, tenant, project, snapshot, work).await? else {
-        return Ok(());
-    };
+    let contract_hash =
+        if let Some((status, binding, _)) = status(tx, tenant, project, snapshot, work).await? {
+            if status.governed {
+                return require_governed(&status);
+            }
+            binding.contract_fingerprint
+        } else {
+            contract_hash(tx, tenant, project, snapshot, work).await?
+        };
+    require_ungoverned_rework_within_limit(tx, tenant, project, work, &contract_hash).await
+}
+
+pub(crate) async fn require_for_navigation(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    policy_snapshot: Option<&str>,
+    work: &str,
+    default: &awr_core::BudgetLine,
+) -> PgResult<()> {
+    if let Some(snapshot) = policy_snapshot
+        && let Some((status, _, _)) = status(tx, tenant, project, snapshot, work).await?
+        && status.governed
+    {
+        return require_governed(&status);
+    }
+    require_within_default_limit(default)
+}
+
+fn require_governed(status: &AdmissionStatus) -> PgResult<()> {
     if !status.enforced {
         return Ok(());
     }
@@ -365,16 +409,16 @@ fn effective_base_limit(
     }
 }
 
-async fn increase_budget_resolutions(
+async fn last_extension_round(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,
     work: &str,
     governance_binding: &str,
-) -> PgResult<i64> {
+) -> PgResult<Option<i32>> {
     Ok(tx
         .query_one(
-            "SELECT count(*) FROM awr_team.rework_escalations
+            "SELECT max(rejected_rounds) FROM awr_team.rework_escalations
              WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
                AND governance_binding=$4 AND status='resolved'
                AND chosen_option='increase_budget'",
@@ -405,16 +449,54 @@ async fn returns(
         )
         .await?
         .get(0);
-    let bonus = increase_budget_resolutions(tx, tenant, project, work, key).await?;
+    let extension = last_extension_round(tx, tenant, project, work, key).await?;
     Ok(awr_core::BudgetLine {
         used: used as u64,
-        allowed: effective_allowed_with_bonus(base_limit, bonus),
+        allowed: allowed_rounds(base_limit, extension),
         counted_from: "recorded",
         allowance,
     })
 }
 
-/// Default rework budget tracking for ungoverned work, scoped per contract hash.
+/// Read contract-bound returns and extensions for a whole navigation page at once.
+/// A single review also uses this query with its already verified contract hash.
+pub(crate) async fn default_lines(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    works: &[&str],
+    hashes: &[&str],
+) -> PgResult<BTreeMap<String, awr_core::BudgetLine>> {
+    let rows = tx.query(
+        "SELECT w.work_id,
+            (SELECT count(*) FROM awr_team.review_rounds r
+             WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.work_id=w.work_id
+               AND r.governance_binding IS NULL AND r.contract_hash=w.contract_hash
+               AND EXISTS(SELECT 1 FROM awr_team.review_decisions d WHERE
+                 d.tenant_id=r.tenant_id AND d.project_id=r.project_id AND d.review_round_id=r.id AND d.decision='reject')),
+            (SELECT max(e.rejected_rounds) FROM awr_team.rework_escalations e
+             WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.work_id=w.work_id
+               AND e.governance_binding='contract:' || w.contract_hash
+               AND e.status='resolved' AND e.chosen_option='increase_budget')
+         FROM unnest($3::text[], $4::text[]) w(work_id,contract_hash)",
+        &[&tenant, &project, &works, &hashes],
+    ).await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.get(0),
+                awr_core::BudgetLine {
+                    used: r.get::<_, i64>(1) as u64,
+                    allowed: allowed_rounds(DEFAULT_REWORK_ROUND_LIMIT, r.get(2)),
+                    counted_from: "recorded",
+                    allowance: "default",
+                },
+            )
+        })
+        .collect())
+}
+
 pub(crate) async fn ungoverned_rework_status(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -422,31 +504,13 @@ pub(crate) async fn ungoverned_rework_status(
     work: &str,
     contract_hash: &str,
 ) -> PgResult<(String, awr_core::BudgetLine)> {
-    let key = format!("contract:{contract_hash}");
-    let used: i64 = tx
-        .query_one(
-            "SELECT count(*) FROM awr_team.review_rounds r
-         WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.work_id=$3
-           AND r.governance_binding IS NULL AND r.contract_hash=$4
-           AND EXISTS(SELECT 1 FROM awr_team.review_decisions d WHERE
-            d.tenant_id=r.tenant_id AND d.project_id=r.project_id AND d.review_round_id=r.id AND d.decision='reject')",
-            &[&tenant, &project, &work, &contract_hash],
-        )
+    let line = default_lines(tx, tenant, project, &[work], &[contract_hash])
         .await?
-        .get(0);
-    let bonus = increase_budget_resolutions(tx, tenant, project, work, &key).await?;
-    Ok((
-        key,
-        awr_core::BudgetLine {
-            used: used as u64,
-            allowed: effective_allowed_with_bonus(DEFAULT_REWORK_ROUND_LIMIT, bonus),
-            counted_from: "recorded",
-            allowance: "default",
-        },
-    ))
+        .remove(work)
+        .ok_or(PgError::SourceDivergence)?;
+    Ok((format!("contract:{contract_hash}"), line))
 }
 
-/// Enforce the default rework cap on ungoverned work when no snapshot governance is installed.
 pub(crate) async fn require_ungoverned_rework_within_limit(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -455,11 +519,15 @@ pub(crate) async fn require_ungoverned_rework_within_limit(
     contract_hash: &str,
 ) -> PgResult<()> {
     let (_, line) = ungoverned_rework_status(tx, tenant, project, work, contract_hash).await?;
+    require_within_default_limit(&line)
+}
+
+fn require_within_default_limit(line: &awr_core::BudgetLine) -> PgResult<()> {
     if rework_limit_reached(line.used, line.allowed) {
         return Err(PgError::AdmissionRequired {
             code: REWORK_LIMIT,
             detail: format!(
-                "{} returns reached the default rework limit of {}. Resolve the open rework escalation or update the contract before continuing.",
+                "{} returns reached the default rework limit of {}. Check work.admission for the decision required from an authorized human supervisor before retrying.",
                 line.used, line.allowed
             ),
         });
@@ -467,14 +535,14 @@ pub(crate) async fn require_ungoverned_rework_within_limit(
     Ok(())
 }
 
-fn valid_bounded_id(raw: &str) -> bool {
+pub(crate) fn valid_bounded_id(raw: &str) -> bool {
     !raw.trim().is_empty()
         && raw.len() <= 128
         && raw == raw.trim()
         && !raw.chars().any(char::is_control)
 }
 
-fn valid_bounded_text(raw: &str, max_bytes: usize) -> bool {
+pub(crate) fn valid_bounded_text(raw: &str, max_bytes: usize) -> bool {
     !raw.trim().is_empty()
         && raw.len() <= max_bytes
         && !raw
@@ -658,6 +726,32 @@ pub async fn open_rework_escalation(
     limit: i32,
     dispute_summary: &str,
 ) -> PgResult<ReworkEscalationRecord> {
+    persist_open_escalation(
+        tx,
+        tenant,
+        project,
+        &crate::tx::new_id(),
+        work_id,
+        governance_binding,
+        rejected_rounds,
+        limit,
+        dispute_summary,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_open_escalation(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    escalation_id: &str,
+    work_id: &str,
+    governance_binding: &str,
+    rejected_rounds: i32,
+    limit: i32,
+    dispute_summary: &str,
+) -> PgResult<ReworkEscalationRecord> {
     if !valid_bounded_id(work_id)
         || governance_binding.len() > 256
         || governance_binding.chars().any(char::is_control)
@@ -667,7 +761,6 @@ pub async fn open_rework_escalation(
     {
         return Err(PgError::invalid_command_fields());
     }
-    let escalation_id = crate::tx::new_id();
     let choices = json!(ReworkEscalationOption::ALL);
     let row = tx
         .query_one(
@@ -711,46 +804,22 @@ pub(crate) async fn ensure_rework_escalation_if_capped(
     work_id: &str,
     contract_hash: &str,
 ) -> PgResult<Option<ReworkEscalationRecord>> {
-    if let Some((status, current, governed)) =
-        status(tx, tenant, project, snapshot, work_id).await?
-    {
-        if !status.enforced {
-            return Ok(None);
+    // A policy on another tag does not govern this work. Only covered
+    // work in observation mode keeps a binding without enforcing a cap.
+    let (key, line, governed) = match status(tx, tenant, project, snapshot, work_id).await? {
+        Some((status, current, governed)) if status.governed => {
+            let Some(line) = governed.rework else {
+                return Ok(None);
+            };
+            let key = binding_fingerprint(&current).map_err(|_| PgError::SourceDivergence)?;
+            (key, line, true)
         }
-        let Some(line) = governed.rework else {
-            return Ok(None);
-        };
-        if !rework_limit_reached(line.used, line.allowed) {
-            return Ok(None);
+        _ => {
+            let (key, line) =
+                ungoverned_rework_status(tx, tenant, project, work_id, contract_hash).await?;
+            (key, line, false)
         }
-        let key = binding_fingerprint(&current).map_err(|_| PgError::SourceDivergence)?;
-        let rejected_rounds = i32::try_from(line.used).unwrap_or(i32::MAX);
-        let limit = i32::try_from(line.allowed).unwrap_or(i32::MAX);
-        let summary = synthesize_dispute_summary(
-            tx,
-            tenant,
-            project,
-            work_id,
-            Some(&key),
-            contract_hash,
-            rejected_rounds,
-            limit,
-        )
-        .await?;
-        return open_rework_escalation(
-            tx,
-            tenant,
-            project,
-            work_id,
-            &key,
-            rejected_rounds,
-            limit,
-            &summary,
-        )
-        .await
-        .map(Some);
-    }
-    let (key, line) = ungoverned_rework_status(tx, tenant, project, work_id, contract_hash).await?;
+    };
     if !rework_limit_reached(line.used, line.allowed) {
         return Ok(None);
     }
@@ -761,7 +830,7 @@ pub(crate) async fn ensure_rework_escalation_if_capped(
         tenant,
         project,
         work_id,
-        None,
+        governed.then_some(key.as_str()),
         contract_hash,
         rejected_rounds,
         limit,
@@ -823,9 +892,9 @@ async fn require_escalation_decider(
         assignment_grant,
         business_roles.as_ref(),
     );
-    let authorized = actions.contains(&awr_team::Action::PlanningApprove)
-        || actions.contains(&awr_team::Action::AccessManageProject)
-        || actions.contains(&awr_team::Action::WorkAssign);
+    let authorized = REWORK_DECIDER_ACTIONS
+        .iter()
+        .any(|action| actions.contains(action));
     if !authorized {
         return Err(PgError::Forbidden);
     }
@@ -847,6 +916,30 @@ pub async fn resolve_rework_escalation(
     chosen_option: &str,
     decision_note: &str,
 ) -> PgResult<ReworkEscalationRecord> {
+    resolve_current_rework_escalation(
+        tx,
+        tenant,
+        project,
+        None,
+        escalation_id,
+        actor_id,
+        chosen_option,
+        decision_note,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_current_rework_escalation(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    expected_work: Option<&str>,
+    escalation_id: &str,
+    actor_id: &str,
+    chosen_option: &str,
+    decision_note: &str,
+) -> PgResult<ReworkEscalationRecord> {
     let option = ReworkEscalationOption::parse(chosen_option)?;
     if !valid_bounded_id(escalation_id)
         || !valid_bounded_id(actor_id)
@@ -855,28 +948,61 @@ pub async fn resolve_rework_escalation(
         return Err(PgError::invalid_command_fields());
     }
     require_escalation_decider(tx, tenant, project, actor_id).await?;
-    let existing = tx
+    // Commands supply the authorized work ID. The transaction-level entry
+    // also requires a live project, matching scope and the current open round.
+    let current = tx
         .query_opt(
-            "SELECT status FROM awr_team.rework_escalations
-             WHERE tenant_id=$1 AND project_id=$2 AND escalation_id=$3
-             FOR UPDATE",
-            &[&tenant, &project, &escalation_id],
+            "SELECT COALESCE($4::text, e.work_id), p.active_snapshot_id
+         FROM awr_team.projects p LEFT JOIN awr_team.rework_escalations e
+           ON e.tenant_id=p.tenant_id AND e.project_id=p.id AND e.escalation_id=$3
+         WHERE p.tenant_id=$1 AND p.id=$2 AND p.status='active'
+           AND (($4::text IS NOT NULL AND e.work_id IS NULL) OR
+                (e.status='open' AND ($4::text IS NULL OR e.work_id=$4)))
+         FOR UPDATE OF p",
+            &[&tenant, &project, &escalation_id, &expected_work],
         )
         .await?
-        .ok_or_else(|| PgError::Protocol("rework escalation not found".into()))?;
-    let status: String = existing.get(0);
-    if status != "open" {
+        .ok_or(PgError::PreconditionsChanged)?;
+    let work: String = current.get(0);
+    let snapshot = current
+        .get::<_, Option<String>>(1)
+        .ok_or(PgError::PreconditionsChanged)?;
+    let view = read(tx, tenant, project, &snapshot, &work).await?;
+    let open = view.escalation.ok_or(PgError::PreconditionsChanged)?;
+    if open.escalation_id != escalation_id
+        || !open.choices.iter().any(|choice| choice == option.as_str())
+    {
         return Err(PgError::PreconditionsChanged);
     }
+    if view.data["rework_escalation_basis"] == "recorded_rejections" {
+        // An older rejection may have reached the limit before escalation
+        // records were written. Only the authorized decision materializes it.
+        let stored = persist_open_escalation(
+            tx,
+            tenant,
+            project,
+            escalation_id,
+            &work,
+            &open.governance_binding,
+            open.rejected_rounds,
+            open.rework_limit,
+            &open.dispute_summary,
+        )
+        .await?;
+        if stored.escalation_id != escalation_id {
+            return Err(PgError::PreconditionsChanged);
+        }
+    }
     let row = tx
-        .query_one(
+        .query_opt(
             "UPDATE awr_team.rework_escalations
              SET status='resolved',
                  chosen_option=$4,
                  decision_note=$5,
                  decided_by_actor_id=$6,
                  decided_at=clock_timestamp()
-             WHERE tenant_id=$1 AND project_id=$2 AND escalation_id=$3
+             WHERE tenant_id=$1 AND project_id=$2 AND escalation_id=$3 AND status='open'
+               AND work_id=$7 AND governance_binding=$8
              RETURNING tenant_id, project_id, escalation_id, work_id, governance_binding,
                        rejected_rounds, rework_limit, dispute_summary, choices_json,
                        status, chosen_option, decision_note, decided_by_actor_id",
@@ -887,9 +1013,12 @@ pub async fn resolve_rework_escalation(
                 &option.as_str(),
                 &decision_note,
                 &actor_id,
+                &work,
+                &open.governance_binding,
             ],
         )
-        .await?;
+        .await?
+        .ok_or(PgError::PreconditionsChanged)?;
     decode_escalation_row(&row)
 }
 
@@ -914,51 +1043,163 @@ pub async fn list_rework_escalations(
     rows.iter().map(decode_escalation_row).collect()
 }
 
-/// What a decider reads before deciding: the state of the work, why, and the fingerprint of the
-/// scope that a decision will be checked against.
+/// A missing historical escalation can be addressed by its last rejected
+/// round. Never invent a round or reopen a settled decision on this scope.
+async fn unrecorded_escalation(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+    work: &str,
+    binding: &str,
+    contract_hash: &str,
+    line: &awr_core::BudgetLine,
+) -> PgResult<Option<ReworkEscalationRecord>> {
+    let rejected_rounds = i32::try_from(line.used).map_err(|_| PgError::SourceDivergence)?;
+    let limit = i32::try_from(line.allowed).map_err(|_| PgError::SourceDivergence)?;
+    let governed = (!binding.starts_with("contract:")).then_some(binding);
+    let Some(row) = tx
+        .query_opt(
+            "SELECT r.id FROM awr_team.review_rounds r
+         WHERE r.tenant_id=$1 AND r.project_id=$2 AND r.work_id=$3
+           AND r.governance_binding IS NOT DISTINCT FROM $4 AND r.contract_hash=$5
+           AND r.state='rejected' AND EXISTS (
+             SELECT 1 FROM awr_team.review_decisions d
+             WHERE d.tenant_id=r.tenant_id AND d.project_id=r.project_id
+               AND d.work_id=r.work_id AND d.review_round_id=r.id AND d.decision='reject')
+           AND NOT EXISTS (
+             SELECT 1 FROM awr_team.rework_escalations e
+             WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.work_id=$3
+               AND e.governance_binding=$6 AND (e.status='open' OR e.rejected_rounds >= $7
+                    OR e.chosen_option <> 'increase_budget'))
+         ORDER BY r.round_index DESC LIMIT 1",
+            &[
+                &tenant,
+                &project,
+                &work,
+                &governed,
+                &contract_hash,
+                &binding,
+                &rejected_rounds,
+            ],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let summary = synthesize_dispute_summary(
+        tx,
+        tenant,
+        project,
+        work,
+        governed,
+        contract_hash,
+        rejected_rounds,
+        limit,
+    )
+    .await?;
+    Ok(Some(ReworkEscalationRecord {
+        escalation_id: row.get(0),
+        tenant_id: tenant.into(),
+        project_id: project.into(),
+        work_id: work.into(),
+        governance_binding: binding.into(),
+        rejected_rounds,
+        rework_limit: limit,
+        dispute_summary: summary,
+        choices: ReworkEscalationOption::ALL
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        status: "open".into(),
+        chosen_option: None,
+        decision_note: None,
+        decided_by_actor_id: None,
+    }))
+}
+
+/// The same current binding and exhausted limit gate both disclosure and resolution.
+pub(crate) struct AdmissionRead {
+    pub data: Value,
+    pub escalation: Option<ReworkEscalationRecord>,
+}
+
 pub(crate) async fn read(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,
     snapshot: &str,
     work: &str,
-) -> PgResult<Value> {
-    let Some((status, current, governed)) = status(tx, tenant, project, snapshot, work).await?
-    else {
-        return Ok(
-            serde_json::json!({"governed": false, "basis": "the snapshot declares no governance"}),
-        );
+) -> PgResult<AdmissionRead> {
+    let (mut data, contract_hash, governed_rework) = if let Some((status, current, governed)) =
+        status(tx, tenant, project, snapshot, work).await?
+    {
+        let fingerprint = binding_fingerprint(&current).map_err(|_| PgError::SourceDivergence)?;
+        let history = admission_version(tx, tenant, project, work).await?;
+        let data = json!({
+            "governed": status.governed, "enforced": status.enforced, "state": status.state, "mode": status.mode,
+            "admitted": status.facts.admitted, "independent_review_required": status.independent_review_required,
+            "diagnostics": status.diagnostics, "facts": status.facts, "basis": status.basis,
+            "binding": current, "binding_fingerprint": fingerprint, "admission_version": history.to_string(),
+            "governance_hash": governed.governance_hash,
+            "definition_summary": governed.work.summary,
+        });
+        (
+            data,
+            current.contract_fingerprint,
+            status.governed.then_some((fingerprint, governed.rework)),
+        )
+    } else {
+        let contract_hash = contract_hash(tx, tenant, project, snapshot, work).await?;
+        let data = json!({"governed": false, "basis": "the snapshot declares no governance"});
+        (data, contract_hash, None)
     };
-    let fingerprint = binding_fingerprint(&current).map_err(|_| PgError::SourceDivergence)?;
-    let history = admission_version(tx, tenant, project, work).await?;
-    let mut response = serde_json::json!({
-        "governed": status.governed, "enforced": status.enforced, "state": status.state, "mode": status.mode,
-        "admitted": status.facts.admitted, "independent_review_required": status.independent_review_required,
-        "diagnostics": status.diagnostics, "facts": status.facts, "basis": status.basis,
-        "binding": current, "binding_fingerprint": fingerprint, "admission_version": history.to_string(),
-        "governance_hash": governed.governance_hash,
-        "definition_summary": governed.work.summary,
-    });
-    if let Some(line) = governed.rework {
+    let (fingerprint, rework) = if let Some(binding) = governed_rework {
+        binding
+    } else {
+        let (key, line) =
+            ungoverned_rework_status(tx, tenant, project, work, &contract_hash).await?;
+        (key, Some(line))
+    };
+    data["work_id"] = json!(work);
+    data["contract_hash"] = json!(contract_hash);
+    let mut escalation = None;
+    if let Some(line) = rework {
         let exhausted = rework_limit_reached(line.used, line.allowed);
-        response["rework"] = serde_json::json!({
+        data["rework"] = json!({
             "returns": line.used,
             "allowed": line.allowed,
             "reassessment_required": exhausted,
         });
         if exhausted {
-            response["next_step"] = serde_json::json!(
-                "Review the returns and resolve the open rework escalation or revise the scope or budget through reviewed planning. A retry or another admission of the same scope does not reset the limit."
-            );
-            if let Some(escalation) =
-                open_escalation_for_binding(tx, tenant, project, work, &fingerprint).await?
-            {
-                response["rework_escalation"] =
-                    serde_json::to_value(escalation).map_err(|_| PgError::SourceDivergence)?;
+            escalation = open_escalation_for_binding(tx, tenant, project, work, &fingerprint)
+                .await?
+                .filter(|record| {
+                    u64::try_from(record.rejected_rounds) == Ok(line.used)
+                        && u64::try_from(record.rework_limit) == Ok(line.allowed)
+                });
+            if escalation.is_none() {
+                escalation = unrecorded_escalation(
+                    tx,
+                    tenant,
+                    project,
+                    work,
+                    &fingerprint,
+                    &contract_hash,
+                    &line,
+                )
+                .await?;
+                if escalation.is_some() {
+                    data["rework_escalation_basis"] = json!("recorded_rejections");
+                }
+            }
+            if escalation.is_none() {
+                data["next_step"] = json!(
+                    "Rework is blocked with no open decision. Check the supervisor's decision before revising the plan or stopping work. Retrying does not reset the limit."
+                );
             }
         }
     }
-    Ok(response)
+    Ok(AdmissionRead { data, escalation })
 }
 
 /// The fingerprint of the governed scope a review of `work` covers, or none when the work is not
@@ -1007,13 +1248,13 @@ mod tests {
         assert!(rework_limit_reached(1, 0));
 
         // Increasing budget unlocks one additional round at a time.
-        assert_eq!(effective_allowed_with_bonus(2, 0), 2);
-        assert_eq!(effective_allowed_with_bonus(2, 1), 3);
-        assert!(!rework_limit_reached(2, effective_allowed_with_bonus(2, 1)));
-        assert!(rework_limit_reached(3, effective_allowed_with_bonus(2, 1)));
-        assert_eq!(effective_allowed_with_bonus(0, 1), 2);
-        assert!(!rework_limit_reached(1, effective_allowed_with_bonus(0, 1)));
-        assert!(rework_limit_reached(2, effective_allowed_with_bonus(0, 1)));
+        assert_eq!(allowed_rounds(2, None), 2);
+        for (base, used) in [(2, 2), (0, 1), (2, 3)] {
+            let allowed = allowed_rounds(base, Some(used));
+            assert_eq!(allowed, used as u64 + 1);
+            assert!(!rework_limit_reached(used as u64, allowed));
+            assert!(rework_limit_reached(used as u64 + 1, allowed));
+        }
     }
 
     #[test]
