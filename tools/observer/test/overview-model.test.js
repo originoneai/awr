@@ -148,6 +148,7 @@ async function modelFixture(t, respond = () => undefined, options = {}) {
       return;
     }
     const custom = await respond(query, state);
+    if (custom?.stallUntilDisconnect) return;
     const outcome = custom ?? defaultReply(query, state);
     res.writeHead(outcome.status ?? 200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(outcome.body));
@@ -308,12 +309,16 @@ test('overview-model re-evaluates authoritative staleness on a cache hit and exp
 });
 
 test('overview-model keeps confirmed activity when a later page times out', async (t) => {
-  const { call } = await modelFixture(t, async (query) => {
+  // Only the second page should time out. Let the first use the normal
+  // fixture budget, then withhold the second response until the client aborts.
+  const { call, state } = await modelFixture(t, (query) => {
     if (query.op !== 'audit.development') return undefined;
-    if (query.cursor) { await delay(180); return undefined; }
+    if (query.cursor) return { stallUntilDisconnect: true };
     return { body: activityReply({ revision: '42' }, { cursor: 'activity-page-two', total: 2 }) };
-  }, { readTimeoutMs: 100 });
+  });
   const result = await call();
+  assert.deepEqual(state.calls.filter((q) => q.op === 'audit.development').map((q) => q.cursor),
+    [undefined, 'activity-page-two']);
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.input.tasks.coverage, 'complete');
   assert.equal(result.input.activity.coverage, 'partial');
