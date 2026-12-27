@@ -62,14 +62,14 @@ function renderDialog({
   return { router, onClose, user: userEvent.setup(), ...utils };
 }
 
-function overviewModel(): TeamOverviewModelResponse {
+function overviewModel(project = 'demo', taskTitle = '集成搜索任务'): TeamOverviewModelResponse {
   const empty = { coverage: 'complete', items: [] } as const;
   return {
     ok: true,
-    project: 'demo',
+    project,
     read_at_unix_ms: 1761840000000,
     input: {
-      tasks: { coverage: 'complete', items: [{ id: 'work-one', title: '集成搜索任务', ownerPersonId: 'person-one' }] },
+      tasks: { coverage: 'complete', items: [{ id: 'work-one', title: taskTitle, ownerPersonId: 'person-one' }] },
       dependencies: empty,
       decisions: empty,
       reviewRounds: empty,
@@ -91,7 +91,8 @@ function overviewModel(): TeamOverviewModelResponse {
 function renderSearchApp() {
   const fetchMock = stubFetch({
     '/api/team/projects': DEMO_PROJECTS,
-    '/api/team/overview-model': overviewModel(),
+    '/api/team/overview-model?project=demo': overviewModel(),
+    '/api/team/overview-model?project=docs': overviewModel('docs', '集成文档任务'),
   });
   return { fetchMock, ...renderApp('/projects?scope=demo') };
 }
@@ -250,16 +251,24 @@ describe('search panel in the real shell', () => {
   it('shares the page overview-model reads on open, then closes on Escape and restores focus', async () => {
     const { fetchMock, queryClient, user } = { user: userEvent.setup(), ...renderSearchApp() };
     await screen.findByRole('link', { name: 'Team mainline' });
-    const readsBeforeOpen = fetchMock.mock.calls.filter(([input]) => String(input).includes('/api/team/overview-model')).length;
-    expect(readsBeforeOpen).toBeGreaterThan(0);
+    await waitFor(() => {
+      for (const { key } of DEMO_PROJECTS.projects) {
+        expect(queryClient.getQueryData(['team', 'overview-model', key])).toMatchObject({ project: key });
+      }
+    });
+    const overviewReads = () => fetchMock.mock.calls.map(([input]) => String(input))
+      .filter((url) => url.includes('/api/team/overview-model')).sort();
+    const readsBeforeOpen = overviewReads();
+    expect(readsBeforeOpen).toEqual(['/api/team/overview-model?project=demo', '/api/team/overview-model?project=docs']);
     const trigger = screen.getByRole('button', { name: '搜索' });
     expect(trigger).toHaveProperty('disabled', false);
     await user.click(trigger);
-    expect(fetchMock.mock.calls.filter(([input]) => String(input).includes('/api/team/overview-model'))).toHaveLength(readsBeforeOpen);
+    expect(overviewReads()).toEqual(readsBeforeOpen);
     await waitFor(() => expect(queryClient.getQueryData(['team', 'overview-model', 'demo'])).toEqual(overviewModel()));
     const input = await screen.findByRole('combobox', { name: '搜索' });
     await user.type(input, '集成');
     expect(await screen.findByText('集成搜索任务', { selector: '.sr-tt' })).toBeTruthy();
+    expect(screen.queryByText('集成文档任务', { selector: '.sr-tt' })).toBeNull();
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     await waitFor(() => expect(document.activeElement).toBe(trigger));
