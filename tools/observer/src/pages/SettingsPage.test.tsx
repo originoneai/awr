@@ -101,6 +101,7 @@ function setupSettings(options: SetupOptions = {}) {
     const url = String(input);
     calls.push(url);
     if (options.pending && !url.includes('/api/team/projects')) return new Promise<Response>(() => {});
+    if (url === '/api/team/shell') return json({ ok: true, source: 'demo', perspective: null });
     if (url.includes('/api/team/projects')) return json(options.projects ?? DEMO_PROJECTS);
     if (url.includes('/api/team/directory')) {
       if (options.directoryFailure?.current) return json({ ok: false, error: { code: 'Unavailable', message: 'private synthetic directory failure' } });
