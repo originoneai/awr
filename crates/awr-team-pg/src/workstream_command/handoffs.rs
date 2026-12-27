@@ -18,7 +18,8 @@ pub(super) struct Propose {
     expected_session_version: String,
     handoff_id: String,
     kind: String,
-    to_person_id: String,
+    to_person_id: Option<String>,
+    to_person_name: Option<String>,
     package: Option<HandoffPackage>,
     proposed_successor: Option<ExecutionInstance>,
     proposer_execution_id: Option<String>,
@@ -111,12 +112,25 @@ impl Action {
     pub(super) fn parse(op: &str, args: Value) -> PgResult<Self> {
         let action = match op {
             "handoff.propose" => {
+                // Presence matters: a second selector, even null, is not an alternative.
+                if args.get("to_person_id").is_some() == args.get("to_person_name").is_some() {
+                    return Err(invalid());
+                }
                 let a: Propose = serde_json::from_value(args).map_err(|_| invalid())?;
                 parse_kind(&a.kind)?;
                 if let Some(package) = &a.package {
                     package.validate().map_err(|_| invalid())?;
                 }
-                if !identity(&a.handoff_id) || !identity(&a.to_person_id) {
+                let valid_recipient = match (&a.to_person_id, &a.to_person_name) {
+                    (Some(id), None) => identity(id),
+                    (None, Some(name)) => {
+                        !name.trim().is_empty()
+                            && name.len() <= 512
+                            && !name.chars().any(char::is_control)
+                    }
+                    _ => false,
+                };
+                if !identity(&a.handoff_id) || !valid_recipient {
                     return Err(invalid());
                 }
                 if let Some(f) = &a.proposer_fence {
@@ -349,7 +363,7 @@ pub(super) async fn apply(
                 return Err(PgError::PreconditionsChanged);
             }
             ensure_person(tx, tenant, project, actor_person.as_str()).await?;
-            require_receiver(tx, tenant, project, command, &a.to_person_id).await?;
+            let to_person_id = resolve_receiver(tx, tenant, project, command, &a).await?;
             let fence = live_fence(tx, tenant, project, &command.work_id).await?;
             if a.proposer_fence
                 .as_ref()
@@ -377,7 +391,7 @@ pub(super) async fn apply(
                 handoff_id: a.handoff_id,
                 kind,
                 package,
-                to_person_id: person(&a.to_person_id)?,
+                to_person_id,
                 proposed_successor: a.proposed_successor,
                 proposer_execution_id: latest_execution,
                 proposer_fence: fence,
@@ -772,35 +786,52 @@ async fn auto_expire_open_handoffs(
     Ok(())
 }
 
-async fn require_receiver(
+// Resolve only after checking the predecessor and the checkpoint. Count people,
+// not actors: several eligible agent bindings may refer to the same person.
+async fn resolve_receiver(
     tx: &Transaction<'_>,
     tenant: &str,
     project: &str,
     command: &WorkstreamCommand,
-    person: &str,
-) -> PgResult<()> {
+    proposal: &Propose,
+) -> PgResult<PersonId> {
     let authority = version(&command.expected_authority_version)?;
     let stream = command.workstream_id.to_string();
     let rows = tx
         .query(
-            "SELECT a.id, a.kind, m.role, m.independent_review, m.agent_review,
+            "SELECT p.id, a.kind, m.role, m.independent_review, m.agent_review,
                     m.assignment_grant, m.business_roles
              FROM awr_team.persons p
              JOIN awr_team.project_memberships m
                ON m.tenant_id=p.tenant_id AND m.project_id=p.project_id
              JOIN awr_team.actors a
                ON a.tenant_id=m.tenant_id AND a.id=m.actor_id AND a.status='active'
-             WHERE p.tenant_id=$1 AND p.project_id=$2 AND p.id=$3 AND p.status='active'
+             WHERE p.tenant_id=$1 AND p.project_id=$2 AND p.status='active'
+               AND (p.id=$3 OR p.display_name=$4)
+               AND EXISTS (
+                   SELECT 1 FROM awr_team.workstream_grants g
+                   WHERE g.tenant_id=p.tenant_id AND g.project_id=p.project_id
+                     AND g.workstream_id=$5 AND g.authority_version=$6
+                     AND g.actor_id=a.id AND g.active AND g.can_read AND g.can_write
+               )
                AND (m.actor_id=p.id OR EXISTS(
                    SELECT 1 FROM awr_team.person_agent_bindings b
                    WHERE b.tenant_id=p.tenant_id AND b.project_id=p.project_id
                      AND b.person_id=p.id AND b.agent_id=m.actor_id AND b.status='active'
                ))",
-            &[&tenant, &project, &person],
+            &[
+                &tenant,
+                &project,
+                &proposal.to_person_id,
+                &proposal.to_person_name,
+                &stream,
+                &authority,
+            ],
         )
         .await?;
+    let mut receiver: Option<String> = None;
     for row in rows {
-        let actor_id: String = row.get(0);
+        let id: String = row.get(0);
         let kind: String = row.get(1);
         let role: String = row.get(2);
         let Some(mapped) = crate::workstream_auth::map_membership_role(&role) else {
@@ -825,23 +856,17 @@ async fn require_receiver(
         {
             continue;
         }
-        let has_write_grant: bool = tx
-            .query_one(
-                "SELECT EXISTS(
-                    SELECT 1 FROM awr_team.workstream_grants g
-                    WHERE g.tenant_id=$1 AND g.project_id=$2
-                      AND g.workstream_id=$3 AND g.authority_version=$4
-                      AND g.actor_id=$5 AND g.active AND g.can_read AND g.can_write
-                )",
-                &[&tenant, &project, &stream, &authority, &actor_id],
-            )
-            .await?
-            .get(0);
-        if has_write_grant {
-            return Ok(());
+        if receiver.as_ref().is_some_and(|prior| prior != &id) {
+            // Do not reveal a directory or distinguish ambiguity from ineligibility.
+            return Err(PgError::handoff_recipient_unresolved());
         }
+        receiver = Some(id);
     }
-    Err(PgError::Forbidden)
+    match receiver {
+        Some(id) => person(&id),
+        None if proposal.to_person_name.is_some() => Err(PgError::handoff_recipient_unresolved()),
+        None => Err(PgError::Forbidden),
+    }
 }
 
 async fn live_fence(

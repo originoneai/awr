@@ -594,7 +594,12 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
         }));
     }
     if op == "handoff.propose" {
-        classified.insert("handoff_id".to_owned());
+        classified.extend(["handoff_id", "kind"].map(str::to_owned));
+        sources.push(json!({
+            "fields":["kind","to_person_name","to_person_id"],
+            "source":"the intended transfer and recipient",
+            "rule":"Supply exactly one recipient. Use to_person_name for an exact member name or to_person_id for a known person ID. Do not guess an ID from an agent account. If no unique eligible recipient is confirmed, clarify the recipient before proceeding. The receiver must inspect and accept."
+        }));
         sources.push(json!({
             "fields":["handoff_id"],
             "source_type":"new_request_identity",
@@ -1643,6 +1648,27 @@ mod tests {
 
     #[test]
     fn handoff_and_integration_sources_are_receipt_bound_or_explicitly_unknown() {
+        let proposal = contract("awr_team_command", "handoff.propose");
+        let args = &proposal["schema"]["properties"]["args"];
+        assert_eq!(
+            args["oneOf"],
+            json!([{"required":["to_person_name"]},{"required":["to_person_id"]}])
+        );
+        assert_eq!(
+            args["properties"]["to_person_name"]["x-max-utf8-bytes"],
+            512
+        );
+        assert!(
+            !args["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("to_person_id"))
+        );
+        assert!(
+            proposal["value_sources"]
+                .to_string()
+                .contains("to_person_name")
+        );
         let handoff = contract("awr_team_command", "handoff.accept");
         let handoff_sources = &handoff["value_sources"];
         let handoff_text = handoff_sources.to_string();
