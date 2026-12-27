@@ -21,7 +21,17 @@ function json(payload: unknown) {
   });
 }
 
-function stubWorkPlanWithHistorical(runtimeState = 'in_progress', approved = false, integrationRejected = false) {
+function stubWorkPlanWithHistorical({
+  runtimeState = 'in_progress', review, integrationRejected = false, nextAction, stale, questions,
+}: {
+  runtimeState?: string;
+  review?: 'approved' | 'open' | 'rejected';
+  integrationRejected?: boolean;
+  nextAction?: string;
+  stale?: boolean;
+  questions?: readonly string[];
+} = {}) {
+  const approved = review === 'approved';
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes('/api/team/projects')) {
@@ -45,12 +55,13 @@ function stubWorkPlanWithHistorical(runtimeState = 'in_progress', approved = fal
             items: [
               {
                 id: 'T-101', title: 'Active checkout service', ownerPersonId: 'M-003', projectId: 'P-001',
-                started: true, report: { completed: false, reportedAtUnixMs: NOW - 1000 }, runtimeState,
+                started: true, report: { completed: false, reportedAtUnixMs: NOW - 1000, nextAction, stale }, runtimeState,
                 ...(approved ? {
                   phase: 'ready_for_review',
                   executionHealth: { state: 'waiting', reason: 'structured_wait', needs_attention: true, wait_review_due: true, wait_since_unix_ms: null },
                 } : {}),
                 ...(integrationRejected ? { started: false, integrated: false, integrationRejected, phase: 'blocked' } : {}),
+                ...(questions ? { executionHealth: { state: 'waiting', reason: 'open_wait' } } : {}),
                 ...(runtimeState === 'completed' ? {
                   integrated: true, phase: 'ready_for_review',
                   executionHealth: { state: 'completed', reason: 'recorded_completion', needs_attention: false, wait_review_due: false, wait_since_unix_ms: null },
@@ -59,9 +70,11 @@ function stubWorkPlanWithHistorical(runtimeState = 'in_progress', approved = fal
             ],
           },
           dependencies: { coverage: 'complete', items: [] },
-          decisions: { coverage: 'complete', items: [] },
-          reviewRounds: { coverage: 'complete', items: approved ? [
-            { taskId: 'T-101', roundIndex: 1, state: 'approved', current: true, reviewerRole: 'simulated_member_reviewer' },
+          decisions: { coverage: 'complete', items: (questions ?? []).map((question, index) => ({
+            taskId: 'T-101', id: `question-${index}`, state: 'open', current: true, question,
+          })) },
+          reviewRounds: { coverage: 'complete', items: review ? [
+            { taskId: 'T-101', roundIndex: 1, state: review, current: true, reviewerRole: 'simulated_member_reviewer' },
           ] : [] },
           handoffs: { coverage: 'complete', items: [] },
           approvals: { coverage: 'complete', items: [] },
@@ -106,9 +119,56 @@ afterEach(async () => {
 });
 
 describe('WorkPlanPage recorded outcomes', () => {
+  const diagnostic = 'Check the result on http://localhost:5100/settlement';
+  const detailed = 'Confirm the remaining order quantities and account details with every supplier before dispatch.';
+  const brief = 'Confirm the pickup date';
+
+  it.each([
+    ['open', 'review', diagnostic], ['rejected', 'returned', detailed], ['approved', 'approved', diagnostic],
+    ['open', 'review', 'Start with PORT=5100'], ['open', 'review', '等复核'], ['open', 'review', 'GET /inventory'],
+  ] as const)('shows only the %s review status (%s) for an unsuitable next step (%s)', async (review, status, nextAction) => {
+    stubWorkPlanWithHistorical({ runtimeState: 'claimed', review, nextAction });
+    renderApp('/projects/P-001?tab=plan');
+    const label = status === 'approved' ? i18n.t('acceptance.currentApproval') : i18n.t(`display.taskStatus.${status}.label`);
+    await waitFor(() => expect(screen.getByTestId('plan-status-T-101').textContent).toBe(label));
+    expect(screen.queryByTestId('plan-next-T-101')).toBeNull();
+  });
+
+  it.each(['zh-CN', 'en-US'])('shows the current question after approval in %s', async (language) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    const question = 'Should we send a receipt by mail?';
+    stubWorkPlanWithHistorical({ questions: [question], nextAction: diagnostic, review: 'approved' });
+    renderApp('/projects/P-001?tab=plan');
+    expect((await screen.findByTestId('plan-next-T-101')).textContent).toBe(question);
+  });
+
+  it.each([
+    { questions: [] }, { questions: [diagnostic] }, { questions: ['Send a receipt?', 'Who should receive the invoice?'] },
+  ])('shows the wait without guessing or exposing a question %o', async ({ questions }) => {
+    stubWorkPlanWithHistorical({ questions, nextAction: detailed });
+    renderApp('/projects/P-001?tab=plan');
+    expect((await screen.findByTestId('plan-next-T-101')).textContent).toBe(i18n.t('plan.detail.focus.decision'));
+  });
+
+  it.each([
+    { review: 'open', nextAction: brief, questions: ['Send the invoice today?'] },
+    { review: 'rejected', nextAction: brief }, { nextAction: detailed },
+  ] as const)('keeps usable handoffs and normal progress %o', async (options) => {
+    stubWorkPlanWithHistorical(options);
+    renderApp('/projects/P-001?tab=plan');
+    expect((await screen.findByTestId('plan-next-T-101')).textContent).toBe(options.nextAction);
+  });
+
+  it('never revives a stale handoff when a review is still open', async () => {
+    stubWorkPlanWithHistorical({ review: 'open', nextAction: brief, stale: true });
+    renderApp('/projects/P-001?tab=plan');
+    await waitFor(() => expect(screen.getByTestId('plan-status-T-101').textContent).toBe(i18n.t('display.taskStatus.review.label')));
+    expect(screen.queryByTestId('plan-next-T-101')).toBeNull();
+  });
+
   it.each([['zh-CN', '并入被拒'], ['en-US', 'Integration rejected']])('identifies a rejected merge in %s', async (language, label) => {
     await act(async () => { await i18n.changeLanguage(language); });
-    stubWorkPlanWithHistorical('unclaimed', true, true);
+    stubWorkPlanWithHistorical({ runtimeState: 'unclaimed', review: 'approved', integrationRejected: true });
     renderApp('/projects/P-001?tab=plan');
     await waitFor(() => expect(screen.getByTestId('plan-status-T-101').textContent).toBe(label));
     expect(screen.getByTestId('plan-status-T-101').querySelector('[title]')?.getAttribute('title')).toBe(label);
@@ -120,7 +180,7 @@ describe('WorkPlanPage recorded outcomes', () => {
     ['zh-CN', 'claimed', '这次检查已通过'], ['en-US', 'claimed', 'This review passed'],
   ])('shows only the recorded outcome in %s for %s work', async (language, state, label) => {
     await act(async () => { await i18n.changeLanguage(language); });
-    stubWorkPlanWithHistorical(state, state === 'claimed');
+    stubWorkPlanWithHistorical({ runtimeState: state, review: state === 'claimed' ? 'approved' : undefined });
     renderApp('/projects/P-001?tab=plan');
     await waitFor(() => expect(screen.getByTestId('plan-status-T-101').textContent).toBe(label));
     expect(screen.getByTestId('plan-status-T-101').querySelector('[title]')?.getAttribute('title')).toBe(label);

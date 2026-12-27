@@ -2,7 +2,23 @@ import { describe, expect, it } from 'vitest';
 import { OPERATION_VOCABULARY } from '../../../i18n/human-language';
 import REPORTS from '../../../test-fixtures/work-state/progress-reports-run09.json';
 import { abbreviateIds, readableNarrative, readableSentence } from '../index';
-import { containsDiagnosticContent } from '../readable';
+import { containsDiagnosticContent, readableReviewReason } from '../readable';
+
+describe('review explanations', () => {
+  it('keeps complete restrictions and withholds mixed diagnostics', () => {
+    const note = 'Reject the order if the amount is wrong. Do not ship until both checks pass.';
+    expect(readableReviewReason(note, 'en-US')).toBe(note);
+    expect(readableReviewReason('退回后仍需核对数量，不得先行发货。', 'zh-CN')).toBe('退回后仍需核对数量，不得先行发货。');
+    expect(readableReviewReason('筛选 ?status=pending 后仍有已取消订单。核实前请暂停退款。', 'zh-CN'))
+      .toBe('筛选 状态 pending 后仍有已取消订单。核实前请暂停退款。');
+    for (const detail of [
+      'PATCH /v2/orders', 'GET https://example.org/v2/orders returned HTTP 500', 'EADDRINUSE',
+      'ENOSPC: no space left', 'errno -2 syscall open', 'errno: 99', 'src/billing.ts', 'request_id=internal',
+    ]) {
+      expect(readableReviewReason(note + ' ' + detail, 'en-US')).toBeNull();
+    }
+  });
+});
 
 describe('readableNarrative', () => {
   it('keeps query alternatives, negation and separate result counts in business prose', () => {

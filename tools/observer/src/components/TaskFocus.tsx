@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { readableNarrative, readsAsName } from '../core/observation';
+import { readableReviewReason } from '../core/observation/readable';
 import { waitPartyLabel } from '../core/observation/wait-party';
 import { followUp } from '../core/overview/execution';
 import type { DerivedTaskStatus, DerivedWait, OverviewInput } from '../core/overview';
@@ -27,13 +28,6 @@ export interface TaskFocusFacts {
   loading: boolean;
 }
 
-function cleanReturnText(value: unknown, language: string): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  return readableNarrative(trimmed, language);
-}
-
 function extractFindingText(finding: Record<string, unknown>, language: string): string | null {
   const counterexample = asObject(finding.counterexample);
   for (const candidate of [
@@ -44,7 +38,7 @@ function extractFindingText(finding: Record<string, unknown>, language: string):
     finding.title,
     counterexample?.then,
   ]) {
-    const text = cleanReturnText(candidate, language);
+    const text = readableReviewReason(candidate, language);
     if (text) return text;
   }
   return null;
@@ -58,6 +52,15 @@ export function extractBlockingReturnReason(
 ): string | null {
   const payload = asObject(reviewPayload);
   const review = asObject(payload?.review) ?? payload;
+  const current = snapshot.observation?.collaboration?.review;
+  const submission = asObject(review?.submission);
+  if (current?.current_candidate === false || (current?.state && current.state !== 'rejected')
+    || (review?.state && review.state !== 'rejected')
+    || (submission?.delivery_required !== false && submission?.candidate_current === false)
+    || (current?.id && review && review.round_id !== current.id)
+    || (review && snapshot.work_id && review.work_id !== snapshot.work_id)
+    || asObject(review?.evidence_provenance)?.review_contract_matches_current === false) return null;
+
   const findings = asArray(review?.findings)
     .map(asObject)
     .filter((item): item is Record<string, unknown> => item !== null);
@@ -71,16 +74,11 @@ export function extractBlockingReturnReason(
     return state !== 'resolved' && state !== 'closed' && state !== 'dismissed';
   };
 
-  for (const group of [
-    findings.filter((item) => isBlocking(item) && isOpen(item)),
-    findings.filter((item) => isBlocking(item)),
-    findings.filter((item) => isOpen(item)),
-    findings,
-  ]) {
-    for (let idx = group.length - 1; idx >= 0; idx -= 1) {
-      const text = extractFindingText(group[idx], language);
-      if (text) return text;
-    }
+  for (let idx = findings.length - 1; idx >= 0; idx -= 1) {
+    const finding = findings[idx];
+    if (!isBlocking(finding) || !isOpen(finding)) continue;
+    const text = extractFindingText(finding, language);
+    if (text) return text;
   }
 
   const decisions = asArray(review?.decisions)
@@ -93,12 +91,12 @@ export function extractBlockingReturnReason(
       continue;
     }
     for (const candidate of [decision.reason, decision.summary, decision.comment]) {
-      const text = cleanReturnText(candidate, language);
+      const text = readableReviewReason(candidate, language);
       if (text) return text;
     }
   }
 
-  const snapshotReview = asObject(snapshot.observation?.collaboration?.review);
+  const snapshotReview = asObject(current);
   if (snapshotReview) {
     for (const candidate of [
       snapshotReview.return_reason,
@@ -106,7 +104,7 @@ export function extractBlockingReturnReason(
       snapshotReview.reason,
       snapshotReview.summary,
     ]) {
-      const text = cleanReturnText(candidate, language);
+      const text = readableReviewReason(candidate, language);
       if (text) return text;
     }
   }
@@ -216,7 +214,9 @@ export function TaskFocus({ facts, input, snapshot, project }: {
     : status === 'claimed' ? t('plan.detail.focus.unverified')
     : status === 'stalled' ? t('plan.detail.focus.stalled')
       : t(`display.taskStatus.${status}.label`);
-  const hoistedReturnHeadline = returnReason
+  // Keep longer explanations intact below the status, including any conditions at the end.
+  const hoistedReturnHeadline = returnReason && !primary?.title
+    && !/[\r\n]/.test(returnReason) && Array.from(returnReason).length <= 80
     ? t('plan.detail.focus.returnedWithReason', { reason: returnReason })
     : null;
   const Icon = primary?.wait.kind === 'decision' ? CircleHelpIcon : primary ? ClockIcon : InfoIcon;
@@ -237,19 +237,19 @@ export function TaskFocus({ facts, input, snapshot, project }: {
         </span>
         {pickedUp ? <TaskStatusTag status={status} label={t('display.pickup.label')} meaning={label} /> : null}
         {returned && facts.reviewed?.simulated ? <span>{t('acceptance.simulatedReview')}</span> : null}
-        {returned && primary?.title && !hoistedReturnHeadline ? <span>{label}</span> : null}
+        {returned && primary?.title ? <span>{label}</span> : null}
         {primary?.wait.durationDays != null && primary.wait.durationDays > 0
           ? <span className="task-focus-age">{t('plan.detail.focus.days', { count: primary.wait.durationDays })}</span> : null}
       </div>
       <h2
         className="obs-focus-title"
-        data-testid={!primary?.title && hoistedReturnHeadline ? 'task-focus-return-reason' : undefined}
+        data-testid={hoistedReturnHeadline ? 'task-focus-return-reason' : undefined}
       >
         {primary?.title ?? hoistedReturnHeadline ?? primary?.label ?? label}
       </h2>
       {reviewed?.next ? <p className="task-focus-instruction">{t(`plan.detail.focus.afterReview.${reviewed.next}`)}</p> : null}
-      {primary?.title && hoistedReturnHeadline ? (
-        <p className="task-focus-instruction" data-testid="task-focus-return-reason">{hoistedReturnHeadline}</p>
+      {returnReason && !hoistedReturnHeadline ? (
+        <p className="task-focus-instruction" data-testid="task-focus-return-reason">{returnReason}</p>
       ) : null}
       {primary && rejection ? <p className="task-focus-instruction">{rejection}</p> : null}
       {attention && (primary || returned) ? <p className="task-focus-instruction">{t(`followUp.${attention}`)}</p> : null}

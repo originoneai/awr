@@ -15,6 +15,7 @@ import {
   syncLiveEventsPolling,
   workSnapshotQueryOptions,
 } from '../lib/queries';
+import { extractBlockingReturnReason } from '../components/TaskFocus';
 import { RevocationProvider } from '../lib/revocation';
 import { ScopeProvider } from '../lib/scope';
 import { hasAbnormalLock, resolveTaskStatus, TaskDetailPage } from './TaskDetailPage';
@@ -336,6 +337,30 @@ afterEach(async () => {
   resetLiveEventsState();
   vi.unstubAllGlobals();
   await act(async () => { await i18n.changeLanguage('zh-CN'); });
+});
+
+describe('reasons for the current return', () => {
+  const snapshot = { work_id: 'order', observation: { collaboration: { review: {
+    id: 'latest', state: 'rejected', current_candidate: true,
+  } } } };
+  const review = {
+    work_id: 'order', round_id: 'latest', state: 'rejected',
+    findings: [
+      { state: 'resolved', severity: 'blocking', summary: 'Missing date' },
+      { state: 'open', severity: 'minor', summary: 'Use a shorter label' },
+    ],
+    decisions: [{ decision: 'reject', reason: 'Incorrect charge. Do not issue refunds.' }],
+  };
+  it('does not substitute a minor or resolved finding for the return decision', () => {
+    expect(extractBlockingReturnReason({ review }, snapshot, 'en-US')).toBe(review.decisions[0].reason);
+  });
+  it.each([
+    { work_id: 'other' }, { round_id: 'first' }, { state: 'approved' },
+    { submission: { delivery_required: true, candidate_current: false } },
+    { evidence_provenance: { review_contract_matches_current: false } },
+  ])('withholds a reason from a superseded or unrelated review %o', (change) => {
+    expect(extractBlockingReturnReason({ review: { ...review, ...change } }, snapshot, 'en-US')).toBeNull();
+  });
 });
 
 describe('TaskDetailPage read-only progress and recovery', () => {
@@ -1546,9 +1571,14 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     expect(overviewModelQueryOptions('P-001').refetchInterval).toBe(POLL_INTERVAL_MS);
   });
 
-  it.each(['zh-CN', 'en-US'] as const)(
-    'hoists the latest blocking return reason to the top TaskFocus headline in %s',
-    async (language) => {
+  it.each([
+    ['zh-CN', '取消后仍出现文件', '取消后仍出现文件，已退回修改'],
+    ['en-US', 'File still created after cancellation', 'File still created after cancellation — returned for revision'],
+    ['zh-CN', '订单取消后，系统仍会给商家发出备货通知，导致库存被重复锁定。请分别核实付款前和付款后取消的订单，再确认商家的库存是否已经恢复。在收到商家确认前，请勿重新开放商品销售。', null],
+    ['en-US', 'A cancelled order still sends a notice to the warehouse. Verify both refund routes. Do not reopen sales until the warehouse confirms the count.', null],
+  ] as const)(
+    'keeps a short return headline and preserves the full business condition in %s: %s',
+    async (language, reason, headline) => {
       await act(async () => { await i18n.changeLanguage(language); });
       const workId = 'T-RET-1';
       const model = buildOverviewModel({ workId, title: 'Cancel order export', status: 'running' });
@@ -1626,7 +1656,7 @@ describe('TaskDetailPage read-only progress and recovery', () => {
                       finding_key: 'f-1',
                       severity: 'blocking',
                       state: 'open',
-                      summary: language === 'zh-CN' ? '取消后仍出现文件' : 'File still created after cancellation',
+                      summary: reason,
                     }],
                     decisions: [{
                       decision_id: 'd-1',
@@ -1648,11 +1678,10 @@ describe('TaskDetailPage read-only progress and recovery', () => {
 
       const { container } = renderTaskDetail(`/tasks/${workId}?scope=P-001`);
       const hoisted = await screen.findByTestId('task-focus-return-reason');
-      expect(hoisted.textContent).toBe(
-        language === 'zh-CN'
-          ? '取消后仍出现文件，已退回修改'
-          : 'File still created after cancellation — returned for revision',
-      );
+      const title = screen.getByTestId('task-focus').querySelector('h2');
+      expect(title?.textContent).toBe(headline ?? i18n.t('display.taskStatus.returned.label'));
+      expect(hoisted.textContent).toBe(headline ?? reason);
+      expect(hoisted.tagName).toBe(headline ? 'H2' : 'P');
       expect(container.textContent).not.toContain('round-ret-1');
       expect(container.textContent).not.toContain('T-RET-1');
       expect(findHumanLanguageViolations(container)).toEqual([]);
