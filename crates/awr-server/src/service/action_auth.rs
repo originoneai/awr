@@ -29,6 +29,12 @@ pub fn command_action_name(op: &str) -> Option<&'static str> {
     command_business_action(op).map(Action::as_str)
 }
 
+/// A rework decision has a dedicated human-only check in the command transaction.
+/// Its audit label must survive both a refusal and a successful decision.
+pub(super) fn is_auditable_command(op: &str) -> bool {
+    op == "work.rework.resolve" || command_action_name(op).is_some()
+}
+
 /// Map a Team query op to `work.read` when supported.
 pub fn query_action_name(op: &str) -> Option<&'static str> {
     query_business_action(op).map(Action::as_str)
@@ -152,6 +158,14 @@ mod tests {
         let caps = action_authorization_capabilities();
         assert_eq!(caps["permission_policy_id"], PERMISSION_POLICY_ID);
         assert_eq!(caps["body_cannot_forge_identity"], true);
+    }
+
+    #[test]
+    fn a_rework_decision_keeps_its_audit_label_without_granting_an_action() {
+        assert!(is_auditable_command("work.rework.resolve"));
+        assert!(is_auditable_command("work.rework"));
+        assert!(!is_auditable_command("work.rework.other"));
+        assert_eq!(command_action_name("work.rework.resolve"), None);
     }
 
     #[test]

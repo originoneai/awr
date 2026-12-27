@@ -2134,7 +2134,7 @@ const enUS: Messages = {
     dependency_due: 'Waiting at least a day for a prerequisite. Check its delivery',
     reported_ready: 'A result was reported. Check whether a review is arranged',
     wait_review_due: 'Waiting for at least a day. Check what is missing and who can help',
-    reassessment_required: 'Review returns have exceeded the agreed limit. Revisit the scope with the owner',
+    reassessment_required: 'Revision limit reached. A supervisor needs to decide whether to allow one more revision',
     repeated_return: 'Returned more than once. Check the review comments against the requirements',
     review_returned: 'Returned for revision after review',
     review_opened: 'Submitted for review',

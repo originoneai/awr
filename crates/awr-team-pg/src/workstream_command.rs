@@ -32,6 +32,7 @@ use tokio_postgres::Transaction;
 
 pub(crate) const COMMANDS: &[&str] = &[
     "admission.decide",
+    "work.rework.resolve",
     "lesson.propose",
     "lesson.confirm",
     "lesson.revoke",
@@ -100,6 +101,7 @@ pub(crate) const COMMANDS: &[&str] = &[
 /// declared resource path.
 pub(crate) const FREEZE_BLOCKED_OPS: &[&str] = &[
     "admission.decide",
+    "work.rework.resolve",
     "task.assign",
     "task.accept_assignment",
     "task.claim_available",
@@ -212,6 +214,57 @@ fn collect_command_resources<'a>(
     }
     resources
 }
+
+/// Check the same current contract and freeze targets for advisory reads
+/// and command effects. A command rechecks under the writer lock after replay.
+pub(crate) async fn checked_command_contract(
+    tx: &Transaction<'_>,
+    auth: &ReaderAuthority,
+    stream: Id,
+    work: &str,
+    expected_contract_hash: &str,
+    op: &str,
+    args: &Value,
+) -> PgResult<(awr_team::WorkContract, String)> {
+    let tenant = auth.tenant_id.as_str();
+    let project = auth.access.project_id.as_str();
+    let stored = tx.query_one("SELECT contract_json::text,contract_hash FROM awr_team.work_contracts
+            WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
+            &[&tenant,&project,&auth.snapshot,&work]).await?;
+    let contract_text: String = stored.get(0);
+    let contract: awr_team::WorkContract =
+        serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
+    let contract_hash: String = stored.get(1);
+    if contract.work_id.as_str() != work
+        || contract.hash().map_err(|_| PgError::SourceDivergence)? != contract_hash
+    {
+        return Err(PgError::SourceDivergence);
+    }
+    if contract_hash != expected_contract_hash {
+        return Err(PgError::PreconditionsChanged);
+    }
+    if command_blocked_by_write_freeze(op) {
+        let stream_id_str = stream.to_string();
+        let mut ws_targets = vec![stream_id_str.as_str()];
+        if let Ok(ws_meta) = auth.catalog.get(stream) {
+            if !ws_meta.external_key.is_empty() && ws_meta.external_key != stream_id_str {
+                ws_targets.push(ws_meta.external_key.as_str());
+            }
+        }
+        let resources = collect_command_resources(Some(&contract), args);
+        crate::write_freeze::WriteFreezeStore::check_write_allowed_for_targets(
+            tx,
+            tenant,
+            project,
+            &ws_targets,
+            Some(work),
+            &resources,
+        )
+        .await?;
+    }
+    Ok((contract, contract_hash))
+}
+
 pub(crate) const RECEIPT_PROTOCOL: &str = "awr-team-workstream-command-v1";
 const PROJECT_UPDATE_PROTOCOL: &str = "awr-team-project-update-v1";
 /// Default retention window (7 days) for stored operation and planning receipts.
@@ -370,10 +423,9 @@ impl WorkstreamCommand {
             "decision.request" | "decision.respond" | "decision.cancel" => Ok(Action::Decision(
                 decisions::Action::parse(&self.op, self.args.clone())?,
             )),
-            "admission.decide" => Ok(Action::Admission(admission::Action::parse(
-                &self.op,
-                self.args.clone(),
-            )?)),
+            "admission.decide" | "work.rework.resolve" => Ok(Action::Admission(
+                admission::Action::parse(&self.op, self.args.clone())?,
+            )),
             "task.assign" | "task.accept_assignment" | "task.claim_available" => Ok(
                 Action::Intake(task_intake::Action::parse(&self.op, self.args.clone())?),
             ),
@@ -913,44 +965,17 @@ impl WorkstreamCommandStore {
             &command.op,
             CommandAuthPhase::Effect,
         )?;
-        let stored = tx.query_one("SELECT contract_json::text,contract_hash FROM awr_team.work_contracts
-            WHERE tenant_id=$1 AND project_id=$2 AND snapshot_id=$3 AND scope_id='main' AND work_id=$4",
-            &[&tenant,&project,&auth.snapshot,&command.work_id]).await?;
-        let contract_text: String = stored.get(0);
-        let contract: awr_team::WorkContract =
-            serde_json::from_str(&contract_text).map_err(|_| PgError::SourceDivergence)?;
-        let contract_hash: String = stored.get(1);
-        if contract.work_id.as_str() != command.work_id
-            || contract.hash().map_err(|_| PgError::SourceDivergence)? != contract_hash
-        {
-            return Err(PgError::SourceDivergence);
-        }
-        if contract_hash != command.expected_contract_hash {
-            return Err(PgError::PreconditionsChanged);
-        }
-        // Enforce scoped write freezes inside the write transaction AFTER
-        // idempotent replay so retries of already-committed requests recover
-        // receipts while new progression mutations on frozen projects,
-        // workstreams, work items, or resource paths are denied fail-closed.
-        if command_blocked_by_write_freeze(&command.op) {
-            let stream_id_str = stream.to_string();
-            let mut ws_targets = vec![stream_id_str.as_str()];
-            if let Ok(ws_meta) = auth.catalog.get(stream) {
-                if !ws_meta.external_key.is_empty() && ws_meta.external_key != stream_id_str {
-                    ws_targets.push(ws_meta.external_key.as_str());
-                }
-            }
-            let resources = collect_command_resources(Some(&contract), &command.args);
-            crate::write_freeze::WriteFreezeStore::check_write_allowed_for_targets(
-                &tx,
-                tenant,
-                project,
-                &ws_targets,
-                Some(command.work_id.as_str()),
-                &resources,
-            )
-            .await?;
-        }
+        // An exact replay can recover a receipt even after a later freeze.
+        let (contract, contract_hash) = checked_command_contract(
+            &tx,
+            &auth,
+            stream,
+            &command.work_id,
+            &command.expected_contract_hash,
+            &command.op,
+            &command.args,
+        )
+        .await?;
         if ["task.", "claim.", "execution.", "handoff.", "decision."]
             .iter()
             .any(|prefix| command.op.starts_with(prefix))
@@ -1087,7 +1112,10 @@ impl WorkstreamCommandStore {
         }
         if command.op.starts_with("evidence.")
             || command.op.starts_with("review.")
-            || matches!(command.op.as_str(), "work.rework" | "work.complete")
+            || matches!(
+                command.op.as_str(),
+                "work.rework" | "work.rework.resolve" | "work.complete"
+            )
             || command.op == "delivery.evidence.submit"
         {
             data["review_state_basis"] = json!("at_commit");
@@ -1199,6 +1227,7 @@ async fn record_command_delivery_ops_audit(
         "review.decide" | "review.accept" | "review.return" => {
             ("review.decide", "review", "round_id")
         }
+        "work.rework.resolve" => ("work.rework.resolve", "work", "work_id"),
         "delivery.register_pr" => ("delivery.register_pr", "delivery", "delivery_id"),
         "delivery.observe_pr" => ("delivery.observe_pr", "delivery", "delivery_id"),
         "delivery.release.record" => ("delivery.release.record", "delivery", "release_id"),
@@ -1210,7 +1239,13 @@ async fn record_command_delivery_ops_audit(
     if command.request_id == "inject-ops-audit-abort" {
         return Err(PgError::Protocol("injected ops audit abort".into()));
     }
-    let mut summary = data.clone();
+    let mut summary = if command.op == "work.rework.resolve" {
+        let record = &data["rework_escalation"];
+        json!({"work_id": command.work_id, "escalation_id": record["escalation_id"],
+               "decision": record["chosen_option"]})
+    } else {
+        data.clone()
+    };
     if let Some(obj) = summary.as_object_mut() {
         obj.insert("op".into(), json!(command.op.clone()));
         obj.insert("request_id".into(), json!(command.request_id.clone()));
@@ -1237,7 +1272,7 @@ async fn record_command_delivery_ops_audit(
         audit_action,
         target_kind,
     );
-    audit.target_id = data
+    audit.target_id = summary
         .get(target_id_key)
         .and_then(|v| v.as_str())
         .map(str::to_owned);

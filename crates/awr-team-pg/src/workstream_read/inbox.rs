@@ -71,22 +71,31 @@ pub(super) async fn facts(
         .await?;
     if let Some(r) = round {
         let reviewed_scope: Option<String> = r.get(7);
-        let stale_scope = if r.get::<_, bool>(8) || reviewed_scope.is_some() {
-            match crate::governance::current_binding(tx, tenant, project, &auth.snapshot, work)
-                .await
-            {
-                Ok(current) => current != reviewed_scope,
-                Err(PgError::AdmissionRequired {
-                    code: crate::governance::REWORK_LIMIT,
-                    ..
-                }) => {
-                    data["reassessment_required"] = json!(true);
-                    false
-                }
-                Err(e) => return Err(e),
-            }
+        let binding = if r.get::<_, bool>(8) || reviewed_scope.is_some() {
+            crate::governance::current_binding(tx, tenant, project, &auth.snapshot, work).await
         } else {
-            false
+            Ok(None)
+        };
+        let stale_scope = match binding {
+            Ok(None) => {
+                let (_, line) = crate::governance::ungoverned_rework_status(
+                    tx, tenant, project, work, contract,
+                )
+                .await?;
+                if crate::governance::rework_limit_reached(line.used, line.allowed) {
+                    data["reassessment_required"] = json!(true);
+                }
+                reviewed_scope.is_some()
+            }
+            Ok(current) => current != reviewed_scope,
+            Err(PgError::AdmissionRequired {
+                code: crate::governance::REWORK_LIMIT,
+                ..
+            }) => {
+                data["reassessment_required"] = json!(true);
+                false
+            }
+            Err(e) => return Err(e),
         };
         data["review"] = json!({"id":r.get::<_,String>(0),"state":if stale_scope{"invalidated".to_owned()}else{r.get::<_,String>(1)},
             "bundle_hash":r.get::<_,String>(2),"author_actor_id":r.get::<_,String>(3),
@@ -465,6 +474,9 @@ pub(super) fn condition(
         data,
         enabled && permits(auth, Action::WorkAssign, "task.assign", stream, work),
         enabled
+            && data["collaboration"]["reassessment_required"] == true
+            && rework_decider(auth, stream, work),
+        enabled
             && permits(
                 auth,
                 Action::ClaimManageOwn,
@@ -491,6 +503,7 @@ pub(super) fn condition(
 fn select(
     data: &Value,
     supervisor: bool,
+    rework_decider: bool,
     developer: bool,
     reviewer: bool,
     deliverer: bool,
@@ -550,15 +563,15 @@ fn select(
             "Inspect the original integration request; do not submit another repository effect.",
         )
     } else if !closed
-        && (involved || developer && relation == "pool")
+        && (involved || rework_decider || developer && relation == "pool")
         && c["reassessment_required"] == true
     {
         (
             "reassessment_required",
-            "the agreed number of returns was exceeded",
-            "the current scope has a declared rework limit",
+            "the rework limit has been reached",
+            "recorded returns reached the allowance for the current scope",
             "work.admission",
-            "Review the returns with a maintainer. Reassess the scope or budget through reviewed planning before starting more work.",
+            "Check work.admission for the current decision. Keep rework paused until an authorized human supervisor has reviewed the returns and the limit allows another round.",
         )
     } else if involved
         && !closed
@@ -999,7 +1012,7 @@ mod tests {
     #[test]
     fn only_a_supervisor_is_told_to_attach_the_route() {
         let data = route_available();
-        let supervisor = select(&data, true, false, false, false, true).unwrap();
+        let supervisor = select(&data, true, false, false, false, false, true).unwrap();
         assert_eq!(supervisor["code"], "delivery_configuration");
         assert_eq!(supervisor["action"]["op"], "delivery.routes");
         assert!(
@@ -1009,14 +1022,14 @@ mod tests {
                 .contains("attach it")
         );
         // A role with both authorities is a supervisor first.
-        let both = select(&data, true, false, false, true, true).unwrap();
+        let both = select(&data, true, false, false, false, true, true).unwrap();
         assert_eq!(both["action"]["op"], "delivery.routes");
     }
 
     #[test]
     fn a_deliverer_without_assign_authority_is_pointed_at_a_supervisor() {
         let data = route_available();
-        let deliverer = select(&data, false, false, false, true, true).unwrap();
+        let deliverer = select(&data, false, false, false, false, true, true).unwrap();
         assert_eq!(deliverer["code"], "delivery_configuration");
         assert_eq!(deliverer["action"]["op"], "delivery.neutral.inspect");
         let note = deliverer["action"]["note"].as_str().unwrap();
@@ -1035,7 +1048,7 @@ mod tests {
         data["collaboration"]["review"] =
             json!({"state":"rejected","current_candidate":true,"repeated_return":false});
         let revision = |v: &Value| {
-            let hint = select(v, false, true, false, false, true).unwrap();
+            let hint = select(v, false, false, true, false, false, true).unwrap();
             assert_eq!(hint["action"]["op"], "review.inspect");
             hint["action"]["note"]
                 .as_str()
@@ -1054,7 +1067,7 @@ mod tests {
         data["responsibility"]["current_executor_matches_client"] = json!(false);
         assert!(!revision(&data));
         data["collaboration"]["review"]["state"] = json!("open");
-        let hint = select(&data, false, false, true, false, true).unwrap();
+        let hint = select(&data, false, false, false, true, false, true).unwrap();
         assert!(
             hint["action"]["note"]
                 .as_str()
@@ -1066,7 +1079,7 @@ mod tests {
     #[test]
     fn a_role_with_neither_authority_gets_no_route_guidance() {
         let data = route_available();
-        assert!(select(&data, false, false, false, false, true).is_none());
+        assert!(select(&data, false, false, false, false, false, true).is_none());
     }
 
     #[test]
@@ -1081,10 +1094,10 @@ mod tests {
             "waiting_user": false,
             "collaboration": {}
         });
-        assert!(select(&data, false, false, false, false, true).is_none());
+        assert!(select(&data, false, false, false, false, false, true).is_none());
 
         data["waiting_user"] = json!(true);
-        let hint = select(&data, false, false, false, false, true).unwrap();
+        let hint = select(&data, false, false, false, false, false, true).unwrap();
         assert_eq!(hint["code"], "blocked");
     }
 }

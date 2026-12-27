@@ -138,6 +138,7 @@
   "command_status_query": "command.inspect",
   "commands": [
     "admission.decide",
+    "work.rework.resolve",
     "lesson.propose",
     "lesson.confirm",
     "lesson.revoke",
@@ -365,6 +366,7 @@
     "query": "decisions.list",
     "request_authority": "current_owned_live_claim",
     "response_authority": "selected_current_member_and_owned_session",
+    "response_guidance": "Use decisions.list response_session on the question's work_id. No claim is needed.",
     "version": 1
   },
   "permission_policy_id": "awr-team-mcp-permission-v2",

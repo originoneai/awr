@@ -649,7 +649,7 @@ fn membership_allows_manage(role: &str) -> bool {
 }
 
 /// Map a workstream command op onto a TMCP-010 business action.
-/// Attest/reconcile are special authorities (not template actions).
+/// Special authorities have no single template action.
 pub fn command_business_action(op: &str) -> Option<awr_team::Action> {
     use awr_team::Action::*;
     Some(match op {
@@ -705,7 +705,7 @@ pub fn command_business_action(op: &str) -> Option<awr_team::Action> {
         | "delivery.source.confirm"
         | "delivery.source.abandon" => AccessManageProject,
         "audit.read_project" => AuditReadProject,
-        "execution.attest" | "execution.reconcile" => return None,
+        "execution.attest" | "execution.reconcile" | "work.rework.resolve" => return None,
         _ => return None,
     })
 }
@@ -877,6 +877,8 @@ pub(crate) enum DomainAuthority {
     WriteActive,
     /// Explicit human/system project-management and workstream management scope.
     ManageProject,
+    /// An authorized human deciding a rework escalation on an active stream.
+    ResolveRework,
     /// Trusted executor attestation (system actor + explicit grant).
     Attest,
     /// Operator reconciliation (manage + explicit reconcile grant).
@@ -956,6 +958,7 @@ pub(crate) fn command_authority(op: &str) -> Option<DomainAuthority> {
         | "delivery.source.write"
         | "delivery.source.confirm"
         | "delivery.source.abandon" => DomainAuthority::ManageProject,
+        "work.rework.resolve" => DomainAuthority::ResolveRework,
         "execution.attest" => DomainAuthority::Attest,
         "execution.reconcile" => DomainAuthority::Reconcile,
         _ => return None,
@@ -1001,8 +1004,19 @@ pub(crate) fn authorize_command(
     })?;
     auth.access
         .authorize(&auth.catalog, stream, WorkstreamAction::Read)?;
-    // Template actions for ordinary commands; attest/reconcile stay special-only.
-    if let Some(action) = command_business_action(op) {
+    // A rework decision requires one of the existing supervisor permissions,
+    // attributed to a human even when replaying an earlier receipt.
+    if required == DomainAuthority::ResolveRework {
+        if auth.actor_kind != "human"
+            || !crate::governance::REWORK_DECIDER_ACTIONS
+                .iter()
+                .any(|&action| {
+                    authorize_domain_action(auth, action, Some(stream), Some(work_id)).is_ok()
+                })
+        {
+            return Err(PgError::Forbidden);
+        }
+    } else if let Some(action) = command_business_action(op) {
         authorize_domain_action(auth, action, Some(stream), Some(work_id))?;
     } else if !matches!(
         required,
@@ -1046,7 +1060,7 @@ pub(crate) fn authorize_command(
     match required {
         DomainAuthority::ManageProject => unreachable!("management was checked before replay"),
         DomainAuthority::WritePreserve => Ok(()),
-        DomainAuthority::WriteActive => {
+        DomainAuthority::WriteActive | DomainAuthority::ResolveRework => {
             auth.access
                 .authorize(&auth.catalog, stream, WorkstreamAction::Write)?;
             Ok(())

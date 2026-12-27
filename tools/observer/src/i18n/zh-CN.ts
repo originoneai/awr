@@ -2129,7 +2129,7 @@ const zhCN = {
     dependency_due: '前置任务已等候至少一天，请核对交付情况',
     reported_ready: '已报告成果，请确认是否已安排复核',
     wait_review_due: '已等待至少一天，请确认还缺什么、由谁跟进',
-    reassessment_required: '复核退回次数已超过约定上限，请与负责人重新确认范围',
+    reassessment_required: '修改次数已达上限，需要主管决定是否再改一次',
     repeated_return: '已多次退回，请先核对复核意见和交付要求',
     review_returned: '成果已退回，需按复核意见修改',
     review_opened: '成果已提交复核',

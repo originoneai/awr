@@ -4201,35 +4201,48 @@ impl super::WorkstreamCommandStore {
         chosen_option: &str,
         decision_note: &str,
     ) -> PgResult<crate::governance::ReworkEscalationRecord> {
-        let mut client = self.pool.get().await?;
-        crate::check_schema(&client).await?;
-        let tx = client.transaction().await?;
-        let auth = authenticate_writer(&tx, tenant, project, bearer).await?;
-        if auth.project_status != "active" {
-            return Err(PgError::ProjectNotAvailable);
-        }
-        let record = crate::governance::resolve_rework_escalation(
-            &tx,
-            tenant,
-            project,
-            escalation_id,
-            &auth.actor_id,
-            chosen_option,
-            decision_note,
-        )
-        .await?;
-        crate::tx::emit_event(
-            &tx,
-            tenant,
-            project,
-            &auth.actor_id,
-            &record.work_id,
-            "work.rework_escalation_resolved",
-            json!(&record),
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(record)
+        // This compatibility entry has no caller-supplied work or request ID.
+        // Derive the read set, then let the command recheck it and own all effects.
+        let command = {
+            let mut client = self.pool.get().await?;
+            crate::check_schema(&client).await?;
+            let tx = client.transaction().await?;
+            let auth = crate::workstream_auth::authenticate(&tx, tenant, project, bearer).await?;
+            if auth.actor_kind != "human" {
+                return Err(PgError::Forbidden);
+            }
+            let row = tx
+                .query_opt(
+                    "SELECT e.work_id, c.contract_hash FROM awr_team.rework_escalations e
+                 JOIN awr_team.work_contracts c USING (tenant_id,project_id,work_id)
+                 WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.escalation_id=$3
+                   AND c.snapshot_id=$4 AND c.scope_id='main'",
+                    &[&tenant, &project, &escalation_id, &auth.snapshot],
+                )
+                .await?
+                .ok_or(PgError::Forbidden)?;
+            let work_id: String = row.get(0);
+            let (binding, ownership) = work_binding(&tx, tenant, project, &auth, &work_id).await?;
+            let stream = binding.workstream_id;
+            let authority = auth.catalog.get(stream)?.authority_version;
+            tx.rollback().await?;
+            WorkstreamCommand {
+                protocol_version: 1,
+                op: "work.rework.resolve".into(),
+                request_id: crate::tx::new_id(),
+                work_id,
+                workstream_id: stream,
+                coordinator_epoch: auth.epoch,
+                expected_project_revision: auth.revision.to_string(),
+                expected_authority_version: authority.to_string(),
+                expected_ownership_version: ownership.to_string(),
+                expected_contract_hash: row.get(1),
+                args: json!({"escalation_id": escalation_id, "decision": chosen_option, "note": decision_note}),
+            }
+        };
+        let result = Box::pin(self.execute(tenant, project, bearer, command)).await?;
+        serde_json::from_value(result["receipt"]["data"]["rework_escalation"].clone())
+            .map_err(|_| PgError::SourceDivergence)
     }
 
     /// List rework escalations for `work_id` as an authenticated project member.

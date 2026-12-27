@@ -129,6 +129,7 @@ The service's activity read selects request-audit actions and committed event ty
 | `work.prepare` | All only |
 | `work.recovery` | All only |
 | `work.rework` | Breakdown |
+| `work.rework.resolve` | Decision |
 | `work.search` | All only |
 | `work.snapshot` | All only |
 | `workstreams.list` | All only |

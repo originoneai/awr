@@ -854,6 +854,284 @@ async fn default_two_round_rework_cap_blocks_third_round_opens_escalation_and_re
     assert_eq!(approved3["state"], "approved");
 }
 
+async fn return_revision(admin: &Client, store: &WorkstreamReadStore, index: i64) -> Value {
+    let evidence = submit_evidence(
+        admin,
+        store,
+        &format!("revision-{index}"),
+        index,
+        &format!("evidence-{index}"),
+        format!("draft revision {index}").as_bytes(),
+        None,
+        None,
+    )
+    .await;
+    let opened = run(
+        store,
+        A,
+        &format!("review-{index}"),
+        "review.open",
+        json!({"session_id":"session-a","expected_session_version":"1","evidence_id":evidence}),
+    )
+    .await;
+    assert_eq!(opened["round_index"], index);
+    assert_eq!(opened["state"], "open");
+    if index == 3 {
+        // The supervisor granted another revision. Only a reviewer can accept its evidence.
+        let err = run_err(
+            store,
+            A,
+            "finish-without-review",
+            "work.complete",
+            json!({"session_id":"session-a","expected_session_version":"1",
+                "evidence_id":evidence,"context_complete":true}),
+        )
+        .await;
+        assert!(
+            matches!(err, PgError::FindingsBlock { .. } | PgError::ReviewRequired),
+            "{err:?}"
+        );
+    }
+    let mut finding = blocking_finding(
+        &format!("draft-{index}"),
+        "The pending draft disappears after retry",
+    );
+    if index > 1 {
+        finding["scope"] = json!({"kind":"unresolved","finding_key":format!("draft-{}", index-1)});
+    }
+    let returned = run(
+        store,
+        REVIEWER_TOKEN,
+        &format!("return-{index}"),
+        "review.return",
+        decision_args(&opened["round_id"], json!({"findings":[finding]})),
+    )
+    .await;
+    assert_eq!(returned["state"], "rejected");
+    assert_eq!(returned["reviewer_actor_id"], "reviewer");
+    assert_ne!(returned["reviewer_actor_id"], returned["author_actor_id"]);
+    returned
+}
+
+#[tokio::test]
+async fn scoped_rework_resolution_extends_one_round_and_replays_without_another_grant() {
+    const OP: &str = "work.rework.resolve";
+    for governed in [false, true] {
+        let (_guard, admin, _, store) = if governed {
+            setup_with_specs(files(&candidate("governed_enforce", complete()))).await
+        } else {
+            setup().await
+        };
+        seed_actors(&admin).await;
+        let first = return_revision(&admin, &store, 1).await;
+        assert!(first["rework_escalation"].is_null());
+        let second = return_revision(&admin, &store, 2).await;
+        let admission = admission_read(&store, A, "a").await.unwrap();
+        let open = &admission["rework_escalation"];
+        assert_eq!(open["status"], "open");
+        assert_eq!(
+            open["escalation_id"],
+            second["rework_escalation"]["escalation_id"]
+        );
+        assert_eq!(admission["can_resolve_rework"], true);
+        assert_eq!(admission["rework"]["allowed"], 2);
+        assert_eq!(admission["rework"]["reassessment_required"], true);
+        assert_eq!(
+            admission_read(&store, REVIEWER_TOKEN, "a").await.unwrap()["can_resolve_rework"],
+            false
+        );
+
+        let args = json!({"escalation_id":open["escalation_id"],"decision":"increase_budget",
+            "note":"Allow one revision to persist drafts before retrying."});
+        let commands = store.commands();
+        let request = command(
+            &prepare(&store, A, "a").await,
+            "allow-one",
+            OP,
+            args.clone(),
+        );
+        for token in [REVIEWER_TOKEN, AGENT_TOKEN, RUNNER, READER_TOKEN] {
+            let result = commands
+                .execute(TENANT, PROJECT, token, request.clone())
+                .await;
+            assert!(matches!(result, Err(PgError::Forbidden)), "{result:?}");
+        }
+        let other = command(
+            &prepare(&store, A, "c").await,
+            "wrong-work",
+            OP,
+            args.clone(),
+        );
+        assert!(matches!(
+            commands.execute(TENANT, PROJECT, A, other).await,
+            Err(PgError::PreconditionsChanged)
+        ));
+
+        let granted = commands
+            .execute(TENANT, PROJECT, A, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(granted["replayed"], false);
+        let data = &granted["receipt"]["data"];
+        let resolution = &data["rework_escalation"];
+        assert_eq!(resolution["escalation_id"], open["escalation_id"]);
+        assert_eq!(resolution["status"], "resolved");
+        assert_eq!(resolution["chosen_option"], "increase_budget");
+        assert_eq!(resolution["decision_note"], args["note"]);
+        // The workstream fixture names its human project admin "agent".
+        assert_eq!(resolution["decided_by_actor_id"], "agent");
+        assert_eq!(data["task_complete"], false);
+        assert_eq!(data["rework"]["allowed"], 3);
+        let replay = commands
+            .execute(TENANT, PROJECT, A, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["receipt"], granted["receipt"]);
+        let audit = admin
+            .query_one(
+                "SELECT target_kind, target_id, actor_id, summary_json
+                 FROM awr_team.ops_audit_records
+                 WHERE action='work.rework.resolve' AND request_id=$1",
+                &[&request.request_id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(audit.get::<_, String>(0), "work");
+        assert_eq!(audit.get::<_, String>(1), request.work_id);
+        assert_eq!(audit.get::<_, String>(2), "agent");
+        let summary: Value = audit.get(3);
+        assert_eq!(summary["escalation_id"], open["escalation_id"]);
+        assert_eq!(summary["decision"], "increase_budget");
+        assert!(!summary.to_string().contains(args["note"].as_str().unwrap()));
+        let mut changed = request.clone();
+        changed.args["decision"] = json!("pause_or_cancel");
+        assert!(matches!(
+            commands.execute(TENANT, PROJECT, A, changed).await,
+            Err(PgError::IdempotencyConflict)
+        ));
+        let after = admission_read(&store, A, "a").await.unwrap();
+        assert_eq!(after["rework"]["returns"], 2);
+        assert_eq!(after["rework"]["allowed"], 3);
+        assert_eq!(after["rework"]["reassessment_required"], false);
+        assert!(after["rework_escalation"].is_null());
+
+        run(
+            &store,
+            A,
+            "revise-draft",
+            "work.rework",
+            json!({"session_id":"session-a","expected_session_version":"1",
+                "round_id":second["round_id"],"note":"Persisting drafts before retry"}),
+        )
+        .await;
+        let third = return_revision(&admin, &store, 3).await;
+        let pending = &third["rework_escalation"];
+        assert_eq!(pending["status"], "open");
+        assert_ne!(pending["escalation_id"], open["escalation_id"]);
+        // An exact retry still returns its historical receipt while the new decision is pending.
+        let historical = commands.execute(TENANT, PROJECT, A, request).await.unwrap();
+        assert_eq!(historical["replayed"], true);
+        assert_eq!(historical["receipt"], granted["receipt"]);
+        let stale = run_err(&store, A, "reuse-old-grant", OP, args).await;
+        assert!(matches!(stale, PgError::PreconditionsChanged), "{stale:?}");
+        let latest = admission_read(&store, A, "a").await.unwrap();
+        assert_eq!(
+            latest["rework_escalation"]["escalation_id"],
+            pending["escalation_id"]
+        );
+        assert_eq!(latest["rework"]["returns"], 3);
+        assert_eq!(latest["rework"]["allowed"], 3);
+        assert_eq!(latest["rework"]["reassessment_required"], true);
+        let fourth = run_err(
+            &store,
+            A,
+            "revise-again",
+            "work.rework",
+            json!({"session_id":"session-a","expected_session_version":"1",
+                "round_id":third["round_id"],"note":"Retrying the revised draft"}),
+        )
+        .await;
+        assert!(
+            matches!(
+                fourth,
+                PgError::AdmissionRequired {
+                    code: "rework_budget_exceeded",
+                    ..
+                }
+            ),
+            "{fourth:?}"
+        );
+
+        // Recreate an older task with three actual returns but no stored
+        // escalation history. One decision must allow exactly round four.
+        let removed = admin
+            .execute(
+                "DELETE FROM awr_team.rework_escalations
+                 WHERE tenant_id=$1 AND project_id=$2 AND work_id='a'",
+                &[&TENANT, &PROJECT],
+            )
+            .await
+            .unwrap();
+        assert_eq!(removed, 2);
+        let overdue = admission_read(&store, A, "a").await.unwrap();
+        assert_eq!(overdue["rework"]["returns"], 3);
+        assert_eq!(overdue["rework"]["allowed"], 2);
+        assert_eq!(overdue["rework_escalation_basis"], "recorded_rejections");
+        let extended = run(
+            &store,
+            A,
+            "allow-after-old-returns",
+            OP,
+            json!({"escalation_id":overdue["rework_escalation"]["escalation_id"],
+                "decision":"increase_budget","note":"Check draft recovery once more."}),
+        )
+        .await;
+        assert_eq!(extended["rework"]["allowed"], 4);
+        assert_eq!(extended["rework"]["reassessment_required"], false);
+        let returned = return_revision(&admin, &store, 4).await;
+        assert_eq!(returned["rework_escalation"]["rejected_rounds"], 4);
+        assert_eq!(returned["rework_escalation"]["rework_limit"], 4);
+    }
+}
+
+#[tokio::test]
+async fn rework_resolution_refuses_an_open_escalation_from_a_replaced_scope() {
+    let mut governed = candidate("governed_enforce", complete());
+    let (_guard, admin, db, store) = setup_with_specs(files(&governed)).await;
+    seed_actors(&admin).await;
+    return_revision(&admin, &store, 1).await;
+    return_revision(&admin, &store, 2).await;
+    let original = admission_read(&store, A, "a").await.unwrap();
+    let id = original["rework_escalation"]["escalation_id"]
+        .as_str()
+        .unwrap();
+    governed.works[0].definition.as_mut().unwrap().budget =
+        Some(serde_json::from_value(json!({"rework_cycles":4})).unwrap());
+    publish(&db, Some(&governed)).await.unwrap();
+    let current = admission_read(&store, A, "a").await.unwrap();
+    assert_ne!(
+        current["binding_fingerprint"],
+        original["binding_fingerprint"]
+    );
+    let stale = run_err(
+        &store,
+        A,
+        "outdated-scope",
+        "work.rework.resolve",
+        json!({"escalation_id":id,"decision":"increase_budget","note":"Retry persistence checks"}),
+    )
+    .await;
+    assert!(matches!(stale, PgError::PreconditionsChanged), "{stale:?}");
+    let saved = store
+        .commands()
+        .list_rework_escalations(TENANT, PROJECT, A, "a")
+        .await
+        .unwrap();
+    assert_eq!(saved[0].escalation_id, id);
+    assert_eq!(saved[0].status, "open");
+}
+
 #[tokio::test]
 async fn escalation_resolved_with_pause_or_reduce_scope_never_unlocks_old_scope_or_auto_passes() {
     let governed = candidate("governed_enforce", complete());

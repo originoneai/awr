@@ -788,7 +788,7 @@ pub(crate) async fn dispatch_authorized(
             q.work_id.clone(),
         ),
         Request::Command(c) => (
-            if command_action_name(&c.op).is_some() {
+            if action_auth::is_auditable_command(&c.op) {
                 c.op.clone()
             } else {
                 "invalid.command".into()
@@ -1705,7 +1705,7 @@ fn public_error(error: PgError) -> (StatusCode, Value) {
                 "code":"AdmissionRequired","reason":"rework_budget_exceeded",
                 "message":"This work needs a decision on further rework.",
                 "detail":detail,
-                "next_step":"Read work.admission and review.inspect. Ask a maintainer to reassess the scope and budget through reviewed planning. Keep open findings and evidence. Recovery and checkpoints remain available."
+                "next_step":"Read work.admission and review.inspect. If a decision is open, ask an authorized human supervisor to decide whether to allow one more revision using work.rework.resolve. Keep open findings and evidence. A scope change requires reviewed planning. Recovery and checkpoints remain available."
             }),
         ),
         PgError::AdmissionRequired { code, detail } => (
@@ -2190,6 +2190,11 @@ mod retryable_tests {
             let (status, body) = public_error(result.unwrap_err());
             assert_eq!(status, StatusCode::CONFLICT);
             assert!(body["next_step"].as_str().unwrap().contains(step));
+            if body["reason"] == "rework_budget_exceeded" {
+                let guidance = body["next_step"].as_str().unwrap();
+                assert!(guidance.contains("work.rework.resolve"));
+                assert!(guidance.contains("authorized human"));
+            }
         }
     }
 

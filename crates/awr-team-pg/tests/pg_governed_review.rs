@@ -973,6 +973,202 @@ async fn returning_again_requires_a_current_in_scope_finding() {
 }
 
 #[tokio::test]
+async fn default_rework_follows_the_work_even_with_a_partial_tag_policy() {
+    for case in ["no-policy", "outside-tags", "covered-observation"] {
+        let observing = case == "covered-observation";
+        let (_guard, admin, _, store) = if case == "no-policy" {
+            setup().await
+        } else {
+            let mut policy = candidate(
+                if observing {
+                    "legacy_observe"
+                } else {
+                    "governed_enforce"
+                },
+                complete(),
+            );
+            policy.policy.scope = Some(awr_core::AdmissionScope::Tags(vec!["billing".into()]));
+            policy.works[0].tags = vec![if observing { "billing" } else { "drafts" }.into()];
+            policy.works[0].definition.as_mut().unwrap().budget =
+                Some(serde_json::from_value(json!({"rework_cycles":0})).unwrap());
+            setup_with_specs(files(&policy)).await
+        };
+        seed_review_actors(&admin).await;
+        admin.execute("UPDATE awr_team.project_memberships SET assignment_grant=true WHERE actor_id='agent'", &[]).await.unwrap();
+        let ev = submitted(&admin, &store, "exec-draft", "ev-draft", b"draft").await;
+        let first = open_round(&store, "open-draft", &ev).await;
+        assert_eq!(first["governance_binding"].is_string(), observing);
+        let one = run(
+            &store,
+            REVIEWER_TOKEN,
+            "return-draft",
+            "review.return",
+            decision_args(
+                &first["round_id"],
+                json!({"findings":[blocking_finding("F1")]}),
+            ),
+        )
+        .await;
+        assert!(one["rework_escalation"].is_null());
+        let second = open_round(&store, "check-draft", &ev).await;
+        let mut repeated = blocking_finding("F2");
+        repeated["scope"] = json!({"kind":"unresolved","finding_key":"F1"});
+        let two = run(
+            &store,
+            REVIEWER_TOKEN,
+            "return-draft-again",
+            "review.return",
+            decision_args(&second["round_id"], json!({"findings":[repeated]})),
+        )
+        .await;
+        let read = admission_read(&store, A, "a").await.unwrap();
+        assert_eq!(read["governed"], observing);
+        if observing {
+            assert!(two["rework_escalation"].is_null());
+            assert!(read["rework"].is_null());
+            assert_eq!(
+                open_round(&store, "observe-again", &ev).await["round_index"],
+                3
+            );
+            continue;
+        }
+        let open = &read["rework_escalation"];
+        assert_eq!(open["status"], "open");
+        assert_eq!(open, &two["rework_escalation"]);
+        assert_eq!(
+            open["governance_binding"],
+            format!("contract:{}", read["contract_hash"].as_str().unwrap())
+        );
+        assert_eq!(
+            read["rework"],
+            json!({"returns":2,"allowed":2,"reassessment_required":true})
+        );
+        let prepared = prepare(&store, A, "a").await;
+        assert_eq!(
+            prepared["data"]["guidance"]["action"]["op"],
+            "work.admission"
+        );
+        for (op, field, expected) in [
+            ("work.inbox", "event_kind", "reassessment_required"),
+            ("work.next", "suggested_action", "waiting_admission"),
+        ] {
+            let page = store.query(TENANT, PROJECT, A, query(op)).await.unwrap();
+            let item = page["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["work_id"] == "a")
+                .unwrap();
+            assert_eq!(item[field], expected, "{case}: {item}");
+            assert_eq!(item["next_query"]["op"], "work.admission");
+        }
+        for (op, args) in [
+            (
+                "task.assign",
+                json!({"assignee_person_id":"reviewer","expected_responsibility_version":
+                prepared["data"]["responsibility"]["version"].as_str().unwrap_or("0")}),
+            ),
+            (
+                "execution.prepare",
+                json!({"session_id":"session-a","expected_session_version":"1",
+                "claim_id":"claim-a","expected_fence":"1","expected_lease_version":"1",
+                "expected_work_version":"1","input_digest":INPUT,"declared_scope":["src/api"]}),
+            ),
+            (
+                "review.open",
+                json!({"session_id":"session-a","expected_session_version":"1","evidence_id":ev}),
+            ),
+        ] {
+            let err = run_err(&store, A, "held", op, args).await;
+            assert!(
+                matches!(
+                    err,
+                    PgError::AdmissionRequired {
+                        code: "rework_budget_exceeded",
+                        ..
+                    }
+                ),
+                "{case} {op}: {err:?}"
+            );
+        }
+
+        // Recreate a historical gap in the isolated fixture. Reading and a stale
+        // decision cannot write an escalation. An authorized decision can.
+        let old_id = open["escalation_id"].as_str().unwrap();
+        assert_eq!(
+            admin
+                .execute(
+                    "DELETE FROM awr_team.rework_escalations WHERE escalation_id=$1",
+                    &[&old_id]
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let pending = admission_read(&store, A, "a").await.unwrap();
+        assert_eq!(pending["rework_escalation_basis"], "recorded_rejections");
+        assert_eq!(
+            pending["rework_escalation"]["escalation_id"],
+            second["round_id"]
+        );
+        let decision = if case == "outside-tags" {
+            "increase_budget"
+        } else {
+            "reduce_scope"
+        };
+        let mut args = json!({"escalation_id":old_id, "decision":decision, "note":"Keep the draft available offline."});
+        let stale = run_err(
+            &store,
+            A,
+            "stale-draft",
+            "work.rework.resolve",
+            args.clone(),
+        )
+        .await;
+        assert!(matches!(stale, PgError::PreconditionsChanged));
+        args["escalation_id"] = second["round_id"].clone();
+        let denied = run_err(
+            &store,
+            REVIEWER_TOKEN,
+            "denied-draft",
+            "work.rework.resolve",
+            args.clone(),
+        )
+        .await;
+        assert!(matches!(denied, PgError::Forbidden));
+        assert!(
+            store
+                .commands()
+                .list_rework_escalations(TENANT, PROJECT, A, "a")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let resolved = run(&store, A, "fix-draft", "work.rework.resolve", args.clone()).await;
+        assert_eq!(resolved["rework_escalation"]["status"], "resolved");
+        assert_eq!(
+            resolved["rework_escalation"]["escalation_id"],
+            second["round_id"]
+        );
+        let after = admission_read(&store, A, "a").await.unwrap();
+        assert!(after["rework_escalation"].is_null());
+        assert_eq!(after["can_resolve_rework"], false);
+        assert_eq!(
+            after["rework"]["reassessment_required"],
+            decision == "reduce_scope"
+        );
+        let repeated = run_err(&store, A, "duplicate-draft", "work.rework.resolve", args).await;
+        assert!(matches!(repeated, PgError::PreconditionsChanged));
+        if decision == "increase_budget" {
+            assert_eq!(
+                open_round(&store, "resume-draft", &ev).await["round_index"],
+                3
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_declared_rework_limit_holds_new_rounds_until_reviewed_replanning() {
     let mut governed = candidate("governed_enforce", complete());
     governed.works[0].definition.as_mut().unwrap().budget =

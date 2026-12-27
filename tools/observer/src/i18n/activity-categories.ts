@@ -138,6 +138,7 @@ export const ACTIVITY_CATEGORY_ROWS: readonly ActivityCategoryRow[] = [
   { action: 'work.prepare', category: null },
   { action: 'work.recovery', category: null },
   { action: 'work.rework', category: 'breakdown' },
+  { action: 'work.rework.resolve', category: 'decision' },
   { action: 'work.search', category: null },
   { action: 'work.snapshot', category: null },
   { action: 'workstreams.list', category: null },
