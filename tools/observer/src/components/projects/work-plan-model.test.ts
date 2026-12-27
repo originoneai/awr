@@ -450,6 +450,94 @@ describe('deriveWorkPlan', () => {
     }
   });
 
+  it.each([false, true])('shows a simulated review without claiming completion (stale: %s)', (stale) => {
+    const { task, model, summary, report, plan } = structuredWaitFixture('reviewing');
+    Object.assign(report, { stale });
+    summary.report.value.stale = stale;
+    Object.assign(task.executionHealth, { needs_attention: true, wait_review_due: true });
+    for (const restricted of [true, false]) {
+      if (!restricted) {
+        model.input.activity = { coverage: 'complete', items: [] };
+        model.freshness.authoritative = { status: 'measured', at_unix_ms: NOW };
+      }
+      const result = plan();
+      expect(result.allTasks[0]).toMatchObject({
+        outcome: 'approved', simulatedReview: true, attention: null, nextStep: null,
+      });
+      expect(result.filters.open.count).toBe(1);
+      expect(result.filters.done.count).toBe(0);
+      expect(result.visibleGroups[0].counts).toMatchObject({ inProgress: 1, verified: 0, reported: 0 });
+      expect(result.coverage.hasUnknownStatus).toBe(false);
+      expect(result.filters.claimed.items).toEqual([]);
+      expect(result.derived?.tasks[0].verification.independentReviewApproved).not.toBe(true);
+    }
+  });
+
+  it.each(['approved', 'rejected'])('keeps the %s decision apart from the reviewer’s own progress', (state) => {
+    const { plan, task, round, summary, report } = structuredWaitFixture('reviewing');
+    Object.assign(round, { state, reviewerActorId: 'reviewer' });
+    Object.assign(task, { lastCheckpointAtUnixMs: NOW - 100 });
+    Object.assign(summary.report.value, { origin: { actor_id: 'reviewer' } });
+    report.reportedAtUnixMs = summary.report.as_of_unix_ms = NOW - 10;
+    report.nextAction = 'Check the other submissions';
+    const row = () => plan().allTasks[0];
+    expect(row()).toMatchObject({ nextStep: null, attention: null, simulatedReview: true });
+    if (state === 'approved') expect(row().outcome).toBe('approved');
+    else expect(row().status).toBe('returned');
+    Object.assign(summary.report.value, { origin: { actor_id: 'author' } });
+    Object.assign(task, { lastCheckpointAtUnixMs: report.reportedAtUnixMs });
+    report.nextAction = 'Arrange shipping';
+    expect(row().nextStep).toBe(report.nextAction);
+  });
+
+  it.each(['ready_for_review', 'reviewing'])('retires only the superseded submission after a return (%s)', (phase) => {
+    const { task, round, summary, report, plan } = structuredWaitFixture(phase);
+    round.state = 'rejected';
+    Object.assign(task.executionHealth, { needs_attention: true, wait_review_due: true });
+    const row = () => plan().allTasks[0];
+    expect(row()).toMatchObject({
+      status: 'returned', highlighted: true, outcome: null, nextStep: null, attention: null,
+    });
+    Object.assign(task.executionHealth, { wait_since_unix_ms: NOW - 25 });
+    expect(row().attention).toBe('wait_review_due');
+    Object.assign(task.executionHealth, { needs_attention: false, wait_review_due: false });
+    report.reportedAtUnixMs = summary.report.as_of_unix_ms = NOW - 50;
+    report.nextAction = 'Check the revised export';
+    expect(row().nextStep).toBe(report.nextAction);
+    task.phase = summary.phase.value = 'reworking';
+    expect(row().nextStep).toBe(report.nextAction);
+  });
+
+  it('withholds a return when the latest round is restricted or ambiguous', () => {
+    const { model, round, report, plan } = structuredWaitFixture('reviewing');
+    round.state = 'rejected';
+    model.input.reviewRounds = { coverage: 'partial', reason: 'permission-restricted', items: [round] };
+    const inspect = () => expect(plan().allTasks[0]).toMatchObject({
+      status: 'unknown', highlighted: false, outcome: null, nextStep: report.nextAction,
+    });
+    inspect();
+    for (const later of [{ ...round }, { ...round, current: false, roundIndex: 3 }]) {
+      model.input.reviewRounds = { coverage: 'complete', items: [round, later] };
+      inspect();
+    }
+  });
+
+  it('does not resurrect a superseded review or erase a later handoff', () => {
+    const { model, task, round, report, summary, plan } = structuredWaitFixture('reviewing');
+    const row = () => plan().allTasks[0];
+    for (const later of [
+      { current: false }, { current: null }, { state: 'invalidated' }, { state: 'open' }, { roundIndex: 2 },
+    ]) {
+      model.input.reviewRounds = { coverage: 'complete', items: [round, { ...round, roundIndex: 3, ...later }] };
+      expect(row()).toMatchObject({ outcome: null, nextStep: report.nextAction });
+    }
+    model.input.reviewRounds = { coverage: 'complete', items: [round] };
+    task.phase = summary.phase.value = 'reworking';
+    Object.assign(task.executionHealth, { state: 'progressing', reason: 'recent_progress_report' });
+    report.reportedAtUnixMs = summary.report.as_of_unix_ms = NOW - 10;
+    expect(row().nextStep).toBe(report.nextAction);
+  });
+
   it.each(['new wait', 'decision', 'dependency', 'external'])('preserves a separate %s after approval', (kind) => {
     const { task, plan, model, summary, report } = structuredWaitFixture('ready_for_review');
     Object.assign(task.executionHealth, { needs_attention: true, wait_review_due: true });
@@ -501,7 +589,7 @@ describe('deriveWorkPlan', () => {
     }
   });
 
-  it.each(['waiting_dependency', 'ready_for_review'])('keeps the instruction if ordering is uncertain (%s)', (phase) => {
+  it.each(['waiting_dependency', 'ready_for_review', 'reviewing'])('keeps the instruction if ordering is uncertain (%s)', (phase) => {
     const { model, round, plan, summary, report } = structuredWaitFixture(phase);
     const next = () => plan().allTasks[0].nextStep;
     for (const decidedAtUnixMs of [null, NOW - 200, NOW - 100, NOW + 1]) {

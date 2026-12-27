@@ -16,6 +16,7 @@ import { extractFeedbackDimensions } from '../core/observation/feedback-diagnost
 import { readsAsName } from '../core/observation/owner';
 import { deriveOverview, OVERVIEW_PARTS, type DerivedTask, type DerivedTaskStatus } from '../core/overview';
 import { awaitingIntegrationRepair, awaitingProgressReport, pickedUpWithoutProgress, waitingAfterRelease } from '../core/overview/execution';
+import { isReviewPhase, latestCurrentReview } from '../core/overview/review';
 import { isAuthError } from '../lib/api';
 import { isUsableInboxModel } from '../lib/inbox-model';
 import { asObject, at } from '../lib/json';
@@ -387,59 +388,63 @@ function confirmedScopedStatus(
   return status === 'running' || status === 'waiting' ? status : null;
 }
 
-// A ready-for-review checkpoint belongs to the executor. Only a decision on
-// that version can supersede its request, never a newer participant's prose.
+// A current review belongs to a version, not to an executor's lease. The
+// review can outlast the lease or the report that asked for it.
 function reviewedVersion(
-  { task, obs, health, model, snapshot }: NonNullable<ReturnType<typeof matchingTaskRead>>,
-): TaskFocusFacts['reviewed'] {
+  { task, obs, model, snapshot }: NonNullable<ReturnType<typeof matchingTaskRead>>,
+): (NonNullable<TaskFocusFacts['reviewed']> & { decidedAtUnixMs: number | null }) | null {
   const collaboration = obs.collaboration;
   const review = collaboration?.review;
   const candidate = collaboration?.candidate;
   const facts = obs.five_facts;
   const approval = facts?.approved;
-  const index = approval?.round_index;
   const evidence = snapshot.result.data.acceptance_evidence;
-  if (task.phase !== 'ready_for_review' || obs.progress?.phase !== task.phase
-    || (obs.progress.reported_contract_hash != null && obs.progress.reported_contract_hash !== task.contractHash)
-    || task.report?.completed !== false || task.report.stale || task.runtimeState !== 'claimed'
-    || !['structured_wait', 'reported_ready'].includes(health.reason ?? '') || health.needs_attention
-    || task.externalWait !== null || obs.structured_waits?.items?.length || at(obs, ['waiting_user']) !== false
-    || at(obs, ['dependencies_ready_advisory']) === false || obs.runtime?.selected_completion_id
+  if (!task.id || task.runtimeState !== 'claimed' || obs.runtime?.selected_completion_id
+    || (obs.progress?.reported_contract_hash != null && obs.progress.reported_contract_hash !== task.contractHash)
+    || obs.claim?.epoch_matches_current === false || at(obs.runtime, ['recovery_blocked']) === true
+    || at(obs.execution, ['recovery_blocked']) === true
     || task.integrationRejected || collaboration?.integration?.state === 'rejected'
     || collaboration?.integration?.target_changed) return null;
 
+  const round = latestCurrentReview(model.input.reviewRounds, task.id);
   if (collaboration?.facts_truncated !== false || candidate?.current !== true || !candidate.digest
-    || review?.state !== 'approved' || !review.id
+    || !review?.id || !round || round.id !== review.id || round.state !== review.state
     || review.current_candidate !== true || review.candidate_digest !== candidate.digest
     || !facts || facts.work_id !== task.id || facts.contract_hash !== task.contractHash
-    || facts.verified?.status !== 'satisfied' || facts.post_delivery_risk?.has_risk
+    || facts.post_delivery_risk?.has_risk
     || facts.post_delivery_risk?.invalidated_review_round_ids?.includes(review.id)
-    || !approval || approval.round_id !== review.id || index == null || !Number.isSafeInteger(index) || index < 1
+    || !approval || approval.round_id !== review.id || approval.round_index !== round.roundIndex
+    || (round.reviewerActorId && approval.reviewer_actor_id && round.reviewerActorId !== approval.reviewer_actor_id)
     || (evidence && (evidence.facts_truncated || !evidence.candidate_current || !evidence.review_current_candidate
-      || evidence.review_state !== 'approved' || evidence.candidate_digest !== candidate.digest))) return null;
+      || evidence.review_state !== review.state || evidence.candidate_digest !== candidate.digest))) return null;
 
-  const rounds = model.input.reviewRounds;
-  if (rounds.coverage !== 'complete') return null;
-  const latest = rounds.items.filter((round) => round.taskId === task.id
-    && (round.roundIndex == null || !Number.isSafeInteger(round.roundIndex) || round.roundIndex >= index));
-  const round = latest[0];
-  if (latest.length !== 1 || round.id !== review.id || round.roundIndex !== index
-    || round.current !== true || round.state !== 'approved') return null;
-
-  const simulated = approval.status === 'simulated_only';
+  const simulated = round.reviewerRole === 'simulated_member_reviewer';
   if (!round.reviewerRole || !approval.independence_kind || !approval.approval_basis
-    || (!simulated && approval.status !== 'satisfied')
     || simulated !== (approval.independence_kind === 'simulated_member_independent')
-    || simulated !== (approval.approval_basis === 'simulated_member_independent_review')
-    || simulated !== (round.reviewerRole === 'simulated_member_reviewer')) return null;
+    || simulated !== (approval.approval_basis === 'simulated_member_independent_review')) return null;
+  const decidedAtUnixMs = round.decidedAtUnixMs ?? null;
+  if (review.state === 'rejected') {
+    return approval.status === 'missing' ? { state: 'rejected', simulated, decidedAtUnixMs } : null;
+  }
+  if (review.state !== 'approved' || approval.status !== (simulated ? 'simulated_only' : 'satisfied')
+    || facts.verified?.status !== 'satisfied') return null;
   const missing = facts.missing_required_stages;
   if (!Array.isArray(missing) || missing.some((stage) => !['approved', 'merged', 'released_or_delivered'].includes(stage))) return null;
-  const result = { simulated, decidedAtUnixMs: round.decidedAtUnixMs ?? null };
+  const result = { state: 'approved' as const, simulated, decidedAtUnixMs };
   const merge = facts.merged?.status === 'pending' && missing.includes('merged');
   if (missing.includes('approved')) return simulated ? { ...result, next: merge ? 'approvalAndMerge' : 'approval' } : null;
   if (merge) return { ...result, next: 'merge' };
   return facts.released_or_delivered?.status === 'pending' && missing.includes('released_or_delivered')
-    ? { ...result, next: 'delivery' } : null;
+    ? { ...result, next: 'delivery' } : result;
+}
+
+// A later wait can take priority in the headline while the decision still
+// retires the earlier submission request.
+function showApproval({ task, obs, health }: NonNullable<ReturnType<typeof matchingTaskRead>>) {
+  return isReviewPhase(task.phase) && health.state === 'waiting'
+    && ['structured_wait', 'reported_ready'].includes(health.reason ?? '') && !health.needs_attention
+    && task.externalWait === null && at(obs, ['waiting_user']) === false
+    && at(obs, ['dependencies_ready_advisory']) !== false;
 }
 
 export function TaskDetailPage() {
@@ -558,17 +563,19 @@ export function TaskDetailPage() {
     stalledAfterDays: overviewModel.data?.input?.options?.stalledAfterDays ?? 1,
   });
   const abnormalLock = hasAbnormalLock(snapshotData, derivedStatus);
-  const scoped = !conflict && !abnormalLock && matchedWork && overview.isSuccess
+  const matched = !conflict && matchedWork && overview.isSuccess
     && overviewModel.isSuccess && snapshot.isSuccess && dimensions.callerVisibility === 'visible'
     ? matchingTaskRead(project, matchedWork, overview.data, overviewModel.data, snapshot.data)
     : null;
+  const scoped = abnormalLock ? null : matched;
   const restricted = !aligned && current?.status === 'not_measured';
   const confirmed = scoped && dimensions.clientCapability !== 'unsupported'
     && (scoped.unstarted || scoped.task.phase === 'ready_for_review'
       || (restricted && (sessionActive || scoped.task.runtimeState === 'unclaimed')))
     ? confirmedScopedStatus(scoped, derivedTask) : null;
   const scopedStatus = restricted ? confirmed : null;
-  const reviewed = scoped && confirmed === 'waiting' ? reviewedVersion(scoped) : null;
+  const decision = matched ? reviewedVersion(matched) : null;
+  const reviewed = matched && decision?.state === 'approved' && !showApproval(matched) ? null : decision;
   const review = observation?.collaboration?.review;
   // The latest report may still ask for a review which has already passed.
   const pendingReview = ['review', 'returned'].includes(derivedStatus)
@@ -755,13 +762,15 @@ export function TaskDetailPage() {
               work={matchedWork}
               overview={aligned && overviewModel.isSuccess ? overviewModel.data.input : undefined}
               focus={{
-                status: scopedStatus === 'pickup' ? 'unknown' : scopedStatus ?? derivedStatus,
+                status: reviewed?.state === 'rejected' ? 'returned'
+                  : scopedStatus === 'pickup' ? 'unknown' : scopedStatus ?? derivedStatus,
+                reviewDecisionAtUnixMs: decision?.decidedAtUnixMs,
                 reviewed,
                 unstarted: confirmed === 'ready',
                 awaitingProgress: !integrationRejection && awaitingProgress,
                 integrationRejection,
                 waits: aligned?.waits.filter((wait) => wait.task === derivedTask) ?? [],
-                unavailable: !overviewModel.isPending && !aligned && !scopedStatus && !integrationRejection,
+                unavailable: !overviewModel.isPending && !aligned && !scopedStatus && !integrationRejection && !reviewed,
                 loading: overviewModel.isPending,
               }}
               references={references.length ? references : undefined}

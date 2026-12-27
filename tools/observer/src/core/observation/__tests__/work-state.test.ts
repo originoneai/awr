@@ -9,6 +9,24 @@ const IN_REVIEW = SNAPSHOTS['api-in-review-owned-by-other'];
 const zh = { language: 'zh-CN', readState: 'ready' } as const;
 
 describe('deriveWorkState: next step', () => {
+  it('withholds an ambiguous instruction without suggesting permission to proceed', () => {
+    const next_action = '付款审批已通过。请在 git fetch 完成前暂缓付款。';
+    const state = deriveWorkState({ ...zh, snapshot: { observation: { progress: { next_action } } } });
+    expect(state.next).toMatchObject({
+      kind: 'reported', text: '已收到汇报，详细内容暂时无法显示', fullText: null, technical: { nextAction: next_action },
+    });
+  });
+
+  it('distinguishes a supplied technical instruction from a missing next action', () => {
+    const action = (next_action: string) => deriveWorkState({
+      ...zh, snapshot: { observation: { progress: { next_action } } },
+    }).next;
+    expect(action('git fetch origin。请补充签收日期。')).toMatchObject({ kind: 'reported', text: '请补充签收日期。' });
+    expect(action('runChecks()')).toMatchObject({
+      kind: 'reported', text: '已收到汇报，详细内容暂时无法显示', technical: { nextAction: 'runChecks()' },
+    });
+  });
+
   it('shows the next action the reporter wrote in the checkpoint with long identifiers abbreviated, the sentence as written beside it, and keeps the service\'s operation and note out of the text but verbatim in the technical layer', () => {
     for (const snapshot of [DELIVERED, IN_REVIEW]) {
       const state = deriveWorkState({ ...zh, snapshot });

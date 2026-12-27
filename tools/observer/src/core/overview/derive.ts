@@ -1,4 +1,5 @@
 import { deriveOverviewInsights } from './insights';
+import { isReviewPhase, latestReviewRound } from './review';
 import { awaitingIntegrationRepair, waitingAfterRelease } from './execution';
 import {
   OVERVIEW_PARTS,
@@ -204,7 +205,7 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     openDecisionsByTask.set(taskId, rows);
   }
 
-  const roundsByTask = new Map<string, Indexed<OverviewReviewRound>[]>();
+  const roundsByTask = new Map<string, OverviewReviewRound[]>();
   for (const [index, round] of itemsOf(input.reviewRounds).entries()) {
     const taskId = id(round.taskId);
     if (taskId == null || !taskIdSet.has(taskId)) {
@@ -213,29 +214,21 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     }
     if (!['open', 'approved', 'rejected', 'invalidated'].includes(round.state ?? '')) {
       partIssues.reviewRounds.push(issue('reviewRounds', 'review-state-unknown', index, taskId));
-      continue;
     }
     if (round.current == null) {
       partIssues.reviewRounds.push(issue('reviewRounds', 'review-current-unknown', index, taskId));
     }
-    if (round.current === false) continue;
     const rows = roundsByTask.get(taskId) ?? [];
-    rows.push({ value: round, index });
+    rows.push(round);
     roundsByTask.set(taskId, rows);
   }
-  const latestRoundByTask = new Map<string, Indexed<OverviewReviewRound>>();
-  for (const [taskId, rows] of roundsByTask) {
-    if (rows.length > 1 && rows.some((row) => !Number.isSafeInteger(row.value.roundIndex))) {
-      partIssues.reviewRounds.push(issue('reviewRounds', 'latest-review-unknown', undefined, taskId));
-      continue;
-    }
-    let latest = rows[0];
-    for (const row of rows.slice(1)) {
-      const previousIndex = row.value.roundIndex ?? -1;
-      const latestIndex = latest.value.roundIndex ?? -1;
-      if (previousIndex > latestIndex || previousIndex === latestIndex && row.index > latest.index) latest = row;
-    }
-    if (latest) latestRoundByTask.set(taskId, latest);
+  // A known absence and an unread or ambiguous decision are different facts.
+  const latestRoundByTask = new Map<string, OverviewReviewRound | null>();
+  for (const [taskId, items] of roundsByTask) {
+    const latest = latestReviewRound({ ...input.reviewRounds, items }, taskId);
+    if (latest?.current === false && items.every((round) => round.current === false)) continue;
+    if (!latest?.current) partIssues.reviewRounds.push(issue('reviewRounds', 'latest-review-unknown', undefined, taskId));
+    latestRoundByTask.set(taskId, latest?.current ? latest : null);
   }
 
   const dependencyGraphIssues: CoverageIssue[] = [...partIssues.dependencies];
@@ -300,17 +293,16 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     return decisionsComplete && !decisionsHaveUnknownCurrent ? false : null;
   }
 
-  function reviewApproval(round: Indexed<OverviewReviewRound> | undefined): TriState {
+  function reviewApproval(round: OverviewReviewRound | null | undefined): TriState {
     if (round == null) return reviewsComplete ? false : null;
-    const value = round.value;
-    if (value.current !== true || value.state !== 'approved') return value.current == null ? null : false;
-    const independent = bool(value.independent);
-    const different = differentIdentities(value);
+    if (round.current !== true || round.state !== 'approved') return round.current == null ? null : false;
+    const independent = bool(round.independent);
+    const different = differentIdentities(round);
     return independent === true && different === true ? true : independent === false || different === false ? false : null;
   }
 
-  function submissionState(task: OverviewTask, round: Indexed<OverviewReviewRound> | undefined): TriState {
-    if (time(task.submittedResultAtUnixMs) != null || (round != null && round.value.state !== 'invalidated')) return true;
+  function submissionState(task: OverviewTask, round: OverviewReviewRound | null | undefined): TriState {
+    if (time(task.submittedResultAtUnixMs) != null || (round != null && round.state !== 'invalidated')) return true;
     if (task.submittedResultAtUnixMs === null) return reviewsComplete ? false : null;
     return null;
   }
@@ -318,55 +310,62 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
   function deriveStatus(task: OverviewTask, taskId: string | null): StatusDerivation {
     const round = latestRoundByTask.get(taskId ?? '');
     const everyCriterionSupported = criterionSupport(task);
-    const independentReviewApproved = task.simulatedCompletion ? null : reviewApproval(round);
+    const simulatedReview = round?.state === 'approved' && round.reviewerRole === 'simulated_member_reviewer';
+    const approval = reviewApproval(round);
+    const independentReviewApproved = task.simulatedCompletion || simulatedReview ? null : approval;
     const integrated = bool(task.integrated);
     const verification = { everyCriterionSupported, independentReviewApproved, integrated };
     const result = (status: DerivedTaskStatus, unknownReasons: string[] = []): StatusDerivation => ({
       status, unknownReasons: status === 'unknown' && unknownReasons.length === 0 ? ['required-facts-unknown'] : unknownReasons, verification,
     });
 
-    if (round?.value.current === true && round.value.state === 'rejected') return result('returned');
-    if (round?.value.current === true && round.value.state === 'open') return result('review');
+    if (round?.current === true && round.state === 'rejected') return result('returned');
+    if (round?.current === true && round.state === 'open') return result('review');
     // A live question can outlast the review of the submitted result.
     if (task.runtimeState !== 'completed' && task.executionHealth?.state === 'waiting'
       && task.executionHealth.reason === 'open_wait') return result('waiting');
 
     // Approval covers the submitted work. A separate decision, dependency
     // or later wait still needs attention, even in the same report phase.
-    if (round?.value.current === true && round.value.state === 'approved'
-      && task.runtimeState !== 'completed' && task.phase === 'ready_for_review'
-      && task.executionHealth?.state === 'waiting' && task.executionHealth.reason === 'structured_wait') {
+    if (round?.current === true && round.state === 'approved'
+      && task.runtimeState !== 'completed' && isReviewPhase(task.phase)
+      && task.executionHealth?.state === 'waiting'
+      && ['structured_wait', 'reported_ready', 'review_pending'].includes(task.executionHealth.reason ?? '')) {
       const since = time(task.executionHealth.wait_since_unix_ms);
-      const reviewed = time(round.value.decidedAtUnixMs);
+      const reviewed = time(round.decidedAtUnixMs);
       if (task.externalWait || decisionState(taskId) === true || dependencyState(taskId) === true
         || (since != null && reviewed != null && since >= reviewed && since <= nowUnixMs)) {
         return result('waiting');
       }
     }
 
-    if (everyCriterionSupported === true && independentReviewApproved === true && integrated === true) {
-      return result('verified');
+    if (everyCriterionSupported === true && integrated === true && approval === true && !task.simulatedCompletion) {
+      if (!simulatedReview) return result('verified');
+      // Historical observations can record verification without a Team runtime.
+      // Preserve that result without attributing it to a human reviewer.
+      const verifiedAt = time(task.verifiedAtUnixMs);
+      if (task.runtimeState === undefined && task.executionHealth === undefined && task.report?.completed === true
+        && task.completionVerified !== false && verifiedAt != null && verifiedAt <= nowUnixMs) return result('verified');
     }
     // The executor's last report can predate closure. A simulated receipt
     // needs a matching review and cannot stand in for human verification.
     if (task.runtimeState === 'completed' && task.simulatedCompletion === true) {
-      if (reviewsComplete && round?.value.current === true && round.value.state === 'approved'
-        && round.value.reviewerRole === 'simulated_member_reviewer'
+      if (reviewsComplete && round?.current === true && round.state === 'approved'
+        && round.reviewerRole === 'simulated_member_reviewer'
         && task.executionHealth?.state === 'completed' && task.executionHealth.reason === 'recorded_completion'
         && task.integrationRejected !== true && integrated !== false) {
         return result('claimed');
       }
       return result('unknown', ['verification-incomplete']);
     }
-    if (task.runtimeState === 'completed'
-      && !(round?.value.current === true && round.value.state === 'invalidated')) {
+    if (task.runtimeState === 'completed' && round !== null && round?.state !== 'invalidated') {
       if (task.completionVerified === true) {
         return {
           status: 'verified',
           unknownReasons: [],
           verification: {
             everyCriterionSupported: true,
-            independentReviewApproved: true,
+            independentReviewApproved: simulatedReview ? null : true,
             integrated: integrated ?? true,
           },
         };
@@ -389,13 +388,12 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     const submitted = submissionState(task, round);
     if (task.report?.completed === true) {
       if (submitted === false) return result('claimed');
-      if (round?.value.current === true && round.value.state === 'approved'
-        && round.value.reviewerRole === 'simulated_member_reviewer') {
+      if (round?.current === true && round.state === 'approved'
+        && round.reviewerRole === 'simulated_member_reviewer') {
         return result('claimed');
       }
       return result('unknown', [submitted == null ? 'submission-unknown' : 'submitted-result-unclassified']);
     }
-    if (round?.value.current == null && round != null) return result('unknown', ['review-current-unknown']);
     const health = task.executionHealth?.state;
     const inactiveExecution = health === 'inactive'
       && ['no_active_session', 'execution_ended', 'claim_not_live'].includes(task.executionHealth?.reason ?? '');
@@ -411,12 +409,13 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
       && (health == null || health === 'waiting' || health === 'progressing' || inactiveExecution)) {
       return result('waiting');
     }
-    if (integrated === true || round?.value.current === true && round.value.state === 'approved') {
+    if (round === null) return result('unknown', ['latest-review-unknown']);
+    if (integrated === true || round?.current === true && round.state === 'approved') {
       return result('unknown', ['verification-incomplete']);
     }
 
     if (health === 'completed' && task.runtimeState === 'completed') {
-      if (reviewsComplete && (round == null || round.value.state === 'invalidated')) {
+      if (reviewsComplete && (round == null || round.state === 'invalidated')) {
         return result('claimed');
       }
       return result('unknown', [reviewsComplete ? 'submitted-result-unclassified' : 'submission-unknown']);
@@ -635,10 +634,10 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
         text(dependency.value.what), providerTask, time(dependency.value.sinceUnixMs), null);
     }
     const round = latestRoundByTask.get(taskId);
-    if (round?.value.current === true && round.value.state === 'open') {
-      const reviewer = person(round.value.reviewerPersonId);
-      addWait(task, 'review', id(round.value.id), reviewer ? [reviewer] : [], reviewer == null,
-        null, null, time(round.value.openedAtUnixMs), null);
+    if (round?.current === true && round.state === 'open') {
+      const reviewer = person(round.reviewerPersonId);
+      addWait(task, 'review', id(round.id), reviewer ? [reviewer] : [], reviewer == null,
+        null, null, time(round.openedAtUnixMs), null);
     }
     if (source.externalWait != null) {
       const party = text(source.externalWait.party);

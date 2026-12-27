@@ -590,19 +590,20 @@ describe('TaskDetailPage read-only progress and recovery', () => {
 
   const oldRequest = '请同事复核本版的退款计算';
   function reviewedTask({
-    simulated = true, measured = false, approval = {}, review = {}, facts = {}, nextAction = oldRequest, ...overrides
+    simulated = true, measured = false, rejected = false, approval = {}, review = {}, facts = {}, nextAction = oldRequest, ...overrides
   }: Partial<Parameters<typeof stubTaskMocks>[0]> & {
-    simulated?: boolean; measured?: boolean; nextAction?: string; approval?: Record<string, unknown>;
+    simulated?: boolean; measured?: boolean; rejected?: boolean; nextAction?: string; approval?: Record<string, unknown>;
     review?: Record<string, unknown>; facts?: Record<string, unknown>;
   } = {}) {
     const digest = 'a'.repeat(64);
     const phase = 'ready_for_review';
+    const state = rejected ? 'rejected' : 'approved';
     const executionHealth = { state: 'waiting', reason: 'structured_wait', needs_attention: false, wait_review_due: false };
     const model = restrictedActivity(true, {
       executionHealth,
       acceptanceEvidence: {
         status: 'not_provided', basis: 'contract_examples_absent', candidate_digest: digest,
-        candidate_current: true, review_current_candidate: true, review_state: 'approved', items: null,
+        candidate_current: true, review_current_candidate: true, review_state: state, items: null,
       },
       ...overrides,
       observationOverrides: {
@@ -613,13 +614,13 @@ describe('TaskDetailPage read-only progress and recovery', () => {
         },
         structured_waits: { status: 'provided', contract_matches_current: true, checkpoint_id: 'decision', items: [] },
         collaboration: {
-          review: { id: 'round-2', current_candidate: true, state: 'approved', candidate_digest: digest, ...review },
+          review: { id: 'round-2', current_candidate: true, state, candidate_digest: digest, ...review },
           candidate: { current: true, digest }, facts_truncated: false, publication: { phase: 'confirmed' },
         },
         five_facts: {
           work_id: 'T-200', contract_hash: 'c1', verified: { status: 'satisfied' },
           approved: {
-            status: simulated ? 'simulated_only' : 'satisfied', round_id: 'round-2', round_index: 2,
+            status: rejected ? 'missing' : simulated ? 'simulated_only' : 'satisfied', round_id: 'round-2', round_index: 2,
             independence_kind: simulated ? 'simulated_member_independent' : 'agent_review',
             approval_basis: simulated ? 'simulated_member_independent_review' : 'agent_review', ...approval,
           },
@@ -631,7 +632,7 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     });
     Object.assign(model.input.tasks.items[0], { phase, executionHealth });
     Object.assign(model.input.reviewRounds, { items: [{
-      taskId: 'T-200', id: 'round-2', roundIndex: 2, state: 'approved', current: true, decidedAtUnixMs: NOW - 50,
+      taskId: 'T-200', id: 'round-2', roundIndex: 2, state, current: true, decidedAtUnixMs: NOW - 50,
       reviewerRole: simulated ? 'simulated_member_reviewer' : 'agent_reviewer',
     }] });
     if (measured) {
@@ -705,6 +706,81 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     renderTaskDetail('/tasks/T-200?scope=P-001');
     expect(await screen.findByTestId('work-structured-waits')).toBeTruthy();
     expect(screen.getByText(oldRequest)).toBeTruthy();
+  });
+
+  function reviewerCheckpoint(measured: boolean) {
+    const health = { state: 'waiting', reason: 'structured_wait', report_stale: true, needs_attention: false, wait_review_due: false };
+    const model = reviewedTask({
+      measured, review: { author_actor_id: 'writer' }, approval: { reviewer_actor_id: 'auditor' },
+      observationOverrides: {
+        execution_health: health,
+        session: { id: 's1', state: 'active', actor_id: 'writer' },
+        claim: { state: 'active', lease_live: false, epoch_matches_current: true },
+        progress: {
+          phase: 'reviewing', origin: { session_id: 's2', actor_id: 'auditor' }, summary: 'Reviewer scratch notes',
+          contract_matches_current: true, stale: true, reported_at_unix_ms: NOW - 25, next_action: 'Check internal traces',
+        },
+      },
+    });
+    Object.assign(model.input.tasks.items[0], {
+      phase: 'reviewing', executionHealth: health, report: { completed: false, stale: true, reportedAtUnixMs: NOW - 25 },
+    });
+    Object.assign(model.input.reviewRounds.items[0], { reviewerActorId: 'auditor' });
+    return model;
+  }
+
+  it.each([false, true])('keeps the review decision separate from an expired claim and a reviewer note (measured=%s)', async (measured) => {
+    reviewerCheckpoint(measured);
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.querySelector('h2')?.textContent).toBe(i18n.t('plan.detail.focus.simulatedReviewPassed'));
+    expect(focus.textContent).toContain(i18n.t('plan.detail.focus.afterReview.approvalAndMerge'));
+    expect(container.textContent).toContain(i18n.t('inbox.page.recovery'));
+    expect(container.textContent).not.toMatch(/Reviewer scratch notes|Check internal traces/);
+    expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
+  });
+
+  it.each([false, true])('keeps a later blocker and a return decision ahead of an old submission request (measured=%s)', async (measured) => {
+    const model = reviewedTask({ measured, rejected: true, observationOverrides: { structured_waits: nextWait } });
+    Object.assign(model.input.tasks.items[0], { phase: 'blocked', report: { completed: false, reportedAtUnixMs: NOW - 25 } });
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('work-structured-waits')).textContent).toContain(nextWait.items[0].what);
+    expect(screen.getByTestId('task-focus').textContent).toContain(i18n.t('display.taskStatus.returned.label'));
+    expect(screen.getByTestId('task-focus').textContent).toContain(i18n.t('acceptance.simulatedReview'));
+    expect(container.textContent).not.toContain(oldRequest);
+    expect(container.textContent).toContain(i18n.t('plan.detail.focus.earlier'));
+    await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
+    expect(await screen.findByText(oldRequest)).toBeTruthy();
+  });
+
+  it.each([2, 3])('does not use a return when round %s makes the latest decision ambiguous or obsolete', async (roundIndex) => {
+    const model = reviewedTask({ rejected: true });
+    const rounds = model.input.reviewRounds.items;
+    rounds.push({ ...rounds[0], id: 'replacement', roundIndex, state: 'open' });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect(await screen.findByText(oldRequest)).toBeTruthy();
+    expect(screen.getByTestId('task-focus').textContent).not.toContain(i18n.t('display.taskStatus.returned.label'));
+  });
+
+  it('keeps a new business wait ahead of an approval without repeating the old request', async () => {
+    const model = reviewedTask({ measured: true, observationOverrides: { structured_waits: nextWait } });
+    Object.assign(model.input.tasks.items[0], { phase: 'blocked', report: { completed: false, reportedAtUnixMs: NOW - 25 } });
+    const { container } = renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect((await screen.findByTestId('work-structured-waits')).textContent).toContain(nextWait.items[0].what);
+    expect(screen.queryByText(i18n.t('plan.detail.focus.simulatedReviewPassed'))).toBeNull();
+    expect(container.textContent).not.toContain(oldRequest);
+    expect(container.textContent).toContain(i18n.t('plan.detail.focus.earlier'));
+  });
+
+  it.each(['ready_for_review', 'reworking'])('keeps a later executor update after return in phase %s', async (phase) => {
+    const model = reviewedTask({ rejected: true, observationOverrides: { progress: {
+      phase, origin: { session_id: 's1' }, summary: 'Revised the refund total', next_action: 'Reconcile ledger entries',
+      contract_matches_current: true, stale: false, reported_at_unix_ms: NOW - 10,
+    } } });
+    Object.assign(model.input.tasks.items[0], { phase, report: { completed: false, reportedAtUnixMs: NOW - 10 } });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    expect(await screen.findByText('Reconcile ledger entries')).toBeTruthy();
+    expect(screen.getByText(i18n.t('plan.detail.focus.update'))).toBeTruthy();
   });
 
   it.each(['zh-CN', 'en-US'])('retires a simulated review request only in the current view in %s', async (language) => {

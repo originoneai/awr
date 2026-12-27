@@ -81,7 +81,7 @@ function diagnosticValue(field: string, value: string): boolean {
 }
 
 function removeDiagnosticAssignments(text: string): string {
-  return text.replace(/["']?\b([a-z][a-z0-9_]*)["']?\s*([:：=])\s*("[^"\n]*"|'[^'\n]*'|[^\s,;]+)/gi,
+  return text.replace(/["']?\b([a-z][a-z0-9_]*)["']?\s*([:：=])\s*("[^"\n]*"|'[^'\n]*'|[^\s,;，；。！？]+)/gi,
     (original, rawField: string, separator: string, value: string, offset: number) => {
       const field = rawField.toLowerCase();
       if (internalField(field) || DIAGNOSTIC_FIELDS.has(field) && (separator === '=' || diagnosticValue(field, value))) return '';
@@ -321,12 +321,49 @@ function verificationWords(text: string, zh: boolean): string {
       (term) => codeCheck ? (zh ? '文件列表校验值' : 'file list checksum') : term);
 }
 
+// Mixed case and parentheses alone can be a product name and its region.
+const FUNCTION_CALL = /\b(?:\w+\( *\)|(?:\w+_\w+|\w+(?:[.:]+\w+)+|[a-z]\w*(?=\([^()\n]*[,"'\x60]))\([^()\n]*\))/u;
+const TEST_RUNNER = /\b(?:cargo +(?:test|check|clippy)(?: +-p +[\w-]+)?|python3? +-m +(?:unittest|pytest)|pytest|vitest +run|playwright +test|(?:npx|pnpm +exec) +(?:jest|vitest(?: +run)?|tsc)|go +test)\b/u;
+const SCRIPT_COMMAND = /\b(?:(?:npm|pnpm|yarn) +(?:(?:run|exec) +(?!test\b)[\w:-]+|(?:run +)?test(?::[\w-]+)?(?= +-))|node +--test\b(?=[^\n]* +-))/u;
+const GIT_COMMAND = /\bgit +(?:-C|add|branch|checkout|clone|commit|fetch|log|merge(?!-base +--is-ancestor\b)|pull|push|rebase|reset|rev-parse|show|status|switch|worktree|diff(?! +--check\b))\b/u;
+const GIT_OUTPUT = /^(?:HEAD (?:is now at|->)|diff --git |@@ -\d|[a-f\d]{7,64}\.\.\.?[a-f\d]{7,64}\b)/iu;
+const LOG_LINE = /^(?:\[?(?:DEBUG|INFO|TRACE|WARN|ERROR|FATAL)\]?(?=[: ]|$)|(?:PASS|FAIL)(?= +\S+\.[a-z]+\b))/u;
+const COMMAND_ARGUMENT = /^(?:--?[\w-]*|HEAD|origin|main|master|->|link|[a-f\d]{7,64}|[\w*./-]+\.[cm]?[jt]sx?)$/u;
+const CHECK_ONLY = new RegExp('^(?:' + TEST_COMMAND.source
+  + '|git +(?:diff +--check|merge-base +--is-ancestor|ls-remote))$', 'iu');
+const NARRATIVE_URL = /(https?:\/\/[^\s()。！？；]+)/gi;
+
+// Omit only a standalone detail. If prose and a command share a sentence,
+// dropping that sentence could turn a conditional decision into approval.
+function businessSentences(text: string): string | null {
+  const kept: string[] = [];
+  for (const sentence of text.split(/(?<=[。！？；;\n])|(?<=[.!?])(?=\s)/u)) {
+    const body = sentence.trim().replace(NARRATIVE_URL, 'link').replace(/[。！？；;.!?]$/u, '');
+    if (SETUP_ONLY.test(body) || CHECK_ONLY.test(body)) continue;
+    const detail = FUNCTION_CALL.exec(body) ?? TEST_RUNNER.exec(body) ?? SCRIPT_COMMAND.exec(body)
+      ?? GIT_COMMAND.exec(body) ?? GIT_OUTPUT.exec(body) ?? LOG_LINE.exec(body);
+    if (detail) {
+      const before = body.slice(0, detail.index).trim();
+      const after = body.slice(detail.index + detail[0].length).trim();
+      if (before && !/^(?:run|check|执行|运行|[$>])$/iu.test(before)) return null;
+      if (after && !after.split(/\s+/u).every((arg) => COMMAND_ARGUMENT.test(arg))) return null;
+      continue;
+    }
+    // A bare protocol name or internal reference conveys no business fact.
+    const words = body.replace(MACHINE_NAME, '').replace(ULID, '').replace(UUID, '').replace(LONG_HEX, '')
+      .replace(new RegExp(INTERNAL_TOKEN.source, 'gi'), '');
+    if (!sentence.trim() || /[\p{L}\p{N}]/u.test(words)) kept.push(sentence);
+  }
+  return kept.join('');
+}
+
 // Check the original value first. A label must remain plain text or require
 // only the same explicit verification terms used in the narrative.
 export function readableReportLabel(raw: string, language: string): string | null {
+  const zh = language.toLowerCase().startsWith('zh');
+  if (CHECK_ONLY.test(raw) && !containsDiagnosticContent(raw)) return verificationWords(testCommandWords(raw, zh), zh);
   const projected = readableNarrative(raw, language);
   if (projected === raw || projected === null) return projected;
-  const zh = language.toLowerCase().startsWith('zh');
   return !containsDiagnosticContent(raw) && projected === verificationWords(testCommandWords(raw, zh), zh) ? projected : null;
 }
 
@@ -334,10 +371,12 @@ export function readableReportLabel(raw: string, language: string): string | nul
 export function readableNarrative(text: string, language: string): string | null {
   // Diagnostic payloads stay in protected service history. A partial scrub of
   // structured content cannot establish that the remaining values are prose.
-  const parts = text.split(/(https?:\/\/[^\s()]+)/gi);
+  const parts = text.split(NARRATIVE_URL).map((part) => /^https?:\/\//i.test(part) ? part : removeDiagnosticAssignments(part));
   if (parts.some((part) => {
     if (/^https?:\/\//i.test(part)) return false;
-    const prose = removeDiagnosticAssignments(part);
+    // A log level at the start of a line is not a payload. Still check the
+    // entire line for sensitive fields before dropping it from the narrative.
+    const prose = part.replace(/^[ \t]*\[(DEBUG|INFO|TRACE|WARN|ERROR|FATAL)\](?=\s)/gm, '$1');
     return DIAGNOSTIC_RECORD.test(prose) || hasNetworkAddress(prose) || diagnosticContent(prose);
   })) return null;
   const zh = language.toLowerCase().startsWith('zh');
@@ -345,9 +384,11 @@ export function readableNarrative(text: string, language: string): string | null
   const file = zh ? '相关文件' : 'the related file';
   const testFile = zh ? '测试文件' : 'the test file';
   const branch = zh ? '开发分支' : 'the development branch';
-  const result = parts.map((part) => {
+  const sentences = businessSentences(parts.join(''));
+  if (!sentences) return null;
+  const result = sentences.split(NARRATIVE_URL).map((part) => {
     if (/^https?:\/\//i.test(part)) return businessUrl(part, record);
-    const prose = testCommandWords(removeDiagnosticAssignments(part), zh);
+    const prose = testCommandWords(part, zh);
     const redacted = sourceFileWords(reportReferences(prose, zh), zh, file, testFile)
       .replace(PROSE_PATH, file)
       .replace(BRANCH_REFERENCE, (ref) => /(?:refs\/heads|origin)\/(?:main|master)(?= *@|`|$)/.test(ref)

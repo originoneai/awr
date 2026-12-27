@@ -125,6 +125,11 @@ describe('WorkPlanPage recorded outcomes', () => {
     await waitFor(() => expect(screen.getByTestId('plan-status-T-101').textContent).toBe(label));
     expect(screen.getByTestId('plan-status-T-101').querySelector('[title]')?.getAttribute('title')).toBe(label);
     expect(screen.queryByTestId('plan-next-T-101')).toBeNull();
+    if (state === 'claimed') {
+      expect(screen.getByTestId('work-plan-row-T-101').textContent)
+        .toContain(language === 'zh-CN' ? '模拟成员复核' : 'Simulated member review');
+      expect(screen.queryByTestId('work-plan-unknown')).toBeNull();
+    }
   });
 });
 
