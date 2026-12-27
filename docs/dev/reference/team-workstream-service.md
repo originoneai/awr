@@ -281,6 +281,17 @@ Each readable row includes `round_id`, historical `round_index`, contiguous
 `contract_matches_current` and `artifact_digest`. These bindings use the same
 stored round as `review.inspect`. Approved, returned and invalidated rounds
 remain in history. State is one of `open`, `approved`, `rejected` or `invalidated`.
+
+Both `review.rounds` and the project-wide `review.rounds.list` return
+`current_candidate` separately from `contract_matches_current`. A recorded
+approval applies to the current work only when both flags are true and the
+latest readable round still approves it. A new plan can invalidate an
+unfinished delivery selection without changing the task requirements. A
+completed delivery retains its selection across a plan change when its receipt
+remains selected and the contract is unchanged. A report with no candidate
+binding and no selected delivery has no candidate restriction. Restricted rows
+withhold both flags.
+
 The latest decision matching that work and bundle supplies `decision`,
 `decided_at_unix_ms`, reviewer attribution and `reason_first_line`. Ties use the
 decision identifier after the recorded time, matching inspection order.

@@ -709,6 +709,34 @@ describe('project-acceptance-model', () => {
     expect(descRow.integration).toBe('unknown');
   });
 
+  it('keeps a matching contract from reviving an earlier approval after the candidate changes', () => {
+    const work = makeWork('orders', 'Order totals');
+    const snapshot = makeSnapshot(work.key);
+    snapshot.observation!.collaboration!.review = null;
+    const model = makeModel();
+    model.input.reviewRounds = { coverage: 'complete', items: [
+      { taskId: work.key, id: 'first', roundIndex: 1, current: true, state: 'approved' },
+      { taskId: work.key, id: 'latest', roundIndex: 2, current: false, state: 'approved' },
+    ] };
+    const rounds: ReviewRoundsData = {
+      work_id: work.key, total: 1, next_cursor: null, as_of: { at_unix_ms: NOW },
+      items: [{ round_id: 'latest', round_index: 2, round_position: 1, readable: true,
+        state: 'approved', contract_matches_current: true, current_candidate: false,
+        reviewer_role: 'agent_reviewer', reviewer_actor_id: 'reviewer', reviewer_person_id: null,
+        decided_at_unix_ms: NOW, reason_first_line: 'Totals match' }],
+    };
+    const base = {
+      projectKey: 'P-001', overview: makeOverview([work]), visibleWorks: [work],
+      snapshotsByKey: new Map([[work.key, snapshot]]), snapshotStatusByKey: new Map([[work.key, 'ready' as const]]),
+      reviewRoundsByKey: new Map(), reviewRoundsStatusByKey: new Map(), nowUnixMs: NOW,
+    };
+    for (const result of [deriveProjectAcceptance({ ...base, model }),
+      deriveProjectAcceptance({ ...base, reviewRoundsByKey: new Map([[work.key, rounds]]) })]) {
+      expect(result.rows[0].latestReview).toMatchObject({ roundIndex: 2, state: 'invalidated' });
+      expect(result.counts.approved.count).toBe(0);
+    }
+  });
+
   it('keeps invalidation separate from integration', () => {
     const works = [makeWork('T-INV', '导出限流策略', '陈宇')];
     const snapshotsByKey = new Map<string, WorkSnapshotData | undefined>([

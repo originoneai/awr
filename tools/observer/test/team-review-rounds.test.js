@@ -6,14 +6,14 @@ const http = require('node:http');
 const { createTeamBridge } = require('../server/team-bridge');
 const at = 1793534400000;
 const digest = 'a'.repeat(64);
-const fields = ['state', 'bundle_hash', 'contract_hash', 'contract_matches_current', 'artifact_digest',
+const fields = ['state', 'bundle_hash', 'contract_hash', 'contract_matches_current', 'current_candidate', 'artifact_digest',
   'reviewer_role', 'role_basis', 'reviewer_actor_id', 'reviewer_person_id', 'decision',
   'decided_at_unix_ms', 'reason_first_line'];
 
 function readableRound(position = 1) {
   const item = { round_id: `review-${position}`, round_index: position * 2, round_position: position,
     readable: true, reason: null, state: 'approved', bundle_hash: digest, contract_hash: digest,
-    contract_matches_current: true, artifact_digest: digest, reviewer_role: 'independent_reviewer',
+    contract_matches_current: true, current_candidate: false, artifact_digest: digest, reviewer_role: 'independent_reviewer',
     role_basis: 'recorded_approval_basis', reviewer_actor_id: 'reviewer', reviewer_person_id: null,
     decision: 'approve', decided_at_unix_ms: at, reason_first_line: 'Requirements verified', missing: {} };
   item.missing = Object.fromEntries(fields.map((field) => [field, item[field] === null ? 'not_recorded' : null]));
@@ -99,6 +99,10 @@ test('review history refuses unattributed metadata, contradictory decisions and 
     ['wrong as-of', (r) => { r.data.as_of.project_revision = '9'; }],
     ['missing total', (r) => { delete r.data.total; }],
     ['unknown state', (r) => { r.data.items[0].state = 'must-not-leak'; }],
+    ['invalid candidate flag', (r) => { r.data.items[0].current_candidate = 'false'; }],
+    ['null candidate flag', (r) => { r.data.items[0].current_candidate = null; }],
+    ['missing candidate attribution', (r) => { delete r.data.items[0].missing.current_candidate; }],
+    ['candidate flag omitted with attribution', (r) => { delete r.data.items[0].current_candidate; }],
     ['unbound role', (r) => { r.data.items[0].role_basis = null; }],
     ['missing decision time', (r) => { r.data.items[0].decided_at_unix_ms = null; }],
     ['full multiline reason', (r) => { r.data.items[0].reason_first_line = 'first\nmust-not-leak'; }],

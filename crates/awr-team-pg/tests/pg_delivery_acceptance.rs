@@ -495,6 +495,46 @@ async fn only_exact_pending_domain_work_continues_across_unrelated_source_activa
     }
 }
 
+async fn assert_review_binding(
+    f: &SourceFixture,
+    contract_matches_current: bool,
+    current_candidate: bool,
+) {
+    for op in ["review.rounds", "review.rounds.list"] {
+        let mut q = query(op);
+        q.work_id = Some("a".into());
+        let response =
+            f.f.reads
+                .query(TENANT, PROJECT, SUPERVISOR, q)
+                .await
+                .unwrap();
+        let data = &response["data"];
+        assert_eq!(data["total"], 1, "{op}");
+        let round = &data["items"][0];
+        assert_eq!(round["round_id"], f.f.request.review_round_id, "{op}");
+        assert_eq!(round["state"], "approved", "{op}");
+        assert_eq!(
+            round["contract_matches_current"], contract_matches_current,
+            "{op}"
+        );
+        assert_eq!(round["current_candidate"], current_candidate, "{op}");
+    }
+}
+
+#[tokio::test]
+async fn review_history_preserves_the_decision_but_never_confirms_inconsistent_content() {
+    for mutation in [
+        "UPDATE awr_team.work_contracts SET contract_json='{}' WHERE work_id='a'",
+        r#"UPDATE awr_team.delivery_candidates SET body_json=jsonb_set(body_json,'{binding,candidate_version}','"2"')"#,
+        "UPDATE awr_team.evidence SET payload_json=payload_json-'delivery_candidate_digest'",
+    ] {
+        let f = SourceFixture::new(false).await;
+        assert_review_binding(&f, true, true).await;
+        f.f.admin.batch_execute(mutation).await.unwrap();
+        assert_review_binding(&f, true, false).await;
+    }
+}
+
 /// What an observer reads about work `a`: the currentness flags of the work observation, the
 /// recorded verification checks and publication, and the synchronization flag of the source status.
 async fn delivered_flags(f: &SourceFixture) -> Value {
@@ -556,6 +596,7 @@ async fn a_delivered_work_stays_current_across_an_unrelated_activation_and_stale
         let delivered = delivered_flags(&f).await;
         assert_eq!(delivered["candidate_current"], true);
         assert_eq!(delivered["review_current_candidate"], true);
+        assert_review_binding(&f, true, true).await;
         assert_eq!(delivered["integration_current_binding"], true);
         assert_eq!(delivered["integration_state"], "confirmed");
         assert_eq!(delivered["publication_phase"], "confirmed");
@@ -572,6 +613,7 @@ async fn a_delivered_work_stays_current_across_an_unrelated_activation_and_stale
         );
         f.publish_successor(Some(changed_work)).await;
         let after = delivered_flags(&f).await;
+        assert_review_binding(&f, still_current, still_current).await;
         if still_current {
             assert_eq!(
                 after, delivered,
@@ -601,10 +643,12 @@ async fn a_work_that_is_not_completed_keeps_the_exact_snapshot_check_in_the_read
     f.f.integrate().await;
     let before = delivered_flags(&f).await;
     assert_eq!(before["candidate_current"], true);
+    assert_review_binding(&f, true, true).await;
     assert_eq!(before["integration_current_binding"], true);
     f.publish_successor(Some("c")).await;
     let after = delivered_flags(&f).await;
     assert_eq!(after["candidate_current"], false);
+    assert_review_binding(&f, true, false).await;
     assert_eq!(after["integration_current_binding"], false);
     assert_eq!(after["integration_state"], "confirmed");
     assert_eq!(after["neutral_selected_current"], false);
@@ -666,6 +710,7 @@ async fn an_approved_work_is_integrated_after_an_unrelated_activation_once_its_b
             f.activate_successor(Some("c")).await;
         }
         // Nothing was prepared, and the selection names the source before the activation.
+        assert_review_binding(&f, true, false).await;
         let stale = prepare(&f.f.reads, SUPERVISOR, "a").await;
         let mut request = f.f.request.clone();
         request.request_id = "stale-prepare".into();
@@ -719,6 +764,7 @@ async fn an_approved_work_is_integrated_after_an_unrelated_activation_once_its_b
                 .unwrap();
         assert_eq!(selected["data"]["selection_version"], "2");
         assert_eq!(selected["data"]["candidate_digest"], digest);
+        assert_review_binding(&f, true, true).await;
         // The connector observes the refreshed selection; the manager then prepares and the
         // worker confirms the integration.
         let current = set(&prepare(&f.f.reads, SUPERVISOR, "a").await);
@@ -1156,6 +1202,7 @@ async fn changed_candidate_and_unbound_submissions_cannot_bypass_review_or_final
             .select_candidate(TENANT, PROJECT, A, changed)
             .await
             .unwrap();
+        assert_review_binding(&f, true, false).await;
         assert!(matches!(
             f.try_finalize("replaced").await,
             Err(PgError::EvidenceInvalid)

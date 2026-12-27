@@ -87,6 +87,19 @@ describe('outcome observation product views', () => {
     expect(calls.filter(call => call.query && call.query.op !== 'review.rounds')).toHaveLength(0);
   });
 
+  it.each(['zh-CN', 'en-US'])('keeps the decision on the earlier version in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    mount(() => response({ work_id: WORK, items: [round({
+      state: 'approved', contract_matches_current: true, current_candidate: false,
+    })], total: 1, next_cursor: null, as_of: { at_unix_ms: AT } }));
+    const panel = within(await screen.findByTestId('outcome-review-history'));
+    const approval = i18n.t('outcomeReviews.states.approved');
+    await panel.findByText(/Keep the selected filter/);
+    expect(panel.getByText(i18n.t('plan.detail.earlierReview', { state: approval }))).toBeTruthy();
+    expect(panel.queryByText(approval)).toBeNull();
+    expect(panel.queryByText(i18n.t('outcomeReviews.requirementsChanged'))).toBeNull();
+  });
+
   it('keeps restricted review metadata out of the page and disables selecting it', async () => {
     mount(() => response({ work_id: WORK, items: [round({ round_id: RESTRICTED, readable: false,
       reason_first_line: 'private-hidden-reason', state: null, reviewer_role: null })], total: 1,

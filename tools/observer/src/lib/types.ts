@@ -744,6 +744,7 @@ export interface ReviewRoundsData {
     readable: boolean;
     state: 'open' | 'approved' | 'rejected' | 'invalidated' | null;
     contract_matches_current: boolean | null;
+    current_candidate?: boolean | null;
     reviewer_role: 'independent_reviewer' | 'author_reviewer' | 'agent_reviewer' | 'simulated_member_reviewer' | null;
     reviewer_actor_id: string | null;
     reviewer_person_id: string | null;

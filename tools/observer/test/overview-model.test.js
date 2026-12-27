@@ -1489,6 +1489,39 @@ for (const variant of ['valid', 'wrong-source', 'duplicate', 'new-revision']) {
   });
 }
 
+for (const op of ['review.rounds', 'review.rounds.list']) {
+  test(`${op} preserves decisions but requires a current contract and candidate`, async (t) => {
+    const { call, state } = await modelFixture(t, (query, st) => {
+      if (query.op === 'capabilities' && op === 'review.rounds.list') {
+        return { body: { ...LEGACY_CAPABILITIES, queries: [...LEGACY_CAPABILITIES.queries, op] } };
+      }
+      if (query.op !== op) return;
+      const items = [undefined, true, true, false].map((current, index) => {
+        const fields = {
+          state: 'approved', bundle_hash: 'a'.repeat(64), contract_hash: 'b'.repeat(64),
+          contract_matches_current: index !== 2, ...(current === undefined ? {} : { current_candidate: current }),
+          artifact_digest: 'c'.repeat(64), reviewer_role: 'simulated_member_reviewer',
+          role_basis: 'recorded_approval_basis', reviewer_actor_id: 'simulation', reviewer_person_id: 'reviewer',
+          decision: 'approve', decided_at_unix_ms: AT, reason_first_line: 'Checked',
+        };
+        return {
+          work_id: WORK, round_id: `round-${index}`, round_index: index + 1, round_position: index + 1,
+          readable: true, reason: null, ...fields, missing: Object.fromEntries(Object.keys(fields).map(key => [key, null])),
+        };
+      });
+      return { body: { ...envelope(st, query), data: {
+        ...emptyList(st, { op: 'review.rounds', work_id: query.work_id ?? null }),
+        workstream_id: null, count_scope: 'authorized_matches', total: items.length, items,
+      } } };
+    });
+    const result = await call();
+    assert.equal(result.input.reviewRounds.coverage, 'complete');
+    assert.deepEqual(result.input.reviewRounds.items.map(round => round.current), [true, true, false, false]);
+    assert.equal(result.input.reviewRounds.items.at(-1).state, 'approved');
+    assert.deepEqual(state.calls.filter(query => query.op.startsWith('review.rounds')).map(query => query.op), [op]);
+  });
+}
+
 test('completed work keeps a simulated review separate from an independent human review', async (t) => {
   const { call, bind } = await modelFixture(t, (query, st) => {
     if (query.op === 'work.list') {
