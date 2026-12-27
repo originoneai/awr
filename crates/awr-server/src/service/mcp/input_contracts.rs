@@ -478,6 +478,24 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
             "freshness":"Use the same fresh preparation as the command header."
         }));
     }
+    if op == "execution.prepare" {
+        classified.extend(["input_digest", "declared_scope"].map(str::to_owned));
+        sources.push(json!({
+            "fields":["input_digest","declared_scope"],
+            "read_op":"work.prepare",
+            "source":"Measure the actual inputs and declare every intended change within the task and claim.",
+            "scope_limit":"/data/visible_contract/scope_paths",
+            "freshness":super::DELIVERED_TARGET_GUIDANCE
+        }));
+    }
+    if op == "execution.report" {
+        classified.insert("observed_paths".to_owned());
+        sources.push(json!({
+            "fields":["observed_paths","baseline_transition"],
+            "source":"Report every actual change during this run, including imported paths and deletions. Optional Git attribution grants no scope exception.",
+            "freshness":super::DELIVERED_TARGET_GUIDANCE
+        }));
+    }
     if op == "delivery.candidate.select" {
         classified.extend(["expected_selected_digest", "candidate"].map(str::to_owned));
         sources.push(json!({
@@ -485,7 +503,8 @@ fn value_sources(tool: &str, op: &str, schema: &Value) -> Value {
             "read_op":"delivery.submission.describe",
             "pointers":{"expected_selected_digest":"/data/stored_selection/binding_digest or null",
                 "binding_values":"/data/binding_values","args_schema":"/data/command/args_schema"},
-            "material_inputs":"Measure the actual published immutable revision, target precondition, manifest bytes, SHA-256 values and byte lengths; descriptions do not supply those facts."
+            "material_inputs":"Measure the actual published immutable revision, target precondition, manifest bytes, SHA-256 values and byte lengths; descriptions do not supply those facts.",
+            "freshness":super::DELIVERED_TARGET_GUIDANCE
         }));
     }
     if op == "delivery.source.prepare" {

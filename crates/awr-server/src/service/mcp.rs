@@ -54,12 +54,14 @@ fn publish_missing_flat_arg(command: &mut Value, name: &str, schema: Value) {
     }
 }
 
+const DELIVERED_TARGET_GUIDANCE: &str = "If the Git target moved, preserve your work, settle earlier effects and verify the delivered commit. Where permitted, use an authorized clean workspace already at that commit. After fresh admission, replay only your in-scope changes, compare with the target and retest. Stop for conflicts, missing access or required separate review. Coordinate a separately source-reviewed baseline task for the exact paths of any out-of-scope import.";
+
 fn add_execution_prepare_input_schema(command: &mut Value) {
     let claim_id = json!({"type":"string","minLength":1,"maxLength":128,
         "description":"Exact current owned claim ID from task intake or work.prepare."});
     let declared_scope = json!({"type":"array","maxItems":128,"uniqueItems":true,
         "items":{"type":"string","minLength":1,"maxLength":4096},
-        "description":"Canonical project-relative paths within the published scope. No empty, dot or parent components, backslashes, colons or control characters. The server rechecks scope and authority."});
+        "description":format!("Canonical project-relative paths within the published scope. No empty, dot or parent components, backslashes, colons or control characters. The server rechecks scope and authority. {DELIVERED_TARGET_GUIDANCE}")});
     publish_missing_flat_arg(command, "claim_id", claim_id.clone());
     publish_missing_flat_arg(command, "declared_scope", declared_scope.clone());
     // Keep the shared args definitions wider. claim.acquire still accepts
@@ -307,7 +309,7 @@ fn add_baseline_transition_schema(command: &mut Value) {
     fields.insert("observed_paths".into(), json!({"type":"array","maxItems":128,"items":path,
         "description":"execution.report: all actual workspace effects from before to after this execution, including imported baseline paths. Always scope checked; never substitute the contribution diff against the imported target."}));
     fields.insert("baseline_transition".into(), json!({"type":["object","null"],"additionalProperties":false,
-        "description":"execution.report only: optional caller-asserted Git attribution. Omit for ordinary edits without a Git baseline import. This is never scope, release, target approval or filesystem proof. Revisions share one resource and format. If importing a baseline would exceed the coding scope, first settle coding, then use a separately source-reviewed exact-path baseline task; publish only after workspace settlement. Recheck source, claim, scope and actual effects.",
+        "description":format!("execution.report only: optional caller-asserted Git attribution. Omit for ordinary edits without a Git baseline import. This is never scope, release, target approval or filesystem proof. Revisions share one resource and format. {DELIVERED_TARGET_GUIDANCE} Recheck source, claim, scope and actual effects. Publish only after settlement and obtain fresh independent review."),
         "required":["kind","operation","workspace_before_revision","imported_revision","workspace_after_revision","contribution_paths"],
         "properties":{
             "kind":{"const":"caller_asserted_git_baseline_v1"},

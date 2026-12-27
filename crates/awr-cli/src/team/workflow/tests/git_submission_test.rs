@@ -118,6 +118,46 @@ fn submit_git_verifies_published_bytes_before_any_team_write() {
     fs::remove_dir_all(bare).unwrap();
 }
 
+#[test]
+fn submit_git_preserves_work_and_distinguishes_divergence_from_integration() {
+    let responses = reads("42").map(|r| r.to_string());
+    let (url, handle) = spawn_mock_team(responses.into_iter().cycle().take(8).collect());
+    let root = candidate_branch(&url);
+    let bare = root.with_extension("git");
+    git(&root, &["push", "origin", "candidate"]);
+    git(&root, &["switch", "main"]);
+    fs::write(root.join("interface.txt"), "accepted interface\n").unwrap();
+    git(&root, &["add", "interface.txt"]);
+    git(&root, &["commit", "-m", "Deliver interface"]);
+    git(&root, &["push", "origin", "main"]);
+    git(&root, &["switch", "candidate"]);
+    let preserved = git_head_sha(&root);
+    let divergent = run_submit_git(&root, &args(false), true).unwrap_err();
+    assert_eq!(preserved, git_head_sha(&root));
+    assert!(!root.join("interface.txt").exists());
+    // A separate maintainer has now integrated the whole development branch.
+    git(&root, &["switch", "main"]);
+    git(&root, &["merge", "--no-edit", "candidate"]);
+    git(&root, &["push", "origin", "main"]);
+    git(&root, &["switch", "candidate"]);
+    let integrated = run_submit_git(&root, &args(false), true).unwrap_err();
+    assert_eq!(preserved, git_head_sha(&root));
+    assert!(!root.join("interface.txt").exists());
+    let reads = handle.join().unwrap();
+    assert_eq!(reads.len(), 8);
+    assert!(reads.iter().all(|r| r.get("request_id").is_none()));
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(bare).unwrap();
+    assert!(
+        matches!(divergent, CliFailure::Local(Error::SourceConflict(ref message))
+        if message.contains("separate review") && message.contains("authorized clean workspace"))
+    );
+    assert!(
+        matches!(integrated, CliFailure::Local(Error::SourceConflict(ref message))
+        if message.contains("already includes") && message.contains("delivery receipt"))
+    );
+}
+
 const RETURNED_DIGEST: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
 fn returned_review_reads(revision: &str, selection: &str) -> Vec<String> {

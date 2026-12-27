@@ -144,11 +144,24 @@ async fn a_compact_catalog_client_lists_a_slim_command_tool_and_reads_every_cont
         "evidence.submit",
         "task.assign",
         "work.rework.resolve",
+        "execution.prepare",
+        "execution.report",
+        "delivery.candidate.select",
     ] {
         let args = json!({"protocol_version":1,"tool":"awr_team_command","op":op});
         let from_compact = call(&compact, "awr_team_input_contract", args.clone(), false).await;
         let from_full = call(&full, "awr_team_input_contract", args, false).await;
         assert_eq!(from_compact, from_full, "{op}");
+        if matches!(
+            op,
+            "execution.prepare" | "execution.report" | "delivery.candidate.select"
+        ) {
+            let guidance = from_compact["value_sources"].to_string();
+            assert!(guidance.contains("authorized clean workspace"));
+            assert!(guidance.contains("replay only your in-scope changes"));
+            assert!(guidance.contains("required separate review"));
+            assert_eq!(from_compact["usage"]["authority_granted"], false);
+        }
     }
     // A profile that does not exist is refused when listing; it is never guessed.
     let odd = connect_with_query(&server, "one", A, "catalog=odd")
@@ -2897,6 +2910,9 @@ async fn baseline_transition_discovery_and_report_are_concise_and_transport_stab
     let transition_description = transition_schema["description"].as_str().unwrap();
     assert!(transition_description.contains("caller-asserted Git attribution"));
     assert!(transition_description.contains("never scope"));
+    assert!(transition_description.contains("verify the delivered commit"));
+    assert!(transition_description.contains("reviewed baseline task"));
+    assert!(transition_description.contains("fresh independent review"));
     assert!(
         transition_schema["properties"]["contribution_paths"]["description"]
             .as_str()

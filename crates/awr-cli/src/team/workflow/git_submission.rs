@@ -34,7 +34,7 @@ fn read_git(root: &Path, args: &[&str]) -> awr_core::Result<String> {
         .output()
         .map_err(|_| invalid())?;
     if !out.status.success() {
-        return Err(Error::InvalidInput("Check that origin is available, fetch the current target and bring your branch up to date before submitting.".into()));
+        return Err(Error::InvalidInput("Check the local repository and origin. Confirm the exact target revision is available before submitting. Keep the current branch unchanged.".into()));
     }
     String::from_utf8(out.stdout).map_err(|_| invalid())
 }
@@ -91,10 +91,29 @@ fn published(root: &Path, args: &SubmitGitArgs) -> awr_core::Result<Published> {
     let head = read_git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
     let refs = read_git(root, &["ls-remote", "--refs", "origin", &branch, &target])?;
     let base = advertised(&refs, &target)?.to_owned();
-    if advertised(&refs, &branch)? != head || base == head {
+    if advertised(&refs, &branch)? != head {
         return Err(Error::SourceConflict("Publish a distinct development commit on origin. Its exact branch tip must match HEAD.".into()));
     }
-    read_git(root, &["merge-base", "--is-ancestor", &base, &head])?;
+    // A target that already includes this branch needs receipt inspection,
+    // whereas a divergent branch needs a new, independently reviewed result.
+    // Never pull into a workspace whose scope may exclude the upstream files.
+    let common = read_git(root, &["merge-base", "--all", &base, &head])?;
+    let mut ancestors = common.lines();
+    let Some(ancestor) = ancestors.next().filter(|_| ancestors.next().is_none()) else {
+        return Err(Error::SourceConflict(
+            "Cannot determine a unique shared revision. Preserve both branches and confirm the integration plan.".into(),
+        ));
+    };
+    if ancestor == head {
+        return Err(Error::SourceConflict(
+            "The target already includes this branch. Check the delivery receipt and review status before submitting again.".into(),
+        ));
+    }
+    if ancestor != base {
+        return Err(Error::SourceConflict(
+            "The branches diverged. Preserve both commits and confirm the delivered target. If separate review is required or paths conflict, coordinate the update first. Otherwise, after settlement and fresh admission, replay only your changes in an authorized clean workspace already at the target, retest and seek fresh review.".into(),
+        ));
+    }
     let object = format!("{head}:{}", args.file);
     let size = read_git(root, &["cat-file", "-s", &object])?
         .trim()

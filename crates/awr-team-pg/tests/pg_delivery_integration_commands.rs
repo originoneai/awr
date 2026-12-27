@@ -508,9 +508,13 @@ async fn rejected_integration_is_version_bound_and_does_not_grant_execution_perm
         .await
         .unwrap();
     assert_eq!(inspected["data"]["target_changed"], true);
-    // A moved target is imported before the next coding execution begins: an admitted execution
-    // scope checks imported baseline paths, so guidance must not send the update into one.
+    // A clean workspace can already contain the delivered target. Any
+    // actual import is still subject to the original scope checks.
     let action = inspected["data"]["guidance"]["action"].as_str().unwrap();
+    assert!(action.contains("authorized clean workspace already at that commit"));
+    assert!(action.contains("replay only your in-scope changes"));
+    assert!(action.contains("separate review is required"));
+    assert!(action.contains("fresh independent review"));
     assert!(
         action.contains("before the next coding execution begins"),
         "{action}"

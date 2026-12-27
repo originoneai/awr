@@ -508,6 +508,12 @@ mod workspace_settlement_tests {
                     .contains("awr team execution report")
             );
             assert!(hint.to_string().len() < 1500);
+            let note = hint["action"]["note"].as_str().unwrap();
+            assert!(note.contains("Report all changes, imports and deletions"));
+            assert!(note.contains("settle first"));
+            assert!(note.contains("replay only in-scope changes"));
+            assert!(note.contains("after fresh admission"));
+            assert!(note.contains("Outside-scope imports need review"));
             for field in ["when", "because", "recheck_on"] {
                 assert!(!hint[field].as_str().unwrap().is_empty());
             }

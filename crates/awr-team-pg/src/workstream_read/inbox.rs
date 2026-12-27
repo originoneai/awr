@@ -672,7 +672,7 @@ fn select(
             "your settled result has no selected neutral delivery",
             "this task has a configured delivery chain",
             "delivery.neutral.inspect",
-            "Inspect the delivery channel. For a single local Git artifact, publish your branch and use awr team submit-git. Otherwise bind a candidate and readable manifest evidence through the authorized channel before review.",
+            crate::delivery_guidance::SUBMISSION_ACTION,
         )
     } else if involved
         && !closed
@@ -1038,6 +1038,28 @@ mod tests {
             !note.contains("route.reuse") && !note.contains("discover"),
             "{note}"
         );
+    }
+
+    #[test]
+    fn a_settled_owner_checks_the_target_before_first_publication() {
+        let mut data = route_available();
+        data["responsibility"]["relation"] = json!("owned_by_me");
+        data["collaboration"]["candidate"] = Value::Null;
+        data["collaboration"]["delivery_required"] = json!(true);
+        data["execution"] = json!({"state":"succeeded","effects_settled":true});
+        let advice = |v: &Value| select(v, false, false, true, false, false, true);
+        let hint = advice(&data).unwrap();
+        assert_eq!(hint["code"], "submission");
+        assert_eq!(hint["action"]["op"], "delivery.neutral.inspect");
+        assert!(hint.to_string().len() < 1000);
+        let note = hint["action"]["note"].as_str().unwrap();
+        assert!(note.contains("verify the delivered commit"));
+        assert!(note.contains("clean workspace already at that commit"));
+        assert!(note.contains("replay only your in-scope changes"));
+        assert!(note.contains("reviewed baseline task"));
+        assert!(note.contains("independent review"));
+        data["execution"]["effects_settled"] = json!(false);
+        assert!(advice(&data).is_none_or(|other| other["code"] != "submission"));
     }
 
     #[test]

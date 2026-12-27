@@ -407,6 +407,26 @@ integration keep their separate meanings and do not upgrade this origin. If no
 transition was reported, both the full field and descriptor are absent; existing
 V1/V2 receipt shapes and canonical digests remain unchanged.
 
+### Continuing after another contributor delivers
+
+Compare the published branch with the current target and confirm the accepted
+upstream revision using the delivery receipt. If the target already contains
+the branch, inspect the existing integration and receipt before trying to
+deliver again. A commit in Git alone cannot prove approval.
+
+When the project permits a fresh workspace, preserve the original branch and
+settle its execution first. Use an authorized, clean workspace already at the
+verified target. Check the original contribution against the unique common
+ancestor. After fresh admission, apply only that contribution within the
+declared scope. Confirm the target is an ancestor of the new candidate and
+check the complete difference from the target, including deletions and both
+sides of renames. Retest, settle, then publish for fresh independent review.
+
+Stop on a conflict, an unexpected path, an uncertain result or a changed
+target. A requirement for separate review or retaining both original commits
+still applies. When the existing workspace must import out-of-scope files, use
+the bounded process below. AWR never changes a checkout during submission.
+
 ### A bounded local baseline update
 
 When an import would exceed a coding task's scope, settle the coding execution
