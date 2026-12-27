@@ -2139,6 +2139,24 @@ function validFiveFacts(value, expectedWorkId = null, expectedContractHash = nul
     if (expectedContractHash !== null && value.contract_hash !== expectedContractHash) return false;
   }
   if (value.goal_closable !== undefined && typeof value.goal_closable !== 'boolean') return false;
+  if (value.simulated_review_completion !== undefined
+    && typeof value.simulated_review_completion !== 'boolean') return false;
+  if (value.simulated_review_completion) {
+    const required = value.required_completion_stages;
+    const missing = value.missing_required_stages;
+    if (!isBoundedId(value.work_id) || !value.contract_hash || !isBoundedId(value.approved?.round_id)
+      || value.goal_closable !== false || value.post_delivery_risk?.has_risk !== false
+      || !Array.isArray(missing) || missing.length !== 1 || missing[0] !== 'approved'
+      || !Array.isArray(required) || !required.includes('approved')
+      || !required.includes('implemented') || !required.includes('verified')
+      || value.implemented?.status !== 'satisfied' || value.verified?.status !== 'satisfied'
+      || value.approved?.status !== 'simulated_only'
+      || value.approved.independence_kind !== 'simulated_member_independent'
+      || value.approved.approval_basis !== 'simulated_member_independent_review'
+      || value.merged?.status !== (required.includes('merged') ? 'satisfied' : 'not_applicable')
+      || required.includes('released_or_delivered')
+      || value.released_or_delivered?.status === 'rolled_back') return false;
+  }
   const optionalStrings = (items) => items === undefined
     || (Array.isArray(items) && items.every((s) => typeof s === 'string' && s.length > 0));
   if (!optionalStrings(value.required_completion_stages) || !optionalStrings(value.missing_required_stages)

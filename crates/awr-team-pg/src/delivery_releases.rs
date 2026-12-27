@@ -290,6 +290,10 @@ pub struct FiveFactCompletionProjection {
     pub merged: MergedFact,
     pub released_or_delivered: ReleasedOrDeliveredFact,
     pub goal_closable: bool,
+    /// A current receipt meets the default simulated-member policy. This
+    /// grants neither formal approval nor permission to close the goal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub simulated_review_completion: bool,
     pub missing_required_stages: Vec<CompletionStage>,
     pub post_delivery_risk: PostDeliveryRisk,
 }
@@ -1016,6 +1020,9 @@ impl DeliveryReleaseStore {
             // activate manual attestation opt-ins or grant live completion eligibility.
             contract.manual_attestation_policy = None;
         }
+        let default_simulation = contract_body_valid
+            && contract.completion_policy == crate::review::simulated_member::POLICY
+            && contract.required_completion_stages.is_empty();
         let work_state = tx
             .query_one(
                 "SELECT EXISTS(
@@ -1027,12 +1034,23 @@ impl DeliveryReleaseStore {
                  ), EXISTS(
                     SELECT 1 FROM awr_team.wait_items
                     WHERE tenant_id = $1 AND project_id = $2 AND work_id = $3 AND state = 'open'
-                 )",
-                &[&tenant_id, &project_id, &work_id],
+                 ), CASE WHEN $4 THEN (
+                    SELECT r.id FROM awr_team.work_runtime w
+                    JOIN awr_team.completion_receipts r
+                      ON r.tenant_id=w.tenant_id AND r.project_id=w.project_id
+                     AND r.scope_id=w.scope_id AND r.work_id=w.work_id AND r.id=w.selected_completion_id
+                    WHERE w.tenant_id=$1 AND w.project_id=$2 AND w.scope_id='main' AND w.work_id=$3
+                      AND w.state='completed' AND NOT w.recovery_blocked
+                      AND EXISTS (SELECT 1 FROM awr_team.completion_evidence link
+                           WHERE link.tenant_id=r.tenant_id AND link.project_id=r.project_id
+                             AND link.completion_id=r.id AND link.evidence_id=r.evidence_id)
+                 ) END",
+                &[&tenant_id, &project_id, &work_id, &default_simulation],
             )
             .await?;
         let has_delivery_target: bool = work_state.get(0);
         let waiting: bool = work_state.get(1);
+        let linked_completion: Option<String> = work_state.get(2);
         let required_stages = effective_required_stages(&contract, has_delivery_target);
 
         let current_epoch: String = tx
@@ -1051,18 +1069,22 @@ impl DeliveryReleaseStore {
         }
         let mut implemented =
             project_implemented(tx, tenant_id, project_id, work_id, &contract_hash).await?;
-        let (mut approved, reviewed_target, approved_not_closable) =
-            Box::pin(project_approved_detailed(
-                tx,
-                tenant_id,
-                project_id,
-                work_id,
-                &contract,
-                &contract_hash,
-                &current_epoch,
-                selected.as_ref(),
-            ))
-            .await?;
+        let ProjectedReview {
+            mut approved,
+            reviewed_target,
+            approved_not_closable,
+            decision_id,
+        } = Box::pin(project_approved_detailed(
+            tx,
+            tenant_id,
+            project_id,
+            work_id,
+            &contract,
+            &contract_hash,
+            &current_epoch,
+            selected.as_ref(),
+        ))
+        .await?;
         let (verify_artifact_digest, verify_execution_id) = match reviewed_target {
             Some((digest, exec_id)) => (digest, exec_id),
             None => (
@@ -1163,6 +1185,33 @@ impl DeliveryReleaseStore {
         }
         let goal_closable = !waiting && missing_required_stages.is_empty();
 
+        // The default formal approval gate stays closed for simulations. Only
+        // describe a policy-level completion after finalization, with the same
+        // authenticated receipt used to accept this result as a dependency.
+        let simulated_review_completion = linked_completion.is_some()
+            && !waiting
+            && !approved_not_closable
+            && !post_delivery_risk.has_risk
+            && released_or_delivered.status != ReleasedFactStatus::RolledBack
+            && approved.status == ApprovedFactStatus::SimulatedOnly
+            && missing_required_stages.as_slice() == [CompletionStage::Approved]
+            && Box::pin(crate::review::current_dependency_receipt(
+                tx,
+                tenant_id,
+                project_id,
+                work_id,
+                "main",
+                Some(awr_team::DependencyAcceptanceMode::SimulatedMemberIndependent),
+            ))
+            .await?
+            .is_some_and(|receipt| {
+                let basis: Value = receipt.get("approved_by_json");
+                Some(receipt.get::<_, String>("id")) == linked_completion
+                    && receipt.get::<_, String>("contract_hash") == contract_hash
+                    && basis["review_round_id"].as_str() == approved.round_id.as_deref()
+                    && basis["review_decision_id"].as_str() == decision_id.as_deref()
+            });
+
         Ok(FiveFactCompletionProjection {
             work_id: work_id.to_owned(),
             contract_hash,
@@ -1173,6 +1222,7 @@ impl DeliveryReleaseStore {
             merged,
             released_or_delivered,
             goal_closable,
+            simulated_review_completion,
             missing_required_stages,
             post_delivery_risk,
         })
@@ -3741,6 +3791,13 @@ fn bound_diagnostic_runs(
     (bounded, truncated, truncated.then_some(total))
 }
 
+struct ProjectedReview {
+    approved: ApprovedFact,
+    reviewed_target: Option<(Option<String>, Option<String>)>,
+    approved_not_closable: bool,
+    decision_id: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn project_approved_detailed(
     tx: &Transaction<'_>,
@@ -3751,7 +3808,7 @@ async fn project_approved_detailed(
     contract_hash: &str,
     current_epoch: &str,
     selected: Option<&ActiveCandidateSelection>,
-) -> PgResult<(ApprovedFact, Option<(Option<String>, Option<String>)>, bool)> {
+) -> PgResult<ProjectedReview> {
     let round = tx
         .query_opt(
             "SELECT id, round_index, state, contract_hash, evidence_id, bundle_hash,
@@ -3764,8 +3821,8 @@ async fn project_approved_detailed(
         )
         .await?;
     let Some(round) = round else {
-        return Ok((
-            ApprovedFact {
+        return Ok(ProjectedReview {
+            approved: ApprovedFact {
                 status: ApprovedFactStatus::Missing,
                 reviewer_actor_id: None,
                 independence_kind: None,
@@ -3773,9 +3830,10 @@ async fn project_approved_detailed(
                 round_id: None,
                 round_index: None,
             },
-            None,
-            false,
-        ));
+            reviewed_target: None,
+            approved_not_closable: false,
+            decision_id: None,
+        });
     };
     let round_id: String = round.get(0);
     let round_index: i32 = round.get(1);
@@ -4533,10 +4591,8 @@ async fn project_approved_detailed(
     .then_some(reviewed_target)
     .flatten();
 
-    let effective_not_closable = approved_not_closable && status == ApprovedFactStatus::Satisfied;
-
-    Ok((
-        ApprovedFact {
+    Ok(ProjectedReview {
+        approved: ApprovedFact {
             status,
             reviewer_actor_id,
             independence_kind,
@@ -4544,9 +4600,10 @@ async fn project_approved_detailed(
             round_id: Some(round_id),
             round_index: Some(round_index),
         },
-        effective_target,
-        effective_not_closable,
-    ))
+        reviewed_target: effective_target,
+        approved_not_closable,
+        decision_id,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

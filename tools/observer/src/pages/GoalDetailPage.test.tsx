@@ -309,7 +309,7 @@ describe('GoalDetailPage', () => {
     expect(screen.queryByTestId('goal-fact-verified')).toBeNull();
   });
 
-  it.each(['zh-CN', 'en-US'])('separates visible completion, independent review, returns and partial session records in %s', async (language) => {
+  it.each(['zh-CN', 'en-US'])('separates visible completion, returns and partial session records in %s', async (language) => {
     await i18n.changeLanguage(language);
     const value = structuredClone(LIVE_GOAL_INSPECT);
     const goal = value.result.data.goal;
@@ -328,7 +328,7 @@ describe('GoalDetailPage', () => {
     renderApp('/goals/ship?scope=demo');
     const facts = await screen.findByTestId('goal-facts-strip');
     const zh = language === 'zh-CN';
-    expect(facts.textContent).toContain(zh ? '已完成 1 / 2 件，其中 0 件通过独立复核' : '1 of 2 complete, including 0 independently verified');
+    expect(facts.textContent).toContain(zh ? '已记录完成 1 / 2 件' : 'Completion recorded for 1 of 2');
     expect(facts.textContent).toContain(zh ? '退回 2 次，已确认返工 1 次' : 'Returns 2, rework acknowledged 1');
     expect(document.body.textContent).toContain(zh ? '扣除并行重叠后 2 分钟' : 'excluding overlap 2 min');
     expect(document.body.textContent).toContain(zh ? '输出 未记录' : 'unrecorded output');
@@ -337,6 +337,41 @@ describe('GoalDetailPage', () => {
     expect(document.body.textContent).not.toContain('private-receipt');
     expect(screen.getByText('Supporting task', { exact: false }).closest('details')?.open).toBe(false);
     expect(findHumanLanguageViolations(document.body)).toEqual([]);
+  });
+
+  it.each(['zh-CN', 'en-US'])('keeps personal verification separate from receipts without a review method in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const value = structuredClone(LIVE_GOAL_INSPECT);
+    const goal = value.result.data.goal;
+    Object.assign(goal, { progress: {
+      active_tasks: 3, completed: 3, independently_verified: 2, personal_verified: 1,
+      stale_completions: 0, return_count: 0, rework_count: 0, shared_tasks: 0,
+    } });
+    Object.assign(goal.tasks[0], { status: 'completed', outcome: {
+      completion_status: 'current', independently_verified: true, return_count: 0, rework_count: 0,
+    } });
+    setupGoalMock({ goalInspect: () => json(value) });
+    renderApp('/goals/ship?scope=demo');
+    const facts = await screen.findByTestId('goal-facts-strip');
+    const row = screen.getByText('Visible task').closest('[data-testid^="goal-task-row-"]');
+    expect(facts.textContent).toContain(language === 'zh-CN'
+      ? '已记录完成 3 / 3 件（其中 1 件已在个人阶段核验）'
+      : 'Completion recorded for 3 of 3 (1 verified in the personal phase)');
+    expect(row?.textContent).toContain(i18n.t('goals.recorded'));
+    expect(row?.textContent).not.toMatch(/独立复核|已核验|verified|simulated|真人|human approval/i);
+  });
+
+  it('counts only current receipts when every task is visible and there is no rollup', async () => {
+    const value = structuredClone(LIVE_GOAL_INSPECT);
+    const goal = value.result.data.goal;
+    Object.assign(value.result.data, { total: 2, next_cursor: null, truncated: false });
+    goal.hidden_task_count = 0;
+    Object.assign(goal.tasks[0], { status: 'completed', outcome: { completion_status: 'current', independently_verified: true } });
+    Object.assign(goal.tasks[1], { outcome: { completion_status: 'not_completed', independently_verified: false } });
+    setupGoalMock({ goalInspect: () => json(value) });
+    renderApp('/goals/ship?scope=demo');
+    expect((await screen.findByTestId('goal-facts-strip')).textContent).toContain('已记录完成 1 / 2 件');
+    expect(screen.queryByTestId('goal-fact-verified')).toBeNull();
   });
 
   it('keeps previously loaded tasks when a continuation belongs to a different version', async () => {

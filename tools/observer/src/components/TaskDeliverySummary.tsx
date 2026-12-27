@@ -32,6 +32,7 @@ export interface FiveFactsSummaryData {
   approvedIndependenceKind: string | null;
   mergedStatus: string | null;
   goalClosable: boolean | null;
+  simulatedReviewCompletion: boolean;
   missingRequiredStages: string[];
   release: LiveReleaseFact;
   postDeliveryRisk: boolean;
@@ -134,6 +135,14 @@ export function extractFiveFactsSummary({
     mergedStatus: asText(merged?.status)?.toLowerCase() ?? null,
     missingRequiredStages: asArray(fiveFacts?.missing_required_stages).filter((stage): stage is string => typeof stage === 'string'),
     goalClosable: typeof fiveFacts?.goal_closable === 'boolean' ? fiveFacts.goal_closable : null,
+    // Only the current projection can attest completion under a simulated review policy.
+    simulatedReviewCompletion: fiveFacts?.simulated_review_completion === true
+      && Boolean(fiveFacts.work_id && fiveFacts.contract_hash && approved?.round_id)
+      && fiveFacts.work_id === snapshot?.work_id && fiveFacts.contract_hash === snapshot?.contract_hash
+      && approved?.round_id === snapshot?.observation?.collaboration?.review?.id
+      && approved?.independence_kind === 'simulated_member_independent'
+      && approved.approval_basis === 'simulated_member_independent_review'
+      && postRisk?.has_risk === false,
     release: {
       status: releaseStatus,
       automaticallyVerified,
@@ -277,7 +286,9 @@ export function formatClosureStep({ facts, fiveFacts, loading, failed, t }: {
   }
   if (fiveFacts.goalClosable === false && facts.simulatedReview && fiveFacts.approvedStatus === 'simulated_only'
     && missing.length === 1 && missing[0] === 'approved') {
-    return { text: t('acceptance.statusApprovalOutstanding'), tone: 'warning' };
+    return fiveFacts.simulatedReviewCompletion
+      ? { text: t('acceptance.statusSimulatedReviewCompleted'), tone: 'positive' }
+      : { text: t('acceptance.statusApprovalOutstanding'), tone: 'warning' };
   }
   if ((facts.integrationConfirmed || fiveFacts.mergedStatus === 'satisfied')
     && (fiveFacts.release.status === 'pending' || missing.includes('released_or_delivered'))) {
@@ -325,8 +336,8 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
   const loading = delivery.isPending || (round && review.isPending)
     || (request && integration.isPending) || (receipt && completion.isPending);
   const failed = delivery.isError || review.isError || integration.isError || completion.isError || facts.completionBindingMissing;
-  const method = facts.simulatedReview ? t('acceptance.simulatedReview')
-    : facts.humanIndependentReview ? t('acceptance.humanIndependentReview') : null;
+  const closure = formatClosureStep({ facts, fiveFacts, loading: Boolean(loading), failed, t });
+  const confirmed = closure.tone === 'positive';
 
   const steps: DeliveryStep[] = [];
 
@@ -371,62 +382,46 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
     ...formatVerificationStep({ snapshot, fiveFacts, personalHistory: facts.personalHistoryCompletion, t }),
   });
 
-  // Fact 3: Approved (simulated reviews remain visually and textually distinct from independent human approval)
-  if (round) {
-    const simulatedOnly = facts.simulatedReview
-      || fiveFacts.approvedStatus === 'simulated_only'
-      || fiveFacts.approvedIndependenceKind === 'simulated_member_independent';
-    const approvedByFacts = facts.reviewApproved || fiveFacts.approvedStatus === 'satisfied';
-    const effectiveMethod = method
-      ?? (fiveFacts.approvedStatus === 'satisfied'
-        ? (fiveFacts.approvedIndependenceKind === 'simulated_member_independent'
-          ? t('acceptance.simulatedReview')
-          : t('acceptance.humanIndependentReview'))
-        : null);
-    steps.push({
-      key: 'review',
-      title: t('acceptance.fiveFacts.approved'),
-      text: review.isPending ? t('common.loading') : review.isError ? t('acceptance.statusUnknown')
-        : fiveFacts.approvedStatus === 'invalidated' ? t('acceptance.fiveFacts.statusApprovalInvalidated')
-          : approvedByFacts ? (effectiveMethod ? t('projectAcceptance.reviewBy', { method: effectiveMethod }) : t('acceptance.statusApproved'))
-            : facts.reviewState === 'open' ? t('acceptance.statusReviewPending')
-              : facts.reviewState === 'rejected' ? t('outcomeReviews.states.rejected') : t('acceptance.unconfirmed'),
-      tone: review.isPending ? 'neutral'
-        : fiveFacts.approvedStatus === 'invalidated' ? 'warning'
-          : approvedByFacts ? (simulatedOnly ? 'warning' : 'positive') : 'warning',
-    });
-    if (facts.reviewApproved) {
-      steps.push({
-        key: 'human',
-        title: t('plan.detail.humanApproval'),
-        text: facts.humanApproval === null ? t('acceptance.unconfirmed')
-          : facts.humanApproval ? t('acceptance.statusRecorded') : t('acceptance.statusNoRecord'),
-        tone: facts.humanApproval ? 'positive' : 'neutral',
-      });
+  // Fact 3: Passing review does not identify a human approver.
+  const simulated = facts.simulatedReview || fiveFacts.approvedStatus === 'simulated_only'
+    || fiveFacts.approvedIndependenceKind === 'simulated_member_independent';
+  const method = simulated ? t('acceptance.simulatedReview')
+    : facts.humanIndependentReview ? t('acceptance.humanIndependentReview') : null;
+  const reviewStep = (): Pick<DeliveryStep, 'text' | 'tone'> => {
+    if (round && review.isPending) return { text: t('common.loading'), tone: 'neutral' };
+    if (round && review.isError) return { text: t('acceptance.statusUnknown'), tone: 'warning' };
+    if (fiveFacts.approvedStatus === 'invalidated') {
+      return { text: t('acceptance.fiveFacts.statusApprovalInvalidated'), tone: 'warning' };
     }
-  } else {
-    const approvedText = fiveFacts.approvedStatus === 'satisfied'
-      ? (fiveFacts.approvedIndependenceKind === 'simulated_member_independent'
-        ? t('projectAcceptance.reviewBy', { method: t('acceptance.simulatedReview') })
-        : t('projectAcceptance.reviewBy', { method: t('acceptance.humanIndependentReview') }))
-      : fiveFacts.approvedStatus === 'simulated_only'
-        ? t('projectAcceptance.reviewBy', { method: t('acceptance.simulatedReview') })
-        : fiveFacts.approvedStatus === 'invalidated'
-          ? t('acceptance.fiveFacts.statusApprovalInvalidated')
-          : facts.personalHistoryCompletion
-            ? t('acceptance.fiveFacts.statusPersonalBaselinePendingReview')
-            : t('acceptance.fiveFacts.statusNotReviewed');
-    const approvedTone: DeliveryStep['tone'] = fiveFacts.approvedStatus === 'satisfied'
-      && fiveFacts.approvedIndependenceKind !== 'simulated_member_independent'
-      ? 'positive'
-      : fiveFacts.approvedStatus === 'simulated_only' || fiveFacts.approvedStatus === 'invalidated'
-        ? 'warning'
-        : 'neutral';
+    if (facts.reviewApproved || fiveFacts.approvedStatus === 'satisfied'
+      || (!round && fiveFacts.approvedStatus === 'simulated_only')) {
+      return {
+        text: method ? t('projectAcceptance.reviewBy', { method }) : t('acceptance.statusApproved'),
+        tone: simulated && !(confirmed && fiveFacts.simulatedReviewCompletion) ? 'warning' : 'positive',
+      };
+    }
+    if (!round) {
+      return {
+        text: facts.personalHistoryCompletion
+          ? t('acceptance.fiveFacts.statusPersonalBaselinePendingReview')
+          : t('acceptance.fiveFacts.statusNotReviewed'),
+        tone: 'neutral',
+      };
+    }
+    return {
+      text: facts.reviewState === 'open' ? t('acceptance.statusReviewPending')
+        : facts.reviewState === 'rejected' ? t('outcomeReviews.states.rejected') : t('acceptance.unconfirmed'),
+      tone: 'warning',
+    };
+  };
+  steps.push({ key: 'review', title: t('acceptance.stepReview'), ...reviewStep() });
+  if (facts.reviewApproved) {
     steps.push({
-      key: 'review',
-      title: t('acceptance.fiveFacts.approved'),
-      text: approvedText,
-      tone: approvedTone,
+      key: 'human',
+      title: t('plan.detail.humanApproval'),
+      text: facts.humanApproval === null ? t('acceptance.unconfirmed')
+        : facts.humanApproval ? t('acceptance.statusRecorded') : t('acceptance.statusNoRecord'),
+      tone: facts.humanApproval ? 'positive' : 'neutral',
     });
   }
 
@@ -484,8 +479,6 @@ export function TaskDeliverySummary({ project, workId, snapshot }: {
     tone: 'neutral',
   });
 
-  const closure = formatClosureStep({ facts, fiveFacts, loading: Boolean(loading), failed, t });
-  const confirmed = closure.tone === 'positive';
   const Icon = confirmed ? CircleCheckIcon : InfoIcon;
   const releaseHistoryNote = fiveFacts.release.historyCount > 0
     ? (fiveFacts.release.rollbackCount > 0

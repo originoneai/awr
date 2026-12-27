@@ -118,6 +118,7 @@ async fn open_decision_blocks_finalization_without_discarding_agent_approval() {
     f.integrate().await;
     let before = read_review_facts(&f, false).await;
     assert_eq!(before["approved"]["status"], "satisfied");
+    assert!(before.get("simulated_review_completion").is_none());
     assert_eq!(before["goal_closable"], true, "{before}");
     let request = request_delivery_decision(&f).await;
     let waiting = read_review_facts(&f, true).await;
@@ -188,6 +189,40 @@ async fn open_decision_does_not_hide_an_agent_reviewer_client_conflict() {
         "UPDATE awr_team.review_decisions SET reviewer_client_id='cli-a'",
     )
     .await;
+}
+
+#[tokio::test]
+async fn simulated_completion_requires_finalization_and_current_review_provenance() {
+    let f = setup_simulated_content_integration().await;
+    f.integrate().await;
+    let before = read_review_facts(&f, false).await;
+    assert!(before.get("simulated_review_completion").is_none());
+    assert_eq!(before["missing_required_stages"], json!(["approved"]));
+    run(
+        &f.reads,
+        SUPERVISOR,
+        "finalize-simulation",
+        "delivery.finalize",
+        finalization_args(&f),
+    )
+    .await;
+    let completed = read_review_facts(&f, false).await;
+    assert_eq!(
+        completed["simulated_review_completion"], true,
+        "{completed}"
+    );
+    assert_eq!(completed["approved"]["status"], "simulated_only");
+    assert_eq!(completed["goal_closable"], false);
+    assert_eq!(completed["missing_required_stages"], json!(["approved"]));
+
+    f.admin
+        .batch_execute("UPDATE awr_team.executions SET workspace_effects_settled=false")
+        .await
+        .unwrap();
+    let invalidated = read_review_facts(&f, false).await;
+    assert_eq!(invalidated["approved"]["status"], "invalidated");
+    assert!(invalidated.get("simulated_review_completion").is_none());
+    assert_eq!(receipt_count(&f).await, 1);
 }
 
 #[tokio::test]

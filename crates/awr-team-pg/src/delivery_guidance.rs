@@ -1,27 +1,27 @@
-//! Shared next-action wording for a repository integration that was refused because the target
-//! moved.
-//!
-//! An admitted execution observes every workspace effect, imported baseline paths included, and
-//! fails with a scope violation when an observed path lies outside its declared scope (see
-//! `execution.rs`). A target that moved by files outside the work's own scope therefore cannot be
-//! imported inside the next coding execution. The workspace instructions call that update "a
-//! separate source-reviewed task performed before coding begins or after all earlier effects are
-//! settled". Guidance that told the developer to update "in a new admitted execution" led a native
-//! run into exactly that failure, so every site that names this next action builds it from the
-//! text below: the integration inspection, the owner's work inbox and the refusal to complete a
-//! work whose integration was rejected because the target moved.
+//! Repository advice preserves the distinction between a workspace that
+//! already contains the delivered target and an import that changes files.
 
-/// What the responsible developer does after a changed target, without the surrounding sentence.
+/// Before first publication, the target may already contain a teammate's work.
+pub(crate) const SUBMISSION_ACTION: &str = "Check the channel and Git target before publishing. \
+    If it moved, verify the delivered commit. Where permitted, use a clean workspace already at that \
+    commit. If blocked or separate review is required, stop and arrange a reviewed baseline task. \
+    Otherwise, after fresh admission, replay only your in-scope changes and retest. \
+    After settlement, use awr team submit-git for one local Git \
+    artifact or submit a candidate and manifest through the authorized channel for independent review.";
+
 macro_rules! revision_steps {
     () => {
-        "The responsible developer updates the workspace to the current target as a separate \
-         baseline step before the next coding execution begins (an admitted execution observes \
-         imported baseline paths and fails with a scope violation when they lie outside its \
-         declared scope; if the project requires a source-reviewed baseline task for those paths, \
-         the supervisor creates it first), then retests in a new admitted execution, publishes a \
-         new candidate with its actual target precondition and obtains fresh independent review."
+        "Preserve your work and settle prior effects. Verify the delivered commit and current target \
+         before the next coding execution begins. If the project permits, use an authorized clean \
+         workspace already at that commit. Importing outside your scope is a scope violation. \
+         If access is missing, the changes conflict or separate review is required, stop and arrange \
+         a source-reviewed baseline task for the exact paths. Otherwise, in a new admitted execution \
+         replay only your in-scope changes, check the diff against the target and retest. Settle \
+         before publishing a new candidate and request fresh independent review."
     };
 }
+
+pub(crate) const TARGET_CHANGED_PREPARE_ACTION: &str = revision_steps!();
 
 /// Next action of a rejected integration whose target moved, as shown by the integration
 /// inspection to every authorized reader.
@@ -42,18 +42,18 @@ pub(crate) const TARGET_CHANGED_COMPLETION_ACTION: &str = concat!(
 /// Next action in the work inbox of the developer who owns the rejected work. Inbox guidance is
 /// bounded (one item must stay under 1000 bytes), so this is the short form of
 /// [`TARGET_CHANGED_INSPECT_ACTION`]; the inspection carries the full text.
-pub(crate) const TARGET_CHANGED_OWN_REJECTION_ACTION: &str = "Inspect the rejection. If the target \
-    changed, use work.prepare to resume your own session/claim, update the workspace to the \
-    current target before the next coding execution begins (an admitted execution fails with a \
-    scope violation on imported paths outside its scope), then retest in a new admitted execution \
-    and request independent review of a new candidate. Otherwise resolve the recorded refusal \
-    before retrying; old approval cannot authorize changed content.";
+pub(crate) const TARGET_CHANGED_OWN_REJECTION_ACTION: &str = "Check the refusal. If the target moved, \
+    resume your own session/claim and verify the delivered commit before the next coding execution begins. \
+    Use an authorized clean workspace already there to avoid a scope violation. If restricted, coordinate \
+    a reviewed baseline task. Otherwise replay only your in-scope changes in a new admitted execution, \
+    retest and seek fresh review. The old approval cannot authorize changed content.";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [&str; 3] = [
+    const ALL: [&str; 4] = [
+        TARGET_CHANGED_PREPARE_ACTION,
         TARGET_CHANGED_INSPECT_ACTION,
         TARGET_CHANGED_OWN_REJECTION_ACTION,
         TARGET_CHANGED_COMPLETION_ACTION,
@@ -73,6 +73,9 @@ mod tests {
                 "update must precede the execution: {text}"
             );
             assert!(text.contains("scope violation"), "explains why: {text}");
+            assert!(text.contains("clean workspace"));
+            assert!(text.contains("replay only your in-scope changes"));
+            assert!(text.contains("reviewed baseline task"));
         }
     }
 

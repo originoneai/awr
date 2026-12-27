@@ -399,7 +399,38 @@ test('bridge forwards live five_facts verbatim across Merged -> Released -> Roll
       assert.deepEqual(compRes.json.result.data.five_facts, currentFacts);
     }
 
+    currentFacts = makeLiveFiveFacts('merged');
+    currentFacts.required_completion_stages = ['implemented', 'verified', 'approved', 'merged'];
+    currentFacts.missing_required_stages = ['approved'];
+    currentFacts.released_or_delivered.status = 'not_applicable';
+    currentFacts.simulated_review_completion = true;
+    Object.assign(currentFacts.approved, {
+      status: 'simulated_only',
+      independence_kind: 'simulated_member_independent',
+      approval_basis: 'simulated_member_independent_review',
+    });
+    const simulated = await get(bridge.base, workUrl);
+    assert.deepEqual(simulated.json.work.five_facts, currentFacts);
+    for (const override of [
+      { goal_closable: true },
+      { work_id: undefined },
+      { contract_hash: undefined },
+      { approved: { ...currentFacts.approved, round_id: undefined } },
+      { missing_required_stages: ['approved', 'verified'] },
+      { verified: { status: 'failed' } },
+      { post_delivery_risk: { has_risk: true } },
+      { merged: { status: 'pending' } },
+      { approved: { ...currentFacts.approved, independence_kind: 'team_independent' } },
+    ]) {
+      const original = currentFacts;
+      currentFacts = { ...original, ...override };
+      assert.equal((await get(bridge.base, workUrl)).json.error?.code, 'BadGateway');
+      currentFacts = original;
+    }
+
     for (const corrupt of [
+      (facts) => { facts.simulated_review_completion = 'true'; },
+      (facts) => { facts.simulated_review_completion = true; },
       (facts) => { facts.verified.runs[0].summary_only = 'false'; },
       (facts) => { facts.verified.failed_checks = {}; },
       (facts) => { facts.verified.missing_required_checks = ['ci.export', null]; },

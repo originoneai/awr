@@ -454,6 +454,20 @@ the successful execution, workspace settlement, artifact bytes and exact
 approved evidence. A selected candidate also requires confirmed integration.
 Downstream work still needs explicit dependency acceptance under its own policy.
 
+After finalization, read `completion.inspect`. A current selected receipt under
+the default simulated-member policy can report
+`five_facts.simulated_review_completion: true`. The result must still match the
+current contract, independent decision and verified evidence. Required checks
+and any required integration must have succeeded. Open decisions, failed checks,
+invalidated reviews or a rollback prevent this indication. A contract that
+specifies its own completion stages keeps those requirements.
+
+This indication describes the task only. The formal approval fact remains
+`simulated_only`, the missing formal stage remains `approved` and
+`goal_closable` stays false. Do not interpret a missing indication as proof of
+failure or ask for another approval solely because a simulation ended. Inspect
+the current receipt, requirements and outstanding work before taking action.
+
 ### Ordinary Agent review
 
 For a contract with `completion_policy: caller_managed_execution_and_agent_review`,

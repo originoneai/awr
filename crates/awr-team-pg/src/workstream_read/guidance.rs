@@ -563,7 +563,7 @@ fn rejected_integration(data: &Value, owns_session: bool, fallback: Value) -> Va
             "note":if revised {
                 "Publish the revised result through the authorized channel; select a new candidate bound to the actual target, submit fresh evidence and request independent review. Do not reuse the rejected candidate's approval."
             } else {
-                "Compare the target/workspace diff before preparing. Out-of-scope imports need a separately source-reviewed exact-path baseline task first; baseline_transition is provenance only. Otherwise prepare/start with current versions and measured input_digest, update and retest. Preserve rejected history."
+                crate::delivery_guidance::TARGET_CHANGED_PREPARE_ACTION
             }},
         "recheck_on":"execution, target, candidate, scope, blocker, ownership or permission changes"})
 }
@@ -845,7 +845,14 @@ pub(super) fn select(data: &Value, context_complete: bool, owns_session: bool) -
         && claim["lease_live"] == true
         && execution.is_null()
     {
-        return prepare_execution_hint();
+        let mut hint = prepare_execution_hint();
+        if data["collaboration"]["delivery_required"] == true {
+            let note = hint["action"]["note"].as_str().unwrap_or_default();
+            hint["action"]["note"] = json!(format!(
+                "{note} If the Git target moved, verify the delivered commit first. Use a clean workspace already there only when authorized. Replay only your in-scope changes after admission and retest. If restricted, coordinate a reviewed baseline task."
+            ));
+        }
+        return hint;
     } else if data["responsibility"]["relation"] == "owned_by_me"
         && data["responsibility"]["current_executor_matches_client"] == true
         && claim["state"] == "active"
@@ -980,6 +987,40 @@ mod tests {
         data["responsibility"] = json!({"relation":"owned_by_me",
             "current_executor_matches_client":true,"coordination_allowed_advisory":true});
         data
+    }
+
+    #[test]
+    fn a_delivery_target_check_preserves_the_normal_admission_and_scope() {
+        let mut data = owned();
+        let plain = select(&data, true, true);
+        assert!(
+            !plain["action"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("Git target")
+        );
+        data["collaboration"] = json!({"delivery_required":true});
+        let hint = select(&data, true, true);
+        let note = hint["action"]["note"].as_str().unwrap();
+        assert!(note.contains("verify the delivered commit"));
+        assert!(note.contains("clean workspace already there only when authorized"));
+        assert!(note.contains("Replay only your in-scope changes after admission"));
+        assert!(note.contains("reviewed baseline task"));
+        let before = with_execution_prepare_command_base(plain, prepare_inputs("id"));
+        let after = with_execution_prepare_command_base(hint, prepare_inputs("id"));
+        assert_eq!(
+            after["action"]["command_base"],
+            before["action"]["command_base"]
+        );
+        assert_eq!(
+            after["action"]["caller_slots"],
+            before["action"]["caller_slots"]
+        );
+        assert!(
+            after["action"]["command_base"]["args"]
+                .get("declared_scope")
+                .is_none()
+        );
     }
 
     #[test]

@@ -678,7 +678,8 @@ function GoalDetailContent({
     const derivedTask = overviewTasksById.get(item.work_id);
     const completed = item.outcome?.completion_status === 'current';
     const stale = item.outcome?.completion_status === 'stale';
-    const derivedStatus: DerivedTaskStatus = completed ? item.outcome?.independently_verified ? 'verified' : 'claimed'
+    // A goal receipt confirms completion without identifying the review method.
+    const derivedStatus: DerivedTaskStatus = completed ? 'claimed'
       : stale ? 'unknown'
       : derivedTask?.status ?? mapRawTaskStatus(item.status);
     const wait = completed || stale ? undefined : waitsByTaskId.get(item.work_id);
@@ -707,7 +708,7 @@ function GoalDetailContent({
     const redundantReview = derivedStatus === 'review' && waitNote === t('goalDetail.waitKinds.review');
     const outcome = item.outcome;
     const receipt = outcome?.completion_status === 'current'
-      ? t(outcome.independently_verified ? 'goals.independent' : 'goals.recorded')
+      ? t('goals.recorded')
       : outcome?.completion_status === 'stale' ? t('goals.checkAgain') : null;
 
     return {
@@ -817,8 +818,15 @@ function GoalDetailContent({
   const focusTitle = summaryText || issue?.evidence;
   const risk = health ?? goalLifecycleHealth(rawGoal?.status ?? '');
   const progress = rawGoal?.progress;
-  const showCounts = !progress && complete && visibleTaskTotal > 0 && !historicalTasks.length;
-  const showFacts = Boolean(progress) || showCounts || departmentDisplay || sourceDocHref || (!focusTitle && trendLabel);
+  const canCountTasks = !progress && complete && visibleTaskTotal > 0 && !historicalTasks.length;
+  const showCounts = canCountTasks && enrichedTasks.every(({ item }) => !item.outcome);
+  const progressText = progress ? goalProgressText(progress, hiddenTaskCount, t)
+    : canCountTasks && enrichedTasks.every(({ item }) => item.outcome)
+      ? t('goals.completed', {
+        done: enrichedTasks.filter(({ item }) => item.outcome?.completion_status === 'current').length,
+        total: visibleTaskTotal,
+      }) : null;
+  const showFacts = Boolean(progressText) || showCounts || departmentDisplay || sourceDocHref || (!focusTitle && trendLabel);
 
   const goalBody = (
     <>
@@ -839,7 +847,7 @@ function GoalDetailContent({
         <div className="goal-detail-lead" data-testid="goal-lead-strip">
           <div className="goal-detail-facts" data-testid="goal-facts-strip">
             {!focusTitle && trendLabel ? <span className="goal-detail-trend">{trendLabel}</span> : null}
-            {progress ? <span>{goalProgressText(progress, hiddenTaskCount, t)}</span> : null}
+            {progressText ? <span>{progressText}</span> : null}
             {showCounts ? (
               <>
                 <div className="goal-detail-bar-wrap">

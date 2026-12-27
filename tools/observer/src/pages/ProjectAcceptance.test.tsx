@@ -172,6 +172,9 @@ describe('ProjectAcceptance verification summary and applied lessons', () => {
     expect(missing.textContent).toContain('Query latency stays under 200 ms');
     expect(missing.textContent).toContain(i18n.t('projectAcceptance.requirementsSummary.reasons.unverified'));
     expect(screen.getByTestId('acceptance-work-W-OK').textContent).toContain(i18n.t('outcomeReviews.roles.simulated_member_reviewer'));
+    expect(screen.getByTestId('acceptance-summary-approved').textContent).toBe(language === 'zh-CN'
+      ? '1 件通过复核，其中 1 件由模拟成员复核'
+      : '1 passed review, including 1 reviewed by simulated members');
     expect(screen.getByTestId('acceptance-work-W-OK').textContent).toContain(i18n.t('acceptance.fiveFacts.statusVerificationMissing'));
     expect(container.textContent).not.toMatch(/summary_only|simulated_only|contract_examples_absent/);
   });

@@ -961,6 +961,7 @@ export interface FiveFactsProjection {
     history?: FiveFactsReleaseHistoryEntry[];
   };
   goal_closable?: boolean;
+  simulated_review_completion?: boolean;
   missing_required_stages?: string[];
   post_delivery_risk?: {
     has_risk: boolean;

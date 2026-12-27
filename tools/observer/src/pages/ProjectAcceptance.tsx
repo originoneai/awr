@@ -934,6 +934,10 @@ export function ProjectAcceptance({ project }: { project: string }) {
   };
 
   const sectionCount = <span data-testid="acceptance-section-count">{activeCountSlice.count ?? '—'}</span>;
+  const simulatedApprovals = counts.approved.count !== null && counts.approved.items.every(({ latestReview }) =>
+    latestReview.reviewerRole && !latestReview.restricted && !latestReview.roundsLoading && !latestReview.roundsFailed)
+    ? counts.approved.items.filter(({ latestReview }) => latestReview.reviewerRole === 'simulated_member_reviewer').length
+    : 0;
 
   const verifiedSummaryItems = derived.requirements.verified.map((item, idx) => ({
     key: `v-${item.workKey}-${idx}`,
@@ -998,7 +1002,9 @@ export function ProjectAcceptance({ project }: { project: string }) {
               counts.total.count,
               t('projectAcceptance.leadTotal', { count: counts.total.count }),
             )}
-            {renderLeadCount('approved', counts.approved.count, t('projectAcceptance.leadApproved', { count: counts.approved.count ?? '—' }))}
+            {renderLeadCount('approved', counts.approved.count, counts.approved.count !== null && simulatedApprovals > 0
+              ? t('projectAcceptance.leadApprovedWithSimulated', { count: counts.approved.count, simulated: simulatedApprovals })
+              : t('projectAcceptance.leadApproved', { count: counts.approved.count ?? '—' }))}
             {renderLeadCount('open', counts.open.count, t('projectAcceptance.leadOpen', { count: counts.open.count ?? '—' }))}
             {renderLeadCount('rejected', counts.rejected.count, t('projectAcceptance.leadRejected', { count: counts.rejected.count ?? '—' }))}
           </>
