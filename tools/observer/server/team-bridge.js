@@ -18,6 +18,12 @@ const http = require('http');
 const https = require('https');
 const path = require('path');
 const { StringDecoder } = require('string_decoder');
+const { setTimeout: delay } = require('node:timers/promises');
+const upstreamClient = require('./upstream');
+
+// Project import can spend 30s creating the project and 60s bootstrapping
+// it. Only observation reads should inherit the short page deadline.
+const WEB_OPERATION_TIMEOUT_MS = 120_000;
 
 /**
  * Parse a single SSE frame (without the trailing `\n\n` delimiter) into its
@@ -2543,13 +2549,12 @@ function createTeamBridge(opts) {
     let response;
     for (let attempt = 0; ; attempt += 1) {
       try {
-        response = await fetch(target, options);
+        response = await upstreamClient.request(target, options);
         if (!read || response.status < 502 || attempt > 0) break;
-        await response.body?.cancel();
       } catch (error) {
-        if (!read || options.signal.aborted || attempt > 0) throw error;
+        if (!read || options.signal.aborted || attempt > 0 || error instanceof upstreamClient.RejectedResponse) throw error;
       }
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await delay(250, undefined, { signal: options.signal });
     }
     let json;
     try {
@@ -2649,11 +2654,11 @@ function createTeamBridge(opts) {
         : typeof body === 'string'
           ? body
           : JSON.stringify(body);
-    const res = await fetch(String(TEAM.url).replace(/\/$/, '') + reqPath, {
+    const res = await upstreamClient.request(String(TEAM.url).replace(/\/$/, '') + reqPath, {
       method,
       headers,
       body: payload,
-      signal,
+      signal: signal ?? AbortSignal.timeout(WEB_OPERATION_TIMEOUT_MS),
     });
     const text = await res.text();
     let json;
@@ -3195,6 +3200,8 @@ function createTeamBridge(opts) {
         return { ok: false, error: { code: 'ResponseTooLarge', message: 'Coordination read exceeded its response limit' } };
       return { ok: true, result: upstream.json };
     } catch (error) {
+      if (error instanceof upstreamClient.ResponseTooLarge)
+        return { ok: false, error: { code: 'ResponseTooLarge', message: 'Coordination read exceeded its response limit' } };
       return { ok: false, error: { code: signal.aborted ? 'ReadTimeout' : 'BadGateway',
         message: signal.aborted ? 'Coordination read timed out; retry this read' : 'Coordination service is unreachable' } };
     }
@@ -5566,8 +5573,9 @@ function createTeamBridge(opts) {
         `${String(TEAM.url).replace(/\/$/, '')}/v1/web/auth/sso/${encodeURIComponent(provider)}/start`
         + `?return_to=${encodeURIComponent(safeReturnTo)}`;
       try {
-        const upstream = await fetch(upstreamUrl, {
+        const upstream = await upstreamClient.request(upstreamUrl, {
           method: 'GET',
+          signal: AbortSignal.timeout(WEB_OPERATION_TIMEOUT_MS),
           headers: {
             'x-awr-web': '1',
             origin: `http://127.0.0.1:${TEAM.port}`,
@@ -5624,8 +5632,9 @@ function createTeamBridge(opts) {
         `${String(TEAM.url).replace(/\/$/, '')}/v1/web/auth/sso/${encodeURIComponent(provider)}/callback`
         + (querySuffix ? `?${querySuffix}` : '');
       try {
-        const upstream = await fetch(upstreamUrl, {
+        const upstream = await upstreamClient.request(upstreamUrl, {
           method: 'GET',
+          signal: AbortSignal.timeout(WEB_OPERATION_TIMEOUT_MS),
           headers: {
             'x-awr-web': '1',
             origin: `http://127.0.0.1:${TEAM.port}`,

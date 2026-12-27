@@ -1,5 +1,7 @@
 'use strict';
 
+const upstreamClient = require('./upstream');
+
 // Public GitHub observations are separate from AWR registration and acceptance.
 // Only an exact GitHub PR reference from an authorized work response is followed.
 function pullRequestReference(observation) {
@@ -190,7 +192,7 @@ function mapReconciliationCoverage(value) {
     : { status: 'unknown' };
 }
 
-function createGithubObserver(fetchImpl = fetch, now = Date.now) {
+function createGithubObserver(fetchImpl = upstreamClient.request, now = Date.now) {
   const cache = new Map();
   let blockedUntil = 0;
   let running = 0;

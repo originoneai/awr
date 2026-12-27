@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const path = require('node:path');
 const { createServer } = require('vite');
+const upstreamClient = require('../server/upstream');
 const { createTeamBridge, overviewTaskFromList } = require('../server/team-bridge');
 
 const REAL_OVERVIEW = require('../src/test-fixtures/overview/overview-works-run09.json');
@@ -484,11 +485,11 @@ test('overview-model skips review reads only for no_runtime, not other null runt
 test('overview-model spends the 50-work two-stream cap in deterministic list order within a priority', async (t) => {
   // Network arrival order is not the dispatch order for concurrent requests.
   const dispatched = [];
-  const fetch = globalThis.fetch;
-  t.mock.method(globalThis, 'fetch', (url, options) => {
+  const request = upstreamClient.request;
+  t.mock.method(upstreamClient, 'request', (url, options) => {
     const query = JSON.parse(options?.body ?? '{}');
     if (query.op === 'review.rounds') dispatched.push(query.work_id);
-    return fetch(url, options);
+    return request(url, options);
   });
   const project = bigProject(2, 25, 0);
   project.items['stream-1'][24].summary.phase = field('delivered');
