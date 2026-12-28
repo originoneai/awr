@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { OPERATION_VOCABULARY } from '../../../i18n/human-language';
 import REPORTS from '../../../test-fixtures/work-state/progress-reports-run09.json';
 import { abbreviateIds, readableNarrative, readableSentence } from '../index';
-import { containsDiagnosticContent, readableReviewReason, readableWaitText } from '../readable';
+import { containsDiagnosticContent, readableReportLabel, readableReviewReason, readableWaitText } from '../readable';
 
 describe('waiting for a decision', () => {
   it('keeps conditions on documents and releases intact', () => {
@@ -47,6 +47,39 @@ describe('readableNarrative', () => {
     expect(readableNarrative('Retry GET /api/messages?q=… and check the count.', 'en-US'))
       .toBe('Retry the keyword filter and check the count.');
     expect(readableReviewReason('Wait for GET /api/orders?owner=…', 'en-US')).toBeNull();
+  });
+
+  it('keeps an empty filter or a simple query with its restrictions and counts', () => {
+    expect(readableNarrative('使用 GET /api/orders?q=，仅查标题，未核对前不得发货。', 'zh-CN'))
+      .toBe('使用关键词筛选，仅查标题，未核对前不得发货。');
+    expect(readableNarrative('用 GET /api/records?q=，仅在本机 5108 试用。', 'en-US'))
+      .toBe('用关键词筛选，仅在本机试用。');
+    expect(readableNarrative('Check GET /api/v2/orders before dispatch. Compare orders.length with total.', 'en-US'))
+      .toBe('Check the query before dispatch. Compare the matching count with total.');
+    expect(readableNarrative('先用 GET /api/returns，比较 returns.length 和 total。', 'zh-CN'))
+      .toBe('先用查询，比较 匹配条数 和 总数。');
+    expect(readableNarrative('Use GET /api/orders?q=', 'en-US')).toBe('Use the keyword filter');
+    expect(readableReviewReason('Check GET /api/orders before dispatch.', 'en-US')).toBeNull();
+  });
+
+  it.each(['?q= value', '?q= &owner=any', '?q=#tag', '?q=,value', '?q=…&state=open',
+    '?q= https://example.org', '?q=，另查 GET /api/fees', ' then POST /api/invoices',
+    ' then https://example.org and GET /api/deliveries', ' if state=unknown', '?q=；access_token=synthetic',
+  ])('does not translate ambiguous query prose %s', (suffix) => {
+    expect(readableNarrative('Check GET /api/orders' + suffix, 'en-US')).toBeNull();
+  });
+
+  it('keeps the limits on a review or preview without exposing local details', () => {
+    expect(readableReportLabel('请复核 a3de194。未确认前不得交付。', 'zh-CN'))
+      .toBe('请复核 该版本。未确认前不得交付。');
+    expect(readableNarrative('页面可在本机 4173 试用，尚未交付。', 'zh-CN'))
+      .toBe('页面可在本机试用，尚未交付。');
+    expect(readableNarrative('已重新取得执行租约和执行准入，尚未交付。', 'zh-CN'))
+      .toBe('已重新取得任务处理权和执行许可，尚未交付。');
+    expect(readableReviewReason('只复核 a123456，不复核 b123456。', 'zh-CN')).toBeNull();
+    expect(readableNarrative('仅在本机 4173 试用，不在本机 4174 试用。', 'zh-CN')).toBeNull();
+    const business = '请复核订单 a3de194，商铺租约已到期，本机 4173 元。';
+    expect(readableNarrative(business, 'zh-CN')).toBe(business);
   });
 
   it('uses the matching collection for counts beside a template', () => {

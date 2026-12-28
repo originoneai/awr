@@ -153,6 +153,22 @@ function reviewPlanFixture() {
   return { model, task, work, overview, round, plan };
 }
 
+function unassignedPlanFixture() {
+  const model = makeModel();
+  const overview = makeOverview();
+  const task = model.input.tasks.items!.at(-1)!;
+  const work = overview.works.at(-1)!;
+  const owner = { value: null, reason: 'unassigned' };
+  Object.assign(work, { owner_person: null, observation_summary: { version: 1, owner } });
+  Object.assign(task, { ownerPersonId: null, workstreamId: work.workstream_id, contractHash: work.contract_hash });
+  const plane = { status: 'measured' as const, source_snapshot_id: 'current', coordinator_epoch: 'epoch', project_revision: '8' };
+  model.freshness.authoritative = { ...plane };
+  overview.freshness.authoritative = { ...plane };
+  model.input.options.views = { me: { projectId: model.project, personId: 'M-002' } };
+  const row = () => deriveWorkPlan({ projectKey: model.project, model, overview }).allTasks.at(-1)!;
+  return { model, overview, task, work, owner, row };
+}
+
 function structuredWaitFixture(phase = 'waiting_dependency') {
   const fixture = reviewPlanFixture();
   const { task, work, overview, round } = fixture;
@@ -335,6 +351,40 @@ describe('deriveWorkPlan', () => {
       owner.reason = reason;
       expect(plan().allTasks[0]).toMatchObject({ ownerId: null, ownerName: null });
     }
+  });
+
+  it('distinguishes an explicit current unassignment from an absent or withheld owner', () => {
+    const { owner, row, work } = unassignedPlanFixture();
+    expect(row()).toMatchObject({ ownerId: null, ownerName: null, ownerUnassigned: true });
+    for (const reason of ['not_recorded', 'permission_restricted', 'unknown']) {
+      owner.reason = reason;
+      expect(row().ownerUnassigned).toBe(false);
+    }
+    Object.assign(work, { observation_summary: { version: 1 } });
+    expect(row().ownerUnassigned).toBe(false);
+  });
+
+  it.each<[string, (fixture: ReturnType<typeof unassignedPlanFixture>) => void]>([
+    ['missing model owner', ({ task }) => { delete task.ownerPersonId; }],
+    ['recorded owner', ({ task }) => { task.ownerPersonId = 'M-002'; }],
+    ['conflicting runtime', ({ task }) => { task.runtimeState = 'claimed'; }],
+    ['duplicate work', ({ overview, work }) => { overview.works.push({ ...work }); }],
+    ['other contract', ({ work }) => { work.contract_hash = 'previous'; }],
+    ['missing stream', ({ task }) => { delete task.workstreamId; }],
+    ['other viewer', ({ overview }) => { overview.identity = { actor_id: 'viewer', role: 'member', person_id: 'M-003' }; }],
+    ['other revision', ({ model }) => { model.freshness.authoritative.project_revision = '9'; }],
+    ['other snapshot', ({ overview }) => { overview.freshness.authoritative.source_snapshot_id = 'previous'; }],
+    ['stale list', ({ overview }) => { overview.freshness.authoritative.status = 'stale'; }],
+    ['unmeasured model', ({ model }) => { model.freshness.authoritative = { status: 'not_measured' }; }],
+    ['restricted tasks', ({ model }) => { model.input.tasks = { coverage: 'unread', reason: 'permission-restricted' }; }],
+    ['partial scope', ({ overview }) => { overview.coverage.scope.truncated = true; }],
+    ['historical owner', ({ work }) => { Object.assign(work, { historical_responsibility: { provenance: 'historical', name: 'Taylor' } }); }],
+    ['archived task', ({ task }) => { task.definitionState = 'archived'; }],
+    ['malformed unassignment', ({ owner }) => { Object.assign(owner, { value: { person_id: 'M-002' } }); }],
+  ])('does not assert an unassignment with %s', (_reason, change) => {
+    const fixture = unassignedPlanFixture();
+    change(fixture);
+    expect(fixture.row().ownerUnassigned).toBe(false);
   });
 
   it('withholds stale grouped owner names after unassignment or a narrowed task read', () => {

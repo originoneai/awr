@@ -270,7 +270,8 @@ describe('WorkDetailPanel structured waits, acceptance evidence, and lessons', (
     await i18n.changeLanguage(language);
     const person = '值班调度（Dispatch lead）';
     const carrier = 'Freight desk (承运组)';
-    const unsafe = 'Warehouse (actor-221)';
+    const group = language === 'zh-CN' ? '仓管、调度和承运组' : 'Stock, Dispatch and Freight';
+    const unsafe = 'Warehouse, Staff (actor-221)';
     const externalWait = { party: carrier, what: 'Confirm the pickup date' };
     const overview = makeInput({ tasks: complete([startedTask(WORK.key, { projectId: 'P-001', externalWait })]) });
     const focus = {
@@ -282,6 +283,8 @@ describe('WorkDetailPanel structured waits, acceptance evidence, and lessons', (
         status: 'provided', contract_matches_current: true, provenance: 'caller_declared', grants_authority: false,
         items: [
           { waiting_on: { kind: 'person', name: person }, what: 'Assign the route' },
+          { waiting_on: { kind: 'group', name: group }, what: 'Arrange the shipment' },
+          { waiting_on: { kind: 'person', name: '林青、张华' }, what: 'Check the manifest' },
           { waiting_on: { kind: 'group', name: unsafe }, what: 'Confirm the loading time' },
           { waiting_on: { kind: 'external_party', name: carrier }, what: externalWait.what },
         ].map(item => ({ ...item, since_unix_ms: 1793530000000, release_condition: 'Dispatch confirmed' })),
@@ -301,12 +304,16 @@ describe('WorkDetailPanel structured waits, acceptance evidence, and lessons', (
     expect((await screen.findByTestId('task-focus')).textContent).toContain(carrier);
     const current = screen.getByTestId('work-structured-waits');
     expect(current.textContent).toContain(person);
+    expect(current.textContent).toContain(group);
+    expect(container.innerHTML).not.toContain('林青');
     expect(current.textContent).toContain(humanText('nameUnavailable', language));
     expect(current.textContent).not.toContain(carrier);
     expect(container.innerHTML).not.toMatch(/Warehouse|actor-221/);
     await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
     const history = await screen.findByTestId('work-structured-waits');
     expect(history.textContent).toContain(person);
+    expect(history.textContent).toContain(group);
+    expect(container.innerHTML).not.toContain('林青');
     expect(history.textContent).toContain(carrier);
     expect(container.innerHTML).not.toMatch(/Warehouse|actor-221/);
   });

@@ -89,7 +89,8 @@ const COLLECTION_QUERY = /\bGET +\/api\/(?:v\d+\/)?([a-z][a-z0-9-]*)(?=$|[\s，�
 // Only translate an entire empty template. A populated query, a second
 // endpoint or an extra assignment could change the scope of an instruction.
 const HTTP_ENDPOINT = /\b(?:GET|HEAD|PUT|PATCH|POST|DELETE|OPTIONS)\s+(?:https?:\/\/|\/)\S+/iu;
-const FILTER_TEMPLATE = /(?<![\w./-])GET +\/api\/(?:v\d+\/)?([a-z][a-z0-9-]*)\?([a-z]+)=(?:…|\.{3})(?=$|[\s,;，、；。！？）)]|[.!?](?:\s|$))/;
+const FILTER_TEMPLATE = /(?<![\w./-])GET +\/api\/(?:v\d+\/)?([a-z][a-z0-9-]*)\?([a-z]+)=(?:(?:…|\.{3})(?=$|[\s,;，、；。！？）)]|[.!?](?:\s|$))|(?=$|[，。；]))/;
+const SIMPLE_QUERY = /(?<![\w./-])GET +\/api\/(?:v\d+\/)?([a-z][a-z0-9-]*)(?=$|[\s，。；]|[.,;](?:\s|$))/;
 const FILTER_NAMES = new Map([
   ['owner', ['负责人筛选', 'the owner filter']],
   ['assignee', ['负责人筛选', 'the assignee filter']],
@@ -99,18 +100,25 @@ const FILTER_NAMES = new Map([
   ['q', ['关键词筛选', 'the keyword filter']],
 ]);
 
+function queryTemplate(text: string): RegExp | null {
+  if (FILTER_TEMPLATE.test(text)) return FILTER_TEMPLATE;
+  return !FILTER_EXAMPLE.test(text) && SIMPLE_QUERY.test(text) ? SIMPLE_QUERY : null;
+}
+
 function filterExampleWords(text: string, zh: boolean): string | null {
-  const template = FILTER_TEMPLATE.exec(text);
+  const template = queryTemplate(text)?.exec(text);
   if (template) {
     const [, collection, field] = template;
-    const name = FILTER_NAMES.get(field);
+    const name = field ? FILTER_NAMES.get(field) : ['查询', 'the query'];
     if (!name) return null;
     const before = text.slice(0, template.index);
     const after = text.slice(template.index + template[0].length);
-    const prose = zh
+    // Keep a translated phrase in the surrounding report's language.
+    const chinese = zh || /\p{Script=Han} *$/u.test(before) || /^ *[，。；]?\p{Script=Han}/u.test(after);
+    const prose = chinese
       ? before.replace(/(?<=\p{Script=Han}) +$/u, '') + name[0] + after.replace(/^ +(?=\p{Script=Han})/u, '')
       : before + name[1] + after;
-    return filterCounts(prose, collection, zh);
+    return filterCounts(prose, collection, chinese);
   }
   if (!FILTER_EXAMPLE.test(text)) return text;
   const requests = new Set<string>();
@@ -254,10 +262,19 @@ export function containsNameDiagnostics(text: string): boolean {
 const SETUP_ONLY = /^\s*(?:(?:start with|run|use)\s+(?:npm|pnpm|yarn)\s+(?:run\s+[\w:-]+|start)|open via computer-use|(?:本地)?预览(?:需要)?监听\s*\d{2,5}\s*端口)[。.!]?\s*$/iu;
 const SETUP_REFERENCE = /\b(?:npm|pnpm|yarn)\s+(?:(?:run|exec)\s+[\w-]+|start)\b|\bcomputer-use\b|\blocalhost:\d{2,5}\b|监听\s*\d{2,5}\s*端口/giu;
 
+const LOCAL_PREVIEW = /本机 +(\d{2,5}) +(?=试用|预览|实测|联调)/gu;
+const REVIEW_TARGET = /(?:复核|代码审查|合并提交) +([a-f0-9]{7,64})(?=$|[，。；、])/giu;
+
+// Distinct targets must not turn into the same label in a restriction.
+function distinctTargets(text: string, pattern: RegExp): boolean {
+  return new Set(Array.from(text.matchAll(pattern), (match) => match[1].toLowerCase())).size > 1;
+}
+
 function withoutSetup(text: string, zh: boolean): string {
   return text.split(/(?<=[。！？\n])|(?<=[.!?])(?=\s)/u)
     .filter((sentence) => !SETUP_ONLY.test(sentence))
     .join('')
+    .replace(LOCAL_PREVIEW, '本机')
     .replace(SETUP_REFERENCE, zh ? '本地操作' : 'the local operation')
     .replace(/(?<=[\p{L}\p{N}]) *[（(](\w+(?:\.\w+)+)[)）]/gu,
       (match, name: string) => Object.hasOwn(OPERATION_VOCABULARY, name) ? '' : match);
@@ -353,7 +370,15 @@ function responsibilityWords(text: string, zh: boolean): string {
     return lead + (zh ? ' 相关任务' : ' the related task');
   })
     .replace(/释放(?:本项|该项|(?:当前|本项|该)?(?:任务|工作项|执行))的?租约/gu, zh ? '交还这项工作的处理权' : 'release the task reservation')
+    .replace(/(?:任务|执行)租约|(?:有效|已过期)(?:的)?租约(?=和执行准入)/gu,
+      (term) => term.replace(/(?:任务|执行)?租约/u, '任务处理权'))
+    .replace(/执行准入/gu, '执行许可')
     .replace(/\b(?:task|execution) lease\b/giu, zh ? '任务保留期限' : 'task reservation');
+}
+
+function reviewTargets(text: string): string {
+  return text.replace(REVIEW_TARGET, (ref, id: string) =>
+    /[a-f]/i.test(id) && /\d/.test(id) ? ref.replace(id, '该版本') : ref);
 }
 
 function testCommandWords(text: string, zh: boolean): string {
@@ -425,7 +450,8 @@ export function readableReportLabel(raw: string, language: string): string | nul
   if (CHECK_ONLY.test(raw) && !containsDiagnosticContent(raw)) return verificationWords(testCommandWords(raw, zh), zh);
   const projected = readableNarrative(raw, language);
   if (projected === raw || projected === null) return projected;
-  return !containsDiagnosticContent(raw) && projected === verificationWords(testCommandWords(raw, zh), zh) ? projected : null;
+  const prose = reviewTargets(testCommandWords(raw, zh));
+  return !containsDiagnosticContent(raw) && projected === verificationWords(prose, zh) ? projected : null;
 }
 
 // Review notes can mix instructions with copied diagnostic output. Only show
@@ -476,8 +502,9 @@ function projectNarrative(text: string, language: string, wait: boolean): string
   const zh = language.toLowerCase().startsWith('zh');
   // Check the whole report before splitting out links. A second endpoint
   // on the other side of a link can refer to a different collection.
-  const hasTemplate = FILTER_TEMPLATE.test(text);
-  if (hasTemplate && HTTP_ENDPOINT.test(text.replace(FILTER_TEMPLATE, ''))) return null;
+  if (distinctTargets(text, LOCAL_PREVIEW) || distinctTargets(text, REVIEW_TARGET)) return null;
+  const template = queryTemplate(text);
+  if (template && HTTP_ENDPOINT.test(text.replace(template, ''))) return null;
   const parts: string[] = [];
   for (const part of text.split(NARRATIVE_URL)) {
     if (/^https?:\/\//i.test(part)) {
@@ -485,7 +512,7 @@ function projectNarrative(text: string, language: string, wait: boolean): string
       continue;
     }
     // An extra condition must never disappear during assignment cleanup.
-    if (hasTemplate && diagnosticContent(part.replace(FILTER_TEMPLATE, ''))) return null;
+    if (template && diagnosticContent(part.replace(template, ''))) return null;
     const prose = filterExampleWords(part, zh);
     if (prose === null) return null;
     parts.push(removeDiagnosticAssignments(prose));
@@ -505,7 +532,7 @@ function projectNarrative(text: string, language: string, wait: boolean): string
   if (!sentences) return null;
   const result = sentences.split(NARRATIVE_URL).map((part) => {
     if (/^https?:\/\//i.test(part)) return businessUrl(part, record);
-    const prose = testCommandWords(wait ? waitReferences(part, zh) : part, zh);
+    const prose = reviewTargets(testCommandWords(wait ? waitReferences(part, zh) : part, zh));
     const redacted = sourceFileWords(reportReferences(prose, zh), zh, file, testFile)
       .replace(PROSE_PATH, file)
       .replace(BRANCH_REFERENCE, (ref) => /(?:refs\/heads|origin)\/(?:main|master)(?= *@|`|$)/.test(ref)
