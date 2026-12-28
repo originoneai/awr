@@ -171,6 +171,18 @@ fn add_execution_report_input_schema(command: &mut Value) {
     }));
 }
 
+// The progress decoder bounds ordinary report text in UTF-8 bytes.
+// Structured waits have their own character limits and whitespace rules.
+fn progress_text_schema(limit: usize, nullable: bool) -> Value {
+    let kind = if nullable {
+        json!(["string", "null"])
+    } else {
+        json!("string")
+    };
+    json!({"type":kind,"maxLength":limit,"x-max-utf8-bytes":limit,
+        "x-nonblank-utf8":true,"pattern":NOTE_CONTROLS_EXCEPT_TAB_LF})
+}
+
 fn add_checkpoint_input_schema(command: &mut Value) {
     let context_hash = json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
     let next_action = json!({"type":"string","minLength":1,"maxLength":8192});
@@ -1685,12 +1697,12 @@ fn catalog() -> Vec<Tool> {
             "summary":{"type":"string","minLength":1,"maxLength":2048,
                 "x-nonblank-utf8":true,"x-max-utf8-bytes":2048,"pattern":NOTE_CONTROLS_EXCEPT_TAB_LF,
                 "description":"Nonblank progress summary, at most 2048 UTF-8 bytes. Measure the encoded text before submitting."},
-            "completed":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":1024}},
-            "blockers":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":1024}},
+            "completed":{"type":"array","maxItems":8,"items":progress_text_schema(1024, false)},
+            "blockers":{"type":"array","maxItems":8,"items":progress_text_schema(1024, false)},
             "artifacts":{"type":"array","maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["label","reference"],"properties":{
-                "label":{"type":"string","maxLength":256},"reference":{"type":"string","maxLength":1024}}}},
+                "label":progress_text_schema(256, false),"reference":progress_text_schema(1024, false)}}},
             "tests":{"type":"array","maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["name","outcome"],"properties":{
-                "name":{"type":"string","maxLength":256},"outcome":{"enum":["passed","failed","not_run"]},"reference":{"type":["string","null"],"maxLength":1024}}}}
+                "name":progress_text_schema(256, false),"outcome":{"enum":["passed","failed","not_run"]},"reference":progress_text_schema(1024, true)}}}
         }},
         "usage":{"type":["object","null"],"additionalProperties":false,
             "description":"Only measured cumulative host-session counters; omit unknown semantics. Never sum snapshots or infer task cost. Include input or output; cached input is a subset of input. Bounds on text fields are UTF-8 bytes.",

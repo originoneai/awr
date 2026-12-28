@@ -2445,6 +2445,75 @@ async fn mcp_snapshot_is_discoverable_consumable_and_keeps_feedback_separate_fro
 }
 
 #[tokio::test]
+async fn checkpoint_test_entries_can_be_corrected_and_saved_as_structured_results() {
+    let (_guard, admin, _, store) = setup().await;
+    enable_writes(&admin).await;
+    let server = start(store).await;
+    let client = connect(&server, "one", A).await.unwrap();
+    let before = prepared(&client).await;
+    let tests = json!([
+        {"name":"smoke","outcome":"passed","reference":"checks.txt"},
+        {"name":"lint","outcome":"not_run"}
+    ]);
+    let request = serde_json::to_value(command(
+        &before,
+        "checkpoint-test-shape",
+        "session.checkpoint",
+        json!({
+            "session_id":"session-a","expected_session_version":"1",
+            "context_hash":before["data"]["context_hash"],
+            "next_action":"Run lint","open_loops":[],
+            "progress":{"phase":"testing","summary":"Smoke checks passed","tests":tests}
+        }),
+    ))
+    .unwrap();
+    for (bad, path, constraint) in [
+        (json!("private-data"), "/args/progress/tests/1", "type"),
+        (
+            json!({"name":"private-data","status":"private-outcome"}),
+            "/args/progress/tests/1/outcome",
+            "required",
+        ),
+    ] {
+        let mut invalid = request.clone();
+        invalid["args"]["progress"]["tests"][1] = bad;
+        let error = call(&client, "awr_team_command", invalid, true).await;
+        assert_eq!(error["code"], "InvalidInput");
+        assert_eq!(error["invalid_field"], path);
+        assert_eq!(error["constraint"], constraint);
+        assert_eq!(error["item_index"], 1);
+        assert_eq!(
+            error["expected_item"]["required"],
+            json!(["name", "outcome"])
+        );
+        assert_eq!(
+            error["expected_item"]["properties"]["outcome"]["enum"],
+            json!(["passed", "failed", "not_run"])
+        );
+        assert!(!error.to_string().contains("private-"));
+    }
+    assert_eq!(
+        prepared(&client).await["project_revision"],
+        before["project_revision"]
+    );
+    let saved = call(&client, "awr_team_command", request, false).await;
+    assert_eq!(saved["receipt"]["data"]["session_version"], "2");
+    assert_eq!(saved["replayed"], false);
+    let observed = call(
+        &client,
+        "awr_team_query",
+        json!({"protocol_version":1,"op":"work.observe","session_id":"session-a"}),
+        false,
+    )
+    .await;
+    let reports = &observed["data"]["progress"]["tests"];
+    assert_eq!(reports[0]["reference"], "checks.txt");
+    assert_eq!(reports[1]["name"], "lint");
+    assert_eq!(reports[1]["outcome"], "not_run");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn checkpoint_summary_byte_limit_preserves_audit_and_allows_correction() {
     let (_guard, admin, _, store) = setup().await;
     enable_writes(&admin).await;
