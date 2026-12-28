@@ -39,6 +39,35 @@ describe('review explanations', () => {
 });
 
 describe('readableNarrative', () => {
+  it('keeps the action and its restrictions around an empty filter example', () => {
+    expect(readableNarrative('交班时用 GET /api/returns?owner=… 查单。未核对前不要退款。', 'zh-CN'))
+      .toBe('交班时用负责人筛选查单。未核对前不要退款。');
+    expect(readableNarrative('Use GET /api/v2/orders?priority=... before dispatch. Hold the disputed orders.', 'en-US'))
+      .toBe('Use the priority filter before dispatch. Hold the disputed orders.');
+    expect(readableNarrative('Retry GET /api/messages?q=… and check the count.', 'en-US'))
+      .toBe('Retry the keyword filter and check the count.');
+    expect(readableReviewReason('Wait for GET /api/orders?owner=…', 'en-US')).toBeNull();
+  });
+
+  it('uses the matching collection for counts beside a template', () => {
+    expect(readableNarrative('按 GET /api/orders?owner=… 查单。比较 orders.length 和 total。', 'zh-CN'))
+      .toBe('按负责人筛选查单。比较 匹配条数 和 总数。');
+    expect(readableNarrative('Use GET /api/orders?owner=… and compare orders.length with the total.', 'en-US'))
+      .toBe('Use the owner filter and compare the matching count with the total.');
+    expect(readableNarrative('Use GET /api/orders?owner=… and limit title.length to 80.', 'en-US'))
+      .not.toMatch(/matching count/);
+  });
+
+  it.each([
+    'owner=someone', 'owner=…&token=example', 'owner=...other', 'owner=…#fragment', 'owner=…%26sort',
+    'credential=…', 'owner=… or GET /api/invoices?owner=…', 'owner=… or ?status=pending',
+    'owner=… then POST /api/returns', 'owner=…; see https://example.org then GET /api/returns?owner=…',
+    'owner=…; see https://example.org then hold when status=unknown',
+    'owner=…; access_token=synthetic', 'owner=… and status=unknown',
+  ])('withholds a populated, unsafe or ambiguous filter %s', (example) => {
+    expect(readableNarrative('Check GET /api/orders?' + example + ' before dispatch.', 'en-US')).toBeNull();
+  });
+
   it('keeps query alternatives, negation and separate result counts in business prose', () => {
     const note = '仅供核对。GET /api/v2/bookings 返回全部，单选 ?state=active、pending 或 closed，清空省略参数。'
       + '显示 bookings.length，total 保留全量。没有匹配时不得收款。';
