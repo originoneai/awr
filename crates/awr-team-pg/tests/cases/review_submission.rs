@@ -766,6 +766,13 @@ async fn review_needs_every_bound_manifest_artifact_and_returns_exact_authorized
     let selection = select(&admin, &reads, &delivery).await;
     let binding = selection.candidate.binding.digest().unwrap();
     let report = evidence(&reads, "report", REPORT, Some(&binding)).await;
+    let before = rework_business_snapshot(&admin).await;
+    let missing = run_err(&reads, A, "missing-file", "review.open", opening(&report)).await;
+    assert_eq!(
+        missing.review_submission_reason(),
+        Some("manifest_content_unavailable")
+    );
+    assert_eq!(rework_business_snapshot(&admin).await, before);
     evidence(&reads, "wrong-source-binding", CODE, Some(&"f".repeat(64))).await;
     let err = run_err(&reads, A, "missing-code", "review.open", opening(&report)).await;
     assert!(err.is_review_submission_incomplete());
@@ -1842,7 +1849,8 @@ async fn typed_delivery_evidence_binds_selection_to_a_readable_review() {
     // Typed evidence with preserved extra keys binds the selected candidate and
     // stores the object unchanged.
     let report_payload = json!({"delivery_candidate_digest":binding,"passed":true,
-        "output_digest":sha(REPORT),"note":"typed submission report"});
+        "output_digest":sha(REPORT),"target":selection.candidate.binding.target,
+        "note":"typed submission report"});
     let report = run(
         &reads,
         A,
@@ -1898,6 +1906,97 @@ async fn typed_delivery_evidence_binds_selection_to_a_readable_review() {
         assert!(reads.query(TENANT, PROJECT, B, q).await.is_err());
     }
     assert_eq!(rework_business_snapshot(&admin).await, before);
+}
+
+#[tokio::test]
+async fn correcting_a_conflicting_primary_binding_reuses_the_original_attachment() {
+    let (_guard, admin, db, reads) = setup().await;
+    seed_review_actors(&admin).await;
+    let delivery = connector(&admin, &db, &reads, "configure", "0", true).await;
+    let selection = select(&admin, &reads, &delivery).await;
+    let binding = selection.candidate.binding.digest().unwrap();
+    let attachment = delivery_evidence(&reads, "attachment", CODE, &binding).await;
+
+    for (key, extra, reason) in [
+        (
+            "string-target",
+            json!({"target":"synthetic-value"}),
+            "evidence_target_mismatch",
+        ),
+        (
+            "wrong-target",
+            json!({"target":{"reference":"synthetic-value"}}),
+            "evidence_target_mismatch",
+        ),
+        (
+            "wrong-version",
+            json!({"candidate_version":"2"}),
+            "evidence_candidate_mismatch",
+        ),
+    ] {
+        let mut payload = json!({"delivery_candidate_digest":binding,
+            "passed":true,"output_digest":sha(REPORT)});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let report = run(
+            &reads,
+            A,
+            key,
+            "delivery.evidence.submit",
+            json!({"session_id":"session-a","expected_session_version":"1",
+                "dirty_tree":false,"artifact_text":REPORT,"delivery_payload":payload}),
+        )
+        .await;
+        let before = rework_business_snapshot(&admin).await;
+        let before_delivery = delivery_snapshot(&admin).await;
+        let err = run_err(
+            &reads,
+            A,
+            &format!("{key}-open"),
+            "delivery.submit_and_request_review",
+            opening(&report),
+        )
+        .await;
+        assert_eq!(err.review_submission_reason(), Some(reason), "{key}");
+        let diagnostic = err.review_submission_incomplete_diagnostic().unwrap();
+        assert!(!diagnostic.to_string().contains("synthetic-value"));
+        assert!(!diagnostic.to_string().contains(&binding));
+        assert!(
+            diagnostic["action_guidance"]["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("new evidence_id")
+        );
+        assert_eq!(rework_business_snapshot(&admin).await, before);
+        assert_eq!(delivery_snapshot(&admin).await, before_delivery);
+    }
+
+    // The corrected report omits optional claims. Existing valid evidence
+    // for the other file stays pinned to its original stored bytes.
+    let corrected = delivery_evidence(&reads, "corrected-report", REPORT, &binding).await;
+    let round = run(
+        &reads,
+        A,
+        "corrected-open",
+        "delivery.submit_and_request_review",
+        opening(&corrected),
+    )
+    .await;
+    assert_eq!(round["state"], "open");
+    assert_eq!(round["evidence_id"], corrected["evidence_id"]);
+    let inspected = inspect_round(&reads, &round).await;
+    let artifacts = &inspected["submission"]["artifacts"];
+    assert_eq!(artifacts.as_array().unwrap().len(), 2);
+    assert_eq!(
+        artifacts[0]["query"]["artifact_id"],
+        attachment["artifact_id"]
+    );
+    assert_eq!(
+        artifacts[1]["query"]["artifact_id"],
+        corrected["artifact_id"]
+    );
 }
 
 #[tokio::test]

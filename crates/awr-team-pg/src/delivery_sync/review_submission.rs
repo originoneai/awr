@@ -174,6 +174,14 @@ fn guidance(work: &str, reason: &str) -> Value {
             "the original submission is no longer current",
             "historical artifacts cannot approve a replacement selection",
         ),
+        "evidence_target_mismatch" => (
+            "the inspected evidence declares an incompatible target",
+            "delivery_payload.target must be omitted or be an object matching the selected target",
+        ),
+        "evidence_candidate_mismatch" => (
+            "the inspected evidence contradicts the selected candidate",
+            "declared candidate fields must match the selection",
+        ),
         "manifest_content_unavailable" => (
             "the original report or manifest content is missing or changed",
             "the pinned report and every manifest entry must match their stored bytes and bindings",
@@ -187,6 +195,15 @@ fn guidance(work: &str, reason: &str) -> Value {
             "candidate and evidence integrity must be established",
         ),
     };
+    if matches!(
+        reason,
+        "evidence_target_mismatch" | "evidence_candidate_mismatch"
+    ) {
+        return json!({"when":when,"because":[basis],
+            "action":{"op":"delivery.evidence.submit","work_id":work,
+                "note":"Have the submitter correct the conflicting evidence for the current selection. Keep valid attachments and request review with the evidence_id of the primary report. Update this ID only if the report changed."},
+            "recheck_on":"candidate, contract, artifact, scope or authority changes"});
+    }
     json!({"when":when,"because":[basis],
         "action":{"op":"delivery.neutral.inspect","work_id":work,
             "note":"Publish the deliverable, select its exact candidate, and submit readable primary report and manifest evidence through delivery.evidence.submit with args.delivery_payload.delivery_candidate_digest. The report may stay in AWR; every manifest file still needs exact bytes. Refresh work.prepare and claim.inspect before selection; never inspect peer paths."},
@@ -443,7 +460,22 @@ pub(crate) async fn inspect(
                 });
             }
             Err(PgError::EvidenceInvalid) => {
-                result["reason"] = json!("manifest_content_unavailable")
+                // Diagnose only the authenticated primary evidence of a current
+                // selection. Never infer a file problem from a contradictory binding.
+                result["reason"] = json!(if current
+                    && !crate::delivery_releases::evidence_target_matches_candidate(
+                        &payload, &candidate
+                    ) {
+                    "evidence_target_mismatch"
+                } else if current
+                    && !crate::delivery_releases::evidence_payload_matches_candidate(
+                        &payload, &candidate, original
+                    )
+                {
+                    "evidence_candidate_mismatch"
+                } else {
+                    "manifest_content_unavailable"
+                });
             }
             Err(error) => return Err(error),
         }
@@ -515,6 +547,8 @@ pub(crate) async fn require(
             Some("evidence_binding_changed") => "evidence_binding_changed",
             Some("original_candidate_unavailable") => "original_candidate_unavailable",
             Some("evidence_integrity_unavailable") => "evidence_integrity_unavailable",
+            Some("evidence_target_mismatch") => "evidence_target_mismatch",
+            Some("evidence_candidate_mismatch") => "evidence_candidate_mismatch",
             Some("manifest_content_unavailable") => "manifest_content_unavailable",
             Some("selection_changed") => "selection_changed",
             _ => "submission_incomplete",

@@ -145,7 +145,7 @@ pub(super) fn describe(mut inspection: Value) -> PgResult<Value> {
         "evidence":{"command":"delivery.evidence.submit",
             "required_args":["session_id","expected_session_version","delivery_payload","dirty_tree"],
             "policy_required_args":{"execution_id":"Required for every simulated-member evidence item; obtain the actual execution ID from work.observe."},
-            "candidate_binding":"Set args.delivery_payload.delivery_candidate_digest to data.candidate_digest in the successful selection receipt (receipt.data.candidate_digest over MCP/HTTP). delivery_payload is a required JSON object; optional passed (boolean) and output_digest (64 lowercase hex) share the same object and other keys are preserved unchanged.",
+            "candidate_binding":"Set args.delivery_payload.delivery_candidate_digest to data.candidate_digest in the successful selection receipt (receipt.data.candidate_digest over MCP/HTTP). delivery_payload is a required JSON object; optional passed (boolean) and output_digest (64 lowercase hex) share the same object and other keys are preserved unchanged. Omit delivery_payload.target unless providing the matching target object from the selected candidate.",
             "artifacts":"Submit each manifest entry's exact bytes separately with artifact_text (UTF-8) or artifact_hex in delivery.evidence.submit. The server assigns stored artifact IDs and measures digests; the manifest's logical IDs do not replace them. Measured SHA-256 and length must match. A local path or report alone is insufficient.",
             "next_query":{"protocol_version":1,"op":"delivery.neutral.inspect","work_id":inspection["work_id"]},
             "review_command":"delivery.submit_and_request_review",

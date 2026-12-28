@@ -226,6 +226,8 @@ fn add_evidence_input_schema(command: &mut Value, query: &mut Value) {
         "required":["delivery_candidate_digest"],
         "properties":{
             "delivery_candidate_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},
+            "target":{"type":"object",
+                "description":"Omit target unless restating the selected candidate's target object. Any resource, reference and precondition must match that selection. A revision string is invalid here."},
             "passed":{"type":"boolean"},
             "output_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"}},
         "description":format!("delivery.evidence.submit requires this object, stored and hashed exactly as submitted. delivery_candidate_digest is the successful selection receipt's data.candidate_digest (64 lowercase hex). passed (boolean) and output_digest (64 lowercase hex) are optional. Other JSON properties are preserved unchanged. The generic payload alias is refused. {}", verification_guidance("delivery_payload"))}));
@@ -3908,6 +3910,14 @@ mod tests {
             flat["delivery_payload"]["properties"]["passed"]["type"],
             "boolean"
         );
+        let target = &flat["delivery_payload"]["properties"]["target"];
+        assert_eq!(target["type"], "object");
+        assert!(
+            target["description"]
+                .as_str()
+                .unwrap()
+                .contains("Omit target")
+        );
         // The generic payload stays untyped.
         assert!(flat["payload"].get("type").is_none());
         let branch = command["allOf"]
@@ -3930,6 +3940,14 @@ mod tests {
         assert_eq!(args["properties"].as_object().unwrap().len(), 9);
         assert!(args["properties"].get("payload").is_none());
         assert_eq!(args["properties"]["delivery_payload"]["type"], "object");
+        assert_eq!(
+            &args["properties"]["delivery_payload"]["properties"]["target"],
+            target
+        );
+        assert_eq!(
+            args["properties"]["delivery_payload"]["required"],
+            json!(["delivery_candidate_digest"])
+        );
         assert!(
             args["description"]
                 .as_str()
@@ -4329,6 +4347,8 @@ mod tests {
             "evidence_binding_changed",
             "original_candidate_unavailable",
             "evidence_integrity_unavailable",
+            "evidence_target_mismatch",
+            "evidence_candidate_mismatch",
             "manifest_content_unavailable",
             "selection_changed",
             "submission_incomplete",
@@ -4339,6 +4359,28 @@ mod tests {
             assert_eq!(diagnostic["code"], "ReviewSubmissionIncomplete");
             assert_eq!(diagnostic["reason"], reason);
             assert!(diagnostic.to_string().len() < 1400, "{reason}");
+            if reason == "evidence_target_mismatch" {
+                let advice = &diagnostic["action_guidance"];
+                assert!(
+                    advice["condition"]
+                        .as_str()
+                        .unwrap()
+                        .contains("delivery_payload.target")
+                );
+                assert!(
+                    advice["next_action"]
+                        .as_str()
+                        .unwrap()
+                        .contains("matching target object")
+                );
+                let (status, body) =
+                    public_error(PgError::review_submission_incomplete_reason(reason));
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(
+                    CallToolResult::structured_error(body).structured_content,
+                    Some(diagnostic)
+                );
+            }
         }
         // An unknown label never renders and can never echo stored text; the
         // bare legacy form keeps its original generic body.

@@ -307,9 +307,17 @@ project channel, select the exact candidate, and persist every manifest entry as
 evidence through `delivery.evidence.submit`, using the selection receipt's digest
 in `args.delivery_payload.delivery_candidate_digest`. Submit `delivery_payload`
 as a JSON object; optional `passed` is boolean and `output_digest` is lowercase
-64-hex. Other properties remain unchanged. Bind the primary execution
-report to that same candidate; the report may stay in AWR without being committed
-to the repository. Its exact bytes and every manifest file are checked separately.
+64-hex. Omit `delivery_payload.target` unless you need to repeat the selected
+target object. Any supplied `resource`, `reference` or `precondition` must match
+that selection. A revision string in `target` fails the binding check.
+Bind the primary execution report to that same candidate. The report may stay
+in AWR without being committed to the repository. Its exact bytes and every
+manifest file are checked separately.
+
+If `ReviewSubmissionIncomplete` reports `evidence_target_mismatch` or
+`evidence_candidate_mismatch`, verify the selection and correct the conflicting
+fields in the primary evidence. Submit that evidence again and request review
+with the new `evidence_id`. Unchanged valid attachments remain reusable.
 Report-only submissions with missing manifest evidence
 return `ReviewSubmissionIncomplete`. The review's `submission.artifacts[].query`
 provides exact `artifact.content` selectors for the original version; use them
