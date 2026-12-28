@@ -155,7 +155,7 @@ function StructuredWaitsSection({ waits }: { waits?: StructuredWaits | null }) {
             <li key={`${item.waiting_on.name}-${idx}`} className="work-detail-list-item">
               <Space size={6} wrap>
                 <Tag color="warning">{t(`plan.detail.waitsKind.${kindKey}`)}</Tag>
-                <Typography.Text strong>{waitPartyLabel(item.waiting_on.name) ?? humanText('nameUnavailable', i18n.language)}</Typography.Text>
+                <Typography.Text strong>{waitPartyLabel(item.waiting_on.name, item.waiting_on.kind) ?? humanText('nameUnavailable', i18n.language)}</Typography.Text>
                 <Typography.Text type="secondary">
                   {t('plan.detail.waitsSince', { time: sinceLabel })}
                 </Typography.Text>

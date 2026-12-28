@@ -75,6 +75,7 @@ export interface WorkPlanTaskRow {
   agentActive: boolean | null;
   ownerName: string | null;
   ownerId: string | null;
+  ownerUnassigned: boolean;
   nextStep: string | null;
   structuredWait: boolean;
   highlighted: boolean;
@@ -336,6 +337,20 @@ function rowOwner(task: DerivedTask | undefined, source: OverviewTask | undefine
   return { ownerId, ownerName: ownerName === ownerId ? null : ownerName };
 }
 
+// Only the grouped list retains the reason for an empty owner. The model's
+// null corroborates that record but cannot establish an unassignment by itself.
+function explicitlyUnassigned(work?: TeamWork, source?: OverviewTask): boolean {
+  if (!work || source?.ownerPersonId !== null || source.ownerLabel != null
+    || !source.workstreamId || !source.contractHash || work.owner_person !== null
+    || (source.runtimeState !== undefined && (source.runtimeState ?? 'unknown') !== work.status)
+    || at(work, ['historical_responsibility']) != null
+    || [source.definitionState, source.runtimeState, work.status].some((state) =>
+      ['archived', 'cancelled', 'canceled', 'retired', 'deprecated'].includes(state ?? ''))) return false;
+  const summary = at(work, ['observation_summary']);
+  return at(summary, ['version']) === 1 && at(summary, ['owner', 'reason']) === 'unassigned'
+    && at(summary, ['owner', 'value']) === null;
+}
+
 /**
  * Derive the complete Project Work Plan view model from already-read responses.
  * Pure, deterministic, no wall-clock reads: every filter count shares the exact task array
@@ -408,6 +423,15 @@ export function deriveWorkPlan({
     if (task.id && task.projectId === projectKey) sources.set(task.id, task);
   }
 
+  const viewer = usableModel?.input.options.views?.me;
+  const sameOwnerRead = overview?.ok && usableModel?.ok && !overviewScopeFailed
+    && useFacts && measured && !modelNewer && groupedPlane?.status === 'measured'
+    && !overview.coverage.scope.truncated && usableModel.coverage?.tasks?.status === 'complete'
+    && (!viewer || (viewer.projectId === projectKey
+      && (overview.identity?.person_id == null || viewer.personId === overview.identity.person_id)))
+    && sources.size === tasks?.items?.length
+    && new Set(overview.works.map((work) => work.key)).size === overview.works.length;
+
   function buildRow(id: string, work?: TeamWork): WorkPlanTaskRow {
     const raw = sources.get(id);
     // A partial model has no shared revision. Do not carry a rejection across
@@ -474,6 +498,7 @@ export function deriveWorkPlan({
       highlighted: status === 'returned' || outcome === 'integration-rejected',
       agentActive: task?.agentActive ?? null,
       ...(restricted && !task ? { ownerId: null, ownerName: null } : rowOwner(task, source, modelNewer, work)),
+      ownerUnassigned: Boolean(sameOwnerRead && task && explicitlyUnassigned(work, source)),
       nextStep: !task || previousInstruction || ((settled || reviewed) && !keepHandoff) || source?.runtimeState === 'completed'
         || awaitingProgressReport(health) ? null : cleanText(next),
       structuredWait,

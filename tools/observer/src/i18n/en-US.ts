@@ -1943,6 +1943,7 @@ const enUS: Messages = {
     completionUnknown: 'Progress has not been fully read',
     unnamedWorkstream: 'Ungrouped workstream',
     taskUnnamed: 'Task name not provided',
+    waitDetails: 'See task details for the reason for this wait',
     nextStepUnavailable: 'A next step was recorded, but its details are unavailable',
     filterEmpty: 'No tasks match this filter.',
     loading: 'Loading work plan…',

@@ -68,7 +68,9 @@ function planNextStep(task: WorkPlanTaskRow, t: TFunction, language: string, que
   if (task.status === 'waiting' && !task.outcome && question !== undefined) {
     return shortLabel(readableReviewReason(question, language)) ?? t('plan.detail.focus.decision');
   }
-  if (!task.nextStep) return null;
+  if (!task.nextStep) {
+    return task.structuredWait && !task.outcome ? t('workPlan.waitDetails') : null;
+  }
   if (task.status === 'review' || task.status === 'returned' || task.outcome === 'approved') {
     const brief = shortLabel(readableReviewReason(task.nextStep, language));
     const status = task.outcome === 'approved' ? t('acceptance.currentApproval') : t(`display.taskStatus.${task.status}.label`);
@@ -361,7 +363,9 @@ export function WorkPlanPage({ project }: { project: string }) {
             <span className="work-plan-task-title">{titleText}</span>
             {!sharedOwner ? (
               <span className="work-plan-owner" data-testid={`plan-owner-${task.id}`}>
-                {task.ownerName ? t('dependencyFocus.planOwner', { name: task.ownerName }) : t('common.notProvided')}
+                {task.ownerName ? t('dependencyFocus.planOwner', { name: task.ownerName })
+                  : task.ownerUnassigned && overview.isSuccess && modelQuery.isSuccess
+                    ? t('collaboration.noOwner') : t('common.notProvided')}
               </span>
             ) : null}
             {task.simulatedReview && modelQuery.isSuccess ? (

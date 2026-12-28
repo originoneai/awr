@@ -260,6 +260,24 @@ afterEach(async () => {
 });
 
 describe('WorkPlanPage (AWR-PPO-042)', () => {
+  it.each(['zh-CN', 'en-US'])('locates the wait explanation without inventing a next step in %s', async (language) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    const model = makeRichModel();
+    model.input.dependencies = { coverage: 'complete', items: [] };
+    model.input.reviewRounds = { coverage: 'complete', items: [] };
+    const task = model.input.tasks.items![0];
+    Object.assign(task, {
+      runtimeState: 'claimed', phase: 'waiting_dependency',
+      report: { completed: false, reportedAtUnixMs: NOW - 1000, nextAction: null },
+      executionHealth: {
+        state: 'waiting', reason: 'structured_wait', needs_attention: false, wait_review_due: false, wait_since_unix_ms: NOW - DAY,
+      },
+    });
+    setupPlan({ model });
+    expect((await screen.findByTestId(`plan-next-${task.id}`)).textContent).toBe(i18n.t('workPlan.waitDetails'));
+    expect(screen.getByTestId(`work-plan-row-${task.id}`).textContent).not.toContain('重新联调提交流程');
+  });
+
   it.each(['zh-CN', 'en-US'])('directs only current waits with unsuitable next steps to the details in %s', async (language) => {
     await act(async () => { await i18n.changeLanguage(language); });
     const model = makeRichModel();
@@ -700,6 +718,23 @@ describe('WorkPlanPage (AWR-PPO-042)', () => {
     await waitFor(() => expect(isObservationReadRevoked(revokedView.queryClient)).toBe(true));
     revokedView.unmount();
   }, 30_000);
+
+  it.each(['zh-CN', 'en-US'])('distinguishes unassigned and undisclosed owners in %s', async (language) => {
+    await act(async () => { await i18n.changeLanguage(language); });
+    const overview = makeRichOverview();
+    const model = makeRichModel();
+    for (const [index, reason] of ['unassigned', 'not_recorded', 'permission_restricted'].entries()) {
+      const work = overview.works[index];
+      Object.assign(work, { owner_person: null, observation_summary: { version: 1, owner: { value: null, reason } } });
+      Object.assign(model.input.tasks.items![index], {
+        ownerPersonId: null, workstreamId: work.workstream_id, contractHash: work.contract_hash,
+      });
+    }
+    setupPlan({ overview, model });
+    await waitFor(() => expect(screen.getByTestId('plan-owner-T-103').textContent).toBe(i18n.t('collaboration.noOwner')));
+    expect(screen.getByTestId('plan-owner-T-107').textContent).toBe(i18n.t('common.notProvided'));
+    expect(screen.getByTestId('plan-owner-T-114').textContent).toBe(i18n.t('common.notProvided'));
+  });
 
   it('never leaks raw member IDs or technical fields in owner or next-step cells', async () => {
     const overview = makeRichOverview({

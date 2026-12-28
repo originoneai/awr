@@ -1938,6 +1938,7 @@ const zhCN = {
     completionUnknown: '完成度还没有读全',
     unnamedWorkstream: '未分组工作线',
     taskUnnamed: '未提供任务名称',
+    waitDetails: '可在任务详情中查看等待原因',
     nextStepUnavailable: '已记录下一步，暂时无法显示详情',
     filterEmpty: '这个筛选下没有任务。',
     loading: '正在读取工作计划…',
