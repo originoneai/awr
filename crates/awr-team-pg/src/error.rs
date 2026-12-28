@@ -863,6 +863,8 @@ impl PgError {
             "evidence_binding_changed",
             "original_candidate_unavailable",
             "evidence_integrity_unavailable",
+            "evidence_target_mismatch",
+            "evidence_candidate_mismatch",
             "manifest_content_unavailable",
             "selection_changed",
             "submission_incomplete",
@@ -907,6 +909,16 @@ impl PgError {
                 "The submitted evidence no longer matches its immutable receipt.",
                 "Its stored payload and digests diverged from the recorded evidence digest.",
                 "Record fresh bound evidence through delivery.evidence.submit and open the review with the new evidence_id; do not replay the drifted one.",
+            ),
+            "evidence_target_mismatch" => (
+                "The primary evidence has an invalid or conflicting delivery_payload.target.",
+                "If present, target must be an object. Its resource, reference and precondition must match the selected candidate when supplied.",
+                "Verify the selection. Omit the optional target or use the matching target object. Resubmit the corrected primary evidence through delivery.evidence.submit and request review with its new evidence_id. Keep unchanged valid attachments.",
+            ),
+            "evidence_candidate_mismatch" => (
+                "The primary evidence contradicts the selected candidate.",
+                "The declared candidate identity, manifest digest, source revision or target fields disagree with the selection.",
+                "Check the primary delivery_payload against the selection. Correct the conflicting fields through delivery.evidence.submit and request review with the new evidence_id. Keep unchanged valid attachments.",
             ),
             "manifest_content_unavailable" => (
                 "The original report or a manifest artifact is missing or its stored bytes changed.",

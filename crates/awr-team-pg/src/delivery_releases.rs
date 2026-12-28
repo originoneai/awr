@@ -2410,6 +2410,30 @@ pub(crate) fn evidence_payload_matches_candidate(
     {
         return false;
     }
+    if !evidence_target_matches_candidate(payload, candidate) {
+        return false;
+    }
+    let has_source_rev = payload.get("source_revision").is_some();
+    let sel_source_rev = candidate.binding.source_revision.as_ref();
+    if has_source_rev
+        && !source_revision_matches(payload.get("source_revision").unwrap(), sel_source_rev)
+    {
+        return false;
+    }
+    // Positive binding to the full selected candidate identity:
+    // either the cryptographic `delivery_candidate_digest`, or `manifest_digest`
+    // paired with `source_revision` (whenever the selected candidate carries one).
+    if has_cand_digest {
+        return true;
+    }
+    has_manifest && (sel_source_rev.is_none() || has_source_rev)
+}
+
+/// Keep review feedback aligned with the optional target check used at every gate.
+pub(crate) fn evidence_target_matches_candidate(
+    payload: &Value,
+    candidate: &DeliveryCandidate,
+) -> bool {
     if let Some(target_val) = payload.get("target") {
         let Some(target_obj) = target_val.as_object() else {
             return false;
@@ -2434,20 +2458,7 @@ pub(crate) fn evidence_payload_matches_candidate(
             }
         }
     }
-    let has_source_rev = payload.get("source_revision").is_some();
-    let sel_source_rev = candidate.binding.source_revision.as_ref();
-    if has_source_rev
-        && !source_revision_matches(payload.get("source_revision").unwrap(), sel_source_rev)
-    {
-        return false;
-    }
-    // Positive binding to the full selected candidate identity:
-    // either the cryptographic `delivery_candidate_digest`, or `manifest_digest`
-    // paired with `source_revision` (whenever the selected candidate carries one).
-    if has_cand_digest {
-        return true;
-    }
-    has_manifest && (sel_source_rev.is_none() || has_source_rev)
+    true
 }
 
 fn evidence_matches_selected(payload: &Value, sel: &ActiveCandidateSelection) -> bool {
