@@ -78,7 +78,20 @@ const ABNORMAL_LOCK_STATES = new Set(['stalled', 'abandoned', 'orphaned']);
 const OPEN_REVIEW_STATES = new Set(['open', 'pending', 'in_review', 'awaiting_review', 'reviewing']);
 const RETURNED_REVIEW_STATES = new Set(['rejected', 'returned', 'changes_requested']);
 
-/** Waiting a long time for an answer does not imply an expired claim. */
+type Observation = NonNullable<WorkSnapshotData['observation']>;
+
+function needsRecovery(obs: Observation | undefined) {
+  if (obs?.execution_health?.state === 'recovery' || at(obs?.runtime, ['recovery_blocked']) === true
+    || at(obs?.execution, ['recovery_blocked']) === true || at(obs?.execution, ['state']) === 'unknown') return true;
+  for (const facts of [obs?.runtime, obs?.collaboration]) {
+    const recovery = asObject(at(facts, ['recovery']));
+    if (recovery?.unsettled_execution === true || recovery?.claim_binding_changed === true
+      || recovery?.unknown_resource === true) return true;
+  }
+  return false;
+}
+
+/** A lease can expire without invalidating a review of the current version. */
 export function hasAbnormalLock(
   snapshot: WorkSnapshotData | null | undefined,
   derivedStatus: DerivedTaskStatus,
@@ -90,23 +103,19 @@ export function hasAbnormalLock(
   if (ABNORMAL_LOCK_STATES.has(runtimeState)) {
     return true;
   }
-  const obsRuntime = snapshot?.observation?.runtime as Record<string, unknown> | undefined;
-  if (obsRuntime?.recovery_blocked === true) return true;
-  const recovery = obsRuntime?.recovery as Record<string, unknown> | undefined;
-  if (
-    recovery?.expired_claim === true
-    || recovery?.unsettled_execution === true
-    || recovery?.claim_binding_changed === true
-  ) {
-    return true;
-  }
-  const claim = snapshot?.observation?.claim as Record<string, unknown> | undefined;
-  if (claim && (claim.lease_live === false || claim.epoch_matches_current === false)) {
-    return true;
-  }
-  const execution = snapshot?.observation?.execution as Record<string, unknown> | undefined;
-  if (execution?.recovery_blocked === true) return true;
-  return false;
+  const obs = snapshot?.observation;
+  const claim = obs?.claim;
+  const execution = asObject(obs?.execution);
+  if (needsRecovery(obs) || claim?.epoch_matches_current === false
+    || at(obs?.runtime, ['recovery', 'expired_claim']) === true
+    || at(obs?.collaboration, ['recovery', 'expired_claim']) === true) return true;
+  if (claim?.lease_live !== false) return false;
+  if (claim.state !== 'released' || claim.epoch_matches_current !== true) return true;
+  // Cancelling before dispatch leaves no terminal report or effects to settle.
+  if (execution?.state === 'cancelled' && execution.cancel_requested === true
+    && execution.terminal_reported === false && execution.recovery_blocked === false
+    && at(obs?.collaboration, ['recovery', 'unsettled_execution']) === false) return false;
+  return execution?.effects_settled === false || execution?.terminal_reported === false;
 }
 
 /**
@@ -394,6 +403,7 @@ function confirmedScopedStatus(
 // review can outlast the lease or the report that asked for it.
 function reviewedVersion(
   { task, obs, model, snapshot }: NonNullable<ReturnType<typeof matchingTaskRead>>,
+  abnormalLock: boolean,
 ): (NonNullable<TaskFocusFacts['reviewed']> & { decidedAtUnixMs: number | null }) | null {
   const collaboration = obs.collaboration;
   const review = collaboration?.review;
@@ -401,10 +411,12 @@ function reviewedVersion(
   const facts = obs.five_facts;
   const approval = facts?.approved;
   const evidence = snapshot.result.data.acceptance_evidence;
-  if (!task.id || task.runtimeState !== 'claimed' || obs.runtime?.selected_completion_id
+  const released = task.runtimeState === 'unclaimed' && obs.claim?.state === 'released'
+    && obs.claim.epoch_matches_current === true && obs.claim.lease_live === false
+    && !abnormalLock;
+  if (!task.id || (task.runtimeState !== 'claimed' && !released) || obs.runtime?.selected_completion_id
     || (obs.progress?.reported_contract_hash != null && obs.progress.reported_contract_hash !== task.contractHash)
-    || obs.claim?.epoch_matches_current === false || at(obs.runtime, ['recovery_blocked']) === true
-    || at(obs.execution, ['recovery_blocked']) === true
+    || obs.claim?.epoch_matches_current === false || needsRecovery(obs)
     || task.integrationRejected || collaboration?.integration?.state === 'rejected'
     || collaboration?.integration?.target_changed) return null;
 
@@ -451,16 +463,36 @@ function reviewedVersion(
   if (!Array.isArray(missing) || missing.some((stage) => !['approved', 'merged', 'released_or_delivered'].includes(stage))) return null;
   const result = { state: 'approved' as const, simulated, decidedAtUnixMs };
   const merge = facts.merged?.status === 'pending' && missing.includes('merged');
+  if (missing.includes('approved') && !simulated) return null;
+  const integration = collaboration.integration;
+  // Even a request for an earlier version can still change the repository.
+  if (merge && (integration?.state === 'dispatched' || integration?.state === 'unknown')) {
+    return { ...result, next: 'confirmMerge' };
+  }
   if (missing.includes('approved')) {
-    if (!simulated) return null;
     // Default stages describe formal goal closure. Only the published
     // simulation policy can establish a separate task completion path.
     const contract = snapshot.result.data.published_contract;
     const stages = contract?.required_completion_stages;
-    if (candidate === null && missing.length === 1 && contract?.work_id === task.id
+    const defaultSimulation = contract?.work_id === task.id
       && contract.completion_policy === 'caller_managed_execution_and_simulated_member_review'
-      && (stages === undefined || (Array.isArray(stages) && stages.length === 0))) {
+      && (stages === undefined || (Array.isArray(stages) && stages.length === 0));
+    if (defaultSimulation && candidate === null && missing.length === 1) {
       return { ...result, next: 'completion' };
+    }
+    if (defaultSimulation && !abnormalLock && candidate && collaboration.delivery_required === true
+      && at(collaboration, ['integration_required']) === true
+      && at(collaboration, ['delivery_channel', 'registered_for_candidate']) === true
+      && facts.implemented?.status === 'satisfied' && facts.post_delivery_risk?.has_risk === false
+      && facts.released_or_delivered?.status === 'not_applicable') {
+      if (merge && missing.length === 2 && (integration === null
+        || (integration?.current_binding === true && (integration.state === 'prepared' || integration.state === 'leased')))) {
+        return { ...result, next: 'merge' };
+      }
+      if (missing.length === 1 && facts.merged?.status === 'satisfied'
+        && integration?.state === 'confirmed' && integration.current_binding === true) {
+        return { ...result, next: 'completion' };
+      }
     }
     return { ...result, next: merge ? 'approvalAndMerge' : 'approval' };
   }
@@ -613,7 +645,7 @@ export function TaskDetailPage() {
       || (restricted && (sessionActive || scoped.task.runtimeState === 'unclaimed')))
     ? confirmedScopedStatus(scoped, derivedTask) : null;
   const scopedStatus = restricted ? confirmed : null;
-  const decision = matched ? reviewedVersion(matched) : null;
+  const decision = matched ? reviewedVersion(matched, abnormalLock) : null;
   const reviewed = matched && decision?.state === 'approved' && !showApproval(matched, decision.decidedAtUnixMs)
     ? null : decision;
   const review = observation?.collaboration?.review;

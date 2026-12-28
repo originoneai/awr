@@ -925,6 +925,7 @@ const enUS: Messages = {
         reviewPassed: 'This version passed review',
         simulatedReviewPassed: 'This version passed simulated review',
         afterReview: {
+          confirmMerge: 'Merge unconfirmed. Do not submit it again.',
           completion: 'Completion has not been recorded',
           approvalAndMerge: 'Awaiting approval and merge', approval: 'Awaiting approval', merge: 'Awaiting merge', delivery: 'Awaiting delivery',
         },
