@@ -414,7 +414,9 @@ function ProgressTab({
   const waitShown = currentWaits?.length && waits?.checkpoint_id && waits.checkpoint_id === progress?.checkpoint_id;
   const action = statementText(progress?.next_action);
   // A wait can coexist with independent work in the same update.
-  const nextText = waitShown && action ? readableReportLabel(action, i18n.language) : state.next.fullText;
+  const nextText = waitShown && action
+    ? readableReportLabel(action, i18n.language)
+    : state.next.fullText ?? (action && state.next.kind === 'reported' ? t('workPlan.nextStepUnavailable') : null);
   const repeatsWait = waitShown && currentWaits?.some((item) => item.what === action || item.release_condition === action);
   const authoritativeStatus = query.data?.freshness?.authoritative?.status;
   const observedAt = query.data?.freshness?.authoritative?.at_unix_ms;

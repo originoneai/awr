@@ -150,6 +150,14 @@ describe('WorkPlanPage recorded outcomes', () => {
     expect((await screen.findByTestId('plan-next-T-101')).textContent).toBe(i18n.t('plan.detail.focus.decision'));
   });
 
+  it('shows the reported next step without exposing an inline query template', async () => {
+    stubWorkPlanWithHistorical({ nextAction: '按 GET /api/returns?owner=… 核对各自的退货。不要修改原单。' });
+    renderApp('/projects/P-001?tab=plan');
+    const step = await screen.findByTestId('plan-next-T-101');
+    expect(step.textContent).toBe('按负责人筛选核对各自的退货。不要修改原单。');
+    expect(step.outerHTML).not.toMatch(/GET |\/api\/|owner=/);
+  });
+
   it.each([
     { review: 'open', nextAction: brief, questions: ['Send the invoice today?'] },
     { review: 'rejected', nextAction: brief }, { nextAction: detailed },

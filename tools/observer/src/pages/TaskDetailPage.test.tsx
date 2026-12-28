@@ -432,6 +432,25 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     expect(report).not.toMatch(/\bGET\b|\/api\/|\?|status=|orders\.length|\btotal\b|相关操作/i);
   });
 
+  it.each([
+    ['按 GET /api/shipments?priority=… 查找急件。暂不发货。', '按优先级筛选查找急件。暂不发货。'],
+    ['Hold orders with GET /api/shipments?priority=example', '已记录下一步，暂时无法显示详情'],
+    [null, null],
+  ])('distinguishes a visible, withheld or absent next step (%s)', async (next_action, expected) => {
+    stubTaskMocks({
+      workId: 'T-200', title: '发货核对', status: 'running', snapshotRevision: '14',
+      observationOverrides: { progress: {
+        phase: 'implementing', contract_matches_current: true, stale: false, reported_at_unix_ms: NOW - 100,
+        summary: '订单已核对', next_action,
+      } },
+    });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const update = (await screen.findByText('订单已核对')).closest('.work-detail-update');
+    expect(update).not.toBeNull();
+    expect(update?.querySelector('.work-detail-next + span')?.textContent ?? null).toBe(expected);
+    expect(update?.outerHTML).not.toMatch(/GET |\/api\/|priority=/);
+  });
+
   function restrictedActivity(reported: boolean, overrides: Partial<Parameters<typeof stubTaskMocks>[0]> = {}) {
     const progress = reported ? {
       phase: 'implementing', summary: '订单核对中', contract_matches_current: true,

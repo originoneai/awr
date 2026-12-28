@@ -86,7 +86,32 @@ const FILTER_EXAMPLE = /\?(?:status|state)=/i;
 const FILTER_OPTION = /(?<![\w.&?-])\??(status|state)=(new|draft|open|active|pending|approved|rejected|cancelled|closed|resolved|completed|archived|inactive|enabled|disabled)(?=$|[\s,;，、；。！？）)]|[.!?](?:\s|$))/gi;
 const COLLECTION_QUERY = /\bGET +\/api\/(?:v\d+\/)?([a-z][a-z0-9-]*)(?=$|[\s，。；]|\?(?:status|state)=)/g;
 
+// Only translate an entire empty template. A populated query, a second
+// endpoint or an extra assignment could change the scope of an instruction.
+const HTTP_ENDPOINT = /\b(?:GET|HEAD|PUT|PATCH|POST|DELETE|OPTIONS)\s+(?:https?:\/\/|\/)\S+/iu;
+const FILTER_TEMPLATE = /(?<![\w./-])GET +\/api\/(?:v\d+\/)?([a-z][a-z0-9-]*)\?([a-z]+)=(?:…|\.{3})(?=$|[\s,;，、；。！？）)]|[.!?](?:\s|$))/;
+const FILTER_NAMES = new Map([
+  ['owner', ['负责人筛选', 'the owner filter']],
+  ['assignee', ['负责人筛选', 'the assignee filter']],
+  ['priority', ['优先级筛选', 'the priority filter']],
+  ['status', ['状态筛选', 'the status filter']],
+  ['state', ['状态筛选', 'the state filter']],
+  ['q', ['关键词筛选', 'the keyword filter']],
+]);
+
 function filterExampleWords(text: string, zh: boolean): string | null {
+  const template = FILTER_TEMPLATE.exec(text);
+  if (template) {
+    const [, collection, field] = template;
+    const name = FILTER_NAMES.get(field);
+    if (!name) return null;
+    const before = text.slice(0, template.index);
+    const after = text.slice(template.index + template[0].length);
+    const prose = zh
+      ? before.replace(/(?<=\p{Script=Han}) +$/u, '') + name[0] + after.replace(/^ +(?=\p{Script=Han})/u, '')
+      : before + name[1] + after;
+    return filterCounts(prose, collection, zh);
+  }
   if (!FILTER_EXAMPLE.test(text)) return text;
   const requests = new Set<string>();
   const fields = new Set<string>();
@@ -103,8 +128,10 @@ function filterExampleWords(text: string, zh: boolean): string | null {
   // unrecognized half of a condition, can change a reviewer's decision.
   if (requests.size > 1 || fields.size !== 1 || /\b(?:status|state)\s*=/i.test(example)
     || diagnosticContent(example)) return null;
-  if (!collection) return example;
+  return collection ? filterCounts(example, collection, zh) : example;
+}
 
+function filterCounts(example: string, collection: string, zh: boolean): string {
   // Translate counts only after checking the original fields for diagnostics.
   // Unrelated properties (for instance the length of a title) aren't counts.
   return example.split(/(?<=[。！？；;\n])|(?<=[.!?])(?=\s)/u).map((sentence) => {
@@ -406,9 +433,8 @@ export function readableReportLabel(raw: string, language: string): string | nul
 export function readableReviewReason(value: unknown, language: string): string | null {
   if (typeof value !== 'string') return null;
   const text = value.trim();
-  const endpoint = /\b(?:GET|HEAD|PUT|PATCH|POST|DELETE|OPTIONS)\s+(?:https?:\/\/|\/)\S+/iu;
   const systemError = /\b(?:errno|syscall)\s*(?:[:=]|-?\d)|\bE(?:[A-Z0-9_]{3,}(?=:)|ACCES|PERM|NOENT|ADDRINUSE|CONN[A-Z]+|TIMEDOUT)\b/u;
-  if (!text || endpoint.test(text) || systemError.test(text)) return null;
+  if (!text || HTTP_ENDPOINT.test(text) || systemError.test(text)) return null;
   const prose = /https?:\/\//i.test(text) ? text : filterExampleWords(text, language.toLowerCase().startsWith('zh'));
   return prose && readableReportLabel(prose, language);
 }
@@ -448,12 +474,18 @@ function projectNarrative(text: string, language: string, wait: boolean): string
   // Diagnostic payloads stay in protected service history. A partial scrub of
   // structured content cannot establish that the remaining values are prose.
   const zh = language.toLowerCase().startsWith('zh');
+  // Check the whole report before splitting out links. A second endpoint
+  // on the other side of a link can refer to a different collection.
+  const hasTemplate = FILTER_TEMPLATE.test(text);
+  if (hasTemplate && HTTP_ENDPOINT.test(text.replace(FILTER_TEMPLATE, ''))) return null;
   const parts: string[] = [];
   for (const part of text.split(NARRATIVE_URL)) {
     if (/^https?:\/\//i.test(part)) {
       parts.push(part);
       continue;
     }
+    // An extra condition must never disappear during assignment cleanup.
+    if (hasTemplate && diagnosticContent(part.replace(FILTER_TEMPLATE, ''))) return null;
     const prose = filterExampleWords(part, zh);
     if (prose === null) return null;
     parts.push(removeDiagnosticAssignments(prose));
