@@ -198,6 +198,7 @@ export function ProjectOverview({ project }: { project: string }) {
   const { revoked } = useRevocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const [allQuestions, setAllQuestions] = useState(false);
+  const [allFeedback, setAllFeedback] = useState(false);
   const [showHistorical, setShowHistorical] = useState(false);
   const [historicalSearch, setHistoricalSearch] = useState('');
 
@@ -664,6 +665,10 @@ export function ProjectOverview({ project }: { project: string }) {
     .sort((a, b) => Number(Boolean(myAnswerKey(b))) - Number(Boolean(myAnswerKey(a))));
   const railDecisions = allQuestions ? orderedDecisions : orderedDecisions.slice(0, WAITING_ANSWERS_LIMIT);
 
+  const feedback = overview.isError || modelQuery.isError ? [] : derived.feedbackTasks;
+  const railFeedback = allFeedback ? feedback : feedback.slice(0, WAITING_ANSWERS_LIMIT);
+  const showQuestions = decisions.count !== 0 || railDecisions.length > 0 || feedback.length === 0;
+
   function waitingMeta(decision: ProjectOpenDecision) {
     const who = myAnswerKey(decision) ? t('projectViews.myAnswer')
       : decision.responderNames.length > 0
@@ -904,19 +909,19 @@ export function ProjectOverview({ project }: { project: string }) {
       ) : null}
 
       <section className="project-inst" data-testid="project-instrument">
-        <div className="project-inst-body" data-questions={railDecisions.length > 0}>
+        <div className="project-inst-body" data-questions={railDecisions.length > 0 || feedback.length > 0}>
           <section className="project-rail" data-testid="project-waiting-answers">
-            <div className="project-rail-head">
+            {showQuestions ? <div className="project-rail-head">
               <h2>{t('projectOverview.waitingAnswersTitle')}</h2>
               <span className="project-rail-count" data-testid="project-waiting-answers-count">
                 {decisions.count === null ? '—' : decisions.count}
               </span>
-            </div>
+            </div> : null}
             {decisions.count === null && railDecisions.length === 0 ? (
               <div className="project-overview-empty" data-testid="project-waiting-answers-unknown">
                 {t('projectOverview.waitingAnswersUnknown')}
               </div>
-            ) : railDecisions.length === 0 ? (
+            ) : showQuestions && railDecisions.length === 0 ? (
               <div className="project-overview-empty" data-testid="project-waiting-answers-empty">
                 {t('projectOverview.noWaitingAnswers')}
               </div>
@@ -947,6 +952,35 @@ export function ProjectOverview({ project }: { project: string }) {
               <button type="button" className="project-link-btn" aria-expanded={allQuestions}
                 onClick={() => setAllQuestions(value => !value)}>
                 {t(allQuestions ? 'projectViews.fewerQuestions' : 'projectViews.allQuestions')}
+              </button>
+            ) : null}
+            {feedback.length > 0 ? (
+              <div className="project-rail-head">
+                <h2>{t('projectOverview.feedbackTitle')}</h2>
+                <span className="project-rail-count">{feedback.length}</span>
+              </div>
+            ) : null}
+            {railFeedback.map(task => (
+              <button
+                key={task.id}
+                type="button"
+                className="project-answer-card"
+                data-testid="project-feedback-item"
+                onClick={() => openTask(task)}
+              >
+                <span className="project-answer-title">
+                  {fullTaskTitle(task.title, language, t('projectOverview.taskUnnamed'))}
+                </span>
+                {task.owner?.displayName && readsAsName(task.owner.displayName) ? (
+                  <span className="project-answer-age">{task.owner.displayName}</span>
+                ) : null}
+                <DisplayIcon icon={ArrowRightIcon} />
+              </button>
+            ))}
+            {feedback.length > WAITING_ANSWERS_LIMIT ? (
+              <button type="button" className="project-link-btn" aria-expanded={allFeedback}
+                onClick={() => setAllFeedback(value => !value)}>
+                {t(allFeedback ? 'projectOverview.fewerFeedbackTasks' : 'projectOverview.allFeedbackTasks')}
               </button>
             ) : null}
           </section>
