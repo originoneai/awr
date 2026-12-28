@@ -20,7 +20,7 @@ export interface TaskFocusFacts {
   reviewed?: {
     state: 'approved' | 'rejected';
     simulated: boolean;
-    next?: 'approvalAndMerge' | 'approval' | 'merge' | 'delivery' | 'completion';
+    next?: 'approvalAndMerge' | 'approval' | 'merge' | 'confirmMerge' | 'delivery' | 'completion';
   } | null;
   integrationRejection?: string | null;
   waits: DerivedWait[];

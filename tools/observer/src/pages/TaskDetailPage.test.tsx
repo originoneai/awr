@@ -652,10 +652,11 @@ describe('TaskDetailPage read-only progress and recovery', () => {
 
   const oldRequest = '请同事复核本版的退款计算';
   function reviewedTask({
-    simulated = true, measured = false, rejected = false, approval = {}, review = {}, facts = {}, nextAction = oldRequest, ...overrides
+    simulated = true, measured = false, rejected = false, approval = {}, review = {}, facts = {}, collaboration = {},
+    nextAction = oldRequest, ...overrides
   }: Partial<Parameters<typeof stubTaskMocks>[0]> & {
     simulated?: boolean; measured?: boolean; rejected?: boolean; nextAction?: string; approval?: Record<string, unknown>;
-    review?: Record<string, unknown>; facts?: Record<string, unknown>;
+    review?: Record<string, unknown>; facts?: Record<string, unknown>; collaboration?: Record<string, unknown>;
   } = {}) {
     const digest = 'a'.repeat(64);
     const phase = 'ready_for_review';
@@ -678,6 +679,7 @@ describe('TaskDetailPage read-only progress and recovery', () => {
         collaboration: {
           review: { id: 'round-2', current_candidate: true, state, candidate_digest: digest, ...review },
           candidate: { current: true, digest }, facts_truncated: false, publication: { phase: 'confirmed' },
+          ...collaboration,
         },
         five_facts: {
           work_id: 'T-200', contract_hash: 'c1', verified: { status: 'satisfied' },
@@ -720,7 +722,7 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     review = {}, collaboration = {}, round = {}, facts = {}, approval = {}, observationOverrides = {},
     waitSince = NOW - 120, ...options
   }: Parameters<typeof reviewedTask>[0] & {
-    collaboration?: Record<string, unknown>; round?: Record<string, unknown>; waitSince?: number;
+    round?: Record<string, unknown>; waitSince?: number;
   } = {}) {
     const health = {
       state: 'waiting', reason: 'structured_wait', needs_attention: false, wait_review_due: false, wait_since_unix_ms: waitSince,
@@ -990,6 +992,76 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     await userEvent.setup().click(screen.getByRole('tab', { name: i18n.t('plan.detail.tabRecords') }));
     expect(await screen.findByText(oldRequest)).toBeTruthy();
     expect(container.textContent).toContain(i18n.t('plan.detail.focus.reportedNext'));
+  });
+
+  const repositoryRoute = {
+    delivery_required: true, integration_required: true, delivery_channel: { registered_for_candidate: true },
+    integration: null,
+  };
+  const simulatedFacts = {
+    implemented: { status: 'satisfied' }, goal_closable: false, post_delivery_risk: { has_risk: false },
+  };
+  const mergedFacts = { ...simulatedFacts, merged: { status: 'satisfied' }, missing_required_stages: ['approved'] };
+
+  it.each([
+    { next: 'merge', collaboration: repositoryRoute, facts: simulatedFacts },
+    ...(['prepared', 'leased', 'dispatched', 'unknown'] as const).map((state) => ({
+      next: state === 'prepared' || state === 'leased' ? 'merge' as const : 'confirmMerge' as const,
+      collaboration: { ...repositoryRoute, integration: { state, current_binding: true } }, facts: simulatedFacts,
+    })),
+    { next: 'completion', collaboration: {
+      ...repositoryRoute, integration: { state: 'confirmed', current_binding: true },
+    }, facts: mergedFacts },
+  ] as const)('shows the next repository step after simulated review ($next)', async ({ next, collaboration, facts }) => {
+    reviewedTask({ measured: true, publishedContract: workspaceContract, collaboration, facts });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const [focus] = await screen.findAllByTestId('task-focus');
+    expect(focus.querySelector('h2')?.textContent).toBe(i18n.t('plan.detail.focus.simulatedReviewPassed'));
+    expect(focus.textContent).toContain(i18n.t(`plan.detail.focus.afterReview.${next}`));
+    expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.afterReview.approval'));
+  });
+
+  it.each([
+    { simulated: false, state: 'dispatched', current: true },
+    { simulated: false, state: 'unknown', current: false },
+    { simulated: true, state: 'dispatched', current: false },
+  ])('checks an unresolved merge before suggesting another one %o', async ({ simulated, state, current }) => {
+    reviewedTask({
+      measured: true, simulated, facts: simulatedFacts,
+      collaboration: { ...repositoryRoute, integration: { state, current_binding: current } },
+    });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const [focus] = await screen.findAllByTestId('task-focus');
+    expect(focus.textContent).toContain(i18n.t('plan.detail.focus.afterReview.confirmMerge'));
+    expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.afterReview.merge'));
+    expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.afterReview.approvalAndMerge'));
+  });
+
+  it.each([
+    { publishedContract: { ...workspaceContract, required_completion_stages: ['approved', 'merged'] } },
+    { collaboration: { ...repositoryRoute, integration_required: false } },
+    { collaboration: { ...repositoryRoute, delivery_channel: { registered_for_candidate: false } } },
+    { collaboration: { ...repositoryRoute, integration: { state: 'confirmed', current_binding: false } }, facts: mergedFacts },
+  ])('retains the formal approval gap without a matching default repository path %o', async (change) => {
+    reviewedTask({ measured: true, publishedContract: workspaceContract, collaboration: repositoryRoute, facts: simulatedFacts, ...change });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const [focus] = await screen.findAllByTestId('task-focus');
+    expect(focus.textContent).toContain(i18n.t('facts' in change
+      ? 'plan.detail.focus.afterReview.approval' : 'plan.detail.focus.afterReview.approvalAndMerge'));
+    expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.afterReview.completion'));
+  });
+
+  it.each([
+    { facts: { ...simulatedFacts, post_delivery_risk: { has_risk: true } } },
+    { collaboration: { ...repositoryRoute, recovery: { unknown_resource: true } } },
+  ])('withholds the simulated next step when recovery or delivery is at risk %o', async (change) => {
+    reviewedTask({ measured: true, publishedContract: workspaceContract, collaboration: repositoryRoute,
+      facts: simulatedFacts, ...change });
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.simulatedReviewPassed'));
+    expect(focus.textContent).not.toContain(i18n.t('plan.detail.focus.afterReview.merge'));
+    if ('collaboration' in change) expect(screen.getByText(i18n.t('inbox.page.recovery'))).toBeTruthy();
   });
 
   it.each([NOW - 101, NOW - 100, null, undefined, NOW + 1, NOW - 0.5])(
@@ -1472,6 +1544,66 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     await screen.findByTestId('work-acceptance-evidence');
     expect((await screen.findByTestId('task-focus')).textContent).toContain('暂时无法确认最新进展');
     expect(screen.queryByText('等你决定')).toBeNull();
+  });
+
+  const releasedClaim = { id: 'claim-1', state: 'released', lease_live: false, epoch_matches_current: true };
+  const settledExecution = {
+    execution_id: 'run-1', claim_id: releasedClaim.id, state: 'succeeded', effects_settled: true, recovery_blocked: false,
+  };
+
+  it('follows a current reviewed version after its executor has released the work', async () => {
+    const model = reviewedTask({
+      measured: true, runtimeState: 'unclaimed', publishedContract: workspaceContract,
+      collaboration: repositoryRoute, facts: simulatedFacts,
+      observationOverrides: { claim: releasedClaim, execution: settledExecution },
+    });
+    model.input.tasks.items[0].runtimeState = 'unclaimed';
+    renderTaskDetail('/tasks/T-200?scope=P-001');
+    const focus = await screen.findByTestId('task-focus');
+    expect(focus.textContent).toContain(i18n.t('plan.detail.focus.simulatedReviewPassed'));
+    expect(focus.textContent).toContain(i18n.t('plan.detail.focus.afterReview.merge'));
+  });
+
+  it('distinguishes cancellation before dispatch from unsettled effects', () => {
+    const execution = { ...settledExecution, state: 'cancelled', cancel_requested: true,
+      terminal_reported: false, effects_settled: false };
+    for (const unsettled of [false, true]) {
+      const observation = { claim: releasedClaim, execution,
+        collaboration: { facts_truncated: false, recovery: { unsettled_execution: unsettled } } };
+      expect(hasAbnormalLock({ observation }, 'waiting')).toBe(unsettled);
+    }
+  });
+
+  it('keeps the pending review visible after a settled execution releases its claim without a recovery alert', async () => {
+    const model = stubTaskMocks({
+      workId: 'T-102', title: '接口第 3 版', status: 'review', runtimeState: 'unclaimed',
+      executionHealth: { state: 'waiting', reason: 'review_pending', needs_attention: false },
+      observationOverrides: { claim: releasedClaim, execution: settledExecution, session_execution: settledExecution },
+    });
+    model.input.tasks.items[0].runtimeState = 'unclaimed';
+    renderTaskDetail('/tasks/T-102?scope=P-001');
+    await screen.findByTestId('work-acceptance-evidence');
+    expect((await screen.findByTestId('task-focus')).textContent).toContain('等许宁复核');
+    expect(screen.queryByText(i18n.t('inbox.page.recovery'))).toBeNull();
+  });
+
+  it.each([
+    { claim: { ...releasedClaim, state: 'expired' }, execution: undefined },
+    { claim: { ...releasedClaim, state: 'active' }, execution: undefined },
+    { claim: { ...releasedClaim, epoch_matches_current: false } },
+    { runtime: { state: 'unclaimed', recovery_blocked: true } },
+    { execution: { ...settledExecution, recovery_blocked: true } },
+    { execution: { ...settledExecution, effects_settled: false } },
+    { execution: { ...settledExecution, terminal_reported: false } },
+    { execution_health: { state: 'recovery', reason: 'unresolved_effects', needs_attention: true,
+      wait_review_due: false, wait_since_unix_ms: null } },
+    { collaboration: { facts_truncated: false, recovery: { unknown_resource: true } } },
+    { collaboration: { facts_truncated: false, recovery: { unsettled_execution: true } } },
+    { collaboration: { facts_truncated: false, recovery: { claim_binding_changed: true } } },
+    { collaboration: { facts_truncated: false, recovery: { expired_claim: true } } },
+  ])('keeps recovery visible for an expired claim or independent recovery signal %o', (change) => {
+    const observation = { claim: releasedClaim, execution: settledExecution, ...change };
+    expect(hasAbnormalLock({ runtime: { state: 'unclaimed' }, observation }, 'review')).toBe(true);
   });
 
   it.each([true, false])('uses the lease to judge recovery when the last report is old (live: %s)', async (leaseLive) => {
