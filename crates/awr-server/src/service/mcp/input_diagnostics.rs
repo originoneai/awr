@@ -126,6 +126,23 @@ fn attach(error: &mut Value, detail: Value, write: bool) {
         }
         return;
     }
+    if detail.get("expected_item").is_some() {
+        let field = detail["invalid_field"].as_str().unwrap_or("/");
+        error["message"] = json!(if let Some(limit) = detail["maximum_bytes"].as_u64() {
+            format!("Shorten {field} to at most {limit} UTF-8 bytes.")
+        } else if let Some(index) = detail["item_index"].as_u64() {
+            format!(
+                "Correct item {} at {field}. Use the fields and allowed values in expected_item.",
+                index + 1
+            )
+        } else if let Some(limit) = detail["maximum_items"].as_u64() {
+            format!("Provide at most {limit} items at {field}.")
+        } else if let Some(limit) = detail["minimum_items"].as_u64() {
+            format!("Provide at least {limit} items at {field}.")
+        } else {
+            format!("Provide an array at {field}. Each entry must match expected_item.")
+        });
+    }
     // Preserve existing actionable guidance, including session-resume instructions
     // and the decimal-string wire format. Add advice only when it was absent.
     if error.get("next_step").is_none() {
@@ -162,7 +179,55 @@ fn object_keys_issue(input: &Value, schema: &Value, path: &str) -> Option<Value>
     None
 }
 
+// These limits bound diagnostic work only. Exhaustion leaves the original refusal intact.
+const ARRAY_ITEM_BUDGET: usize = 256;
+const MAX_DIAGNOSTIC_DEPTH: usize = 8;
+
+fn with_item_shape(mut detail: Value, item: &Value, index: Option<usize>) -> Value {
+    // A deeper array already identified the failing entry. Always use the public
+    // catalog for advice, including when the submitted object has unknown keys.
+    if detail.get("expected_item").is_none() {
+        if let Some(index) = index {
+            detail["item_index"] = json!(index);
+        }
+        let mut expected = json!({});
+        for key in [
+            "type",
+            "required",
+            "additionalProperties",
+            "enum",
+            "minLength",
+            "maxLength",
+            "x-max-utf8-bytes",
+            "properties",
+        ] {
+            if let Some(value) = item.get(key) {
+                expected[key] = value.clone();
+                if serde_json::to_vec(&expected).is_ok_and(|bytes| bytes.len() > 512) {
+                    expected.as_object_mut().unwrap().remove(key);
+                }
+            }
+        }
+        detail["expected_item"] = expected;
+    }
+    detail
+}
+
 pub(super) fn shape_issue(input: &Value, schema: &Value, path: &str) -> Option<Value> {
+    let mut remaining = ARRAY_ITEM_BUDGET;
+    inspect_shape(input, schema, path, false, &mut remaining)
+}
+
+fn inspect_shape(
+    input: &Value,
+    schema: &Value,
+    path: &str,
+    in_item: bool,
+    remaining: &mut usize,
+) -> Option<Value> {
+    if path.matches('/').count() > MAX_DIAGNOSTIC_DEPTH {
+        return None;
+    }
     if let Some(detail) = object_keys_issue(input, schema, path) {
         return Some(detail);
     }
@@ -200,7 +265,41 @@ pub(super) fn shape_issue(input: &Value, schema: &Value, path: &str) -> Option<V
                 .is_none_or(|kinds| kinds.iter().filter_map(Value::as_str).any(matches))
         };
         if !valid {
-            return Some(issue(path, "type"));
+            let detail = issue(path, "type");
+            return Some(if schema["items"].is_object() {
+                with_item_shape(detail, &schema["items"], None)
+            } else {
+                detail
+            });
+        }
+    }
+    if let Some(values) = input.as_array()
+        && let Some(item) = schema.get("items").filter(|item| item.is_object())
+    {
+        let count = values.len() as u64;
+        for (key, bound) in [("minItems", "minimum_items"), ("maxItems", "maximum_items")] {
+            if let Some(limit) = schema[key].as_u64()
+                && if key == "minItems" {
+                    count < limit
+                } else {
+                    count > limit
+                }
+            {
+                let mut detail = issue(path, key);
+                detail[bound] = json!(limit);
+                return Some(with_item_shape(detail, item, None));
+            }
+        }
+        for (index, value) in values.iter().enumerate() {
+            if *remaining == 0 {
+                break;
+            }
+            *remaining -= 1;
+            if let Some(detail) =
+                inspect_shape(value, item, &format!("{path}/{index}"), true, remaining)
+            {
+                return Some(with_item_shape(detail, item, Some(index)));
+            }
         }
     }
     if let Some(expected) = schema.get("const") {
@@ -320,8 +419,7 @@ pub(super) fn shape_issue(input: &Value, schema: &Value, path: &str) -> Option<V
         }
         return Some(detail);
     }
-    // Only inspect this fixed nested field. Never traverse arbitrary payloads,
-    // submitted artifacts, maps or caller-controlled paths.
+    // Preserve the checkpoint summary's byte-specific feedback before inspecting lists.
     if path == "/args/progress"
         && let Some(summary) = input.get("summary")
         && let Some(field) = schema["properties"].get("summary")
@@ -341,22 +439,35 @@ pub(super) fn shape_issue(input: &Value, schema: &Value, path: &str) -> Option<V
     if let Some(fields) = schema["properties"].as_object() {
         for (name, field_schema) in fields {
             if let Some(value) = input.get(name) {
-                if value.is_null() && !required.is_some_and(|r| r.contains(&json!(name))) {
+                // Omitted lists default to empty, but an explicit null is not a list.
+                if value.is_null()
+                    && !required.is_some_and(|r| r.contains(&json!(name)))
+                    && !(path == "/args/progress" && field_schema["type"] == "array")
+                {
                     continue;
                 }
-                if path.is_empty() || path == "/args" {
-                    if let Some(detail) =
-                        shape_issue(value, field_schema, &format!("{path}/{name}"))
-                    {
-                        return Some(detail);
-                    }
+                // Follow catalog keys only. Open payloads and arbitrary maps stay opaque.
+                let nested = schema["additionalProperties"] == false
+                    && (in_item
+                        || field_schema["items"].is_object()
+                        || field_schema["additionalProperties"] == false);
+                if (path.is_empty() || path == "/args" || nested)
+                    && let Some(detail) = inspect_shape(
+                        value,
+                        field_schema,
+                        &format!("{path}/{name}"),
+                        in_item,
+                        remaining,
+                    )
+                {
+                    return Some(detail);
                 }
             }
         }
     }
     for branch in schema["allOf"].as_array().into_iter().flatten() {
         if branch.get("if").is_none()
-            && let Some(detail) = shape_issue(input, branch, path)
+            && let Some(detail) = inspect_shape(input, branch, path, in_item, remaining)
         {
             return Some(detail);
         }
@@ -805,6 +916,179 @@ mod tests {
             assert!(error.get("actual_bytes").is_none());
             assert!(!error.to_string().contains("hidden-"));
         }
+    }
+
+    fn checkpoint_tests(tests: Value) -> Value {
+        let mut args = checkpoint_args();
+        args["progress"] = json!({"phase":"testing","summary":"Checks in progress","tests":tests});
+        checkpoint(args)
+    }
+
+    #[test]
+    fn checkpoint_test_entries_identify_the_first_bad_item_without_echoing_input() {
+        let valid = json!({"name":"private-check","outcome":"not_run","reference":null});
+        for (entry, suffix, constraint) in [
+            (json!("private-check"), "", "type"),
+            (
+                json!({"name":"private-check","status":"private-value"}),
+                "/outcome",
+                "required",
+            ),
+            (
+                json!({"name":"private-check","outcome":"private-value"}),
+                "/outcome",
+                "enum",
+            ),
+            (json!({"name":false,"outcome":"passed"}), "/name", "type"),
+            (
+                json!({"name":"private-check","outcome":"failed","private/key~":"private-value"}),
+                "",
+                "unexpected_field",
+            ),
+            (
+                json!({"name":"private-check","outcome":"passed","reference":42}),
+                "/reference",
+                "type",
+            ),
+        ] {
+            let error = rejected(
+                checkpoint_tests(json!([valid, entry, "private-tail"])),
+                true,
+            );
+            assert_eq!(error["code"], "InvalidInput");
+            assert_eq!(
+                error["invalid_field"],
+                format!("/args/progress/tests/1{suffix}")
+            );
+            assert_eq!(error["constraint"], constraint);
+            assert_eq!(error["item_index"], 1);
+            let shape = &error["expected_item"];
+            assert_eq!(shape["type"], "object");
+            assert_eq!(shape["required"], json!(["name", "outcome"]));
+            assert_eq!(shape["additionalProperties"], false);
+            assert_eq!(
+                shape["properties"]["outcome"]["enum"],
+                json!(["passed", "failed", "not_run"])
+            );
+            assert_eq!(
+                shape["properties"]["reference"]["type"],
+                json!(["string", "null"])
+            );
+            assert!(error["message"].as_str().unwrap().contains("item 2"));
+            let public = error.to_string();
+            assert!(!public.contains("private"));
+            assert!(!public.contains("status"));
+            assert!(public.len() < 1024);
+        }
+
+        let whole = rejected(checkpoint_tests(json!("private-check")), true);
+        assert_eq!(whole["invalid_field"], "/args/progress/tests");
+        assert_eq!(whole["constraint"], "type");
+        assert_eq!(whole["expected_item"]["type"], "object");
+        assert!(whole.get("item_index").is_none());
+        assert!(!whole.to_string().contains("private"));
+    }
+
+    #[test]
+    fn checkpoint_list_text_matches_feedback_bounds() {
+        let error = rejected(checkpoint_tests(Value::Null), true);
+        assert_eq!(error["invalid_field"], "/args/progress/tests");
+        assert_eq!(error["constraint"], "type");
+        for (name, cause) in [
+            ("审".repeat(86), "x-max-utf8-bytes"),
+            ("  ".to_string(), "minLength"),
+            ("private\u{0007}".to_string(), "pattern"),
+        ] {
+            let error = rejected(
+                checkpoint_tests(json!([{"name":name,"outcome":"passed"}])),
+                true,
+            );
+            assert_eq!(error["invalid_field"], "/args/progress/tests/0/name");
+            assert_eq!(error["constraint"], cause);
+            if cause == "x-max-utf8-bytes" {
+                assert_eq!(error["maximum_bytes"], 256);
+                assert!(
+                    error["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("256 UTF-8 bytes")
+                );
+            }
+            assert!(!error.to_string().contains("private"));
+        }
+        let name = "审".repeat(85) + "a";
+        let valid = checkpoint_tests(json!([{"name":name,"outcome":"passed","reference":null}]));
+        assert!(rejected(valid, true).get("invalid_field").is_none());
+    }
+
+    #[test]
+    fn checkpoint_lists_check_cardinality_first_and_preserve_accepted_shapes() {
+        let valid = json!({"name":"unit checks","outcome":"passed"});
+        for tests in [
+            json!([]),
+            json!([valid, {"name":"lint","outcome":"failed","reference":"report.txt"}]),
+            json!(vec![valid; 8]),
+        ] {
+            assert!(
+                rejected(checkpoint_tests(tests), true)
+                    .get("invalid_field")
+                    .is_none()
+            );
+        }
+        let input = checkpoint_tests(json!(vec!["private-input"; 9]));
+        let error = rejected(input.clone(), true);
+        assert_eq!(error["invalid_field"], "/args/progress/tests");
+        assert_eq!(error["constraint"], "maxItems");
+        assert_eq!(error["maximum_items"], 8);
+        assert!(error.get("item_index").is_none());
+        assert!(!error.to_string().contains("private"));
+
+        for mut existing in [
+            json!({"code":"Forbidden"}),
+            json!({"code":"InvalidInput","invalid_field":"/work_id","constraint":"required"}),
+        ] {
+            let original = existing.clone();
+            add_input_diagnostic(&mut existing, &input, true);
+            assert_eq!(existing, original);
+        }
+        let mut args = checkpoint_args();
+        args["progress"] = json!({"phase":"testing","summary":"Testing","waits":null,
+            "artifacts":[{"label":"private-input"}]});
+        let error = rejected(checkpoint(args), true);
+        assert_eq!(
+            error["invalid_field"],
+            "/args/progress/artifacts/0/reference"
+        );
+        assert_eq!(
+            error["expected_item"]["required"],
+            json!(["label", "reference"])
+        );
+        assert!(!error.to_string().contains("private"));
+    }
+
+    #[test]
+    fn published_array_checks_have_a_shared_budget_and_skip_untyped_content() {
+        let list = json!({"type":"array","minItems":1,"items":{"type":"string"}});
+        let short = shape_issue(&json!([]), &list, "/args/list").unwrap();
+        assert_eq!(short["constraint"], "minItems");
+        assert_eq!(short["minimum_items"], 1);
+        let mut inputs = vec![json!("value"); ARRAY_ITEM_BUDGET - 1];
+        inputs.push(json!(false));
+        let nested = json!({"type":"array","items":list});
+        let data = json!([inputs]);
+        assert!(shape_issue(&data, &nested, "/args/list").is_none());
+        let last = shape_issue(&data[0], &list, "/args/list").unwrap();
+        assert_eq!(last["item_index"], ARRAY_ITEM_BUDGET - 1);
+        assert_eq!(last["expected_item"]["type"], "string");
+        assert!(shape_issue(&data, &json!({"type":"array"}), "/args/list").is_none());
+
+        let mut deep = json!(false);
+        let mut schema = json!({"type":"string"});
+        for _ in 0..=MAX_DIAGNOSTIC_DEPTH {
+            deep = json!([deep]);
+            schema = json!({"type":"array","items":schema});
+        }
+        assert!(shape_issue(&deep, &schema, "").is_none());
     }
 
     #[test]
