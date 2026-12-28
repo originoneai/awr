@@ -29,7 +29,7 @@ import type {
 } from '../../lib/types';
 import type { GoalProgress } from './goal-progress';
 import type { ProjectListModel } from './project-list-model';
-import { extractHistoricalWorks, projectModelCoverage, type HistoricalWorkEntry } from './project-overview-model';
+import { extractHistoricalWorks, matchingGroupedReport, projectModelCoverage, type HistoricalWorkEntry } from './project-overview-model';
 
 export const WORK_PLAN_FILTERS = ['all', 'open', 'review', 'claimed', 'done'] as const;
 export type WorkPlanFilterId = (typeof WORK_PLAN_FILTERS)[number];
@@ -295,26 +295,6 @@ function rowOutcome(
     || (health?.reason === 'structured_wait' && isReviewPhase(source.phase));
   if (health?.state === 'waiting' && !reviewWait) return null;
   return 'approved';
-}
-
-// A restricted activity feed can leave the composite without a clock. The
-// runtime query time bounds this report only when both reads identify it.
-function matchingGroupedReport(source: OverviewTask, work?: TeamWork) {
-  const summary = at(work, ['observation_summary']);
-  const runtime = at(summary, ['runtime']);
-  const report = at(summary, ['report']);
-  const observedAt = at(runtime, ['as_of_unix_ms']);
-  if (!work || !source.contractHash || source.contractHash !== work.contract_hash
-    || !source.workstreamId || source.workstreamId !== work.workstream_id
-    || source.runtimeState !== work.status || at(runtime, ['value']) !== work.status
-    || at(summary, ['phase', 'value']) !== source.phase
-    || at(report, ['value', 'contract_matches_current']) !== true
-    || at(report, ['as_of_unix_ms']) !== source.report?.reportedAtUnixMs) return null;
-  return {
-    observedAt: typeof observedAt === 'number' && at(report, ['value', 'stale']) === (source.report?.stale === true)
-      ? observedAt : null,
-    actorId: cleanText(at(report, ['value', 'origin', 'actor_id'])),
-  };
 }
 
 function rowOwner(task: DerivedTask | undefined, source: OverviewTask | undefined, modelNewer: boolean, work?: TeamWork) {

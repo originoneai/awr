@@ -378,6 +378,94 @@ describe('ProjectOverview prototype structure and interactions', () => {
     expect(router.state.location.pathname).toBe('/goals/second');
   });
 
+  function feedbackOverview(stale = false) {
+    const overview = makeRichOverview();
+    const model = makeRichModel();
+    const activity = makeRichActivity(0);
+    activity.data.scope = 'self';
+    model.input.activity = { coverage: 'partial', reason: 'permission-restricted', items: [] };
+    model.coverage.activity = { status: 'partial', reason: 'permission-restricted', missing: [] };
+    model.freshness.authoritative.status = 'not_measured';
+    model.input.decisions = { coverage: 'complete', items: [] };
+    model.input.dependencies = { coverage: 'complete', items: [] };
+    for (const task of model.input.tasks.items!.slice(2, 4)) {
+      const work = overview.works.find((item) => item.key === task.id)!;
+      const reportedAtUnixMs = NOW - 1_000;
+      Object.assign(work, { status: 'claimed', observation_summary: {
+        version: 1, owner: { value: { person_id: task.ownerPersonId } },
+        phase: { value: 'waiting_user' }, runtime: { value: 'claimed', as_of_unix_ms: NOW },
+        report: { value: { contract_matches_current: true, stale }, as_of_unix_ms: reportedAtUnixMs },
+      } });
+      Object.assign(task, {
+        workstreamId: work.workstream_id, contractHash: work.contract_hash, definitionState: 'enabled',
+        runtimeState: 'claimed', phase: 'waiting_user', report: { completed: false, stale, reportedAtUnixMs },
+        executionHealth: { state: 'waiting', reason: 'structured_wait', needs_attention: false,
+          wait_review_due: false, wait_since_unix_ms: reportedAtUnixMs },
+      });
+    }
+    return { overview, model, activity };
+  }
+
+  it('links each task awaiting user feedback without inventing a question when activity is restricted', async () => {
+    const { router } = setupOverview(feedbackOverview());
+    await screen.findByTestId('project-verdict-sentence');
+    const rows = screen.queryAllByTestId('project-feedback-item');
+    expect(rows).toHaveLength(2);
+    expect(document.body.textContent).toContain('等待用户反馈');
+    expect(rows.some((row) => row.textContent?.includes('订单页面联调'))).toBe(true);
+    expect(rows[0].textContent).toContain('林悦');
+    expect(screen.queryByTestId('project-waiting-answer-item')).toBeNull();
+    expect(screen.queryByTestId('project-waiting-answers-empty')).toBeNull();
+    expect(screen.queryByText(/等我回答/)).toBeNull();
+    await userEvent.click(rows.find((row) => row.textContent?.includes('空状态检查'))!);
+    expect(router.state.location.pathname).toBe('/tasks/T-104');
+    expect(router.state.location.search).toContain('scope=demo');
+  });
+
+  it('keeps user feedback separate from the count of formal questions', async () => {
+    const data = feedbackOverview();
+    data.model.input.decisions = { coverage: 'complete', items: [makeRichModel().input.decisions.items![1]] };
+    setupOverview(data);
+    expect((await screen.findByTestId('project-waiting-answer-item')).textContent).toContain('登录异常处理要不要返工');
+    expect(screen.getByTestId('project-waiting-answers-count').textContent).toBe('1');
+    expect(screen.queryAllByTestId('project-feedback-item')).toHaveLength(2);
+  });
+
+  it('omits the previous owner when a task changes hands during a feedback request', async () => {
+    const data = feedbackOverview();
+    for (const task of data.model.input.tasks.items!.slice(2, 4)) task.ownerPersonId = 'M-003';
+    setupOverview(data);
+    const rows = await screen.findAllByTestId('project-feedback-item');
+    expect(rows).toHaveLength(2);
+    for (const row of rows) expect(row.textContent).not.toMatch(/陈宇|林悦/);
+  });
+
+  it.each([
+    'stale', 'completed', 'restricted', 'contract mismatch', 'different viewer', 'different revision', 'new report',
+  ])('withholds user feedback for %s tasks', async (reason) => {
+    const data = feedbackOverview(reason === 'stale');
+    const tasks = data.model.input.tasks;
+    for (const task of tasks.items!.slice(2, 4)) {
+      if (reason === 'new report') task.report!.reportedAtUnixMs = NOW;
+      if (reason === 'completed') task.runtimeState = 'completed';
+      if (reason === 'contract mismatch') task.contractHash = 'earlier';
+    }
+    if (reason === 'different viewer') Object.assign(data.overview, { identity: { person_id: 'M-003' } });
+    if (reason === 'different revision') {
+      Object.assign(data.overview.freshness.authoritative, { project_revision: '3' });
+      data.model.freshness.authoritative.project_revision = '2';
+    }
+    if (reason === 'restricted') {
+      data.model.input.tasks = { ...tasks, coverage: 'unread', reason: 'permission-restricted' };
+      data.model.coverage.tasks = { status: 'unread', reason: 'permission-restricted', missing: [] };
+    }
+    setupOverview(data);
+    await screen.findByTestId('project-verdict-sentence');
+    expect(screen.queryByTestId('project-feedback-item')).toBeNull();
+    expect(screen.queryByText(/等待用户反馈/)).toBeNull();
+    expect(screen.getByTestId('project-waiting-answers-empty').textContent).toBe('暂无待答复的项目提问');
+  });
+
   it('shows at most four waiting answers in the rail while the count says how many there are', async () => {
     const model = makeRichModel() as unknown as { input: { decisions: { items: Array<Record<string, unknown>> } } };
     const extra = ['T-101', 'T-103', 'T-106', 'T-110'].map((taskId, index) => ({

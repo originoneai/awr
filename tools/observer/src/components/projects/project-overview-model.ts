@@ -1,6 +1,7 @@
 import type { CompletionCounts } from '../display/CompletionBar';
 import { groupWorks } from '../../core/observation';
 import { readsAsName } from '../../core/observation/owner';
+import { at } from '../../lib/json';
 import { followUp } from '../../core/overview/execution';
 
 export type FollowUpReason = NonNullable<ReturnType<typeof followUp>>;
@@ -13,6 +14,7 @@ import {
   type OverviewDecision,
   type OverviewDerivation,
   type OverviewMember,
+  type OverviewTask,
   type OverviewPart,
   type PersonRef,
   type ReadSlice,
@@ -21,6 +23,7 @@ import type {
   PlaneFreshness,
   TeamFreshness,
   TeamOverviewResponse,
+  TeamWork,
 } from '../../lib/types';
 import {
   deriveProjectListItem,
@@ -138,6 +141,7 @@ export interface ProjectOverviewModel {
   deliverability: ProjectDeliverability;
   topRisk: ProjectTopRisk | null;
   historicalWorks: HistoricalWorkEntry[];
+  feedbackTasks: DerivedTask[];
   kpis: {
     verified: CountDetails<DerivedTask>;
     claimed: CountDetails<DerivedTask>;
@@ -164,8 +168,77 @@ function cleanId(value: string | null | undefined): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
 }
 
-function cleanText(value: string | null | undefined): string | null {
+function cleanText(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+}
+
+// A restricted activity feed can leave the composite without a clock. The
+// runtime query time bounds this report only when both reads identify it.
+export function matchingGroupedReport(source: OverviewTask, work?: TeamWork) {
+  const summary = at(work, ['observation_summary']);
+  const runtime = at(summary, ['runtime']);
+  const report = at(summary, ['report']);
+  const observedAt = at(runtime, ['as_of_unix_ms']);
+  if (!work || !source.contractHash || source.contractHash !== work.contract_hash
+    || !source.workstreamId || source.workstreamId !== work.workstream_id
+    || source.runtimeState !== work.status || at(runtime, ['value']) !== work.status
+    || at(summary, ['phase', 'value']) !== source.phase
+    || at(report, ['value', 'contract_matches_current']) !== true
+    || at(report, ['as_of_unix_ms']) !== source.report?.reportedAtUnixMs) return null;
+  return {
+    observedAt: typeof observedAt === 'number' && at(report, ['value', 'stale']) === (source.report?.stale === true)
+      ? observedAt : null,
+    actorId: cleanText(at(report, ['value', 'origin', 'actor_id'])),
+  };
+}
+
+// A task report can request feedback without opening an inbox question.
+// Disclose only tasks for which both project reads still show the same report.
+function userFeedbackTasks(
+  model: ProjectListModel | undefined,
+  overview: TeamOverviewResponse | undefined,
+  tasks: Map<string, DerivedTask>,
+): DerivedTask[] {
+  if (!model?.ok || !overview?.ok || model.project !== overview.project
+    || model.input.tasks.coverage !== 'complete' || model.ordering === 'incomparable'
+    || overview.coverage.scope.status !== 'succeeded' || overview.coverage.scope.truncated
+    || overview.coverage.failed || overview.coverage.truncated) return [];
+
+  const viewer = model.input.options.views?.me;
+  const person = overview.identity?.person_id;
+  if (viewer && (viewer.projectId !== model.project || (person != null && viewer.personId !== person))) return [];
+
+  const grouped = overview.freshness.authoritative;
+  const current = model.freshness.authoritative;
+  const activity = model.input.activity;
+  const restrictedActivity = current.status === 'not_measured' && current.comparison !== 'incomparable'
+    && activity?.coverage !== 'complete' && activity?.reason === 'permission-restricted';
+  if (grouped.status !== 'measured' || (current.status !== 'measured' && !restrictedActivity)) return [];
+  if (['project_revision', 'source_snapshot_id', 'coordinator_epoch'].some(key =>
+    grouped[key] != null && current[key] != null && grouped[key] !== current[key])) return [];
+
+  const works = new Map(overview.works.map(work => [work.key, work]));
+  const rows = model.input.tasks.items ?? [];
+  if (works.size !== overview.works.length || tasks.size !== rows.length) return [];
+  const result: DerivedTask[] = [];
+  for (const source of rows) {
+    if (!source.id) continue;
+    const task = tasks.get(source.id);
+    if (!task || task.status !== 'waiting' || source.projectId !== model.project
+      || source.phase !== 'waiting_user' || source.definitionState !== 'enabled'
+      || !['claimed', 'in_progress', 'blocked', 'unclaimed'].includes(source.runtimeState ?? '')
+      || source.executionHealth?.state !== 'waiting' || source.executionHealth.reason !== 'structured_wait'
+      || source.report?.completed !== false || source.report.stale) continue;
+    const reported = source.report.reportedAtUnixMs;
+    const work = works.get(source.id);
+    const observed = matchingGroupedReport(source, work)?.observedAt;
+    if (!work || observed == null || validTimestamp(reported, observed) == null) continue;
+    const owner = at(work, ['observation_summary', 'owner']);
+    const sameOwner = task.owner && at(owner, ['reason']) == null
+      && at(owner, ['value', 'person_id']) === task.owner.id;
+    result.push({ ...task, title: work.title, owner: sameOwner ? task.owner : null });
+  }
+  return result;
 }
 
 function cleanName(value: string | null | undefined): string | null {
@@ -948,6 +1021,7 @@ export function deriveProjectOverview({
     deliverability,
     topRisk,
     historicalWorks,
+    feedbackTasks: userFeedbackTasks(usableModel, overview, tasksById),
     kpis: { verified, claimed, review, decisions },
     workstreams,
     recentUpdates,
