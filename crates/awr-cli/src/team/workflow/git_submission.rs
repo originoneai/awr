@@ -232,6 +232,68 @@ fn conflicting_selection() -> Error {
     Error::SourceConflict("A different version is already selected. Review the existing selection before replacing it.".into())
 }
 
+fn settled_for_claim(obs: &Value, session_id: &str, claim_id: &str) -> bool {
+    let run = &obs["execution"];
+    run["state"] == "succeeded"
+        && run["effects_settled"] == true
+        && run["owned_by_client"] == true
+        && run["session_id"] == session_id
+        && run["claim_id"] == claim_id
+        && run["contract_matches_current"] == true
+        && run["epoch_matches_current"] == true
+        && run["recovery_blocked"] == false
+        && obs["claim"]["lease_live"] == true
+}
+
+// A reopen retires one specific selection. A stale snapshot, expired claim or
+// handoff alone never authorizes replacement. Once selected, the exact new
+// binding can resume without selecting it again.
+fn unreviewed_selection(
+    obs: &Value,
+    description: &Value,
+    digest: &str,
+) -> awr_core::Result<Option<String>> {
+    let candidate = &obs["collaboration"]["candidate"];
+    let prior = &description["data"]["stored_selection"];
+    if candidate["retired_by_reopen"] != true {
+        if candidate["current"] == false
+            || (!prior.is_null() && (prior["binding_digest"] != digest || prior["current"] != true))
+        {
+            return Err(conflicting_selection());
+        }
+        return Ok(None);
+    }
+    let selected = string_at(prior, "/binding_digest").ok_or_else(conflicting_selection)?;
+    let positive = |v: &Value| {
+        v.as_str()
+            .is_some_and(|s| s.parse::<i64>().is_ok_and(|n| n > 0 && n.to_string() == s))
+    };
+    let run = &obs["execution"];
+    if candidate["current"] != false
+        || prior["current"] != false
+        || candidate["digest"] != selected
+        || selected == digest
+        || selected.len() != 64
+        || !selected
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !positive(&prior["selection_version"])
+        || candidate["selection_version"] != prior["selection_version"]
+        || !positive(&description["project_revision"])
+        || description["data"]["project_revision"] != description["project_revision"]
+        || string_at(obs, "/work_id").is_none()
+        || description["data"]["work_id"] != obs["work_id"]
+        || run["work_id"] != obs["work_id"]
+        || string_at(run, "/execution_id").is_none()
+        || run["lease_live"] != true
+        || !positive(&run["fence"])
+        || run["fence"] != obs["runtime"]["last_fence"]
+    {
+        return Err(conflicting_selection());
+    }
+    Ok(Some(selected))
+}
+
 // A returned submission can be superseded by a different settled run and
 // commit. Never infer permission to overwrite an unrelated or accepted one.
 fn replacement_digest(
@@ -288,7 +350,10 @@ pub fn run_submit_git(project: &Path, args: &SubmitGitArgs, json_output: bool) -
         return Err(Error::RuleViolation("Your latest execution is still open. Inspect it and finish the authorized work and its report before submitting a branch.".into()).into());
     }
     let review = &obs["collaboration"]["review"];
-    if !review.is_null() && review["state"] != "rejected" {
+    if !review.is_null()
+        && (review["state"] != "rejected"
+            || obs["collaboration"]["candidate"]["retired_by_reopen"] == true)
+    {
         return Err(Error::RuleViolation(
             "A review is already recorded. Inspect that review before submitting another version."
                 .into(),
@@ -297,15 +362,7 @@ pub fn run_submit_git(project: &Path, args: &SubmitGitArgs, json_output: bool) -
     }
     if data["context_complete"] != true
         || data["responsibility"]["current_executor_matches_client"] != true
-        || run["state"] != "succeeded"
-        || run["effects_settled"] != true
-        || run["owned_by_client"] != true
-        || run["session_id"] != sid
-        || run["claim_id"] != claim_id
-        || run["contract_matches_current"] != true
-        || run["epoch_matches_current"] != true
-        || run["recovery_blocked"] != false
-        || obs["claim"]["lease_live"] != true
+        || !settled_for_claim(obs, &sid, &claim_id)
         || obs["collaboration"]["delivery_required"] != true
     {
         return Err(invalid().into());
@@ -360,10 +417,7 @@ pub fn run_submit_git(project: &Path, args: &SubmitGitArgs, json_output: bool) -
         }
         replacement_digest(review, inspected, prior, run, &git.head, &digest)?
     } else {
-        if !prior.is_null() && (prior["binding_digest"] != digest || prior["current"] != true) {
-            return Err(conflicting_selection().into());
-        }
-        None
+        unreviewed_selection(obs, &desc, &digest)?
     };
     if args.dry_run {
         print_value(
@@ -429,6 +483,86 @@ pub fn run_submit_git(project: &Path, args: &SubmitGitArgs, json_output: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_exact_selection_retired_by_reopen_can_be_replaced() {
+        let old = "a".repeat(64);
+        let new = "b".repeat(64);
+        let obs = json!({
+            "work_id":"report","runtime":{"last_fence":"5"},
+            "claim":{"lease_live":true},
+            "execution":{"execution_id":"second","work_id":"report","state":"succeeded",
+                "effects_settled":true,"owned_by_client":true,"session_id":"session",
+                "claim_id":"current","fence":"5","lease_live":true,"contract_matches_current":true,
+                "epoch_matches_current":true,"recovery_blocked":false},
+            "collaboration":{"candidate":{"retired_by_reopen":true,"current":false,
+                "selection_version":"3","digest":old}}
+        });
+        let desc = json!({"project_revision":"21","data":{"project_revision":"21","work_id":"report",
+            "stored_selection":{"current":false,"selection_version":"3","binding_digest":old}}});
+        let check = |o: &Value, d: &Value| {
+            if !settled_for_claim(o, "session", "current") {
+                return Err(invalid());
+            }
+            unreviewed_selection(o, d, &new)
+        };
+        assert_eq!(check(&obs, &desc).unwrap().as_deref(), Some(old.as_str()));
+        assert!(unreviewed_selection(&obs, &desc, &old).is_err());
+        for version in [Value::Null, json!("0"), json!("03"), json!(3)] {
+            let (mut altered, mut description) = (obs.clone(), desc.clone());
+            altered["collaboration"]["candidate"]["selection_version"] = version.clone();
+            description["data"]["stored_selection"]["selection_version"] = version;
+            assert!(check(&altered, &description).is_err());
+        }
+        for (path, changed) in [
+            ("/claim/lease_live", json!(false)),
+            ("/execution/state", json!("failed")),
+            ("/execution/effects_settled", json!(false)),
+            ("/execution/claim_id", json!("retired")),
+            ("/execution/execution_id", Value::Null),
+            ("/execution/lease_live", json!(false)),
+            ("/execution/fence", json!("2")),
+            ("/collaboration/candidate/retired_by_reopen", Value::Null),
+            ("/collaboration/candidate/retired_by_reopen", json!(false)),
+            ("/collaboration/candidate/selection_version", json!("2")),
+            ("/collaboration/candidate/digest", json!("c".repeat(64))),
+            ("/collaboration/candidate/current", json!(true)),
+        ] {
+            let mut altered = obs.clone();
+            *altered.pointer_mut(path).unwrap() = changed;
+            assert!(check(&altered, &desc).is_err(), "{path}");
+        }
+        for (path, changed) in [
+            ("/data/project_revision", json!("22")),
+            ("/data/work_id", json!("other")),
+            ("/data/stored_selection", Value::Null),
+            ("/data/stored_selection/selection_version", json!("4")),
+            (
+                "/data/stored_selection/binding_digest",
+                json!("c".repeat(64)),
+            ),
+            ("/data/stored_selection/current", Value::Null),
+            ("/data/stored_selection/current", json!(true)),
+        ] {
+            let mut altered = desc.clone();
+            *altered.pointer_mut(path).unwrap() = changed;
+            assert!(check(&obs, &altered).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn initial_submission_and_exact_selection_retry_do_not_replace_anything() {
+        let digest = "a".repeat(64);
+        let empty = json!({"data":{"stored_selection":null}});
+        assert_eq!(
+            unreviewed_selection(&json!({}), &empty, &digest).unwrap(),
+            None
+        );
+        let obs = json!({"collaboration":{"candidate":{"digest":digest,"current":true}}});
+        let desc = json!({"data":{"stored_selection":{"binding_digest":digest,"current":true}}});
+        assert_eq!(unreviewed_selection(&obs, &desc, &digest).unwrap(), None);
+        assert!(unreviewed_selection(&obs, &desc, &"c".repeat(64)).is_err());
+    }
 
     #[test]
     fn only_a_new_commit_and_run_can_replace_the_exact_returned_candidate() {

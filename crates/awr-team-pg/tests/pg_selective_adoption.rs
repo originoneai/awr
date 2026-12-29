@@ -532,6 +532,63 @@ impl ThreeStreamFixture {
             .to_string()
     }
 
+    async fn session_version(&self, token: &str, session_id: &str) -> String {
+        let mut q = query("session.inspect");
+        q.session_id = Some(session_id.into());
+        let view = self.reads.query(TENANT, PROJECT, token, q).await.unwrap();
+        let session = &view["data"]["items"][0];
+        assert_eq!(session["session_id"], session_id);
+        session["session_version"].as_str().unwrap().to_owned()
+    }
+
+    async fn reopen_request(
+        &self,
+        token: &str,
+        session_id: &str,
+        key: &str,
+        receipt_id: &str,
+    ) -> WorkstreamCommand {
+        let prepared = self.prepare(token, "provider-a").await;
+        command(
+            &prepared,
+            key,
+            "delivery.reopen",
+            json!({
+                "session_id": session_id,
+                "expected_session_version": self.session_version(token, session_id).await,
+                "expected_work_version": prepared["data"]["runtime"]["work_version"],
+                "expected_completion_id": receipt_id,
+                "reason": "Correct the missing currency field in the published schema.",
+            }),
+        )
+    }
+
+    async fn reopen_snapshot(&self, original_receipt: &str) -> Value {
+        self.admin
+            .query_one(
+                "SELECT jsonb_build_object(
+                    'original', (SELECT to_jsonb(c) FROM awr_team.completion_receipts c
+                        WHERE tenant_id=$1 AND project_id=$2 AND id=$3),
+                    'work', (SELECT jsonb_object_agg(work_id, to_jsonb(w))
+                        FROM awr_team.work_runtime w WHERE tenant_id=$1 AND project_id=$2),
+                    'binding', (SELECT jsonb_build_object('valid', valid, 'hash', binding_hash)
+                        FROM awr_team.dependency_bindings WHERE tenant_id=$1 AND project_id=$2
+                        AND downstream_work_id='consumer-current' AND upstream_work_id='provider-a'),
+                    'invalidations', (SELECT count(*) FROM awr_team.selective_invalidation_events
+                        WHERE tenant_id=$1 AND project_id=$2 AND provider_work_id='provider-a'),
+                    'operations', (SELECT count(*) FROM awr_team.operations
+                        WHERE tenant_id=$1 AND project_id=$2),
+                    'events', (SELECT count(*) FROM awr_team.events
+                        WHERE tenant_id=$1 AND project_id=$2),
+                    'revision', project_revision)
+                 FROM awr_team.projects WHERE tenant_id=$1 AND id=$2",
+                &[&TENANT, &PROJECT, &original_receipt],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
     /// Execute, independently review, and finalize a work item through the authenticated command plane.
     async fn complete_work(
         &self,
@@ -754,7 +811,7 @@ impl ThreeStreamFixture {
             "delivery.export.publish",
             json!({
                 "session_id": sup_session,
-                "expected_session_version": "1",
+                "expected_session_version": self.session_version(SUPERVISOR_TOKEN, sup_session).await,
                 "consumer_work_id": consumer_work_id,
                 "expected_consumer_contract_hash": consumer_prep["data"]["contract_hash"],
                 "expected_consumer_ownership_version": consumer_prep["data"]["ownership_version"],
@@ -810,6 +867,49 @@ impl ThreeStreamFixture {
         let mut q = query("dependencies.list");
         q.work_id = Some(work_id.into());
         self.reads.query(TENANT, PROJECT, token, q).await.unwrap()["data"]["items"][0].clone()
+    }
+
+    async fn delivery(&self, work_id: &str) -> Value {
+        let mut q = query("delivery.inspect");
+        q.work_id = Some(work_id.into());
+        let view = self
+            .reads
+            .query(TENANT, PROJECT, SUPERVISOR_TOKEN, q)
+            .await
+            .unwrap();
+        view["data"]["delivery"].clone()
+    }
+
+    async fn assert_awaiting_new_execution(&self, work_id: &str) {
+        let mut q = query("work.observe");
+        q.work_id = Some(work_id.into());
+        let observation = self
+            .reads
+            .query(TENANT, PROJECT, SUPERVISOR_TOKEN, q)
+            .await
+            .unwrap();
+        assert!(observation["data"]["collaboration"].is_object());
+        assert_eq!(observation["data"]["session_execution"], Value::Null);
+        assert_eq!(observation["data"]["collaboration"]["review"], Value::Null);
+        let delivery = self.delivery(work_id).await;
+        assert_eq!(delivery["awr_acceptance"]["complete"], false);
+        assert_eq!(
+            delivery["awr_acceptance"]["selected_completion_id"],
+            Value::Null
+        );
+        let facts = &delivery["five_facts"];
+        assert_eq!(facts["implemented"]["status"], "missing");
+        assert_eq!(facts["implemented"]["execution_id"], Value::Null);
+        assert_eq!(facts["implemented"]["artifact_digest"], Value::Null);
+        assert!(
+            matches!(
+                facts["approved"]["status"].as_str(),
+                Some("missing" | "invalidated")
+            ),
+            "{work_id} still shows a current approval: {:?}",
+            facts["approved"]
+        );
+        assert_eq!(facts["goal_closable"], false);
     }
 
     async fn latest_invalidation_event(&self, provider_work_id: &str) -> Value {
@@ -1092,58 +1192,217 @@ async fn three_workstream_schema_change_invalidates_current_contract_preserves_f
     );
 }
 
-/// 2. Upstream same-contract V2 completion (`apply_upstream_selection_change`):
+/// 2. Supervisor correction and same-contract V2 completion:
 /// `current_contract` consumer reopened & flagged `upstream_selection_changed` +
 /// `selective_invalidation_events` persisted; `fixed_delivery` preserved; independent unaffected.
 #[tokio::test]
 async fn same_contract_upstream_selection_change_reopens_current_preserves_fixed_and_records_audit()
 {
     let f = Box::pin(setup_three_streams()).await;
-    let (pub_session, _v1_receipt, _export_current, export_fixed) =
-        Box::pin(f.complete_v1_baseline()).await;
-
-    let fixed_before = f.work_runtime("consumer-fixed").await;
-    let independent_before = f.work_runtime("independent-c").await;
-
-    // Reopen provider-a on the SAME contract to produce a new V2 completion receipt
-    // (simulating an upstream rework/re-release under the unchanged V1 contract).
+    // This fixture's legacy admin has no declared business duties. Give
+    // the supervisor the same explicit duties as the project delivery lead.
     f.admin
         .execute(
-            "UPDATE awr_team.work_runtime
-             SET state='unclaimed', selected_completion_id=NULL, work_version=work_version+1
-             WHERE tenant_id=$1 AND project_id=$2 AND scope_id='main' AND work_id='provider-a'",
+            "UPDATE awr_team.project_memberships SET business_roles=$3
+             WHERE tenant_id=$1 AND project_id=$2 AND actor_id='supervisor'",
+            &[
+                &TENANT,
+                &PROJECT,
+                &json!(["supervisor", "deliverer", "developer"]),
+            ],
+        )
+        .await
+        .unwrap();
+    let (pub_session, v1_receipt, export_current, export_fixed) =
+        Box::pin(f.complete_v1_baseline()).await;
+
+    // Model a persisted binding to the consumer's selected V1 disclosure.
+    f.admin
+        .execute(
+            "INSERT INTO awr_team.dependency_bindings
+                (tenant_id, project_id, downstream_work_id, upstream_work_id, binding_hash, valid)
+             SELECT tenant_id, project_id, consumer_work_id, provider_work_id, disclosure_sha256, true
+             FROM awr_team.workstream_artifact_adoptions
+             WHERE tenant_id=$1 AND project_id=$2 AND consumer_work_id='consumer-current'
+               AND provider_work_id='provider-a' AND selected",
             &[&TENANT, &PROJECT],
         )
         .await
         .unwrap();
-    let (v2_receipt, v2_sha) = f
-        .complete_work(
-            PROVIDER_TOKEN,
-            "provider-a",
-            "ws-provider",
-            "src/provider",
-            "provider-schema-v2-same-contract",
-            "v2-provider-same-contract",
-        )
+
+    let v1_id = v1_receipt["receipt_id"].as_str().unwrap();
+    let provider_before = f.work_runtime("provider-a").await;
+    assert_eq!(provider_before.1.as_deref(), Some(v1_id));
+    let current_before = f.work_runtime("consumer-current").await;
+    let fixed_before = f.work_runtime("consumer-fixed").await;
+    let independent_before = f.work_runtime("independent-c").await;
+
+    // An executor with a valid session and current versions cannot withdraw a delivery.
+    let worker_session = f
+        .start_session(PROVIDER_TOKEN, "provider-a", "worker-correction")
         .await;
+    let worker_request = f
+        .reopen_request(PROVIDER_TOKEN, &worker_session, "worker-reopen", v1_id)
+        .await;
+    let commands = f.reads.commands();
+    let baseline = f.reopen_snapshot(v1_id).await;
+    assert_eq!(baseline["original"]["id"], v1_id);
+    assert_eq!(baseline["binding"]["valid"], true);
+    assert_eq!(
+        baseline["binding"]["hash"],
+        export_current["disclosure_sha256"]
+    );
+    assert!(matches!(
+        Box::pin(commands.execute(TENANT, PROJECT, PROVIDER_TOKEN, worker_request)).await,
+        Err(PgError::Forbidden)
+    ));
+    assert_eq!(f.reopen_snapshot(v1_id).await, baseline);
+
+    // Independent requests based on the same selected completion can withdraw it only once.
+    let first = f
+        .reopen_request(SUPERVISOR_TOKEN, &pub_session, "correct-schema", v1_id)
+        .await;
+    let mut second = first.clone();
+    second.request_id = "correct-schema-again".into();
+    let results = tokio::join!(
+        Box::pin(commands.execute(TENANT, PROJECT, SUPERVISOR_TOKEN, first.clone())),
+        Box::pin(commands.execute(TENANT, PROJECT, SUPERVISOR_TOKEN, second.clone())),
+    );
+    let (accepted, response) = match results {
+        (Ok(result), Err(PgError::PreconditionsChanged)) => (first, result),
+        (Err(PgError::PreconditionsChanged), Ok(result)) => (second, result),
+        other => panic!("expected exactly one correction, got {other:?}"),
+    };
+    assert_eq!(response["replayed"], false);
+    assert_eq!(response["execution_authorized"], false);
+    let reopened = &response["receipt"]["data"];
+    assert_eq!(reopened["work_id"], "provider-a");
+    assert_eq!(reopened["previous_completion_id"], v1_id);
+    assert_eq!(reopened["state"], "unclaimed");
+    assert_eq!(
+        reopened["work_version"],
+        (provider_before.2 + 1).to_string()
+    );
+    assert_eq!(reopened["reason"], accepted.args["reason"]);
+    let affected = reopened["reopened_consumers"].as_array().unwrap();
+    assert_eq!(affected.len(), 1);
+    assert_eq!(affected[0]["work_id"], "consumer-current");
+    assert_eq!(
+        affected[0]["previous_completion_id"],
+        current_before.1.unwrap()
+    );
+
+    // Both selections must already be cleared before a replacement exists.
+    assert_eq!(
+        f.work_runtime("provider-a").await,
+        ("unclaimed".into(), None, provider_before.2 + 1)
+    );
+    assert_eq!(
+        f.work_runtime("consumer-current").await,
+        ("unclaimed".into(), None, current_before.2 + 1)
+    );
+    assert_eq!(f.work_runtime("consumer-fixed").await, fixed_before);
+    assert_eq!(f.work_runtime("independent-c").await, independent_before);
+    assert_eq!(
+        f.dependency_edge(CONSUMER_TOKEN, "consumer-current").await["adoption_valid"],
+        false
+    );
+    assert_eq!(
+        f.dependency_edge(CONSUMER_TOKEN, "consumer-fixed").await["adoption_valid"],
+        true
+    );
+    let withdrawn = f.reopen_snapshot(v1_id).await;
+    assert_eq!(withdrawn["original"], baseline["original"]);
+    assert_eq!(withdrawn["binding"]["valid"], false);
+    assert_eq!(withdrawn["binding"]["hash"], baseline["binding"]["hash"]);
+    f.assert_awaiting_new_execution("provider-a").await;
+    f.assert_awaiting_new_execution("consumer-current").await;
+    assert_eq!(
+        withdrawn["invalidations"],
+        baseline["invalidations"].as_i64().unwrap() + 1
+    );
+
+    // A new review request cannot recycle the withdrawn execution's evidence.
+    let mut args = json!({
+        "session_id": pub_session,
+        "expected_session_version": f.session_version(SUPERVISOR_TOKEN, &pub_session).await,
+        "evidence_id": v1_receipt["evidence_id"],
+    });
+    assert!(matches!(
+        f.exec(
+            SUPERVISOR_TOKEN,
+            "provider-a",
+            "review-old-schema",
+            "review.open",
+            args.clone()
+        )
+        .await,
+        Err(PgError::EvidenceInvalid)
+    ));
+    args["context_complete"] = json!(true);
+    assert!(matches!(
+        f.exec(
+            SUPERVISOR_TOKEN,
+            "provider-a",
+            "restore-old-schema",
+            "delivery.finalize",
+            args
+        )
+        .await,
+        Err(PgError::EvidenceInvalid)
+    ));
+    assert_eq!(f.reopen_snapshot(v1_id).await, withdrawn);
+
+    let (v2_receipt, v2_sha) = Box::pin(f.complete_work(
+        PROVIDER_TOKEN,
+        "provider-a",
+        "ws-provider",
+        "src/provider",
+        "provider-schema-v2-same-contract",
+        "v2-provider-same-contract",
+    ))
+    .await;
     let v2_id = v2_receipt["receipt_id"].as_str().unwrap();
     assert_eq!(
-        v2_receipt["contract_hash"], _v1_receipt["contract_hash"],
+        v2_receipt["contract_hash"], v1_receipt["contract_hash"],
         "V2 completion must be on the exact same contract hash"
     );
-    assert_ne!(v2_id, _v1_receipt["receipt_id"].as_str().unwrap());
+    assert_ne!(v2_id, v1_id);
+    assert_ne!(v2_receipt["execution_id"], v1_receipt["execution_id"]);
+    assert_ne!(v2_receipt["evidence_id"], v1_receipt["evidence_id"]);
+    assert_eq!(
+        v2_receipt["approval_basis"],
+        "simulated_member_independent_review"
+    );
+    assert_eq!(f.work_runtime("provider-a").await.1.as_deref(), Some(v2_id));
 
-    // With reviews.rs::complete wired to selective invalidation, consumer-current is
-    // automatically reopened atomically inside upstream work.complete.
-    assert_eq!(f.work_runtime("consumer-current").await.0, "unclaimed");
-
-    // Re-running explicit selection-change propagation is idempotent (already reopened).
-    let reopened = f
-        .sources
-        .apply_upstream_selection_change(TENANT, PROJECT, "provider-a", v2_id)
+    // Test each precondition separately against the new delivery.
+    let corrected = f.reopen_snapshot(v1_id).await;
+    assert_eq!(corrected["original"], baseline["original"]);
+    assert_eq!(corrected["binding"], withdrawn["binding"]);
+    let stale = f
+        .reopen_request(SUPERVISOR_TOKEN, &pub_session, "withdraw-old-schema", v1_id)
+        .await;
+    let mut stale_version = stale.clone();
+    stale_version.request_id = "withdraw-at-old-version".into();
+    stale_version.args["expected_completion_id"] = json!(v2_id);
+    stale_version.args["expected_work_version"] = accepted.args["expected_work_version"].clone();
+    assert!(matches!(
+        Box::pin(commands.execute(TENANT, PROJECT, SUPERVISOR_TOKEN, stale)).await,
+        Err(PgError::PreconditionsChanged)
+    ));
+    assert!(matches!(
+        Box::pin(commands.execute(TENANT, PROJECT, SUPERVISOR_TOKEN, stale_version)).await,
+        Err(PgError::PreconditionsChanged)
+    ));
+    // An exact retry returns the historical receipt without repeating propagation.
+    let replay = Box::pin(commands.execute(TENANT, PROJECT, SUPERVISOR_TOKEN, accepted))
         .await
         .unwrap();
-    assert!(reopened.is_empty());
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["execution_authorized"], false);
+    assert_eq!(replay["receipt"], response["receipt"]);
+    assert_eq!(f.reopen_snapshot(v1_id).await, corrected);
 
     // Current-contract consumer reopened and blocked until re-adoption.
     let (cur_state, cur_selected, _) = f.work_runtime("consumer-current").await;
@@ -1194,6 +1453,7 @@ async fn same_contract_upstream_selection_change_reopens_current_preserves_fixed
     assert_eq!(audit["change_kind"], "current_selection_changed");
     assert_eq!(audit["body"]["reason"], "upstream_selection_changed");
     assert_eq!(audit["body"]["new_completion_id"], v2_id);
+    assert_eq!(audit["body"]["reopened"], json!([]));
     assert_eq!(audit["reevaluate"], json!(["consumer-current"]));
     assert_eq!(audit["leave_valid"], json!(["consumer-fixed"]));
     assert_eq!(audit["unaffected"], json!(["independent-c"]));
@@ -1226,6 +1486,10 @@ async fn same_contract_upstream_selection_change_reopens_current_preserves_fixed
     let readopt_sess = f
         .start_session(CONSUMER_TOKEN, "consumer-current", "readopt-v2-sess")
         .await;
+    assert_eq!(
+        f.reopen_snapshot(v1_id).await["binding"],
+        withdrawn["binding"]
+    );
     let adopted = f
         .adopt_export(
             CONSUMER_TOKEN,
@@ -1238,6 +1502,10 @@ async fn same_contract_upstream_selection_change_reopens_current_preserves_fixed
         .unwrap();
     assert_eq!(adopted["receipt"]["data"]["adopted"], true);
     assert_eq!(adopted["receipt"]["data"]["execution_authorized"], false);
+    let rebound = f.reopen_snapshot(v1_id).await;
+    assert_eq!(rebound["binding"]["valid"], true);
+    assert_eq!(rebound["binding"]["hash"], v2_export["disclosure_sha256"]);
+    assert_ne!(rebound["binding"]["hash"], baseline["binding"]["hash"]);
     let readopted_edge = f.dependency_edge(CONSUMER_TOKEN, "consumer-current").await;
     assert_eq!(readopted_edge["adoption_valid"], true);
     assert_eq!(readopted_edge["adopted_version"]["receipt_id"], v2_id);
@@ -1246,6 +1514,7 @@ async fn same_contract_upstream_selection_change_reopens_current_preserves_fixed
     // execution_inputs_changed until consumer-current runs a fresh execution on V2.
     assert_eq!(readopted_edge["validity"], "upstream_changed");
     assert_eq!(readopted_edge["reason"], "execution_inputs_changed");
+    f.assert_awaiting_new_execution("consumer-current").await;
     let readopted_prep = f.prepare(CONSUMER_TOKEN, "consumer-current").await;
     assert_eq!(
         readopted_prep["data"]["adopted_dependencies"][0]["valid"],
@@ -1268,6 +1537,66 @@ async fn same_contract_upstream_selection_change_reopens_current_preserves_fixed
             .unwrap()
             .is_empty()
     );
+
+    // Only a fresh execution and independent review can finish the corrected consumer.
+    let (rebuilt, _) = Box::pin(f.complete_work(
+        CONSUMER_TOKEN,
+        "consumer-current",
+        "ws-consumer-current",
+        "src/consumer-current",
+        "consumer-current-built-on-v2",
+        "v2-consumer-current",
+    ))
+    .await;
+    let rebuilt_id = rebuilt["receipt_id"].as_str().unwrap();
+    let original_id = affected[0]["previous_completion_id"].as_str().unwrap();
+    assert_ne!(rebuilt_id, original_id);
+    assert_eq!(
+        rebuilt["approval_basis"],
+        "simulated_member_independent_review"
+    );
+    for (work, receipt) in [("provider-a", &v2_receipt), ("consumer-current", &rebuilt)] {
+        let delivery = f.delivery(work).await;
+        assert_eq!(delivery["awr_acceptance"]["complete"], true);
+        assert_eq!(
+            delivery["awr_acceptance"]["selected_completion_id"],
+            receipt["receipt_id"]
+        );
+        let facts = &delivery["five_facts"];
+        assert_eq!(
+            facts["implemented"]["execution_id"],
+            receipt["execution_id"]
+        );
+        assert_eq!(facts["approved"]["status"], "simulated_only");
+    }
+    let current_edge = f.dependency_edge(CONSUMER_TOKEN, "consumer-current").await;
+    assert_eq!(current_edge["validity"], "valid");
+    assert_eq!(current_edge["consumed_version"]["receipt_id"], v2_id);
+    assert_eq!(f.work_runtime("consumer-fixed").await, fixed_before);
+    assert_eq!(f.work_runtime("independent-c").await, independent_before);
+    let pinned_edge = f.dependency_edge(CONSUMER_TOKEN, "consumer-fixed").await;
+    assert_eq!(pinned_edge["validity"], "valid");
+    assert_eq!(pinned_edge["consumed_version"]["receipt_id"], v1_id);
+
+    // Check the recorded inputs of each receipt, including the original consumer history.
+    for (completion, expected) in [
+        (rebuilt_id, v2_id),
+        (original_id, v1_id),
+        (fixed_before.1.as_deref().unwrap(), v1_id),
+    ] {
+        let actual: String = f
+            .admin
+            .query_one(
+                "SELECT predecessor_completion_id FROM awr_team.completion_dependencies
+             WHERE tenant_id=$1 AND project_id=$2 AND completion_id=$3
+               AND predecessor_work_id='provider-a'",
+                &[&TENANT, &PROJECT, &completion],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(actual, expected, "wrong input recorded for {completion}");
+    }
 }
 
 /// 3. Export revocation (`delivery.export.revoke`) and artifact unavailability:

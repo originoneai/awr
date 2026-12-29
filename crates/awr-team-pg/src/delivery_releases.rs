@@ -905,17 +905,22 @@ impl DeliveryReleaseStore {
             true,
         ))
         .await?;
-        let (eval_artifact_digest, eval_execution_id) =
-            if target_artifact_digest.is_some() || target_execution_id.is_some() {
-                (
-                    target_artifact_digest.map(str::to_owned),
-                    target_execution_id.map(str::to_owned),
-                )
-            } else {
-                let implemented =
-                    project_implemented(tx, tenant_id, project_id, work_id, contract_hash).await?;
-                (implemented.artifact_digest, implemented.execution_id)
-            };
+        let reopened =
+            crate::workstream_command::reopen::last_reopen(tx, tenant_id, project_id, work_id)
+                .await?;
+        let (eval_artifact_digest, eval_execution_id) = if target_artifact_digest.is_some()
+            || target_execution_id.is_some()
+        {
+            (
+                target_artifact_digest.map(str::to_owned),
+                target_execution_id.map(str::to_owned),
+            )
+        } else {
+            let implemented =
+                project_implemented(tx, tenant_id, project_id, work_id, contract_hash, reopened)
+                    .await?;
+            (implemented.artifact_digest, implemented.execution_id)
+        };
         let (verified, has_non_passing_required_rerun) = Box::pin(project_verified_detailed(
             tx,
             tenant_id,
@@ -927,6 +932,7 @@ impl DeliveryReleaseStore {
             selected.as_ref(),
             eval_artifact_digest.as_deref(),
             eval_execution_id.as_deref(),
+            reopened,
         ))
         .await?;
         Ok(verified.status == VerifiedFactStatus::Failed || has_non_passing_required_rerun)
@@ -1052,6 +1058,9 @@ impl DeliveryReleaseStore {
         let waiting: bool = work_state.get(1);
         let linked_completion: Option<String> = work_state.get(2);
         let required_stages = effective_required_stages(&contract, has_delivery_target);
+        let reopened =
+            crate::workstream_command::reopen::last_reopen(tx, tenant_id, project_id, work_id)
+                .await?;
 
         let current_epoch: String = tx
             .query_opt(
@@ -1068,7 +1077,8 @@ impl DeliveryReleaseStore {
             sel.is_current = false;
         }
         let mut implemented =
-            project_implemented(tx, tenant_id, project_id, work_id, &contract_hash).await?;
+            project_implemented(tx, tenant_id, project_id, work_id, &contract_hash, reopened)
+                .await?;
         let ProjectedReview {
             mut approved,
             reviewed_target,
@@ -1083,6 +1093,7 @@ impl DeliveryReleaseStore {
             &contract_hash,
             &current_epoch,
             selected.as_ref(),
+            reopened,
         ))
         .await?;
         let (verify_artifact_digest, verify_execution_id) = match reviewed_target {
@@ -1103,6 +1114,7 @@ impl DeliveryReleaseStore {
             selected.as_ref(),
             verify_artifact_digest.as_deref(),
             verify_execution_id.as_deref(),
+            reopened,
         ))
         .await?;
         let mut merged = Box::pin(project_merged(
@@ -1127,6 +1139,29 @@ impl DeliveryReleaseStore {
             &merged,
             releases,
         );
+        // Keep the effective deployment and rollback history visible. Credit a
+        // correction only for a new release and, when cited, a new completion.
+        if let Some(boundary) = reopened
+            && released_or_delivered.status == ReleasedFactStatus::Satisfied
+        {
+            let fresh: bool = tx.query_one(
+                "SELECT EXISTS (
+                    SELECT 1 FROM awr_team.events e JOIN awr_team.delivery_releases r
+                      ON (r.tenant_id,r.project_id,r.work_id)=(e.tenant_id,e.project_id,e.work_id)
+                     AND r.release_id=e.payload_json->>'release_id'
+                    WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.work_id=$3 AND e.project_revision>$4
+                      AND e.event_type='delivery.release.recorded' AND r.release_id=$5
+                      AND (r.completion_receipt_id IS NULL OR EXISTS (
+                          SELECT 1 FROM awr_team.events c
+                          WHERE c.tenant_id=$1 AND c.project_id=$2 AND c.work_id=$3
+                            AND c.project_revision>$4 AND c.project_revision<e.project_revision
+                            AND c.event_type='work.completed' AND c.payload_json->>'receipt_id'=r.completion_receipt_id)))",
+                &[&tenant_id, &project_id, &work_id, &boundary, &released_or_delivered.current_effective_release_id],
+            ).await?.get(0);
+            if !fresh {
+                released_or_delivered.status = ReleasedFactStatus::Pending;
+            }
+        }
         if !contract_body_valid {
             if approved.status == ApprovedFactStatus::Satisfied {
                 approved.status = ApprovedFactStatus::Invalidated;
@@ -1820,6 +1855,7 @@ async fn project_implemented(
     project_id: &str,
     work_id: &str,
     contract_hash: &str,
+    reopened: Option<i64>,
 ) -> PgResult<ImplementedFact> {
     if let Some(exec) = tx
         .query_opt(
@@ -1827,8 +1863,12 @@ async fn project_implemented(
              FROM awr_team.executions
              WHERE tenant_id = $1 AND project_id = $2 AND scope_id = 'main' AND work_id = $3
                AND contract_hash = $4 AND state = 'succeeded'
+               AND ($5::bigint IS NULL OR id IN (
+                    SELECT payload_json->>'execution_id' FROM awr_team.events
+                    WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                      AND event_type='execution.prepare' AND project_revision>$5))
              ORDER BY fence DESC, id DESC LIMIT 1",
-            &[&tenant_id, &project_id, &work_id, &contract_hash],
+            &[&tenant_id, &project_id, &work_id, &contract_hash, &reopened],
         )
         .await?
     {
@@ -1851,6 +1891,8 @@ async fn project_implemented(
         });
     }
 
+    // A successful execution since reopening would have been selected above.
+    // Only fresh standalone evidence can still supply an artifact here.
     let ev_rows = tx
         .query(
             "SELECT e.output_digest, e.execution_id, e.created_by, e.input_digest,
@@ -1866,8 +1908,13 @@ async fn project_implemented(
                AND e.contract_hash = $4
                AND e.status = 'active'
                AND e.revoked_at IS NULL
+               AND ($5::bigint IS NULL OR (e.execution_id IS NULL AND e.id IN (
+                    SELECT payload_json->>'evidence_id' FROM awr_team.events
+                    WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                      AND event_type='evidence.recorded' AND project_revision>$5
+                      AND payload_json->>'execution_id' IS NULL)))
              ORDER BY e.created_at DESC, e.id DESC",
-            &[&tenant_id, &project_id, &work_id, &contract_hash],
+            &[&tenant_id, &project_id, &work_id, &contract_hash, &reopened],
         )
         .await?;
     let mut first_reported: Option<(Option<String>, String)> = None;
@@ -2599,6 +2646,7 @@ async fn project_verified(
     selected: Option<&ActiveCandidateSelection>,
     current_artifact_digest: Option<&str>,
     current_execution_id: Option<&str>,
+    reopened: Option<i64>,
 ) -> PgResult<VerifiedFact> {
     let (fact, _) = project_verified_detailed(
         tx,
@@ -2611,6 +2659,7 @@ async fn project_verified(
         selected,
         current_artifact_digest,
         current_execution_id,
+        reopened,
     )
     .await?;
     Ok(fact)
@@ -2628,6 +2677,7 @@ async fn project_verified_detailed(
     selected: Option<&ActiveCandidateSelection>,
     current_artifact_digest: Option<&str>,
     current_execution_id: Option<&str>,
+    reopened: Option<i64>,
 ) -> PgResult<(VerifiedFact, bool)> {
     let mut required_checks = contract.verification_requirements.clone();
     if let Some(sel) = selected {
@@ -2961,6 +3011,31 @@ async fn project_verified_detailed(
             .collect()
         };
 
+    // Read the execution links once per reopened work. The same bytes may pass
+    // again, but an old report cannot count as that new verification.
+    let fresh_evidence = if let Some(boundary) = reopened {
+        let rows = tx.query(
+            "WITH fresh AS (
+                SELECT project_revision AS rev, event_type, payload_json->>'execution_id' AS execution_id,
+                       payload_json->>'evidence_id' AS evidence_id
+                FROM awr_team.events WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+                  AND project_revision>$4 AND event_type IN ('execution.prepare','evidence.recorded'))
+             SELECT e.evidence_id, e.execution_id FROM fresh e
+             WHERE e.event_type='evidence.recorded' AND e.evidence_id IS NOT NULL
+               AND (e.execution_id IS NULL OR EXISTS (
+                  SELECT 1 FROM fresh x WHERE x.event_type='execution.prepare'
+                    AND x.execution_id=e.execution_id AND x.rev<e.rev))",
+            &[&tenant_id, &project_id, &work_id, &boundary],
+        ).await?;
+        Some(
+            rows.into_iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect::<BTreeMap<String, Option<String>>>(),
+        )
+    } else {
+        None
+    };
+
     // Strictly evaluate ALL active, non-revoked evidence rows for this work item
     // (never truncating at LIMIT 64 so unrelated passing reports cannot push a
     // failed required check out of the window and resurrect an older pass).
@@ -3026,6 +3101,9 @@ async fn project_verified_detailed(
             any_stale = true;
             continue;
         }
+        let historical = fresh_evidence
+            .as_ref()
+            .is_some_and(|events| events.get(&ev_id) != Some(&ev_execution_id));
         let art_intact_sha_early: Option<String> =
             if ev_artifact_id.is_some() && art_state.as_deref() == Some("finalized") {
                 art_content.as_deref().and_then(|bytes| {
@@ -3050,7 +3128,7 @@ async fn project_verified_detailed(
                 art_intact_sha_early.as_deref(),
             )
         {
-            if personal_history_evidence_is_verified(&payload) {
+            if !historical && personal_history_evidence_is_verified(&payload) {
                 let pass_candidate = ObservedCheckOutcome {
                     recorded_at_us,
                     generation: 0,
@@ -3113,6 +3191,14 @@ async fn project_verified_detailed(
             &payload,
         )?;
         let digest_tampered = ev_digest != expected_ev_digest;
+        if historical {
+            any_stale = true;
+            if !declares_failure && !digest_tampered {
+                continue;
+            }
+            // Reopening cannot undo a failed check on the same deliverable.
+            failure_only_exception = true;
+        }
         // When a delivery candidate is selected, evidence must positively bind to
         // that selection and never contradict any declared candidate field,
         // regardless of when the report was submitted. When no selection exists,
@@ -3819,6 +3905,7 @@ async fn project_approved_detailed(
     contract_hash: &str,
     current_epoch: &str,
     selected: Option<&ActiveCandidateSelection>,
+    reopened: Option<i64>,
 ) -> PgResult<ProjectedReview> {
     let round = tx
         .query_opt(
@@ -4022,6 +4109,28 @@ async fn project_approved_detailed(
         };
 
     let mut evidence_invalidated = selected.is_some_and(|sel| !sel.is_current);
+    if reopened.is_some() {
+        // A fresh round must pin fresh evidence even when the corrected bytes
+        // hash to the same digest as the previous delivery.
+        match round_evidence_id.as_deref() {
+            Some(evidence) => match crate::workstream_command::require_after_reopen(
+                tx,
+                tenant_id,
+                project_id,
+                work_id,
+                round_execution_id.as_deref(),
+                evidence,
+                Some(&round_id),
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(PgError::EvidenceInvalid) => evidence_invalidated = true,
+                Err(error) => return Err(error),
+            },
+            None => evidence_invalidated = true,
+        }
+    }
     let mut approved_not_closable = false;
     let mut reviewed_target: Option<(Option<String>, Option<String>)> = None;
     let mut approved_ev_created_by: Option<String> = None;

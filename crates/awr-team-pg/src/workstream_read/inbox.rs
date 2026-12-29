@@ -1,5 +1,6 @@
 //! Current actionable conditions, projected from durable facts without a second ledger.
 use super::*;
+use crate::workstream_command::reopen::LAST_REOPEN_SQL;
 use awr_team::Action;
 use awr_team::delivery::{DeliveryEnvelope, DeliveryRecord};
 
@@ -52,14 +53,23 @@ pub(super) async fn facts(
         "acceptance_inferred":false,"source_synchronized":null,
         "source_state":{"observation":"not_measured","basis":"current_physical_source",
             "query":{"protocol_version":1,"op":"delivery.source.status","work_id":work}}});
+    // A correction keeps the contract and review history. Only rounds opened
+    // after it can drive a current action or count as consecutive returns.
     let round = tx
         .query_opt(
-            "SELECT r.id,r.state,r.bundle_hash,r.author_actor_id,e.payload_json->>'delivery_candidate_digest',
+            &format!("WITH boundary(rev) AS ({LAST_REOPEN_SQL}), fresh_rounds AS (
+          SELECT payload_json->>'round_id' AS id, payload_json->>'evidence_id' AS evidence_id
+          FROM awr_team.events CROSS JOIN boundary
+          WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
+            AND event_type='review.opened' AND project_revision>boundary.rev
+        )
+        SELECT r.id,r.state,r.bundle_hash,r.author_actor_id,e.payload_json->>'delivery_candidate_digest',
           r.requested_reviewer->>'person_id',
           r.state='rejected' AND EXISTS (
             SELECT 1 FROM awr_team.review_rounds p
             WHERE (p.tenant_id,p.project_id,p.work_id)=(r.tenant_id,r.project_id,r.work_id)
               AND p.round_index=r.round_index-1 AND p.contract_hash=r.contract_hash AND p.state='rejected'
+              AND (boundary.rev IS NULL OR (p.id,p.evidence_id) IN (SELECT id,evidence_id FROM fresh_rounds))
               AND p.governance_binding IS NOT DISTINCT FROM r.governance_binding
               AND (p.evidence_id IS NULL OR EXISTS (
                 SELECT 1 FROM awr_team.evidence pe WHERE (pe.tenant_id,pe.project_id,pe.work_id,pe.id)
@@ -69,9 +79,11 @@ pub(super) async fn facts(
         FROM (SELECT * FROM awr_team.review_rounds
           WHERE tenant_id=$1 AND project_id=$2 AND work_id=$3
           ORDER BY round_index DESC LIMIT 1) r
+        CROSS JOIN boundary
         LEFT JOIN awr_team.evidence e
           ON (e.tenant_id,e.project_id,e.work_id,e.id)=(r.tenant_id,r.project_id,r.work_id,r.evidence_id)
-        WHERE r.contract_hash=$4 AND (r.evidence_id IS NULL OR e.id IS NOT NULL)",
+        WHERE r.contract_hash=$4 AND (r.evidence_id IS NULL OR e.id IS NOT NULL)
+          AND (boundary.rev IS NULL OR (r.id,r.evidence_id) IN (SELECT id,evidence_id FROM fresh_rounds))"),
             &[&tenant, &project, &work, &contract, &auth.snapshot],
         )
         .await?;
@@ -121,14 +133,26 @@ pub(super) async fn facts(
             let hash: String = r.get(1);
             hash == contract && valid_contract_body(&text, work, &hash)
         });
-    let selected = tx.query_opt("SELECT s.binding_digest,c.body_json::text,s.selection_version,
+    // Fence drift alone is not a correction. Check the latest committed selection
+    // before comparing it with the reopen boundary: a digest can be selected twice.
+    let selected = tx.query_opt(&format!("SELECT s.binding_digest,c.body_json::text,s.selection_version,
         s.ownership_version=$4 AND w.last_fence=s.fence AND cl.coordinator_epoch=$5,
-        s.source_snapshot_id,c.work_id,c.candidate_id,c.candidate_version
+        s.source_snapshot_id,c.work_id,c.candidate_id,c.candidate_version,
+        CASE WHEN w.last_fence>s.fence AND cl.state<>'active'
+          AND (cl.scope_id,cl.work_id,cl.fence)=(s.scope_id,s.work_id,s.fence) THEN (
+          SELECT ev.project_revision < ({LAST_REOPEN_SQL})
+            AND ev.event_index=0 AND ev.actor_id=s.actor_id AND ev.workstream_id=cl.workstream_id
+            AND ev.payload_json @> jsonb_build_object('state','selected','candidate_digest',s.binding_digest,
+              'selection_version',s.selection_version::text,'candidate_id',c.candidate_id,'candidate_version',c.candidate_version)
+          FROM awr_team.events ev WHERE ev.tenant_id=$1 AND ev.project_id=$2 AND ev.work_id=$3
+            AND ev.event_type='delivery.candidate.select'
+          ORDER BY ev.project_revision DESC,ev.event_index DESC LIMIT 1
+        ) END AS retired_by_reopen
         FROM awr_team.delivery_selections s JOIN awr_team.delivery_candidates c
           USING(tenant_id,project_id,binding_digest)
         JOIN awr_team.work_runtime w ON (w.tenant_id,w.project_id,w.scope_id,w.work_id)=(s.tenant_id,s.project_id,s.scope_id,s.work_id)
         JOIN awr_team.claims cl ON (cl.tenant_id,cl.project_id,cl.id)=(s.tenant_id,s.project_id,s.claim_id)
-        WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.work_id=$3 AND s.scope_id='main'",
+        WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.work_id=$3 AND s.scope_id='main'"),
         &[&tenant,&project,&work,&ownership,&auth.epoch]).await?;
     if let Some(s) = selected {
         let digest: String = s.get(0);
@@ -171,6 +195,9 @@ pub(super) async fn facts(
         data["delivery_required"] = json!(true);
         data["candidate"] = json!({"digest":digest,"selection_version":version.to_string(),
             "current":current,"required_checks":candidate.binding.required_checks});
+        if !current && s.get::<_, Option<bool>>("retired_by_reopen") == Some(true) {
+            data["candidate"]["retired_by_reopen"] = json!(true);
+        }
         if !data["review"].is_null() {
             data["review"]["current_candidate"] =
                 json!(current && data["review"]["candidate_digest"] == digest);
@@ -518,6 +545,8 @@ fn select(
         "assigned_to_me" | "owned_by_me" | "handoff_required"
     );
     let involved = supervisor || reviewer || deliverer || (developer && own);
+    let retired = c["candidate"]["current"] == false && c["candidate"]["retired_by_reopen"] == true;
+    let execution = super::guidance::session_execution(data);
     let progress = crate::feedback::effective_progress(data);
     let phase = if progress["contract_matches_current"] == true && progress["stale"] == false {
         progress["phase"].as_str()
@@ -640,7 +669,7 @@ fn select(
                 && c["review"]["repeated_return"] == false
                 && data["claim"]["lease_live"] == true
             {
-                if super::guidance::session_execution(data)["state"] == "running" {
+                if execution["state"] == "running" {
                     "Keep the running revision. When the work has stopped, use awr team execution report before publishing. Do not start it again."
                 } else {
                     "Inspect the return reason and keep the current claim. If the revision still needs work use awr team execution start. Report before publishing. For a settled revision with a single local Git artifact publish the new commit and use awr team submit-git for fresh review."
@@ -649,7 +678,11 @@ fn select(
                 "Inspect the current return reason and arrange revised evidence and independent review."
             },
         )
-    } else if involved && !closed && !c["candidate"].is_null() && c["candidate"]["current"] != true
+    } else if involved
+        && !closed
+        && !c["candidate"].is_null()
+        && c["candidate"]["current"] != true
+        && !retired
     {
         (
             "delivery_changed",
@@ -662,10 +695,18 @@ fn select(
         && developer
         && own
         && c["delivery_required"] == true
-        && c["candidate"].is_null()
+        && (c["candidate"].is_null()
+            || retired
+                && dependencies_ready
+                && relation == "owned_by_me"
+                && data["responsibility"]["current_executor_matches_client"] == true
+                && data["claim"]["lease_live"] == true
+                && execution["owned_by_client"] == true
+                && execution["lease_live"] == true
+                && execution["contract_matches_current"] == true)
         && c["review"].is_null()
-        && super::guidance::session_execution(data)["state"] == "succeeded"
-        && super::guidance::session_execution(data)["effects_settled"] == true
+        && execution["state"] == "succeeded"
+        && execution["effects_settled"] == true
     {
         (
             "submission",
@@ -835,6 +876,7 @@ fn select(
         && !closed
         && dependencies_ready
         && c["review"].is_null()
+        && !retired
         && phase == Some("ready_for_review")
     {
         (
@@ -1060,6 +1102,68 @@ mod tests {
         assert!(note.contains("independent review"));
         data["execution"]["effects_settled"] = json!(false);
         assert!(advice(&data).is_none_or(|other| other["code"] != "submission"));
+    }
+
+    fn reopened_delivery() -> Value {
+        json!({
+            "work_id":"a","workstream_id":"s","runtime":{"state":"unclaimed"},
+            "session":{"state":"active"},"client":{},
+            "responsibility":{"relation":"assigned_to_me","coordination_allowed_advisory":true},
+            "progress":{"phase":"ready_for_review","contract_matches_current":true,"stale":false},
+            "execution":{"state":"succeeded","effects_settled":true,"lease_live":false},
+            "session_execution":null,
+            "collaboration":{"delivery_required":true,"review":null,
+                "candidate":{"current":false,"digest":"prior","selection_version":"3","retired_by_reopen":true}}
+        })
+    }
+
+    #[test]
+    fn retired_selection_leaves_intake_and_fresh_execution_available() {
+        let mut data = reopened_delivery();
+        let advice = |v: &Value| select(v, false, false, true, false, false, true);
+        let next = |v: &Value| {
+            crate::workstream_command::task_intake::guidance(
+                v,
+                super::super::guidance::with_collaboration(v, true, true, advice(v)),
+            )
+        };
+        assert_eq!(advice(&data).unwrap()["code"], "intake");
+        assert_eq!(next(&data)["action"]["op"], "task.accept_assignment");
+        data["responsibility"]["relation"] = json!("owned_by_me");
+        data["responsibility"]["current_executor_matches_client"] = json!(true);
+        data["claim"] = json!({"id":"prior","state":"revoked","lease_live":false});
+        assert_eq!(next(&data)["action"]["op"], "claim.acquire");
+        data["claim"] = json!({"id":"fresh","state":"active","lease_live":true});
+        data["collaboration"]["claim_present"] = json!(true);
+        assert_eq!(next(&data)["action"]["op"], "execution.prepare");
+        data["session_execution"] = json!({"state":"prepared","owned_by_client":true,"lease_live":true,
+            "contract_matches_current":true,"epoch_matches_current":true,"cancel_requested":false});
+        assert_eq!(next(&data)["action"]["op"], "execution.start");
+        data["session_execution"]["state"] = json!("succeeded");
+        data["session_execution"]["effects_settled"] = json!(true);
+        assert_eq!(next(&data)["code"], "submission");
+        data["session_execution"]["lease_live"] = json!(false);
+        assert_ne!(next(&data)["code"], "submission");
+    }
+
+    #[test]
+    fn only_retired_selections_yield_to_intake_and_recovery_still_wins() {
+        let mut data = reopened_delivery();
+        let hint = |v: &Value| select(v, false, false, true, false, false, true).unwrap();
+        data["collaboration"]["candidate"]
+            .as_object_mut()
+            .unwrap()
+            .remove("retired_by_reopen");
+        assert_eq!(hint(&data)["code"], "delivery_changed");
+        data["collaboration"]["candidate"]["retired_by_reopen"] = json!(false);
+        assert_eq!(hint(&data)["code"], "delivery_changed");
+        data["collaboration"]["candidate"]["current"] = json!(true);
+        assert_eq!(hint(&data)["code"], "verification");
+        let mut data = reopened_delivery();
+        data["waiting_user"] = json!(true);
+        assert_eq!(hint(&data)["code"], "blocked");
+        data["collaboration"]["recovery"] = json!({"unknown_resource":true});
+        assert_eq!(hint(&data)["code"], "recovery");
     }
 
     #[test]

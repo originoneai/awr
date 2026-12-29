@@ -12,6 +12,8 @@ mod delivery;
 pub(crate) mod executions;
 pub(crate) mod handoffs;
 pub(crate) mod lessons;
+pub(crate) mod reopen;
+pub(crate) use reopen::require_after_reopen;
 pub(crate) mod reviews;
 pub(crate) mod task_intake;
 mod updates;
@@ -76,6 +78,7 @@ pub(crate) const COMMANDS: &[&str] = &[
     "delivery.register_pr",
     "delivery.observe_pr",
     "delivery.finalize",
+    "delivery.reopen",
     "delivery.release.record",
     "delivery.release.rollback",
     "delivery.export.publish",
@@ -119,6 +122,7 @@ pub(crate) const FREEZE_BLOCKED_OPS: &[&str] = &[
     "delivery.submit_and_request_review",
     "delivery.register_pr",
     "delivery.finalize",
+    "delivery.reopen",
     "delivery.release.record",
     "delivery.export.publish",
     "delivery.adopt",
@@ -457,6 +461,7 @@ impl WorkstreamCommand {
             | "delivery.submit_and_request_review"
             | "delivery.register_pr"
             | "delivery.observe_pr"
+            | "delivery.reopen"
             | "delivery.finalize" => Ok(Action::Review(reviews::Action::parse(
                 &self.op,
                 self.args.clone(),
@@ -979,7 +984,7 @@ impl WorkstreamCommandStore {
         if ["task.", "claim.", "execution.", "handoff.", "decision."]
             .iter()
             .any(|prefix| command.op.starts_with(prefix))
-            || command.op == "delivery.adopt"
+            || matches!(command.op.as_str(), "delivery.adopt" | "delivery.reopen")
         {
             task_intake::lock_task(&tx, tenant, project, &auth, &command).await?;
         }
@@ -1227,6 +1232,7 @@ async fn record_command_delivery_ops_audit(
         "review.decide" | "review.accept" | "review.return" => {
             ("review.decide", "review", "round_id")
         }
+        "delivery.reopen" => ("delivery.reopen", "completion", "previous_completion_id"),
         "work.rework.resolve" => ("work.rework.resolve", "work", "work_id"),
         "delivery.register_pr" => ("delivery.register_pr", "delivery", "delivery_id"),
         "delivery.observe_pr" => ("delivery.observe_pr", "delivery", "delivery_id"),

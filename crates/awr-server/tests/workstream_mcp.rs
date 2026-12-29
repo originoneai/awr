@@ -97,6 +97,15 @@ async fn a_compact_catalog_client_lists_a_slim_command_tool_and_reads_every_cont
             .unwrap()
             .clone()
     };
+    for tools in [&full_tools, &compact_tools] {
+        assert!(
+            command(tools)
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("delivery.reopen")
+        );
+    }
     assert!(command(&full_tools).input_schema.get("allOf").is_some());
     assert!(command(&compact_tools).input_schema.get("allOf").is_none());
     assert_eq!(
@@ -144,6 +153,7 @@ async fn a_compact_catalog_client_lists_a_slim_command_tool_and_reads_every_cont
         "evidence.submit",
         "task.assign",
         "work.rework.resolve",
+        "delivery.reopen",
         "execution.prepare",
         "execution.report",
         "delivery.candidate.select",

@@ -170,9 +170,19 @@ pub(super) async fn read_for_prepare(
         } else {
             Value::Null
         };
-        if let Some(e) = tx.query_opt("SELECT id FROM awr_team.executions WHERE tenant_id=$1 AND project_id=$2
-            AND scope_id='main' AND work_id=$3 AND workstream_id=$4 AND ownership_version=$5 AND session_id=$6
-            ORDER BY id DESC LIMIT 1", &[&tenant,&project,&work,&stream,&ownership,&session_id]).await? {
+        // A correction can resume in the original session. Keep the prior run
+        // available for inspection without treating it as the next execution.
+        let boundary = crate::workstream_command::reopen::LAST_REOPEN_SQL;
+        if let Some(e) = tx.query_opt(&format!(
+            "SELECT x.id, EXISTS (
+                SELECT 1 FROM awr_team.events e
+                WHERE e.tenant_id=$1 AND e.project_id=$2 AND e.work_id=$3
+                  AND e.event_type='execution.prepare' AND e.payload_json->>'execution_id'=x.id
+                  AND e.project_revision<({boundary})
+             ) AS previous_attempt
+             FROM awr_team.executions x WHERE x.tenant_id=$1 AND x.project_id=$2
+             AND x.scope_id='main' AND x.work_id=$3 AND x.workstream_id=$4 AND x.ownership_version=$5 AND x.session_id=$6
+             ORDER BY x.id DESC LIMIT 1"), &[&tenant,&project,&work,&stream,&ownership,&session_id]).await? {
             let execution = crate::workstream_command::executions::inspect(
                 tx,tenant,project,auth,work,stream,ownership,&e.get::<_,String>(0),Some(&session_id)).await?;
             // Only guidance inputs are repeated, never raw receipt payloads.
@@ -187,7 +197,14 @@ pub(super) async fn read_for_prepare(
             summary.insert("terminal_reporting".into(), if execution["terminal_reporting"].is_object() {
                 json!({})
             } else { Value::Null });
-            data["session_execution"] = Value::Object(summary);
+            let historical = e.get::<_, bool>(1)
+                && execution["effects_settled"] == true
+                && execution["recovery_blocked"] != true
+                && execution["previous_epoch_review_required"] != true
+                && matches!(execution["state"].as_str(), Some("succeeded" | "failed" | "cancelled"));
+            if !historical {
+                data["session_execution"] = Value::Object(summary);
+            }
             data["execution"] = execution;
         }
     }

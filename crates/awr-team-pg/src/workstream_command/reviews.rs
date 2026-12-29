@@ -175,6 +175,7 @@ pub(super) enum Action {
     Return(Decide),
     Decide(DecideUnified),
     Rework(Rework),
+    Reopen(reopen::Request),
     Complete(Complete),
     RegisterPr(RegisterPr),
     ObservePr(ObservePr),
@@ -197,6 +198,11 @@ impl Action {
             "review.return" => Self::Return(parse_args(args)?),
             "review.decide" => Self::Decide(parse_args(args)?),
             "work.rework" => Self::Rework(parse_args(args)?),
+            "delivery.reopen" => {
+                let request: reopen::Request = parse_args(args)?;
+                request.validate()?;
+                Self::Reopen(request)
+            }
             "work.complete" | "delivery.finalize" => Self::Complete(parse_args(args)?),
             "delivery.register_pr" => Self::RegisterPr(parse_args(args)?),
             "delivery.observe_pr" => Self::ObservePr(parse_args(args)?),
@@ -218,6 +224,7 @@ impl Action {
             Self::Accept(a) | Self::Return(a) => (&a.session_id, &a.expected_session_version),
             Self::Decide(a) => (&a.session_id, &a.expected_session_version),
             Self::Rework(a) => (&a.session_id, &a.expected_session_version),
+            Self::Reopen(a) => (&a.session_id, &a.expected_session_version),
             Self::Complete(a) => (&a.session_id, &a.expected_session_version),
             Self::RegisterPr(a) => (&a.session_id, &a.expected_session_version),
             Self::ObservePr(a) => (&a.session_id, &a.expected_session_version),
@@ -951,6 +958,7 @@ pub(super) async fn apply(
             )
             .await
         }
+        Action::Reopen(a) => reopen::apply(tx, tenant, project, auth, command, a).await,
         Action::Rework(a) => rework(tx, tenant, project, auth, command, a).await,
         Action::Complete(a) => {
             complete(
@@ -1239,6 +1247,16 @@ async fn open(
     if contract_hash != live_contract_hash {
         return Err(PgError::EvidenceInvalid);
     }
+    require_after_reopen(
+        tx,
+        tenant,
+        project,
+        &command.work_id,
+        execution_id.as_deref(),
+        &a.evidence_id,
+        None,
+    )
+    .await?;
     // Completion and integration refuse evidence whose digests differ from the settled execution's result; say so
     // before a round is bound to it and before any other round is invalidated.
     let submitter: String = row.get(7);
@@ -2255,6 +2273,16 @@ async fn complete(
     let mut execution_success = false;
     let mut verified_executor_actor: Option<String> = None;
     if policy == "ordinary_confirm" {
+        require_after_reopen(
+            tx,
+            tenant,
+            project,
+            &command.work_id,
+            execution_id.as_deref(),
+            &a.evidence_id,
+            None,
+        )
+        .await?;
         let kind: String = tx
             .query_one(
                 "SELECT kind FROM awr_team.actors WHERE tenant_id=$1 AND id=$2",
@@ -2466,6 +2494,16 @@ async fn complete(
             .await?
             .ok_or(PgError::ReviewRequired)?;
         let round_id: String = pinned.get(0);
+        require_after_reopen(
+            tx,
+            tenant,
+            project,
+            &command.work_id,
+            execution_id.as_deref(),
+            &a.evidence_id,
+            Some(&round_id),
+        )
+        .await?;
         let round_contract: String = pinned.get(1);
         let round_state: String = pinned.get(2);
         let pinned_evidence_id: Option<String> = pinned.get(3);
@@ -2989,7 +3027,7 @@ async fn register_pr(
     if let Some(eid) = &a.test_evidence_id {
         let ev = tx
             .query_opt(
-                "SELECT work_id, contract_hash, digest, status, revoked_at IS NOT NULL FROM awr_team.evidence
+                "SELECT work_id, contract_hash, digest, status, revoked_at IS NOT NULL, execution_id FROM awr_team.evidence
                  WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
                 &[&tenant, &project, eid],
             )
@@ -3002,6 +3040,16 @@ async fn register_pr(
         if w != command.work_id || c != contract_hash || s != "active" || revoked {
             return Err(PgError::EvidenceInvalid);
         }
+        require_after_reopen(
+            tx,
+            tenant,
+            project,
+            &command.work_id,
+            ev.get::<_, Option<String>>(5).as_deref(),
+            eid,
+            None,
+        )
+        .await?;
         test_digest = Some(ev.get(2));
     }
     tx.execute(
