@@ -147,7 +147,9 @@ export default {
     },
     'workbench-stale': async (page) => {
       await page.getByTestId('workbench-ordering-unknown').waitFor();
-      assert.match(await page.getByTestId('workbench-frame').innerText(), /最新进展尚未确认/);
+      const copy = await page.getByTestId('workbench-frame').innerText();
+      assert.match(copy, /暂时无法确认最新进展，请稍后重新读取/);
+      assert.doesNotMatch(copy, /上次读取的内容|今天没有需要你处理的事/);
       assert.equal(await page.getByTestId('workbench-frame').getAttribute('data-state'), 'unknown');
     },
     'workbench-all': async (page) => {
