@@ -150,6 +150,7 @@ export function buildToday(projects: TodayProject[]) {
   let partial = false;
   let missingIdentity = false;
   let stale = false;
+  let hasStaleRows = false;
   for (const { read, name, suggestions } of projects) {
     const { input, project } = read;
     const viewer = input.options.views?.me;
@@ -158,7 +159,8 @@ export function buildToday(projects: TodayProject[]) {
       missingIdentity = true;
       continue;
     }
-    const current = read.freshness?.authoritative?.status === 'measured' && read.ordering !== 'incomparable';
+    const status = read.freshness?.authoritative?.status;
+    const current = status === 'measured' && read.ordering !== 'incomparable';
     stale ||= !current;
     const derived = deriveOverview(input);
     // Work is local to this project, including when another project uses the same task id.
@@ -301,6 +303,8 @@ export function buildToday(projects: TodayProject[]) {
         item.attention = kind === 'wait_review_due' ? followUp(raw.executionHealth) ?? kind : kind;
       }
     }
+    // A previous read is only on display if this project contributes an older row.
+    hasStaleRows ||= rows.size > 0 && status === 'stale' && read.ordering !== 'incomparable';
     for (const item of rows.values()) {
       const fact = item.taskId ? facts.get(item.taskId) : undefined;
       if (current && !item.attention && fact?.ownerPersonId === person) item.attention = followUp(fact.executionHealth);
@@ -312,5 +316,5 @@ export function buildToday(projects: TodayProject[]) {
       || (b.reportedAt ?? b.savedAt ?? 0) - (a.reportedAt ?? a.savedAt ?? 0));
   }
   const topPriority = selectTopPriority(sections);
-  return { sections, topPriority, partial, missingIdentity, stale };
+  return { sections, topPriority, partial, missingIdentity, stale, hasStaleRows };
 }

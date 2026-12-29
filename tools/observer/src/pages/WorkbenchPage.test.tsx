@@ -306,6 +306,52 @@ describe('project scope selection', () => {
     expect(calls.mock.calls.some(([url]) => String(url).includes('/command'))).toBe(false);
   });
 
+  it.each(['zh-CN', 'en-US'] as const)('distinguishes unconfirmed work from visible older work in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const input = emptyInput();
+    input.tasks = myWorkInput().tasks;
+    input.options.views!.me!.personId = 'person-b';
+    input.activity = { coverage: 'partial', reason: 'permission-restricted', items: [] };
+    const model = responseFor(input);
+    const calls = stubModel(input, {
+      freshness: { ...model.freshness, authoritative: { status: 'not_measured' } },
+      last_trusted_at_unix_ms: null,
+    });
+    const first = renderWorkbench();
+    const warning = await screen.findByTestId('workbench-ordering-unknown');
+    expect(warning.textContent).toBe(i18n.t('workbench.today.unknown'));
+    expect(screen.queryByText(i18n.t('workbench.today.empty'))).toBeNull();
+    expect(screen.queryByRole('listitem')).toBeNull();
+    expect(calls.mock.calls.some(([url]) => String(url).includes('/api/team/read'))).toBe(false);
+    first.unmount();
+
+    const older = responseFor(myWorkInput());
+    const lastRead = older.read_at_unix_ms - 120_000;
+    stubModel(older.input, {
+      freshness: { ...older.freshness, authoritative: { status: 'stale', at_unix_ms: lastRead } },
+      last_trusted_at_unix_ms: lastRead,
+    });
+    renderWorkbench();
+    expect((await screen.findByTestId('workbench-ordering-unknown')).textContent).toBe(i18n.t('workbench.today.stale'));
+    expect(screen.getByText('Synthetic mine-running')).toBeTruthy();
+  });
+
+  it('does not label another project’s current rows as previous content', async () => {
+    const unread = responseFor(emptyInput(), 'second');
+    stubFetch({
+      '/api/team/projects': { ok: true, projects: [PROJECT, { key: 'second', title: 'Another project' }] },
+      'overview-model?project=demo': responseFor(myWorkInput()),
+      'overview-model?project=second': {
+        ...unread, freshness: { ...unread.freshness, authoritative: { status: 'stale' } },
+      },
+      '/api/team/read': suggestions(),
+    });
+    renderWorkbench();
+    expect(await screen.findByText('Synthetic mine-running')).toBeTruthy();
+    await waitFor(() => expect(screen.getByTestId('workbench-ordering-unknown').textContent)
+      .toBe(i18n.t('workbench.today.unknown')));
+  });
+
   it('never gives an all-clear on a partial, stale or unidentifiable read', async () => {
     for (const scenario of ['stale', 'identity', 'unread']) {
       const input = emptyInput();

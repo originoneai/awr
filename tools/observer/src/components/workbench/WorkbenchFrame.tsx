@@ -161,7 +161,7 @@ function WorkRow({ item, showProject }: { item: TodayItem; showProject: boolean 
 export function WorkbenchFrame({ projects, failed, loading, denied, unknown, scoped, retry }: WorkbenchFrameProps) {
   const { t, i18n } = useTranslation();
   const [params, setParams] = useSearchParams();
-  const { sections, topPriority, partial, stale, missingIdentity } = buildToday(projects);
+  const { sections, topPriority, partial, stale, hasStaleRows, missingIdentity } = buildToday(projects);
   const empty = SECTIONS.every((section) => !sections[section].length);
   const state: WorkbenchFrameState = unknown || stale ? 'unknown'
     : failed || denied || loading || partial || missingIdentity ? 'partial' : empty ? 'empty' : 'data';
@@ -194,8 +194,8 @@ export function WorkbenchFrame({ projects, failed, loading, denied, unknown, sco
             {[
               denied && t('workbench.today.access'),
               failed && t('workbench.today.someFailed'),
-              unknown && t('workbench.today.unknown'),
-              stale && t('workbench.today.stale'),
+              (unknown || (stale && !hasStaleRows)) && t('workbench.today.unknown'),
+              hasStaleRows && t('workbench.today.stale'),
               missingIdentity && t('workbench.today.identity'),
               loading && t('workbench.today.checking'),
               !loading && !stale && !missingIdentity && partial && t('workbench.today.partial'),
