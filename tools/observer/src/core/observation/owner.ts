@@ -1,4 +1,7 @@
 import { FORBIDDEN_VISIBLE_PATTERNS, humanText } from '../../i18n/human-language';
+import type { DerivedTask } from '../overview';
+import { at } from '../../lib/json';
+import type { TeamOverviewModelResponse, TeamOverviewResponse, TeamWork } from '../../lib/types';
 import { hasObservationValue, rawObservationText, statementText } from './values';
 import { readableNarrative } from './readable';
 import type { WorkStateInput } from './types';
@@ -33,6 +36,43 @@ export function readsAsName(value: string): boolean {
   if (/\d{4,}/.test(value)) return false;
   // Short model versions are part of legitimate Agent names.
   return /^[\p{L}][\p{L}\p{M}\p{N} .'-]*$/u.test(value);
+}
+
+/** A name supplied by one task may only label that task, never a member or another row. */
+export function taskOwnerName(task: DerivedTask | null | undefined): string | null {
+  if (!task?.owner) return null;
+  const { id, displayName } = task.owner;
+  const directory = displayName?.trim();
+  const name = directory && directory !== id ? directory : task.id && task.ownerDisplayName?.trim();
+  return name && name !== id && readsAsName(name) ? name : null;
+}
+
+export function groupedOwnerMatches(work: TeamWork | undefined, personId: string): boolean {
+  const owner = at(work, ['observation_summary', 'owner']);
+  if (owner === undefined) return true;
+  const reason = at(owner, ['reason']);
+  if (reason === 'not_recorded' && at(owner, ['value']) === null) return true;
+  return reason == null && at(owner, ['value', 'person_id']) === personId;
+}
+
+/** A second read can rule out a name, but cannot supply a missing one. */
+export function projectOwnerNames(model?: TeamOverviewModelResponse, overview?: TeamOverviewResponse) {
+  const plane = model?.freshness?.authoritative;
+  const viewer = model?.input?.options?.views?.me?.personId;
+  const reader = overview?.identity?.person_id;
+  if (!model || model.ordering === 'incomparable' || plane?.comparison === 'incomparable'
+    || plane?.status === 'stale' || plane?.status === 'failed'
+    || (overview && overview.project !== model.project) || (viewer && reader && viewer !== reader)) {
+    return () => null;
+  }
+  const rows = new Map<string, TeamWork | null>();
+  for (const work of overview?.works ?? []) rows.set(work.key, rows.has(work.key) ? null : work);
+  return (task: DerivedTask | null | undefined): string | null => {
+    if (!task?.id || !task.owner || (task.projectId && task.projectId !== model.project)) return null;
+    const work = rows.get(task.id);
+    if (work === null || !groupedOwnerMatches(work, task.owner.id)) return null;
+    return taskOwnerName(task);
+  };
 }
 
 /**

@@ -12,6 +12,20 @@ describe('read coverage and unknown counts', () => {
     expect(result.coverage.sections.waits.complete).toBe(true);
   });
 
+  it('does not disclose a task-only owner label for an ambiguous task identity', () => {
+    const ownerLabel = { id: 'person-a', displayName: 'Jamie' };
+    const result = deriveOverview(makeInput({
+      tasks: complete([
+        baseTask('duplicate', { ownerLabel }),
+        baseTask('duplicate', { ownerLabel, ownerPersonId: 'person-b' }),
+        baseTask('unique', { ownerLabel }),
+      ]),
+      members: { coverage: 'unread', reason: 'permission-restricted' },
+    }));
+    expect(result.tasks.map(task => task.ownerDisplayName)).toEqual([undefined, undefined, 'Jamie']);
+    expect(result.tasks.every(task => task.owner?.displayName === null)).toBe(true);
+  });
+
   it('does not treat an unread task list as an empty list, even when a caller retained old rows', () => {
     const result = deriveOverview(makeInput({
       tasks: { coverage: 'unread', reason: 'read-failed', items: [baseTask('stale')] },

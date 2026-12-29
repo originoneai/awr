@@ -13,7 +13,7 @@ import type { TaskFocusFacts } from '../components/TaskFocus';
 import { WorkDetailPanel } from '../components/WorkDetailPanel';
 import { deriveTrouble, workLabel } from '../core/observation';
 import { extractFeedbackDimensions } from '../core/observation/feedback-diagnostic';
-import { readsAsName } from '../core/observation/owner';
+import { groupedOwnerMatches, projectOwnerNames, readsAsName } from '../core/observation/owner';
 import { deriveOverview, OVERVIEW_PARTS, type DerivedTask, type DerivedTaskStatus } from '../core/overview';
 import {
   awaitingIntegrationRepair, awaitingProgressReport, pickedUpWithoutProgress, reportPrecedesEvent, waitingAfterRelease,
@@ -670,13 +670,17 @@ export function TaskDetailPage() {
     : t('nav.task');
 
   const ownerRef = derivedTask?.owner;
-  const ownerFallbackName = typeof matchedWork?.owner_person === 'string' && readsAsName(matchedWork.owner_person)
-    ? matchedWork.owner_person.trim()
-    : null;
-  const displayName = ownerRef?.displayName ?? derivedTask?.ownerDisplayName;
-  const ownerName = ownerRef
-    ? (displayName && displayName !== ownerRef.id && readsAsName(displayName) ? displayName : null)
-    : ownerFallbackName;
+  const listedTasks = overviewModel.data?.input?.tasks;
+  const sources = restricted && listedTasks?.coverage !== 'unread'
+    ? listedTasks?.items?.filter(item => item.id === workId) : undefined;
+  const listedId = sources?.length === 1 && sources[0].projectId === project ? sources[0].ownerPersonId : null;
+  const listedName = listedId && !conflict && overview.isSuccess && overviewModel.isSuccess
+    && overviewModel.data.ordering !== 'incomparable' && current?.comparison !== 'incomparable'
+    && overviewSource?.status === 'measured' && groupedOwnerMatches(matchedWork, listedId)
+    && typeof matchedWork?.owner_person === 'string' && matchedWork.owner_person.trim() !== listedId
+    && readsAsName(matchedWork.owner_person) ? matchedWork.owner_person.trim() : null;
+  const ownerName = ownerRef && !overview.isError
+    ? projectOwnerNames(overviewModel.data, overview.data)(derivedTask) : listedName;
   // The list names the last reporter, which may be the person arranging a handoff.
   const responsibility = observation?.responsibility;
   const listedRuntime = asObject(at(matchedWork, ['observation_summary', 'runtime']));

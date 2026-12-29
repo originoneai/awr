@@ -1797,6 +1797,7 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     expect(diagnostic.getAttribute('data-diagnostic-state')).toBe('permission_restricted');
     expect(screen.queryByTestId('feedback-retry-button')).toBeNull();
     expect(screen.queryByTestId('conflict-retry-button')).toBeNull();
+    expect(screen.queryByTestId('task-detail-owner')).toBeNull();
     expect(freshReads()).toEqual([]);
   });
 
@@ -1810,6 +1811,7 @@ describe('TaskDetailPage read-only progress and recovery', () => {
     const { container, queryClient } = renderTaskDetail('/tasks/T-203?scope=P-001');
     const conflictBanner = await screen.findByTestId('task-version-conflict');
     expect(conflictBanner.textContent).toContain('暂时无法确认进展');
+    expect(screen.queryByTestId('task-detail-owner')).toBeNull();
     expect(screen.getByTestId('conflict-last-trusted-at')).toBeTruthy();
     await waitFor(() => expect(freshReads()).toHaveLength(2));
     await waitFor(() => expect(queryClient.isFetching()).toBe(0));

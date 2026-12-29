@@ -3,7 +3,7 @@ import type { CompletionCounts } from '../display/CompletionBar';
 import { awaitingIntegrationRepair, awaitingProgressReport, followUp, pickedUpWithoutProgress, reportPrecedesEvent } from '../../core/overview/execution';
 import { isReviewPhase, latestCurrentReview } from '../../core/overview/review';
 import { groupWorks } from '../../core/observation';
-import { readsAsName } from '../../core/observation/owner';
+import { readsAsName, taskOwnerName } from '../../core/observation/owner';
 import { statementText } from '../../core/observation/values';
 import {
   deriveOverview,
@@ -309,7 +309,7 @@ function rowOwner(task: DerivedTask | undefined, source: OverviewTask | undefine
   const owner = source ? task?.owner : null;
   const useModel = Boolean(source && (modelNewer || missing));
   const ownerId = useModel || reportedOwner === undefined ? owner?.id ?? null : reportedId;
-  const modelName = owner && owner.id === ownerId ? cleanName(owner.displayName) ?? cleanName(task?.ownerDisplayName) : null;
+  const modelName = owner && owner.id === ownerId ? taskOwnerName(task) : null;
   const canReadGrouped = reportedId ? reportedId === ownerId : !useModel && !ownerId && reportedOwner === undefined;
   const groupedName = canReadGrouped
     ? cleanName(at(reportedOwner, ['value', 'display_name'])) ?? cleanName(statementText(work?.owner_person)) : null;

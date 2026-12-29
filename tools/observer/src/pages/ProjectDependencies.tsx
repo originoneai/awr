@@ -29,7 +29,7 @@ import {
 import type { ProjectListModel } from '../components/projects/project-list-model';
 import { ObservationForbidden } from '../components/states';
 import { workbenchAgentName, workbenchDisplayText } from '../components/workbench/model';
-import { readableNarrative, readsAsName, workLabel } from '../core/observation';
+import { projectOwnerNames, readableNarrative, readsAsName, workLabel } from '../core/observation';
 import { containsDiagnosticContent } from '../core/observation/readable';
 import { hasObservationValue } from '../core/observation/values';
 import type { ChainNode, DerivedTask, OverviewPart } from '../core/overview';
@@ -281,10 +281,12 @@ function blockerMeta(blocker: ProjectBlockerItem, t: TFunction, language: string
 function ProjectHandoffsView({
   project,
   tasks,
+  taskOwnerName,
   onOpenTask,
 }: {
   project: string;
   tasks: readonly DerivedTask[];
+  taskOwnerName: (task: DerivedTask) => string | null;
   onOpenTask: (workId: string) => void;
 }) {
   const { t, i18n } = useTranslation();
@@ -332,9 +334,7 @@ function ProjectHandoffsView({
       <span className="project-deps-consumer">
         {safeTitle(task.title, language, t('projectDependencies.detail.taskUnnamed'))}
       </span>,
-      task.owner?.displayName
-        ? safePersonName(task.owner.displayName, language, t('collaboration.nameMissing'))
-        : <span className="project-deps-dim">{t('projectDependencies.detail.ownerUnknown')}</span>,
+      taskOwnerName(task) ?? <span className="project-deps-dim">{t('projectDependencies.detail.ownerUnknown')}</span>,
       task.agentName
         ? safeAgentName(task.agentName, language, t('projectDependencies.handoffs.noAgent'))
         : <span className="project-deps-dim">{t('projectDependencies.handoffs.noAgent')}</span>,
@@ -439,6 +439,9 @@ export function ProjectDependencies({ project }: { project: string }) {
     ? (modelQuery.data as ProjectListModel)
     : undefined;
   const dependenciesData = dependencies.data?.result.data;
+  const taskOwnerName = useMemo(() => projectOwnerNames(
+    modelQuery.isError || overview.isError ? undefined : modelData, overview.data,
+  ), [modelQuery.isError, overview.isError, modelData, overview.data]);
 
   const derived = useMemo(() => deriveProjectDependencies({
     projectKey: project,
@@ -532,6 +535,7 @@ export function ProjectDependencies({ project }: { project: string }) {
           <ProjectHandoffsView
             project={project}
             tasks={derived.derived?.tasks ?? []}
+            taskOwnerName={taskOwnerName}
             onOpenTask={openTask}
           />
         ) : null}
@@ -670,7 +674,7 @@ export function ProjectDependencies({ project }: { project: string }) {
 
     if (node.task) {
       const task = node.task;
-      const owner = task.owner?.displayName ? safePersonName(task.owner.displayName, language, '') : '';
+      const owner = taskOwnerName(task);
       const taskWaits = (derived.derived?.waits ?? []).filter((wait) => wait.task.id === task.id);
       const reviewWait = taskWaits.find((wait) => wait.kind === 'review');
       const depWait = taskWaits.find((wait) => wait.kind === 'dependency');
@@ -910,9 +914,7 @@ export function ProjectDependencies({ project }: { project: string }) {
       const items: RowListItem[] = blocker.behind.items.map((task, idx) => ({
         key: task.id ?? `behind-${idx}`,
         title: safeTitle(task.title, language, t('projectDependencies.detail.taskUnnamed')),
-        meta: task.owner?.displayName
-          ? safePersonName(task.owner.displayName, language, t('projectDependencies.detail.ownerUnknown'))
-          : t('projectDependencies.detail.ownerUnknown'),
+        meta: taskOwnerName(task) ?? t('projectDependencies.detail.ownerUnknown'),
         trailing: <TaskStatusTag status={task.status} live={task.agentActive === true} />,
         onOpen: task.id ? () => openTask(task.id!) : undefined,
       }));
@@ -940,9 +942,7 @@ export function ProjectDependencies({ project }: { project: string }) {
       const items: RowListItem[] = entry.impact.items.map((task, idx) => ({
         key: task.id ?? `impact-${idx}`,
         title: safeTitle(task.title, language, t('projectDependencies.detail.taskUnnamed')),
-        meta: task.owner?.displayName
-          ? safePersonName(task.owner.displayName, language, t('projectDependencies.detail.ownerUnknown'))
-          : t('projectDependencies.detail.ownerUnknown'),
+        meta: taskOwnerName(task) ?? t('projectDependencies.detail.ownerUnknown'),
         trailing: <TaskStatusTag status={task.status} live={task.agentActive === true} />,
         onOpen: task.id ? () => openTask(task.id!) : undefined,
       }));

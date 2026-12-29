@@ -1309,7 +1309,53 @@ test('owner labels require a readable name and a recorded owner on the same task
       work_id: WORK, owner_person: 'Previous owner', summary: { version: 1, owner },
     }, 'portal', STREAM);
     assert.equal(task.ownerLabel, undefined);
+    if (owner.reason === 'unassigned') assert.equal(task.ownerPersonId, null);
+    if (owner.reason === 'permission_restricted') assert.equal(task.ownerPersonId, undefined);
   }
+});
+
+test('a denied owner cannot be recovered from the directory, a legacy name or a grouped row', async (t) => {
+  const { bridge, call } = await modelFixture(t, (query, state) => {
+    if (query.op === 'directory.read') return directoryWithMember();
+    if (query.op !== 'work.list') return;
+    const reply = defaultReply(query, state);
+    const [item] = reply.body.data.items;
+    item.owner_person = 'Former owner';
+    item.summary.owner = {
+      ...field({ person_id: 'directory-person', display_name: 'Hidden name' }),
+      reason: 'permission_restricted',
+    };
+    reply.body.data.items.push(
+      { ...item, work_id: 'W-OLD', definition_state: 'archived' },
+      { key: 'grouped', work_id: 'grouped', title: 'Grouped task', owner_person: 'Former owner', observation_summary: item.summary },
+      {
+        key: 'conflict', work_id: 'conflict', title: 'Conflicting task', observation_summary: item.summary,
+        summary: { ...item.summary, owner: field({ person_id: 'directory-person', display_name: 'Former owner' }) },
+        historical_responsibility: { provenance: 'historical', name: 'Former owner' },
+      },
+    );
+    reply.body.data.total = 4;
+    return reply;
+  });
+  const model = await call();
+  assert.equal(model.input.members.items[0].personId, 'directory-person');
+  assert.equal(model.input.tasks.items.length, 3);
+  for (const task of model.input.tasks.items) {
+    assert.equal(task.ownerPersonId, undefined);
+    assert.equal(task.ownerLabel, undefined);
+  }
+  const overview = await bridge.routes['GET /api/team/overview'](
+    new URL('http://localhost/api/team/overview?project=portal&includeHistorical=1'),
+    null, { headers: { cookie: COOKIE } }, { setHeader() {} },
+  );
+  const rows = [...overview.works, ...overview.historicalWorks];
+  assert.equal(rows.length, 4);
+  for (const row of rows) {
+    assert.equal(row.owner_person, null);
+    assert.equal(row.observation_summary.owner.value, null);
+    assert.equal(row.observation_summary.owner.reason, 'permission_restricted');
+  }
+  assert.doesNotMatch(JSON.stringify(rows), /Former owner|Hidden name|directory-person/);
 });
 
 test('a restricted overview evicts the previous roster without affecting another session', async (t) => {
