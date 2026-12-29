@@ -1175,14 +1175,14 @@ impl ReviewStore {
         let (binding_valid, dependency_links) =
             required_dependencies_covered(&tx, tenant_id, project_id, work_id, scope_id, &contract)
                 .await?;
-        if binding_valid
-            && dependency_policy(&contract)?
-                .1
-                .values()
-                .any(|mode| matches!(mode, awr_team::DependencyAcceptanceMode::CrossWorkstream(_)))
-        {
+        if binding_valid && !dependency_links.is_empty() && contract.get("codec").is_some() {
+            let mut definition = contract.clone();
+            definition
+                .as_object_mut()
+                .ok_or(PgError::SourceDivergence)?
+                .remove("contract_hash");
             let parsed =
-                serde_json::from_value(contract.clone()).map_err(|_| PgError::SourceDivergence)?;
+                serde_json::from_value(definition).map_err(|_| PgError::SourceDivergence)?;
             crate::cross_workstream_adoption::require_execution_inputs(
                 &tx,
                 tenant_id,
