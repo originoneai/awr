@@ -1,4 +1,5 @@
 //! Optional, caller-declared observations; never execution or billing authority.
+use crate::workstream_command::reopen::REOPEN_BOUNDARIES_SQL;
 use crate::{PgError, PgResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -408,9 +409,14 @@ pub(crate) async fn report_rows(
     requested_session: Option<&str>,
     field: &str,
 ) -> PgResult<Vec<Row>> {
-    let column = match field {
-        "progress" => "progress_json",
-        "usage" => "usage_json",
+    // A correction retires the previous attempt's guidance, not measured usage.
+    let (column, boundary, current) = match field {
+        "progress" => (
+            "progress_json",
+            format!("LEFT JOIN ({REOPEN_BOUNDARIES_SQL}) r ON r.work_id=s.work_id"),
+            "AND (r.reopened_at IS NULL OR c.observed_revision>=r.reopened_at)",
+        ),
+        "usage" => ("usage_json", String::new(), ""),
         _ => return Err(invalid()),
     };
     let bindings = json!(
@@ -428,10 +434,11 @@ pub(crate) async fn report_rows(
           ON (s.tenant_id,s.project_id,s.id)=(c.tenant_id,c.project_id,c.session_id)
         JOIN jsonb_to_recordset($4) AS b(work_id text,ownership_version bigint)
           ON b.work_id=s.work_id AND b.ownership_version=s.ownership_version
+        {boundary}
         LEFT JOIN awr_team.actors a ON a.tenant_id=s.tenant_id AND a.id=s.actor_id
         WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.scope_id='main'
           AND s.workstream_id=$3 AND ($5::text IS NULL OR s.id=$5)
-          AND c.{column} IS NOT NULL
+          AND c.{column} IS NOT NULL {current}
         ORDER BY s.work_id,c.observed_revision DESC,c.created_at DESC,c.id DESC"
         ),
         &[&tenant, &project, &stream, &bindings, &requested_session],
@@ -487,7 +494,8 @@ pub(crate) async fn latest_structured_waits_rows(
             .collect::<Vec<_>>()
     );
     tx.query(
-        "SELECT DISTINCT ON (s.work_id)
+        &format!(
+            "SELECT DISTINCT ON (s.work_id)
             c.id,
             c.progress_json->'waits',
             c.contract_hash,
@@ -498,10 +506,13 @@ pub(crate) async fn latest_structured_waits_rows(
           ON (s.tenant_id,s.project_id,s.id)=(c.tenant_id,c.project_id,c.session_id)
         JOIN jsonb_to_recordset($4) AS b(work_id text,ownership_version bigint)
           ON b.work_id=s.work_id AND b.ownership_version=s.ownership_version
+        LEFT JOIN ({REOPEN_BOUNDARIES_SQL}) r ON r.work_id=s.work_id
         WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.scope_id='main'
           AND s.workstream_id=$3
           AND c.progress_json IS NOT NULL
-        ORDER BY s.work_id,c.observed_revision DESC,c.created_at DESC,c.id DESC",
+          AND (r.reopened_at IS NULL OR c.observed_revision>=r.reopened_at)
+        ORDER BY s.work_id,c.observed_revision DESC,c.created_at DESC,c.id DESC"
+        ),
         &[&tenant, &project, &stream, &bindings],
     )
     .await

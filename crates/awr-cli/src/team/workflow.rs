@@ -536,6 +536,10 @@ fn inspect_checkpoint_progress(
                 "The saved checkpoint does not match the current work contract. Review the task and set the next action and open items before publishing.".into()
             ));
         }
+        // Reopening can keep the session and contract while retiring its saved instructions.
+        if session["checkpoint_predates_reopen"] == true {
+            return Ok(version.to_string());
+        }
         if next_action.is_none() {
             let next = session["next_action"]
                 .as_str()
@@ -3019,6 +3023,51 @@ mod tests {
 
         drop(companion);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_inheritance_stops_at_reopen_even_with_the_same_contract() {
+        let response = serde_json::from_str(&prepare_response("W", "50", Some("4"))).unwrap();
+        let prepared = PreparedWork::from_prepare_response(&response, "W", None).unwrap();
+        let mut inspected = json!({"data":{"items":[{
+            "session_id":"S", "state":"active", "session_version":"7",
+            "checkpoint_id":"C", "contract_matches_current":true, "contract_hash":CONTRACT_HASH,
+            "next_action":"Send the invoice", "open_loops":["Verify the address"],
+            "checkpoint_predates_reopen":true
+        }]}});
+
+        for (mut action, mut loops) in [
+            (None, None),
+            (Some("Recalculate the balance".to_owned()), None),
+            (None, Some(Vec::new())),
+        ] {
+            let explicit = (action.clone(), loops.clone());
+            let version =
+                inspect_checkpoint_progress(&prepared, &inspected, "S", &mut action, &mut loops)
+                    .unwrap();
+            assert_eq!(version, "7");
+            assert_eq!((action, loops), explicit);
+        }
+
+        inspected["data"]["items"][0]["contract_matches_current"] = json!(false);
+        assert!(matches!(
+            inspect_checkpoint_progress(&prepared, &inspected, "S", &mut None, &mut None),
+            Err(Error::SourceConflict(_))
+        ));
+
+        inspected["data"]["items"][0]["contract_matches_current"] = json!(true);
+        inspected["data"]["items"][0]["checkpoint_predates_reopen"] = json!(false);
+        let mut legacy = inspected.clone();
+        legacy["data"]["items"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("checkpoint_predates_reopen");
+        for current in [&inspected, &legacy] {
+            let (mut action, mut loops) = (None, None);
+            inspect_checkpoint_progress(&prepared, current, "S", &mut action, &mut loops).unwrap();
+            assert_eq!(action.as_deref(), Some("Send the invoice"));
+            assert_eq!(loops.unwrap(), ["Verify the address"]);
+        }
     }
 
     #[test]

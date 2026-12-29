@@ -3,7 +3,7 @@ use super::observation::health;
 use super::*;
 use std::collections::BTreeMap;
 
-const LIST_PAGE_QUERY: &str = "WITH page AS MATERIALIZED (
+const LIST_PAGE_QUERY: &str = concat!("WITH page AS MATERIALIZED (
         SELECT c.work_id,c.title,c.contract_hash,c.tenant_id,c.project_id,c.scope_id,
           o.workstream_id,o.ownership_version,
           CASE WHEN jsonb_typeof(c.contract_json->'acceptance')='array'
@@ -41,6 +41,7 @@ const LIST_PAGE_QUERY: &str = "WITH page AS MATERIALIZED (
         )), FALSE) AS personal_verified_ev
         FROM page c
         LEFT JOIN awr_team.work_runtime r USING(tenant_id,project_id,scope_id,work_id)
+        LEFT JOIN (", crate::workstream_command::reopen::reopen_boundaries_sql!("$2"), ") boundary ON boundary.work_id=c.work_id
         LEFT JOIN awr_team.completion_receipts cr
           ON cr.tenant_id=c.tenant_id AND cr.project_id=c.project_id
          AND cr.scope_id=c.scope_id AND cr.work_id=c.work_id
@@ -54,6 +55,7 @@ const LIST_PAGE_QUERY: &str = "WITH page AS MATERIALIZED (
           SELECT s.id,s.client_info_json,s.state AS session_state,(extract(epoch FROM cp.created_at)*1000)::bigint AS last_checkpoint_at_unix_ms FROM awr_team.sessions s
           LEFT JOIN awr_team.checkpoints cp
             ON (cp.tenant_id,cp.project_id,cp.session_id,cp.id)=(s.tenant_id,s.project_id,s.id,s.latest_checkpoint_id)
+            AND (boundary.reopened_at IS NULL OR cp.observed_revision>=boundary.reopened_at)
           WHERE s.tenant_id=c.tenant_id AND s.project_id=c.project_id AND s.scope_id=c.scope_id
             AND s.work_id=c.work_id AND s.workstream_id=c.workstream_id AND s.ownership_version=c.ownership_version
           ORDER BY EXISTS(SELECT 1 FROM awr_team.claims cl
@@ -62,7 +64,7 @@ const LIST_PAGE_QUERY: &str = "WITH page AS MATERIALIZED (
               AND cl.coordinator_epoch=$8 AND cl.state='active' AND cl.expires_at>clock_timestamp()) DESC,
             (s.state='active') DESC,cp.created_at DESC NULLS LAST,s.id DESC LIMIT 1
         ) s ON true
-        ORDER BY c.work_id";
+        ORDER BY c.work_id");
 
 /// Metadata linking a retired work item to its governing decision and optional
 /// replacement work item.

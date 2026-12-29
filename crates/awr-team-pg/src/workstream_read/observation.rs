@@ -100,19 +100,21 @@ pub(super) async fn read_for_prepare(
         .await?
         .remove(work)
         .unwrap_or(Value::Null);
-    let session = tx.query_opt("SELECT s.id,s.actor_id,a.display_name,s.client_id,s.state,c.id,
+    let boundary = crate::workstream_command::reopen::LAST_REOPEN_SQL;
+    let session = tx.query_opt(&format!("SELECT s.id,s.actor_id,a.display_name,s.client_id,s.state,c.id,
           c.contract_hash,c.next_action,c.open_loops_json,(extract(epoch FROM c.created_at)*1000)::bigint,
           s.session_version
         FROM awr_team.sessions s LEFT JOIN awr_team.actors a ON a.tenant_id=s.tenant_id AND a.id=s.actor_id
         LEFT JOIN awr_team.checkpoints c ON c.tenant_id=s.tenant_id AND c.project_id=s.project_id
           AND c.session_id=s.id AND c.id=s.latest_checkpoint_id
+          AND c.observed_revision>=COALESCE(({boundary}),0)
         WHERE s.tenant_id=$1 AND s.project_id=$2 AND s.scope_id='main' AND s.work_id=$3
           AND s.workstream_id=$4 AND s.ownership_version=$5 AND ($6::text IS NULL OR s.id=$6)
         ORDER BY EXISTS(SELECT 1 FROM awr_team.claims cl WHERE cl.tenant_id=s.tenant_id AND cl.project_id=s.project_id
           AND cl.session_id=s.id AND cl.work_id=s.work_id AND cl.scope_id=s.scope_id AND cl.workstream_id=s.workstream_id
           AND cl.ownership_version=s.ownership_version AND cl.coordinator_epoch=$7 AND cl.state='active'
           AND cl.expires_at>clock_timestamp()) DESC, (s.state='active') DESC,
-          c.created_at DESC NULLS LAST, s.id DESC LIMIT 1",
+          c.created_at DESC NULLS LAST, s.id DESC LIMIT 1"),
         &[&tenant,&project,&work,&stream,&ownership,&requested_session,&auth.epoch]).await?;
     let mut selected_session_id = None;
     let mut selected_session_version = None;
@@ -172,7 +174,6 @@ pub(super) async fn read_for_prepare(
         };
         // A correction can resume in the original session. Keep the prior run
         // available for inspection without treating it as the next execution.
-        let boundary = crate::workstream_command::reopen::LAST_REOPEN_SQL;
         if let Some(e) = tx.query_opt(&format!(
             "SELECT x.id, EXISTS (
                 SELECT 1 FROM awr_team.events e

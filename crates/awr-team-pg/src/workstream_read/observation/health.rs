@@ -2,6 +2,7 @@
 //! connectivity probe. These intervals trigger inspection only, never a write.
 use super::*;
 use crate::feedback::STALE_AFTER_MS;
+use crate::workstream_command::reopen::REOPEN_BOUNDARIES_SQL;
 use std::collections::BTreeMap;
 
 // Allow two full feedback windows before asking about missing progress.
@@ -157,20 +158,22 @@ pub(in crate::workstream_read) async fn read(
     // Compare reports in commit order. Repeated reports, empty checkpoints,
     // usage, lease renewals and changes to wait metadata do not reset progress.
     let rows = tx.query(
-        "WITH selected AS MATERIALIZED (
+        &format!("WITH selected AS MATERIALIZED (
           SELECT b.work_id,b.contract_hash,s.id AS session_id,s.actor_id,s.client_id,s.state AS session_state,
-            cp.created_at AS checkpoint_at,r.state AS runtime,r.recovery_blocked,
+            cp.created_at AS checkpoint_at,r.state AS runtime,r.recovery_blocked,boundary.reopened_at,
             cl.id AS claim_id,cl.acquired_at,
             cl.expires_at>statement_timestamp() AND cl.coordinator_epoch IS NOT DISTINCT FROM $5
               AND cl.fence=r.last_fence AS lease_live,
             x.id AS execution_id,x.state AS execution_state
           FROM jsonb_to_recordset($4) b(work_id text,session_id text,contract_hash text,ownership_version bigint)
+          LEFT JOIN ({REOPEN_BOUNDARIES_SQL}) boundary ON boundary.work_id=b.work_id
           LEFT JOIN awr_team.work_runtime r ON r.tenant_id=$1 AND r.project_id=$2
             AND r.scope_id='main' AND r.work_id=b.work_id
           LEFT JOIN awr_team.sessions s ON s.tenant_id=$1 AND s.project_id=$2 AND s.scope_id='main'
             AND s.work_id=b.work_id AND s.workstream_id=$3 AND s.ownership_version=b.ownership_version AND s.id=b.session_id
           LEFT JOIN awr_team.checkpoints cp ON cp.tenant_id=$1 AND cp.project_id=$2
             AND cp.session_id=s.id AND cp.id=s.latest_checkpoint_id
+            AND (boundary.reopened_at IS NULL OR cp.observed_revision>=boundary.reopened_at)
           LEFT JOIN awr_team.claims cl ON cl.tenant_id=$1 AND cl.project_id=$2 AND cl.scope_id='main'
             AND cl.work_id=b.work_id AND cl.workstream_id=$3 AND cl.ownership_version=b.ownership_version
             AND cl.session_id=s.id AND cl.actor_id=s.actor_id AND cl.state='active'
@@ -190,6 +193,7 @@ pub(in crate::workstream_read) async fn read(
             AND c.session_id=s.session_id AND c.contract_hash=s.contract_hash
             AND (s.acquired_at IS NULL OR c.created_at>=s.acquired_at)
           WHERE c.progress_json IS NOT NULL
+            AND (s.reopened_at IS NULL OR c.observed_revision>=s.reopened_at)
         ), changes AS (
           SELECT work_id,id,observed_revision,created_at,waits,blocker,
             content IS DISTINCT FROM lag(content) OVER w AS changed,
@@ -231,7 +235,7 @@ pub(in crate::workstream_read) async fn read(
         LEFT JOIN (SELECT DISTINCT ON (work_id) work_id,created_at FROM changes WHERE changed
           ORDER BY work_id,observed_revision DESC,created_at DESC,id DESC) progress ON progress.work_id=s.work_id
         LEFT JOIN (SELECT DISTINCT ON (work_id) work_id,created_at FROM changes WHERE wait_changed
-          ORDER BY work_id,observed_revision DESC,created_at DESC,id DESC) blocked ON blocked.work_id=s.work_id",
+          ORDER BY work_id,observed_revision DESC,created_at DESC,id DESC) blocked ON blocked.work_id=s.work_id"),
         &[&tenant,&project,&stream,&json!(scopes),&auth.epoch]).await?;
     Ok(rows
         .into_iter()

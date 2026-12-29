@@ -25,6 +25,28 @@ impl Request {
     }
 }
 
+// The batched equivalent of LAST_REOPEN_SQL. A consumer can be in a different
+// stream, so match events by project and join the result to authorized work only.
+// Checkpoints store the project revision *before* their write. The first one
+// after a reopen can therefore have observed_revision == reopened_at.
+macro_rules! reopen_boundaries_sql {
+    ($projects:literal) => {
+        concat!("
+    SELECT e.project_id, affected.work_id, max(e.project_revision) AS reopened_at
+    FROM awr_team.events e
+    CROSS JOIN LATERAL (
+        SELECT e.work_id
+        UNION ALL
+        SELECT item->>'work_id' FROM jsonb_array_elements(e.payload_json->'reopened_consumers') item
+    ) affected
+    WHERE e.tenant_id=$1 AND e.event_type='delivery.reopen' AND e.project_id=", $projects, "
+    GROUP BY e.project_id, affected.work_id")
+    };
+}
+pub(crate) use reopen_boundaries_sql;
+
+pub(crate) const REOPEN_BOUNDARIES_SQL: &str = reopen_boundaries_sql!("$2");
+
 pub(crate) const LAST_REOPEN_SQL: &str = "SELECT max(project_revision) FROM awr_team.events
          WHERE tenant_id=$1 AND project_id=$2 AND event_type='delivery.reopen'
            AND (work_id=$3 OR payload_json->'reopened_consumers' @>

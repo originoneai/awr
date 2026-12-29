@@ -101,7 +101,7 @@ WHERE c.tenant_id=$1 AND c.id=$2 AND c.secret_hash=$3
 /// state, `sel` selected completion id, `p` latest progress phase, `dep` the
 /// current dependency-wait run start, `cmp` the selected completion's
 /// independence basis, `wd` open-decision start, `wr` open-review start.
-const FACTS_QUERY: &str = "WITH scope AS (
+const FACTS_QUERY: &str = concat!("WITH scope AS (
     SELECT project_id,snapshot_id FROM jsonb_to_recordset($2) AS s(project_id text,snapshot_id text)
 ),
 works AS (
@@ -131,6 +131,9 @@ ordered_checkpoints AS (
       AND s.workstream_id=o.workstream_id AND s.ownership_version=o.ownership_version
     JOIN awr_team.checkpoints cp ON cp.tenant_id=s.tenant_id AND cp.project_id=s.project_id
       AND cp.session_id=s.id AND cp.progress_json IS NOT NULL
+    LEFT JOIN (", crate::workstream_command::reopen::reopen_boundaries_sql!("ANY($3)"), ") boundary
+      ON boundary.project_id=o.project_id AND boundary.work_id=o.work_id
+    WHERE boundary.reopened_at IS NULL OR cp.observed_revision>=boundary.reopened_at
 ),
 latest_phase AS (
     SELECT project_id,work_id,phase FROM ordered_checkpoints WHERE recency=1
@@ -301,7 +304,7 @@ SELECT sc.project_id,
         LEFT JOIN usage_session_counters usc ON usc.project_id=usb.project_id AND usc.session_id=usb.session_id
         LEFT JOIN usage_actor_people uap ON uap.project_id=usb.project_id AND uap.actor_id=usb.actor_id
         WHERE usb.project_id=sc.project_id)
-FROM scope sc";
+FROM scope sc");
 
 /// One member project as resolved by the admission statement.
 struct ProjectAdmission {

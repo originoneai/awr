@@ -869,6 +869,45 @@ impl ThreeStreamFixture {
         self.reads.query(TENANT, PROJECT, token, q).await.unwrap()["data"]["items"][0].clone()
     }
 
+    async fn record_delivery_wait(&self, token: &str, work: &str, recipient: &str) -> Value {
+        let session = self
+            .start_session(token, work, &format!("{work}-follow-up"))
+            .await;
+        let mut q = query("work.prepare");
+        q.work_id = Some(work.into());
+        q.session_id = Some(session.clone());
+        let prepared = self.reads.query(TENANT, PROJECT, token, q).await.unwrap();
+        let args = json!({
+            "session_id":session,
+            "expected_session_version":self.session_version(token, &session).await,
+            "context_hash":prepared["data"]["context_hash"],
+            "next_action":format!("Confirm receipt with {recipient}."),
+            "open_loops":[],
+            "progress":{
+                "phase":"delivered","summary":format!("Sent the approved package to {recipient}."),
+                "waits":[{
+                    "waiting_on":{"kind":"group","name":recipient},
+                    "what":"Delivery acknowledgement","since_unix_ms":1_748_736_000_000_i64,
+                    "release_condition":"The recipient confirms delivery.",
+                }],
+            },
+        });
+        self.exec_ok(
+            token,
+            work,
+            &format!("{work}-record-delivery"),
+            "session.checkpoint",
+            args,
+        )
+        .await
+    }
+
+    async fn snapshot_observation(&self, token: &str, work: &str) -> Value {
+        let mut q = query("work.snapshot");
+        q.work_id = Some(work.into());
+        self.reads.query(TENANT, PROJECT, token, q).await.unwrap()["data"]["observation"].take()
+    }
+
     async fn delivery(&self, work_id: &str) -> Value {
         let mut q = query("delivery.inspect");
         q.work_id = Some(work_id.into());
@@ -1216,6 +1255,24 @@ async fn same_contract_upstream_selection_change_reopens_current_preserves_fixed
     let (pub_session, v1_receipt, export_current, export_fixed) =
         Box::pin(f.complete_v1_baseline()).await;
 
+    let current_report = f
+        .record_delivery_wait(CONSUMER_TOKEN, "consumer-current", "Analytics")
+        .await;
+    let fixed_report = f
+        .record_delivery_wait(CONSUMER_TOKEN, "consumer-fixed", "Accounting")
+        .await;
+    let independent_report = f
+        .record_delivery_wait(INDEPENDENT_TOKEN, "independent-c", "Operations")
+        .await;
+    let delivered = f
+        .snapshot_observation(CONSUMER_TOKEN, "consumer-current")
+        .await;
+    assert_eq!(
+        delivered["progress"]["checkpoint_id"],
+        current_report["checkpoint_id"]
+    );
+    assert_eq!(delivered["structured_waits"]["status"], "provided");
+
     // Model a persisted binding to the consumer's selected V1 disclosure.
     f.admin
         .execute(
@@ -1317,6 +1374,58 @@ async fn same_contract_upstream_selection_change_reopens_current_preserves_fixed
     assert_eq!(withdrawn["binding"]["hash"], baseline["binding"]["hash"]);
     f.assert_awaiting_new_execution("provider-a").await;
     f.assert_awaiting_new_execution("consumer-current").await;
+
+    // Only the consumer following the withdrawn version loses its current report.
+    let reopened_view = f
+        .snapshot_observation(CONSUMER_TOKEN, "consumer-current")
+        .await;
+    assert_eq!(reopened_view["progress"], Value::Null);
+    assert_eq!(reopened_view["checkpoint"], Value::Null);
+    assert_eq!(reopened_view["structured_waits"]["status"], "not_provided");
+    // The dependency itself still blocks adoption. Its wait must not inherit
+    // the previous delivery's acknowledgement request or its timer.
+    assert_eq!(reopened_view["dependencies_ready_advisory"], false);
+    let health = &reopened_view["execution_health"];
+    assert_eq!(health["state"], "waiting");
+    assert_eq!(health["reason"], "dependency");
+    assert_eq!(health["wait_since_unix_ms"], Value::Null);
+    assert_eq!(health["last_progress_at_unix_ms"], Value::Null);
+    for (token, work, report) in [
+        (CONSUMER_TOKEN, "consumer-fixed", &fixed_report),
+        (INDEPENDENT_TOKEN, "independent-c", &independent_report),
+    ] {
+        let unchanged = f.snapshot_observation(token, work).await;
+        assert_eq!(
+            unchanged["progress"]["checkpoint_id"],
+            report["checkpoint_id"]
+        );
+        assert_eq!(unchanged["progress"]["phase"], "delivered");
+        assert_eq!(
+            unchanged["structured_waits"]["checkpoint_id"],
+            report["checkpoint_id"]
+        );
+        assert_eq!(unchanged["structured_waits"]["status"], "provided");
+    }
+    let graph = f
+        .reads
+        .query(TENANT, PROJECT, CONSUMER_TOKEN, query("work.graph"))
+        .await
+        .unwrap();
+    let waits = |work: &str| {
+        let node = graph["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["work_id"] == work)
+            .unwrap();
+        &node["structured_waits"]
+    };
+    assert_eq!(waits("consumer-current")["status"], "not_provided");
+    assert_eq!(waits("consumer-current")["items"], Value::Null);
+    assert_eq!(
+        waits("consumer-fixed")["checkpoint_id"],
+        fixed_report["checkpoint_id"]
+    );
     assert_eq!(
         withdrawn["invalidations"],
         baseline["invalidations"].as_i64().unwrap() + 1
