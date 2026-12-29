@@ -17,7 +17,7 @@ import { goalEffortText, goalProgressText, type GoalEffort, type GoalProgress } 
 import { historicalState } from '../core/overview/execution';
 import { ObservationForbidden, PartialFailure } from '../components/states';
 import { documentTitle, readableNarrative, workLabel } from '../core/observation';
-import { readsAsName } from '../core/observation/owner';
+import { projectOwnerNames, readsAsName } from '../core/observation/owner';
 import { hasObservationValue } from '../core/observation/values';
 import { deriveOverview, type DerivedTask, type DerivedTaskStatus, type DerivedWait } from '../core/overview';
 import { humanText } from '../i18n/human-language';
@@ -694,6 +694,7 @@ function GoalDetailContent({
     return a.originalIndex - b.originalIndex;
   });
 
+  const taskOwnerName = projectOwnerNames(overviewQuery.data);
   const taskRows: DataTableRow[] = sortedTasks.map(({ item, derivedTask, derivedStatus, wait }, index) => {
     const title = workLabel(item.title, {
       language,
@@ -701,9 +702,7 @@ function GoalDetailContent({
       fallback: t('goalDetail.unnamedTask'),
     }).text;
     const href = taskPath(project, item.work_id);
-    const ownerName = derivedTask?.owner?.displayName && readsAsName(derivedTask.owner.displayName)
-      ? derivedTask.owner.displayName
-      : null;
+    const ownerName = taskOwnerName(derivedTask);
     const waitNote = wait ? formatTaskWaitSummary(wait, language, t) : null;
     const redundantReview = derivedStatus === 'review' && waitNote === t('goalDetail.waitKinds.review');
     const outcome = item.outcome;

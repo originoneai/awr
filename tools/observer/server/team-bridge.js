@@ -1760,10 +1760,32 @@ function isHistoricalWork(item) {
     .some((state) => ['archived', 'retired', 'cancelled', 'canceled'].includes(state));
 }
 
+// A withheld owner must not be reconstructed by joining a residual id to the directory.
+function workListSummary(item) {
+  const grouped = item?.key ? item.observation_summary : null;
+  const summary = item?.summary?.version === 1 ? item.summary : grouped;
+  if (summary?.version !== 1) return null;
+  const owner = summary.owner;
+  if (grouped && item.summary) {
+    const other = grouped.owner;
+    if (item.summary.version !== 1 || grouped.version !== 1 || owner?.reason !== other?.reason
+      || owner?.value?.person_id !== other?.value?.person_id
+      || owner?.value?.display_name !== other?.value?.display_name) {
+      const denied = [owner, other].some((field) => field?.reason === 'permission_restricted');
+      return { ...summary, owner: { value: null, reason: denied ? 'permission_restricted' : null, as_of_unix_ms: null } };
+    }
+  }
+  if (owner?.value == null) return summary;
+  const personId = owner.value.person_id;
+  if (owner.reason == null && isBoundedId(personId) && personId.trim()) return summary;
+  // A contradictory value is not evidence of an unassignment or a missing record.
+  const reason = ['unassigned', 'not_recorded'].includes(owner.reason) ? null : owner.reason;
+  return { ...summary, owner: { ...owner, value: null, reason } };
+}
+
 function overviewHistoricalWorkFromList(item, workstreamId) {
-  const summary = item?.summary?.version === 1 ? item.summary : null;
-  const owner = asObject(summary?.owner);
-  const ownerValue = owner && typeof owner.value === 'object' && owner.value !== null ? owner.value : null;
+  const summary = workListSummary(item);
+  const ownerValue = summary?.owner?.value;
   const runtimeState = typeof summary?.runtime?.value === 'string'
     ? summary.runtime.value
     : (typeof item?.status === 'string' ? item.status : null);
@@ -1781,7 +1803,7 @@ function overviewHistoricalWorkFromList(item, workstreamId) {
     ownerPersonId: typeof ownerValue?.person_id === 'string' ? ownerValue.person_id : null,
     ownerName: typeof ownerValue?.display_name === 'string' && ownerValue.display_name.trim()
       ? ownerValue.display_name.trim()
-      : (typeof item?.owner_person === 'string' && item.owner_person.trim() ? item.owner_person.trim() : null),
+      : (!summary && typeof item?.owner_person === 'string' && item.owner_person.trim() ? item.owner_person.trim() : null),
   };
 }
 
@@ -1802,16 +1824,15 @@ function overviewTaskFromList(item, project, workstreamId, namedMembers) {
     task.workstreamId = workstreamId;
     copyOverviewField(task, 'contractHash', item, 'contract_hash');
   }
-  const summary = item?.summary?.version === 1 ? item.summary : null;
+  const summary = workListSummary(item);
   if (!summary) return task;
 
-  const owner = asObject(summary.owner);
+  const owner = summary.owner;
   if (hasField(owner, 'value')) {
     if (owner.value != null && typeof owner.value === 'object') {
       copyOverviewField(task, 'ownerPersonId', owner.value, 'person_id');
       const name = typeof owner.value.display_name === 'string' ? owner.value.display_name.trim() : '';
-      if (owner.reason == null && isBoundedId(task.id) && isBoundedId(task.ownerPersonId)
-        && task.ownerPersonId.trim() && name && name !== task.ownerPersonId && !namedMembers?.has(task.ownerPersonId)) {
+      if (isBoundedId(task.id) && name && name !== task.ownerPersonId && !namedMembers?.has(task.ownerPersonId)) {
         task.ownerLabel = { id: task.ownerPersonId, displayName: name };
       }
     } else if (owner.value === null && owner.reason === 'unassigned') {
@@ -3043,9 +3064,19 @@ function createTeamBridge(opts) {
     const items = (data && data.items) || (data && data.works) || [];
     if (!Array.isArray(items)) return [];
     return items.map((item) => {
-      if (item && item.key) return item;
+      const summary = workListSummary(item);
+      if (item?.key) {
+        if (!summary) return item;
+        const { historical_responsibility, ...row } = item;
+        return {
+          ...row, owner_person: summary.owner?.value?.display_name ?? null,
+          ...(summary.owner?.reason === 'not_recorded' && historical_responsibility?.provenance === 'historical'
+            ? { historical_responsibility } : {}),
+          ...(item.summary ? { summary } : {}),
+          observation_summary: { ...(item.observation_summary ?? summary), owner: summary.owner },
+        };
+      }
       const key = (item && (item.external_key || item.work_id || item.id)) || 'unknown';
-      const summary = item?.summary?.version === 1 ? item.summary : null;
       const reported = summary?.report?.value;
       const outcome = summary?.outcome?.value;
       const blocker = summary?.blocker?.value;

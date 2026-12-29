@@ -45,7 +45,7 @@ import {
   workLabel,
   type OperationEvent,
 } from '../core/observation';
-import { readsAsName } from '../core/observation/owner';
+import { projectOwnerNames, readsAsName } from '../core/observation/owner';
 import type { DerivedTask, OverviewPart } from '../core/overview';
 import { humanText } from '../i18n/human-language';
 import { buildInboxModel, isUsableInboxModel } from '../lib/inbox-model';
@@ -246,6 +246,9 @@ export function ProjectOverview({ project }: { project: string }) {
     [rawModelData, periodUpdatesQuery.data],
   );
   const nowUnixMs = referenceNowUnixMs(readClockOffsetUnixMs(modelData));
+  const taskOwnerName = useMemo(() => projectOwnerNames(
+    modelQuery.isError || overview.isError ? undefined : modelData, overview.data,
+  ), [modelQuery.isError, overview.isError, modelData, overview.data]);
 
   const derived = useMemo(() => deriveProjectOverview({
     projectKey: project,
@@ -736,7 +739,7 @@ export function ProjectOverview({ project }: { project: string }) {
       const listItems: RowListItem[] = tasks.map((task, idx) => ({
         key: task.id ?? `${activeDetail}-${idx}`,
         title: fullTaskTitle(overviewWorkTitleById.get(task.id ?? '') ?? task.title, language, t('projectOverview.taskUnnamed')),
-        meta: task.owner?.displayName && readsAsName(task.owner.displayName) ? task.owner.displayName : undefined,
+        meta: taskOwnerName(task) ?? undefined,
         trailing: <TaskStatusTag status={task.status} />,
         onOpen: task.id ? () => openTask(task) : undefined,
       }));
@@ -960,23 +963,24 @@ export function ProjectOverview({ project }: { project: string }) {
                 <span className="project-rail-count">{feedback.length}</span>
               </div>
             ) : null}
-            {railFeedback.map(task => (
-              <button
-                key={task.id}
-                type="button"
-                className="project-answer-card"
-                data-testid="project-feedback-item"
-                onClick={() => openTask(task)}
-              >
-                <span className="project-answer-title">
-                  {fullTaskTitle(task.title, language, t('projectOverview.taskUnnamed'))}
-                </span>
-                {task.owner?.displayName && readsAsName(task.owner.displayName) ? (
-                  <span className="project-answer-age">{task.owner.displayName}</span>
-                ) : null}
-                <DisplayIcon icon={ArrowRightIcon} />
-              </button>
-            ))}
+            {railFeedback.map(task => {
+              const owner = taskOwnerName(task);
+              return (
+                <button
+                  key={task.id}
+                  type="button"
+                  className="project-answer-card"
+                  data-testid="project-feedback-item"
+                  onClick={() => openTask(task)}
+                >
+                  <span className="project-answer-title">
+                    {fullTaskTitle(task.title, language, t('projectOverview.taskUnnamed'))}
+                  </span>
+                  {owner ? <span className="project-answer-age">{owner}</span> : null}
+                  <DisplayIcon icon={ArrowRightIcon} />
+                </button>
+              );
+            })}
             {feedback.length > WAITING_ANSWERS_LIMIT ? (
               <button type="button" className="project-link-btn" aria-expanded={allFeedback}
                 onClick={() => setAllFeedback(value => !value)}>

@@ -5,6 +5,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import i18n from './i18n';
 import { defaultVisibleText, findForbiddenVisibleText, findHumanLanguageViolations } from './lib/human-language-guard';
 import { revokeObservationReads } from './lib/queries';
+import { projectOwnerNames } from './core/observation';
+import { deriveOverview } from './core/overview';
+import type { TeamOverviewResponse } from './lib/types';
 import type { ProjectListModel } from './components/projects/project-list-model';
 import { emptyOverviewModelResponse } from './test-fixtures/overview-model';
 import { realShapedOverview } from './test-fixtures/real-shaped';
@@ -39,7 +42,7 @@ function makeProjects() {
   };
 }
 
-function makeOverview() {
+function makeOverview(): TeamOverviewResponse {
   return {
     ok: true,
     project: 'demo',
@@ -842,6 +845,53 @@ describe('ProjectDependencies (AWR-PPO-043)', () => {
 
     await user.click(screen.getByTestId('project-deps-view-overview'));
     await waitFor(() => expect(screen.getByTestId('project-deps-chains')).toBeTruthy());
+  });
+
+  it('hides a retained name on incompatible reads and restores it only for the same owner', () => {
+    const model = makeRichModel();
+    const overview = makeOverview();
+    const row = overview.works.find(work => work.key === 'T-103')!;
+    model.input.members = { coverage: 'unread', reason: 'permission-restricted' };
+    model.input.tasks.items!.find(task => task.id === 'T-103')!.ownerLabel = { id: 'M-002', displayName: '沈晴' };
+    const task = deriveOverview(model.input).tasks.find(item => item.id === row.key)!;
+    expect(projectOwnerNames({ ...model, ordering: 'incomparable' })(task)).toBeNull();
+    model.freshness.authoritative.status = 'stale';
+    expect(projectOwnerNames(model)(task)).toBeNull();
+    model.freshness.authoritative.status = 'not_measured';
+    for (const owner of [
+      { reason: 'permission_restricted', value: null },
+      { reason: 'unassigned', value: null },
+      { value: { person_id: 'M-004' } },
+    ]) {
+      Object.assign(row, { observation_summary: { owner } });
+      expect(projectOwnerNames(model, overview)(task)).toBeNull();
+    }
+    Object.assign(row, { observation_summary: { owner: { value: { person_id: 'M-002' } } } });
+    expect(projectOwnerNames(model, overview)(task)).toBe('沈晴');
+  });
+
+  it.each(['zh-CN', 'en-US'] as const)('limits task owner names to the authorized handoff table row in %s', async (language) => {
+    await i18n.changeLanguage(language);
+    const model = makeRichModel();
+    model.input.members = { coverage: 'unread', reason: 'permission-restricted' };
+    model.coverage.members = { status: 'unread', reason: 'permission-restricted', missing: [] };
+    const task = (id: string) => model.input.tasks.items!.find((item) => item.id === id)!;
+    task('T-103').ownerLabel = { id: 'M-002', displayName: '沈晴' };
+    task('T-105').ownerLabel = { id: 'M-004', displayName: 'Former owner' };
+    task('T-109').ownerLabel = { id: 'M-003', displayName: 'member_private_42' };
+    stubDepsFetch({ model: json(model) });
+    renderApp('/projects/demo?tab=deps&view=handoffs');
+    const handoffs = within(await screen.findByTestId('project-deps-handoffs'));
+    const table = (await handoffs.findByText('空状态检查')).closest('table')!;
+    const cells = (title: string) => within(table).getByText(title).closest('tr')!.cells;
+    const unknown = i18n.t('projectDependencies.detail.ownerUnknown');
+    const sameOwner = cells('空状态检查');
+    expect(sameOwner[1].textContent).toBe(unknown);
+    expect(sameOwner[2].textContent).toBe('Codex');
+    expect(cells('登录异常处理')[1].textContent).toBe(unknown);
+    expect(cells('提交失败的错误码表')[1].textContent).not.toMatch(/member_private_42|Codex/);
+    expect(table.textContent).not.toMatch(/Former owner|member_private_42/);
+    expect(cells('订单页面联调')[1].textContent).toBe('沈晴');
   });
 
   it.each(['zh-CN', 'en-US'] as const)('renders all 7 states cleanly in %s (loading, empty, data, failed, partial, revoked, unknown)', async (language) => {

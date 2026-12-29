@@ -168,12 +168,14 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
   const taskIdSet = new Set(taskIds.filter((value): value is string => value != null));
   const taskStructuralIssues: CoverageIssue[] = [...partIssues.tasks];
   const taskIndexById = new Map<string, number>();
+  const duplicateTaskIds = new Set<string>();
   for (const [index, taskId] of taskIds.entries()) {
     if (taskId == null) {
       const value = issue('tasks', 'task-id-unknown', index);
       taskStructuralIssues.push(value);
       partIssues.tasks.push(value);
     } else if (taskIndexById.has(taskId)) {
+      duplicateTaskIds.add(taskId);
       const value = issue('tasks', 'duplicate-task-id', index, taskId);
       taskStructuralIssues.push(value);
       partIssues.tasks.push(value);
@@ -503,7 +505,7 @@ export function deriveOverview(input: OverviewInput): OverviewDerivation {
     const taskId = taskIds[index];
     const derived = deriveStatus(task, taskId);
     const owner = person(task.ownerPersonId);
-    const label = taskId && owner && task.ownerLabel?.id === owner.id
+    const label = taskId && !duplicateTaskIds.has(taskId) && owner && task.ownerLabel?.id === owner.id
       ? text(task.ownerLabel.displayName)?.trim() : null;
     return {
       id: taskId,
