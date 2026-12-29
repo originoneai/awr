@@ -142,28 +142,36 @@ async fn configured_source_worker_confirms_actual_acceptance_without_repository_
         )
         .await
         .unwrap();
+        let source_monitor = runtime.source_monitor();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let count: i64 =
-                f.f.admin
-                    .query_one(
-                        "SELECT count(*) FROM awr_team.delivery_sync_intents
-                     WHERE state='succeeded' AND origin='domain_acceptance'",
-                        &[],
-                    )
-                    .await
-                    .unwrap()
-                    .get(0);
-            if count == 2 {
+            // A commit is visible to this connection before the worker necessarily
+            // sees the reply. Shutdown cancels in-flight work, so wait for both the
+            // durable queue and this worker's observation before requesting it.
+            let progress = f
+                .f
+                .admin
+                .query_one(
+                    "SELECT count(*) FILTER (WHERE state = 'succeeded') AS succeeded,
+                            count(*) FILTER (WHERE state <> 'succeeded'
+                                AND NOT (origin = 'adapter_observation' AND state = 'superseded')) AS unsettled
+                       FROM awr_team.delivery_sync_intents",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let succeeded: i64 = progress.get("succeeded");
+            let unsettled: i64 = progress.get("unsettled");
+            let synchronized = source_monitor.snapshots()[0].synchronized as i64;
+            if unsettled == 0 && synchronized == succeeded {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "Configured source worker did not confirm the real receipt"
+                "Source worker did not settle: {unsettled} outstanding, {succeeded} succeeded, {synchronized} observed"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let source_monitor = runtime.source_monitor();
         let git_monitor = runtime.git_monitor();
         let github_monitor = runtime.github_monitor();
         runtime.shutdown().await;
@@ -178,14 +186,15 @@ async fn configured_source_worker_confirms_actual_acceptance_without_repository_
                 .unwrap()
                 .get(0);
         let rows = f.queue().await;
-        assert!(
-            rows["intents"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|i| i["origin"] == "domain_acceptance"
-                    && i["completion_receipt_id"] == completed["receipt_id"])
-        );
+        let acceptance = rows["intents"].as_array().unwrap();
+        assert_eq!(acceptance.len(), 2);
+        for kind in ["refresh", "source"] {
+            assert!(acceptance.iter().any(|intent| {
+                intent["kind"] == kind
+                    && intent["state"] == "succeeded"
+                    && intent["completion_receipt_id"] == completed["receipt_id"]
+            }));
+        }
         assert!(git_monitor.snapshots().is_empty());
         assert!(github_monitor.snapshots().is_empty());
         let snapshots = source_monitor.snapshots();
