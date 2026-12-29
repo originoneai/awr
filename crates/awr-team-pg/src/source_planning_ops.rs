@@ -1687,9 +1687,18 @@ impl SourceStore {
                    ON c.tenant_id=a.tenant_id AND c.project_id=a.project_id AND c.id=a.candidate_id
                  WHERE a.tenant_id=$1 AND a.project_id=$2 AND a.candidate_id=$3
                    AND a.candidate_digest=$4 AND c.state='approved'
+                   AND c.candidate_digest=a.candidate_digest AND c.draft_revision=a.draft_revision
+                   AND a.approver_actor_id=$5 AND a.approver_client_id=$6
                  ORDER BY a.decided_at DESC
                  LIMIT 1",
-                &[&tenant_id, &project_id, &candidate_id, &candidate_digest],
+                &[
+                    &tenant_id,
+                    &project_id,
+                    &candidate_id,
+                    &candidate_digest,
+                    &auth.actor_id,
+                    &auth.client_id,
+                ],
             )
             .await?;
         let Some(row) = row else {

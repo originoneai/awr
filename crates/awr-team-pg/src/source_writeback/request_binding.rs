@@ -200,6 +200,7 @@ pub(super) async fn publication(
         tx, auth, tenant, project, &candidate,
     )
     .await?;
+    crate::source::planning::check_planning_approval(tx, tenant, &candidate, row.get(3)).await?;
     let approver: String = row.get(5);
     crate::tx::validate_reviewer(tx, tenant, project, &approver).await?;
     Ok((
